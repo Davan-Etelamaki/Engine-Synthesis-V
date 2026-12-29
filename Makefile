@@ -9,7 +9,7 @@ endif
 V_PROD_CC := $(shell if command -v clang-23 >/dev/null 2>&1; then echo clang-23; elif command -v clang >/dev/null 2>&1; then echo clang; elif command -v gcc-15 >/dev/null 2>&1; then echo gcc-15; elif command -v gcc-14 >/dev/null 2>&1; then echo gcc-14; else echo gcc; fi)
 export V_C_ERROR_BUG_REPORT_DISABLED := 1
 NVCC_THREADS ?= 1
-JOBS ?= $(shell bash -c 'source scripts/lib/cpu_budget.sh && esv_make_jobs' 2>/dev/null || echo 4)
+JOBS ?= $(shell bash -c 'source scripts/lib/verify_cov/cpu_budget.sh && esv_make_jobs' 2>/dev/null || echo 4)
 ifeq ($(MAKELEVEL),0)
 MAKEFLAGS += -j$(JOBS)
 endif
@@ -63,9 +63,9 @@ CUDA_PORTABLE_GENCODE := $(foreach arch,$(CUDA_ARCH),-gencode arch=compute_$(pat
 ifeq ($(ORIN_EMBED_ONLY),1)
 CUDA_SRCS := kernels/cuda/eg2/es_eg2.cu kernels/cuda/common/es_host_mem.cu
 CUDA_SM120A_SRCS :=
-C_EXTRA_OBJS := $(patsubst kernels/cuda/%.c,$(OBJ_DIR)/%.o,$(sort $(wildcard kernels/cuda/es_llm_stub*.c))) $(OBJ_DIR)/es_turbo_stub.o $(OBJ_DIR)/es_frontier_stub.o
+C_EXTRA_OBJS := $(patsubst kernels/cuda/stubs/llm/%.c,$(OBJ_DIR)/stubs/llm/%.o,$(sort $(wildcard kernels/cuda/stubs/llm/*.c)))
 else
-CUDA_SRCS := $(sort $(wildcard kernels/cuda/*.cu kernels/cuda/*/*.cu))
+CUDA_SRCS := $(sort $(wildcard kernels/cuda/*.cu kernels/cuda/*/*.cu kernels/cuda/*/*/*.cu kernels/cuda/*/*/*/*.cu))
 CUDA_SM120A_SRCS := $(shell bash -c 'set -o pipefail; grep -rlE "__CUDA_ARCH__[[:space:]]*>=[[:space:]]*1200|__CUDA_ARCH__[[:space:]]*==[[:space:]]*1200|tcgen05|mxf4nvf4" $(CUDA_SRCS) | LC_ALL=C sort; rc=$$?; [ "$$rc" -le 1 ] || exit "$$rc"')
 ifneq ($(.SHELLSTATUS),0)
 $(error CUDA_SM120A_SRCS scan failed (rc=$(.SHELLSTATUS)))
@@ -104,7 +104,8 @@ V_SRCS := $(shell find src -name '*.v' ! -name '*_test.v')
 V_GPU_TEST_SRCS := $(sort $(shell find src -name '*_gpu_test.v' -o -name '*_gpu_integration_test.v'))
 V_TEST_SRCS := $(sort $(shell find src -name '*_test.v' ! -name '*_gpu_test.v' ! -name '*_gpu_integration_test.v'))
 V_TEST_JOBS ?= $(JOBS)
-V_TEST_BATCH_SIZE ?= 4
+V_TEST_BATCH_SIZE ?= 16
+V_TEST_MODULE_BATCH_SIZE ?= 32
 V_TEST_FLAGS ?= -enable-globals
 V_GPU_TEST_JOBS ?= $(JOBS)
 CUDA_TEST_JOBS ?= $(JOBS)
@@ -115,7 +116,7 @@ CUDA_TEST_OBJS := $(patsubst tests/cuda/%.cu,$(CUDA_TEST_DIR)/%.o,$(CUDA_TEST_SR
 CUDA_TEST_DEPS := $(CUDA_TEST_OBJS:.o=.d)
 .SECONDARY: $(CUDA_TEST_OBJS)
 CUDA_DEPS := $(CUDA_OBJS:.o=.d) $(C_EXTRA_OBJS:.o=.d) $(CPU_ISA_DEPS)
-ES_KERNEL_HDRS := kernels/include/es_kernels.h $(wildcard kernels/include/es_kernels/*.h)
+ES_KERNEL_HDRS := $(wildcard kernels/include/es_kernels/*.h) $(wildcard kernels/include/es_kernels/detail/*.h)
 CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror=switch -Werror=return-type -Wframe-larger-than=32768
 CPU_ORACLE_FLAGS ?= -fno-fast-math -ffp-contract=off
 CUDA_PARITY_FLAGS ?= -ftz=false
@@ -130,7 +131,7 @@ MODEL_DIR ?=
 
 all: build
 
-src/server/admin_assets.v: web/admin.html web/admin.js
+src/server/admin/admin_assets.v: web/admin.html web/admin.js $(shell find web/admin -type f | LC_ALL=C sort) tools/admin-ui/gen_assets.sh
 	./tools/admin-ui/gen_assets.sh
 
 V_CACHE_BASE := $(if $(filter 1,$(SHM_WRITABLE)),/dev/shm,$(if $(TMPDIR),$(TMPDIR),/tmp))
@@ -161,22 +162,67 @@ bin/prod-pcc: tools/prod_pcc/*.v
 	@mkdir -p bin "$(V_CACHE_DIR)"
 	@tmp="$@.tmp.$$$$"; trap 'rm -f "$$tmp"' EXIT; V3CACHE="$(V_CACHE_DIR)" $(V) -prod -cc $(V_PROD_CC) -no-prod-options -cflags "$(strip $(V_PROD_OPT) $(V_PROD_WARN_FLAG) $(V_PROD_ARCH_FLAG) $(CC_LLD_FLAG))" -o "$$tmp" tools/prod_pcc && mv -Tf "$$tmp" $@
 
-$(OUT_BIN): $(V_SRCS) $(ES_KERNEL_HDRS) $(CPU_KERNEL_SRCS) $(CPU_KERNEL_HDRS) v.mod $(SRC_C_HDRS) $(REF_CUDA_HDRS) $(V_FLAGS_STAMP) src/server/admin_assets.v bin/prod-pcc | bin/libes_kernels.so
-	@mkdir -p bin "$(V_CACHE_DIR)"
+$(OUT_BIN): $(V_SRCS) $(ES_KERNEL_HDRS) $(CPU_KERNEL_SRCS) $(CPU_KERNEL_HDRS) v.mod $(SRC_C_HDRS) $(REF_CUDA_HDRS) $(V_FLAGS_STAMP) src/server/admin/admin_assets.v bin/prod-pcc | bin/libes_kernels.so
+	@mkdir -p bin "$(V_CACHE_DIR)" "$(V_CACHE_DIR)/cproj_cache"
 	@tmp="$@.tmp.$$$$"; cproj=$$(mktemp -d "$(V_CACHE_DIR)/cproj.XXXXXX"); trap 'rm -rf "$$tmp" "$$cproj"' EXIT; \
-	V3CACHE="$(V_CACHE_DIR)" $(V) -d cuda -prod $(V_PROD_FLAGS) -generate-c-project "$$cproj" src && \
-	./bin/prod-pcc --cproj "$$cproj" --out "$$tmp" --cache-dir "$(V_CACHE_DIR)/prod_pcc" --jobs "$(JOBS)" --chunks "$(V_PROD_CHUNKS)" $(if $(CCACHE),--ccache "$(CCACHE)",) --timings && \
+	abs_cproj=$$(readlink -f "$$cproj"); \
+	{ \
+		[ -f "$(V_FLAGS_STAMP)" ] && printf '%s\n' "$(V_FLAGS_STAMP)"; \
+		[ -f v.mod ] && printf '%s\n' "v.mod"; \
+		[ -f kernels/include/es_kernels.h ] && printf '%s\n' "kernels/include/es_kernels.h"; \
+		find src -type f \( \( -name '*.v' ! -name '*_test.v' \) -o -name '*.c' -o -name '*.h' \) || exit 1; \
+		[ -d kernels/include/es_kernels ] && { find kernels/include/es_kernels -type f -name '*.h' || exit 1; }; \
+		[ -d kernels/cpu ] && { find kernels/cpu -maxdepth 1 -type f \( -name '*.c' -o -name '*.h' \) || exit 1; }; \
+		[ -d web ] && { find web -type f || exit 1; }; \
+		for rh in $(REF_CUDA_HDRS); do [ -f "$$rh" ] && printf '%s\n' "$$rh"; done; \
+	} | LC_ALL=C sort -u > "$$cproj/.key.list" && \
+	{ \
+		$(V) version || exit 1; \
+		cat "$(V_FLAGS_STAMP)" || exit 1; \
+		printf '\n'; \
+		xargs -r sha256sum < "$$cproj/.key.list" || exit 1; \
+	} > "$$cproj/.key.in" && \
+	cproj_key=$$(sha256sum "$$cproj/.key.in" | awk '{print $$1}') && \
+	[ -n "$$cproj_key" ] && \
+	rm -f "$$cproj/.key.list" "$$cproj/.key.in" && \
+	cproj_cached="$(V_CACHE_DIR)/cproj_cache/$$cproj_key"; \
+	if [ -s "$$cproj_cached/src.c" ] && [ -s "$$cproj_cached/build_command.txt" ] && [ -s "$$cproj_cached/cproj_dir.txt" ]; then \
+		orig_dir=$$(cat "$$cproj_cached/cproj_dir.txt") && \
+		[ -n "$$orig_dir" ] && \
+		{ ln "$$cproj_cached/src.c" "$$cproj/src.c" 2>/dev/null || cp -f "$$cproj_cached/src.c" "$$cproj/src.c"; } && \
+		awk -v old="$$orig_dir" -v new="$$abs_cproj" '{ while ((p = index($$0, old)) > 0) { $$0 = substr($$0, 1, p - 1) new substr($$0, p + length(old)) } print }' "$$cproj_cached/build_command.txt" > "$$cproj/build_command.txt" && \
+		echo "[cproj-cache] hit key=$$cproj_key"; \
+	else \
+		V3_PARALLEL_MONOMORPHIZE=1 V3CACHE="$(V_CACHE_DIR)" $(V) -path "src:tools:@vlib:@vmodules" -d cuda -prod $(V_PROD_FLAGS) -generate-c-project "$$cproj" src && \
+		[ -s "$$cproj/src.c" ] && [ -s "$$cproj/build_command.txt" ] && \
+		cproj_tmp="$(V_CACHE_DIR)/cproj_cache/.tmp.$$cproj_key.$$$$" && \
+		mkdir -p "$$cproj_tmp" && \
+		if cp -f "$$cproj/src.c" "$$cproj_tmp/src.c" && cp -f "$$cproj/build_command.txt" "$$cproj_tmp/build_command.txt" && printf '%s\n' "$$abs_cproj" > "$$cproj_tmp/cproj_dir.txt"; then \
+			mv -T "$$cproj_tmp" "$$cproj_cached" 2>/dev/null || rm -rf "$$cproj_tmp"; \
+		else \
+			rm -rf "$$cproj_tmp"; exit 1; \
+		fi; \
+	fi && \
+	pcc_jobs="$(JOBS)"; \
+	if [ -n "$${ESV_PCC_GATE_FIFO:-}" ] && [ -p "$$ESV_PCC_GATE_FIFO" ]; then \
+		_gate_sig=$$(bash -c 'if read -t 2 -r s < "$$1"; then printf "%s" "$$s"; else printf "timeout"; fi' _ "$$ESV_PCC_GATE_FIFO" || printf "fail"); \
+		if [ "$$_gate_sig" = "ok" ]; then pcc_jobs="$${ESV_PCC_FULL_JOBS:-$(JOBS)}"; \
+		elif [ "$$_gate_sig" != "timeout" ]; then exit 1; fi; \
+	elif [ -n "$${ESV_FV_WORK_TMP:-}" ] && [ -f "$${ESV_FV_WORK_TMP}/lanes_recorded" ] && [ -f "$${ESV_FV_WORK_TMP}/lane_slots" ]; then \
+		pcc_jobs=$$(bash -c 'w="$$1"; my="$$2"; base="$$3"; maxt="$$4"; ao=0; while read -r lp ls; do case "$$lp" in ""|*[!0-9]*) continue;; esac; case "$$ls" in ""|*[!0-9]*) continue;; esac; [ "$$lp" = "$$my" ] && continue; kill -0 "$$lp" 2>/dev/null && ao=$$((ao + ls)); done < "$$w/lane_slots"; av=$$((maxt - ao)); [ "$$av" -lt "$$base" ] && av="$$base"; [ "$$av" -gt "$$maxt" ] && av="$$maxt"; [ "$$av" -lt 1 ] && av=1; printf "%s" "$$av"' _ "$$ESV_FV_WORK_TMP" "$${ESV_FV_LANE_PID:-0}" "$(JOBS)" "$${ESV_FV_MAX_TOTAL:-$(JOBS)}"); \
+	fi; \
+	ESV_MAX_TOTAL_JOBS="$$pcc_jobs" ./bin/prod-pcc --cproj "$$cproj" --out "$$tmp" --cache-dir "$(V_CACHE_DIR)/prod_pcc" --jobs "$$pcc_jobs" --chunks "$(V_PROD_CHUNKS)" $(if $(CCACHE),--ccache "$(CCACHE)",) --timings && \
 	mv -f "$$tmp" $@
 
-$(DEV_BIN): $(V_SRCS) $(ES_KERNEL_HDRS) $(CPU_KERNEL_SRCS) $(CPU_KERNEL_HDRS) v.mod $(SRC_C_HDRS) $(REF_CUDA_HDRS) $(V_FLAGS_STAMP) src/server/admin_assets.v | bin/libes_kernels.so
+$(DEV_BIN): $(V_SRCS) $(ES_KERNEL_HDRS) $(CPU_KERNEL_SRCS) $(CPU_KERNEL_HDRS) v.mod $(SRC_C_HDRS) $(REF_CUDA_HDRS) $(V_FLAGS_STAMP) src/server/admin/admin_assets.v | bin/libes_kernels.so
 	@mkdir -p bin "$(V_CACHE_DIR)/dev"
-	@tmp="$@.tmp.$$$$"; trap 'rm -f "$$tmp"' EXIT; V3CACHE="$(V_CACHE_DIR)/dev" $(V) -d cuda $(V_DEV_FLAGS) -o "$$tmp" src && mv -f "$$tmp" $@
+	@tmp="$@.tmp.$$$$"; trap 'rm -f "$$tmp"' EXIT; V3CACHE="$(V_CACHE_DIR)/dev" $(V) -path "src:tools:@vlib:@vmodules" -d cuda $(V_DEV_FLAGS) -o "$$tmp" src && mv -f "$$tmp" $@
 
 build-prod: build
 
 build-dev:
 	@bash -euo pipefail -c ' \
-		source scripts/lib/cpu_budget.sh; \
+		source scripts/lib/verify_cov/cpu_budget.sh; \
 		total_cap="$$(esv_max_cpu_jobs)"; \
 		req_jobs="$(JOBS)"; \
 		if [[ "$$req_jobs" =~ ^[0-9]+$$ ]] && (( req_jobs >= 1 && req_jobs < total_cap )); then total_cap="$$req_jobs"; fi; \
@@ -252,7 +298,7 @@ build-dev:
 _BUILD_MAKE_BIN := $(MAKE)
 build:
 	@bash -euo pipefail -c ' \
-		source scripts/lib/cpu_budget.sh; \
+		source scripts/lib/verify_cov/cpu_budget.sh; \
 		total_cap="$$(esv_max_cpu_jobs)"; \
 		req_jobs="$(JOBS)"; \
 		if [[ "$$req_jobs" =~ ^[0-9]+$$ ]] && (( req_jobs >= 1 && req_jobs < total_cap )); then total_cap="$$req_jobs"; fi; \
@@ -261,8 +307,40 @@ build:
 		else comp_j=1; cov_j=1; bin_j=1; fi; \
 		max_par=3; if (( total_cap < max_par )); then max_par="$$total_cap"; fi; \
 		tmpd=$$(mktemp -d "$${TMPDIR:-/tmp}/es_build_gate.XXXXXX"); \
+		mkfifo "$$tmpd/gates.fifo"; \
+		exec 3<>"$$tmpd/gates.fifo"; \
 		pids=(); \
+		gates_left=2; \
+		gate_signaled=0; \
+		failed=0; \
+		signal_gate() { \
+			if [ "$${gate_signaled:-0}" -eq 0 ]; then \
+				printf "%s\n" "$$1" >&3 2>/dev/null || true; \
+				gate_signaled=1; \
+			fi; \
+		}; \
+		handle_done() { \
+			local dpid="$${1:-}" wrc="$${2:-1}"; \
+			if [ "$$wrc" -ne 0 ]; then \
+				if [ "$$failed" -eq 0 ]; then \
+					failed=1; \
+					signal_gate "fail"; \
+					for i in 0 1 2; do \
+						if [ -n "$${pids[$$i]:-}" ] && kill -0 "$${pids[$$i]}" 2>/dev/null; then \
+							kill -TERM "$${pids[$$i]}" 2>/dev/null || true; \
+						fi; \
+					done; \
+				fi; \
+			elif [ "$$dpid" = "$${pids[0]:-}" ] || [ "$$dpid" = "$${pids[1]:-}" ]; then \
+				gates_left=$$((gates_left - 1)); \
+				if [ "$$gates_left" -eq 0 ]; then \
+					signal_gate "ok"; \
+				fi; \
+			fi; \
+		}; \
 		cleanup() { \
+			signal_gate "fail"; \
+			exec 3>&- 2>/dev/null || true; \
 			for p in "$${pids[@]:-}"; do \
 				if [ -n "$$p" ] && kill -0 "$$p" 2>/dev/null; then \
 					kill -TERM "$$p" 2>/dev/null || true; \
@@ -276,7 +354,10 @@ build:
 			local idx="$$1" name="$$2" jcap="$$3"; \
 			shift 3; \
 			while (( active >= max_par )); do \
-				set +e; wait -n; set -e; active=$$((active - 1)); \
+				local done_pid=""; \
+				set +e; wait -n -p done_pid; local wrc=$$?; set -e; \
+				active=$$((active - 1)); \
+				handle_done "$${done_pid:-}" "$$wrc"; \
 			done; \
 			printf "%s\n" "$$name" >"$$tmpd/$$idx.name"; \
 			mkdir -p "$(V_CACHE_DIR)/job_$$idx"; \
@@ -284,7 +365,7 @@ build:
 				set +e; \
 				child_pid=""; \
 				trap '\''if [ -n "$$child_pid" ]; then kill -TERM "$$child_pid" 2>/dev/null || true; fi'\'' TERM INT; \
-				V3CACHE="$(V_CACHE_DIR)/job_$$idx" ESV_MAX_TOTAL_JOBS="$$jcap" ESV_COV_JOBS="$$jcap" timeout -k 5 30 "$$@" >"$$tmpd/$$idx.out" 2>"$$tmpd/$$idx.err" & \
+				V3CACHE="$(V_CACHE_DIR)/job_$$idx" ESV_MAX_TOTAL_JOBS="$$jcap" ESV_COV_JOBS="$$jcap" timeout -k 5 30 "$$@" 3>&- >"$$tmpd/$$idx.out" 2>"$$tmpd/$$idx.err" & \
 				child_pid=$$!; \
 				wait "$$child_pid"; \
 				rc=$$?; \
@@ -296,24 +377,18 @@ build:
 		}; \
 		run_job 0 "check_compliance.sh" "$$comp_j" ./scripts/check_compliance.sh; \
 		run_job 1 "check_full_coverage_gate.sh" "$$cov_j" ./scripts/check_full_coverage_gate.sh; \
-		run_job 2 "$$1" "$$bin_j" env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL $$2 -j"$$bin_j" "JOBS=$$bin_j" "$$1"; \
+		run_job 2 "$$1" "$$bin_j" env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL ESV_PCC_GATE_FIFO="$$tmpd/gates.fifo" ESV_PCC_FULL_JOBS="$$total_cap" $$2 -j"$$bin_j" "JOBS=$$bin_j" "$$1"; \
 		remaining="$$active"; \
-		failed=0; \
 		while [ "$$remaining" -gt 0 ]; do \
+			done_pid=""; \
 			set +e; \
-			wait -n; \
+			wait -n -p done_pid; \
 			wrc=$$?; \
 			set -e; \
 			remaining=$$((remaining - 1)); \
-			if [ "$$wrc" -ne 0 ] && [ "$$failed" -eq 0 ]; then \
-				failed=1; \
-				for i in 0 1 2; do \
-					if [ -n "$${pids[$$i]:-}" ] && kill -0 "$${pids[$$i]}" 2>/dev/null; then \
-						kill -TERM "$${pids[$$i]}" 2>/dev/null || true; \
-					fi; \
-				done; \
-			fi; \
+			handle_done "$${done_pid:-}" "$$wrc"; \
 		done; \
+		exec 3>&- 2>/dev/null || true; \
 		for i in 0 1 2; do \
 			jname=$$(cat "$$tmpd/$$i.name" 2>/dev/null || echo "job_$$i"); \
 			jrc=$$(cat "$$tmpd/$$i.rc" 2>/dev/null || echo 1); \
@@ -356,9 +431,9 @@ tools/arms_grade: tools/arms_grade_src/main.v tools/arms_grade_src/helpers.v
 verify-vision: vision-fixtures
 	./scripts/bench/validate_vision.sh
 
-build-cpu: $(V_SRCS) $(ES_KERNEL_HDRS) src/server/admin_assets.v
+build-cpu: $(V_SRCS) $(ES_KERNEL_HDRS) src/server/admin/admin_assets.v
 	@mkdir -p bin
-	$(V) -prod -o $(OUT_BIN)-cpu src
+	$(V) -path "src:tools:@vlib:@vmodules" -prod -o $(OUT_BIN)-cpu src
 	@if command -v readelf >/dev/null 2>&1; then \
 		bad=$$(readelf -d $(OUT_BIN)-cpu | awk '/NEEDED.*(libcuda|libcudart|libcublas)/{print}'); \
 		if [ -n "$$bad" ]; then \
@@ -370,8 +445,11 @@ build-cpu: $(V_SRCS) $(ES_KERNEL_HDRS) src/server/admin_assets.v
 # Opt-in ASan/UBSan host C oracle check (A2-B29).
 test-asan:
 	@mkdir -p build/asan
-	$(CC) -std=c11 -O1 -g -fno-omit-frame-pointer $(CPU_ORACLE_FLAGS) -fsanitize=address,undefined -I kernels/include -fsyntax-only kernels/include/es_kernels.h
-	@echo "[test-asan] PASS: ASan/UBSan flags verified on kernels/include/es_kernels.h"
+	@for h in kernels/include/es_kernels/*.h kernels/include/es_kernels/detail/*.h; do \
+		[ -f "$$h" ] || continue; \
+		$(CC) -std=c11 -O1 -g -fno-omit-frame-pointer $(CPU_ORACLE_FLAGS) -fsanitize=address,undefined -I kernels/include -fsyntax-only "$$h" || exit 1; \
+	done
+	@echo "[test-asan] PASS: ASan/UBSan flags verified on kernels/include/es_kernels/{,detail/}*.h"
 
 # Exported ABI-only stub shared library for minimal relink testing (A2-B11).
 bin/libes_kernels_stub.so: $(ARCH_SO)
@@ -483,7 +561,7 @@ $(ARCH_SO): $(CUDA_OBJS) $(C_EXTRA_OBJS) $(LD_FLAGS_STAMP)
 	else \
 		$(NVCC) --shared -Xcompiler -fPIC $(LLD_FLAG) $(CUDA_GENCODE) $(CUDA_OBJS) $(C_EXTRA_OBJS) -lcublas -o "$$tmp"; \
 	fi && mv -Tf "$$tmp" $@
-	@bash scripts/lib/process_bench.sh --merge-compile-weights "$(COMPILE_WEIGHTS_JSON)" "$(OBJ_DIR)"
+	@bash scripts/lib/verify_cov/process_bench.sh --merge-compile-weights "$(COMPILE_WEIGHTS_JSON)" "$(OBJ_DIR)"
 	@if command -v objdump >/dev/null 2>&1; then \
 		max_g=$$(objdump -T $@ 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -Vu | tail -n 1); \
 		if [ -n "$$max_g" ]; then \
@@ -504,7 +582,7 @@ bin/libes_kernels.so: $(ARCH_SO)
 			echo "FAIL [nc-spill-gate]: cuobjdump not found (CUOBJDUMP=$(CUOBJDUMP))" >&2; \
 			exit 1; \
 		fi; \
-		objs=$$(find "$(OBJ_DIR)/nemochonk" -maxdepth 1 -name '*.o' | sort); \
+		objs=$$(find "$(OBJ_DIR)/nemochonk" -name '*.o' | sort); \
 		if [ -z "$$objs" ]; then \
 			echo "FAIL [nc-spill-gate]: no .o files in $(OBJ_DIR)/nemochonk" >&2; \
 			exit 1; \
@@ -535,14 +613,14 @@ bin/libes_kernels.so: $(ARCH_SO)
 		matched=$$(echo "$$res" | awk '{print $$1}'); \
 		bad=$$(echo "$$res" | awk '{print $$2}'); \
 		if [ "$${matched:-0}" -eq 0 ]; then \
-			echo "FAIL [nc-spill-gate]: matched 0 es_nc_/nc_ kernels in $(OBJ_DIR)/nemochonk/*.o" >&2; \
+			echo "FAIL [nc-spill-gate]: matched 0 es_nc_/nc_ kernels in $(OBJ_DIR)/nemochonk/**/*.o" >&2; \
 			exit 1; \
 		fi; \
 		if [ "$${bad:-0}" -gt 0 ]; then \
 			echo "FAIL [nc-spill-gate]: $$bad/$$matched NemoChonk kernel(s) have STACK>0 or LOCAL>0" >&2; \
 			exit 1; \
 		fi; \
-		echo "[nc-spill-gate] PASS: $$matched/$$matched NemoChonk kernels STACK:0 LOCAL:0 ($(OBJ_DIR)/nemochonk/*.o)"; \
+		echo "[nc-spill-gate] PASS: $$matched/$$matched NemoChonk kernels STACK:0 LOCAL:0 ($(OBJ_DIR)/nemochonk/**/*.o)"; \
 	fi
 
 build-cuda: bin/libes_kernels.so
@@ -553,8 +631,7 @@ $(CUDA_TEST_DEPS): ;
 -include $(CUDA_TEST_DEPS)
 
 check-c:
-	$(CC) $(CFLAGS) -I kernels/include -fsyntax-only kernels/include/es_kernels.h
-	@printf '%s\n' kernels/include/es_kernels/*.h kernels/cuda/es_*stub*.c | xargs -P $(JOBS) -I{} sh -c '$(CC) $(CFLAGS) -I kernels/include -fsyntax-only "$$1" || { echo "FAIL [check-c]: $$1" >&2; exit 255; }' _ {}
+	@for f in kernels/include/es_kernels/*.h kernels/include/es_kernels/detail/*.h kernels/cuda/stubs/*/*.c; do [ -f "$$f" ] && printf '%s\n' "$$f"; done | sort -u | xargs -P $(JOBS) -I{} sh -c '$(CC) $(CFLAGS) -I kernels/include -fsyntax-only "$$1" || { echo "FAIL [check-c]: $$1" >&2; exit 255; }' _ {}
 
 plan:
 	$(V) run src --plan
@@ -562,14 +639,18 @@ plan:
 # Leg-printing conformance route: run the BUILT binary (interpreted `v run`
 # link-fails without the full cuda link set — target defect, fixed here by
 # routing through build). Runs on test venues (sm89-host/Jetson), never on prod.
-conformance: build
-	./bin/engine-synthesis --conformance
+conformance: bin/libes_kernels.so
+	@mkdir -p bin "$(V_CACHE_DIR)/conformance"
+	@tmp="bin/es-conformance.tmp.$$$$"; trap 'rm -f "$$tmp"' EXIT; \
+	V3CACHE="$(V_CACHE_DIR)/conformance" $(V) -d cuda $(V_DEV_FLAGS) -o "$$tmp" tools/conformance && \
+	mv -f "$$tmp" bin/es-conformance
+	./bin/es-conformance
 
 clean:
 	rm -rf bin build
 
 verify-v:
-	bash scripts/lib/process_bench.sh --run verify_v 30 -- $(V) -path "src:@vlib:@vmodules" verify src/contracts
+	bash scripts/lib/verify_cov/process_bench.sh --run verify_v 30 -- $(V) -path "src:tools:@vlib:@vmodules" verify src/contracts
 
 test-v:
 	@if [ -w /dev/shm ]; then \
@@ -581,8 +662,8 @@ test-v:
 	mkdir -p "$$vcache"; \
 	d=$$(mktemp -d "$$vbase/vtest.XXXXXX"); \
 	trap 'rm -rf "$$d"' EXIT; \
-	bash scripts/lib/process_bench.sh --run test_v 30 -- env VTMP="$$d" V3CACHE="$$vcache" VJOBS=$(V_TEST_JOBS) VTEST_BATCH_SIZE=$(V_TEST_BATCH_SIZE) VTEST_MODULE_BATCH_SIZE=$(V_TEST_BATCH_SIZE) \
-		$(V) $(V_TEST_FLAGS) -path "src:@vlib:@vmodules" test -timeout 30 $(V_TEST_SRCS)
+	bash scripts/lib/verify_cov/process_bench.sh --run test_v 30 -- env VTMP="$$d" V3CACHE="$$vcache" VJOBS=$(V_TEST_JOBS) VTEST_BATCH_SIZE=$(V_TEST_BATCH_SIZE) VTEST_MODULE_BATCH_SIZE=$(V_TEST_MODULE_BATCH_SIZE) \
+		$(V) $(V_TEST_FLAGS) -path "src:tools:@vlib:@vmodules" test -timeout 30 $(V_TEST_SRCS)
 
 # ccache 4.9.1 + nvcc 13.5 serves stale host objects on edits inside #ifndef __CUDA_ARCH__; invoke nvcc directly.
 $(CUDA_TEST_DIR)/%.o: tests/cuda/%.cu
@@ -598,7 +679,7 @@ test-cuda-build-single: $(CUDA_TEST_BINS)
 test-cuda-bundled: bin/libes_kernels.so
 	@test -x build/bin/es_test_runner || { echo "FAIL [test-cuda-bundled]: missing build/bin/es_test_runner" >&2; exit 1; }
 	@test -f "$(CUDA_PROOF_MANIFEST)" || { echo "FAIL [test-cuda-bundled]: missing $(CUDA_PROOF_MANIFEST)" >&2; exit 1; }
-	@bash scripts/lib/process_bench.sh --run test_cuda 30 -- build/bin/es_test_runner \
+	@bash scripts/lib/verify_cov/process_bench.sh --run test_cuda 30 -- build/bin/es_test_runner \
 		--repo "$(CURDIR)" --mode cuda_proofs --list "$(CUDA_PROOF_MANIFEST)" \
 		--cache-dir "$(CURDIR)/.v3cache" --local-cuda-dir "$(CURDIR)/$(LIB_DIR)" \
 		--cuda-arch "$(firstword $(CUDA_ARCH))" --jobs "$(JOBS)" --run-jobs 1 --no-pass-cache
@@ -608,7 +689,7 @@ test-cuda-build: $(if $(filter 1,$(CUDA_PROOF_BUNDLED)),test-cuda-bundled,test-c
 test-cuda: $(if $(filter 1,$(CUDA_PROOF_BUNDLED)),test-cuda-bundled,test-cuda-build-single)
 	@if [ "$(CUDA_PROOF_BUNDLED)" != "1" ]; then \
 		mkdir -p "$${TMPDIR:-/tmp}"; \
-		bash scripts/lib/process_bench.sh --run test_cuda 30 -- bash -euo pipefail -c 'printf "%s\n" "$$@" | xargs -P $(CUDA_TEST_JOBS) -I{} sh -c '\''out=$$(mktemp "$${TMPDIR:-/tmp}/cudatest.XXXXXX"); trap "rm -f \"$$out\"" EXIT; printf "=== %s ===\n" "$$1" >"$$out"; if LD_LIBRARY_PATH=$(CURDIR)/bin "$$1" --quick >>"$$out" 2>&1; then cat "$$out"; else rc=$$?; printf "FAIL [test-cuda] %s (rc=%d)\n" "$$1" "$$rc" >>"$$out"; cat "$$out" >&2; exit 255; fi'\'' _ {}' _ $(CUDA_TEST_BINS); \
+		bash scripts/lib/verify_cov/process_bench.sh --run test_cuda 30 -- bash -euo pipefail -c 'printf "%s\n" "$$@" | xargs -P $(CUDA_TEST_JOBS) -I{} sh -c '\''out=$$(mktemp "$${TMPDIR:-/tmp}/cudatest.XXXXXX"); trap "rm -f \"$$out\"" EXIT; printf "=== %s ===\n" "$$1" >"$$out"; if LD_LIBRARY_PATH=$(CURDIR)/bin "$$1" --quick >>"$$out" 2>&1; then cat "$$out"; else rc=$$?; printf "FAIL [test-cuda] %s (rc=%d)\n" "$$1" "$$rc" >>"$$out"; cat "$$out" >&2; exit 255; fi'\'' _ {}' _ $(CUDA_TEST_BINS); \
 	fi
 
 test-cuda-bench: test-cuda-build-single
@@ -637,7 +718,7 @@ check-scripts: build check-contracts
 		pids="$$pids $$!"; \
 	}; \
 	pids=""; \
-	run_job 0 "bash -n" bash -n scripts/*.sh scripts/bench/*.sh scripts/e2e/*.sh scripts/gates/*.sh; \
+	run_job 0 "bash -n" bash -n scripts/*.sh scripts/bench/*.sh scripts/e2e/*.sh scripts/gates/*/*.sh scripts/lib/*/*.sh; \
 	run_job 1 "check_zero_unwired.sh" ./scripts/check_zero_unwired.sh; \
 	run_job 2 "check_zero_unwired.sh --self-test" ./scripts/check_zero_unwired.sh --self-test; \
 	run_job 3 "check_public_hygiene.sh" ./scripts/check_public_hygiene.sh; \
@@ -668,8 +749,8 @@ check-scripts: build check-contracts
 		/^(es_status_t|void|int32_t|int64_t|size_t|uint64_t|float|int)[ \t]+es_[a-zA-Z0-9_]+\(/ { \
 			for(i=1;i<=NF;i++) if($$i ~ /^es_[a-zA-Z0-9_]+\(/) { s=$$i; sub(/\(.*/, "", s); decls[s]=1 } \
 		} \
-		END { for (d in decls) if (!(d in refs)) print d }' $$(find tests/cuda -name 'test_*.cu' | sort) kernels/include/es_kernels/*.h | sort); \
-		if [ -n "$$missing" ]; then echo "FAIL: untested es_* kernels in kernels/include/es_kernels/*.h:"; printf '%s\n' "$$missing"; exit 1; fi; echo "[check-scripts] 100% exported es_* CUDA kernel coverage verified"
+		END { for (d in decls) if (!(d in refs)) print d }' $$(find tests/cuda -name 'test_*.cu' | sort) $$(find kernels/include/es_kernels -maxdepth 2 -name '*.h' | sort) | sort); \
+		if [ -n "$$missing" ]; then echo "FAIL: untested es_* kernels in kernels/include/es_kernels/{,detail/}*.h:"; printf '%s\n' "$$missing"; exit 1; fi; echo "[check-scripts] 100% exported es_* CUDA kernel coverage verified"
 	@untested_v=$$(awk ' \
 		FNR==1 && FILENAME ~ /_test\.v$$/ { is_test=1 } \
 		FNR==1 && FILENAME !~ /_test\.v$$/ { is_test=0; cur=FILENAME } \
@@ -695,10 +776,10 @@ test-model-gpu: bin/libes_kernels.so
 	fi; \
 	vcache="$$vbase/es_vcache_$(USER)"; \
 	mkdir -p "$$vcache"; \
-	printf '%s\n' $(V_GPU_TEST_SRCS) | xargs -P $(V_GPU_TEST_JOBS) -I{} sh -c 'd=$$(mktemp -d "$$1/vgputest.XXXXXX"); trap "rm -rf \"$$d\"" EXIT; VTMP="$$d" V3CACHE="$$2" LD_LIBRARY_PATH=$(CURDIR)/bin $(V) -path "src:@vlib:@vmodules" -d cuda -cc gcc -cflags -O0 test "$$3" || { echo "FAIL [test-model-gpu]: $$3" >&2; exit 255; }' _ "$$vbase" "$$vcache" {}
+	printf '%s\n' $(V_GPU_TEST_SRCS) | xargs -P $(V_GPU_TEST_JOBS) -I{} sh -c 'd=$$(mktemp -d "$$1/vgputest.XXXXXX"); trap "rm -rf \"$$d\"" EXIT; VTMP="$$d" V3CACHE="$$2" LD_LIBRARY_PATH=$(CURDIR)/bin $(V) -path "src:tools:@vlib:@vmodules" -d cuda -cc gcc -cflags -O0 test "$$3" || { echo "FAIL [test-model-gpu]: $$3" >&2; exit 255; }' _ "$$vbase" "$$vcache" {}
 
 verify-fast:
-	@bash scripts/lib/process_bench.sh --run verify_fast 30 -- $(MAKE) -s --no-print-directory _verify-fast-run
+	@bash scripts/lib/verify_cov/process_bench.sh --run verify_fast 30 -- $(MAKE) -s --no-print-directory _verify-fast-run
 
 _verify-fast-run:
 	@t0=$$(date +%s); \
@@ -832,11 +913,11 @@ _verify-fast-run:
 		}; \
 		vf_spawn run_cuda_chain; \
 		vf_spawn run_step compliance env ESV_MAX_TOTAL_JOBS=1 bash scripts/check_compliance.sh --static-only; \
-		vf_spawn run_step admin_ui_rt env ESV_MAX_TOTAL_JOBS=1 bash scripts/gates/admin_ui_runtime_gate.sh; \
+		vf_spawn run_step admin_ui_rt env ESV_MAX_TOTAL_JOBS=1 bash scripts/gates/parity_runtime/admin_ui_runtime_gate.sh; \
 		vf_spawn run_step tool_tests "$$vbin" test tools/cuda_inspect tools/proc_bench; \
 		vf_spawn run_step test_v env V_TEST_JOBS=1 make -s -j1 test-v; \
 		vf_spawn run_step gpu_v_check bash -euo pipefail -c "\
-			printf \"%s\n\" $$v_gpu_tests | xargs -P 1 -I{} env V3CACHE=\"$$vcache\" \"$$vbin\" -path \"src:@vlib:@vmodules\" -d cuda -check {} \
+			printf \"%s\n\" $$v_gpu_tests | xargs -P 1 -I{} env V3CACHE=\"$$vcache\" \"$$vbin\" -path \"src:tools:@vlib:@vmodules\" -d cuda -check {} \
 		"; \
 		wait "$${vf_pids[@]}"; \
 	' _ "$$logd" "$(CURDIR)" "$(JOBS)" "$(CUDA_ARCH)" "$(ARCH_SO)" "$(NVCC)" "$(NVCC_THREADS)" "$(CCACHE)" "$(CUDA_GENCODE)" "$(LLD_FLAG)" "$(V)" "$(CUDA_TEST_DIR)" "$(V_GPU_TEST_SRCS)" "$$vbase/es_vcache_$(USER)"; \

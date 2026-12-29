@@ -16,6 +16,7 @@
 // 5. es_moe_topk_with_shared_f32: exact top-k expert IDs, normalized softmax
 //    weights, and sigmoid shared-expert gate match FP32 reference
 //    (max_abs < 1e-3, rel_l2 < 1e-3).
+#include "es_kernels/moe.h"
 #include "common/es_stream_scratch.cuh"
 #include "exl3_ref.cuh"
 #include "test_common.cuh"
@@ -520,7 +521,7 @@ void test_ksplit_grouped_moe_graph5x(const TestArgs& /*args*/, int& fails) {
     cudaStream_t cap_neg_s = nullptr;
     CUDA_CHECK(cudaStreamCreateWithFlags(&cap_neg_s, cudaStreamNonBlocking));
     CUDA_CHECK(cudaStreamBeginCapture(cap_neg_s, cudaStreamCaptureModeGlobal));
-    const bool neg_cap_ok = (es_moe_prealloc_workspace(16, hidden_dim, top_k, cap_neg_s) != ES_OK);
+    const bool neg_cap_ok = (es_moe_prealloc_workspace(16, hidden_dim, top_k, reinterpret_cast<es_stream_t>(cap_neg_s)) != ES_OK);
     cudaGraph_t neg_graph = nullptr;
     CUDA_CHECK(cudaStreamEndCapture(cap_neg_s, &neg_graph));
     if (neg_graph) CUDA_CHECK(cudaGraphDestroy(neg_graph));
@@ -529,7 +530,7 @@ void test_ksplit_grouped_moe_graph5x(const TestArgs& /*args*/, int& fails) {
     ES_CHECK(es_moe_prealloc_workspace(16, hidden_dim, top_k, nullptr));
     cudaStream_t gstream = nullptr;
     CUDA_CHECK(cudaStreamCreateWithFlags(&gstream, cudaStreamNonBlocking));
-    ES_CHECK(es_moe_prealloc_workspace(16, hidden_dim, top_k, gstream));
+    ES_CHECK(es_moe_prealloc_workspace(16, hidden_dim, top_k, reinterpret_cast<es_stream_t>(gstream)));
     const bool det_warm_ok = (es_internal::get_moe_det_scratch(1024u, gstream) != nullptr);
     const bool ws_present_before = es_internal_moe_rt::moe_ws_has_stream(gstream);
     const bool det_present_before = es_internal::moe_det_scratch_has_stream(gstream);
@@ -722,7 +723,7 @@ void test_ksplit_grouped_moe_graph5x(const TestArgs& /*args*/, int& fails) {
                 d_scratch, d_out,
                 rows, hidden_dim, inter_dim, top_k,
                 gate_up_bpw, down_bpw, d_gbpw, d_ubpw, d_dbpw,
-                cb, gstream));
+                cb, reinterpret_cast<es_stream_t>(gstream)));
             CUDA_CHECK(cudaStreamEndCapture(gstream, &graph));
             CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
             for (int rep = 0; rep < 5; ++rep) {

@@ -3,7 +3,7 @@
 // Targets: kernels/cuda/gdn/gdn_pingpong_b2_internal.cuh.
 // Invariants: B=2 ping-pong matches sequential B=1 (y0, y1, M1, M2) to < 1e-6,
 //   done_flags == 2 per head, NaN poison + OOB canary preserved, stream scratch isolated.
-#include "gdn/gdn_pingpong_b2_internal.cuh"
+#include "gdn/core/gdn_pingpong_b2_internal.cuh"
 #include "test_common.cuh"
 #include <cmath>
 #include <cstdint>

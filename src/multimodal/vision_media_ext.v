@@ -2,6 +2,7 @@ module multimodal
 
 import compress.deflate
 import compress.zlib
+import contracts
 import encoding.binary
 import math
 import os
@@ -541,14 +542,7 @@ pub fn synthesize_tts_lfm3_wav(text string, voice string, sample_rate_in int, sp
 //        DOCX/ODT/PPTX/HTML with Zip-Bomb & XXE Guards)
 // ============================================================================
 
-pub struct DocExtractLimits {
-pub:
-	max_input_bytes        int = 16 * 1024 * 1024
-	max_uncompressed_bytes int = 32 * 1024 * 1024
-	max_zip_ratio          f64 = 100.0
-	max_zip_entries        int = 1024
-	max_pages              int = 200
-}
+pub type DocExtractLimits = contracts.DocExtractLimits
 
 pub struct DocExtractResult {
 pub:

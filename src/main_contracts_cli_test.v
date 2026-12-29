@@ -5,7 +5,7 @@ module main
 
 import config
 import os
-import substrate
+import sys.telemetry
 
 fn valid_cli_telemetry_json() string {
 	return '{' +
@@ -14,15 +14,30 @@ fn valid_cli_telemetry_json() string {
 		'"active_slots":[],' +
 		'"active_slot_count":0,' +
 		'"active_jobs":0,' +
+		'"sm_count":188,' +
+		'"prefill_jobs":0,' +
+		'"decode_jobs":0,' +
 		'"requests_total":1,' +
 		'"prompt_tokens_total":10,' +
 		'"completion_tokens_total":5,' +
 		'"last_decode_tps":50.0,' +
 		'"last_prefill_tps":500.0,' +
 		'"last_ttft_ms":10.0,' +
-		'"kv_tiers":{"vram_pages_used":1,"vram_pages_total":16,"ram_pages":0,"disk_pages":0,"disk_tier_bytes":0,"radix_prefix_hits":0,"prefix_ram_hits":0,"prefix_disk_hits":0},' +
+		'"kv_tiers":{"vram_pages_used":1,"vram_pages_total":16,"ram_pages":0,"disk_pages":0,"disk_tier_bytes":0,"radix_prefix_hits":0,"prefix_ram_hits":0,"prefix_disk_hits":0,"kv_vram_bytes":0,"radix_index_bytes":0,"evicted_pages":0,"dropped_tokens":0,"xpool_evictions":0,"page_size":256,"disk_encrypted":false},' +
+		'"vision_encoder_cache":{"entries":0},' +
+		'"xgrammar_cache":{"hits":1,"misses":0},' +
+		'"buffer_pool":{"acquires":10,"hits":8,"releases":10,"pooled":2},' +
+		'"branch_memo":{"hits":0,"misses":0,"evictions":0,"size":0},' +
+		'"request_log":{"enabled":false,"written_count":0,"rotation_count":0},' +
+		'"expert_heat":{"top_k_count":8,"layer0_entropy":1.25,"sampling_mode":"per_layer_d2h"},' +
+		'"nvtx_folded":{},' +
+		'"nvml":{"available":false,"gated_reason":"nvml_unavailable","gpu_util_pct":0,"mem_util_pct":0,"temp_c":0,"power_w":0.0,"power_limit_w":0.0,"sm_clock_mhz":0,"vram_used_mib":0,"vram_total_mib":0,"throttle_mask":0,"cuda_vram_used_bytes":0,"cuda_vram_total_bytes":0},' +
 		'"gpu_health":null,' +
-		'"ecu":{"mode":"auto","throttle_level":0,"target_max_batch":4,"chunk_size_scale":1.0,"reason":"ok"}' +
+		'"api_monitor":{},' +
+		'"ecu":{"mode":"auto","throttle_level":0,"target_max_batch":4,"chunk_size_scale":1.0,"reason":"ok"},' +
+		'"shm_path":"esv_shm",' +
+		'"shm_ok":true,' +
+		'"recent_requests":[]' +
 		'}'
 }
 
@@ -35,38 +50,38 @@ fn test_evaluate_doctor_preflight_pass_and_fail() {
 		shared_chunk_size: 256
 		page_size:         256
 	}
-	ok_doc := substrate.DoctorReport{
+	ok_doc := telemetry.DoctorReport{
 		overall_ok: true
 		checks:     [
-			substrate.DoctorCheck{ name: 'gpu_driver', status: 'PASS', detail: 'ready' },
-			substrate.DoctorCheck{ name: 'cache_warm', status: 'WARN', detail: 'cold' },
+			telemetry.DoctorCheck{ name: 'gpu_driver', status: 'PASS', detail: 'ready' },
+			telemetry.DoctorCheck{ name: 'cache_warm', status: 'WARN', detail: 'cold' },
 		]
 	}
 	pf_ok := evaluate_doctor_preflight(&cfg, &ok_doc) or { panic(err) }
 	assert pf_ok.ok && pf_ok.pass_count == 2 && pf_ok.warn_count == 1 && pf_ok.fail_count == 0
 
-	bad_doc := substrate.DoctorReport{
+	bad_doc := telemetry.DoctorReport{
 		overall_ok: false
 		checks:     [
-			substrate.DoctorCheck{ name: 'gpu_driver', status: 'FAIL', detail: 'missing' },
+			telemetry.DoctorCheck{ name: 'gpu_driver', status: 'FAIL', detail: 'missing' },
 		]
 	}
 	pf_bad := evaluate_doctor_preflight(&cfg, &bad_doc) or { panic(err) }
 	assert !pf_bad.ok && pf_bad.fail_count == 1
 
-	unknown_doc := substrate.DoctorReport{
+	unknown_doc := telemetry.DoctorReport{
 		overall_ok: false
 		checks:     [
-			substrate.DoctorCheck{ name: 'gpu_driver', status: 'BOGUS', detail: 'unknown' },
+			telemetry.DoctorCheck{ name: 'gpu_driver', status: 'BOGUS', detail: 'unknown' },
 		]
 	}
 	pf_unk := evaluate_doctor_preflight(&cfg, &unknown_doc) or { panic(err) }
 	assert !pf_unk.ok && pf_unk.fail_count == 1
 
-	dup_doc := substrate.DoctorReport{
+	dup_doc := telemetry.DoctorReport{
 		overall_ok: true
 		checks:     [
-			substrate.DoctorCheck{ name: 'runtime_config', status: 'PASS', detail: 'dup' },
+			telemetry.DoctorCheck{ name: 'runtime_config', status: 'PASS', detail: 'dup' },
 		]
 	}
 	if _ := evaluate_doctor_preflight(&cfg, &dup_doc) {

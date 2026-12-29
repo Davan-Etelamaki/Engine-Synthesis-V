@@ -4,6 +4,7 @@
 // preallocated CCD BFS, directed modularity Q, main-sequence D, and DSM.
 module main
 
+import model
 import crypto.sha256
 import math
 import os
@@ -120,7 +121,7 @@ static inline float es_hdr_inline(
 }
 '
 	syms := parse_cpu_c_symbols_from_text(src, false, 'demo.c')
-	mut by_name := map[string]CpuCSymbolInfo{}
+	mut by_name := map[string]model.CpuCSymbolInfo{}
 	for s in syms {
 		by_name[s.name] = s
 	}
@@ -169,7 +170,7 @@ fn test_api_sig_sha256_early_cutoff_and_conservative_fallback() {
 	assert fg1.api_sig_sha256 != fg3.api_sig_sha256, 'pub signature edit must change api_sig_sha256'
 
 	// Early-cutoff check in compute_diff.
-	dep_fg := FileGraph{
+	dep_fg := model.FileGraph{
 		path:           'src/caller/main.v'
 		sha256:         'dep_sha'
 		api_sig_sha256: 'dep_api'
@@ -177,19 +178,19 @@ fn test_api_sig_sha256_early_cutoff_and_conservative_fallback() {
 		imports:        ['mathx']
 		parse_ok:       true
 	}
-	g_old := SolutionGraph{
+	g_old := model.SolutionGraph{
 		files: {
 			'src/mathx/add.v':   fg1
 			'src/caller/main.v': dep_fg
 		}
 	}
-	g_body := SolutionGraph{
+	g_body := model.SolutionGraph{
 		files: {
 			'src/mathx/add.v':   fg2
 			'src/caller/main.v': dep_fg
 		}
 	}
-	g_api := SolutionGraph{
+	g_api := model.SolutionGraph{
 		files: {
 			'src/mathx/add.v':   fg3
 			'src/caller/main.v': dep_fg
@@ -217,7 +218,7 @@ fn test_api_sig_sha256_early_cutoff_and_conservative_fallback() {
 
 	bad_src := 'module bad\npub fn broken( {\n'
 	bad_sha := sha256.hexhash(bad_src)
-	bad_fg := FileGraph{
+	bad_fg := model.FileGraph{
 		path:        'src/bad/bad.v'
 		sha256:      bad_sha
 		module_name: 'bad'
@@ -244,7 +245,7 @@ fn test_api_sig_sha256_early_cutoff_and_conservative_fallback() {
 
 fn test_affected_reports_unmapped_files() {
 	src := 'module demo\npub fn run() int { return 1 }\n'
-	mut g := SolutionGraph{
+	mut g := model.SolutionGraph{
 		files: {
 			'src/demo/run.v': extract_text_ast('src/demo/run.v', src, 'sha1')
 		}
@@ -331,34 +332,34 @@ fn test_ccd_fast_modularity_main_seq_and_dsm_conservation() {
 	// m_top:    Ca=0, Ce=1 => I=1.00, 0 iface + 2 structs => A=0.00 => D = |0.0 + 1.0 - 1| = 0.0
 	// m_bad:    Ca=0, Ce=1 => I=1.00, 1 iface + 0 structs => A=1.00 => D = |1.0 + 1.0 - 1| = 1.0
 	// Mean D across evaluated {m_mid, m_top, m_bad} = (0 + 0 + 1) / 3 = 1/3.
-	mut ms_files := map[string]FileGraph{}
-	ms_files['src/m_stable/s.v'] = FileGraph{
+	mut ms_files := map[string]model.FileGraph{}
+	ms_files['src/m_stable/s.v'] = model.FileGraph{
 		path:        'src/m_stable/s.v'
 		module_name: 'm_stable'
 		nodes:       [
-			GraphNode{ id: 'struct:m_stable.S', kind: node_kind_struct, name: 'S' },
+			model.GraphNode{ id: 'struct:m_stable.S', kind: model.node_kind_struct, name: 'S' },
 		]
 	}
-	ms_files['src/m_mid/m.v'] = FileGraph{
+	ms_files['src/m_mid/m.v'] = model.FileGraph{
 		path:        'src/m_mid/m.v'
 		module_name: 'm_mid'
-		interfaces:  [InterfaceDecl{ name: 'I1', module_name: 'm_mid', methods: ['f'] }]
+		interfaces:  [model.InterfaceDecl{ name: 'I1', module_name: 'm_mid', methods: ['f'] }]
 		nodes:       [
-			GraphNode{ id: 'struct:m_mid.S1', kind: node_kind_struct, name: 'S1' },
+			model.GraphNode{ id: 'struct:m_mid.S1', kind: model.node_kind_struct, name: 'S1' },
 		]
 	}
-	ms_files['src/m_top/t.v'] = FileGraph{
+	ms_files['src/m_top/t.v'] = model.FileGraph{
 		path:        'src/m_top/t.v'
 		module_name: 'm_top'
 		nodes:       [
-			GraphNode{ id: 'struct:m_top.S1', kind: node_kind_struct, name: 'S1' },
-			GraphNode{ id: 'struct:m_top.S2', kind: node_kind_struct, name: 'S2' },
+			model.GraphNode{ id: 'struct:m_top.S1', kind: model.node_kind_struct, name: 'S1' },
+			model.GraphNode{ id: 'struct:m_top.S2', kind: model.node_kind_struct, name: 'S2' },
 		]
 	}
-	ms_files['src/m_bad/b.v'] = FileGraph{
+	ms_files['src/m_bad/b.v'] = model.FileGraph{
 		path:        'src/m_bad/b.v'
 		module_name: 'm_bad'
-		interfaces:  [InterfaceDecl{ name: 'I1', module_name: 'm_bad', methods: ['g'] }]
+		interfaces:  [model.InterfaceDecl{ name: 'I1', module_name: 'm_bad', methods: ['g'] }]
 	}
 	ms_nodes := ['c1', 'c2', 'c3', 'c4', 'c5', 'c6', 'c7', 'd1', 'd2', 'd3', 'm_bad', 'm_mid',
 		'm_stable', 'm_top']
@@ -375,11 +376,11 @@ fn test_ccd_fast_modularity_main_seq_and_dsm_conservation() {
 		'm_top':    ['d1']
 		'm_bad':    ['d1']
 	}
-	ms_g := SolutionGraph{
+	ms_g := model.SolutionGraph{
 		files: ms_files
 	}
 	ms_list, avg_d, eval_cnt, excl_cnt := compute_main_sequence_metrics(ms_g, ms_nodes, ms_adj)
-	mut ms_by_name := map[string]ModuleMainSeqMetric{}
+	mut ms_by_name := map[string]model.ModuleMainSeqMetric{}
 	for item in ms_list {
 		ms_by_name[item.module_name] = item
 	}

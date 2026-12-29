@@ -1,0 +1,143 @@
+// Authoritative 3-tier KV telemetry, CUDA device probes, and model-observer
+// hooks on scheduler.Scheduler (L4 facade with zero L3 model imports).
+module core
+
+import contracts
+import cuda
+
+// kv_tier_telemetry_snapshot returns authoritative 3-tier KV accounting + DiskTier encryption flag.
+pub fn (s &Scheduler) kv_tier_telemetry_snapshot() contracts.KvTierTelemetrySnapshot {
+	mut up := 0
+	mut tp := 0
+	mut rp := 0
+	mut dp := 0
+	mut evicted := u64(0)
+	mut ps := 0
+	mut kv_vram := u64(0)
+	mut db := u64(0)
+	mut disk_enc := false
+	if s.pt != unsafe { nil } {
+		tp = s.pt.pages.len
+		ps = s.pt.page_size
+		evicted = s.pt.evictions_to_ram
+		for p in s.pt.pages {
+			if p.state != .free_page {
+				up++
+			}
+		}
+		rp = s.pt.ram_pages.len
+		dp = s.pt.disk_prefix_pages_count()
+		bpt := s.pt.bytes_per_token(s.pt.vmm_num_kv_layers, s.pt.vmm_num_kv_heads, s.pt.vmm_head_dim)
+		if ps > 0 && bpt > 0.0 {
+			kv_vram = u64(f64(up) * f64(ps) * bpt)
+		}
+		if s.pt.disk_tier != unsafe { nil } {
+			st := s.pt.disk_tier.stats()
+			db = st.used_bytes
+			disk_enc = st.aead_enabled
+		}
+	}
+	radix_idx_bytes := if s.radix_tree.nodes.len > 0 {
+		u64(s.radix_tree.nodes.len) * u64(sizeof(s.radix_tree.nodes[0]))
+	} else {
+		u64(0)
+	}
+	return contracts.KvTierTelemetrySnapshot{
+		used_pages:        up
+		total_pages:       tp
+		ram_pages:         rp
+		disk_pages:        dp
+		disk_bytes:        db
+		kv_vram_bytes:     kv_vram
+		radix_index_bytes: radix_idx_bytes
+		evicted_pages:     evicted
+		page_size:         ps
+		disk_encrypted:    disk_enc
+	}
+}
+
+// gpu_sm_count returns the fail-soft CUDA device SM count (0 on non-CUDA builds or probe error).
+pub fn (s &Scheduler) gpu_sm_count() int {
+	_ = s
+	return cuda.device_multi_processor_count(0) or {
+		eprintln('[scheduler] WARN: gpu_sm_count probe failed: ${err}')
+		0
+	}
+}
+
+// gpu_mem_info_bytes returns fail-soft (free_bytes, total_bytes) CUDA VRAM info.
+pub fn (s &Scheduler) gpu_mem_info_bytes() (u64, u64) {
+	_ = s
+	free_b, total_b := cuda.mem_info_bytes() or { return u64(0), u64(0) }
+	return free_b, total_b
+}
+
+// mtp_desync_skips returns cumulative MTP speculative steps skipped due to KV length desync.
+pub fn (s &Scheduler) mtp_desync_skips() u64 {
+	return s.mtp_skipped_steps
+}
+
+// model_stage_breakdown builds a StageBreakdownDto from recorded StageProfiler stats.
+pub fn (s &Scheduler) model_stage_breakdown() contracts.StageBreakdownDto {
+	if !s.stage_prof.enabled {
+		return contracts.StageBreakdownDto{}
+	}
+	avg_ms := fn [s] (key string) f64 {
+		st := s.stage_prof.stages[key] or { return 0.0 }
+		if st.calls == 0 {
+			return 0.0
+		}
+		return (st.total_us / f64(st.calls)) / 1000.0
+	}
+	embed_ms := avg_ms('embed')
+	attn_ms := avg_ms('attn')
+	gdn_ms := avg_ms('gdn')
+	moe_ms := avg_ms('moe')
+	ple_ms := avg_ms('ple')
+	lm_head_ms := avg_ms('lm_head')
+	gr_mix_ms := avg_ms('gr_mix')
+	gdn_proj_ms := avg_ms('gdn_proj')
+	gdn_recur_ms := avg_ms('gdn_recur')
+	qsa_proj_ms := avg_ms('qsa_proj')
+	qsa_attn_ms := avg_ms('qsa_attn')
+	moe_route_ms := avg_ms('moe_route')
+	moe_experts_ms := avg_ms('moe_experts')
+	shared_expert_ms := avg_ms('shared_expert')
+	lm_head_sample_ms := if avg_ms('lm_head_sample') > 0.0 {
+		avg_ms('lm_head_sample')
+	} else {
+		lm_head_ms
+	}
+	total_ms := embed_ms + attn_ms + gdn_ms + moe_ms + ple_ms + lm_head_ms
+	return contracts.StageBreakdownDto{
+		enabled:           s.stage_prof.stages.len > 0
+		embed_ms:          embed_ms
+		attn_ms:           attn_ms
+		gdn_ms:            gdn_ms
+		moe_ms:            moe_ms
+		ple_ms:            ple_ms
+		lm_head_ms:        lm_head_ms
+		gr_mix_ms:         gr_mix_ms
+		gdn_proj_ms:       gdn_proj_ms
+		gdn_recur_ms:      gdn_recur_ms
+		qsa_proj_ms:       qsa_proj_ms
+		qsa_attn_ms:       qsa_attn_ms
+		moe_route_ms:      moe_route_ms
+		moe_experts_ms:    moe_experts_ms
+		shared_expert_ms:  shared_expert_ms
+		lm_head_sample_ms: lm_head_sample_ms
+		total_ms:          total_ms
+	}
+}
+
+// expert_heat_sampling_mode reports the active MoE expert-heat sampling mode truthfully.
+pub fn (s &Scheduler) expert_heat_sampling_mode() string {
+	_ = s
+	return 'unavailable'
+}
+
+// vision_cache_len returns cached vision encoder entry count (0 when no vision cache is wired).
+pub fn (s &Scheduler) vision_cache_len() int {
+	_ = s
+	return 0
+}

@@ -1,5 +1,6 @@
 module multimodal
 
+import contracts
 import crypto.sha256
 import cuda
 import dl
@@ -9,6 +10,7 @@ import math
 import net
 import net.ssl
 import strings
+import sys
 import time
 
 // ---- Hashing, URL Fetching, and Image Decoding ----
@@ -79,95 +81,9 @@ pub fn parse_content_sha256_ref(url string) ?string {
 }
 
 // Prefix-cache-stable oldest-image eviction (`leave_out`) descriptor and plan.
-pub struct ImageEvictionEntry {
-pub:
-	index      int
-	img_hash   u64
-	num_tokens int
-	pinned     bool
-}
+pub type ImageEvictionEntry = contracts.ImageEvictionEntry
 
-pub struct LeaveOutPlan {
-pub:
-	kept_indices    []int
-	evicted_indices []int
-	kept_tokens     int
-	evicted_tokens  int
-}
-
-// Deterministic `leave_out` eviction: drops oldest images first (unpinned before pinned)
-// until both `max_images` and `max_total_tokens` budgets are satisfied, preserving the
-// relative order of all kept newest images for prefix-cache stability.
-pub fn plan_leave_out_oldest_images(entries []ImageEvictionEntry, max_images int, max_total_tokens int) LeaveOutPlan {
-	if entries.len == 0 {
-		return LeaveOutPlan{}
-	}
-	mut kept := []bool{len: entries.len, init: true}
-	mut kept_count := entries.len
-	mut total_toks := 0
-	for e in entries {
-		if e.num_tokens > 0 {
-			total_toks += e.num_tokens
-		}
-	}
-	for {
-		over_imgs := max_images > 0 && kept_count > max_images
-		over_toks := max_total_tokens > 0 && total_toks > max_total_tokens
-		if !over_imgs && !over_toks {
-			break
-		}
-		if kept_count == 0 {
-			break
-		}
-		// Pick oldest unpinned kept entry; fall back to oldest pinned entry if all kept are pinned.
-		mut victim := -1
-		for i, e in entries {
-			if kept[i] && !e.pinned {
-				victim = i
-				break
-			}
-		}
-		if victim < 0 {
-			for i := 0; i < entries.len; i++ {
-				if kept[i] {
-					victim = i
-					break
-				}
-			}
-		}
-		if victim < 0 {
-			break
-		}
-		kept[victim] = false
-		kept_count--
-		if entries[victim].num_tokens > 0 {
-			total_toks -= entries[victim].num_tokens
-		}
-	}
-	mut kept_indices := []int{cap: kept_count}
-	mut evicted_indices := []int{cap: entries.len - kept_count}
-	mut kept_toks := 0
-	mut evicted_toks := 0
-	for i, e in entries {
-		if kept[i] {
-			kept_indices << e.index
-			if e.num_tokens > 0 {
-				kept_toks += e.num_tokens
-			}
-		} else {
-			evicted_indices << e.index
-			if e.num_tokens > 0 {
-				evicted_toks += e.num_tokens
-			}
-		}
-	}
-	return LeaveOutPlan{
-		kept_indices:    kept_indices
-		evicted_indices: evicted_indices
-		kept_tokens:     kept_toks
-		evicted_tokens:  evicted_toks
-	}
-}
+pub type LeaveOutPlan = contracts.LeaveOutPlan
 
 // Content-addressed synthetic high-bit-set token IDs (0x80000000 | ...) for prefix-cache reuse
 // across multi-turn image chats without colliding across different images or vocabulary IDs.
@@ -303,10 +219,7 @@ fn is_webp_magic(raw []u8) bool {
 		&& raw[8] == `W` && raw[9] == `E` && raw[10] == `B` && raw[11] == `P`
 }
 
-pub enum AlphaCompositeMode {
-	checkerboard_8x8
-	solid_white
-}
+pub type AlphaCompositeMode = contracts.AlphaCompositeMode
 
 pub fn composite_rgba_ptr_on_white(rgba &u8, num_pixels int) []u8 {
 	mut rgb := []u8{len: num_pixels * 3}
@@ -406,7 +319,7 @@ fn decode_webp_libwebp(mime string, raw []u8) !DecodedImage {
 	need := dw * dh * 3
 	mut rgb := []u8{len: need}
 	unsafe {
-		C.memcpy(rgb.data, ptr, need)
+		sys.c_memcpy(rgb.data, ptr, u64(need))
 	}
 	return DecodedImage{
 		mime:     if mime.len > 0 { mime } else { 'image/webp' }
@@ -800,25 +713,11 @@ pub fn sanitize_media_placeholders(s string) string {
 	return cur
 }
 
-// Visual attachments (images/video) are permitted only in `user` role messages.
-pub fn validate_media_role(role string) ! {
-	if role.trim_space().to_lower() != 'user' {
-		return error('visual attachments are only permitted in user role, got: ${role}')
-	}
-}
-
 pub const conservative_remote_image_charge_bytes = 256 * 1024
 pub const max_remote_image_url_len = 8192
 pub const max_tool_media_attachments = 16
 
-pub struct SyntheticMediaSplit {
-pub:
-	tool_text                string
-	user_attachment_role     string
-	attachment_urls          []string
-	attachment_bytes_charged int
-	synthetic_user_split     bool
-}
+pub type SyntheticMediaSplit = contracts.SyntheticMediaSplit
 
 // split_tool_media_to_synthetic_user isolates multimodal attachments arriving in
 // `role:"tool"` messages into a synthetic `role:"user"` turn while charging a
@@ -872,140 +771,6 @@ pub fn split_tool_media_to_synthetic_user(role string, text string, remote_urls 
 	}
 }
 
-fn is_private_or_reserved_ipv4(a u8, b u8, c u8, d u8) bool {
-	_ = d
-	// 0.0.0.0/8 ("this" network)
-	if a == 0 {
-		return true
-	}
-	// 10.0.0.0/8 (RFC1918)
-	if a == 10 {
-		return true
-	}
-	// CGNAT / RFC6598 shared address space
-	if a == 100 && b >= 64 && b <= 127 {
-		return true
-	}
-	// 127.0.0.0/8 (Loopback)
-	if a == 127 {
-		return true
-	}
-	// 169.254.0.0/16 (Link-local / cloud metadata)
-	if a == 169 && b == 254 {
-		return true
-	}
-	// 172.16.0.0/12 (RFC1918)
-	if a == 172 && b >= 16 && b <= 31 {
-		return true
-	}
-	// 192.0.0.0/24 (IETF protocol assignments) & 192.0.2.0/24 (TEST-NET-1)
-	if a == 192 && b == 0 && (c == 0 || c == 2) {
-		return true
-	}
-	// RFC1918 class-C private-network block
-	if a == 192 && b == 168 {
-		return true
-	}
-	// 198.18.0.0/15 (Benchmarking)
-	if a == 198 && (b == 18 || b == 19) {
-		return true
-	}
-	// 198.51.100.0/24 (TEST-NET-2) & 203.0.113.0/24 (TEST-NET-3)
-	if (a == 198 && b == 51 && c == 100) || (a == 203 && b == 0 && c == 113) {
-		return true
-	}
-	// 224.0.0.0/4 (Multicast) & 240.0.0.0/4 (Reserved / Broadcast)
-	if a >= 224 {
-		return true
-	}
-	return false
-}
-
-fn is_private_or_reserved_ipv6(bytes [16]u8) bool {
-	// Unspecified ::
-	mut all_zero := true
-	for i := 0; i < 16; i++ {
-		if bytes[i] != 0 {
-			all_zero = false
-			break
-		}
-	}
-	if all_zero {
-		return true
-	}
-	// Loopback ::1
-	mut first15_zero := true
-	for i := 0; i < 15; i++ {
-		if bytes[i] != 0 {
-			first15_zero = false
-			break
-		}
-	}
-	if first15_zero && bytes[15] == 1 {
-		return true
-	}
-	// IPv4-mapped IPv6 ::ffff:0:0/96
-	mut first10_zero := true
-	for i := 0; i < 10; i++ {
-		if bytes[i] != 0 {
-			first10_zero = false
-			break
-		}
-	}
-	if first10_zero && bytes[10] == 0xFF && bytes[11] == 0xFF {
-		return is_private_or_reserved_ipv4(bytes[12], bytes[13], bytes[14], bytes[15])
-	}
-	// IPv4-compatible IPv6 ::/96
-	if first10_zero && bytes[10] == 0 && bytes[11] == 0 {
-		return is_private_or_reserved_ipv4(bytes[12], bytes[13], bytes[14], bytes[15])
-	}
-	// NAT64 well-known prefix 64:ff9b::/96
-	if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B
-		&& bytes[4] == 0 && bytes[5] == 0 && bytes[6] == 0 && bytes[7] == 0
-		&& bytes[8] == 0 && bytes[9] == 0 && bytes[10] == 0 && bytes[11] == 0 {
-		return is_private_or_reserved_ipv4(bytes[12], bytes[13], bytes[14], bytes[15])
-	}
-	// ULA fc00::/7
-	if (bytes[0] & 0xFE) == 0xFC {
-		return true
-	}
-	// Link-local fe80::/10
-	if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 {
-		return true
-	}
-	// Deprecated site-local fec0::/10
-	if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0xC0 {
-		return true
-	}
-	// Multicast ff00::/8
-	if bytes[0] == 0xFF {
-		return true
-	}
-	return false
-}
-
-pub fn is_private_or_reserved_ip(ip_str string) bool {
-	mut s := ip_str.trim_space()
-	if s.starts_with('[') && s.ends_with(']') && s.len >= 2 {
-		s = s[1..s.len - 1]
-	}
-	if pct := s.index('%') {
-		s = s[..pct]
-	}
-	if s.len == 0 {
-		return true
-	}
-	mut v4 := [4]u8{}
-	if C.inet_pton(C.AF_INET, s.str, &v4[0]) == 1 {
-		return is_private_or_reserved_ipv4(v4[0], v4[1], v4[2], v4[3])
-	}
-	mut v6 := [16]u8{}
-	if C.inet_pton(C.AF_INET6, s.str, &v6[0]) == 1 {
-		return is_private_or_reserved_ipv6(v6)
-	}
-	return false
-}
-
 struct PinnedImageTarget {
 	scheme      string
 	host        string
@@ -1016,93 +781,8 @@ struct PinnedImageTarget {
 	is_v6       bool
 }
 
-fn parse_strict_image_port(p_str string) !int {
-	if p_str.len == 0 || p_str.len > 5 {
-		return error('invalid port in image URL')
-	}
-	mut p := 0
-	for ch in p_str.bytes() {
-		if ch < `0` || ch > `9` {
-			return error('invalid port in image URL')
-		}
-		p = p * 10 + int(ch - `0`)
-	}
-	if p <= 0 || p > 65535 {
-		return error('invalid port in image URL')
-	}
-	return p
-}
-
 fn has_unsafe_image_url_bytes(s string) bool {
 	return has_control_or_unsafe_url_bytes_swar(s)
-}
-
-fn is_obfuscated_image_ip_literal(host string) bool {
-	mut h := host.trim_space().to_lower()
-	if h.ends_with('.') && h.len > 1 {
-		h = h[..h.len - 1]
-	}
-	if h.len == 0 || h.contains(':') {
-		return false
-	}
-	parts := h.split('.')
-	if parts.len == 1 {
-		if h.starts_with('0x') {
-			mut all_hex := h.len > 2
-			for ch in h[2..].bytes() {
-				if !((ch >= `0` && ch <= `9`) || (ch >= `a` && ch <= `f`)) {
-					all_hex = false
-					break
-				}
-			}
-			return all_hex
-		}
-		mut all_digits := true
-		for ch in h.bytes() {
-			if ch < `0` || ch > `9` {
-				all_digits = false
-				break
-			}
-		}
-		return all_digits
-	}
-	mut all_numeric_parts := true
-	mut has_hex_or_octal := false
-	for part in parts {
-		if part.len == 0 {
-			return false
-		}
-		if part.starts_with('0x') && part.len > 2 {
-			mut ok_hex := true
-			for ch in part[2..].bytes() {
-				if !((ch >= `0` && ch <= `9`) || (ch >= `a` && ch <= `f`)) {
-					ok_hex = false
-					break
-				}
-			}
-			if ok_hex {
-				has_hex_or_octal = true
-				continue
-			}
-			all_numeric_parts = false
-			break
-		}
-		mut ok_dec := true
-		for ch in part.bytes() {
-			if ch < `0` || ch > `9` {
-				ok_dec = false
-				break
-			}
-		}
-		if !ok_dec {
-			all_numeric_parts = false
-			break
-		}
-		if part.len > 1 && part[0] == `0` {
-			has_hex_or_octal = true
-		}
-	}
-	return all_numeric_parts && (parts.len != 4 || has_hex_or_octal)
 }
 
 fn parse_pinned_image_target(raw_url string) !PinnedImageTarget {
@@ -1168,43 +848,21 @@ fn parse_pinned_image_target(raw_url string) !PinnedImageTarget {
 		return error('blocked SSRF private/reserved IP: ${host}')
 	}
 	// Resolve host via getaddrinfo ONCE and block if ANY resolved IP is private/reserved.
-	mut hints := C.addrinfo{
-		ai_family:   C.AF_UNSPEC
-		ai_socktype: C.SOCK_STREAM
+	resolved := sys.resolve_host_ips(host) or {
+		return error('SSRF DNS resolution failed for host ${host}: ${err}')
 	}
-	mut res := &C.addrinfo(unsafe { nil })
-	rc := C.getaddrinfo(host.str, unsafe { nil }, &hints, &res)
-	if rc != 0 || res == unsafe { nil } {
-		return error('SSRF DNS resolution failed for host ${host} (rc=${rc})')
-	}
-	defer {
-		C.freeaddrinfo(res)
-	}
-	mut cur := res
 	mut pinned_ip := ''
 	mut pinned_v6 := false
-	mut resolved_count := 0
-	for cur != unsafe { nil } {
-		if cur.ai_family == C.AF_INET || cur.ai_family == C.AF_INET6 {
-			mut ip_buf := [64]u8{}
-			gni_rc := C.getnameinfo(cur.ai_addr, cur.ai_addrlen, unsafe { &char(&ip_buf[0]) },
-				u32(ip_buf.len), unsafe { nil }, 0, C.NI_NUMERICHOST)
-			if gni_rc != 0 {
-				return error('SSRF failed to format resolved IP for host ${host}')
-			}
-			ip_s := unsafe { cstring_to_vstring(&char(&ip_buf[0])) }
-			if is_private_or_reserved_ip(ip_s) {
-				return error('blocked SSRF image URL host ${host} resolved to private/reserved IP ${ip_s}')
-			}
-			if pinned_ip.len == 0 {
-				pinned_ip = ip_s
-				pinned_v6 = cur.ai_family == C.AF_INET6
-			}
-			resolved_count++
+	for addr in resolved {
+		if is_private_or_reserved_ip(addr.ip) {
+			return error('blocked SSRF image URL host ${host} resolved to private/reserved IP ${addr.ip}')
 		}
-		cur = cur.ai_next
+		if pinned_ip.len == 0 {
+			pinned_ip = addr.ip
+			pinned_v6 = addr.is_v6
+		}
 	}
-	if resolved_count == 0 || pinned_ip.len == 0 {
+	if pinned_ip.len == 0 {
 		return error('SSRF DNS resolution returned no IP addresses for host ${host}')
 	}
 	mut uri := if auth_end < rest.len { rest[auth_end..] } else { '/' }

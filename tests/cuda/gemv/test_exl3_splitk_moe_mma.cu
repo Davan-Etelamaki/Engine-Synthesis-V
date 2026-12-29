@@ -1,6 +1,8 @@
 // Scope: EXL3 split-K bit-exact determinism, MoE multi-row deadzone parity, and MMA-Z r1 graph parity.
 // Targets: es_gemv_exl3_had, es_moe_experts_exl3_mixed, es_gemv_exl3_had_dual graph capture.
 // Invariants: bit-exact DET20 split-K, deadzone parity, NaN poison guards, HBM roofline, and sabotage RED arm.
+#include "es_kernels/gemv.h"
+#include "es_kernels/moe.h"
 #include "exl3_ref.cuh"
 #include "test_common.cuh"
 #include <cublasLt.h>
@@ -574,16 +576,16 @@ void test_w28_mma_z_r1_parity_and_graph(int& fails) {
 
         auto run_ops = [&](cudaStream_t s) {
             ES_CHECK(es_gemv_exl3_had(
-                d_x, d_tr_a, d_suh_a, d_svh_a, d_wx, d_y_had, rows, k_dim, n_a, bpw, 0, s));
+                d_x, d_tr_a, d_suh_a, d_svh_a, d_wx, d_y_had, rows, k_dim, n_a, bpw, 0, reinterpret_cast<es_stream_t>(s)));
             ES_CHECK(es_gemv_exl3_had_dual(
                 d_x, d_tr_a, d_suh_a, d_svh_a, d_ya, n_a, bpw,
                 d_tr_b, d_suh_b, d_svh_b, d_yb, n_b, bpw,
-                rows, k_dim, 0, s));
+                rows, k_dim, 0, reinterpret_cast<es_stream_t>(s)));
             ES_CHECK(es_gemv_exl3_had_qkv_deinterleave(
                 d_x, d_tr_a, d_suh_a, d_svh_a, d_q, d_gate, q_n, bpw, head_dim,
                 d_tr_k, d_suh_b, d_svh_k, d_k, k_n, bpw,
                 d_tr_v, d_suh_c, d_svh_v, d_v, v_n, bpw,
-                rows, k_dim, 0, s));
+                rows, k_dim, 0, reinterpret_cast<es_stream_t>(s)));
         };
 
         auto check_all = [&](const char* phase) {

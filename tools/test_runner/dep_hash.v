@@ -726,14 +726,14 @@ fn (g &DepGraph) cuda_proof_header_hash(cu_rel string) (string, []string) {
 	for qi < queue.len {
 		cur := queue[qi]
 		qi++
-		if cur == 'kernels/include/es_kernels.h' {
+		if cur == 'kernels/include/es_kernels/types.h' {
 			continue
 		}
 		if meta := g.file_meta[cur] {
 			for inc in meta.includes {
 				resolved := g.resolve_include(cur, inc, inc_dirs)
 				if resolved.len > 0 && resolved !in direct_hdrs
-					&& resolved != 'kernels/include/es_kernels.h' {
+					&& resolved != 'kernels/include/es_kernels/types.h' {
 					direct_hdrs[resolved] = true
 					queue << resolved
 				}
@@ -881,42 +881,6 @@ fn compute_legacy_v1_test_key(mode string, is_bundle bool, v_bin string, compile
 		key_sb.write_string(local_cuda_sha)
 		key_sb.write_u8(`\n`)
 	}
-	key_sb.write_string(v1.hdr_and_stub_hash)
-	key_sb.write_u8(`\n`)
-	if closure_uses_cpu_kernels(queue) {
-		key_sb.write_string('kc:')
-		key_sb.write_string(v1.cpu_kernels_c_hash)
-		key_sb.write_u8(`\n`)
-	}
-	if web_admin_hash.len > 0 && 'src/server' in queue {
-		key_sb.write_string('web:')
-		key_sb.write_string(web_admin_hash)
-		key_sb.write_u8(`\n`)
-	}
-	for mf in files {
-		key_sb.write_string(mf)
-		key_sb.write_u8(`:`)
-		key_sb.write_string(file_hash[mf])
-		key_sb.write_u8(`\n`)
-	}
-	for p in queue {
-		if ph := pkg_hash[p] {
-			key_sb.write_string(p)
-			key_sb.write_u8(`:`)
-			key_sb.write_string(ph)
-			key_sb.write_u8(`\n`)
-		}
-	}
-	return sha256.sum(key_sb.str().bytes()).hex()
-}
-
-fn compute_legacy_v1_vcov_key(is_bundle bool, v_bin string, compiler_ver string, v1 LegacyV1Hashes, web_admin_hash string, files []string, file_hash map[string]string, queue []string, pkg_hash map[string]string) string {
-	mut key_sb := strings.new_builder(1024)
-	key_sb.write_string(if is_bundle { 'es_vcov_bundle_v1\n' } else { 'es_vcov_unit_v1\n' })
-	key_sb.write_string(v_bin)
-	key_sb.write_u8(`:`)
-	key_sb.write_string(compiler_ver)
-	key_sb.write_u8(`\n`)
 	key_sb.write_string(v1.hdr_and_stub_hash)
 	key_sb.write_u8(`\n`)
 	if closure_uses_cpu_kernels(queue) {

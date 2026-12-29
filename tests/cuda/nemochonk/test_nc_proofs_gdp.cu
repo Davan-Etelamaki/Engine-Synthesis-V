@@ -34,6 +34,7 @@
 // Roofline formula (device-probed memory bandwidth roof):
 //   min_bytes = state_rw + conv_state_rw + conv_w_r + io_rw (+ checkpoint_w for verify_dpos).
 
+#include "es_kernels/nemochonk.h"
 #include "nc_proof_common.cuh"
 
 namespace {
@@ -1242,17 +1243,17 @@ static void test_gdp_state_batch_ops() {
         cudaGraph_t gr_z = nullptr, gr_c = nullptr, gr_v = nullptr;
         cudaGraphExec_t ex_z = nullptr, ex_c = nullptr, ex_v = nullptr;
         CUDA_CHECK(cudaStreamBeginCapture(nb, cudaStreamCaptureModeGlobal));
-        ES_CHECK(es_nc_gdp_zero_slot(n_gdp, sid, q_bytes, k_bytes, v_bytes, ssm_bytes, d_dq, d_dk, d_dv, d_ds, nb));
+        ES_CHECK(es_nc_gdp_zero_slot(n_gdp, sid, q_bytes, k_bytes, v_bytes, ssm_bytes, d_dq, d_dk, d_dv, d_ds, reinterpret_cast<es_stream_t>(nb)));
         CUDA_CHECK(cudaStreamEndCapture(nb, &gr_z));
         CUDA_CHECK(cudaGraphInstantiate(&ex_z, gr_z, nullptr, nullptr, 0));
 
         CUDA_CHECK(cudaStreamBeginCapture(nb, cudaStreamCaptureModeGlobal));
-        ES_CHECK(es_nc_gdp_copy_slot(n_gdp, sid, q_bytes, k_bytes, v_bytes, ssm_bytes, d_dq, d_dk, d_dv, d_ds, d_sq, d_sk, d_sv, d_ss, nb));
+        ES_CHECK(es_nc_gdp_copy_slot(n_gdp, sid, q_bytes, k_bytes, v_bytes, ssm_bytes, d_dq, d_dk, d_dv, d_ds, d_sq, d_sk, d_sv, d_ss, reinterpret_cast<es_stream_t>(nb)));
         CUDA_CHECK(cudaStreamEndCapture(nb, &gr_c));
         CUDA_CHECK(cudaGraphInstantiate(&ex_c, gr_c, nullptr, nullptr, 0));
 
         CUDA_CHECK(cudaStreamBeginCapture(nb, cudaStreamCaptureModeGlobal));
-        ES_CHECK(es_nc_gdp_commit_verify_slot(n_gdp, sid, t_idx, q_bytes, k_bytes, v_bytes, ssm_bytes, d_dq, d_dk, d_dv, d_ds, d_vq, d_vk, d_vv, d_vs, nb));
+        ES_CHECK(es_nc_gdp_commit_verify_slot(n_gdp, sid, t_idx, q_bytes, k_bytes, v_bytes, ssm_bytes, d_dq, d_dk, d_dv, d_ds, d_vq, d_vk, d_vv, d_vs, reinterpret_cast<es_stream_t>(nb)));
         CUDA_CHECK(cudaStreamEndCapture(nb, &gr_v));
         CUDA_CHECK(cudaGraphInstantiate(&ex_v, gr_v, nullptr, nullptr, 0));
 

@@ -1,6 +1,8 @@
 // Scope: First-principles proofs for NVFP4/KVarN bounds, QSA/PHOTON/Re-RoPE laws, and Law 33 roofline.
 // Targets: es_nvfp4_*, es_qsa_*, es_photon_*, es_relaxkv_rerope_k_f16.
 // Invariants: E2M1 round-trip, KVarN MSE dominance, QSA ring wrap/eviction, NaN poison, roofline, sabotage.
+#include "es_kernels/kv_attn.h"
+#include "es_kernels/kv_cache.h"
 #include "test_common.cuh"
 #include <cuda_fp8.h>
 #include <algorithm>

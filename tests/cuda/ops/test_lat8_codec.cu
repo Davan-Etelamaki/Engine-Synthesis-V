@@ -4,7 +4,7 @@
 // Invariants: sizeof==18 (2.25 bpw), multi-block/multi-warp decode and dot parity vs
 //   CPU FP64 oracle, valid scaled lattice point check, NaN/Inf scale clamped to 0.0f
 //   on NaN-poisoned outputs, OOB canaries intact, real GPU re-run sabotage detected.
-#include "ops/ops_lat8_codec_internal.cuh"
+#include "ops/core/ops_lat8_codec_internal.cuh"
 #include "test_common.cuh"
 #include <cmath>
 #include <cstdint>

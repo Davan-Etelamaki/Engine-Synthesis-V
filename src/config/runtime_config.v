@@ -1,10 +1,8 @@
 module config
 
-import cuda
+import contracts
 import math
-import os
 import strconv
-import substrate
 import sync
 
 pub const default_contexts = 6
@@ -116,7 +114,7 @@ pub mut:
 	profile_stages                   bool
 	sloweave_target_itl_ms           int    = 150
 	disk_cache_mb                    int    = 51200
-	disk_tier_path                   string = os.join_path(private_cache_base_dir(), 'es_disk_tier')
+	disk_tier_path                   string = join_cache_leaf(private_cache_base_dir(), 'es_disk_tier')
 	weight_keeper_sock               string
 	disk_tier_limit_gb               int = 50
 	gs_mmap_path                     string
@@ -221,20 +219,15 @@ pub mut:
 @[heap]
 pub struct ConfigStore {
 mut:
-	mu  sync.RwMutex
-	cfg RuntimeConfig
-}
-
-fn env_prefill_fp4_disabled() bool {
-	s := os.getenv('EXL3_PREFILL_FP4').trim_space().to_lower()
-	return s in ['0', 'false', 'no', 'off']
+	mu                   sync.RwMutex
+	cfg                  RuntimeConfig
+	apply_hook           ?ConfigApplyHook
+	cidr_validator       ?CidrValidatorFn
+	prefill_fp4_disabled bool
 }
 
 pub fn new_config_store(initial RuntimeConfig) &ConfigStore {
 	mut cfg := initial
-	if env_prefill_fp4_disabled() {
-		cfg.prefill_nvfp4_enabled = false
-	}
 	if cfg.contexts <= 0 {
 		cfg.contexts = default_contexts
 	}
@@ -734,8 +727,11 @@ pub fn validate_startup_kv_codec(raw string) ! {
 }
 
 pub fn apply_prefill_profile(mut cfg RuntimeConfig, raw_profile string) ! {
+	apply_prefill_profile_fp4(mut cfg, raw_profile, true)!
+}
+
+fn apply_prefill_profile_fp4(mut cfg RuntimeConfig, raw_profile string, prefill_nvfp4 bool) ! {
 	p := raw_profile.trim_space().to_lower()
-	prefill_nvfp4 := !env_prefill_fp4_disabled()
 	match p {
 		'balanced', 'default' {
 			cfg.prefill_profile = 'balanced'
@@ -891,16 +887,6 @@ pub fn effective_sealkv_max_splits(cfg RuntimeConfig) i32 {
 	return i32(0)
 }
 
-fn sync_cuda_atomics(cfg &RuntimeConfig) {
-	cuda.set_prefill_nvfp4_enabled(if cfg.prefill_nvfp4_enabled { 1 } else { 0 })
-	cuda.set_moe_ballot_verify_enabled(if cfg.moe_ballot_verify_enabled { 1 } else { 0 })
-	cuda.set_nvfp4_4over6_enabled(if cfg.nvfp4_4over6_enabled { 1 } else { 0 })
-	cuda.set_moe_lda_enabled(if cfg.moe_lda_enabled { 1 } else { 0 })
-	cuda.set_pdl_enabled(if cfg.pdl_enabled { 1 } else { 0 })
-	cuda.set_sealkv_max_splits(effective_sealkv_max_splits(*cfg))
-	cuda.set_deterministic_mode(cfg.deterministic)
-}
-
 pub fn (mut s ConfigStore) set_knob(key string, val string) !u64 {
 	return s.update_knobs({
 		key: val
@@ -954,6 +940,8 @@ pub fn (mut s ConfigStore) reallocate_capacity(max_batch_size int, max_seq_len i
 	return next
 }
 
+// update_knobs validates and commits updates atomically; cidr_validator and apply_hook
+// execute while s.mu is held (non-reentrant: callbacks must not call ConfigStore methods).
 pub fn (mut s ConfigStore) update_knobs(updates map[string]string) !u64 {
 	s.mu.@lock()
 	defer {
@@ -964,16 +952,18 @@ pub fn (mut s ConfigStore) update_knobs(updates map[string]string) !u64 {
 	mut keys := updates.keys()
 	keys.sort()
 	for k in keys {
-		apply_knob_locked(mut next, k, updates[k])!
+		apply_knob_locked(mut next, k, updates[k], s.cidr_validator, s.prefill_fp4_disabled)!
 	}
 	validate_config(next)!
 	next.epoch = s.cfg.epoch + 1
 	s.cfg = next
-	sync_cuda_atomics(&next)
+	if hook := s.apply_hook {
+		hook(&next)
+	}
 	return s.cfg.epoch
 }
 
-fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
+fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string, cidr_validator ?CidrValidatorFn, prefill_fp4_disabled bool) ! {
 	match key {
 		'served_name' {
 			clean := val.trim_space()
@@ -1296,7 +1286,7 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 			cfg.drop_cache_on_exit = parse_bool(val, key)!
 		}
 		'prefill_profile' {
-			apply_prefill_profile(mut cfg, val)!
+			apply_prefill_profile_fp4(mut cfg, val, !prefill_fp4_disabled)!
 		}
 		'cluster_hosts' {
 			cfg.cluster_hosts = val.trim_space()
@@ -1306,9 +1296,16 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 		}
 		'allowed_cidrs' {
 			trimmed := val.trim_space()
-			substrate.parse_cidr_list(trimmed) or {
-				return error(tag_violation('invalid allowed_cidrs: ${err}', 'allowed_cidrs',
-					'parse', '{"type":"string"}'))
+			if vfn := cidr_validator {
+				vfn(trimmed) or {
+					return error(tag_violation('invalid allowed_cidrs: ${err}', 'allowed_cidrs',
+						'parse', '{"type":"string"}'))
+				}
+			} else {
+				contracts.validate_cidr_list_csv(trimmed) or {
+					return error(tag_violation('invalid allowed_cidrs: ${err}', 'allowed_cidrs',
+						'parse', '{"type":"string"}'))
+				}
 			}
 			cfg.allowed_cidrs = trimmed
 		}

@@ -7,6 +7,7 @@ module storage
 
 import math
 import os
+import sys
 
 fn test_coalesce_aligned_page_runs_and_validation() {
 	// Unsorted offsets with two contiguous runs: [4096..16384) (3 pages) and [32768..40960) (2 pages).
@@ -110,8 +111,8 @@ fn test_unlinked_kv_spill_store_roundtrip_floor_and_poison_rollback() {
 	assert restored[2] == layer2
 
 	// Inject a single-bit corruption in layer 1 on the unlinked fd (aligned write).
-	mut cor_buf := unsafe { nil }
-	assert C.posix_memalign(&cor_buf, 4096, handle.aligned_bytes) == 0
+	pm_rc, cor_buf := sys.posix_memalign(u64(4096), u64(handle.aligned_bytes))
+	assert pm_rc == 0 && cor_buf != unsafe { nil }
 	defer {
 		C.free(cor_buf)
 	}

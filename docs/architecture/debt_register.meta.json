@@ -1,0 +1,17 @@
+{
+  "baseline_id": "ESV-ARCH-DEBT-BASELINE-2026-12-28",
+  "snapshot_state": "PRE_COMMIT_DIRTY_TREE",
+  "commit_sha": "0c555c18f4af1b6fbc9a88b8a26b94b3e9561abfd51499e0c8a41e94be97b9b7",
+  "dirty_paths_count": 1522,
+  "generated_at_utc": "2026-12-28T20:33:18Z",
+  "tool_version": "audit-manual-v1 (V 0.5.3 c2dc79d; nvcc 13.5; clang 23.1.8)",
+  "rule_set_version": "1.0.0",
+  "repo_contract_version": "1.0.1",
+  "debt_register_path": "docs/architecture/debt_register.tsv",
+  "scanned_count": 182,
+  "row_count": 182,
+  "open_count": 113,
+  "closed_count": 69,
+  "entries_sha256": "3d44597a5f130f770bdb628eba49da2c86e15e5e262611092705634508d452ee",
+  "regeneration_note": "Regenerate cleanly on the first post-commit PHASE-0 run; GOV-BSL-01 tamper locking begins on that clean-commit snapshot."
+}

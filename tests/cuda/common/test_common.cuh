@@ -1,7 +1,7 @@
 #pragma once
 // Shared CUDA test harness: CUDA_CHECK/ES_CHECK macros, Xorshift32 RNG, dtype casts, and error helpers.
 
-#include "es_kernels.h"
+#include "es_kernels/types.h"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

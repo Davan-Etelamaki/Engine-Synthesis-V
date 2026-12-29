@@ -2,7 +2,7 @@
 // Targets: es_subspace_project_f32, es_swiglu_zshave_f32, es_residual_steer_add_f32, es_hist_topk_f32.
 // Invariants: FP64 CPU oracle parity, NaN poison + 256B OOB canaries, f(0)==0 zero-DC, tangential/cap bounds, exact top-k.
 #include "test_common.cuh"
-#include "es_kernels/es_gdn_ops_synth.h"
+#include "es_kernels/gdn.h"
 
 namespace {
 

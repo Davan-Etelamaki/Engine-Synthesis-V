@@ -3,6 +3,8 @@
 //   es_quant_ue8m0x2_fp8_branchless_f16, es_micro_dequant_f16, es_cuda_enforce_zero_stack_limit,
 //   es_moe_gpu_lru_cache_update, es_gdn_fused_gate_m1_f32, es_exp2_anchor_wy_f32.
 // Invariants: max_err bounds vs CPU ref, NaN handling, and zero-stack limit enforcement.
+#include "es_kernels/gemv.h"
+#include "es_kernels/moe.h"
 #include "test_common.cuh"
 #include <algorithm>
 #include <cmath>

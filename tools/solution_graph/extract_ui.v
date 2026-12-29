@@ -1,11 +1,12 @@
 module main
 
+import model
 import os
 
 // extract_ui_file extracts DOM IDs from HTML and JS handler/route/DOM edges from web/admin.{html,js}.
-pub fn extract_ui_file(abs_path string, rel_path string, file_sha string) FileGraph {
+pub fn extract_ui_file(abs_path string, rel_path string, file_sha string) model.FileGraph {
 	content := os.read_file(abs_path) or {
-		return FileGraph{
+		return model.FileGraph{
 			path:     rel_path
 			sha256:   file_sha
 			parse_ok: false
@@ -13,16 +14,16 @@ pub fn extract_ui_file(abs_path string, rel_path string, file_sha string) FileGr
 	}
 	file_id := 'file:${rel_path}'
 	mut nodes := [
-		GraphNode{
+		model.GraphNode{
 			id:          file_id
-			kind:        node_kind_file
+			kind:        model.node_kind_file
 			name:        rel_path
 			module_name: 'web'
 			file:        rel_path
 			line:        1
 		},
 	]
-	mut edges := []GraphEdge{}
+	mut edges := []model.GraphEdge{}
 	mut seen_nodes := map[string]bool{}
 	seen_nodes[file_id] = true
 	mut seen_edges := map[string]bool{}
@@ -43,23 +44,23 @@ pub fn extract_ui_file(abs_path string, rel_path string, file_sha string) FileGr
 					nid := 'dom:${dom_id}'
 					if nid !in seen_nodes {
 						seen_nodes[nid] = true
-						nodes << GraphNode{
+						nodes << model.GraphNode{
 							id:          nid
-							kind:        node_kind_ui_dom
+							kind:        model.node_kind_ui_dom
 							name:        dom_id
 							module_name: 'web'
 							file:        rel_path
 							line:        line_no
 						}
 					}
-					ek := '${file_id}|${edge_kind_contains}|${nid}'
+					ek := '${file_id}|${model.edge_kind_contains}|${nid}'
 					if ek !in seen_edges {
 						seen_edges[ek] = true
-						edges << GraphEdge{
+						edges << model.GraphEdge{
 							from:       file_id
 							to:         nid
-							kind:       edge_kind_contains
-							confidence: conf_extracted
+							kind:       model.edge_kind_contains
+							confidence: model.conf_extracted
 							file:       rel_path
 							line:       line_no
 						}
@@ -76,23 +77,23 @@ pub fn extract_ui_file(abs_path string, rel_path string, file_sha string) FileGr
 					cur_fn = hid
 					if hid !in seen_nodes {
 						seen_nodes[hid] = true
-						nodes << GraphNode{
+						nodes << model.GraphNode{
 							id:          hid
-							kind:        node_kind_ui_handler
+							kind:        model.node_kind_ui_handler
 							name:        after
 							module_name: 'web'
 							file:        rel_path
 							line:        line_no
 						}
 					}
-					ek := '${file_id}|${edge_kind_contains}|${hid}'
+					ek := '${file_id}|${model.edge_kind_contains}|${hid}'
 					if ek !in seen_edges {
 						seen_edges[ek] = true
-						edges << GraphEdge{
+						edges << model.GraphEdge{
 							from:       file_id
 							to:         hid
-							kind:       edge_kind_contains
-							confidence: conf_extracted
+							kind:       model.edge_kind_contains
+							confidence: model.conf_extracted
 							file:       rel_path
 							line:       line_no
 						}
@@ -117,14 +118,14 @@ pub fn extract_ui_file(abs_path string, rel_path string, file_sha string) FileGr
 					end := raw_line.index_after(q.ascii_str(), start) or { break }
 					dom_id := raw_line[start..end]
 					if dom_id.len > 0 && !dom_id.contains('\${') {
-						ek := '${cur_fn}|${edge_kind_reads_field}|dom:${dom_id}'
+						ek := '${cur_fn}|${model.edge_kind_reads_field}|dom:${dom_id}'
 						if ek !in seen_edges {
 							seen_edges[ek] = true
-							edges << GraphEdge{
+							edges << model.GraphEdge{
 								from:       cur_fn
 								to:         'dom:${dom_id}'
-								kind:       edge_kind_reads_field
-								confidence: conf_extracted
+								kind:       model.edge_kind_reads_field
+								confidence: model.conf_extracted
 								file:       rel_path
 								line:       line_no
 							}
@@ -144,14 +145,14 @@ pub fn extract_ui_file(abs_path string, rel_path string, file_sha string) FileGr
 						end := raw_line.index_after(q, start) or { break }
 						route := raw_line[start..end].all_before('?').all_before('\${')
 						if is_http_route_literal(route) {
-							ek := '${cur_fn}|${edge_kind_calls}|route:${route}'
+							ek := '${cur_fn}|${model.edge_kind_calls}|route:${route}'
 							if ek !in seen_edges {
 								seen_edges[ek] = true
-								edges << GraphEdge{
+								edges << model.GraphEdge{
 									from:       cur_fn
 									to:         'route:${route}'
-									kind:       edge_kind_calls
-									confidence: conf_extracted
+									kind:       model.edge_kind_calls
+									confidence: model.conf_extracted
 									file:       rel_path
 									line:       line_no
 								}
@@ -163,7 +164,7 @@ pub fn extract_ui_file(abs_path string, rel_path string, file_sha string) FileGr
 			}
 		}
 	}
-	return FileGraph{
+	return model.FileGraph{
 		path:        rel_path
 		sha256:      file_sha
 		module_name: 'web'

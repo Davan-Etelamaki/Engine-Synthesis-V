@@ -1,10 +1,7 @@
 module storage
 
 import os
-
-#include <fcntl.h>
-#include <string.h>
-#include <unistd.h>
+import sys
 
 pub fn (mut dt DiskTier) put_page(phash u64, data []u8) ! {
 	dt.put_page_impl(phash, data, []u32{})!
@@ -99,9 +96,9 @@ fn (mut dt DiskTier) put_page_impl(phash u64, data []u8, token_ids []u32) ! {
 			abuf, acap := dt.acquire_aligned_buf(aligned_len)
 			if abuf != unsafe { nil } {
 				unsafe {
-					C.memcpy(abuf, data.data, u64(data.len))
+					sys.c_memcpy(abuf, data.data, u64(data.len))
 					if aligned_len > data.len {
-						C.memset(voidptr(u64(abuf) + u64(data.len)), 0, u64(aligned_len - data.len))
+						sys.c_memset(voidptr(u64(abuf) + u64(data.len)), 0, u64(aligned_len - data.len))
 					}
 				}
 				aw := pwrite_all(fd, abuf, aligned_len, off)
@@ -115,22 +112,22 @@ fn (mut dt DiskTier) put_page_impl(phash u64, data []u8, token_ids []u32) ! {
 				fell_back_direct = true
 			}
 			if fell_back_direct {
-				bfd := C.open(&char(seg_path.str), C.O_RDWR | C.O_CREAT | disk_open_safe_flags,
+				bfd := sys.open_mode(seg_path, sys.o_rdwr | sys.o_creat | disk_open_safe_flags,
 					u32(0o600))
 				if bfd >= 0 {
 					written = pwrite_all(bfd, data.data, data.len, off)
 					if written == data.len {
 						advise_dontneed(bfd, i64(off), i64(data.len), 'disk_tier_seg_fallback')
 					}
-					if C.close(bfd) != 0 {
-						eprintln('[disk_tier] WARN: close failed on buffered segment fallback ${seg_path} (errno=${C.errno})')
+					if sys.close(bfd) != 0 {
+						eprintln('[disk_tier] WARN: close failed on buffered segment fallback ${seg_path} (errno=${sys.last_errno()})')
 					}
 				}
 			}
 		} else {
 			written = pwrite_all(fd, data.data, data.len, off)
 			if written == data.len {
-				C.posix_fadvise(fd, i64(off), i64(data.len), disk_fadv_dontneed)
+				sys.posix_fadvise(fd, i64(off), i64(data.len), disk_fadv_dontneed)
 			}
 		}
 	}
@@ -392,13 +389,13 @@ fn (mut dt DiskTier) read_fd_or_path(phash u64, existing_fd int, seg_path string
 		mut opened_tmp := false
 		if fd < 0 {
 			flags := if use_o_direct {
-				C.O_RDONLY | disk_open_safe_flags | disk_o_direct
+				sys.o_rdonly | disk_open_safe_flags | disk_o_direct
 			} else {
-				C.O_RDONLY | disk_open_safe_flags
+				sys.o_rdonly | disk_open_safe_flags
 			}
-			fd = C.open(&char(seg_path.str), flags, u32(0))
+			fd = sys.open(seg_path, flags)
 			if fd < 0 && use_o_direct {
-				fd = C.open(&char(seg_path.str), C.O_RDONLY | disk_open_safe_flags, u32(0))
+				fd = sys.open(seg_path, sys.o_rdonly | disk_open_safe_flags)
 			}
 			if fd < 0 {
 				return error('failed to open segment ${seg_path} for page ${phash}')
@@ -407,7 +404,7 @@ fn (mut dt DiskTier) read_fd_or_path(phash u64, existing_fd int, seg_path string
 		}
 		defer {
 			if opened_tmp {
-				C.close(fd)
+				sys.close(fd)
 			}
 		}
 		if use_rc {
@@ -431,17 +428,17 @@ fn (mut dt DiskTier) read_fd_or_path(phash u64, existing_fd int, seg_path string
 				if abuf != unsafe { nil } {
 					total = pread_all(fd, abuf, aligned_len, loc.offset)
 					if total >= loc.length {
-						unsafe { C.memcpy(buf.data, abuf, u64(loc.length)) }
+						unsafe { sys.c_memcpy(buf.data, abuf, u64(loc.length)) }
 					}
 					dt.release_aligned_buf(abuf, acap)
 				}
 				if total < loc.length {
 					// Fallback to buffered read if O_DIRECT read failed on alignment/FS.
-					bfd := C.open(&char(seg_path.str), C.O_RDONLY | disk_open_safe_flags, u32(0))
+					bfd := sys.open(seg_path, sys.o_rdonly | disk_open_safe_flags)
 					if bfd >= 0 {
 						total = pread_all(bfd, buf.data, loc.length, loc.offset)
-						if C.close(bfd) != 0 {
-							eprintln('[disk_tier] WARN: close failed on buffered read fallback ${seg_path} (errno=${C.errno})')
+						if sys.close(bfd) != 0 {
+							eprintln('[disk_tier] WARN: close failed on buffered read fallback ${seg_path} (errno=${sys.last_errno()})')
 						}
 					}
 				}
@@ -559,7 +556,7 @@ fn (mut dt DiskTier) cleanup_dead_segments_locked() {
 					if in_flight > 0 {
 						dt.deferred_close_fds[s.seg_id] = fd
 					} else {
-						C.close(fd)
+						sys.close(fd)
 					}
 				}
 				dt.seg_fds.delete(s.seg_id)
@@ -611,24 +608,26 @@ pub fn (mut dt DiskTier) flush_all() !int {
 	mut fsync_err := ''
 	for ds in dirty_segs {
 		if ds.fd >= 0 {
-			if C.fsync(ds.fd) != 0 {
-				fsync_err = 'fsync failed on DiskTier segment ${ds.path} (errno=${C.errno})'
+			if sys.fsync(ds.fd) != 0 {
+				fsync_err = 'fsync failed on DiskTier segment ${ds.path} (errno=${sys.last_errno()})'
 				break
 			}
 		} else if os.is_file(ds.path) {
-			fd := C.open(&char(ds.path.str), C.O_RDWR | disk_open_safe_flags, u32(0))
+			fd := sys.open(ds.path, sys.o_rdwr | disk_open_safe_flags)
 			if fd < 0 {
-				fsync_err = 'failed to open DiskTier segment for fsync ${ds.path} (errno=${C.errno})'
+				fsync_err = 'failed to open DiskTier segment for fsync ${ds.path} (errno=${sys.last_errno()})'
 				break
 			}
-			fs_rc := C.fsync(fd)
-			cl_rc := C.close(fd)
+			fs_rc := sys.fsync(fd)
+			fs_err := if fs_rc != 0 { sys.last_errno() } else { 0 }
+			cl_rc := sys.close(fd)
+			cl_err := if cl_rc != 0 { sys.last_errno() } else { 0 }
 			if fs_rc != 0 {
-				fsync_err = 'fsync failed on DiskTier segment ${ds.path} (errno=${C.errno})'
+				fsync_err = 'fsync failed on DiskTier segment ${ds.path} (errno=${fs_err})'
 				break
 			}
 			if cl_rc != 0 {
-				fsync_err = 'close failed on DiskTier segment ${ds.path} (errno=${C.errno})'
+				fsync_err = 'close failed on DiskTier segment ${ds.path} (errno=${cl_err})'
 				break
 			}
 		}
@@ -755,6 +754,7 @@ pub fn (dt &DiskTier) stats() DiskTierStats {
 		range_cache_invalidations: dt.range_cache_invalidations
 		range_cache_displacements: dt.range_cache_displacements
 		anchor_spills_drained:     dt.anchor_spills_drained
+		aead_enabled:              dt.aead.enabled
 	}
 }
 

@@ -2,6 +2,7 @@
 // conservative public API signature hasher for early-cutoff change detection.
 module main
 
+import model
 import crypto.sha256
 import strings
 
@@ -244,10 +245,10 @@ fn skip_c_trailing_quals(toks []CTok, start int) int {
 
 // parse_cpu_c_symbols_from_text parses top-level C/C++ function declarations and
 // definitions (including inside `extern "C" { ... }`), recording linkage qualifiers.
-pub fn parse_cpu_c_symbols_from_text(raw string, is_header bool, file string) []CpuCSymbolInfo {
+pub fn parse_cpu_c_symbols_from_text(raw string, is_header bool, file string) []model.CpuCSymbolInfo {
 	_ = is_header
 	toks := tokenize_c_source(raw)
-	mut out := []CpuCSymbolInfo{}
+	mut out := []model.CpuCSymbolInfo{}
 	mut scope_stack := []bool{} // true = extern "C" wrapper treated as file scope
 	mut brace_depth := 0
 	mut stmt_start := 0
@@ -357,7 +358,7 @@ pub fn parse_cpu_c_symbols_from_text(raw string, is_header bool, file string) []
 					after := skip_c_trailing_quals(toks, j)
 					if after < toks.len && (toks[after].kind == .l_brace || toks[after].kind == .semi) {
 						is_proto := toks[after].kind == .semi
-						out << CpuCSymbolInfo{
+						out << model.CpuCSymbolInfo{
 							name:      t.text
 							is_static: is_static
 							is_inline: is_inline
@@ -386,7 +387,7 @@ pub fn parse_cpu_c_symbols_from_text(raw string, is_header bool, file string) []
 
 // is_c_symbol_exported_for_ffi returns true if a parsed C/H symbol provides a
 // callable definition usable via V C.es_* FFI across translation units.
-fn is_c_symbol_exported_for_ffi(info CpuCSymbolInfo, is_header bool) bool {
+fn is_c_symbol_exported_for_ffi(info model.CpuCSymbolInfo, is_header bool) bool {
 	if info.is_proto {
 		return false
 	}
@@ -640,7 +641,7 @@ fn tokenize_v_for_api_sig(src string) ([]VApiTok, bool) {
 // source file for early-cutoff dependent invalidation. Conservatively returns impl_sha
 // whenever parse_ok is false, the file is non-V/test, uses C.* / comptime / __global /
 // asm / @[export:] / @[callconv:], or exhibits ambiguous/unbalanced syntax.
-pub fn compute_api_sig_sha256(rel_path string, raw_src string, impl_sha string, fg FileGraph) string {
+pub fn compute_api_sig_sha256(rel_path string, raw_src string, impl_sha string, fg model.FileGraph) string {
 	if !fg.parse_ok || impl_sha.len == 0 || !rel_path.ends_with('.v') || fg.is_test
 		|| fg.global_types.len > 0 || raw_src.len == 0 {
 		return impl_sha

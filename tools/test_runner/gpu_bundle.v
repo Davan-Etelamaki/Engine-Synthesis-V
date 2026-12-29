@@ -20,6 +20,7 @@ struct GpuBundleUnit {
 	imports              []string
 	import_syms          []string
 	import_path_by_alias map[string]string
+	import_alias_by_path map[string]string
 	local_decls          map[string]bool
 	c_decls              map[string]string
 	symbols              []string
@@ -174,6 +175,105 @@ fn extract_line_local_decls(trimmed string, mut decls map[string]bool) {
 	}
 }
 
+fn is_valid_import_ident(s string) bool {
+	if s.len == 0 || (s[0] >= `0` && s[0] <= `9`) {
+		return false
+	}
+	for i := 0; i < s.len; i++ {
+		if !is_ident_char(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+fn parse_simple_import_line(trimmed string) (bool, string, string, string) {
+	if !trimmed.starts_with('import ') || trimmed.contains('/*') || trimmed.contains('{') {
+		return false, '', '', ''
+	}
+	mut rest := trimmed[7..]
+	if cidx := rest.index('//') {
+		rest = rest[..cidx]
+	}
+	mut tokens := []string{}
+	for part in rest.replace('\t', ' ').split(' ') {
+		if part.len > 0 {
+			tokens << part
+		}
+	}
+	mut mod_path := ''
+	mut alias := ''
+	if tokens.len == 1 {
+		mod_path = tokens[0]
+	} else if tokens.len == 3 && tokens[1] == 'as' {
+		mod_path = tokens[0]
+		alias = tokens[2]
+	} else {
+		return false, '', '', ''
+	}
+	dot_parts := mod_path.split('.')
+	if dot_parts.len == 0 {
+		return false, '', '', ''
+	}
+	for seg in dot_parts {
+		if !is_valid_import_ident(seg) {
+			return false, '', '', ''
+		}
+	}
+	default_alias := dot_parts[dot_parts.len - 1]
+	if alias.len == 0 {
+		alias = default_alias
+	} else if !is_valid_import_ident(alias) {
+		return false, '', '', ''
+	}
+	norm_imp := if alias == default_alias {
+		'import ${mod_path}'
+	} else {
+		'import ${mod_path} as ${alias}'
+	}
+	return true, norm_imp, mod_path, alias
+}
+
+fn gpu_units_conflict(a &GpuBundleUnit, b &GpuBundleUnit) bool {
+	for sym in a.symbols {
+		if sym in b.symbols {
+			return true
+		}
+	}
+	for alias, path in a.import_path_by_alias {
+		if existing := b.import_path_by_alias[alias] {
+			if existing != path {
+				return true
+			}
+		}
+	}
+	for mod_path, alias in a.import_alias_by_path {
+		if existing := b.import_alias_by_path[mod_path] {
+			if existing != alias {
+				return true
+			}
+		}
+	}
+	for imp in a.import_syms {
+		if imp in b.local_decls {
+			return true
+		}
+	}
+	for imp in b.import_syms {
+		if imp in a.local_decls {
+			return true
+		}
+	}
+	for cname, decl in a.c_decls {
+		if existing := b.c_decls[cname] {
+			if existing != decl {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 fn parse_gpu_bundle_unit(repo string, rel string, excl_gpu bool, est_ms i64, want_body bool) !(GpuBundleUnit, string) {
 	abs_path := os.join_path(repo, rel)
 	content := os.read_file(abs_path)!
@@ -185,6 +285,7 @@ fn parse_gpu_bundle_unit(repo string, rel string, excl_gpu bool, est_ms i64, wan
 	mut imports := []string{}
 	mut import_syms := []string{}
 	mut import_path_by_alias := map[string]string{}
+	mut import_alias_by_path := map[string]string{}
 	mut local_decls := map[string]bool{}
 	mut c_decls := map[string]string{}
 	mut symbols := []string{}
@@ -233,24 +334,36 @@ fn parse_gpu_bundle_unit(repo string, rel string, excl_gpu bool, est_ms i64, wan
 				directives << trimmed
 				strip_line = true
 			} else if trimmed.starts_with('import ') {
-				if trimmed.contains(' as ') || trimmed.contains('{') {
+				ok_imp, norm_imp, mod_path, alias := parse_simple_import_line(trimmed)
+				if !ok_imp {
 					bundleable = false
 				} else {
-					imports << trimmed
-					mod_path := trimmed[7..].trim_space().split(' ')[0]
-					dot_parts := mod_path.split('.')
-					if dot_parts.len > 0 && dot_parts[dot_parts.len - 1].len > 0 {
-						alias := dot_parts[dot_parts.len - 1]
-						if existing := import_path_by_alias[alias] {
-							if existing != mod_path {
-								bundleable = false
-							}
-						} else {
-							import_path_by_alias[alias] = mod_path
+					mut imp_ok := true
+					if existing := import_path_by_alias[alias] {
+						if existing != mod_path {
+							imp_ok = false
 						}
-						import_syms << alias
+					} else {
+						import_path_by_alias[alias] = mod_path
 					}
-					strip_line = true
+					if existing_alias := import_alias_by_path[mod_path] {
+						if existing_alias != alias {
+							imp_ok = false
+						}
+					} else {
+						import_alias_by_path[mod_path] = alias
+					}
+					if !imp_ok {
+						bundleable = false
+					} else {
+						if norm_imp !in imports {
+							imports << norm_imp
+						}
+						if alias !in import_syms {
+							import_syms << alias
+						}
+						strip_line = true
+					}
 				}
 			} else if trimmed.starts_with('__global') {
 				bundleable = false
@@ -352,6 +465,7 @@ fn parse_gpu_bundle_unit(repo string, rel string, excl_gpu bool, est_ms i64, wan
 		imports:              imports
 		import_syms:          import_syms
 		import_path_by_alias: import_path_by_alias
+		import_alias_by_path: import_alias_by_path
 		local_decls:          local_decls
 		c_decls:              c_decls
 		symbols:              symbols
@@ -365,6 +479,7 @@ mut:
 	symbols              map[string]bool
 	import_syms          map[string]bool
 	import_path_by_alias map[string]string
+	import_alias_by_path map[string]string
 	local_decls          map[string]bool
 	c_decls              map[string]string
 	est_ms               i64
@@ -379,6 +494,13 @@ fn (s &ShardAccum) conflicts_with(u &GpuBundleUnit) bool {
 	for alias, path in u.import_path_by_alias {
 		if existing := s.import_path_by_alias[alias] {
 			if existing != path {
+				return true
+			}
+		}
+	}
+	for mod_path, alias in u.import_alias_by_path {
+		if existing := s.import_alias_by_path[mod_path] {
+			if existing != alias {
 				return true
 			}
 		}
@@ -413,6 +535,9 @@ fn (mut s ShardAccum) add(u GpuBundleUnit) {
 	}
 	for alias, path in u.import_path_by_alias {
 		s.import_path_by_alias[alias] = path
+	}
+	for mod_path, alias in u.import_alias_by_path {
+		s.import_alias_by_path[mod_path] = alias
 	}
 	for ld, _ in u.local_decls {
 		s.local_decls[ld] = true
@@ -479,7 +604,7 @@ fn plan_v_bundles(repo string, test_files []string, mode string, excl_map map[st
 	mut gkeys := groups.keys()
 	gkeys.sort()
 	for gk in gkeys {
-		mut units := groups[gk].clone()
+		units := groups[gk].clone()
 		if units.len <= 1 {
 			u := units[0]
 			specs << GpuBundleSpec{
@@ -497,40 +622,7 @@ fn plan_v_bundles(repo string, test_files []string, mode string, excl_map map[st
 		mut deg := []int{len: units.len}
 		for i := 0; i < units.len; i++ {
 			for j := i + 1; j < units.len; j++ {
-				mut c := false
-				for sym in units[i].symbols {
-					if sym in units[j].symbols {
-						c = true
-						break
-					}
-				}
-				if !c {
-					for alias, path in units[i].import_path_by_alias {
-						if existing := units[j].import_path_by_alias[alias] {
-							if existing != path {
-								c = true
-								break
-							}
-						}
-					}
-				}
-				if !c {
-					for imp in units[i].import_syms {
-						if imp in units[j].local_decls {
-							c = true
-							break
-						}
-					}
-				}
-				if !c {
-					for imp in units[j].import_syms {
-						if imp in units[i].local_decls {
-							c = true
-							break
-						}
-					}
-				}
-				if c {
+				if gpu_units_conflict(&units[i], &units[j]) {
 					deg[i]++
 					deg[j]++
 				}
@@ -560,13 +652,12 @@ fn plan_v_bundles(repo string, test_files []string, mode string, excl_map map[st
 		for idx in order {
 			sorted_units << units[idx]
 		}
-		units = sorted_units.clone()
 
-		excl := units[0].excl_gpu
+		excl := sorted_units[0].excl_gpu
 		mut target_shards := 1
 		if !min_shards && !excl {
 			divisor := if mode == 'cpu' { 18 } else { 11 }
-			target_shards = (units.len + divisor - 1) / divisor
+			target_shards = (sorted_units.len + divisor - 1) / divisor
 			if target_shards > 4 {
 				target_shards = 4
 			}
@@ -576,7 +667,7 @@ fn plan_v_bundles(repo string, test_files []string, mode string, excl_map map[st
 		}
 
 		mut shards := []ShardAccum{len: target_shards}
-		for u in units {
+		for u in sorted_units {
 			mut best_idx := -1
 			for si := 0; si < shards.len; si++ {
 				if shards[si].conflicts_with(&u) {
@@ -602,8 +693,8 @@ fn plan_v_bundles(repo string, test_files []string, mode string, excl_map map[st
 			}
 		}
 
-		pkg := units[0].pkg
-		mod_name := units[0].mod_name
+		pkg := sorted_units[0].pkg
+		mod_name := sorted_units[0].mod_name
 		tag := if mode == 'gpu' {
 			if excl { 'excl' } else { 'par' }
 		} else {

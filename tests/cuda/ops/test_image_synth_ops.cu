@@ -4,7 +4,7 @@
 // Invariants: Proven-landed NaN/0xA5 output poison, intact 256B head/tail OOB canaries,
 // FP64 CPU oracle parity (max_abs <= 1e-4 f32, <= 1 LSB u8), NaN input resilience, invalid-arg fail-closed.
 #include "test_common.cuh"
-#include "es_kernels.h"
+#include "es_kernels/image_synth_ops.h"
 
 namespace {
 

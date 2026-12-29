@@ -1,6 +1,8 @@
 // Scope: EXL3 decode/argmax, INT8/NVFP4 prefill (incl. cuBLASLt NVFP4), MoE NVFP4, and LM-head screen.
 // Targets: es_gemv_exl3_{had,argmax_f16}, es_draft_lm_head_32k_argmax_v2, es_lm_head_screen_argmax_f16*.
 // Invariants: max_abs/rel_l2 vs FP32 reference, NaN poison guards, HBM roofline, and sabotage RED arm.
+#include "es_kernels/gemv.h"
+#include "es_kernels/moe.h"
 #include "exl3_ref.cuh"
 #include "test_common.cuh"
 #include <cublasLt.h>
@@ -987,7 +989,7 @@ void run_draft_lm_head_32k_case(
     CUDA_CHECK(cudaStreamBeginCapture(gstream2, cudaStreamCaptureModeGlobal));
     ES_CHECK(es_draft_lm_head_32k_argmax_v2(
         d_x, d_draft_w, d_draft_scales, d_draft_ids, draft_vocab_n,
-        d_tr, d_suh, d_svh, d_supp_blks, d_num_blks, k_dim, n_dim, bpw, 0, d_tok_got, gstream2));
+        d_tr, d_suh, d_svh, d_supp_blks, d_num_blks, k_dim, n_dim, bpw, 0, d_tok_got, reinterpret_cast<es_stream_t>(gstream2)));
     CUDA_CHECK(cudaStreamEndCapture(gstream2, &graph2));
     CUDA_CHECK(cudaGraphInstantiate(&exec2, graph2, nullptr, nullptr, 0));
     int32_t h_blks[4] = { (draft_vocab_n >> 7), (draft_vocab_n >> 7) + 1, (oob_tok >> 7), (n_dim >> 7) - 1 };
@@ -1140,7 +1142,7 @@ void run_lm_head_screen_4bit_case(
     cudaGraphExec_t exec = nullptr;
     CUDA_CHECK(cudaStreamBeginCapture(gstream, cudaStreamCaptureModeGlobal));
     ES_CHECK(es_lm_head_screen_argmax_f16(
-        d_x, d_hi_nib, d_scr_scales, d_tr, d_suh, d_svh, k_dim, n_dim, bpw, 0, d_tok_got, gstream));
+        d_x, d_hi_nib, d_scr_scales, d_tr, d_suh, d_svh, k_dim, n_dim, bpw, 0, d_tok_got, reinterpret_cast<es_stream_t>(gstream)));
     CUDA_CHECK(cudaStreamEndCapture(gstream, &graph));
     CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
     CUDA_CHECK(cudaGraphLaunch(exec, gstream));
@@ -1209,7 +1211,7 @@ void run_lm_head_screen_4bit_case(
         CUDA_CHECK(cudaStreamCreate(&mstream));
         CUDA_CHECK(cudaStreamBeginCapture(mstream, cudaStreamCaptureModeGlobal));
         ES_CHECK(es_lm_head_screen_argmax_f16_rows(
-            d_xm, d_hi_nib, d_scr_scales, d_tr, d_suh, d_svh, mr, k_dim, n_dim, bpw, 0, d_toks_got, mstream));
+            d_xm, d_hi_nib, d_scr_scales, d_tr, d_suh, d_svh, mr, k_dim, n_dim, bpw, 0, d_toks_got, reinterpret_cast<es_stream_t>(mstream)));
         CUDA_CHECK(cudaStreamEndCapture(mstream, &mgraph));
         CUDA_CHECK(cudaGraphInstantiate(&mexec, mgraph, nullptr, nullptr, 0));
         CUDA_CHECK(cudaMemsetAsync(d_toks_got, 0xFF, (size_t)mr * sizeof(int32_t), mstream));

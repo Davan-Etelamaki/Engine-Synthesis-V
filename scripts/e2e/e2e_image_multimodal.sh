@@ -305,11 +305,12 @@ check_metrics() {
 	pass "GET /metrics (es_wiring_alarms_total=0, es_faulted_jobs_total=0)"
 }
 
-# 3. GET /admin and GET /admin/app.js
+# 3. GET /admin, GET /admin/app.js, and modular JS asset
 check_admin_ui() {
 	local html="${TMP_DIR}/admin.html"
 	local js="${TMP_DIR}/admin.js"
-	local code_html code_js
+	local mod_js="${TMP_DIR}/payload-history.js"
+	local code_html code_js code_mod
 	code_html="$(http_req GET "${BASE_URL}/admin" "$html")"
 	if [[ "$code_html" != "200" ]]; then
 		fail "GET /admin expected HTTP 200, got ${code_html}"
@@ -322,10 +323,19 @@ check_admin_ui() {
 	code_js="$(http_req GET "${BASE_URL}/admin/app.js" "$js")"
 	if [[ "$code_js" != "200" ]]; then
 		fail "GET /admin/app.js expected HTTP 200, got ${code_js}"
-	elif grep -q 'imgStudioLoadCatalogs' "$js" && grep -q 'img_canvas' "$js"; then
-		pass "GET /admin/app.js (Image Studio catalog and sketch canvas handlers present)"
+	elif grep -q "import '/admin/assets/js/core/boot.js';" "$js"; then
+		pass "GET /admin/app.js (ES-module compatibility shim present)"
 	else
-		fail "GET /admin/app.js missing imgStudioLoadCatalogs / img_canvas markers"
+		fail "GET /admin/app.js missing boot.js module shim import"
+	fi
+
+	code_mod="$(http_req GET "${BASE_URL}/admin/assets/js/studio/core/payload-history.js" "$mod_js")"
+	if [[ "$code_mod" != "200" ]]; then
+		fail "GET /admin/assets/js/studio/core/payload-history.js expected HTTP 200, got ${code_mod}"
+	elif grep -q 'imgStudioLoadCatalogs' "$mod_js"; then
+		pass "GET /admin/assets/js/studio/core/payload-history.js (imgStudioLoadCatalogs present)"
+	else
+		fail "GET /admin/assets/js/studio/core/payload-history.js missing imgStudioLoadCatalogs"
 	fi
 }
 

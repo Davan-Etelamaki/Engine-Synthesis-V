@@ -10,7 +10,7 @@
 // Targets: sm_87, sm_89, sm_120 (pure FP32 + cuBLAS + standard CUDA math/shuffles).
 
 #include "es_kernels/eg2.h"
-#include "gemv/gemv_common.cuh"
+#include "gemv/dense_nvfp4/gemv_common.cuh"
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -443,7 +443,7 @@ int es_eg2_geglu_tanh_f32(
     float* out,
     int n,
     es_stream_t stream_raw) {
-    cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_raw);
     if (n <= 0) return (int)cudaErrorInvalidValue;
     if (!gate || !up || !out) return (int)cudaErrorInvalidValue;
     const int threads = 256;
@@ -465,7 +465,7 @@ int es_eg2_attn_bidir_f32(
     int window_size,
     float scale,
     es_stream_t stream_raw) {
-    cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_raw);
     if (seq_len <= 0 || n_heads <= 0 || head_dim <= 0) return (int)cudaErrorInvalidValue;
     if (!Q || !K || !V || !O || n_kv_heads <= 0 || n_heads < n_kv_heads ||
         (n_heads % n_kv_heads) != 0 || head_dim > 1024) {
@@ -491,7 +491,7 @@ int es_eg2_mean_pool_l2_f32(
     int hidden_dim,
     int out_dim,
     es_stream_t stream_raw) {
-    cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_raw);
     if (seq_len <= 0 || hidden_dim <= 0 || out_dim <= 0) return (int)cudaErrorInvalidValue;
     if (!hidden || !out) return (int)cudaErrorInvalidValue;
     const int threads = 256;
@@ -546,7 +546,7 @@ int es_eg2_gemm_f32(
     int in_dim,
     int out_dim,
     es_stream_t stream_raw) {
-    cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_raw);
     if (rows <= 0 || in_dim <= 0 || out_dim <= 0) return (int)cudaErrorInvalidValue;
     if (!x || !w || !y) return (int)cudaErrorInvalidValue;
 
@@ -594,7 +594,7 @@ int es_eg2_rmsnorm_f32(
     int dim,
     float eps,
     es_stream_t stream_raw) {
-    cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_raw);
     if (rows <= 0 || dim <= 0) return (int)cudaErrorInvalidValue;
     if (!x || !out) return (int)cudaErrorInvalidValue;
     eg2_rmsnorm_f32_kernel<<<(unsigned int)rows, 256, 0, stream>>>(x, w, out, rows, dim, eps);
@@ -610,7 +610,7 @@ int es_eg2_rmsnorm_res_scale_f32(
     float eps,
     float layer_scale,
     es_stream_t stream_raw) {
-    cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_raw);
     if (rows <= 0 || dim <= 0) return (int)cudaErrorInvalidValue;
     if (!x || !residual) return (int)cudaErrorInvalidValue;
     eg2_rmsnorm_res_scale_f32_kernel<<<(unsigned int)rows, 256, 0, stream>>>(
@@ -625,7 +625,7 @@ int es_eg2_rope_f32(
     int head_dim,
     float theta,
     es_stream_t stream_raw) {
-    cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_raw);
     if (seq_len <= 0 || n_heads <= 0 || head_dim <= 1) return (int)cudaErrorInvalidValue;
     if (!vec) return (int)cudaErrorInvalidValue;
     if (n_heads > 65535) return (int)cudaErrorInvalidValue;
@@ -787,7 +787,7 @@ extern "C" int es_eg2_dequant_exl3_had_f32(
     int32_t cb,
     es_stream_t stream_raw)
 {
-    cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_raw);
     if (!trellis || !w_out_f32) return (int)cudaErrorInvalidValue;
     if (k_dim <= 0 || n_dim <= 0 || (k_dim & 127) != 0 || (n_dim & 127) != 0) {
         return (int)cudaErrorInvalidValue;

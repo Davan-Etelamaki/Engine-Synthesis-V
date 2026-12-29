@@ -2,6 +2,8 @@
 // Targets: es_attn_{log2_cond_rescale,splitd_m4n2}_f16, es_kv_cauchy_schwarz_{build_err,cert_topk}_f16,
 //   es_longrope_freq_switch_guard_f16, es_gdn_euler_tree_{conv1d,wy_verify}_f32, es_gdn_decay_halflife_telemetry_f32.
 // Invariants: max_abs/max_err/rel_l2 vs FP32 reference across attention, certification, and tree recurrence paths.
+#include "es_kernels/gdn.h"
+#include "es_kernels/kv_attn.h"
 #include "test_common.cuh"
 
 #include <algorithm>

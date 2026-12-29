@@ -1,6 +1,9 @@
 // Scope: Common cast/mapped/L2-persist helpers, EmbeddingGemma2, and fused RMSNorm/RoPE CUDA proofs.
 // Targets: es_cast_*, es_host_mapped_*, es_l2_persist_*, es_eg2_*, es_rmsnorm_*, es_rope_*.
 // Invariants: max_abs/rel_l2 vs CPU ref, Law 33 NaN poison + OOB canary + sabotage, CUDA-event roofline.
+#include "es_kernels/common.h"
+#include "es_kernels/eg2.h"
+#include "es_kernels/ops.h"
 #include "common/es_stack_limit.cuh"
 #include "test_common.cuh"
 #include "exl3_ref.cuh"
@@ -262,16 +265,16 @@ void run_common_l2_persist_test(int& fails) {
     CUDA_CHECK(cudaDeviceGetAttribute(&max_window, cudaDevAttrMaxAccessPolicyWindowSize, dev));
 
     // Invalid arg checks
-    bool inv_ok = (es_set_l2_persist_window(nullptr, kSmallBytes, 1.0f, stream) == ES_ERR_INVALID_ARG) &&
-                  (es_set_l2_persist_window(d_buf, 0, 1.0f, stream) == ES_ERR_INVALID_ARG) &&
-                  (es_set_l2_persist_window(d_buf, kSmallBytes, -0.1f, stream) == ES_ERR_INVALID_ARG) &&
-                  (es_set_l2_persist_window(d_buf, kSmallBytes, 1.5f, stream) == ES_ERR_INVALID_ARG);
+    bool inv_ok = (es_set_l2_persist_window(nullptr, kSmallBytes, 1.0f, reinterpret_cast<es_stream_t>(stream)) == ES_ERR_INVALID_ARG) &&
+                  (es_set_l2_persist_window(d_buf, 0, 1.0f, reinterpret_cast<es_stream_t>(stream)) == ES_ERR_INVALID_ARG) &&
+                  (es_set_l2_persist_window(d_buf, kSmallBytes, -0.1f, reinterpret_cast<es_stream_t>(stream)) == ES_ERR_INVALID_ARG) &&
+                  (es_set_l2_persist_window(d_buf, kSmallBytes, 1.5f, reinterpret_cast<es_stream_t>(stream)) == ES_ERR_INVALID_ARG);
 
     // Ensure clean state first
-    ES_CHECK(es_reset_l2_persist_window(stream));
+    ES_CHECK(es_reset_l2_persist_window(reinterpret_cast<es_stream_t>(stream)));
 
     // 1. Oversize 64 MiB window: must return ES_OK and NOT set a carveout (num_bytes == 0)
-    es_status_t st_over = es_set_l2_persist_window(d_buf, kOversizeBytes, 1.0f, stream);
+    es_status_t st_over = es_set_l2_persist_window(d_buf, kOversizeBytes, 1.0f, reinterpret_cast<es_stream_t>(stream));
     cudaStreamAttrValue attr_over = {};
     CUDA_CHECK(cudaStreamGetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr_over));
     bool over_ok = (st_over == ES_OK) && (attr_over.accessPolicyWindow.num_bytes == 0);
@@ -279,11 +282,11 @@ void run_common_l2_persist_test(int& fails) {
                 (float)attr_over.accessPolicyWindow.num_bytes, 0.0f, 0.0f, 0.0, 0.0, fails);
 
     // 2. Fit 1 MiB window: succeeds, sets window when device supports persisting L2, resets cleanly
-    es_status_t st_fit = es_set_l2_persist_window(d_buf, kSmallBytes, 1.0f, stream);
+    es_status_t st_fit = es_set_l2_persist_window(d_buf, kSmallBytes, 1.0f, reinterpret_cast<es_stream_t>(stream));
     cudaStreamAttrValue attr_fit = {};
     CUDA_CHECK(cudaStreamGetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr_fit));
 
-    es_status_t st_rst = es_reset_l2_persist_window(stream);
+    es_status_t st_rst = es_reset_l2_persist_window(reinterpret_cast<es_stream_t>(stream));
     cudaStreamAttrValue attr_rst = {};
     CUDA_CHECK(cudaStreamGetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr_rst));
 

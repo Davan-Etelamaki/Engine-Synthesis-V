@@ -411,3 +411,4 @@ static void test_dsa_indexer_topk_nan_ties_and_393k() {
                         "multi-CTA 11/11/10-bit radix select + 1-CTA bitonic sort", note);
     }
 }
+#include "es_kernels/nemochonk.h"

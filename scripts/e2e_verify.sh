@@ -111,7 +111,7 @@ write_e2e_receipt() {
 	if [[ -n "${tree_hash_override}" ]]; then
 		tree_hash="${tree_hash_override}"
 	else
-		hash_script="${E2E_SCRIPT_DIR}/gates/review_receipt_gate.sh"
+		hash_script="${E2E_SCRIPT_DIR}/gates/release_integrity/review_receipt_gate.sh"
 		if [[ ! -f "${hash_script}" ]]; then
 			echo "[e2e_verify] FAIL: missing ${hash_script}; cannot emit hash-bound e2e receipt" >&2
 			return 1

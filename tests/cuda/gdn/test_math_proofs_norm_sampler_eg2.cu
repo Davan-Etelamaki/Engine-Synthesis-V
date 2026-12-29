@@ -1,6 +1,9 @@
 // Scope: First-principles math proofs for RoPE, RMSNorm, SwiGLU/residual laws, sampler invariants, and EG2 GEMV.
 // Targets: es_rope_*, es_rmsnorm_*, es_swiglu_f16, es_apply_{logit_bias,token_bitmask}_f32, es_eg2_*, es_gemv_exl3_had.
 // Invariants: rotational equivariance, norm homogeneity, SwiGLU scaling, sampler monotonicity, Law 33, sabotage, roofline.
+#include "es_kernels/eg2.h"
+#include "es_kernels/gemv.h"
+#include "es_kernels/ops.h"
 #include "test_common.cuh"
 #include "exl3_ref.cuh"
 #include <algorithm>

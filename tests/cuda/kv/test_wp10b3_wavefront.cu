@@ -47,14 +47,14 @@ int main() {
     CUDA_CHECK(cudaMemcpyAsync(d_mask, h_poison.data(), h_poison.size(), cudaMemcpyHostToDevice, stream));
 
     bool inv_ok =
-        (es_kv_wavefront_mask_f32(d_seed, d_keys, d_mask + kCanBytes, kBlocks, kDim, 1.5f, stream) == ES_ERR_INVALID_ARG) &&
-        (es_kv_wavefront_mask_f32(d_seed, d_keys, d_mask + kCanBytes, kBlocks, kDim, NAN, stream) == ES_ERR_INVALID_ARG);
+        (es_kv_wavefront_mask_f32(d_seed, d_keys, d_mask + kCanBytes, kBlocks, kDim, 1.5f, reinterpret_cast<es_stream_t>(stream)) == ES_ERR_INVALID_ARG) &&
+        (es_kv_wavefront_mask_f32(d_seed, d_keys, d_mask + kCanBytes, kBlocks, kDim, NAN, reinterpret_cast<es_stream_t>(stream)) == ES_ERR_INVALID_ARG);
 
     cudaEvent_t e0 = nullptr, e1 = nullptr;
     CUDA_CHECK(cudaEventCreate(&e0));
     CUDA_CHECK(cudaEventCreate(&e1));
     CUDA_CHECK(cudaEventRecord(e0, stream));
-    ES_CHECK(es_kv_wavefront_mask_f32(d_seed, d_keys, d_mask + kCanBytes, kBlocks, kDim, kTau, stream));
+    ES_CHECK(es_kv_wavefront_mask_f32(d_seed, d_keys, d_mask + kCanBytes, kBlocks, kDim, kTau, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaEventRecord(e1, stream));
 
     std::vector<uint8_t> h_out(h_poison.size());
@@ -73,7 +73,7 @@ int main() {
     }
 
     // Real GPU sabotage: lower coh_tau to 0.45 -> block 2 (sim=0.50) must flip 0 -> 1.
-    ES_CHECK(es_kv_wavefront_mask_f32(d_seed, d_keys, d_mask + kCanBytes, kBlocks, kDim, 0.45f, stream));
+    ES_CHECK(es_kv_wavefront_mask_f32(d_seed, d_keys, d_mask + kCanBytes, kBlocks, kDim, 0.45f, reinterpret_cast<es_stream_t>(stream)));
     std::vector<uint8_t> h_sab(h_poison.size());
     CUDA_CHECK(cudaMemcpyAsync(h_sab.data(), d_mask, h_sab.size(), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));

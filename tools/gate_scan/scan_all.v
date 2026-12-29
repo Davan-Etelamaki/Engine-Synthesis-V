@@ -3,6 +3,7 @@
 // for dead baseline entries and stale inline ignore directives.
 module main
 
+import corpus
 import os
 import time
 
@@ -359,7 +360,7 @@ fn collect_struct_fields_from_stripped(stripped []u8, mut out map[string]bool) {
 				if tok.len >= 2 && is_ident_start(tok[0][0]) {
 					mut ok := true
 					for ch in tok[0].bytes() {
-						if !is_ident_char(ch) {
+						if !corpus.is_ident_char(ch) {
 							ok = false
 							break
 						}
@@ -422,11 +423,29 @@ fn collect_inline_ignore_refs(rel string, content string, mut out []InlineIgnore
 	}
 }
 
-// detect_unused_ignores flags dead baseline entries and stale inline ignore
+// detect_unused_ignores_with_ns flags dead baseline entries and stale inline ignore
 // directives without silently modifying or deleting any baseline file.
-fn detect_unused_ignores(entries []BaselineEntry, inline_refs []InlineIgnoreRef, active_findings []ScanFinding, struct_fields map[string]bool, file_idents map[string]map[string]bool) []UnusedIgnoreEntry {
+fn detect_unused_ignores_with_ns(entries []BaselineEntry, inline_refs []InlineIgnoreRef, active_findings []ScanFinding, struct_fields map[string]bool, file_idents map[string]map[string]bool, ns_files map[string]int, ns_loc map[string]int, has_ns bool) []UnusedIgnoreEntry {
 	mut out := []UnusedIgnoreEntry{}
 	for e in entries {
+		// Validate namespace_size.baseline rows consistently with check_no_monoliths.sh / run_namespace_size.
+		if has_ns && e.source.ends_with('namespace_size.baseline') {
+			cols := e.raw.split('\t')
+			if cols.len == 8 && cols[7] == ns_tool_version {
+				ns_dir := cols[0]
+				lf := ns_files[ns_dir] or { 0 }
+				ll := ns_loc[ns_dir] or { 0 }
+				if lf <= ns_max_files && ll <= ns_max_loc {
+					out << UnusedIgnoreEntry{
+						source: e.source
+						line:   e.line
+						entry:  e.raw
+						reason: 'namespace ${ns_dir} (${lf} files, ${ll} LOC) is within ceiling ${ns_max_files}/${ns_max_loc}'
+					}
+				}
+				continue
+			}
+		}
 		// External anti-facade CHECK 11 / CHECK 12 baselines validate target existence in src/.
 		if e.rule == 'CHECK 11' {
 			if e.target !in struct_fields {
@@ -509,7 +528,7 @@ fn discover_baseline_files(clean_root string, explicit []string) []string {
 	}
 	scripts_dir := '${clean_root}/scripts'
 	if os.is_dir(scripts_dir) {
-		for f in walk_corpus(scripts_dir, default_skip_dirs()) {
+		for f in corpus.walk_corpus(scripts_dir, corpus.default_skip_dirs()) {
 			if f.ends_with('.baseline') && f !in seen {
 				seen[f] = true
 				out << f
@@ -555,7 +574,7 @@ fn run_scan_all_collect(repo_root string, max_loc int, baseline_paths []string) 
 	io_ac := new_blocking_io_ac()
 	io_ac_ref := &io_ac
 
-	worker_outs := parallel_map[ScanAllWorkerOut](files, fn [clean_root, src_prefix, internal_pkgs, ac_ref, io_ac_ref, cap_map, max_loc] (chunk []string) ScanAllWorkerOut {
+	worker_outs := corpus.parallel_map[ScanAllWorkerOut](files, fn [clean_root, src_prefix, internal_pkgs, ac_ref, io_ac_ref, cap_map, max_loc] (chunk []string) ScanAllWorkerOut {
 		mut wo := ScanAllWorkerOut{}
 		mut local_es := map[string]bool{}
 		for rel in chunk {
@@ -574,7 +593,10 @@ fn run_scan_all_collect(repo_root string, max_loc int, baseline_paths []string) 
 			match_safe := checker_matches_file(cap_map['safety-lint'], rel, role)
 			match_arch := !is_test_v && checker_matches_file(cap_map['arch-health'], rel, role)
 			match_cov := checker_matches_file(cap_map['symbol-coverage'], rel, role)
-			match_unw := !is_test_v && checker_matches_file(cap_map['zero-unwired'], rel, role)
+			is_es_cli_v := is_v && !is_test_v && rel.starts_with('tools/es_cli/')
+			is_conformance_v := is_v && !is_test_v && rel.starts_with('tools/conformance/')
+			match_unw := (!is_test_v && checker_matches_file(cap_map['zero-unwired'], rel, role))
+				|| is_es_cli_v || is_conformance_v
 			match_pol := checker_matches_file(cap_map['policy-lint'], rel, role)
 
 			// Filename-level hygiene checks before mapping bytes.
@@ -603,14 +625,14 @@ fn run_scan_all_collect(repo_root string, max_loc int, baseline_paths []string) 
 						checker_id: 'public-hygiene'
 					}
 					inc_checker_count(mut wo.checker_findings, 'public-hygiene', 1)
-				} else if rel.ends_with('.js') && rel != 'web/admin.js' {
+				} else if rel.ends_with('.js') && !is_allowed_admin_js(rel) {
 					wo.findings << ScanFinding{
 						rule:       'public-hygiene:js-outside-web'
 						file:       rel
 						line:       1
 						end_line:   1
 						severity:   'error'
-						detail:     'forbidden JS asset outside web/admin.js'
+						detail:     'forbidden JS asset outside web/admin.js or web/admin/js/'
 						checker_id: 'public-hygiene'
 					}
 					inc_checker_count(mut wo.checker_findings, 'public-hygiene', 1)
@@ -624,14 +646,14 @@ fn run_scan_all_collect(repo_root string, max_loc int, baseline_paths []string) 
 			}
 
 			// Single mmap read shared across all matched checkers for this file.
-			mut mf := open_mapped_file(full) or { continue }
+			mut mf := corpus.open_mapped_file(full) or { continue }
 			data := mf.bytes()
-			is_bin := is_binary_buffer(data)
+			is_bin := corpus.is_binary_buffer(data)
 
 			if match_mono {
 				t0 := time.sys_mono_now()
 				inc_checker_count(mut wo.checker_files, 'monoliths', 1)
-				loc := count_newlines_fast(data)
+				loc := corpus.count_newlines_fast(data)
 				if loc > max_loc {
 					wo.findings << ScanFinding{
 						rule:       'monolith'
@@ -798,7 +820,15 @@ fn run_scan_all_collect(repo_root string, max_loc int, baseline_paths []string) 
 			if match_unw && !is_bin {
 				t0 := time.sys_mono_now()
 				inc_checker_count(mut wo.checker_files, 'zero-unwired', 1)
-				scan_v_bytes_facts(full, v_stripped, src_prefix, mut wo.unwired_facts)
+				if is_es_cli_v {
+					scan_v_bytes_facts_ex(full, v_stripped, '${clean_root}/tools/es_cli/',
+						'es_cli', true, mut wo.unwired_facts)
+				} else if is_conformance_v {
+					scan_v_bytes_facts_ex(full, v_stripped, '${clean_root}/tools/conformance/',
+						'conformance', true, mut wo.unwired_facts)
+				} else {
+					scan_v_bytes_facts(full, v_stripped, src_prefix, mut wo.unwired_facts)
+				}
 				collect_struct_fields_from_stripped(v_stripped, mut wo.struct_fields_exist)
 				mut id_set := map[string]bool{}
 				extract_idents_into(v_stripped, mut id_set)
@@ -871,6 +901,14 @@ fn run_scan_all_collect(repo_root string, max_loc int, baseline_paths []string) 
 		for k, v in wf.import_alias {
 			g.import_alias[k] = v
 		}
+		for k, v in wf.short_import_alias {
+			if k !in g.short_import_alias {
+				g.short_import_alias[k] = v
+			} else if g.short_import_alias[k] != v {
+				g.short_import_alias[k] = '__AMBIG__'
+			}
+		}
+		g.type_aliases << wf.type_aliases
 		g.ifaces << wf.ifaces
 		for k, v in wf.struct_field_type {
 			if k !in g.struct_field_type {
@@ -900,6 +938,16 @@ fn run_scan_all_collect(repo_root string, max_loc int, baseline_paths []string) 
 		for k, _ in wf.mod_refs {
 			g.mod_refs[k] = true
 		}
+		for tok, mods in wf.struct_ref_mods {
+			mut dst := g.struct_ref_mods[tok] or { []string{} }
+			for m in mods {
+				if m !in dst {
+					dst << m
+				}
+			}
+			g.struct_ref_mods[tok] = dst
+		}
+		g.mod_qual_refs << wf.mod_qual_refs
 		for k, _ in wf.prod_calls {
 			g.prod_calls[k] = true
 		}
@@ -989,6 +1037,8 @@ fn run_scan_all_collect(repo_root string, max_loc int, baseline_paths []string) 
 	// Finalize symbol-coverage.
 	t_cov := time.sys_mono_now()
 	header_file := '${clean_root}/kernels/include/es_kernels.h'
+	header_dir := '${clean_root}/kernels/include/es_kernels'
+	has_headers := os.is_file(header_file) || os.is_dir(header_dir)
 	mut seen_pub := map[string]bool{}
 	for e in pub_fns {
 		k := '${e.dir}\t${e.rel}\t${e.fn_name}'
@@ -1009,13 +1059,13 @@ fn run_scan_all_collect(repo_root string, max_loc int, baseline_paths []string) 
 			inc_checker_count(mut chk_findings, 'symbol-coverage', 1)
 		}
 	}
-	if os.is_file(header_file) {
+	if has_headers {
 		cuda_exports := extract_cuda_exports_from_headers(header_file)
 		for sym in cuda_exports {
 			if sym !in cuda_covered {
 				raw_findings << ScanFinding{
 					rule:       'symbol-coverage:cuda'
-					file:       'kernels/include/es_kernels.h'
+					file:       'kernels/include/es_kernels'
 					line:       1
 					end_line:   1
 					severity:   'error'
@@ -1063,7 +1113,7 @@ fn run_scan_all_collect(repo_root string, max_loc int, baseline_paths []string) 
 				inc_checker_count(mut chk_findings, 'zero-unwired', 1)
 			}
 		}
-		if os.is_file(header_file) && os.is_dir(cuda_dir) {
+		if has_headers && os.is_dir(cuda_dir) {
 			cuda_exports := extract_cuda_exports_from_headers(header_file)
 			cu_internal_calls, managed_hits := scan_cu_internal_and_managed(cuda_dir)
 			for mh in managed_hits {
@@ -1091,7 +1141,7 @@ fn run_scan_all_collect(repo_root string, max_loc int, baseline_paths []string) 
 				if !wired {
 					raw_findings << ScanFinding{
 						rule:       'zero-unwired:cuda'
-						file:       'kernels/include/es_kernels.h'
+						file:       'kernels/include/es_kernels'
 						line:       1
 						end_line:   1
 						severity:   'error'
@@ -1201,8 +1251,21 @@ fn run_scan_all_collect(repo_root string, max_loc int, baseline_paths []string) 
 		rel_b := if bf.starts_with(prefix) { bf[prefix.len..] } else { bf }
 		all_baseline_entries << parse_baseline_lines(rel_b, raw_b)
 	}
-	unused_ignores := detect_unused_ignores(all_baseline_entries, inline_refs, deduped,
-		struct_fields, file_idents)
+	mut ns_files := map[string]int{}
+	mut ns_loc := map[string]int{}
+	mut has_ns := false
+	for bf in baseline_files {
+		if bf.ends_with('namespace_size.baseline') {
+			if nf, nl, _, _ := collect_namespace_size_stats(clean_root) {
+				ns_files = nf.clone()
+				ns_loc = nl.clone()
+				has_ns = true
+			}
+			break
+		}
+	}
+	unused_ignores := detect_unused_ignores_with_ns(all_baseline_entries, inline_refs, deduped,
+		struct_fields, file_idents, ns_files, ns_loc, has_ns)
 	for ui in unused_ignores {
 		deduped << ScanFinding{
 			rule:       'UNUSEDIGNORE'

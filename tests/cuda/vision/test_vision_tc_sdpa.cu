@@ -3,6 +3,7 @@
 // Invariants: FP64 spec with analytical bounds, Pixtral/Qwen3-VL seq=256/1024 dims,
 //   Law 33 NaN poison + OOB canaries, causal/scale sabotage controls, HBM roofline.
 
+#include "es_kernels/ops.h"
 #include "nc_proof_common.cuh"
 
 #include <algorithm>

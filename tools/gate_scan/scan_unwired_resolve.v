@@ -1,5 +1,6 @@
 module main
 
+import corpus
 import os
 
 fn extract_model_entrypoints_fast(src_dir string) []FfiFnEntry {
@@ -7,14 +8,14 @@ fn extract_model_entrypoints_fast(src_dir string) []FfiFnEntry {
 	if !os.is_dir(model_dir) {
 		return []FfiFnEntry{}
 	}
-	files := walk_corpus(model_dir, default_skip_dirs())
+	files := corpus.walk_corpus(model_dir, corpus.default_skip_dirs())
 	mut out := []FfiFnEntry{}
 	prefixes := ['propose_', 'append_', 'capture_', 'forward_', 'verify_']
 	for f in files {
 		if !f.ends_with('.v') || f.ends_with('_test.v') {
 			continue
 		}
-		mut mf := open_mapped_file(f) or { continue }
+		mut mf := corpus.open_mapped_file(f) or { continue }
 		content := mf.bytes().bytestr()
 		mf.close()
 		mut lno := 0
@@ -28,7 +29,7 @@ fn extract_model_entrypoints_fast(src_dir string) []FfiFnEntry {
 			rp := line.index(')') or { continue }
 			rest := line[rp + 1..].trim_left(' \t')
 			mut id_e := 0
-			for id_e < rest.len && is_ident_char(rest[id_e]) {
+			for id_e < rest.len && corpus.is_ident_char(rest[id_e]) {
 				id_e++
 			}
 			fn_name := rest[..id_e]
@@ -54,17 +55,17 @@ fn extract_model_entrypoints_fast(src_dir string) []FfiFnEntry {
 }
 
 fn scan_cu_internal_and_managed(cuda_dir string) (map[string]bool, []string) {
-	all_cu := walk_corpus(cuda_dir, default_skip_dirs())
+	all_cu := corpus.walk_corpus(cuda_dir, corpus.default_skip_dirs())
 	mut cu_files := []string{cap: 256}
 	for f in all_cu {
 		if f.ends_with('.cu') || f.ends_with('.cuh') {
 			cu_files << f
 		}
 	}
-	outs := parallel_map[CuInternalWorkerOut](cu_files, fn (chunk []string) CuInternalWorkerOut {
+	outs := corpus.parallel_map[CuInternalWorkerOut](cu_files, fn (chunk []string) CuInternalWorkerOut {
 		mut out := CuInternalWorkerOut{}
 		for f in chunk {
-			mut mf := open_mapped_file(f) or { continue }
+			mut mf := corpus.open_mapped_file(f) or { continue }
 			stripped := strip_to_code_bytes(mf.bytes(), .lang_c)
 			mf.close()
 			mut i := 0
@@ -73,7 +74,7 @@ fn scan_cu_internal_and_managed(cuda_dir string) (map[string]bool, []string) {
 				if is_ident_start(stripped[i]) {
 					s := i
 					i++
-					for i < n && is_ident_char(stripped[i]) {
+					for i < n && corpus.is_ident_char(stripped[i]) {
 						i++
 					}
 					tok := unsafe { tos(&stripped[s], i - s) }
@@ -124,8 +125,41 @@ fn scan_cu_internal_and_managed(cuda_dir string) (map[string]bool, []string) {
 	return es_calls, managed
 }
 
+fn resolve_mod_token(g &RepoScanFacts, caller_mod string, tok string) string {
+	if al := g.import_alias['${caller_mod}${sep_ch}${tok}'] {
+		return al
+	}
+	if sa := g.short_import_alias['${caller_mod}${sep_ch}${tok}'] {
+		if sa != '__AMBIG__' {
+			return sa
+		}
+	}
+	return tok.replace('.', '/')
+}
+
+fn resolve_ret_call_type(g &RepoScanFacts, mod_name string, rhs string) string {
+	if d := rhs.index('.') {
+		cmod := rhs[..d]
+		cfn := rhs[d + 1..]
+		if rt := g.fn_ret['${cmod}${sep_ch}${cfn}'] {
+			return rt
+		}
+		rmod := resolve_mod_token(g, mod_name, cmod)
+		if rmod.len > 0 {
+			if rt := g.fn_ret['${rmod}${sep_ch}${cfn}'] {
+				return rt
+			}
+		}
+	} else {
+		if rt := g.fn_ret['${mod_name}${sep_ch}${rhs}'] {
+			return rt
+		}
+	}
+	return ''
+}
+
 fn resolve_var_type(g &RepoScanFacts, mod_name string, fn_name string, vname string, rdepth int) string {
-	if rdepth > 6 || vname.len == 0 {
+	if rdepth > 10 || vname.len == 0 {
 		return ''
 	}
 	key := '${mod_name}${sep_ch}${fn_name}${sep_ch}${vname}'
@@ -133,21 +167,9 @@ fn resolve_var_type(g &RepoScanFacts, mod_name string, fn_name string, vname str
 		return t
 	}
 	if rhs := g.var_ret_call[key] {
-		if d := rhs.index('.') {
-			cmod := rhs[..d]
-			cfn := rhs[d + 1..]
-			if rt := g.fn_ret['${cmod}${sep_ch}${cfn}'] {
-				return rt
-			}
-			if al := g.import_alias['${mod_name}${sep_ch}${cmod}'] {
-				if rt := g.fn_ret['${al}${sep_ch}${cfn}'] {
-					return rt
-				}
-			}
-		} else {
-			if rt := g.fn_ret['${mod_name}${sep_ch}${rhs}'] {
-				return rt
-			}
+		rt := resolve_ret_call_type(g, mod_name, rhs)
+		if rt.len > 0 {
+			return rt
 		}
 	}
 	if al_chain := g.var_alias[key] {
@@ -157,7 +179,7 @@ fn resolve_var_type(g &RepoScanFacts, mod_name string, fn_name string, vname str
 }
 
 fn resolve_chain_type(g &RepoScanFacts, mod_name string, fn_name string, chain string, rdepth int) string {
-	if rdepth > 6 || chain.len == 0 {
+	if rdepth > 10 || chain.len == 0 {
 		return ''
 	}
 	parts := chain.split('.')
@@ -175,12 +197,69 @@ fn resolve_chain_type(g &RepoScanFacts, mod_name string, fn_name string, chain s
 	return cur_t
 }
 
+fn mod_is_imported(mod_imports map[string]bool, caller_mod string, target_mod string) bool {
+	if '${caller_mod}${sep_ch}${target_mod}' in mod_imports {
+		return true
+	}
+	if target_mod.contains('/') {
+		target_dot := target_mod.replace('/', '.')
+		if '${caller_mod}${sep_ch}${target_dot}' in mod_imports {
+			return true
+		}
+	}
+	return false
+}
+
 fn resolve_repo_pub_fn_unwired(g &RepoScanFacts) []string {
 	mut free_mod_hit := map[string]bool{}
 	mut free_fn_mods := map[string][]string{}
 	for fc in g.fcalls {
 		free_mod_hit['${fc.mod_name}${sep_ch}${fc.fn_name}'] = true
 		free_fn_mods[fc.fn_name] << fc.mod_name
+	}
+
+	// Build resolved pub type alias graph: (alias_mod, alias_name) -> (target_mod, target_type)
+	// and reverse facade map: (target_mod, target_type) -> []alias_mod (transitive, bounded).
+	mut alias_targets := map[string]string{}
+	mut rev_facades := map[string][]string{}
+	for ta in g.type_aliases {
+		if !ta.is_pub {
+			continue
+		}
+		tmod := resolve_mod_token(g, ta.alias_mod, ta.target_mod)
+		tkey := '${tmod}${sep_ch}${ta.target_type}'
+		akey := '${ta.alias_mod}${sep_ch}${ta.alias_name}'
+		alias_targets[akey] = tkey
+		rev_facades[tkey] << ta.alias_mod
+	}
+	// Expand transitive type re-exports (e.g. facade_A -> facade_B -> impl).
+	mut facade_mods_for := map[string][]string{}
+	for tkey, mods in rev_facades {
+		mut queue := mods.clone()
+		mut seen := map[string]bool{}
+		for m in queue {
+			seen[m] = true
+		}
+		mut qi := 0
+		for qi < queue.len && qi < 32 {
+			cur_m := queue[qi]
+			qi++
+			// Check if any pub type alias re-exports (cur_m, any alias pointing to tkey).
+			for ta in g.type_aliases {
+				if !ta.is_pub || ta.alias_mod in seen {
+					continue
+				}
+				rmod := resolve_mod_token(g, ta.alias_mod, ta.target_mod)
+				if rmod != cur_m {
+					continue
+				}
+				if alias_targets['${cur_m}${sep_ch}${ta.target_type}'] or { '' } == tkey {
+					seen[ta.alias_mod] = true
+					queue << ta.alias_mod
+				}
+			}
+		}
+		facade_mods_for[tkey] = queue
 	}
 
 	mut typed_m_hit := map[string]bool{}
@@ -190,6 +269,15 @@ fn resolve_repo_pub_fn_unwired(g &RepoScanFacts) []string {
 	mut untyped_m_fn_mods := map[string][]string{}
 	for mc in g.mcalls {
 		mut qt := mc.qtype
+		if qt.len == 0 && mc.qret.len > 0 {
+			qt = resolve_ret_call_type(g, mc.mod_name, mc.qret)
+		}
+		if qt.len == 0 && mc.qalias.len > 0 {
+			qt = resolve_chain_type(g, mc.mod_name, mc.cur_fn, mc.qalias, 0)
+			if qt == '__AMBIG__' {
+				qt = ''
+			}
+		}
 		if qt.len == 0 && mc.chain.len > 0 {
 			qt = resolve_chain_type(g, mc.mod_name, mc.cur_fn, mc.chain, 0)
 			if qt == '__AMBIG__' {
@@ -199,6 +287,14 @@ fn resolve_repo_pub_fn_unwired(g &RepoScanFacts) []string {
 		if qt.len > 0 {
 			typed_m_hit['${qt}${sep_ch}${mc.fn_name}'] = true
 			typed_m_mod_hit['${mc.mod_name}${sep_ch}${qt}${sep_ch}${mc.fn_name}'] = true
+			// Also resolve renamed pub type aliases imported into mc.mod_name.
+			for ta in g.type_aliases {
+				if ta.alias_name == qt && ta.target_type != qt
+					&& (ta.alias_mod == mc.mod_name
+						|| (ta.is_pub && mod_is_imported(g.mod_imports, mc.mod_name, ta.alias_mod))) {
+					typed_m_hit['${ta.target_type}${sep_ch}${mc.fn_name}'] = true
+				}
+			}
 		} else {
 			untyped_m_mod_hit['${mc.mod_name}${sep_ch}${mc.fn_name}'] = true
 			if mc.qual.len > 0 {
@@ -208,10 +304,42 @@ fn resolve_repo_pub_fn_unwired(g &RepoScanFacts) []string {
 		}
 	}
 
+	mut qual_ref_hit := map[string]bool{}
+	for qr in g.mod_qual_refs {
+		rmod := resolve_mod_token(g, qr.mod_name, qr.qual)
+		if rmod.len > 0 && mod_is_imported(g.mod_imports, qr.mod_name, rmod) {
+			qual_ref_hit['${rmod}${sep_ch}${qr.fn_name}'] = true
+		}
+		if qr.chain != qr.qual {
+			rmod2 := resolve_mod_token(g, qr.mod_name, qr.chain)
+			if rmod2.len > 0 && mod_is_imported(g.mod_imports, qr.mod_name, rmod2) {
+				qual_ref_hit['${rmod2}${sep_ch}${qr.fn_name}'] = true
+			}
+		}
+	}
+
 	mut iface_has_m := map[string]bool{}
+	mut iface_has_live_call := map[string]bool{}
 	for iface in g.ifaces {
+		mut any_live := false
 		for m in iface.methods {
 			iface_has_m['${iface.key}${sep_ch}${m}'] = true
+			if !any_live {
+				if '${iface.name}${sep_ch}${m}' in typed_m_hit
+					|| '${iface.mod_name}${sep_ch}${m}' in untyped_m_mod_hit {
+					any_live = true
+				} else if iface.is_pub && m in untyped_m_fn_mods {
+					for cm in untyped_m_fn_mods[m] {
+						if mod_is_imported(g.mod_imports, cm, iface.mod_name) {
+							any_live = true
+							break
+						}
+					}
+				}
+			}
+		}
+		if any_live {
+			iface_has_live_call[iface.key] = true
 		}
 	}
 
@@ -227,9 +355,19 @@ fn resolve_repo_pub_fn_unwired(g &RepoScanFacts) []string {
 			} else if '${d.mod_name}${sep_ch}${d.fn_name}' in untyped_m_mod_hit {
 				live = true
 			} else if d.is_pub && d.fn_name in untyped_m_fn_mods {
+				fac_mods := facade_mods_for['${d.mod_name}${sep_ch}${d.recv_type}'] or { []string{} }
 				for cm in untyped_m_fn_mods[d.fn_name] {
-					if cm != d.mod_name && '${cm}${sep_ch}${d.mod_name}' in g.mod_imports {
+					if cm != d.mod_name && mod_is_imported(g.mod_imports, cm, d.mod_name) {
 						live = true
+						break
+					}
+					for fm in fac_mods {
+						if cm == fm || mod_is_imported(g.mod_imports, cm, fm) {
+							live = true
+							break
+						}
+					}
+					if live {
 						break
 					}
 				}
@@ -243,7 +381,7 @@ fn resolve_repo_pub_fn_unwired(g &RepoScanFacts) []string {
 						continue
 					}
 					if d.mod_name != iface.mod_name
-						&& (!iface.is_pub || '${d.mod_name}${sep_ch}${iface.mod_name}' !in g.mod_imports) {
+						&& (!iface.is_pub || !mod_is_imported(g.mod_imports, d.mod_name, iface.mod_name)) {
 						continue
 					}
 					if iface.methods.len == 0 {
@@ -266,7 +404,7 @@ fn resolve_repo_pub_fn_unwired(g &RepoScanFacts) []string {
 					}
 					if iface.is_pub && d.fn_name in untyped_m_fn_mods {
 						for cm in untyped_m_fn_mods[d.fn_name] {
-							if '${cm}${sep_ch}${iface.mod_name}' in g.mod_imports {
+							if mod_is_imported(g.mod_imports, cm, iface.mod_name) {
 								live = true
 								break
 							}
@@ -275,17 +413,34 @@ fn resolve_repo_pub_fn_unwired(g &RepoScanFacts) []string {
 							break
 						}
 					}
+					// In V, a referenced concrete struct satisfying a live interface must implement
+					// all required methods of that interface even when callers only invoke a subset.
+					if iface_has_live_call[iface.key] or { false } {
+						if ref_mods := g.struct_ref_mods[d.recv_type] {
+							for rm in ref_mods {
+								if rm == d.mod_name
+									|| mod_is_imported(g.mod_imports, rm, d.mod_name) {
+									live = true
+									break
+								}
+							}
+							if live {
+								break
+							}
+						}
+					}
 				}
 			}
 		} else {
 			if '${d.mod_name}${sep_ch}${d.fn_name}' in free_mod_hit
 				|| '${d.mod_name}${sep_ch}${d.fn_name}' in untyped_m_qual_hit
-				|| '${d.mod_name}${sep_ch}${d.fn_name}' in g.mod_refs {
+				|| '${d.mod_name}${sep_ch}${d.fn_name}' in g.mod_refs
+				|| '${d.mod_name}${sep_ch}${d.fn_name}' in qual_ref_hit {
 				live = true
 			} else if d.is_pub {
 				if d.fn_name in free_fn_mods {
 					for cm in free_fn_mods[d.fn_name] {
-						if '${cm}${sep_ch}${d.mod_name}' in g.mod_imports {
+						if mod_is_imported(g.mod_imports, cm, d.mod_name) {
 							live = true
 							break
 						}
@@ -293,7 +448,7 @@ fn resolve_repo_pub_fn_unwired(g &RepoScanFacts) []string {
 				}
 				if !live && d.fn_name in untyped_m_fn_mods {
 					for cm in untyped_m_fn_mods[d.fn_name] {
-						if '${cm}${sep_ch}${d.mod_name}' in g.mod_imports
+						if mod_is_imported(g.mod_imports, cm, d.mod_name)
 							|| '${cm}${sep_ch}${d.mod_name}${sep_ch}${d.fn_name}' in untyped_m_qual_hit {
 							live = true
 							break

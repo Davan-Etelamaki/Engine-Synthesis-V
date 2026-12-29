@@ -1,6 +1,10 @@
 // Scope: MoE router, routed experts, speculative budget, tree-verify KV attention/compact, and PLE inject/commit proofs.
 // Targets: es_moe_topk_with_shared_f32, es_moe_experts_exl3_mixed, es_nvfp4_paged_attn_decode_tree, es_kv_compact_accepted_path, es_ple_*.
 // Invariants: max_abs/rel_l2 vs FP32 CPU ref, NaN poison/readback, OOB canary sabotage, CUDA-event roofline.
+#include "es_kernels/gr_mix.h"
+#include "es_kernels/kv_attn.h"
+#include "es_kernels/moe.h"
+#include "es_kernels/ops.h"
 #include "exl3_ref.cuh"
 #include "test_common.cuh"
 #include <algorithm>

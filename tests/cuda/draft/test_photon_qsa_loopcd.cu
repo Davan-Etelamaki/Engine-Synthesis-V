@@ -2,7 +2,8 @@
 // Targets: es_photon_lse_{compress,hier_attn}_f16, es_photon_inclusion_exclusion_sub_f16,
 //   es_qsa_subblock8_{max_score_topk,pool}_f16, es_loopcd_extrapolate{,_guarded}_f16.
 // Invariants: max_err bounds against FP32 CPU reference across compression and extrapolation paths.
-#include "es_kernels.h"
+#include "es_kernels/kv_cache.h"
+#include "es_kernels/ops.h"
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -110,7 +111,7 @@ int es_loopcd_extrapolate_f16(
     int dim,
     float omega,
     int preserve_rms,
-    void* stream);
+    es_stream_t stream);
 
 int es_loopcd_extrapolate_guarded_f16(
     void* dst_f16,
@@ -122,7 +123,7 @@ int es_loopcd_extrapolate_guarded_f16(
     float alpha,
     float outlier_rms_mult,
     int preserve_rms,
-    void* stream);
+    es_stream_t stream);
 
 }  // extern "C"
 

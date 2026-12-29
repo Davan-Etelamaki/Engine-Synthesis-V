@@ -1,6 +1,9 @@
 // Scope: UniPrefill compaction, QSA v2/v3 needle, PHOTON tail, Hydragen, RelaxKV, SpecCache, and Pillar reuse.
 // Targets: es_uniprefill_*, es_photon_*, es_hydragen_*, es_relaxkv_*, es_specache_*, es_pillar_*.
 // Invariants: max_abs/rel_l2 vs CPU ref, SealKV FP16 hot-tail, NaN poison, HBM roofline, and sabotage RED arm.
+#include "es_kernels/kv_attn.h"
+#include "es_kernels/kv_cache.h"
+#include "es_kernels/ops.h"
 #include "test_common.cuh"
 #include <cuda_fp8.h>
 #include <algorithm>

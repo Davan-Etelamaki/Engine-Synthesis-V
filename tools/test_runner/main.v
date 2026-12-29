@@ -337,7 +337,7 @@ fn (mut st RunnerState) compile_test(job TestJob, worker_id int) (bool, i64, str
 			args << '-L${st.cfg.local_cuda_dir} -Wl,-rpath,${st.cfg.local_cuda_dir}'
 		}
 		args << '-path'
-		args << 'src:@vlib:@vmodules'
+		args << 'src:tools:@vlib:@vmodules'
 		args << '-o'
 		args << tmp_bin
 		args << target_v_file
@@ -945,8 +945,8 @@ fn main() {
 	if cfg.mode == 'vcov' {
 		hash_ms := hash_sw.elapsed().milliseconds()
 		run_vcov_mode(cfg, test_files, file_hash, file_imports, file_excl_gpu, pkg_imports,
-			pkg_hash, pkg_non_test_files, mod_to_pkg, dep_graph, legacy_v1, web_admin_hash,
-			compiler_ver, base_env, timings, hash_ms, wall_sw) or {
+			pkg_hash, pkg_non_test_files, mod_to_pkg, dep_graph, web_admin_hash, compiler_ver,
+			base_env, timings, hash_ms, wall_sw) or {
 			eprintln('FATAL [es_test_runner] vcov failed: ${err}')
 			exit(1)
 		}

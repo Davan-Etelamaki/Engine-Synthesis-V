@@ -2,12 +2,46 @@
 // resize, 2D RoPE, SSRF/RFC1918 guards, alpha compositing, video framing.
 module multimodal
 
+import contracts
 import cuda
 import encoding.base64
-import loader
 import math
 import os
 import stbi
+
+struct VisionTestTensorSource {
+	shards []contracts.VisionShardView
+}
+
+fn (s VisionTestTensorSource) find_tensor(name string) ?contracts.VisionTensorLoc {
+	for si, sh in s.shards {
+		if meta := sh.tensors[name] {
+			return contracts.VisionTensorLoc{
+				shard_idx:   si
+				shard_path:  sh.path
+				data_offset: sh.data_offset
+				meta:        meta
+			}
+		}
+	}
+	return none
+}
+
+fn (s VisionTestTensorSource) read_bytes(loc contracts.VisionTensorLoc) ![]u8 {
+	return error('test vision source has no backing shard for ${loc.meta.name}')
+}
+
+fn (s VisionTestTensorSource) is_fitq() bool {
+	return false
+}
+
+fn (s VisionTestTensorSource) shards_view() []contracts.VisionShardView {
+	return s.shards
+}
+
+fn (s VisionTestTensorSource) resolve_quant_tensor(base_name string) ?contracts.VisionQuantTensorDesc {
+	return none
+}
 
 fn test_multimodal_cache_lru_and_overwrite_accounting() {
 	mut cache := new_multimodal_cache(ImagePatchConfig{
@@ -1133,14 +1167,14 @@ fn test_media_placeholder_sanitization_and_role_guard() {
 	assert !s3.contains('<|esv_media_')
 
 	// Role guard allows only `user` role.
-	validate_media_role('user') or {
+	contracts.validate_media_role('user') or {
 		assert false, 'user role must be allowed: ${err}'
 	}
-	validate_media_role('  User ') or {
+	contracts.validate_media_role('  User ') or {
 		assert false, 'case-insensitive user role must be allowed: ${err}'
 	}
 	for bad_role in ['system', 'assistant', 'tool', 'developer', ''] {
-		if _ := validate_media_role(bad_role) {
+		if _ := contracts.validate_media_role(bad_role) {
 			assert false, 'visual attachment must be rejected for role: ${bad_role}'
 		}
 	}
@@ -1155,7 +1189,7 @@ fn test_is_native_bf16_vision_tensor_and_set_device_weights() {
 		'vision_language_adapter.w_in.weight',
 		'pre_mm_projector_norm.weight',
 	] {
-		assert loader.is_native_bf16_vision_tensor(name), 'expected true for ${name}'
+		assert contracts.is_native_bf16_vision_tensor(name), 'expected true for ${name}'
 	}
 	// Negative: LLM and Qwen3-VL FP16 vision tensors must still be converted.
 	for name in [
@@ -1166,26 +1200,26 @@ fn test_is_native_bf16_vision_tensor_and_set_device_weights() {
 		'embed_tokens.weight',
 		'',
 	] {
-		assert !loader.is_native_bf16_vision_tensor(name), 'expected false for ${name}'
+		assert !contracts.is_native_bf16_vision_tensor(name), 'expected false for ${name}'
 	}
 
 	// Build a minimal Pixtral manifest (native BF16 + one F16 guard tensor).
-	pix_manifest := loader.ModelManifest{
+	pix_manifest := VisionTestTensorSource{
 		shards: [
-			loader.SafetensorsFile{
+			contracts.VisionShardView{
 				path:    'dummy_pix.safetensors'
 				tensors: {
-					'vision_encoder.patch_conv.weight': loader.TensorMeta{
+					'vision_encoder.patch_conv.weight': contracts.VisionTensorMeta{
 						name:   'vision_encoder.patch_conv.weight'
 						dtype:  'BF16'
 						length: 16
 					}
-					'pre_mm_projector_norm.weight':     loader.TensorMeta{
+					'pre_mm_projector_norm.weight':     contracts.VisionTensorMeta{
 						name:   'pre_mm_projector_norm.weight'
 						dtype:  'F16'
 						length: 16
 					}
-					'model.layers.0.weight':            loader.TensorMeta{
+					'model.layers.0.weight':            contracts.VisionTensorMeta{
 						name:   'model.layers.0.weight'
 						dtype:  'BF16'
 						length: 16
@@ -1219,22 +1253,22 @@ fn test_is_native_bf16_vision_tensor_and_set_device_weights() {
 	assert (pix_ve.device_ptrs['vision_encoder.patch_conv.weight'] or { unsafe { nil } }) == sentinel_conv
 
 	// Build a minimal Qwen3-VL manifest (FP16/BF16 converted to FP16 + one F32 guard tensor).
-	qw_manifest := loader.ModelManifest{
+	qw_manifest := VisionTestTensorSource{
 		shards: [
-			loader.SafetensorsFile{
+			contracts.VisionShardView{
 				path:    'dummy_qw.safetensors'
 				tensors: {
-					'model.visual.patch_embed.proj.weight': loader.TensorMeta{
+					'model.visual.patch_embed.proj.weight': contracts.VisionTensorMeta{
 						name:   'model.visual.patch_embed.proj.weight'
 						dtype:  'F16'
 						length: 16
 					}
-					'model.visual.blocks.0.norm1.weight':   loader.TensorMeta{
+					'model.visual.blocks.0.norm1.weight':   contracts.VisionTensorMeta{
 						name:   'model.visual.blocks.0.norm1.weight'
 						dtype:  'BF16'
 						length: 16
 					}
-					'model.visual.blocks.0.norm1.bias':     loader.TensorMeta{
+					'model.visual.blocks.0.norm1.bias':     contracts.VisionTensorMeta{
 						name:   'model.visual.blocks.0.norm1.bias'
 						dtype:  'F32'
 						length: 32
@@ -1266,19 +1300,19 @@ fn test_is_native_bf16_vision_tensor_and_set_device_weights() {
 
 fn test_vision_encoder_resolves_fitq_decoded_preloaded_tensors_and_fails_closed() {
 	// FITQ manifests expose decoded weights as FITQ_DECODED (decoded f16 arena).
-	fq_manifest := loader.ModelManifest{
+	fq_manifest := VisionTestTensorSource{
 		shards: [
-			loader.SafetensorsFile{
+			contracts.VisionShardView{
 				path:    'dummy_fitq.safetensors'
 				tensors: {
-					'model.visual.patch_embed.proj.weight': loader.TensorMeta{
+					'model.visual.patch_embed.proj.weight': contracts.VisionTensorMeta{
 						name:   'model.visual.patch_embed.proj.weight'
-						dtype:  loader.fitq_decoded_dtype
+						dtype:  contracts.fitq_decoded_dtype
 						length: 16
 					}
-					'model.visual.blocks.0.norm1.weight':   loader.TensorMeta{
+					'model.visual.blocks.0.norm1.weight':   contracts.VisionTensorMeta{
 						name:   'model.visual.blocks.0.norm1.weight'
-						dtype:  loader.fitq_decoded_dtype
+						dtype:  contracts.fitq_decoded_dtype
 						length: 16
 					}
 				}
@@ -1311,8 +1345,8 @@ fn test_vision_encoder_resolves_fitq_decoded_preloaded_tensors_and_fails_closed(
 }
 
 fn test_encode_images_gpu_rejects_empty_url_list() {
-	mut ve := new_vision_encoder('', loader.ModelManifest{}, VisionTensorIndex{
-		tensors: map[string]loader.TensorLoc{}
+	mut ve := new_vision_encoder('', contracts.EmptyVisionTensorSource{}, VisionTensorIndex{
+		tensors: map[string]contracts.VisionTensorLoc{}
 	}, 0, 1)
 	_ := ve.encode_images_gpu([]string{}) or {
 		assert err.msg().contains('at least one image url')

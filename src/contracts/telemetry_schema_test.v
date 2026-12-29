@@ -10,21 +10,24 @@ fn valid_telemetry_sample() string {
 		'"active_slots":[],' +
 		'"active_slot_count":0,' +
 		'"active_jobs":0,' +
+		'"sm_count":188,' +
+		'"prefill_jobs":0,' +
+		'"decode_jobs":0,' +
 		'"requests_total":5,' +
 		'"prompt_tokens_total":120,' +
 		'"completion_tokens_total":40,' +
 		'"last_decode_tps":95.5,' +
 		'"last_prefill_tps":1800.0,' +
 		'"last_ttft_ms":12.3,' +
-		'"kv_tiers":{"vram_pages_used":4,"vram_pages_total":64,"ram_pages":0,"disk_pages":0,"disk_tier_bytes":0,"radix_prefix_hits":2,"prefix_ram_hits":0,"prefix_disk_hits":0},' +
+		'"kv_tiers":{"vram_pages_used":4,"vram_pages_total":64,"ram_pages":0,"disk_pages":0,"disk_tier_bytes":0,"radix_prefix_hits":2,"prefix_ram_hits":0,"prefix_disk_hits":0,"kv_vram_bytes":0,"radix_index_bytes":0,"evicted_pages":0,"dropped_tokens":0,"xpool_evictions":0,"page_size":256,"disk_encrypted":false},' +
 		'"vision_encoder_cache":{"entries":0},' +
 		'"xgrammar_cache":{"hits":1,"misses":0},' +
 		'"buffer_pool":{"acquires":10,"hits":8,"releases":10,"pooled":2},' +
 		'"branch_memo":{"hits":0,"misses":0,"evictions":0,"size":0},' +
 		'"request_log":{"enabled":false,"written_count":0,"rotation_count":0},' +
-		'"expert_heat":{"top_k_count":8,"layer0_entropy":1.25},' +
+		'"expert_heat":{"top_k_count":8,"layer0_entropy":1.25,"sampling_mode":"per_layer_d2h"},' +
 		'"nvtx_folded":{},' +
-		'"nvml":{},' +
+		'"nvml":{"available":false,"gated_reason":"nvml_unavailable","gpu_util_pct":0,"mem_util_pct":0,"temp_c":0,"power_w":0.0,"power_limit_w":0.0,"sm_clock_mhz":0,"vram_used_mib":0,"vram_total_mib":0,"throttle_mask":0,"cuda_vram_used_bytes":0,"cuda_vram_total_bytes":0},' +
 		'"gpu_health":null,' +
 		'"api_monitor":{},' +
 		'"ecu":{"mode":"auto","throttle_level":0,"target_max_batch":6,"chunk_size_scale":1.0,"reason":"ok"},' +
@@ -55,7 +58,11 @@ fn test_canonical_telemetry_schema_sabotage_rejects_violations() {
 		// Unknown top-level key
 		base.replace('"epoch":1,', '"epoch":1,"unexpected_key":123,'),
 		// Unknown nested key
-		base.replace('"prefix_disk_hits":0}', '"prefix_disk_hits":0,"rogue_tier":1}'),
+		base.replace('"disk_encrypted":false}', '"disk_encrypted":false,"rogue_tier":1}'),
+		// Invalid sampling_mode enum
+		base.replace('"sampling_mode":"per_layer_d2h"', '"sampling_mode":"fake_mode"'),
+		// Negative sm_count
+		base.replace('"sm_count":188', '"sm_count":-1'),
 		// Missing required top-level key
 		base.replace('"served_name":"engine-synthesis",', ''),
 		// Missing required nested key

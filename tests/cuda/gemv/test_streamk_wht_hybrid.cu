@@ -2,6 +2,8 @@
 // Targets: es_fused_smooth_nvfp4_lora_down_f16, es_streamk_grouped_moe_expbias_f16, es_fp8_w8a8_twolevel_fp32_promo_f16,
 //   es_nvfp4_schur_replay_scale_f32, es_wht_reg_shuffle_pow2_f16, es_attn_hybrid_sink_fp16_tail_q_f16.
 // Invariants: max_abs and rel_l2 bounds vs FP32 CPU reference across all 6 kernels.
+#include "es_kernels/gemv.h"
+#include "es_kernels/kv_attn.h"
 #include "test_common.cuh"
 
 #include <cuda_fp8.h>

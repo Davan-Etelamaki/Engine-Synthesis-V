@@ -4,7 +4,7 @@
 module main
 
 import config
-import substrate
+import server.security
 
 fn test_bootstrap_non_loopback_bind_accepts_config_file_api_key_only() {
 	mut store := config.new_config_store(config.RuntimeConfig{})
@@ -17,7 +17,7 @@ fn test_bootstrap_non_loopback_bind_accepts_config_file_api_key_only() {
 	opts_api_key := ''
 	scoped_env := ''
 	// Token store derived from the effective config key mirrors boot setup.
-	token_store := substrate.new_hot_token_store(snap.api_key, snap.metrics_token)
+	token_store := security.new_hot_token_store(snap.api_key, snap.metrics_token)
 	assert token_store.http_token_hash.len > 0
 	assert bootstrap_has_configured_auth(snap.api_key, opts_api_key, false, token_store.http_token_hash,
 		scoped_env)
@@ -61,7 +61,7 @@ fn test_bootstrap_non_loopback_bind_accepts_each_auth_source() {
 	assert !bootstrap_refuses_insecure_bind('0.0.0.0', bootstrap_has_configured_auth('', '', true, '', ''))
 	// Token store hash (e.g. config api_key or ESV_HTTP_TOKEN_FILE reload).
 	assert !bootstrap_refuses_insecure_bind('0.0.0.0', bootstrap_has_configured_auth('', '', false,
-		substrate.sha256_hex_str('token-file-secret'), ''))
+		security.sha256_hex_str('token-file-secret'), ''))
 	// ESV_SCOPED_API_KEYS env content (trimmed).
 	assert !bootstrap_refuses_insecure_bind('0.0.0.0', bootstrap_has_configured_auth('', '', false, '',
 		' read:abc '))
@@ -89,7 +89,7 @@ fn test_bootstrap_kld_resolve_eval_ids_boundary() {
 }
 
 fn test_security_env_overrides_rotation_named_keys_and_socket_family() {
-	mut store := substrate.new_hot_token_store('initial-key', '')
+	mut store := security.new_hot_token_store('initial-key', '')
 	wkey := 'wkey-0123456789abcdef0123456789ab'
 	rkey := 'rkey-0123456789abcdef0123456789ab'
 	apply_security_env_overrides(mut store, 'new-rot-key, old-rot-key', 'ops-w=${wkey}',
@@ -106,7 +106,7 @@ fn test_security_env_overrides_rotation_named_keys_and_socket_family() {
 	assert !r_wr
 
 	// Empty rotation entry, malformed key, short key, and AF_VSOCK (40) must fail closed.
-	mut bad := substrate.new_hot_token_store('k', '')
+	mut bad := security.new_hot_token_store('k', '')
 	if _ := apply_security_env_overrides(mut bad, 'a,,b', '', '', '') {
 		assert false, 'empty rotation entry must fail'
 	}
@@ -116,11 +116,11 @@ fn test_security_env_overrides_rotation_named_keys_and_socket_family() {
 	if _ := apply_security_env_overrides(mut bad, '', 'short=too-short-key', '', '') {
 		assert false, 'short named admin key must fail'
 	}
-	if _ := apply_security_env_overrides(mut bad, '', '', '', '${substrate.af_vsock_family}') {
+	if _ := apply_security_env_overrides(mut bad, '', '', '', '${security.af_vsock_family}') {
 		assert false, 'AF_VSOCK socket family must fail closed'
 	}
 	if _ := apply_security_env_overrides(mut bad, '', '', '', 'not-an-int') {
 		assert false, 'non-integer socket family must fail closed'
 	}
-	assert substrate.seccomp_af_vsock_deny_rule_json().contains('"SCMP_ACT_ERRNO"')
+	assert security.seccomp_af_vsock_deny_rule_json().contains('"SCMP_ACT_ERRNO"')
 }

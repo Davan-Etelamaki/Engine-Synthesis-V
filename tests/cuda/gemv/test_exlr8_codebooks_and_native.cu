@@ -5,7 +5,7 @@
 // Invariants: external FORMAT.md tables/tile vectors, FP32 reference parity.
 // Negative controls: invalid width/codebook/args fail closed and a bad mixed
 // unit id yields NaN (sabotage-resistant rejection, no silent finite result).
-#include "es_kernels.h"
+#include "es_kernels/gemv.h"
 #include "exl3_ref.cuh"
 #include "test_common.cuh"
 #include <cuda_fp8.h>

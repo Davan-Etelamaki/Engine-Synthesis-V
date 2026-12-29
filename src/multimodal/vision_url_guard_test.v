@@ -8,6 +8,7 @@ module multimodal
 
 import io
 import net
+import sys
 import time
 
 struct SliceReader {
@@ -182,7 +183,7 @@ fn test_http_post_json_pinned_capped_security_and_caps() {
 		'http://10.0.0.1:8080/v1',
 		'http://127.0.0.1:8080/v1',
 	] {
-		if _ := http_post_json_pinned_capped(bad_u, '{}', OutboundPinnedPostOptions{
+		if _ := sys.http_post_json_pinned_capped(bad_u, '{}', OutboundPinnedPostOptions{
 			timeout:        2 * time.second
 			max_resp_bytes: 1024
 			allow_loopback: false
@@ -198,7 +199,7 @@ fn test_http_post_json_pinned_capped_security_and_caps() {
 		'http://169.254.169.254/latest/meta-data/',
 		'http://${rfc1918_host}:8080/v1',
 	] {
-		if _ := http_post_json_pinned_capped(bad_loop, '{}', OutboundPinnedPostOptions{
+		if _ := sys.http_post_json_pinned_capped(bad_loop, '{}', OutboundPinnedPostOptions{
 			timeout:        2 * time.second
 			max_resp_bytes: 1024
 			allow_loopback: true
@@ -235,7 +236,7 @@ fn test_http_post_json_pinned_capped_security_and_caps() {
 		srv.wait()
 	}
 
-	ok := http_post_json_pinned_capped('http://127.0.0.1:${port}/ok', '{"x":1}', OutboundPinnedPostOptions{
+	ok := sys.http_post_json_pinned_capped('http://127.0.0.1:${port}/ok', '{"x":1}', OutboundPinnedPostOptions{
 		timeout:        2 * time.second
 		max_resp_bytes: 64
 		allow_loopback: true
@@ -243,21 +244,21 @@ fn test_http_post_json_pinned_capped_security_and_caps() {
 	assert ok.status_code == 200
 	assert ok.body == '{"ok":true}'
 
-	if _ := http_post_json_pinned_capped('http://127.0.0.1:${port}/big', '{}', OutboundPinnedPostOptions{
+	if _ := sys.http_post_json_pinned_capped('http://127.0.0.1:${port}/big', '{}', OutboundPinnedPostOptions{
 		timeout:        2 * time.second
 		max_resp_bytes: 64
 		allow_loopback: true
 	}) {
 		assert false, 'oversized response must be rejected'
 	}
-	if _ := http_post_json_pinned_capped('http://127.0.0.1:${port}/gzip', '{}', OutboundPinnedPostOptions{
+	if _ := sys.http_post_json_pinned_capped('http://127.0.0.1:${port}/gzip', '{}', OutboundPinnedPostOptions{
 		timeout:        2 * time.second
 		max_resp_bytes: 64
 		allow_loopback: true
 	}) {
 		assert false, 'unexpected Content-Encoding must be rejected'
 	}
-	if _ := http_post_json_pinned_capped('http://127.0.0.1:${port}/te', '{}', OutboundPinnedPostOptions{
+	if _ := sys.http_post_json_pinned_capped('http://127.0.0.1:${port}/te', '{}', OutboundPinnedPostOptions{
 		timeout:        2 * time.second
 		max_resp_bytes: 64
 		allow_loopback: true

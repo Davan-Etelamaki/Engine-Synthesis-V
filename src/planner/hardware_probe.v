@@ -3,17 +3,7 @@ module planner
 
 import json2
 import os
-
-#flag linux -ldl
-#include <dlfcn.h>
-
-fn C.dlopen(filename &char, flags int) voidptr
-fn C.dlsym(handle voidptr, symbol &char) voidptr
-fn C.dlclose(handle voidptr) int
-
-const hp_rtld_lazy = 1
-const hp_rtld_local = 0
-const hp_rtld_noload = 4
+import sys
 
 // CUDA driver CUdevice_attribute constants.
 const cu_attr_max_threads_per_sm = 39
@@ -119,10 +109,13 @@ fn cu_get_attr(fn_attr FnCuDeviceGetAttribute, dev int, attr int, name string) !
 }
 
 pub fn probe_hardware_live(device_idx int, mem_bw_gbs_override f64) !HardwareSpec {
-	mut h := C.dlopen(c'libcuda.so.1', hp_rtld_lazy | hp_rtld_local | hp_rtld_noload)
+	mut h := unsafe { nil }
+	if sys.rtld_noload_flag != 0 {
+		h = sys.dlopen('libcuda.so.1', sys.rtld_lazy_flag | sys.rtld_local_flag | sys.rtld_noload_flag)
+	}
 	mut owns_handle := false
 	if h == unsafe { nil } {
-		h = C.dlopen(c'libcuda.so.1', hp_rtld_lazy | hp_rtld_local)
+		h = sys.dlopen('libcuda.so.1', sys.rtld_lazy_flag | sys.rtld_local_flag)
 		owns_handle = h != unsafe { nil }
 	}
 	if h == unsafe { nil } {
@@ -130,14 +123,14 @@ pub fn probe_hardware_live(device_idx int, mem_bw_gbs_override f64) !HardwareSpe
 	}
 	defer {
 		if owns_handle {
-			_ = C.dlclose(h)
+			_ = sys.dlclose(h)
 		}
 	}
-	p_init := C.dlsym(h, c'cuInit')
-	p_count := C.dlsym(h, c'cuDeviceGetCount')
-	p_get := C.dlsym(h, c'cuDeviceGet')
-	p_name := C.dlsym(h, c'cuDeviceGetName')
-	p_attr := C.dlsym(h, c'cuDeviceGetAttribute')
+	p_init := sys.dlsym(h, 'cuInit')
+	p_count := sys.dlsym(h, 'cuDeviceGetCount')
+	p_get := sys.dlsym(h, 'cuDeviceGet')
+	p_name := sys.dlsym(h, 'cuDeviceGetName')
+	p_attr := sys.dlsym(h, 'cuDeviceGetAttribute')
 	if p_init == unsafe { nil } || p_count == unsafe { nil } || p_get == unsafe { nil }
 		|| p_name == unsafe { nil } || p_attr == unsafe { nil } {
 		return error('libcuda.so.1 missing required driver symbols')

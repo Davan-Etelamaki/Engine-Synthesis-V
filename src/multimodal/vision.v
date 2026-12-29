@@ -1,59 +1,8 @@
 module multimodal
 
+import contracts
 import json2
-import loader
 import os
-
-#include <arpa/inet.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <poll.h>
-#include <signal.h>
-#include <spawn.h>
-#include <sys/socket.h>
-#include <sys/wait.h>
-#include <unistd.h>
-
-struct C.addrinfo {
-	ai_flags     int
-	ai_family    int
-	ai_socktype  int
-	ai_protocol  int
-	ai_addrlen   u32
-	ai_addr      voidptr
-	ai_canonname &char
-	ai_next      &C.addrinfo
-}
-
-@[typedef]
-struct C.posix_spawn_file_actions_t {}
-
-struct C.pollfd {
-mut:
-	fd      i32
-	events  i16
-	revents i16
-}
-
-fn C.inet_pton(af i32, src &char, dst voidptr) i32
-fn C.getaddrinfo(node &char, service &char, hints &C.addrinfo, res &&C.addrinfo) i32
-fn C.freeaddrinfo(res &C.addrinfo)
-fn C.getnameinfo(sa voidptr, salen u32, host &char, hostlen u32, serv &char, servlen u32, flags i32) i32
-fn C.posix_spawn_file_actions_init(file_actions &C.posix_spawn_file_actions_t) i32
-fn C.posix_spawn_file_actions_destroy(file_actions &C.posix_spawn_file_actions_t) i32
-fn C.posix_spawn_file_actions_addopen(file_actions &C.posix_spawn_file_actions_t, fd i32, path &char, oflag i32, mode u32) i32
-fn C.posix_spawn_file_actions_adddup2(file_actions &C.posix_spawn_file_actions_t, fd i32, newfd i32) i32
-fn C.posix_spawn_file_actions_addclose(file_actions &C.posix_spawn_file_actions_t, fd i32) i32
-fn C.posix_spawnp(pid &i32, file &char, file_actions &C.posix_spawn_file_actions_t, attrp voidptr, argv &&char, envp &&char) i32
-fn C.pipe(fds &i32) i32
-fn C.fcntl(fd i32, cmd i32, arg i32) i32
-fn C.read(fd i32, buf voidptr, count u64) i64
-fn C.close(fd i32) i32
-fn C.poll(fds &C.pollfd, nfds u64, timeout i32) i32
-fn C.waitpid(pid i32, status &i32, options i32) i32
-fn C.kill(pid i32, sig i32) i32
 
 pub struct ImagePatchConfig {
 pub:
@@ -64,28 +13,28 @@ pub:
 
 pub struct VisionTensorIndex {
 pub:
-	tensors            map[string]loader.TensorLoc
-	patch_embed_proj   ?loader.TensorLoc
-	merger_proj        ?loader.TensorLoc
+	tensors            map[string]contracts.VisionTensorLoc
+	patch_embed_proj   ?contracts.VisionTensorLoc
+	merger_proj        ?contracts.VisionTensorLoc
 	num_vision_blocks  int
 	total_vision_bytes u64
 }
 
-pub fn build_vision_tensor_index(manifest loader.ModelManifest) VisionTensorIndex {
-	mut idx := map[string]loader.TensorLoc{}
+pub fn build_vision_tensor_index(manifest contracts.VisionTensorSource) VisionTensorIndex {
+	mut idx := map[string]contracts.VisionTensorLoc{}
 	mut total_bytes := u64(0)
 	mut max_block := -1
-	mut patch_proj := ?loader.TensorLoc(none)
-	mut merger := ?loader.TensorLoc(none)
+	mut patch_proj := ?contracts.VisionTensorLoc(none)
+	mut merger := ?contracts.VisionTensorLoc(none)
 
-	for si, s in manifest.shards {
+	for si, s in manifest.shards_view() {
 		for name, meta in s.tensors {
 			if name.starts_with('visual.') || name.starts_with('vision_tower.')
 				|| name.starts_with('model.visual.') || name.starts_with('mm_projector.')
 				|| name.starts_with('vision_encoder.') || name.starts_with('patch_merger.')
 				|| name.starts_with('vision_language_adapter.')
 				|| name.starts_with('pre_mm_projector_norm.') {
-				loc := loader.TensorLoc{
+				loc := contracts.VisionTensorLoc{
 					shard_idx:   si
 					shard_path:  s.path
 					data_offset: s.data_offset
@@ -135,14 +84,14 @@ pub fn (v &VisionTensorIndex) has_vision() bool {
 	return v.tensors.len > 0
 }
 
-pub fn (v &VisionTensorIndex) find_tensor(name string) ?loader.TensorLoc {
+pub fn (v &VisionTensorIndex) find_tensor(name string) ?contracts.VisionTensorLoc {
 	return v.tensors[name] or { return none }
 }
 
 pub const max_image_dim = u64(16384)
 pub const max_image_pixels = u64(64) * 1024 * 1024
-pub const max_http_image_bytes = 32 * 1024 * 1024
-pub const max_vision_pixels_cap = 1024 * 1024
+pub const max_http_image_bytes = contracts.max_http_image_bytes
+pub const max_vision_pixels_cap = contracts.max_vision_pixels_cap
 
 pub struct DecodedImage {
 pub:
@@ -153,19 +102,7 @@ pub:
 	rgb      []u8 // width * height * 3 (RGB8)
 }
 
-pub struct EncodedImageTokens {
-pub:
-	embeds_f16         []u16 // [num_tokens * hidden_size] FP16
-	num_tokens         int
-	hidden_size        int
-	grid_t             int = 1
-	grid_h             int
-	grid_w             int
-	img_hash           u64
-	embeddings         []f32   // optional legacy FP32 view
-	deepstack_layers   []int   // ViT block indices tapped for DeepStack injection
-	deepstack_features [][]u16 // per-tap [num_tokens * hidden_size] FP16 features
-}
+pub type EncodedImageTokens = contracts.EncodedImageTokens
 
 pub struct EncodedVideoTokens {
 pub:
@@ -179,44 +116,9 @@ pub:
 
 // ---- Vision Model Config (Qwen3-VL / Qwen4Exp / Qwen4Moe) ----
 
-pub enum VisionAttentionMode {
-	causal
-	bidirectional
-}
+pub type VisionAttentionMode = contracts.VisionAttentionMode
 
-pub struct VisionModelConfig {
-pub mut:
-	depth                   int                 = 27
-	hidden_size             int                 = 1152
-	num_heads               int                 = 16
-	head_dim                int                 = 72
-	intermediate_size       int                 = 4304
-	patch_size              int                 = 16
-	temporal_patch_size     int                 = 2
-	spatial_merge_size      int                 = 2
-	num_position_embeddings int                 = 2304
-	out_hidden_size         int                 = 2048
-	rope_theta              f32                 = 10000.0
-	layernorm_eps           f32                 = 1e-6
-	vision_start_token_id   int                 = 248053
-	vision_end_token_id     int                 = 248054
-	image_token_id                  int                 = 248056
-	image_break_token_id            int
-	video_token_id                  int                 = 248057
-	is_pixtral                      bool
-	add_pre_mm_projector_layer_norm bool
-	projector_gelu_tanh             bool
-	min_pixels                      int                 = 65536
-	max_pixels              int                 = max_vision_pixels_cap
-	max_tokens              int                 // 0 = derive from max_pixels; >0 caps merged visual tokens per image
-	attention_mode          VisionAttentionMode = .bidirectional
-	bypass_prefix_cache     bool
-	image_mean               [3]f32 = [f32(0.5), f32(0.5), f32(0.5)]!
-	image_std                [3]f32 = [f32(0.5), f32(0.5), f32(0.5)]!
-	key_prefix               string = 'model.visual'
-	deepstack_visual_indexes []int
-	alpha_mode               AlphaCompositeMode = .solid_white
-}
+pub type VisionModelConfig = contracts.VisionModelConfig
 
 // Compute effective (min_pixels, max_pixels) enforcing both max_vision_pixels_cap and vision.max_tokens.
 pub fn effective_min_max_pixels(vcfg VisionModelConfig) (int, int) {
@@ -245,18 +147,7 @@ pub fn effective_min_max_pixels(vcfg VisionModelConfig) (int, int) {
 }
 
 // Non-causal image span-split metadata and explicit prefix-cache bypass descriptor.
-pub struct ImageSpanMeta {
-pub:
-	start_pos       int
-	num_tokens      int
-	grid_t          int = 1
-	grid_h          int
-	grid_w          int
-	img_hash        u64
-	attn_mode       VisionAttentionMode = .bidirectional
-	allow_split     bool
-	bypass_kv_cache bool
-}
+pub type ImageSpanMeta = contracts.ImageSpanMeta
 
 // Adjust a chunked-prefill chunk boundary [chunk_start, proposed_end) so that non-causal
 // (bidirectional) image spans are never split mid-span across two chunks.

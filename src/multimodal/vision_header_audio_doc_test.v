@@ -2,6 +2,7 @@
 // content-SHA256 refs, header-only dimension sniffing, ViT, audio, docs, DiT.
 module multimodal
 
+import contracts
 import encoding.base64
 import encoding.binary
 import math
@@ -248,7 +249,7 @@ fn test_content_sha256_refs_and_leave_out_oldest_eviction() {
 		ImageEvictionEntry{ index: 4, img_hash: 50, num_tokens: 250 },
 	]
 	// Budget by max_images=3 -> drops oldest [0, 1], keeps [2, 3, 4] in ascending order
-	p_cnt := plan_leave_out_oldest_images(entries, 3, 0)
+	p_cnt := contracts.plan_leave_out_oldest_images(entries, 3, 0)
 	assert p_cnt.evicted_indices == [0, 1]
 	assert p_cnt.kept_indices == [2, 3, 4]
 	assert p_cnt.kept_tokens == 700 && p_cnt.evicted_tokens == 300
@@ -256,7 +257,7 @@ fn test_content_sha256_refs_and_leave_out_oldest_eviction() {
 
 	// Budget by max_total_tokens=600 -> drops [0, 1, 2], keeps [3, 4] (550 <= 600);
 	// tightness invariant: adding back newest evicted entry (2: 150) would give 700 > 600!
-	p_tok := plan_leave_out_oldest_images(entries, 0, 600)
+	p_tok := contracts.plan_leave_out_oldest_images(entries, 0, 600)
 	assert p_tok.evicted_indices == [0, 1, 2]
 	assert p_tok.kept_indices == [3, 4]
 	assert p_tok.kept_tokens == 550 && p_tok.kept_tokens <= 600
@@ -269,7 +270,7 @@ fn test_content_sha256_refs_and_leave_out_oldest_eviction() {
 		ImageEvictionEntry{ index: 2, img_hash: 30, num_tokens: 200, pinned: false },
 		ImageEvictionEntry{ index: 3, img_hash: 40, num_tokens: 200, pinned: false },
 	]
-	p_pin := plan_leave_out_oldest_images(pinned_entries, 2, 0)
+	p_pin := contracts.plan_leave_out_oldest_images(pinned_entries, 2, 0)
 	assert p_pin.evicted_indices == [1, 2]
 	assert p_pin.kept_indices == [0, 3]
 
@@ -278,7 +279,7 @@ fn test_content_sha256_refs_and_leave_out_oldest_eviction() {
 		ImageEvictionEntry{ index: 0, img_hash: 10, num_tokens: 100, pinned: true },
 		ImageEvictionEntry{ index: 1, img_hash: 20, num_tokens: 100, pinned: true },
 	]
-	p_hard := plan_leave_out_oldest_images(all_pinned, 1, 0)
+	p_hard := contracts.plan_leave_out_oldest_images(all_pinned, 1, 0)
 	assert p_hard.evicted_indices == [0]
 	assert p_hard.kept_indices == [1]
 
@@ -311,7 +312,7 @@ fn test_content_sha256_refs_and_leave_out_oldest_eviction() {
 			num_tokens: toks
 		}
 	}
-	plan_e2e := plan_leave_out_oldest_images(entries_e2e, 2, 0)
+	plan_e2e := contracts.plan_leave_out_oldest_images(entries_e2e, 2, 0)
 	assert plan_e2e.evicted_indices == [0]
 	assert plan_e2e.kept_indices == [1, 2]
 }

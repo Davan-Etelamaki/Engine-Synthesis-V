@@ -2,6 +2,10 @@
 // Targets: es_kv_{pthfa_int8_attn,swa_4warp_decode}_f16, es_kv_sku_tuning_plan, es_gdn_{chunk32_bf16_splitk_wy,
 //   deferred_replay_flush,per_key_channel_decay_pdl,tree_spec_conv_verify}_f32, es_qsa_*, es_lmhead_*, es_graph_*.
 // Invariants: ULP/max_err vs ref, causal poison guards, and 3-stream DMA graph switch safety.
+#include "es_kernels/common.h"
+#include "es_kernels/gdn.h"
+#include "es_kernels/kv_attn.h"
+#include "es_kernels/kv_cache.h"
 #include "test_common.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -110,51 +114,32 @@ es_status_t es_gdn_per_key_channel_decay_pdl_f32(
     const float* g_kc, const float* beta, float* y_out,
     int H, int Dk, int Dv, es_stream_t stream);
 
-// Conditional graph switch, 3-stream overlap & MemOp DMA
-typedef struct es_verify_packet_t {
+// Conditional graph switch, 3-stream overlap & MemOp DMA (types/decls via es_kernels/common.h)
+struct es_verify_packet_t {
     int32_t width;
     int32_t seq_id;
     int32_t base_pos;
     int32_t flags;
     int32_t draft_ids[8];
-} es_verify_packet_t;
+};
 
-typedef struct es_graph_registry_profile_t {
+struct es_graph_registry_profile_t {
     int32_t sm_arch;
     int32_t max_graph_batch;
     int32_t supports_pdl;
     int32_t supports_cond_switch;
     int32_t verify_buckets[3];
     int32_t l2_persist_mib;
-} es_graph_registry_profile_t;
+};
 
-es_status_t es_graph_switch_verify_create(
-    void** out_handle, int32_t* d_width, int32_t* d_packet_tokens,
-    float* d_out_scores, int32_t* d_executed_width);
-es_status_t es_graph_switch_verify_launch(
-    void* handle, const es_verify_packet_t* host_pinned_packet, es_stream_t stream);
-es_status_t es_graph_switch_verify_destroy(void* handle);
-es_status_t es_three_stream_overlap_step(
-    float* d_main, float* d_aux, float* d_bg, float* d_out, int n,
-    es_stream_t main_stream, es_stream_t aux_stream, es_stream_t bg_stream);
-es_status_t es_stream_write_value32_dma(
-    uint32_t* host_mapped_flag, uint32_t value, int32_t* out_used_driver_memop, es_stream_t stream);
-es_status_t es_graph_cost_probe_us(
-    void* handle, const es_verify_packet_t* host_pinned_packet, int iters,
-    float* out_eager_us, float* out_graph_us, int32_t* out_recommend_graph, es_stream_t stream);
-es_status_t es_graph_registry_select_profile(
-    int32_t sm_major, int32_t sm_minor, int32_t sm_count,
-    es_graph_registry_profile_t* out_profile);
-
-// SKU tuning plan, 4-warp SWA decode & PTHFA Int8 attention
-typedef struct es_kv_sku_tuning_plan_t {
+struct es_kv_sku_tuning_plan_t {
     int32_t decode_wave_target;
     int32_t l2_arena_mib;
     int32_t prompt_rows;
     int32_t swa_4warp_smem_bytes;
     int32_t num_graph_buckets;
     int32_t graph_buckets[10];
-} es_kv_sku_tuning_plan_t;
+};
 
 es_status_t es_kv_sku_tuning_plan(
     int32_t sm_major, int32_t sm_minor, int32_t sm_count,
@@ -984,7 +969,7 @@ static void test_graph_switch_3stream_dma_registry(int& fails) {
     CUDA_CHECK(cudaMalloc(&d_exec_w, sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_out_sc, 8 * sizeof(float)));
 
-    void* ghandle = nullptr;
+    es_graph_switch_handle_t ghandle = nullptr;
     ES_CHECK(es_graph_switch_verify_create(&ghandle, d_width, d_packet, d_out_sc, d_exec_w));
 
     es_verify_packet_t* h_pkt = nullptr;
@@ -1028,7 +1013,7 @@ static void test_graph_switch_3stream_dma_registry(int& fails) {
     CUDA_CHECK(cudaMemset(d_m, 0, N3 * sizeof(float)));
     CUDA_CHECK(cudaMemset(d_a, 0, N3 * sizeof(float)));
     CUDA_CHECK(cudaMemset(d_b, 0, N3 * sizeof(float)));
-    ES_CHECK(es_three_stream_overlap_step(d_m, d_a, d_b, d_o, N3, s_main, s_aux, s_bg));
+    ES_CHECK(es_three_stream_overlap_step(d_m, d_a, d_b, d_o, N3, reinterpret_cast<es_stream_t>(s_main), reinterpret_cast<es_stream_t>(s_aux), reinterpret_cast<es_stream_t>(s_bg)));
     CUDA_CHECK(cudaStreamSynchronize(s_main));
     std::vector<float> h_o(N3);
     CUDA_CHECK(cudaMemcpy(h_o.data(), d_o, N3 * sizeof(float), cudaMemcpyDeviceToHost));
@@ -1041,7 +1026,7 @@ static void test_graph_switch_3stream_dma_registry(int& fails) {
     CUDA_CHECK(cudaHostAlloc(&h_flag, sizeof(uint32_t), cudaHostAllocMapped));
     *h_flag = 0u;
     int32_t used_driver = -1;
-    ES_CHECK(es_stream_write_value32_dma(h_flag, 0xA5A55A5Au, &used_driver, s_main));
+    ES_CHECK(es_stream_write_value32_dma(h_flag, 0xA5A55A5Au, &used_driver, reinterpret_cast<es_stream_t>(s_main)));
     CUDA_CHECK(cudaStreamSynchronize(s_main));
     if (*h_flag != 0xA5A55A5Au) ok = false;
 

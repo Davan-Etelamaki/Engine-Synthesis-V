@@ -1,0 +1,445 @@
+			<!-- Right Column: Output Viewer & Stateless Session Gallery -->
+			<div class="panel img-studio-col img-studio-col-output">
+				<div class="panel-head" style="flex-wrap:wrap; gap:6px;">
+					<h3 class="panel-title">Output</h3>
+					<div class="action-row" style="gap:6px; align-items:center;">
+						<select id="img_compare_mode" aria-label="Before and after compare source" style="font-size:11px; padding:2px 6px;">
+							<option value="off">Compare: Off</option>
+							<option value="canvas">Before: Canvas</option>
+							<option value="control">Before: Control Map</option>
+						</select>
+						<span id="img_out_dims_meta" class="meta mono">&mdash;</span>
+					</div>
+				</div>
+
+				<div id="img_error_banner" class="img-studio-error-banner" role="alert">
+					<div>
+						<span id="img_error_code" class="img-studio-error-code" style="display:none;"></span>
+						<span id="img_error_msg"></span>
+					</div>
+					<button id="img_error_dismiss_btn" type="button" class="sm" aria-label="Dismiss error">&times;</button>
+				</div>
+
+				<div id="img_out_frame" class="img-studio-out-frame">
+					<img id="img_live_preview" class="img-studio-live-preview" alt="Live generation preview">
+					<div id="img_out_loading" class="img-studio-out-loading">
+						<div class="img-studio-spinner"></div>
+						<span id="img_out_loading_txt">Generating image...</span>
+					</div>
+					<img id="img_output" alt="Generated image output" title="Click to zoom">
+					<div id="img_compare_wrap" class="img-studio-compare-wrap" aria-label="Before and after comparison">
+						<img id="img_compare_after" alt="After generated output">
+						<img id="img_compare_before" class="img-studio-compare-before" alt="Before source image">
+						<div id="img_compare_handle" class="img-studio-compare-handle" role="slider" tabindex="0" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" aria-label="Split comparison position"></div>
+						<span id="img_compare_tag_before" class="img-studio-compare-tag left">Before</span>
+						<span class="img-studio-compare-tag right">After</span>
+					</div>
+					<span id="img_output_empty" class="meta" style="text-align:center; max-width:280px;">Generated images render directly in-browser from base64 (never saved to server disk).</span>
+				</div>
+
+				<div class="action-row" style="flex-wrap:wrap; gap:6px;">
+					<a id="img_download_link" class="sm" style="display:none; text-decoration:none; padding:4px 9px; border:1px solid rgba(56,189,248,0.45); border-radius:var(--radius-sm); background:var(--acc-soft); color:#7dd3fc; font-size:11.5px; font-weight:600;" download="generated.png">Download</a>
+					<button id="img_out_upscale_btn" type="button" class="sm primary" disabled title="2x upscale via edit pass (denoise 0.35, 10 steps)">Upscale 2&times;</button>
+					<button id="img_out_refine_btn" type="button" class="sm" disabled title="Detect subject/face regions with vision assistant and run feathered full-res refine">Detail Refine</button>
+					<button id="img_out_send_canvas_btn" type="button" class="sm" disabled>Send to Canvas</button>
+					<button id="img_out_use_cn_btn" type="button" class="sm" disabled>Use as ControlNet</button>
+					<button id="img_out_copy_seed_btn" type="button" class="sm" disabled>Copy Seed</button>
+					<button id="img_out_copy_params_btn" type="button" class="sm" disabled>Copy Params JSON</button>
+				</div>
+
+				<details id="img_drawer_postproc" class="img-studio-drawer">
+					<summary>
+						<span class="img-studio-drawer-title">Post-Process / Extras</span>
+					</summary>
+					<div class="img-studio-drawer-body">
+						<div class="img-studio-row-3">
+							<label class="img-studio-field">Resampler
+								<select id="img_pp_resampler">
+									<option value="lanczos3">Lanczos3</option>
+									<option value="bicubic">Bicubic</option>
+									<option value="bilinear">Bilinear</option>
+								</select>
+							</label>
+							<label class="img-studio-field">Scale <input id="img_pp_scale" type="number" min="1" max="4" step="0.5" value="1"></label>
+							<label class="img-studio-field">Gamma <input id="img_pp_gamma" type="number" min="0.2" max="3" step="0.05" value="1.0"></label>
+						</div>
+						<div class="img-studio-row-2">
+							<label class="img-studio-field">Sharpen <input id="img_pp_sharpen" type="number" min="0" max="2" step="0.1" value="0"></label>
+							<div style="display:flex; flex-direction:column; gap:4px; justify-content:center;">
+								<label class="ctrl-group"><input id="img_pp_auto_levels" type="checkbox"> Auto-Levels</label>
+								<label class="ctrl-group"><input id="img_pp_cutout" type="checkbox"> Foreground Cutout</label>
+							</div>
+						</div>
+						<div class="action-row" style="justify-content:flex-end;">
+							<button id="img_pp_run_btn" type="button" class="sm primary" disabled>Run Post-Process</button>
+						</div>
+					</div>
+				</details>
+
+				<details id="img_drawer_loopback" class="img-studio-drawer">
+					<summary>
+						<span class="img-studio-drawer-title">Loopback Pass</span>
+					</summary>
+					<div class="img-studio-drawer-body">
+						<div class="img-studio-row-4">
+							<label class="img-studio-field">Iters <input id="img_lb_iters" type="number" min="1" max="16" value="4"></label>
+							<label class="img-studio-field">Decay <input id="img_lb_decay" type="number" min="0.5" max="1" step="0.05" value="0.95"></label>
+							<label class="img-studio-field">Zoom <input id="img_lb_zoom" type="number" min="0.9" max="1.25" step="0.01" value="1.0"></label>
+							<label class="img-studio-field">Rotate&deg; <input id="img_lb_rotate" type="number" min="-15" max="15" step="1" value="0"></label>
+						</div>
+						<div class="action-row" style="justify-content:space-between; align-items:center;">
+							<label class="ctrl-group"><input id="img_lb_color_lock" type="checkbox" checked> Color Lock</label>
+							<button id="img_lb_run_btn" type="button" class="sm primary">Run Loopback</button>
+						</div>
+					</div>
+				</details>
+
+				<details class="img-studio-drawer">
+					<summary>
+						<span class="img-studio-drawer-title">Generation Metadata</span>
+					</summary>
+					<div class="img-studio-drawer-body">
+						<pre id="img_meta_out" class="json-box" style="margin:0; white-space:pre-wrap; word-break:break-word;">No generation yet.</pre>
+					</div>
+				</details>
+
+				<div style="border-top:1px solid var(--border); padding-top:8px;">
+					<div class="img-studio-field-head" style="margin-bottom:6px; flex-wrap:wrap; gap:4px;">
+						<div style="display:flex; align-items:center; gap:6px;">
+							<span class="sub-heading" style="margin:0;">Session Gallery</span>
+							<span id="img_gallery_count" class="img-studio-count-badge">0 / 24</span>
+						</div>
+						<div class="action-row" style="gap:4px; flex-wrap:wrap;">
+							<button id="img_gallery_fav_btn" type="button" class="sm" aria-label="Toggle favorite" title="Toggle favorite on selected output" disabled>&#9734;</button>
+							<button id="img_gallery_ab_btn" type="button" class="sm" title="Side-by-side A/B compare" disabled>A/B</button>
+							<button id="img_gallery_zip_btn" type="button" class="sm" title="Export gallery as uncompressed ZIP" disabled>ZIP</button>
+							<button id="img_gallery_clear_btn" type="button" class="sm" disabled>Clear</button>
+						</div>
+					</div>
+					<div class="action-row" style="gap:4px; margin-bottom:6px; flex-wrap:wrap;">
+						<input id="img_gallery_search" type="search" placeholder="Search prompt, model, seed, tag..." aria-label="Search session gallery" style="flex:1; min-width:120px; font-size:11.5px; padding:3px 6px;">
+						<label class="ctrl-group" style="font-size:11px;"><input id="img_gallery_fav_filter" type="checkbox"> &#9733; Only</label>
+					</div>
+					<div class="action-row" style="gap:4px; margin-bottom:6px; flex-wrap:wrap; align-items:center;">
+						<input id="img_gallery_tags_input" type="text" placeholder="Selected image tags (comma-separated)..." aria-label="Selected image tags" style="flex:1; min-width:120px; font-size:11px; padding:3px 6px;" disabled>
+						<label class="ctrl-group" style="font-size:10.5px;" title="Session-only in-memory gallery pin; OFF by default; zero disk persistence"><input id="img_gallery_persist_chk" type="checkbox"> Pin in session memory</label>
+						<button id="img_gallery_clear_db_btn" type="button" class="sm" style="display:none;">Clear Pinned</button>
+					</div>
+					<div id="img_gallery_strip" class="img-studio-gallery">
+						<span class="meta" style="grid-column:1 / -1;">Stateless RAM-only history &mdash; clears on page reload.</span>
+					</div>
+				</div>
+			</div>
+			</div>
+		</div>
+
+		<!-- Parameter Grid Sub-Tab -->
+		<div id="img_panel_grid" class="panel img-studio-stack" style="margin-top:4px;">
+			<div class="panel-head" style="flex-wrap:wrap; gap:8px;">
+				<h3 class="panel-title">Parameter Grid (X / Y / Z Matrix)</h3>
+				<span id="img_grid_status" class="meta mono">idle</span>
+			</div>
+			<div class="img-studio-row-3">
+				<label class="img-studio-field">X Axis
+					<select id="img_grid_x_axis">
+						<option value="steps">steps</option>
+						<option value="cfg_scale">cfg_scale</option>
+						<option value="sampler">sampler</option>
+						<option value="scheduler">scheduler</option>
+						<option value="seed">seed</option>
+						<option value="strength">strength</option>
+						<option value="controlnet_weight">controlnet_weight</option>
+						<option value="prompt_diff">prompt_diff</option>
+					</select>
+				</label>
+				<label class="img-studio-field">X Values (comma-separated)
+					<input id="img_grid_x_vals" type="text" placeholder="e.g. 4, 8, 16">
+				</label>
+				<label class="img-studio-field">Mode
+					<select id="img_grid_mode">
+						<option value="txt2img">Text to Image</option>
+						<option value="img2img">Image to Image (Canvas)</option>
+					</select>
+				</label>
+			</div>
+			<div class="img-studio-row-3">
+				<label class="img-studio-field">Y Axis (optional)
+					<select id="img_grid_y_axis">
+						<option value="none">(none)</option>
+						<option value="steps">steps</option>
+						<option value="cfg_scale">cfg_scale</option>
+						<option value="sampler">sampler</option>
+						<option value="scheduler">scheduler</option>
+						<option value="seed">seed</option>
+						<option value="strength">strength</option>
+						<option value="controlnet_weight">controlnet_weight</option>
+						<option value="prompt_diff">prompt_diff</option>
+					</select>
+				</label>
+				<label class="img-studio-field">Y Values (comma-separated)
+					<input id="img_grid_y_vals" type="text" placeholder="e.g. 1.0, 4.0, 7.0">
+				</label>
+				<label class="img-studio-field">Z Axis (optional)
+					<select id="img_grid_z_axis">
+						<option value="none">(none)</option>
+						<option value="steps">steps</option>
+						<option value="cfg_scale">cfg_scale</option>
+						<option value="sampler">sampler</option>
+						<option value="scheduler">scheduler</option>
+						<option value="seed">seed</option>
+						<option value="strength">strength</option>
+						<option value="controlnet_weight">controlnet_weight</option>
+						<option value="prompt_diff">prompt_diff</option>
+					</select>
+				</label>
+			</div>
+			<div class="img-studio-row-2">
+				<label class="img-studio-field">Z Values (comma-separated)
+					<input id="img_grid_z_vals" type="text" placeholder="e.g. cinematic, moody, studio">
+				</label>
+				<div class="action-row" style="align-items:flex-end; gap:6px; flex-wrap:wrap;">
+					<button id="img_grid_run_btn" type="button" class="sm primary">Run Grid</button>
+					<button id="img_grid_cancel_btn" type="button" class="sm" disabled>Cancel</button>
+					<button id="img_grid_adopt_btn" type="button" class="sm" disabled>Adopt Selected</button>
+					<button id="img_grid_contact_sheet_btn" type="button" class="sm" disabled>Download Contact Sheet</button>
+				</div>
+			</div>
+			<div class="table-scroll">
+				<div id="img_grid_output" class="meta">Configure X (and optional Y/Z) values above, then click Run Grid. Click any result cell to inspect or adopt its settings.</div>
+			</div>
+		</div>
+
+		<!-- Batch Multi-File Edit Queue Sub-Tab -->
+		<div id="img_panel_batch" class="panel img-studio-stack" style="margin-top:4px;">
+			<div class="panel-head" style="flex-wrap:wrap; gap:8px;">
+				<h3 class="panel-title">Batch Multi-File Edit Queue</h3>
+				<span id="img_batch_status" class="meta mono">idle</span>
+			</div>
+			<div id="img_batch_drop" class="img-studio-drop-compact">
+				<div style="margin-bottom:8px;">Drop multiple images here to run sequential edits or post-processing in-browser.</div>
+				<div class="action-row" style="justify-content:center; flex-wrap:wrap; gap:8px; align-items:center;">
+					<label class="ctrl-group">Operation
+						<select id="img_batch_mode">
+							<option value="edit">Edit (/v1/images/edits)</option>
+							<option value="postprocess">Post-Process (/v1/image/postprocess)</option>
+						</select>
+					</label>
+					<label class="sm img-studio-file-btn" style="cursor:pointer; display:inline-flex; align-items:center; padding:5px 12px; border:1px solid var(--border); border-radius:var(--radius-sm); background:var(--surface-2); font-size:12px; color:var(--fg);">
+						Choose Files
+						<input id="img_batch_files" type="file" accept="image/*" multiple>
+					</label>
+					<button id="img_batch_start_btn" type="button" class="sm primary" disabled>Start Queue</button>
+					<button id="img_batch_cancel_btn" type="button" class="sm" disabled>Cancel</button>
+					<button id="img_batch_zip_btn" type="button" class="sm" disabled>Download ZIP</button>
+					<button id="img_batch_clear_btn" type="button" class="sm" disabled>Clear</button>
+				</div>
+			</div>
+			<div class="img-studio-progress-track">
+				<div id="img_batch_progress_bar" class="img-studio-progress-fill"></div>
+			</div>
+			<div class="table-scroll">
+				<table>
+					<thead><tr><th>#</th><th>File</th><th>Status</th><th>Detail</th></tr></thead>
+					<tbody id="img_batch_tbody"><tr><td colspan="4" class="meta">No files queued.</td></tr></tbody>
+				</table>
+			</div>
+		</div>
+
+		<!-- PNG Info Sub-Tab -->
+		<div id="img_panel_pnginfo" class="panel img-studio-stack" style="margin-top:4px;">
+			<div class="panel-head" style="flex-wrap:wrap; gap:8px;">
+				<h3 class="panel-title">PNG Info Reader <span class="meta">(pure in-browser tEXt parser)</span></h3>
+				<div class="action-row" style="gap:6px;">
+					<button id="img_png_inspect_out_btn" type="button" class="sm">Inspect Current Output</button>
+					<button id="img_png_send_txt2img_btn" type="button" class="sm primary" disabled>Send to Text to Image</button>
+					<button id="img_png_send_img2img_btn" type="button" class="sm" disabled>Send to Image to Image</button>
+					<button id="img_png_send_inpaint_btn" type="button" class="sm" disabled>Send to Inpaint</button>
+				</div>
+			</div>
+			<div id="img_png_drop" class="img-studio-png-drop">
+				<div style="margin-bottom:8px;">Drop a generated PNG here to inspect embedded <code>parameters</code> metadata.</div>
+				<label class="sm img-studio-file-btn" style="cursor:pointer; display:inline-flex; align-items:center; padding:5px 12px; border:1px solid var(--border); border-radius:var(--radius-sm); background:var(--surface-2); font-size:12px; color:var(--fg);">
+					Choose PNG File
+					<input id="img_png_file" type="file" accept="image/png,.png">
+				</label>
+			</div>
+			<div id="img_png_preview_wrap" class="img-studio-row-2" style="display:none; align-items:flex-start;">
+				<div style="text-align:center;">
+					<img id="img_png_preview_img" alt="Inspected PNG" style="max-width:100%; max-height:360px; border:1px solid var(--border); border-radius:var(--radius-sm);">
+				</div>
+				<div class="img-studio-stack">
+					<div id="img_png_kv_pills" class="img-studio-pill-row"></div>
+					<pre id="img_png_raw_text" class="json-box" style="margin:0; white-space:pre-wrap; word-break:break-word; max-height:300px; overflow:auto;"></pre>
+				</div>
+			</div>
+		</div>
+
+		<!-- Full-width Asset Manager (Models, LoRAs, Embeddings, ControlNets) -->
+		<div id="img_panel_assets" class="panel" style="margin-top:4px;">
+			<div class="panel-head" style="flex-wrap:wrap; gap:8px;">
+				<h3 class="panel-title">Asset Manager <span class="meta">(stateless streaming upload &amp; inventory)</span></h3>
+				<div class="action-row" style="flex-wrap:wrap; gap:8px; align-items:center;">
+					<span id="img_mgmt_vram" class="img-studio-chip">VRAM: &mdash;</span>
+					<span id="img_mgmt_disk" class="img-studio-chip">Free disk: &mdash;</span>
+					<button id="img_mgmt_refresh_btn" type="button" class="sm">Refresh All</button>
+				</div>
+			</div>
+			<div class="img-studio-asset-tabs">
+				<button type="button" class="sm primary" data-asset-tab="model">Models (<span id="img_cnt_model">0</span>)</button>
+				<button type="button" class="sm" data-asset-tab="lora">LoRAs (<span id="img_cnt_lora">0</span>)</button>
+				<button type="button" class="sm" data-asset-tab="embedding">Embeddings (<span id="img_cnt_embedding">0</span>)</button>
+				<button type="button" class="sm" data-asset-tab="controlnet">ControlNets (<span id="img_cnt_controlnet">0</span>)</button>
+			</div>
+			<div id="img_upload_zone" class="img-studio-upload-zone">
+				<div class="action-row" style="flex-wrap:wrap; gap:8px; align-items:center;">
+					<label class="ctrl-group">Type
+						<select id="img_upload_kind">
+							<option value="model">Model</option>
+							<option value="lora">LoRA</option>
+							<option value="embedding">Embedding</option>
+							<option value="controlnet">ControlNet</option>
+						</select>
+					</label>
+					<input id="img_upload_file" type="file" accept=".safetensors,.pt,.bin,.json" aria-label="Select asset file to upload" style="font-size:12px;">
+					<button id="img_upload_start_btn" type="button" class="sm primary">Upload</button>
+					<button id="img_upload_cancel_btn" type="button" class="sm" style="display:none;">Cancel</button>
+					<span class="meta">Drop .safetensors, .pt, .bin, or .json here (4 MiB chunked stream)</span>
+				</div>
+				<div id="img_upload_progress_wrap" style="display:none; margin-top:8px;">
+					<div class="img-studio-progress-track">
+						<div id="img_upload_progress_bar" class="img-studio-progress-fill"></div>
+					</div>
+					<div id="img_upload_progress_txt" class="meta mono" style="margin-top:4px;">0%</div>
+				</div>
+			</div>
+			<div id="img_mgmt_error" style="display:none; margin-bottom:10px; padding:8px 10px; border:1px solid var(--bad); background:var(--bad-soft); color:#fb7185; border-radius:var(--radius-sm); font-family:var(--font-mono); font-size:12px; white-space:pre-wrap; word-break:break-word;"></div>
+			<div id="img_mgmt_status" class="meta mono" style="display:none; margin-bottom:8px;"></div>
+			<div class="table-scroll">
+				<table>
+					<thead id="img_mgmt_thead"></thead>
+					<tbody id="img_mgmt_tbody"></tbody>
+				</table>
+			</div>
+		</div>
+
+		<!-- Output Lightbox Modal -->
+		<div id="img_lightbox" class="img-studio-lightbox" role="dialog" aria-modal="true" aria-label="Zoomed image preview">
+			<img id="img_lightbox_img" alt="Zoomed generated image">
+			<div class="img-studio-lightbox-bar">
+				<span id="img_lightbox_meta"></span>
+				<button id="img_lightbox_close" type="button" class="sm">Close (Esc)</button>
+			</div>
+		</div>
+
+		<!-- Interactive 18-Keypoint Skeleton Pose Editor Modal -->
+		<div id="img_pose_modal" class="img-studio-modal" role="dialog" aria-modal="true" aria-label="Skeleton Pose Editor">
+			<div class="img-studio-modal-card">
+				<div class="panel-head" style="flex-wrap:wrap; gap:8px;">
+					<h3 class="panel-title">Skeleton Pose Editor (18-Keypoint, Zero Weights)</h3>
+					<div class="action-row" style="gap:6px; flex-wrap:wrap;">
+						<select id="img_pose_person_sel" aria-label="Select pose person" style="min-width:110px;"></select>
+						<button id="img_pose_add_btn" type="button" class="sm">+ Person</button>
+						<button id="img_pose_del_btn" type="button" class="sm">Remove</button>
+						<button id="img_pose_mirror_btn" type="button" class="sm">Mirror H</button>
+						<button id="img_pose_reset_btn" type="button" class="sm">Reset T-Pose</button>
+						<button id="img_pose_close_btn" type="button" class="sm">&times;</button>
+					</div>
+				</div>
+				<canvas id="img_pose_canvas" class="img-studio-pose-canvas" width="512" height="512"></canvas>
+				<div class="action-row" style="justify-content:space-between; flex-wrap:wrap; gap:8px; align-items:center;">
+					<span id="img_pose_hint" class="meta">Drag any keypoint to adjust posture. Exports crisp RGB pose map on black background.</span>
+					<div class="action-row" style="gap:6px;">
+						<button id="img_pose_dl_btn" type="button" class="sm">Download PNG</button>
+						<button id="img_pose_apply_btn" type="button" class="sm primary">Apply to ControlNet</button>
+					</div>
+				</div>
+			</div>
+		</div>
+
+		<!-- Side-by-Side A/B Compare Modal -->
+		<div id="img_ab_modal" class="img-studio-modal" role="dialog" aria-modal="true" aria-label="A/B Image Compare">
+			<div class="img-studio-modal-card">
+				<div class="panel-head" style="flex-wrap:wrap; gap:8px;">
+					<h3 class="panel-title">A / B Side-by-Side Compare</h3>
+					<button id="img_ab_close_btn" type="button" class="sm">Close (Esc)</button>
+				</div>
+				<div class="img-studio-ab-grid">
+					<div class="img-studio-ab-pane">
+						<label class="ctrl-group">Image A <select id="img_ab_sel_a" style="flex:1;"></select></label>
+						<img id="img_ab_img_a" alt="Comparison image A">
+						<pre id="img_ab_meta_a" class="json-box" style="margin:0; font-size:10.5px; max-height:110px; overflow:auto;"></pre>
+					</div>
+					<div class="img-studio-ab-pane">
+						<label class="ctrl-group">Image B <select id="img_ab_sel_b" style="flex:1;"></select></label>
+						<img id="img_ab_img_b" alt="Comparison image B">
+						<pre id="img_ab_meta_b" class="json-box" style="margin:0; font-size:10.5px; max-height:110px; overflow:auto;"></pre>
+					</div>
+				</div>
+			</div>
+		</div>
+
+		<!-- Keyboard Shortcuts Cheat-Sheet Modal -->
+		<div id="img_shortcuts_modal" class="img-studio-modal" role="dialog" aria-modal="true" aria-label="Keyboard Shortcuts">
+			<div class="img-studio-modal-card compact">
+				<div class="panel-head">
+					<h3 class="panel-title">Image Studio Keyboard Shortcuts</h3>
+					<button id="img_shortcuts_close_btn" type="button" class="sm">Close (Esc)</button>
+				</div>
+				<table class="img-studio-kbd-table">
+					<thead><tr><th>Key</th><th>Action</th></tr></thead>
+					<tbody>
+						<tr><td><span class="img-studio-kbd">B</span></td><td>Brush tool</td></tr>
+						<tr><td><span class="img-studio-kbd">E</span></td><td>Eraser tool</td></tr>
+						<tr><td><span class="img-studio-kbd">I</span></td><td>Eyedropper tool</td></tr>
+						<tr><td><span class="img-studio-kbd">L</span></td><td>Polygon lasso tool (Enter/dblclick closes)</td></tr>
+						<tr><td><span class="img-studio-kbd">[</span> / <span class="img-studio-kbd">]</span></td><td>Decrease / increase brush size</td></tr>
+						<tr><td><span class="img-studio-kbd">Ctrl+Z</span> / <span class="img-studio-kbd">Ctrl+Shift+Z</span></td><td>Undo / redo canvas</td></tr>
+						<tr><td><span class="img-studio-kbd">C</span></td><td>Toggle before/after compare</td></tr>
+						<tr><td><span class="img-studio-kbd">Space + Drag</span></td><td>Pan zoomed canvas (or middle-click drag)</td></tr>
+						<tr><td><span class="img-studio-kbd">0</span></td><td>Reset canvas zoom and pan</td></tr>
+						<tr><td><span class="img-studio-kbd">Ctrl+Enter</span></td><td>Run active workflow (inside prompt box)</td></tr>
+						<tr><td><span class="img-studio-kbd">Ctrl+&uarr;/&darr;</span></td><td>Adjust prompt token weight</td></tr>
+						<tr><td><span class="img-studio-kbd">?</span></td><td>Toggle this shortcut guide</td></tr>
+						<tr><td><span class="img-studio-kbd">Esc</span></td><td>Close modal or cancel active lasso</td></tr>
+					</tbody>
+				</table>
+			</div>
+		</div>
+
+		<!-- Inline Prompt Autocomplete Popup -->
+		<div id="img_ac_popup" class="img-studio-ac-popup" role="listbox" aria-label="Prompt autocomplete"></div>
+
+		<!-- Vector / SVG Layer Creator Modal -->
+		<div id="img_layer_modal" class="img-studio-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="img_layer_modal_title">
+			<div class="img-studio-modal">
+				<div class="img-studio-field-head">
+					<strong id="img_layer_modal_title">Add Layer</strong>
+					<button id="img_layer_modal_close_btn" type="button" class="sm" aria-label="Close modal">&times;</button>
+				</div>
+				<label class="img-studio-field">Layer Name
+					<input id="img_layer_modal_name" type="text" placeholder="Vector / SVG Layer">
+				</label>
+				<div id="img_layer_modal_hint" class="meta" style="font-size:11px;"></div>
+				<textarea id="img_layer_modal_input" class="img-studio-textarea" rows="8" aria-label="Layer content input" style="font-family:var(--font-mono); font-size:11.5px;"></textarea>
+				<div id="img_layer_modal_err" class="img-studio-cn-warn" style="display:none;" role="alert"></div>
+				<div class="action-row" style="justify-content:flex-end; gap:6px;">
+					<button id="img_layer_modal_cancel_btn" type="button" class="sm">Cancel</button>
+					<button id="img_layer_modal_submit_btn" type="button" class="sm primary">Add Layer</button>
+				</div>
+			</div>
+		</div>
+
+		<!-- Reference Cutout / Mask Expanded Preview Modal -->
+		<div id="img_ref_preview_modal" class="img-studio-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="img_ref_preview_title">
+			<div class="img-studio-modal">
+				<div class="img-studio-field-head">
+					<strong id="img_ref_preview_title">Reference Preview</strong>
+					<button id="img_ref_preview_close_btn" type="button" class="sm" aria-label="Close preview">&times;</button>
+				</div>
+				<div id="img_ref_preview_meta" class="meta" style="font-size:11px;"></div>
+				<div class="img-studio-ref-preview-stage">
+					<img id="img_ref_preview_img" alt="Reference preview">
+					<canvas id="img_ref_preview_mask_canvas"></canvas>
+				</div>
+			</div>
+		</div>

@@ -4,7 +4,7 @@
 // Validates independent CPU FP64 oracles, Law 33 NaN poison + 256B OOB canaries,
 // tie-break/NaN/-0.0 edge cases, E2M1 round-trip parity, and roofline throughput.
 
-#include "es_kernels/es_gemv_moe_gap.h"
+#include "es_kernels/gemv.h"
 #include "test_common.cuh"
 
 #include <algorithm>

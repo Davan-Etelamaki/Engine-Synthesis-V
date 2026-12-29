@@ -177,7 +177,7 @@ fn test_is_relevant_c_file_cuh_invariance() {
 		assert !is_relevant_c_file(mode, 'kernels/cuda/common/foo.cuh')
 		assert !is_relevant_c_file(mode, 'kernels/cuda/ops/bar.cu')
 		assert !is_relevant_c_file(mode, 'kernels/cuda/ops/sub.c')
-		assert is_relevant_c_file(mode, 'kernels/include/es_kernels.h')
+		assert is_relevant_c_file(mode, 'kernels/include/es_kernels/types.h')
 		assert is_relevant_c_file(mode, 'src/server/helper.c')
 		assert is_relevant_c_file(mode, 'src/server/helper.h')
 		assert is_relevant_c_file(mode, 'v.mod')
@@ -189,13 +189,13 @@ fn test_is_relevant_c_file_cuh_invariance() {
 
 	// cuda_proofs tracks .cuh and .h files (not .cu).
 	assert is_relevant_c_file('cuda_proofs', 'kernels/cuda/common/foo.cuh')
-	assert is_relevant_c_file('cuda_proofs', 'kernels/include/es_kernels.h')
+	assert is_relevant_c_file('cuda_proofs', 'kernels/include/es_kernels/types.h')
 	assert !is_relevant_c_file('cuda_proofs', 'kernels/cuda/ops/bar.cu')
 
 	// CPU kernel C files only affect closures touching src/model, src/diffusion, or src/cuda.
 	assert is_cpu_kernel_c_file('kernels/cpu/es_cpu_kernels.c')
 	assert is_cpu_kernel_c_file('kernels/cpu/es_cpu_kernels.h')
-	assert !is_cpu_kernel_c_file('kernels/include/es_kernels.h')
+	assert !is_cpu_kernel_c_file('kernels/include/es_kernels/types.h')
 	assert !closure_uses_cpu_kernels(['src/server', 'src/tokenizer'])
 	assert closure_uses_cpu_kernels(['src/server', 'src/model'])
 	assert closure_uses_cpu_kernels(['src/diffusion'])

@@ -2,6 +2,7 @@
 // Targets: es_vision_{bf16_to_f16,split_qkv,resize_norm_patchify}_f16, es_rope_mrope_3d{,_yarn}_f16.
 // Invariants: FP64 specs with analytical bounds, Law 33 NaN poison + OOB canaries, sabotage controls, 1800 GB/s roofline.
 
+#include "es_kernels/ops.h"
 #include "nc_proof_common.cuh"
 
 #include <cuda_bf16.h>
@@ -364,7 +365,7 @@ static void test_rope_mrope_3d() {
         const int rc4 = es_rope_mrope_3d_yarn_f16(
             dq.ptr(), dk.ptr(), dpt.cptr(), dph.cptr(), dpw.cptr(), q4_toks, q4_q_heads, q4_kv_heads,
             q4_hd, q4_rot, q4_st, q4_sh, q4_sw, q4_theta, 1.0f,
-            1.0f, 32.0f, 1.0f, 262144, nb_stream);
+            1.0f, 32.0f, 1.0f, 262144, reinterpret_cast<es_stream_t>(nb_stream));
         CUDA_CHECK(cudaStreamSynchronize(nb_stream));
         CUDA_CHECK(cudaStreamDestroy(nb_stream));
         const Err eq4 = compare_f16_vs_f64(dq.download(), r_q);

@@ -2,7 +2,8 @@
 // Targets: es_had128_tc_mma_f16, es_exl3_pair_codebook_dequant_f16, es_lmhead_bitplane_prune_f16,
 //   es_nvfp4_quant_e2m1x2{,_sw}, es_sealkv_cptc10_{encode,decode_attn}_f16.
 // Invariants: max_err bounds vs FP32 reference and lossless 4-over-6 quantization helper checks.
-#include "es_kernels.h"
+#include "es_kernels/gemv.h"
+#include "es_kernels/kv_cache.h"
 #include "../../../kernels/cuda/common/es_nvfp4_4over6.cuh"
 
 #include <cuda_fp16.h>

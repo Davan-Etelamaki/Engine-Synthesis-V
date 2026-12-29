@@ -165,7 +165,7 @@ static void test_pillar5_unprewarmed_and_undersized_capture() {
         CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
         es_status_t st = es_nc_gemv_4b6b_f16(
             gx.cptr(), gt.cptr(), gsuh.cptr(), gsvh.cptr(), gy.ptr(),
-            rows, k_dim, n_dim, 4, pool, s);
+            rows, k_dim, n_dim, 4, pool, reinterpret_cast<es_stream_t>(s));
         cudaGraph_t gr = nullptr;
         cudaError_t end_err = cudaStreamEndCapture(s, &gr);
         if (end_err == cudaSuccess && gr != nullptr) {
@@ -186,7 +186,7 @@ static void test_pillar5_unprewarmed_and_undersized_capture() {
 
     // Prewarm undersized scratch (max_rows=1, max_sum_n=128, max_splitk=2 -> floored to 131072 floats),
     // then verify a larger capture (rows=8, n=12288 -> split_k=4 -> 393216 floats) fails cleanly.
-    ES_CHECK(es_nc_gemv_4b6b_prewarm_scratch(1, 128, 2, s));
+    ES_CHECK(es_nc_gemv_4b6b_prewarm_scratch(1, 128, 2, reinterpret_cast<es_stream_t>(s)));
     CUDA_CHECK(cudaStreamSynchronize(s));
 
     const int32_t big_rows = 8;
@@ -196,7 +196,7 @@ static void test_pillar5_unprewarmed_and_undersized_capture() {
         CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
         es_status_t st = es_nc_gemv_4b6b_f16(
             gx.cptr(), gt.cptr(), gsuh.cptr(), gsvh.cptr(), gy.ptr(),
-            big_rows, k_dim, big_n, 4, pool, s);
+            big_rows, k_dim, big_n, 4, pool, reinterpret_cast<es_stream_t>(s));
         cudaGraph_t gr = nullptr;
         cudaError_t end_err = cudaStreamEndCapture(s, &gr);
         if (end_err == cudaSuccess && gr != nullptr) {
@@ -221,3 +221,4 @@ static void test_pillar5_unprewarmed_and_undersized_capture() {
     ES_CHECK(es_nc_gemv_4b6b_prewarm_scratch(8, 20480, 16, nullptr));
     CUDA_CHECK(cudaDeviceSynchronize());
 }
+#include "es_kernels/nemochonk.h"

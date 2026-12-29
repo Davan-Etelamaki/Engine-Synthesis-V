@@ -17,7 +17,7 @@
 #   from the compiled .so) and verifies compiled CUDA proof binaries under build/tests/<arch>/.
 #
 # Check 4 (Mandatory Runtime Behavioral Receipt Gate):
-#   Executes scripts/gates/runtime_behavioral_gate.sh (reusing its content-hash cache) so
+#   Executes scripts/gates/parity_runtime/runtime_behavioral_gate.sh (reusing its content-hash cache) so
 #   check_symbol_coverage.sh NEVER passes on lexical grep alone.
 #
 # Check 5 (--self-test):
@@ -103,8 +103,8 @@ if [[ -z "${TEST_DIR}" ]]; then
 fi
 
 # Ensure mmap-backed es_gate_scan binary is built and up to date.
-# shellcheck source=lib/ensure_gate_scan.sh
-source "${REPO_ROOT}/scripts/lib/ensure_gate_scan.sh"
+# shellcheck source=lib/gate_helpers/ensure_gate_scan.sh
+source "${REPO_ROOT}/scripts/lib/gate_helpers/ensure_gate_scan.sh"
 
 # ---------------------------------------------------------------------------
 # Check 3: --self-test (1 GREEN + 2 RED sabotage arms)
@@ -236,12 +236,17 @@ if [[ "${SELF_TEST}" -eq 1 ]]; then
     exit $?
 fi
 
-for req in "${SRC_DIR}" "${TEST_DIR}" "${HEADER_FILE}" "${CUDA_TESTS_DIR}"; do
+for req in "${SRC_DIR}" "${TEST_DIR}" "${CUDA_TESTS_DIR}"; do
     if [[ ! -e "${req}" ]]; then
         echo "FATAL: required path missing: ${req}" >&2
         exit 2
     fi
 done
+HEADER_SPLIT_DIR_CHECK="$(dirname "${HEADER_FILE}")/es_kernels"
+if [[ ! -f "${HEADER_FILE}" && ! -d "${HEADER_SPLIT_DIR_CHECK}" ]]; then
+    echo "FATAL: neither ${HEADER_FILE} nor ${HEADER_SPLIT_DIR_CHECK} exists" >&2
+    exit 2
+fi
 
 SCAN_ARGS=()
 if [[ "${REPORT_ONLY}" -eq 1 ]]; then
@@ -271,11 +276,17 @@ verify_cuda_elf_exports_and_proofs() {
         echo "FAIL [cuda_elf_check] nm not found in PATH; cannot verify ${so_path}" >&2
         return 1
     fi
-    local -a hdrs=("${repo_root}/kernels/include/es_kernels.h")
+    local -a hdrs=()
+    [[ -f "${repo_root}/kernels/include/es_kernels.h" ]] && hdrs+=("${repo_root}/kernels/include/es_kernels.h")
     local hf
-    for hf in "${repo_root}/kernels/include/es_kernels"/*.h; do
+    for hf in "${repo_root}/kernels/include/es_kernels"/*.h \
+              "${repo_root}/kernels/include/es_kernels/detail"/*.h; do
         [[ -f "${hf}" ]] && hdrs+=("${hf}")
     done
+    if [[ "${#hdrs[@]}" -eq 0 ]]; then
+        echo "FAIL [cuda_elf_check] zero kernel headers found under ${repo_root}/kernels/include/es_kernels/" >&2
+        return 1
+    fi
     local hdr_syms="" so_syms="" missing_so=""
     hdr_syms="$(awk '!/^[[:space:]]*(\/\/|\/\*|\*|#)/ {
         s=$0
@@ -324,16 +335,16 @@ verify_cuda_elf_exports_and_proofs() {
 if [[ "${CUSTOM_PATHS}" -eq 0 ]]; then
     SC_RC=0
     SC_TOP_HASH=""
-    if [[ -f "${REPO_ROOT}/scripts/lib/gate_cache.sh" ]]; then
-        # shellcheck source=lib/gate_cache.sh
-        source "${REPO_ROOT}/scripts/lib/gate_cache.sh"
+    if [[ -f "${REPO_ROOT}/scripts/lib/gate_helpers/gate_cache.sh" ]]; then
+        # shellcheck source=lib/gate_helpers/gate_cache.sh
+        source "${REPO_ROOT}/scripts/lib/gate_helpers/gate_cache.sh"
         SC_SELF_HASH="$(gate_cache_hash_files "${REPO_ROOT}" \
             "scripts/check_symbol_coverage.sh" \
-            "scripts/lib/ensure_gate_scan.sh" \
-            "scripts/lib/gate_cache.sh" \
-            "scripts/gates/runtime_behavioral_gate.sh" \
-            "scripts/gates/param_propagation_manifest.txt" \
-            "scripts/gates/knob_runtime_manifest.txt" \
+            "scripts/lib/gate_helpers/ensure_gate_scan.sh" \
+            "scripts/lib/gate_helpers/gate_cache.sh" \
+            "scripts/gates/parity_runtime/runtime_behavioral_gate.sh" \
+            "scripts/gates/data/param_propagation_manifest.txt" \
+            "scripts/gates/data/knob_runtime_manifest.txt" \
             "${ES_GATE_SCAN}")" || SC_SELF_HASH=""
         if [[ -n "${SC_SELF_HASH}" ]]; then
             SC_ELF_META="$(
@@ -386,8 +397,8 @@ if [[ "${CUSTOM_PATHS}" -eq 0 ]]; then
             exit 1
         fi
     fi
-    if [[ -f "${REPO_ROOT}/scripts/gates/runtime_behavioral_gate.sh" ]]; then
-        if ! bash "${REPO_ROOT}/scripts/gates/runtime_behavioral_gate.sh" --repo "${REPO_ROOT}"; then
+    if [[ -f "${REPO_ROOT}/scripts/gates/parity_runtime/runtime_behavioral_gate.sh" ]]; then
+        if ! bash "${REPO_ROOT}/scripts/gates/parity_runtime/runtime_behavioral_gate.sh" --repo "${REPO_ROOT}"; then
             echo "FAIL [symbol_coverage] runtime_behavioral_gate.sh failed; refusing lexical-only PASS" >&2
             if [[ "${REPORT_ONLY}" -eq 0 ]]; then
                 if [[ -n "${SC_TOP_OUT}" ]]; then
@@ -399,7 +410,7 @@ if [[ "${CUSTOM_PATHS}" -eq 0 ]]; then
             fi
         fi
     else
-        echo "FAIL [symbol_coverage] missing scripts/gates/runtime_behavioral_gate.sh; refusing lexical-only PASS" >&2
+        echo "FAIL [symbol_coverage] missing scripts/gates/parity_runtime/runtime_behavioral_gate.sh; refusing lexical-only PASS" >&2
         if [[ "${REPORT_ONLY}" -eq 0 ]]; then
             if [[ -n "${SC_TOP_OUT}" ]]; then
                 exec 1>&3 3>&-
@@ -429,7 +440,9 @@ cp -r "${SRC_DIR}"/. "${STAGE_TMP}/src/"
 if [[ "${TEST_DIR}" != "${SRC_DIR}" ]]; then
     cp -r "${TEST_DIR}"/. "${STAGE_TMP}/src/"
 fi
-cp -f "${HEADER_FILE}" "${STAGE_TMP}/kernels/include/es_kernels.h"
+if [[ -f "${HEADER_FILE}" ]]; then
+    cp -f "${HEADER_FILE}" "${STAGE_TMP}/kernels/include/es_kernels.h"
+fi
 HEADER_SPLIT_DIR="$(dirname "${HEADER_FILE}")/es_kernels"
 if [[ -d "${HEADER_SPLIT_DIR}" ]]; then
     cp -r "${HEADER_SPLIT_DIR}" "${STAGE_TMP}/kernels/include/es_kernels"

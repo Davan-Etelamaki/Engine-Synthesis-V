@@ -1,6 +1,7 @@
 // Scope: DFlash2 32K draft LM-head, dense BF16 GEMV (MR/QKV/SwiGLU), long-ctx prefix poison, and banded EXL3 select.
 // Targets: es_dflash2_draft_lm_head_32k_f16, es_gemv_dense_bf16*, es_dflash2_bidir_sliding_attn_bf16, es_dflash2_apply_presence_penalty_f16.
 // Invariants: max_abs/rel_l2 vs CPU ref, prefix NaN poison safety, OOB canary sabotage, CUDA-event roofline.
+#include "es_kernels/draft.h"
 #include "test_common.cuh"
 #include "es_kernels/gemv.h"
 #include <algorithm>
@@ -945,7 +946,7 @@ static void test_w27_dflash2_short_ctx_fused_attn(Xorshift32& rng) {
             d_q, d_kb, d_vb, d_kr, d_vr, d_qw, d_kw,
             d_slots, d_ctx, d_bpos, d_out,
             bsz, block_size, num_q_heads, num_kv_heads, head_dim, ring_cap,
-            rope_theta, rms_eps, gstream));
+            rope_theta, rms_eps, reinterpret_cast<es_stream_t>(gstream)));
         CUDA_CHECK(cudaStreamEndCapture(gstream, &graph));
         CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
         for (int rep = 0; rep < 5; ++rep) {
@@ -1095,13 +1096,13 @@ void test_w29_banded_exl3_and_select(Xorshift32& rng) {
         CUDA_CHECK(cudaStreamCreate(&stream));
 
         if (es_gemv_exl3_had(d_x, d_trellis, d_suh, d_svh, d_work, d_y_full,
-                             rows, k_dim, full_n_dim, bits, cb, stream) != ES_OK) {
+                             rows, k_dim, full_n_dim, bits, cb, reinterpret_cast<es_stream_t>(stream)) != ES_OK) {
             std::fprintf(stderr, "FAIL: es_gemv_exl3_had failed\n");
             std::exit(1);
         }
         if (es_gemv_exl3_had_banded(d_x, d_trellis, d_suh, d_svh, d_work, d_y_band_e,
                                     rows, k_dim, full_n_dim, band0_end, band1_start, band1_end,
-                                    bits, cb, 0, stream) != ES_OK) {
+                                    bits, cb, 0, reinterpret_cast<es_stream_t>(stream)) != ES_OK) {
             std::fprintf(stderr, "FAIL: es_gemv_exl3_had_banded eager failed\n");
             std::exit(1);
         }
@@ -1111,7 +1112,7 @@ void test_w29_banded_exl3_and_select(Xorshift32& rng) {
         CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
         if (es_gemv_exl3_had_banded(d_x, d_trellis, d_suh, d_svh, d_work, d_y_band_g,
                                     rows, k_dim, full_n_dim, band0_end, band1_start, band1_end,
-                                    bits, cb, 0, stream) != ES_OK) {
+                                    bits, cb, 0, reinterpret_cast<es_stream_t>(stream)) != ES_OK) {
             std::fprintf(stderr, "FAIL: es_gemv_exl3_had_banded graph capture failed\n");
             std::exit(1);
         }

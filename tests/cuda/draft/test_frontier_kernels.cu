@@ -3,6 +3,10 @@
 //   es_moe_{expdec_smem,reduce_gated_shared,share_redirect_ids}, es_gemm_fp8_rowscaled_f16,
 //   es_spec_select_bucket_dev, es_gdn_fold_bg_copy.
 // Invariants: max_abs/rel_l2 vs CPU ref, determinism toggle checks, and boundary/sabotage cases.
+#include "es_kernels/common.h"
+#include "es_kernels/kv_attn.h"
+#include "es_kernels/moe.h"
+#include "es_kernels/ops.h"
 #include "test_common.cuh"
 #include <cuda_fp8.h>
 
@@ -16,36 +20,36 @@
 extern "C" {
 int es_green_ctx_create_pair(
     int decode_sms, int prefill_sms,
-    void** out_decode_stream, void** out_prefill_stream, int* out_active);
-int es_green_ctx_destroy_pair(void* decode_stream, void* prefill_stream);
+    es_stream_t* out_decode_stream, es_stream_t* out_prefill_stream, int* out_active);
+int es_green_ctx_destroy_pair(es_stream_t decode_stream, es_stream_t prefill_stream);
 
 int es_attn_cluster_decode_f16(
     void* out_f16, const void* q_f16, const void* k_f16, const void* v_f16,
     const void* gate_f16, int seq_len, int num_q_heads, int num_kv_heads,
-    int head_dim, float scale, void* stream);
+    int head_dim, float scale, es_stream_t stream);
 
 int es_gr_cluster_norm_down_f16(
     void* out_f16, const void* streams_f16, const void* norm_w_f16,
-    const void* down_w_f16, int rows, int n_streams, int dim, float eps, void* stream);
+    const void* down_w_f16, int rows, int n_streams, int dim, float eps, es_stream_t stream);
 
 int es_moe_expdec_smem_f16(
     void* out_f16, const void* x_f16, const void* w_f16,
-    int rows, int in_dim, int out_dim, void* stream);
+    int rows, int in_dim, int out_dim, es_stream_t stream);
 
 int es_moe_share_redirect_ids(
     int* expert_ids, float* expert_weights,
-    int batch_size, int top_k, int num_experts, float min_ratio, void* stream);
+    int batch_size, int top_k, int num_experts, float min_ratio, es_stream_t stream);
 
 int es_gemm_fp8_rowscaled_f16(
     void* out_f16, const void* x_f16, const void* w_fp8_e4m3,
-    const float* row_scales, int rows, int in_dim, int out_dim, void* stream);
+    const float* row_scales, int rows, int in_dim, int out_dim, es_stream_t stream);
 
 int es_spec_select_bucket_dev(
-    int* out_bucket, const float* draft_conf, int max_draft, float thresh, void* stream);
+    int* out_bucket, const float* draft_conf, int max_draft, float thresh, es_stream_t stream);
 
 int es_gdn_fold_bg_copy(
     void* dst_state, const void* src_state, unsigned long long bytes,
-    int max_ctas, void* aux_stream);
+    int max_ctas, es_stream_t aux_stream);
 
 int es_set_deterministic_mode(int enabled);
 int es_get_deterministic_mode(void);
@@ -69,8 +73,8 @@ static double host_decode_fp8_e4m3fn(uint8_t b) {
 }
 
 void test_green_ctx(int& fail_count) {
-    void* s_dec = nullptr;
-    void* s_pre = nullptr;
+    es_stream_t s_dec = nullptr;
+    es_stream_t s_pre = nullptr;
     int active = -1;
     int rc = es_green_ctx_create_pair(0, 0, &s_dec, &s_pre, &active);
     if (rc != ES_OK || !s_dec || !s_pre || (active != 0 && active != 1)) {
@@ -477,7 +481,7 @@ void test_spec_select_bucket_and_gdn_bg_copy(int& fail_count) {
 
     cudaStream_t aux = nullptr;
     CUDA_CHECK(cudaStreamCreateWithFlags(&aux, cudaStreamNonBlocking));
-    int rc_cp = es_gdn_fold_bg_copy(d_dst.ptr(), d_src.ptr(), (unsigned long long)nbytes, 32, aux);
+    int rc_cp = es_gdn_fold_bg_copy(d_dst.ptr(), d_src.ptr(), (unsigned long long)nbytes, 32, reinterpret_cast<es_stream_t>(aux));
     CUDA_CHECK(cudaStreamSynchronize(aux));
     CUDA_CHECK(cudaStreamDestroy(aux));
 

@@ -1,5 +1,7 @@
 module main
 
+import checks
+import model
 import crypto.sha256
 import json2
 import os
@@ -41,9 +43,24 @@ pub fn discover_source_files(repo_root string) []string {
 	src_dir := os.join_path(repo_root, 'src')
 	if os.is_dir(src_dir) {
 		for p in os.walk_ext(src_dir, '.v') {
-			rel := rel_path_from(repo_root, p)
+			rel := model.rel_path_from(repo_root, p)
 			if rel.len > 0 {
 				out << rel
+			}
+		}
+	}
+	// tools/es_cli is imported directly by src/main.v and tools/conformance drives truth.run_all_conformance.
+	for tool_rel in ['tools/es_cli', 'tools/conformance'] {
+		tool_dir := os.join_path(repo_root, tool_rel)
+		if os.is_dir(tool_dir) {
+			for p in os.walk_ext(tool_dir, '.v') {
+				if p.ends_with('_test.v') {
+					continue
+				}
+				rel := model.rel_path_from(repo_root, p)
+				if rel.len > 0 {
+					out << rel
+				}
 			}
 		}
 	}
@@ -54,20 +71,6 @@ pub fn discover_source_files(repo_root string) []string {
 	}
 	out.sort()
 	return out
-}
-
-pub fn rel_path_from(repo_root string, abs_path string) string {
-	norm_root := repo_root.trim_right('/')
-	if norm_root == '.' {
-		if abs_path.starts_with('./') {
-			return abs_path[2..]
-		}
-		return abs_path
-	}
-	if abs_path.starts_with(norm_root + '/') {
-		return abs_path[norm_root.len + 1..]
-	}
-	return abs_path
 }
 
 pub fn file_sha256(abs_path string) string {
@@ -114,16 +117,16 @@ fn release_cache_lock(fd int) {
 
 // load_cached_graph_checked performs transactional partial cache validation,
 // reporting STALE_NAME / STALE_STRUCTURE and dropping only invalidated entries.
-pub fn load_cached_graph_checked(cache_path string, expected_repo_root string) CacheLoadResult {
+pub fn load_cached_graph_checked(cache_path string, expected_repo_root string) model.CacheLoadResult {
 	if !os.exists(cache_path) {
-		return CacheLoadResult{
+		return model.CacheLoadResult{
 			kind:   .missing
 			graph:  none
 			detail: 'cache file does not exist'
 		}
 	}
 	lock_fd := acquire_cache_lock(cache_path, false) or {
-		return CacheLoadResult{
+		return model.CacheLoadResult{
 			kind:   .stale_structure
 			graph:  none
 			detail: 'cache lock error: ${err}'
@@ -133,38 +136,38 @@ pub fn load_cached_graph_checked(cache_path string, expected_repo_root string) C
 		release_cache_lock(lock_fd)
 	}
 	raw := os.read_file(cache_path) or {
-		return CacheLoadResult{
+		return model.CacheLoadResult{
 			kind:   .stale_structure
 			graph:  none
 			detail: 'cache read failed: ${err}'
 		}
 	}
-	g := json2.decode[SolutionGraph](raw) or {
-		return CacheLoadResult{
+	g := json2.decode[model.SolutionGraph](raw) or {
+		return model.CacheLoadResult{
 			kind:   .stale_structure
 			graph:  none
 			detail: 'STALE_STRUCTURE: malformed JSON cache (${err})'
 		}
 	}
-	if g.schema_version != graph_schema_version {
-		return CacheLoadResult{
+	if g.schema_version != model.graph_schema_version {
+		return model.CacheLoadResult{
 			kind:   .stale_structure
 			graph:  none
-			detail: 'STALE_STRUCTURE: schema_version=${g.schema_version} != ${graph_schema_version}'
+			detail: 'STALE_STRUCTURE: schema_version=${g.schema_version} != ${model.graph_schema_version}'
 		}
 	}
 	if expected_repo_root.len > 0 && g.repo_root.len > 0 {
 		exp_canon := os.real_path(expected_repo_root)
 		got_canon := os.real_path(g.repo_root)
 		if exp_canon != got_canon {
-			return CacheLoadResult{
+			return model.CacheLoadResult{
 				kind:   .stale_structure
 				graph:  none
 				detail: 'STALE_STRUCTURE: repo_root mismatch (${got_canon} != ${exp_canon})'
 			}
 		}
 	}
-	mut kept := map[string]FileGraph{}
+	mut kept := map[string]model.FileGraph{}
 	mut stale := []string{}
 	mut has_struct_stale := false
 	for key, fg in g.files {
@@ -185,7 +188,7 @@ pub fn load_cached_graph_checked(cache_path string, expected_repo_root string) C
 		kept[key] = fg
 	}
 	stale.sort()
-	partial := SolutionGraph{
+	partial := model.SolutionGraph{
 		schema_version: g.schema_version
 		repo_root:      g.repo_root
 		elf_lib_sig:    g.elf_lib_sig
@@ -195,18 +198,18 @@ pub fn load_cached_graph_checked(cache_path string, expected_repo_root string) C
 		files:          kept
 	}
 	kind := if stale.len == 0 {
-		CacheValidationKind.clean
+		model.CacheValidationKind.clean
 	} else if has_struct_stale {
-		CacheValidationKind.stale_structure
+		model.CacheValidationKind.stale_structure
 	} else {
-		CacheValidationKind.stale_name
+		model.CacheValidationKind.stale_name
 	}
 	detail := if stale.len == 0 {
 		'clean (${kept.len} entries)'
 	} else {
 		'${kind}: dropped ${stale.len} stale entries, kept ${kept.len}'
 	}
-	return CacheLoadResult{
+	return model.CacheLoadResult{
 		kind:          kind
 		graph:         partial
 		stale_entries: stale
@@ -214,11 +217,11 @@ pub fn load_cached_graph_checked(cache_path string, expected_repo_root string) C
 	}
 }
 
-pub fn load_session_cached_graph(cache_path string, expected_repo_root string) CacheLoadResult {
+pub fn load_session_cached_graph(cache_path string, expected_repo_root string) model.CacheLoadResult {
 	return load_cached_graph_checked(cache_path, expected_repo_root)
 }
 
-pub fn load_cached_graph(cache_path string) ?SolutionGraph {
+pub fn load_cached_graph(cache_path string) ?model.SolutionGraph {
 	res := load_cached_graph_checked(cache_path, '')
 	return res.graph
 }
@@ -245,20 +248,20 @@ fn fsync_parent_dir(dir string) ! {
 	}
 }
 
-pub fn save_cached_graph(cache_path string, g SolutionGraph) ! {
+pub fn save_cached_graph(cache_path string, g model.SolutionGraph) ! {
 	lock_fd := acquire_cache_lock(cache_path, true)!
 	defer {
 		release_cache_lock(lock_fd)
 	}
 	// Never persist failed parses as clean cached entries.
-	mut clean := SolutionGraph{
+	mut clean := model.SolutionGraph{
 		schema_version: g.schema_version
 		repo_root:      g.repo_root
 		elf_lib_sig:    g.elf_lib_sig
 		elf_kernels:    g.elf_kernels
 		cpu_c_symbols:  g.cpu_c_symbols
 		receipts:       g.receipts
-		files:          map[string]FileGraph{}
+		files:          map[string]model.FileGraph{}
 	}
 	for k, fg in g.files {
 		if fg.parse_ok && is_safe_cache_rel_path(k) {
@@ -479,21 +482,21 @@ fn index_flag_c_symbols_from_v(repo_root string, raw_src string, mut seen_files 
 	}
 }
 
-pub fn load_coverage_encounters(repo_root string) ?CoverageEncounters {
+pub fn load_coverage_encounters(repo_root string) ?model.CoverageEncounters {
 	path := os.join_path(repo_root, '.v3cache/coverage_encounters.json')
 	if !os.exists(path) {
 		return none
 	}
 	raw := os.read_file(path) or { return none }
-	cov := json2.decode[CoverageEncounters](raw) or { return none }
+	cov := json2.decode[model.CoverageEncounters](raw) or { return none }
 	if cov.schema_version != 1 {
 		return none
 	}
 	return cov
 }
 
-fn parse_covered_line_ranges(raw []string) []LineRange {
-	mut out := []LineRange{cap: raw.len}
+fn parse_covered_line_ranges(raw []string) []checks.LineRange {
+	mut out := []checks.LineRange{cap: raw.len}
 	for entry in raw {
 		t := entry.trim_space()
 		if t.len == 0 {
@@ -503,19 +506,19 @@ fn parse_covered_line_ranges(raw []string) []LineRange {
 			s := t.all_before('-').int()
 			e := t.all_after('-').int()
 			if s > 0 && e >= s {
-				out << LineRange{ start: s, end: e }
+				out << checks.LineRange{ start: s, end: e }
 			}
 		} else {
 			ln := t.int()
 			if ln > 0 {
-				out << LineRange{ start: ln, end: ln }
+				out << checks.LineRange{ start: ln, end: ln }
 			}
 		}
 	}
 	return out
 }
 
-fn count_covered_overlap(start_line int, end_line int, ranges []LineRange) int {
+fn count_covered_overlap(start_line int, end_line int, ranges []checks.LineRange) int {
 	if start_line <= 0 || end_line < start_line {
 		return 0
 	}
@@ -531,8 +534,8 @@ fn count_covered_overlap(start_line int, end_line int, ranges []LineRange) int {
 	return if total > span { span } else { total }
 }
 
-pub fn apply_coverage_encounters(mut g SolutionGraph, cov CoverageEncounters) {
-	mut by_file := map[string]CoverageEncounterFile{}
+pub fn apply_coverage_encounters(mut g model.SolutionGraph, cov model.CoverageEncounters) {
+	mut by_file := map[string]model.CoverageEncounterFile{}
 	for cf in cov.files {
 		norm := cf.file.trim_left('./')
 		by_file[norm] = cf
@@ -541,7 +544,7 @@ pub fn apply_coverage_encounters(mut g SolutionGraph, cov CoverageEncounters) {
 		cf := by_file[path] or { continue }
 		ranges := parse_covered_line_ranges(cf.covered_line_ranges)
 		for mut n in fg.nodes {
-			if ranges.len > 0 && n.kind in [node_kind_fn, node_kind_method, node_kind_test_fn] {
+			if ranges.len > 0 && n.kind in [model.node_kind_fn, model.node_kind_method, model.node_kind_test_fn] {
 				end_l := if n.end_line >= n.line { n.end_line } else { n.line }
 				span := if end_l >= n.line { end_l - n.line + 1 } else { 1 }
 				hits := count_covered_overlap(n.line, end_l, ranges)
@@ -570,8 +573,8 @@ pub fn apply_coverage_encounters(mut g SolutionGraph, cov CoverageEncounters) {
 	}
 }
 
-pub fn load_behavioral_receipts(receipt_dir string) []ReceiptEntry {
-	mut out := []ReceiptEntry{}
+pub fn load_behavioral_receipts(receipt_dir string) []model.ReceiptEntry {
+	mut out := []model.ReceiptEntry{}
 	if receipt_dir.len == 0 || !os.is_dir(receipt_dir) {
 		return out
 	}
@@ -588,7 +591,7 @@ pub fn load_behavioral_receipts(receipt_dir string) []ReceiptEntry {
 			}
 			parts := trimmed.split('|')
 			if parts.len >= 4 {
-				out << ReceiptEntry{
+				out << model.ReceiptEntry{
 					kind:      parts[1]
 					target:    parts[2]
 					test_name: parts[3]
@@ -599,7 +602,7 @@ pub fn load_behavioral_receipts(receipt_dir string) []ReceiptEntry {
 	return out
 }
 
-pub fn apply_elf_and_receipts(mut g SolutionGraph) {
+pub fn apply_elf_and_receipts(mut g model.SolutionGraph) {
 	mut verified_tests := map[string]bool{}
 	mut verified_targets := map[string]bool{}
 	for r in g.receipts {
@@ -608,7 +611,7 @@ pub fn apply_elf_and_receipts(mut g SolutionGraph) {
 	}
 	for path, mut fg in g.files {
 		for mut n in fg.nodes {
-			if n.kind == node_kind_cuda_kernel {
+			if n.kind == model.node_kind_cuda_kernel {
 				n.elf_verified = (n.name in g.elf_kernels) || (n.name in g.cpu_c_symbols)
 			}
 			if n.name in verified_tests || n.name in verified_targets {
@@ -628,7 +631,9 @@ fn is_tracked_dirty_source_path(p string) bool {
 			return false
 		}
 	}
-	if p.ends_with('.v') && p.starts_with('src/') {
+	if p.ends_with('.v') && (p.starts_with('src/')
+		|| ((p.starts_with('tools/es_cli/') || p.starts_with('tools/conformance/'))
+		&& !p.ends_with('_test.v'))) {
 		return true
 	}
 	if p == 'web/admin.html' || p == 'web/admin.js' {
@@ -683,10 +688,10 @@ fn exec_bounded_stdout(argv []string, max_bytes int) !(int, string) {
 
 // probe_git_repo_state classifies repository state into fresh/dirty/stale/unknown
 // using porcelain=v2 with --end-of-options and a bounded stdout capture cap.
-pub fn probe_git_repo_state(repo_root string, max_bytes int) GitStatusProbe {
+pub fn probe_git_repo_state(repo_root string, max_bytes int) model.GitStatusProbe {
 	canon_root := os.real_path(repo_root)
 	if canon_root.len == 0 || !os.is_dir(canon_root) {
-		return GitStatusProbe{
+		return model.GitStatusProbe{
 			state:  .unknown
 			detail: 'invalid repo_root: ${repo_root}'
 		}
@@ -709,13 +714,13 @@ pub fn probe_git_repo_state(repo_root string, max_bytes int) GitStatusProbe {
 		'--',
 		'.',
 	], cap) or {
-		return GitStatusProbe{
+		return model.GitStatusProbe{
 			state:  .unknown
 			detail: 'git status failed: ${err}'
 		}
 	}
 	if rc != 0 {
-		return GitStatusProbe{
+		return model.GitStatusProbe{
 			state:  .unknown
 			detail: 'git status exited rc=${rc}'
 		}
@@ -772,22 +777,22 @@ pub fn probe_git_repo_state(repo_root string, max_bytes int) GitStatusProbe {
 	mut dirty_files := dirty.keys()
 	dirty_files.sort()
 	stale_kind := if ahead > 0 && behind > 0 {
-		GitStaleKind.diverged
+		model.GitStaleKind.diverged
 	} else if behind > 0 {
-		GitStaleKind.behind
+		model.GitStaleKind.behind
 	} else if ahead > 0 {
-		GitStaleKind.ahead
+		model.GitStaleKind.ahead
 	} else {
-		GitStaleKind.none
+		model.GitStaleKind.none
 	}
 	state := if any_dirty {
-		GitRepoState.dirty
+		model.GitRepoState.dirty
 	} else if stale_kind != .none {
-		GitRepoState.stale
+		model.GitRepoState.stale
 	} else {
-		GitRepoState.fresh
+		model.GitRepoState.fresh
 	}
-	return GitStatusProbe{
+	return model.GitStatusProbe{
 		state:       state
 		stale_kind:  stale_kind
 		dirty_files: dirty_files
@@ -829,7 +834,7 @@ pub fn git_dirty_source_files(repo_root string) ![]string {
 }
 
 // build_or_update_graph performs an incremental (or forced full) AST graph build.
-pub fn build_or_update_graph(repo_root string, prev ?SolutionGraph, force_full bool, receipt_dir string) (SolutionGraph, GraphStats) {
+pub fn build_or_update_graph(repo_root string, prev ?model.SolutionGraph, force_full bool, receipt_dir string) (model.SolutionGraph, model.GraphStats) {
 	files := discover_source_files(repo_root)
 	_, cur_sig := elf_lib_signature(repo_root)
 	mut elf_map := map[string]bool{}
@@ -846,19 +851,19 @@ pub fn build_or_update_graph(repo_root string, prev ?SolutionGraph, force_full b
 	} else {
 		elf_map = load_elf_cuda_kernels(repo_root)
 	}
-	mut g := SolutionGraph{
-		schema_version: graph_schema_version
+	mut g := model.SolutionGraph{
+		schema_version: model.graph_schema_version
 		repo_root:      repo_root
 		elf_lib_sig:    cur_sig
 		elf_kernels:    elf_map
 		cpu_c_symbols:  load_cpu_c_symbols(repo_root)
 		receipts:       load_behavioral_receipts(receipt_dir)
-		files:          map[string]FileGraph{}
+		files:          map[string]model.FileGraph{}
 	}
-	mut stats := GraphStats{
+	mut stats := model.GraphStats{
 		total_files: files.len
 	}
-	prev_files := if p := prev { p.files } else { map[string]FileGraph{} }
+	prev_files := if p := prev { p.files } else { map[string]model.FileGraph{} }
 
 	mut seen_flag_c := map[string]bool{}
 	for rel in files {
@@ -903,7 +908,7 @@ pub fn build_or_update_graph(repo_root string, prev ?SolutionGraph, force_full b
 	return g, stats
 }
 
-pub fn collect_graph_stats(g SolutionGraph, mut stats GraphStats) {
+pub fn collect_graph_stats(g model.SolutionGraph, mut stats model.GraphStats) {
 	mut seen_nodes := map[string]bool{}
 	for _, fg in g.files {
 		for n in fg.nodes {
@@ -913,15 +918,15 @@ pub fn collect_graph_stats(g SolutionGraph, mut stats GraphStats) {
 			seen_nodes[n.id] = true
 			stats.total_nodes++
 			match n.kind {
-				node_kind_file { stats.file_nodes++ }
-				node_kind_fn { stats.fn_nodes++ }
-				node_kind_method { stats.method_nodes++ }
-				node_kind_struct { stats.struct_nodes++ }
-				node_kind_field { stats.field_nodes++ }
-				node_kind_http_route { stats.http_route_nodes++ }
-				node_kind_ui_dom, node_kind_ui_handler { stats.ui_nodes++ }
-				node_kind_test_fn { stats.test_nodes++ }
-				node_kind_cuda_kernel {
+				model.node_kind_file { stats.file_nodes++ }
+				model.node_kind_fn { stats.fn_nodes++ }
+				model.node_kind_method { stats.method_nodes++ }
+				model.node_kind_struct { stats.struct_nodes++ }
+				model.node_kind_field { stats.field_nodes++ }
+				model.node_kind_http_route { stats.http_route_nodes++ }
+				model.node_kind_ui_dom, model.node_kind_ui_handler { stats.ui_nodes++ }
+				model.node_kind_test_fn { stats.test_nodes++ }
+				model.node_kind_cuda_kernel {
 					stats.cuda_kernel_nodes++
 					if n.elf_verified {
 						stats.elf_verified_kernels++
@@ -936,13 +941,13 @@ pub fn collect_graph_stats(g SolutionGraph, mut stats GraphStats) {
 		for e in fg.edges {
 			stats.total_edges++
 			match e.kind {
-				edge_kind_calls { stats.call_edges++ }
-				edge_kind_ffi_binds { stats.ffi_binds_edges++ }
-				edge_kind_reads_field { stats.reads_field_edges++ }
-				edge_kind_writes_field { stats.writes_field_edges++ }
-				edge_kind_knob_desc { stats.knob_desc_edges++ }
-				edge_kind_handles_route { stats.handles_route_edges++ }
-				edge_kind_covers_test { stats.covers_test_edges++ }
+				model.edge_kind_calls { stats.call_edges++ }
+				model.edge_kind_ffi_binds { stats.ffi_binds_edges++ }
+				model.edge_kind_reads_field { stats.reads_field_edges++ }
+				model.edge_kind_writes_field { stats.writes_field_edges++ }
+				model.edge_kind_knob_desc { stats.knob_desc_edges++ }
+				model.edge_kind_handles_route { stats.handles_route_edges++ }
+				model.edge_kind_covers_test { stats.covers_test_edges++ }
 				else {}
 			}
 		}

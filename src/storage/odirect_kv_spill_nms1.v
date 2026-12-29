@@ -2,26 +2,7 @@ module storage
 
 import math
 import os
-
-#include <fcntl.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/statvfs.h>
-#include <unistd.h>
-
-struct C.statvfs {
-mut:
-	f_bsize  u64
-	f_frsize u64
-	f_blocks u64
-	f_bfree  u64
-	f_bavail u64
-}
-
-fn C.statvfs(path &char, buf &C.statvfs) int
-fn C.unlink(path &char) int
-fn C.rename(oldpath &char, newpath &char) int
+import sys
 
 // ---- 1. O_DIRECT Unlinked NVMe KV Spill Store ----
 
@@ -79,18 +60,7 @@ pub mut:
 }
 
 fn query_available_disk_bytes(dir string) !u64 {
-	mut st := C.statvfs{}
-	if C.statvfs(&char(dir.str), &st) != 0 {
-		return error('statvfs failed for ${dir} (errno=${C.errno})')
-	}
-	blk_size := if st.f_frsize > 0 { st.f_frsize } else { st.f_bsize }
-	if blk_size == 0 {
-		return error('statvfs returned zero block size for ${dir}')
-	}
-	if st.f_bavail > u64(0xffffffffffffffff) / blk_size {
-		return u64(0xffffffffffffffff)
-	}
-	return st.f_bavail * blk_size
+	return sys.statvfs_free_bytes(dir)
 }
 
 fn compute_windowed_crcs(data []u8, window_bytes u64) []u32 {
@@ -198,35 +168,39 @@ pub fn open_unlinked_kv_spill_store(cfg UnlinkedKvSpillConfig) !&UnlinkedKvSpill
 	pid := os.getpid()
 	for attempt := 0; attempt < 32; attempt++ {
 		path := os.join_path(cfg.dir, '.es_kv_spill_unlinked_${pid}_${random_hex_12()}_${attempt}.bin')
-		fd = C.open(&char(path.str),
-			C.O_RDWR | C.O_CREAT | C.O_EXCL | disk_open_safe_flags | disk_o_direct, u32(0o600))
+		fd = sys.open_mode(path,
+			sys.o_rdwr | sys.o_creat | sys.o_excl | disk_open_safe_flags | disk_o_direct, u32(0o600))
 		if fd >= 0 {
 			using_direct = true
-			if C.unlink(&char(path.str)) != 0 {
-				if C.close(fd) != 0 {
-					eprintln('[odirect_kv_spill] WARN: close failed after unlink error for ${path} (errno=${C.errno})')
+			if sys.unlink(path) != 0 {
+				ul_err := sys.last_errno()
+				if sys.close(fd) != 0 {
+					eprintln('[odirect_kv_spill] WARN: close failed after unlink error for ${path} (errno=${sys.last_errno()})')
 				}
-				return error('open_unlinked_kv_spill_store: unlink failed for ${path} (errno=${C.errno})')
+				return error('open_unlinked_kv_spill_store: unlink failed for ${path} (errno=${ul_err})')
 			}
 			break
 		}
+		mut open_err := sys.last_errno()
 		// Retry without O_DIRECT if filesystem does not support direct I/O (e.g. tmpfs).
-		if C.errno == C.EINVAL || C.errno == C.EOPNOTSUPP {
-			fd = C.open(&char(path.str), C.O_RDWR | C.O_CREAT | C.O_EXCL | disk_open_safe_flags,
+		if open_err == sys.einval || open_err == sys.eopnotsupp {
+			fd = sys.open_mode(path, sys.o_rdwr | sys.o_creat | sys.o_excl | disk_open_safe_flags,
 				u32(0o600))
 			if fd >= 0 {
 				using_direct = false
-				if C.unlink(&char(path.str)) != 0 {
-					if C.close(fd) != 0 {
-						eprintln('[odirect_kv_spill] WARN: close failed after unlink error for ${path} (errno=${C.errno})')
+				if sys.unlink(path) != 0 {
+					ul_err := sys.last_errno()
+					if sys.close(fd) != 0 {
+						eprintln('[odirect_kv_spill] WARN: close failed after unlink error for ${path} (errno=${sys.last_errno()})')
 					}
-					return error('open_unlinked_kv_spill_store: unlink failed for ${path} (errno=${C.errno})')
+					return error('open_unlinked_kv_spill_store: unlink failed for ${path} (errno=${ul_err})')
 				}
 				break
 			}
+			open_err = sys.last_errno()
 		}
-		if C.errno != C.EEXIST {
-			return error('open_unlinked_kv_spill_store: open failed in ${cfg.dir} (errno=${C.errno})')
+		if open_err != sys.eexist {
+			return error('open_unlinked_kv_spill_store: open failed in ${cfg.dir} (errno=${open_err})')
 		}
 	}
 	if fd < 0 {
@@ -244,7 +218,7 @@ pub fn open_unlinked_kv_spill_store(cfg UnlinkedKvSpillConfig) !&UnlinkedKvSpill
 
 pub fn (mut s UnlinkedKvSpillStore) close() {
 	if !s.closed && s.fd >= 0 {
-		_ = C.close(s.fd)
+		_ = sys.close(s.fd)
 		s.fd = -1
 		s.closed = true
 	}
@@ -290,19 +264,19 @@ pub fn (mut s UnlinkedKvSpillStore) spill_prefix_layers(prefix_id u64, layers []
 		page_offs[p] = file_off + u64(p) * kv_spill_page_align_bytes
 	}
 	runs := coalesce_aligned_page_runs(page_offs, kv_spill_page_align_bytes)!
-	mut abuf := unsafe { nil }
-	if C.posix_memalign(&abuf, kv_spill_page_align_bytes, aligned_total) != 0 || abuf == unsafe { nil } {
+	pm_rc, abuf := sys.posix_memalign(kv_spill_page_align_bytes, aligned_total)
+	if pm_rc != 0 || abuf == unsafe { nil } {
 		return error('spill_prefix_layers: posix_memalign failed for ${aligned_total} B')
 	}
 	defer {
-		C.free(abuf)
+		sys.c_free(abuf)
 	}
 	unsafe {
-		C.memset(abuf, 0, aligned_total)
+		sys.c_memset(abuf, 0, aligned_total)
 	}
 	for i, layer in layers {
 		unsafe {
-			C.memcpy(voidptr(u64(abuf) + spans[i].rel_offset), layer.data, u64(layer.len))
+			sys.c_memcpy(voidptr(u64(abuf) + spans[i].rel_offset), layer.data, u64(layer.len))
 		}
 	}
 	rec_crc := crc32c_ptr(unsafe { &u8(abuf) }, int(raw_total))
@@ -374,12 +348,12 @@ pub fn (mut s UnlinkedKvSpillStore) restore_prefix_layers(prefix_id u64) ![][]u8
 	if rec.poisoned {
 		return error('restore_prefix_layers: prefix 0x${prefix_id:016x} handle is poisoned')
 	}
-	mut abuf := unsafe { nil }
-	if C.posix_memalign(&abuf, kv_spill_page_align_bytes, rec.aligned_bytes) != 0 || abuf == unsafe { nil } {
+	pm_rc, abuf := sys.posix_memalign(kv_spill_page_align_bytes, rec.aligned_bytes)
+	if pm_rc != 0 || abuf == unsafe { nil } {
 		return error('restore_prefix_layers: posix_memalign failed for ${rec.aligned_bytes} B')
 	}
 	defer {
-		C.free(abuf)
+		sys.c_free(abuf)
 	}
 	mut total_read := u64(0)
 	for total_read < rec.aligned_bytes {
@@ -402,7 +376,7 @@ pub fn (mut s UnlinkedKvSpillStore) restore_prefix_layers(prefix_id u64) ![][]u8
 	for i, span in rec.layers {
 		mut layer := []u8{len: int(span.byte_len)}
 		unsafe {
-			C.memcpy(layer.data, voidptr(u64(abuf) + span.rel_offset), span.byte_len)
+			sys.c_memcpy(layer.data, voidptr(u64(abuf) + span.rel_offset), span.byte_len)
 		}
 		got_wins := compute_windowed_crcs(layer, s.crc_window_bytes)
 		if got_wins.len != span.window_crcs.len {
@@ -578,31 +552,31 @@ pub fn write_cold_session_ckpt_atomic(path string, spec ColdSessionCkptSpec, tok
 		os.mkdir_all(parent)!
 	}
 	tmp_path := unique_temp_path(path)
-	fd := C.open(&char(tmp_path.str), C.O_RDWR | C.O_CREAT | C.O_EXCL | disk_open_safe_flags,
+	fd := sys.open_mode(tmp_path, sys.o_rdwr | sys.o_creat | sys.o_excl | disk_open_safe_flags,
 		u32(0o600))
 	if fd < 0 {
-		return error('write_cold_session_ckpt_atomic: open failed for ${tmp_path} (errno=${C.errno})')
+		return error('write_cold_session_ckpt_atomic: open failed for ${tmp_path} (errno=${sys.last_errno()})')
 	}
 	wn := pwrite_all(fd, full.data, full.len, 0)
 	if wn != full.len {
-		if C.close(fd) != 0 {
-			eprintln('[odirect_kv_spill] WARN: close failed on ${tmp_path} (errno=${C.errno})')
+		if sys.close(fd) != 0 {
+			eprintln('[odirect_kv_spill] WARN: close failed on ${tmp_path} (errno=${sys.last_errno()})')
 		}
 		remove_tmp_checked(tmp_path, 'cold_session_ckpt_tmp')
 		return error('write_cold_session_ckpt_atomic: short write ${wn}/${full.len} on ${tmp_path}')
 	}
 	full_sha := sha256_bytes32(full)
 	verify_cold_readback_sha256(fd, u64(full.len), full_sha, false, 'cold_session_ckpt_tmp') or {
-		if C.close(fd) != 0 {
-			eprintln('[odirect_kv_spill] WARN: close failed after readback error on ${tmp_path} (errno=${C.errno})')
+		if sys.close(fd) != 0 {
+			eprintln('[odirect_kv_spill] WARN: close failed after readback error on ${tmp_path} (errno=${sys.last_errno()})')
 		}
 		remove_tmp_checked(tmp_path, 'cold_session_ckpt_tmp')
 		return error('write_cold_session_ckpt_atomic: ${err}')
 	}
-	cl_rc := C.close(fd)
+	cl_rc := sys.close(fd)
 	if cl_rc != 0 {
 		remove_tmp_checked(tmp_path, 'cold_session_ckpt_tmp')
-		return error('write_cold_session_ckpt_atomic: close failed on ${tmp_path} (errno=${C.errno})')
+		return error('write_cold_session_ckpt_atomic: close failed on ${tmp_path} (errno=${sys.last_errno()})')
 	}
 	atomic_install_or_exchange_file(tmp_path, path, 'cold_session_ckpt_tmp') or {
 		if os.exists(tmp_path) {
@@ -622,12 +596,12 @@ pub fn write_cold_session_ckpt_atomic(path string, spec ColdSessionCkptSpec, tok
 // Reads and validates the fixed 36-byte checkpoint header dimensions and RoPE
 // layout so boot restore does not hardcode head_dim or tensor shape.
 fn read_cold_session_ckpt_header_spec(path string) !ColdSessionCkptSpec {
-	mut fd := C.open(&char(path.str), C.O_RDONLY | disk_open_safe_flags, u32(0))
+	mut fd := sys.open(path, sys.o_rdonly | disk_open_safe_flags)
 	if fd < 0 {
 		return error('read_cold_session_ckpt_header_spec: open failed for ${path}')
 	}
 	defer {
-		_ = C.close(fd)
+		_ = sys.close(fd)
 	}
 	mut hdr := []u8{len: 36}
 	nr := pread_all(fd, hdr.data, 36, 0)
@@ -858,7 +832,7 @@ fn cmp_packed_key101(a PackedKey101, b PackedKey101) int {
 fn load_u64_unaligned(base &u8, byte_off int) u64 {
 	mut val := u64(0)
 	unsafe {
-		C.memcpy(&val, base + byte_off, u64(8))
+		sys.c_memcpy(voidptr(&val), base + byte_off, u64(8))
 	}
 	return val
 }
@@ -867,7 +841,7 @@ fn load_u64_unaligned(base &u8, byte_off int) u64 {
 fn store_u64_unaligned(base &u8, byte_off int, val u64) {
 	v := val
 	unsafe {
-		C.memcpy(base + byte_off, &v, u64(8))
+		sys.c_memcpy(base + byte_off, voidptr(&v), u64(8))
 	}
 }
 

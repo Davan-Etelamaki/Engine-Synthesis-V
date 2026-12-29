@@ -2,9 +2,7 @@ module storage
 
 import math
 import os
-
-#include <fcntl.h>
-#include <unistd.h>
+import sys
 
 pub const bf16_kv_spill_magic = 'ESBF16KV'
 const bf16_kv_spill_version = u32(1)
@@ -98,31 +96,31 @@ pub fn write_bf16_kv_spill_atomic(path string, model_fp string, ctx_fp string, r
 		os.mkdir_all(parent)!
 	}
 	tmp_path := unique_temp_path(path)
-	fd := C.open(&char(tmp_path.str), C.O_RDWR | C.O_CREAT | C.O_EXCL | disk_open_safe_flags,
+	fd := sys.open_mode(tmp_path, sys.o_rdwr | sys.o_creat | sys.o_excl | disk_open_safe_flags,
 		u32(0o600))
 	if fd < 0 {
-		return error('write_bf16_kv_spill_atomic: failed to open tmp file ${tmp_path} (errno=${C.errno})')
+		return error('write_bf16_kv_spill_atomic: failed to open tmp file ${tmp_path} (errno=${sys.last_errno()})')
 	}
 	wn := pwrite_all(fd, buf.data, buf.len, 0)
 	if wn != buf.len {
-		if C.close(fd) != 0 {
-			eprintln('[bf16_kv_spill] WARN: close failed on ${tmp_path} (errno=${C.errno})')
+		if sys.close(fd) != 0 {
+			eprintln('[bf16_kv_spill] WARN: close failed on ${tmp_path} (errno=${sys.last_errno()})')
 		}
 		remove_tmp_checked(tmp_path, 'bf16_kv_spill_tmp')
 		return error('write_bf16_kv_spill_atomic: short write ${wn}/${buf.len} on ${tmp_path}')
 	}
 	expected_sha := sha256_bytes32(buf)
 	verify_cold_readback_sha256(fd, u64(buf.len), expected_sha, false, 'bf16_kv_spill_tmp') or {
-		if C.close(fd) != 0 {
-			eprintln('[bf16_kv_spill] WARN: close failed after readback error on ${tmp_path} (errno=${C.errno})')
+		if sys.close(fd) != 0 {
+			eprintln('[bf16_kv_spill] WARN: close failed after readback error on ${tmp_path} (errno=${sys.last_errno()})')
 		}
 		remove_tmp_checked(tmp_path, 'bf16_kv_spill_tmp')
 		return error('write_bf16_kv_spill_atomic: ${err}')
 	}
-	cl_rc := C.close(fd)
+	cl_rc := sys.close(fd)
 	if cl_rc != 0 {
 		remove_tmp_checked(tmp_path, 'bf16_kv_spill_tmp')
-		return error('write_bf16_kv_spill_atomic: close failed on ${tmp_path} (errno=${C.errno})')
+		return error('write_bf16_kv_spill_atomic: close failed on ${tmp_path} (errno=${sys.last_errno()})')
 	}
 	atomic_install_or_exchange_file(tmp_path, path, 'bf16_kv_spill_tmp') or {
 		if os.exists(tmp_path) {

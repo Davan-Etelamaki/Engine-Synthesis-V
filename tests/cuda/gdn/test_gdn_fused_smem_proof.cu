@@ -2,7 +2,7 @@
 // Targets: es_gdn_prepare_wy_wu_smem_f32, es_gdn_decode_transposed_f32, es_conv_rmsnorm_piggyback_f32.
 // Invariants: FP64 CPU oracle parity, NaN poison + 256B OOB canaries, 2-stream isolation, invalid-arg guards.
 #include "test_common.cuh"
-#include "es_kernels/es_gdn_ops_synth.h"
+#include "es_kernels/gdn.h"
 
 namespace {
 
@@ -399,9 +399,9 @@ static bool test_two_stream_isolation(int& fails) {
     du2.poison_and_verify();
 
     ES_CHECK(es_gdn_prepare_wy_wu_smem_f32(dk1.ptr(), dv1.ptr(), db1.ptr(), dg1.ptr(), dw1.ptr(), du1.ptr(),
-                                           bsz, heads, seqlen, d, d, bt, s1));
+                                           bsz, heads, seqlen, d, d, bt, reinterpret_cast<es_stream_t>(s1)));
     ES_CHECK(es_gdn_prepare_wy_wu_smem_f32(dk2.ptr(), dv2.ptr(), db2.ptr(), dg2.ptr(), dw2.ptr(), du2.ptr(),
-                                           bsz, heads, seqlen, d, d, bt, s2));
+                                           bsz, heads, seqlen, d, d, bt, reinterpret_cast<es_stream_t>(s2)));
     CUDA_CHECK(cudaStreamSynchronize(s1));
     CUDA_CHECK(cudaStreamSynchronize(s2));
 

@@ -1,6 +1,8 @@
 // Scope: First-principles proofs for attention algebra, bit-exact causality, Hydragen LSE, and async shift.
 // Targets: es_flash_attn_prefill_*, es_nvfp4_paged_attn_decode*, es_hydragen_*, es_async_attn_shift_*.
 // Invariants: Partition-of-unity, shift invariance, memcmp==0 causality, NaN poison, roofline, and sabotage.
+#include "es_kernels/kv_attn.h"
+#include "es_kernels/kv_cache.h"
 #include "test_common.cuh"
 #include <cuda_fp8.h>
 #include <algorithm>

@@ -1,5 +1,5 @@
 #include "es_kernels/common.h"
-#include "common/es_stream_scratch.cuh"
+#include "es_stream_scratch.cuh"
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <mutex>
@@ -103,7 +103,7 @@ typedef struct es_graph_registry_profile_t {
 } es_graph_registry_profile_t;
 
 es_status_t es_graph_switch_verify_create(
-    void** out_handle,
+    es_graph_switch_handle_t* out_handle,
     int32_t* d_width,
     int32_t* d_packet_tokens,
     float* d_out_scores,
@@ -192,12 +192,12 @@ es_status_t es_graph_switch_verify_create(
         delete h;
         return ES_ERR_CUDA;
     }
-    *out_handle = h;
+    *out_handle = reinterpret_cast<es_graph_switch_handle_t>(h);
     return ES_OK;
 }
 
 es_status_t es_graph_switch_verify_launch(
-    void* handle,
+    es_graph_switch_handle_t handle,
     const es_verify_packet_t* host_pinned_packet,
     es_stream_t stream)
 {
@@ -228,7 +228,7 @@ es_status_t es_graph_switch_verify_launch(
     return ES_OK;
 }
 
-es_status_t es_graph_switch_verify_destroy(void* handle) {
+es_status_t es_graph_switch_verify_destroy(es_graph_switch_handle_t handle) {
     if (!handle) return ES_OK;
     EsGraphSwitchVerifyHandle* h = reinterpret_cast<EsGraphSwitchVerifyHandle*>(handle);
     if (h->done_event) {
@@ -321,7 +321,7 @@ es_status_t es_stream_write_value32_dma(
 
 // Graph cost probe: measures eager vs graph replay cost (us) over `iters` launches.
 es_status_t es_graph_cost_probe_us(
-    void* handle,
+    es_graph_switch_handle_t handle,
     const es_verify_packet_t* host_pinned_packet,
     int iters,
     float* out_eager_us,
@@ -420,9 +420,9 @@ es_status_t es_graph_registry_select_profile(
 // edge_types[i]: 0 = Default (full completion), 1 = Programmatic (PDL).
 // If edge_types is NULL, all edges use Default (1 flush for num_deps > 0).
 es_status_t es_graph_add_deps_flushed(
-    void* graph,
-    void* const* from_nodes,
-    void* const* to_nodes,
+    es_graph_t graph,
+    const es_graph_node_t* from_nodes,
+    const es_graph_node_t* to_nodes,
     const int32_t* edge_types,
     int32_t num_deps,
     int32_t* out_flush_count)
@@ -503,12 +503,12 @@ es_status_t es_graph_add_deps_flushed(
     return ES_OK;
 }
 
-int es_stream_graph_pin_begin(void* stream) {
+int es_stream_graph_pin_begin(es_stream_t stream) {
     return es_internal::es_pin_stream_graph(reinterpret_cast<cudaStream_t>(stream))
         ? ES_OK : ES_ERR_INVALID_ARG;
 }
 
-int es_stream_graph_pin_end(void* stream) {
+int es_stream_graph_pin_end(es_stream_t stream) {
     return es_internal::es_unpin_stream_graphs(reinterpret_cast<cudaStream_t>(stream))
         ? ES_OK : ES_ERR_INVALID_ARG;
 }

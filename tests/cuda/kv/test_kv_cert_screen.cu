@@ -5,7 +5,7 @@
 // Targets: kernels/cuda/kv/kv_cert_screen_internal.cuh.
 // Invariants: 0 certified bound violations, 0x7F/0xFF UE4M3 clamped to 0.0f,
 //   quiet-V preserved, V-skip error < 2e-6, disjoint power-of-2 Split-K, OOB canary intact.
-#include "kv/kv_cert_screen_internal.cuh"
+#include "kv/index_photon/kv_cert_screen_internal.cuh"
 #include "test_common.cuh"
 #include <cmath>
 #include <cstdint>

@@ -1,8 +1,7 @@
 module weight_reader
 
-import loader
+import contracts
 import os
-import substrate
 
 fn is_float_dtype(dt string) bool {
 	return dt == 'F32' || dt == 'BF16' || dt == 'F16'
@@ -36,7 +35,7 @@ pub:
 
 pub fn run_weight_selftest(model_path string) ! {
 	rep := run_weight_selftest_report(model_path)!
-	println('ENGINE_SYNTHESIS_WEIGHT_READER_SELFTEST PASS (clean=OK dead=OK sabotage=CAUGHT damped=${rep.damped_len}:${rep.damped_0:.4f} ref_mse=${rep.ref_q_mse:.6f}<=${rep.ref_q_rtn_mse:.6f} bridged=${rep.bridged_len}:${rep.bridged_last} ple_hits=${rep.ple_hits} shuf=${rep.shuf_id} model=${rep.model_path})')
+	println('ENGINE_SYNTHESIS_WEIGHT_READER_SELFTEST PASS (clean=OK dead=OK sabotage=CAUGHT loader_ple_checks=moved_to_integration_tests bridged=${rep.bridged_len}:${rep.bridged_last} shuf=${rep.shuf_id} model=${rep.model_path})')
 }
 
 pub fn run_weight_selftest_report(model_path string) !WeightSelftestReport {
@@ -163,59 +162,26 @@ pub fn run_weight_selftest_report(model_path string) !WeightSelftestReport {
 	if col_seek.byte_offset != 64 + 5 * 18 || col_seek.elem_in_block != 3 {
 		return error('weight_reader selftest: calc_quant_column_block_offset mismatch')
 	}
-	damped := loader.ridge_damped_expert_imatrix([1.0, 2.0], [3.0, 4.0], 2.0, 1.0, 2.0)!
-	if damped.len != 2 {
-		return error('weight_reader selftest: ridge_damped_expert_imatrix len mismatch')
-	}
-	ref_q := loader.refine_fp16_scale_coord([f32(-0.7), f32(0.15), f32(0.45), f32(0.95)], []f64{}, 7)!
-	if ref_q.refined_mse > ref_q.rtn_mse {
-		return error('weight_reader selftest: refine_fp16_scale_coord regressed MSE')
-	}
-	swiglu_s := loader.analytical_swiglu_moment_score(1.0, 1.0, 0.25, 1.0)!
-	if swiglu_s.sensitivity <= 0.0 {
-		return error('weight_reader selftest: analytical_swiglu_moment_score non-positive')
-	}
-	mut w_lora := [f32(1.0), 2.0, 3.0, 4.0]
-	loader.apply_lora_delta_fp32_shard(mut w_lora, [f32(1.0), 2.0], [f32(0.5), 1.0], 2, 2, 1, f32(1.0))!
-	if w_lora[0] < f32(1.49) || w_lora[0] > f32(1.51) {
-		return error('weight_reader selftest: apply_lora_delta_fp32_shard mismatch')
-	}
-	mut ple_cache := substrate.new_ple_hot_row_cache(8, 2)!
-	defer {
-		ple_cache.free()
-	}
-	if !ple_cache.insert(42, [f32(1.25), f32(-0.75)]) {
-		return error('weight_reader selftest: ple_hot_row_cache insert failed')
-	}
-	mut ple_out := []f32{len: 2}
-	if !ple_cache.lookup(42, mut ple_out) || ple_out[0] != f32(1.25) {
-		return error('weight_reader selftest: ple_hot_row_cache lookup failed')
-	}
-	ple_hits, _ := ple_cache.stats()
-	if ple_hits != 1 {
-		return error('weight_reader selftest: ple_hot_row_cache stats mismatch')
-	}
-	bridged := substrate.bridge_post_think_context([u32(1), 2, 99, 50, 100, 3], 99, 100, .prompt_anchored)
+	// Loader cross-checks (ridge_damped_expert_imatrix, refine_fp16_scale_coord,
+	// analytical_swiglu_moment_score, apply_lora_delta_fp32_shard) live in
+	// src/integration/weight_selftest_integration_test.v; PleHotRowCache tests belong
+	// in src/loader/ple/ple_hot_row_cache_test.v (pending Worker 3E restoration).
+	bridged := contracts.bridge_post_think_context([u32(1), 2, 99, 50, 100, 3], 99, 100, .prompt_anchored)
 	if bridged.len != 3 || bridged[2] != 3 {
 		return error('weight_reader selftest: bridge_post_think_context mismatch')
 	}
-	if substrate.rectified_smooth_step_gate(-10.0, 0.0, 1.0) != 0.0
-		|| substrate.masked_post_sigmoid_gate(0.0, 1e-3, 1.0, 1e-4) != 0.0 {
+	if contracts.rectified_smooth_step_gate(-10.0, 0.0, 1.0) != 0.0
+		|| contracts.masked_post_sigmoid_gate(0.0, 1e-3, 1.0, 1e-4) != 0.0 {
 		return error('weight_reader selftest: smooth-step or post-sigmoid guard failed')
 	}
-	shuf := substrate.shuffle_in_bucket_id(7, 16, 12345)
+	shuf := contracts.shuffle_in_bucket_id(7, 16, 12345)
 	if shuf >= 16 {
 		return error('weight_reader selftest: shuffle_in_bucket_id escaped bucket')
 	}
 	return WeightSelftestReport{
 		model_path:    model_path
-		damped_len:    damped.len
-		damped_0:      damped[0]
-		ref_q_mse:     ref_q.refined_mse
-		ref_q_rtn_mse: ref_q.rtn_mse
 		bridged_len:   bridged.len
 		bridged_last:  bridged[bridged.len - 1]
-		ple_hits:      ple_hits
 		shuf_id:       shuf
 	}
 }

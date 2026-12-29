@@ -2,7 +2,7 @@
 // Shared Law 33 guardrails, analytical error-bound checkers, FP64/FP32 math helpers,
 // and device-probed memory roofline reporter for NemoChonk CUDA proof suites.
 
-#include "es_kernels.h"
+#include "es_kernels/types.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

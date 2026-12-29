@@ -9,14 +9,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 export SCRIPT_DIR DEFAULT_REPO_ROOT
 REPO_ROOT="${DEFAULT_REPO_ROOT}"
-source "${SCRIPT_DIR}/lib/process_bench.sh"
-source "${SCRIPT_DIR}/lib/cpu_budget.sh"
-FAST_VERIFY_HELPERS="${SCRIPT_DIR}/lib/fast_verify_helpers.sh"
+source "${SCRIPT_DIR}/lib/verify_cov/process_bench.sh"
+source "${SCRIPT_DIR}/lib/verify_cov/cpu_budget.sh"
+FAST_VERIFY_HELPERS="${SCRIPT_DIR}/lib/verify_cov/fast_verify_helpers.sh"
 if [[ ! -f "${FAST_VERIFY_HELPERS}" ]]; then
     echo "FATAL: missing ${FAST_VERIFY_HELPERS}" >&2
     exit 2
 fi
-# shellcheck source=scripts/lib/fast_verify_helpers.sh
+# shellcheck source=scripts/lib/verify_cov/fast_verify_helpers.sh
 source "${FAST_VERIFY_HELPERS}"
 MODE="changed"
 INCLUDE_CUDA=0
@@ -29,11 +29,16 @@ if [[ -n "${FAST_VERIFY_MAX_SEC:-}" ]]; then
         echo "FAIL: --max-sec cannot exceed the hard 30s prod ceiling (got FAST_VERIFY_MAX_SEC='${FAST_VERIFY_MAX_SEC}')" >&2
         exit 1
     fi
-    if (( FAST_VERIFY_MAX_SEC > 30 || FAST_VERIFY_MAX_SEC <= 0 )); then
+    if [[ ! "${FAST_VERIFY_MAX_SEC}" =~ ^[1-9][0-9]?$ ]]; then
         echo "FAIL: --max-sec cannot exceed the hard 30s prod ceiling (got FAST_VERIFY_MAX_SEC=${FAST_VERIFY_MAX_SEC}, budget_exceeded)" >&2
         exit 1
     fi
-    MAX_SEC="${FAST_VERIFY_MAX_SEC}"
+    _fv_max_env_val=$((10#${FAST_VERIFY_MAX_SEC}))
+    if (( _fv_max_env_val > 30 || _fv_max_env_val <= 0 )); then
+        echo "FAIL: --max-sec cannot exceed the hard 30s prod ceiling (got FAST_VERIFY_MAX_SEC=${FAST_VERIFY_MAX_SEC}, budget_exceeded)" >&2
+        exit 1
+    fi
+    MAX_SEC="${_fv_max_env_val}"
     MAX_SEC_SET=1
 fi
 SELF_TEST=0
@@ -114,11 +119,16 @@ while [[ $# -gt 0 ]]; do
             ;;
         --max-sec)
             [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]] || { echo "FATAL: --max-sec requires non-negative integer" >&2; exit 2; }
-            if (( $2 > 30 || $2 <= 0 )); then
+            if [[ ! "$2" =~ ^[1-9][0-9]?$ ]]; then
                 echo "FAIL: --max-sec cannot exceed the hard 30s prod ceiling (got --max-sec $2, budget_exceeded)" >&2
                 exit 1
             fi
-            MAX_SEC="$2"
+            _fv_max_arg_val=$((10#$2))
+            if (( _fv_max_arg_val > 30 || _fv_max_arg_val <= 0 )); then
+                echo "FAIL: --max-sec cannot exceed the hard 30s prod ceiling (got --max-sec $2, budget_exceeded)" >&2
+                exit 1
+            fi
+            MAX_SEC="${_fv_max_arg_val}"
             MAX_SEC_SET=1
             shift 2
             ;;
@@ -239,42 +249,35 @@ run_verify() {
             fi
         fi
     fi
-    local max_total_jobs jobs
+    local max_total_jobs jobs t_pre0
+    t_pre0="$(now_ms)"
     max_total_jobs="$(esv_max_cpu_jobs)"
     jobs="${max_total_jobs}"
     export ESV_MAX_TOTAL_JOBS="${max_total_jobs}"
+    local need_cuda_rc=1 need_v_rc=1
+    if [[ "${do_build}" -eq 1 ]]; then
+        if needs_cuda_lib_rebuild "${root}"; then
+            need_cuda_rc=0
+        else
+            need_cuda_rc=$?
+        fi
+        if [[ "${need_cuda_rc}" -eq 1 ]]; then
+            if needs_v_bin_rebuild "${root}"; then
+                need_v_rc=0
+            else
+                need_v_rc=$?
+            fi
+        fi
+    fi
     pb_init "fast_verify" "${max_sec}"
+    _PB_START_MS="${t_pre0}"
     local pb_finished=0
     WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/fast_verify.XXXXXX")"
     : > "${WORK_TMP}/lane_pids"
     : > "${WORK_TMP}/lane_slots"
     if [[ "${max_sec}" -gt 0 ]]; then
         WATCHDOG_PID="$(_fv_start_watchdog "$$" "${max_sec}" "${WORK_TMP}")"
-        trap 'if [[ -n "${WORK_TMP}" && -f "${WORK_TMP}/watchdog_timed_out" ]]; then
-            _fv_kill_lane_pids "${WORK_TMP}"
-            if [[ "${pb_finished:-0}" -eq 0 ]]; then
-                _wd_bms=0; _wd_cms=0; _wd_tms=0; _wd_brc=1; _wd_crc=1
-                _wd_bms="$(cat "${WORK_TMP}/build.ms" 2>/dev/null || echo 0)"
-                _wd_brc="$(cat "${WORK_TMP}/build.rc" 2>/dev/null || echo 1)"
-                _wd_cms="$(cat "${WORK_TMP}/comp.ms" 2>/dev/null || echo 0)"
-                _wd_crc="$(cat "${WORK_TMP}/comp.rc" 2>/dev/null || echo 1)"
-                _wd_tms="$(cat "${WORK_TMP}/cpu_tests.ms" 2>/dev/null || echo 0)"
-                [[ "${_wd_bms}" =~ ^[0-9]+$ ]] || _wd_bms=0
-                [[ "${_wd_brc}" =~ ^[0-9]+$ ]] || _wd_brc=1
-                [[ "${_wd_cms}" =~ ^[0-9]+$ ]] || _wd_cms=0
-                [[ "${_wd_crc}" =~ ^[0-9]+$ ]] || _wd_crc=1
-                [[ "${_wd_tms}" =~ ^[0-9]+$ ]] || _wd_tms=0
-                if (( _wd_bms > 0 )); then pb_record_stage_ms "build" "${_wd_bms}" "$([[ "${_wd_brc}" -eq 0 ]] && echo ok || echo fail)"; fi
-                pb_record_stage_ms "compliance" "${_wd_cms}" "$([[ "${_wd_crc}" -eq 0 ]] && echo ok || echo fail)"
-                pb_record_stage_ms "tests" "${_wd_tms}" "fail"
-                pb_set_defect_origin "budget"
-                pb_finish "RED"
-                pb_finished=1
-            fi
-            echo "VERDICT: RED (budget_exceeded watchdog_timeout)" >&2
-            exit 1
-        fi
-        exit 143' TERM
+        trap '_fv_handle_watchdog_term "${WORK_TMP}" "${build_lane_mode:-}" "${pb_finished:-0}"' TERM
     fi
     if [[ "${mode}" == "required" ]]; then
         # Fail closed from the first step: never leave stale GREEN required-mode
@@ -301,24 +304,19 @@ run_verify() {
     local mutation_gate_rc=0 mutation_gate_ms=0 mutation_gate_ran=0
     local aborted_early=0
     local build_pid="" build_lane_mode="" cuda_build_ms=0 build_jobs=0
-    t_total_start="$(now_ms)"
+    local build_aborted_by_sibling=0 build_abort_origin=""
+    t_total_start="${t_pre0}"
     if [[ "${do_build}" -eq 1 ]]; then
-        local need_cuda_rc=0
-        if needs_cuda_lib_rebuild "${root}"; then
-            need_cuda_rc=0
-        else
-            need_cuda_rc=$?
-        fi
         if [[ "${need_cuda_rc}" -eq 2 ]]; then
             build_rc=1
             aborted_early=1
             pb_record_stage_ms "build" "0" "fail"
         elif [[ "${need_cuda_rc}" -eq 0 ]]; then
-            # CUDA sources newer or libes_kernels.so absent: refresh .so before GPU/spills/proofs wave.
+            # CUDA sources newer or libes_kernels.so absent: refresh .so in its own PGID before GPU/spills/proofs wave.
             local t_b0 t_b1
             t_b0="$(now_ms)"
             set +e
-            run_cuda_lib_build "${root}" "${jobs}"
+            _fv_run_cuda_build_pgid "${root}" "${WORK_TMP}" "${jobs}" "${SCRIPT_DIR}/lib/verify_cov/cpu_budget.sh" "${SCRIPT_DIR}/lib/verify_cov/fast_verify_helpers.sh"
             build_rc=$?
             set -e
             t_b1="$(now_ms)"
@@ -328,7 +326,6 @@ run_verify() {
                 pb_record_stage_ms "build" "${build_ms}" "fail"
                 aborted_early=1
             else
-                local need_v_rc=0
                 if needs_v_bin_rebuild "${root}"; then
                     need_v_rc=0
                 else
@@ -337,26 +334,21 @@ run_verify() {
                 if [[ "${need_v_rc}" -eq 2 ]]; then
                     build_rc=1
                     aborted_early=1
-                    pb_record_stage_ms "build" "0" "fail"
+                    pb_record_stage_ms "build" "${cuda_build_ms}" "fail"
                 elif [[ "${need_v_rc}" -eq 0 ]]; then
                     build_lane_mode="v_bin"
                     build_jobs=1
                 else
-                    echo "[build] bin/engine-synthesis already fresh -> skipping build lane, freeing slot"
+                    echo "[build] bin/engine-synthesis already fresh -> skipping V build lane, freeing slot"
                     build_lane_mode=""
                     build_jobs=0
                     build_rc=0
-                    build_ms=0
+                    build_ms="${cuda_build_ms}"
+                    pb_record_stage_ms "build" "${cuda_build_ms}" "ok"
                 fi
             fi
         else
-            # CUDA .so is already fresh: check whether V bin/engine-synthesis needs rebuilding.
-            local need_v_rc=0
-            if needs_v_bin_rebuild "${root}"; then
-                need_v_rc=0
-            else
-                need_v_rc=$?
-            fi
+            # CUDA .so is already fresh: reuse pre-computed need_v_rc.
             if [[ "${need_v_rc}" -eq 2 ]]; then
                 build_rc=1
                 aborted_early=1
@@ -380,6 +372,7 @@ run_verify() {
     local fail_fast_file="${WORK_TMP}/fail_fast"
     export FAST_VERIFY_FAIL_FAST="${fail_fast_file}"
     local comp_pid="" comp_jobs=2
+    local mut_pre_jobs=0 mut_pre_pid=""
     if [[ "${aborted_early}" -eq 0 && ! -f "${comp_script}" ]]; then
         echo "WARN: ${comp_script} absent; compliance lane marked FAIL" >"${comp_out}"
         printf '0\n' > "${WORK_TMP}/comp.ms"
@@ -423,96 +416,104 @@ run_verify() {
         fi
         local req_test
         local -a required_tests=(
-            "src/cognition/gbnf_regex_test.v"
-            "src/cognition/linucb_cohort_ctrl_edge_test.v"
-            "src/cognition/stream_parser_dst_fuzz_test.v"
-            "src/diffusion/controlnet_loader_test.v"
-            "src/diffusion/controlnet_test.v"
-            "src/diffusion/diffusion_dst_sim_test.v"
-            "src/diffusion/diffusion_param_wiring_test.v"
-            "src/diffusion/edit_graph_test.v"
-            "src/diffusion/engine_assets_test.v"
-            "src/diffusion/engine_test.v"
-            "src/diffusion/engine_wiring_split_test.v"
-            "src/diffusion/gpu_pipeline_multi_test.v"
-            "src/diffusion/gpu_pipeline_param_wiring_test.v"
-            "src/diffusion/gpu_pipeline_qwen_gpu_test.v"
-            "src/diffusion/gpu_pipeline_qwen_test.v"
-            "src/diffusion/gpu_pipeline_sd15_gpu_test.v"
-            "src/diffusion/gpu_pipeline_sd_fast_gpu_test.v"
-            "src/diffusion/image_compositing_test.v"
-            "src/diffusion/image_context_crop_test.v"
-            "src/diffusion/image_ops_edge_test.v"
-            "src/diffusion/image_ops_exec_test.v"
-            "src/diffusion/image_ops_sel_xform_draw_oracle_test.v"
-            "src/diffusion/image_ops_tone_comp_oracle_test.v"
-            "src/diffusion/image_ops_comp_oracle_test.v"
-            "src/diffusion/lora_arch_test.v"
-            "src/diffusion/lora_test.v"
-            "src/diffusion/preproc_openpose_seg_test.v"
-            "src/diffusion/unet_upsample_align_gpu_test.v"
-            "src/diffusion/unet_upsample_align_test.v"
-            "src/kv/memory_bounds_adversarial_test.v"
-            "src/kv/vmm_hier_edge_test.v"
-            "src/scheduler/admission_scheduler_adversarial_test.v"
-            "src/scheduler/admission_scheduler_policies_test.v"
-            "src/scheduler/prefix_disk_evict_race_test.v"
-            "src/scheduler/prefix_wait_sample_params_test.v"
-            "src/scheduler/resident_slot_test.v"
-            "src/scheduler/scheduler_dispatch_fault_test.v"
-            "src/scheduler/scheduler_dst_sim_test.v"
-            "src/scheduler/scheduler_leak_and_dynamic_slots_test.v"
-            "src/server/memory_hygiene_test.v"
-            "src/server/server_tools_exec_test.v"
-            "src/server/web_tools_net_test.v"
+            "src/cognition/grammar/gbnf_regex_test.v"
+            "src/cognition/policy/linucb_cohort_ctrl_edge_test.v"
+            "src/cognition/parser/stream_parser_dst_fuzz_test.v"
+            "src/diffusion/engine/controlnet_loader_test.v"
+            "src/diffusion/engine/controlnet_test.v"
+            "src/integration/diffusion_dst_sim_test.v"
+            "src/integration/diffusion_param_wiring_test.v"
+            "src/diffusion/preproc/edit_graph_test.v"
+            "src/diffusion/engine/engine_assets_test.v"
+            "src/diffusion/engine/engine_test.v"
+            "src/diffusion/engine/engine_wiring_split_test.v"
+            "src/diffusion/engine/gpu_pipeline_multi_test.v"
+            "src/diffusion/gpu_pipeline/gpu_pipeline_param_wiring_test.v"
+            "src/diffusion/gpu_pipeline/gpu_pipeline_qwen_gpu_test.v"
+            "src/diffusion/engine/gpu_pipeline_qwen_test.v"
+            "src/diffusion/gpu_pipeline/gpu_pipeline_sd15_gpu_test.v"
+            "src/diffusion/gpu_pipeline/gpu_pipeline_sd_fast_gpu_test.v"
+            "src/diffusion/imaging/image_compositing_test.v"
+            "src/diffusion/imaging/image_context_crop_test.v"
+            "src/diffusion/ops/image_ops_edge_test.v"
+            "src/diffusion/ops/image_ops_exec_test.v"
+            "src/diffusion/ops/image_ops_sel_xform_draw_oracle_test.v"
+            "src/diffusion/ops/image_ops_tone_comp_oracle_test.v"
+            "src/diffusion/ops/image_ops_comp_oracle_test.v"
+            "src/diffusion/engine/lora_arch_test.v"
+            "src/diffusion/engine/lora_test.v"
+            "src/diffusion/engine/preproc_openpose_seg_test.v"
+            "src/diffusion/gpu_sd_flux/unet_upsample_align_gpu_test.v"
+            "src/diffusion/gpu_sd_flux/unet_upsample_align_test.v"
+            "src/kv/core/memory_bounds_adversarial_test.v"
+            "src/integration/vmm_hier_edge_test.v"
+            "src/integration/admission_scheduler_adversarial_test.v"
+            "src/integration/admission_scheduler_policies_test.v"
+            "src/scheduler/core/prefix_disk_evict_race_test.v"
+            "src/scheduler/core/prefix_wait_sample_params_test.v"
+            "src/scheduler/core/resident_slot_test.v"
+            "src/scheduler/core/scheduler_dispatch_fault_test.v"
+            "src/scheduler/core/scheduler_dst_sim_test.v"
+            "src/scheduler/core/scheduler_leak_and_dynamic_slots_test.v"
+            "src/integration/memory_hygiene_test.v"
+            "src/integration/server_tools_exec_test.v"
+            "src/server/web_tools/web_tools_net_test.v"
             "src/storage/session_spill_bounds_test.v"
-            "src/diffusion/gpu_memory_lifecycle_gpu_test.v"
-            "src/server/all_routes_coverage_test.v"
-            "src/server/dynamic_contract_sweep_test.v"
-            "src/server/dynamic_http_routes_sweep_test.v"
-            "src/server/http_batch_forward_parity_test.v"
-            "src/server/image_agent_all_tools_behavioral_test.v"
-            "src/server/image_agent_all_tools_test.v"
-            "src/server/image_agent_audit_fixes_test.v"
-            "src/server/image_agent_dst_sim_test.v"
-            "src/server/image_agent_skills_test.v"
-            "src/server/image_agent_test.v"
-            "src/server/image_agent_tools_payload_contract_test.v"
-            "src/server/image_agent_web_tools_test.v"
-            "src/server/image_client_ops_contract_test.v"
-            "src/server/image_edit_smart_test.v"
-            "src/server/image_ops_all_54_test.v"
-            "src/server/image_ops_54_contract_extra_test.v"
-            "src/server/image_ops_routes_test.v"
-            "src/server/image_ops_test.v"
-            "src/server/image_prompt_assist_compose_test.v"
-            "src/server/image_prompt_assist_layers_test.v"
-            "src/server/image_prompt_assist_test.v"
-            "src/server/image_prompt_assist_wire_contract_test.v"
-            "src/server/image_routes_test.v"
-            "src/server/image_routes_validation_test.v"
-            "src/server/llm_param_wiring_test.v"
-            "src/server/nemochonk_prefix_sync_test.v"
-            "src/server/runtime_knob_wiring_test.v"
-            "src/loader/fitq_core_test.v"
-            "src/loader/fitq_codec_json_test.v"
-            "src/loader/fitq_vectors_test.v"
-            "src/loader/fitq_loader_integration_test.v"
-            "src/loader/fitq_hooks_test.v"
-            "src/model/fitq_hooks_test.v"
-            "src/model/fitq_qwen4_gdn_gpu_test.v"
-            "src/model/qwen4_fitq_bf16_exact_gpu_test.v"
-            "src/substrate/request_log_fitq_test.v"
-            "src/loader/exlr8_core_format_codec_test.v"
-            "src/loader/exlr8_core_dense_test.v"
-            "src/loader/exlr8_core_xxhash_test.v"
-            "src/loader/exlr8_vectors_test.v"
-            "src/loader/exlr8_loader_test.v"
-            "src/loader/exlr8_adversarial_test.v"
-            "src/loader/exlr8_gpu_test.v"
-            "src/model/exlr8_hooks_test.v"
-            "src/model/exlr8_hooks_gpu_test.v"
-            "src/model/exlr8_weights_test.v"
+            "src/diffusion/engine/gpu_memory_lifecycle_gpu_test.v"
+            "src/integration/all_routes_coverage_test.v"
+            "src/integration/dynamic_contract_sweep_test.v"
+            "src/integration/dynamic_http_routes_sweep_test.v"
+            "src/integration/http_batch_forward_parity_test.v"
+            "src/integration/image_agent_all_tools_behavioral_test.v"
+            "src/integration/image_agent_all_tools_test.v"
+            "src/integration/image_agent_audit_fixes_test.v"
+            "src/integration/image_agent_dst_sim_test.v"
+            "src/integration/image_agent_skills_test.v"
+            "src/integration/image_agent_test.v"
+            "src/integration/image_agent_tools_payload_contract_test.v"
+            "src/integration/image_agent_web_tools_test.v"
+            "src/server/image_routes/image_client_ops_contract_test.v"
+            "src/integration/image_edit_smart_test.v"
+            "src/integration/image_ops_all_54_test.v"
+            "src/server/image_routes/image_ops_54_contract_extra_test.v"
+            "src/integration/image_ops_routes_test.v"
+            "src/server/image_routes/image_ops_test.v"
+            "src/integration/image_prompt_assist_compose_test.v"
+            "src/integration/image_prompt_assist_layers_test.v"
+            "src/integration/image_prompt_assist_test.v"
+            "src/integration/image_prompt_assist_wire_contract_test.v"
+            "src/server/image_agent/critic/critic_unit_test.v"
+            "src/server/infra/infra_unit_test.v"
+            "src/server/prompt_assist/prompt_assist_unit_test.v"
+            "src/server/protocols/shared/shared_unit_test.v"
+            "src/server/wire/wire_unit_test.v"
+            "src/integration/image_routes_test.v"
+            "src/integration/image_routes_validation_test.v"
+            "src/integration/llm_param_wiring_test.v"
+            "src/integration/nemochonk_prefix_sync_test.v"
+            "src/integration/runtime_knob_wiring_test.v"
+            "src/loader/fitq/fitq_core_test.v"
+            "src/loader/fitq/fitq_codec_json_test.v"
+            "src/loader/fitq/fitq_vectors_test.v"
+            "src/loader/runtime/fitq_loader_integration_test.v"
+            "src/loader/runtime/fitq_hooks_test.v"
+            "src/model/qwen4/fitq_hooks_test.v"
+            "src/model/qwen4/fitq_qwen4_gdn_gpu_test.v"
+            "src/model/qwen4/qwen4_fitq_bf16_exact_gpu_test.v"
+            "src/sys/cpu_ops/cpu_kernels_test.v"
+            "src/sys/telemetry/request_log_fitq_test.v"
+            "src/sys/telemetry/substrate_telemetry_test.v"
+            "src/contracts/telemetry_schema_test.v"
+            "src/loader/exlr8/exlr8_core_format_codec_test.v"
+            "src/loader/exlr8/exlr8_core_dense_test.v"
+            "src/loader/exlr8/exlr8_core_xxhash_test.v"
+            "src/integration/exlr8_vectors_test.v"
+            "src/integration/exlr8_loader_test.v"
+            "src/integration/exlr8_adversarial_test.v"
+            "src/integration/exlr8_gpu_test.v"
+            "src/model/qwen4/exlr8_hooks_test.v"
+            "src/model/qwen4/infra/exlr8_hooks_gpu_test.v"
+            "src/model/qwen4/infra/exlr8_weights_test.v"
             "src/weight_reader/exlr8_e4m3_q4bin_lifecycle_test.v"
             "src/tokenizer/bpe_load_unigram_edge_test.v"
         )
@@ -632,23 +633,41 @@ run_verify() {
                 fi
                 if [[ "${mode}" == "required" && "${cpu_count}" -gt 0 && "${need_gpu_lane}" -eq 1 && -f "${comp_script}" ]]; then
                     chain_cov_comp=1
+                    lane1_jobs=1
+                    gpu_jobs=1
+                    gpu_run_jobs=1
                     if (( max_total_jobs >= 6 )); then
-                        lane1_jobs=2
-                        gpu_jobs=1
-                        gpu_run_jobs=1
+                        if [[ "${build_lane_mode}" == "v_bin" ]]; then
+                            build_jobs=1
+                            if [[ "${selftest_fixture}" -eq 0 && -f "${root}/scripts/gates/release_integrity/mutation_gate.sh" ]]; then
+                                build_jobs=2
+                                mut_pre_jobs=2
+                                lane1_jobs=1
+                                cpu_jobs=2
+                            else
+                                mut_pre_jobs=0
+                                cpu_jobs=$(( max_total_jobs - build_jobs - lane1_jobs - gpu_jobs ))
+                            fi
+                        else
+                            build_jobs=0
+                            if [[ "${selftest_fixture}" -eq 0 && -f "${root}/scripts/gates/release_integrity/mutation_gate.sh" ]]; then
+                                mut_pre_jobs=2
+                                cpu_jobs=$(( max_total_jobs - lane1_jobs - gpu_jobs ))
+                            else
+                                mut_pre_jobs=0
+                                lane1_jobs=2
+                                cpu_jobs=$(( max_total_jobs - lane1_jobs - mut_pre_jobs - gpu_jobs ))
+                            fi
+                        fi
                     else
-                        lane1_jobs=1
-                        gpu_jobs=1
-                        gpu_run_jobs=1
-                    fi
-                    if [[ "${build_lane_mode}" == "v_bin" ]]; then
-                        build_jobs="${lane1_jobs}"
+                        mut_pre_jobs=0
+                        if [[ "${build_lane_mode}" == "v_bin" ]]; then build_jobs=1; else build_jobs=0; fi
+                        cpu_jobs=$(( max_total_jobs - build_jobs - lane1_jobs - gpu_jobs ))
                     fi
                     comp_jobs="${lane1_jobs}"
                     cov_spills_jobs="${lane1_jobs}"
                     cov_jobs="${lane1_jobs}"
                     spills_jobs="${lane1_jobs}"
-                    cpu_jobs=$(( max_total_jobs - lane1_jobs - gpu_jobs ))
                 elif [[ "${mode}" == "required" ]]; then
                     cov_spills_jobs=1
                     comp_jobs=1
@@ -673,7 +692,7 @@ run_verify() {
                     cov_spills_jobs=1
                     cov_jobs=1
                     spills_jobs=0
-                    if (( build_jobs >= 2 )) && (( max_total_jobs <= 6 )); then
+                    if (( max_total_jobs <= 5 )) || { (( build_jobs >= 2 )) && (( max_total_jobs <= 6 )); }; then
                         comp_jobs=1
                     else
                         comp_jobs=2
@@ -717,13 +736,7 @@ run_verify() {
                 if [[ "${cpu_tools_chained}" -eq 1 ]]; then
                     _chain_lbl="cov_spills_comp_tools(${cpu_tools_cnt})"
                 fi
-                if [[ "${chain_cov_comp}" -eq 1 && "${build_lane_mode}" == "v_bin" ]]; then
-                    echo "[tests] Running ${test_count} test file(s) (mode=${mode}, max_total=${max_total_jobs}, wave=[build_${_chain_lbl}@-P${lane1_jobs},cpu=$([[ "${cpu_tools_chained}" -eq 1 ]] && echo "${cpu_src_cnt}" || echo "${cpu_count}")@-P${cpu_jobs},gpu=${gpu_count}+proofs=${do_cuda_proofs}@-P${gpu_jobs}/run@-P${gpu_run_jobs}], merge_cpu_vcov=${merge_cpu_into_vcov}, cuda=${include_cuda})"
-                elif [[ "${chain_cov_comp}" -eq 1 ]]; then
-                    echo "[tests] Running ${test_count} test file(s) (mode=${mode}, max_total=${max_total_jobs}, wave=[build@-P${build_jobs},${_chain_lbl}@-P${lane1_jobs},cpu=$([[ "${cpu_tools_chained}" -eq 1 ]] && echo "${cpu_src_cnt}" || echo "${cpu_count}")@-P${cpu_jobs},gpu=${gpu_count}+proofs=${do_cuda_proofs}@-P${gpu_jobs}/run@-P${gpu_run_jobs}], merge_cpu_vcov=${merge_cpu_into_vcov}, cuda=${include_cuda})"
-                else
-                    echo "[tests] Running ${test_count} test file(s) (mode=${mode}, max_total=${max_total_jobs}, wave=[build@-P${build_jobs},comp@-P${comp_jobs},cov_then_spills@-P${cov_spills_jobs}(cov=${cov_jobs},spills=${spills_jobs}),cpu=${cpu_count}@-P${cpu_jobs},gpu=${gpu_count}+proofs=${do_cuda_proofs}@-P${gpu_jobs}/run@-P${gpu_run_jobs}], merge_cpu_vcov=${merge_cpu_into_vcov}, cuda=${include_cuda})"
-                fi
+                _fv_emit_wave_banner "${test_count}" "${mode}" "${max_total_jobs}" "${mut_pre_jobs}" "${build_lane_mode}" "${build_jobs}" "${chain_cov_comp}" "${_chain_lbl}" "${lane1_jobs}" "${comp_jobs}" "${cov_spills_jobs}" "${cov_jobs}" "${spills_jobs}" "${cpu_tools_chained}" "${cpu_src_cnt}" "${cpu_count}" "${cpu_jobs}" "${gpu_count}" "${do_cuda_proofs}" "${gpu_jobs}" "${gpu_run_jobs}" "${merge_cpu_into_vcov}" "${include_cuda}"
             fi
         elif [[ "${tests_rc}" -eq 0 ]]; then
             echo "[tests] 0 test files selected (mode=${mode}, cuda=${include_cuda})"
@@ -750,11 +763,11 @@ run_verify() {
     local full_cov_report="${WORK_TMP}/full_coverage_gate_report.txt"
     local kernel_spills_script="${root}/scripts/check_kernel_spills.sh"
     local kernel_spills_report="${WORK_TMP}/kernel_spills_report.txt"
-    local mutation_gate_script="${root}/scripts/gates/mutation_gate.sh"
+    local mutation_gate_script="${root}/scripts/gates/release_integrity/mutation_gate.sh"
     local mutation_gate_report="${WORK_TMP}/mutation_gate_report.txt"
-    local rbg_script="${root}/scripts/gates/runtime_behavioral_gate.sh"
+    local rbg_script="${root}/scripts/gates/parity_runtime/runtime_behavioral_gate.sh"
     local rbg_report="${WORK_TMP}/runtime_behavioral_gate_report.txt"
-    local ui_gate_script="${root}/scripts/gates/admin_ui_runtime_gate.sh"
+    local ui_gate_script="${root}/scripts/gates/parity_runtime/admin_ui_runtime_gate.sh"
     local ui_gate_report="${WORK_TMP}/admin_ui_runtime_gate_report.txt"
 
     if [[ "${aborted_early}" -ne 0 && -n "${comp_pid}" ]]; then
@@ -790,8 +803,8 @@ run_verify() {
 
         # Single parallel wave: each lane runs in its own setsid process group (PGID == PID)
         # so watchdog/fail-fast kills reap all grandchildren cleanly; sum <= max_total_jobs (< 50% host CPU).
-        local _fv_helpers="${SCRIPT_DIR}/lib/fast_verify_helpers.sh"
-        local _fv_cpu_budget="${SCRIPT_DIR}/lib/cpu_budget.sh"
+        local _fv_helpers="${SCRIPT_DIR}/lib/verify_cov/fast_verify_helpers.sh"
+        local _fv_cpu_budget="${SCRIPT_DIR}/lib/verify_cov/cpu_budget.sh"
         if [[ "${pre_failed}" -eq 0 && ! -f "${fail_fast_file}" ]]; then
             if [[ "${selftest_fixture}" -eq 0 ]]; then
                 local _etr_rc=0
@@ -804,41 +817,33 @@ run_verify() {
             fi
             local -a wave_pids=()
             rm -f "${WORK_TMP}/lanes_recorded"
-            if [[ "${build_lane_mode}" == "v_bin" && "${chain_cov_comp}" -eq 0 ]]; then
-                _fv_setsid_cmd bash -euo pipefail -c '
-                    source "$1"; source "$2"
-                    root="$3"; work_tmp="$4"; bjobs="$5"; ff="$6"
-                    set +e
-                    tb0="$(now_ms)"
-                    run_v_bin_build "${root}" "${bjobs}" > "${work_tmp}/build.out" 2>&1
-                    brc=$?
-                    tb1="$(now_ms)"
-                    printf "%d\n" "$((tb1 - tb0))" > "${work_tmp}/build.ms"
-                    printf "%d\n" "${brc}" > "${work_tmp}/build.rc"
-                    if [[ "${brc}" -ne 0 && ! -f "${ff}" ]]; then
-                        printf "build\n" > "${ff}"
-                    fi
-                    exit "${brc}"
-                ' _ "${_fv_cpu_budget}" "${_fv_helpers}" "${root}" "${WORK_TMP}" "${build_jobs}" "${fail_fast_file}" </dev/null &
-                build_pid=$!
-                wave_pids+=("${build_pid}")
-                _fv_record_lane "${WORK_TMP}" "${build_pid}" "${build_jobs}"
+            if [[ "${build_lane_mode}" == "v_bin" ]]; then
+                rm -f "${WORK_TMP}/build.ms" "${WORK_TMP}/build.rc"
+                if [[ ! -f "${fail_fast_file}" ]] && _fv_throttle_wave_slot "${max_total_jobs}" "${build_jobs}" "${fail_fast_file}" wave_pids; then
+                    _fv_setsid_cmd bash -euo pipefail -c 'source "$1"; source "$2"; shift 2; _fv_run_v_bin_build_lane "$@"' _ "${_fv_cpu_budget}" "${_fv_helpers}" "${root}" "${WORK_TMP}" "${build_jobs}" "${fail_fast_file}" "${max_total_jobs}" </dev/null &
+                    build_pid=$!
+                    wave_pids+=("${build_pid}")
+                    _fv_record_lane "${WORK_TMP}" "${build_pid}" "${build_jobs}"
+                fi
+            fi
+            if (( mut_pre_jobs > 0 )) && [[ -f "${mutation_gate_script}" && ! -f "${fail_fast_file}" ]]; then
+                _fv_setsid_cmd bash -euo pipefail -c 'source "$1"; source "$2"; shift 2; _fv_run_mut_pre_lane "$@"' _ "${_fv_cpu_budget}" "${_fv_helpers}" "${root}" "${WORK_TMP}" "${mutation_gate_script}" "${mut_pre_jobs}" "${fail_fast_file}" </dev/null &
+                mut_pre_pid=$!
+                wave_pids+=("${mut_pre_pid}")
+                _fv_record_lane "${WORK_TMP}" "${mut_pre_pid}" "${mut_pre_jobs}"
             fi
             if [[ "${chain_cov_comp}" -eq 1 ]]; then
-                if _fv_throttle_wave_slot "${max_total_jobs}" "${lane1_jobs}" "${fail_fast_file}" wave_pids; then
+                if [[ ! -f "${fail_fast_file}" ]] && _fv_throttle_wave_slot "${max_total_jobs}" "${lane1_jobs}" "${fail_fast_file}" wave_pids; then
                     _fv_setsid_cmd bash -euo pipefail -c '
                         source "$1"; source "$2"; shift 2
                         _fv_run_cov_spills_comp_lane "$@"
-                    ' _ "${_fv_cpu_budget}" "${_fv_helpers}" "${root}" "${WORK_TMP}" "${mode}" "${cov_spills_jobs}" "${max_total_jobs}" "${kernel_spills_script}" "${kernel_spills_report}" "${comp_script}" "${comp_out}" "${comp_jobs}" "${fail_fast_file}" "${v_bin}" "${vcache}" "${cpu_tools_chained}" "${cpu_tools_list}" "${build_lane_mode}" "${build_jobs}" "${defer_full_cov}" </dev/null &
+                    ' _ "${_fv_cpu_budget}" "${_fv_helpers}" "${root}" "${WORK_TMP}" "${mode}" "${cov_spills_jobs}" "${max_total_jobs}" "${kernel_spills_script}" "${kernel_spills_report}" "${comp_script}" "${comp_out}" "${comp_jobs}" "${fail_fast_file}" "${v_bin}" "${vcache}" "${cpu_tools_chained}" "${cpu_tools_list}" "${defer_full_cov}" </dev/null &
                     comp_pid=$!
-                    if [[ "${build_lane_mode}" == "v_bin" ]]; then
-                        build_pid="${comp_pid}"
-                    fi
                     wave_pids+=("${comp_pid}")
                     _fv_record_lane "${WORK_TMP}" "${comp_pid}" "${lane1_jobs}"
                 fi
             else
-                if [[ -f "${comp_script}" ]] && _fv_throttle_wave_slot "${max_total_jobs}" "${comp_jobs}" "${fail_fast_file}" wave_pids; then
+                if [[ -f "${comp_script}" && ! -f "${fail_fast_file}" ]] && _fv_throttle_wave_slot "${max_total_jobs}" "${comp_jobs}" "${fail_fast_file}" wave_pids; then
                     _fv_setsid_cmd bash -euo pipefail -c '
                         source "$1"; source "$2"
                         root="$3"; work_tmp="$4"; comp_script="$5"; comp_out="$6"; cjobs="$7"; ff="$8"
@@ -865,7 +870,7 @@ run_verify() {
                     _fv_record_lane "${WORK_TMP}" "${lane_pid}" "${cov_spills_jobs}"
                 fi
             fi
-            if [[ "${mode}" == "required" && -z "${comp_pid}" ]]; then
+            if [[ "${mode}" == "required" && -z "${comp_pid}" && ! -f "${fail_fast_file}" ]]; then
                 _fv_setsid_cmd bash -euo pipefail -c 'source "$1"; source "$2"; shift 2; _fv_run_script_stage_lane "$@"' _ "${_fv_cpu_budget}" "${_fv_helpers}" "${WORK_TMP}" "sym_cov" "v_cuda_symbol_coverage" "${sym_cov_script}" "${sym_cov_report}" </dev/null &
                 lane_pid=$!
                 wave_pids+=("${lane_pid}")
@@ -888,7 +893,14 @@ run_verify() {
                 fi
             fi
             t_tests0="$(now_ms)"
-            if [[ "${cpu_count}" -gt 0 && "${merge_cpu_into_vcov:-0}" -eq 0 ]] && _fv_throttle_wave_slot "${max_total_jobs}" "${cpu_jobs:-${jobs}}" "${fail_fast_file}" wave_pids; then
+            if [[ "${gpu_count}" -gt 0 || "${do_cuda_proofs}" -eq 1 || ( "${mode}" == "required" && "${do_cuda_proofs}" -eq 0 ) ]] && [[ ! -f "${fail_fast_file}" ]] && _fv_throttle_wave_slot "${max_total_jobs}" "${gpu_jobs:-${jobs}}" "${fail_fast_file}" wave_pids; then
+                _fv_setsid_cmd bash -euo pipefail -c 'source "$1"; source "$2"; shift 2; _fv_run_gpu_chain_lane "$@"' _ "${_fv_cpu_budget}" "${_fv_helpers}" "${root}" "${v_bin}" "${vcache}" "${WORK_TMP}" "${gpu_jobs:-${jobs}}" "${local_cuda_dir}" "${gpu_list_file}" "${gpu_count}" "${do_cuda_proofs}" "${mode}" "${selftest_fixture}" "${local_cuda_lib_sha}" "${max_total_jobs}" </dev/null &
+                lane_pid=$!
+                GPU_PID="${lane_pid}"
+                wave_pids+=("${lane_pid}")
+                _fv_record_lane "${WORK_TMP}" "${lane_pid}" "${gpu_jobs:-${jobs}}"
+            fi
+            if [[ "${cpu_count}" -gt 0 && "${merge_cpu_into_vcov:-0}" -eq 0 && ! -f "${fail_fast_file}" ]] && _fv_throttle_wave_slot "${max_total_jobs}" "${cpu_jobs:-${jobs}}" "${fail_fast_file}" wave_pids; then
                 _fv_setsid_cmd bash -euo pipefail -c '
                     source "$1"; source "$2"
                     root="$3"; v_bin="$4"; vcache="$5"; work_tmp="$6"; cjobs="$7"; clist="$8"; ff="$9"; ctrace="${10}"
@@ -908,15 +920,21 @@ run_verify() {
                 wave_pids+=("${lane_pid}")
                 _fv_record_lane "${WORK_TMP}" "${lane_pid}" "${cpu_jobs:-${jobs}}"
             fi
-            if [[ "${gpu_count}" -gt 0 || "${do_cuda_proofs}" -eq 1 || ( "${mode}" == "required" && "${do_cuda_proofs}" -eq 0 ) ]] && _fv_throttle_wave_slot "${max_total_jobs}" "${gpu_jobs:-${jobs}}" "${fail_fast_file}" wave_pids; then
-                _fv_setsid_cmd bash -euo pipefail -c 'source "$1"; source "$2"; shift 2; _fv_run_gpu_chain_lane "$@"' _ "${_fv_cpu_budget}" "${_fv_helpers}" "${root}" "${v_bin}" "${vcache}" "${WORK_TMP}" "${gpu_jobs:-${jobs}}" "${local_cuda_dir}" "${gpu_list_file}" "${gpu_count}" "${do_cuda_proofs}" "${mode}" "${selftest_fixture}" "${local_cuda_lib_sha}" </dev/null &
-                lane_pid=$!
-                GPU_PID="${lane_pid}"
-                wave_pids+=("${lane_pid}")
-                _fv_record_lane "${WORK_TMP}" "${lane_pid}" "${gpu_jobs:-${jobs}}"
-            fi
             : > "${WORK_TMP}/lanes_recorded"
             while [[ "${#wave_pids[@]}" -gt 0 ]]; do
+                if [[ -f "${fail_fast_file}" ]]; then
+                    for apid in "${wave_pids[@]}"; do
+                        if kill -0 "${apid}" >/dev/null 2>&1; then
+                            _fv_kill_tree "${apid}"
+                        fi
+                    done
+                    for apid in "${wave_pids[@]}"; do
+                        set +e
+                        wait "${apid}" >/dev/null 2>&1
+                        set -e
+                    done
+                    break
+                fi
                 set +e
                 wait -n "${wave_pids[@]}"
                 wait_rc=$?
@@ -953,33 +971,7 @@ run_verify() {
             comp_ms="$(cat "${WORK_TMP}/comp.ms" 2>/dev/null || echo 0)"
             comp_pid=""
             if [[ "${mode}" == "required" && "${comp_rc}" -eq 0 && ! -f "${fail_fast_file}" ]]; then
-                local comp_sym_cov="${root}/.v3cache/latest_compliance_symbol_cov.out"
-                if [[ -f "${sym_cov_script}" && -s "${comp_sym_cov}" ]] && _fv_file_matches_re "${comp_out}" '^symbol_coverage_gate: PASS$'; then
-                    cp -f "${comp_sym_cov}" "${sym_cov_report}"
-                    printf '1\n' > "${WORK_TMP}/sym_cov.ran"
-                    printf '0\n' > "${WORK_TMP}/sym_cov.ms"
-                    printf '0\n' > "${WORK_TMP}/sym_cov.rc"
-                else
-                    _fv_run_script_stage_lane "${WORK_TMP}" "sym_cov" "v_cuda_symbol_coverage" "${sym_cov_script}" "${sym_cov_report}" || :
-                fi
-                if [[ -f "${mutation_gate_script}" ]] && _fv_file_matches_re "${comp_out}" '^mutation_gate: PASS$'; then
-                    printf '1\n' > "${WORK_TMP}/mutation_gate.ran"
-                    printf '0\n' > "${WORK_TMP}/mutation_gate.ms"
-                    printf '0\n' > "${WORK_TMP}/mutation_gate.rc"
-                    printf 'PASS [mutation_gate] reused PASS from check_compliance.sh --strict\n' > "${mutation_gate_report}"
-                else
-                    _fv_run_script_stage_lane "${WORK_TMP}" "mutation_gate" "mutation_gate" "${mutation_gate_script}" "${mutation_gate_report}" --repo "${root}" || :
-                fi
-                if [[ -f "${rbg_script}" ]] && _fv_file_matches_re "${comp_out}" '^runtime_behavioral_gate: PASS$'; then
-                    printf '0\n' > "${WORK_TMP}/rbg.rc"
-                elif [[ -f "${rbg_script}" ]]; then
-                    _fv_run_script_stage_lane "${WORK_TMP}" "rbg" "runtime_behavioral_gate" "${rbg_script}" "${rbg_report}" --repo "${root}" || :
-                fi
-                if [[ -f "${ui_gate_script}" ]] && _fv_file_matches_re "${comp_out}" '^admin_ui_runtime_gate: PASS$'; then
-                    printf '0\n' > "${WORK_TMP}/ui_gate.rc"
-                elif [[ -f "${ui_gate_script}" ]]; then
-                    _fv_run_script_stage_lane "${WORK_TMP}" "ui_gate" "admin_ui_runtime_gate" "${ui_gate_script}" "${ui_gate_report}" --repo "${root}" || :
-                fi
+                _fv_reuse_comp_gates "${root}" "${WORK_TMP}" "${comp_out}" "${sym_cov_script}" "${sym_cov_report}" "${mutation_gate_script}" "${mutation_gate_report}" "${rbg_script}" "${rbg_report}" "${ui_gate_script}" "${ui_gate_report}"
             fi
         fi
         t_tests1="$(now_ms)"
@@ -987,19 +979,8 @@ run_verify() {
 
         # Collect per-lane results and persist receipt reports for passing stages.
         if [[ "${build_lane_mode}" == "v_bin" ]]; then
-            if [[ -s "${WORK_TMP}/build.out" ]]; then
-                cat "${WORK_TMP}/build.out"
-            fi
-            local v_build_ms=0
-            if [[ -n "${build_pid}" ]]; then
-                build_rc="$(cat "${WORK_TMP}/build.rc" 2>/dev/null || echo 1)"
-                v_build_ms="$(cat "${WORK_TMP}/build.ms" 2>/dev/null || echo 0)"
-                build_pid=""
-            else
-                build_rc=1
-            fi
-            build_ms=$((cuda_build_ms + v_build_ms))
-            pb_record_stage_ms "build" "${build_ms}" "$([[ "${build_rc}" -eq 0 ]] && echo ok || echo fail)"
+            _fv_collect_v_bin_build_result "${WORK_TMP}" "${fail_fast_file}" "${build_pid}" "${cuda_build_ms}"
+            build_pid=""
         fi
         local cpu_rc=0 gpu_rc=0
         if [[ "${cpu_count}" -gt 0 ]]; then
@@ -1175,19 +1156,23 @@ run_verify() {
             else
                 mutation_gate_rc=1
             fi
+            if [[ -n "${mut_pre_pid}" ]]; then
+                _fv_merge_mut_pre_result "${WORK_TMP}" "${fail_fast_file}" "${mutation_gate_report}"
+                mut_pre_pid=""
+            fi
             if [[ -s "${mutation_gate_report}" ]]; then
                 cat "${mutation_gate_report}"
             fi
             if [[ "${mutation_gate_ran}" -eq 1 ]]; then
                 if [[ "${mutation_gate_rc}" -ne 0 ]]; then
-                    echo "FAIL [mutation_gate] scripts/gates/mutation_gate.sh exited ${mutation_gate_rc}" >&2
+                    echo "FAIL [mutation_gate] scripts/gates/release_integrity/mutation_gate.sh exited ${mutation_gate_rc}" >&2
                 fi
                 pb_record_stage_ms "mutation_gate" "${mutation_gate_ms}" "$([[ "${mutation_gate_rc}" -eq 0 ]] && echo ok || echo fail)"
             elif [[ "${mutation_gate_rc}" -ne 0 ]]; then
                 pb_record_stage_ms "mutation_gate" "0" "fail"
             fi
             if [[ -f "${WORK_TMP}/rbg.rc" && "$(cat "${WORK_TMP}/rbg.rc")" -ne 0 ]]; then
-                echo "FAIL [runtime_behavioral_gate] scripts/gates/runtime_behavioral_gate.sh failed" >&2
+                echo "FAIL [runtime_behavioral_gate] scripts/gates/parity_runtime/runtime_behavioral_gate.sh failed" >&2
                 if [[ -s "${rbg_report}" ]]; then
                     tail -n 20 "${rbg_report}" >&2
                 else
@@ -1196,7 +1181,7 @@ run_verify() {
                 comp_rc=1
             fi
             if [[ -f "${WORK_TMP}/ui_gate.rc" && "$(cat "${WORK_TMP}/ui_gate.rc")" -ne 0 ]]; then
-                echo "FAIL [admin_ui_runtime_gate] scripts/gates/admin_ui_runtime_gate.sh failed" >&2
+                echo "FAIL [admin_ui_runtime_gate] scripts/gates/parity_runtime/admin_ui_runtime_gate.sh failed" >&2
                 if [[ -s "${ui_gate_report}" ]]; then
                     tail -n 20 "${ui_gate_report}" >&2
                 else
@@ -1229,7 +1214,11 @@ run_verify() {
     echo ""
     echo "=== fast_verify Timing Table ==="
     if [[ "${do_build}" -eq 1 ]]; then
-        printf "  %-16s %8ss  (rc=%d)\n" "build_sec" "$(fmt_sec "${build_ms}")" "${build_rc}"
+        if [[ "${build_aborted_by_sibling}" -eq 1 ]]; then
+            printf "  %-16s %8ss  (aborted by %s)\n" "build_sec" "$(fmt_sec "${build_ms}")" "${build_abort_origin}"
+        else
+            printf "  %-16s %8ss  (rc=%d)\n" "build_sec" "$(fmt_sec "${build_ms}")" "${build_rc}"
+        fi
     fi
     printf "  %-16s %8ss  (rc=%d)\n" "compliance_sec" "$(fmt_sec "${comp_ms}")" "${comp_rc}"
     printf "  %-16s %8ss  (rc=%d, files=%d)\n" "tests_sec" "$(fmt_sec "${tests_ms}")" "${tests_rc}" "${test_count}"
@@ -1261,7 +1250,9 @@ run_verify() {
     if [[ "${build_rc}" -ne 0 ]]; then
         overall_rc=1
         reason="${reason} build_rc=${build_rc}"
-        pb_set_defect_origin "build"
+        if [[ "${build_aborted_by_sibling}" -eq 0 ]]; then
+            pb_set_defect_origin "build"
+        fi
     fi
     if [[ "${comp_rc}" -ne 0 ]]; then
         overall_rc=1
@@ -1338,8 +1329,8 @@ if [[ "${PRINT_LOCAL_CUDA_ARCH}" -eq 1 ]]; then
     exit 0
 fi
 if [[ "${SELF_TEST}" -eq 1 ]]; then
-    # shellcheck source=scripts/lib/fast_verify_selftest.sh
-    source "${SCRIPT_DIR}/lib/fast_verify_selftest.sh"
+    # shellcheck source=scripts/lib/verify_cov/fast_verify_selftest.sh
+    source "${SCRIPT_DIR}/lib/verify_cov/fast_verify_selftest.sh"
     run_self_test
     exit $?
 fi

@@ -6,11 +6,12 @@ module main
 
 import config
 import cuda
-import loader
-import model
+import loader.runtime
+import model.qwen4
 import os
-import server
-import substrate
+import server.http as srv_http
+import server.security
+import sys.telemetry
 import sync.stdatomic
 
 fn test_run_inspect_mode_validation_and_pack_files() {
@@ -60,7 +61,7 @@ fn test_run_inspect_mode_validation_and_pack_files() {
 	// Valid .espack file inspects cleanly (header + CRC32C re-encode + codec sample).
 	pack_dir := os.join_path(tmp_dir, 'packs')
 	os.mkdir_all(pack_dir) or { panic(err) }
-	mut espack_bytes := loader.encode_espack_header(loader.EspackHeader{
+	mut espack_bytes := runtime.encode_espack_header(runtime.EspackHeader{
 		version:       1
 		arch:          'qwen3'
 		quant:         .q4_k
@@ -77,7 +78,7 @@ fn test_run_inspect_mode_validation_and_pack_files() {
 	}
 
 	// Valid minimal .gguf file inspects cleanly.
-	mut gguf_bytes := loader.encode_gguf_minimal('qwen3', []loader.GgufTensorInfo{}, 0, 1)
+	mut gguf_bytes := runtime.encode_gguf_minimal('qwen3', []runtime.GgufTensorInfo{}, 0, 1)
 	for i := 0; i < 64; i++ {
 		gguf_bytes << u8(i & 0x7f)
 	}
@@ -201,7 +202,7 @@ fn test_run_boot_warmup_shapes_and_execution() {
 
 	// Execute run_boot_warmup on an uninitialized Qwen4ExpModel to verify clean
 	// deterministic handling (either finite warmup completion or fail-closed error).
-	mut qm := model.Qwen4ExpModel{}
+	mut qm := &qwen4.Qwen4ExpModel{}
 	snap := config.RuntimeConfig{
 		max_batch_size: 1
 		max_seq_len:    64
@@ -255,11 +256,11 @@ fn test_run_serve_mode_ephemeral_loopback_shutdown_lifecycle() {
 		request_log_max_mb:    1
 	}
 	mut store := config.new_config_store(cfg)
-	mut opts := server.ServerOptions{
+	mut opts := srv_http.ServerOptions{
 		host:        '127.0.0.1'
 		cache_mode:  'off'
 		dry_run:     true
-		scoped_auth: substrate.new_scoped_api_key_store()
+		scoped_auth: security.new_scoped_api_key_store()
 	}
 	sopt := ServeBootstrapOptions{
 		log_format:     'text'
@@ -273,7 +274,7 @@ fn test_run_serve_mode_ephemeral_loopback_shutdown_lifecycle() {
 	run_serve_mode(mut store, mut opts, &sopt)
 
 	assert os.is_file(usage_path)
-	usage := substrate.load_usage_json(usage_path) or {
+	usage := telemetry.load_usage_json(usage_path) or {
 		panic('load_usage_json failed: ${err}')
 	}
 	assert usage.requests == 0
@@ -313,7 +314,7 @@ fn test_run_main_with_args_cli_dispatch() {
 	defer {
 		os.rmdir_all(tmp_dir) or {}
 	}
-	mut espack_bytes := loader.encode_espack_header(loader.EspackHeader{
+	mut espack_bytes := runtime.encode_espack_header(runtime.EspackHeader{
 		version:       1
 		arch:          'qwen3'
 		quant:         .q4_k

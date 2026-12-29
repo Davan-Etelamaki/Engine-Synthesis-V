@@ -2,35 +2,44 @@ module main
 
 import config
 import cuda
-import draft
-import loader
+import draft.store as draft_store
+import es_cli
+import loader.exlr8
+import loader.fitq
+import loader.manifest as loader_manifest
+import loader.ple as loader_ple
+import loader.runtime
 import math
-import model
+import model.adapters
+import model.qwen4
+import model.qwen4.infra
 import net
 import os
 import planner
-import server
+import server.http as srv_http
+import server.infra as srv_infra
+import server.security
 import strconv
-import substrate
 import sync
+import sys
+import sys.telemetry
 import time
 import tokenizer
-
-fn sync_cache_mode_checked(mut cfg config.RuntimeConfig, mut opts server.ServerOptions, raw_mode string) ! {
+fn sync_cache_mode_checked(mut cfg config.RuntimeConfig, mut opts srv_http.ServerOptions, raw_mode string) ! {
 	config.validate_startup_kv_codec(raw_mode)!
 	low := raw_mode.trim_space().to_lower()
 	cfg.kv_codec = low
 	opts.cache_mode = low.to_upper()
 }
 
-fn sync_cache_mode(mut cfg config.RuntimeConfig, mut opts server.ServerOptions, raw_mode string) {
+fn sync_cache_mode(mut cfg config.RuntimeConfig, mut opts srv_http.ServerOptions, raw_mode string) {
 	sync_cache_mode_checked(mut cfg, mut opts, raw_mode) or {
 		eprintln('[engine-synthesis] invalid cache mode: ${err}')
 		exit(2)
 	}
 }
 
-fn infer_gpu_bw_gbs(caps &substrate.HostCapabilities) f64 {
+fn infer_gpu_bw_gbs(caps &telemetry.HostCapabilities) f64 {
 	lower := caps.gpu_name.to_lower()
 	if lower.contains('b200') || lower.contains('b100') {
 		return 8000.0
@@ -143,7 +152,7 @@ fn parse_env_f64_finite(name string, val string) f64 {
 	return f
 }
 
-fn check_serve_watchdogs(mut gpu_health substrate.GpuHealthProbe, mut lifeline substrate.LifelineWatchdog, lifeline_ppid int) bool {
+fn check_serve_watchdogs(mut gpu_health cuda.GpuHealthProbe, mut lifeline es_cli.LifelineWatchdog, lifeline_ppid int) bool {
 	_ = gpu_health.tick_if_due(time.now().unix_nano())
 	if gpu_health.should_exit_on_dead() {
 		gpu_health.exit_if_gpu_dead(86)
@@ -155,15 +164,14 @@ fn check_serve_watchdogs(mut gpu_health substrate.GpuHealthProbe, mut lifeline s
 	return true
 }
 
-fn serve_tcp_conn_bounded_wg(mut h server.Handler, mut conn net.TcpConn, sem chan bool, mut wg sync.WaitGroup) {
+fn serve_tcp_conn_bounded_wg(mut h srv_http.Handler, mut conn net.TcpConn, sem chan bool, mut wg sync.WaitGroup) {
 	defer {
 		_ = <-sem
 		wg.done()
 	}
-	server.serve_tcp_conn(mut h, mut conn)
+	srv_infra.serve_tcp_conn(mut h.infra_st, mut conn)
 }
-
-fn apply_security_env_overrides(mut store substrate.HotTokenStore, api_rot_csv string, write_keys_csv string, read_keys_csv string, sock_family_raw string) ! {
+fn apply_security_env_overrides(mut store security.HotTokenStore, api_rot_csv string, write_keys_csv string, read_keys_csv string, sock_family_raw string) ! {
 	rot_trimmed := api_rot_csv.trim_space()
 	if rot_trimmed.len > 0 {
 		mut rot_tokens := []string{}
@@ -189,40 +197,39 @@ fn apply_security_env_overrides(mut store substrate.HotTokenStore, api_rot_csv s
 			store.register_named_admin_key(item[..eq], item[eq + 1..], writable)!
 		}
 	}
-	substrate.validate_socket_family_allowed(int(C.AF_INET))!
-	substrate.validate_socket_family_allowed(int(C.AF_INET6))!
+	security.validate_socket_family_allowed(sys.af_inet)!
+	security.validate_socket_family_allowed(sys.af_inet6)!
 	fam_raw := sock_family_raw.trim_space()
 	if fam_raw.len > 0 {
 		fam := strconv.atoi(fam_raw) or {
 			return error('invalid ESV_SOCKET_FAMILY integer: ${fam_raw}')
 		}
-		substrate.validate_socket_family_allowed(fam)!
+		security.validate_socket_family_allowed(fam)!
 	}
 }
-
-fn validate_and_build_security_opts(snap &config.RuntimeConfig) (substrate.HotTokenStore, []substrate.CidrRule, []substrate.CidrRule) {
+fn validate_and_build_security_opts(snap &config.RuntimeConfig) (security.HotTokenStore, []security.CidrRule, []security.CidrRule) {
 	if snap.tls_cert_path.len > 0 || snap.tls_key_path.len > 0 {
 		eprintln('[engine-synthesis] TLS config error: --tls-cert/--tls-key are not supported on the plain TCP HTTP listener (terminate TLS at a reverse proxy)')
 		exit(2)
 	}
-	substrate.validate_tls_config(substrate.TlsConfig{
+	security.validate_tls_config(security.TlsConfig{
 		cert_path: snap.tls_cert_path
 		key_path:  snap.tls_key_path
 	}) or {
 		eprintln('[engine-synthesis] TLS config error: ${err}')
 		exit(2)
 	}
-	mut token_store := substrate.new_hot_token_store(snap.api_key, snap.metrics_token)
+	mut token_store := security.new_hot_token_store(snap.api_key, snap.metrics_token)
 	apply_security_env_overrides(mut token_store, os.getenv('ESV_API_KEY_ROTATION'), os.getenv('ESV_ADMIN_WRITE_KEYS'),
 		os.getenv('ESV_ADMIN_READ_KEYS'), os.getenv('ESV_SOCKET_FAMILY')) or {
 		eprintln('[engine-synthesis] security config error: ${err}')
 		exit(2)
 	}
-	cidr_rules := substrate.parse_cidr_list(snap.allowed_cidrs) or {
+	cidr_rules := security.parse_cidr_list(snap.allowed_cidrs) or {
 		eprintln('[engine-synthesis] --allowed-cidrs error: ${err}')
 		exit(2)
 	}
-	trusted_proxies := substrate.parse_cidr_list(os.getenv('ESV_TRUSTED_PROXIES')) or {
+	trusted_proxies := security.parse_cidr_list(os.getenv('ESV_TRUSTED_PROXIES')) or {
 		eprintln('[engine-synthesis] ESV_TRUSTED_PROXIES error: ${err}')
 		exit(2)
 	}
@@ -247,7 +254,24 @@ fn env_first(keys []string) ?string {
 // EXL3_MODEL_PATH, EXL3_PORT, EXL3_HOST, EXL3_MAX_SEQ, EXL3_MAX_BATCH_SIZE,
 // plus the newly wired EXL3_PAGE_SIZE (validated in config.validate_config —
 // only 256 boots, other powers of two fail loudly with rc=2).
-fn apply_env_overrides(mut cfg config.RuntimeConfig, mut opts server.ServerOptions) {
+fn apply_env_overrides(mut cfg config.RuntimeConfig, mut opts srv_http.ServerOptions) {
+	config.set_runtime_dirs_env(config.RuntimeDirsEnv{
+		xdg_runtime_dir: os.getenv('XDG_RUNTIME_DIR')
+		xdg_cache_home:  os.getenv('XDG_CACHE_HOME')
+		home:            os.getenv('HOME')
+	})
+	runtime.set_gdn_loader_env_options(runtime.GdnLoaderEnvOptions{
+		gdn_state_int8:  if v := os.getenv_opt('EXL3_GDN_STATE_INT8') {
+			v.trim_space().to_lower() in ['1', 'true']
+		} else {
+			false
+		}
+		deltalog_window: if v := os.getenv_opt('EXL3_GDN_DELTALOG_WINDOW') {
+			if v.trim_space().len > 0 { v.trim_space().int() } else { 16 }
+		} else {
+			16
+		}
+	})
 	if v := env_first(['ESV_MODEL_PATH', 'EXL3_MODEL_PATH', 'MODEL_PATH', 'EXL3_MODEL_DIR']) {
 		cfg.model_dir = v
 	}
@@ -582,6 +606,11 @@ fn apply_env_overrides(mut cfg config.RuntimeConfig, mut opts server.ServerOptio
 			exit(2)
 		}
 	}
+	if v := env_first(['EXL3_PREFILL_FP4']) {
+		if v.trim_space().to_lower() in ['0', 'false', 'no', 'off'] {
+			cfg.prefill_nvfp4_enabled = false
+		}
+	}
 	if v := env_first(['ESV_DEMO_TINY']) {
 		if parse_env_bool(v) {
 			config.apply_demo_tiny_defaults(mut cfg)
@@ -632,7 +661,7 @@ fn print_help() {
 	println('  --json             Emit structured JSON output for --bottlenecks')
 	println('  --inspect          Inspect safetensors manifest, GGUF/split-GGUF, .espack header, FITQ header/tensors, EXLR8 release manifest/tensors, PLE pread, POSIX mmap store')
 	println('  --trace-layers     Trace Qwen4Exp layer specs and arena offsets')
-	println('  --conformance      Run deterministic CPU conformance suite')
+	println('  --conformance      Moved to standalone es-conformance (run make conformance)')
 	println('  --verify-mtp       Run fast GPU MTP stage probe and 12-hypothesis acceptance check')
 	println('  --kld              Run KLD / NLL / perplexity evaluation on --model-dir')
 	println('  --json-canon P     Emit canonical key-sorted JSON from P')
@@ -752,7 +781,7 @@ fn plan_warmup_shapes(graph_buckets []int, draft_tokens int, max_batch int) []Wa
 	return shapes
 }
 
-fn run_warmup_bsz1_check(mut qm model.Qwen4ExpModel, stride int, is_prefill bool, label string) !model.ForwardResult {
+fn run_warmup_bsz1_check(mut qm &qwen4.Qwen4ExpModel, stride int, is_prefill bool, label string) !infra.ForwardResult {
 	qm.reset_slot_state(0)
 	mut tids := []u32{len: stride}
 	mut poss := []i32{len: stride}
@@ -760,7 +789,7 @@ fn run_warmup_bsz1_check(mut qm model.Qwen4ExpModel, stride int, is_prefill bool
 		tids[k] = u32(1 + (k & 1))
 		poss[k] = i32(k)
 	}
-	res := qm.forward_step(&model.ForwardBatch{
+	res := qm.forward_step(&infra.ForwardBatch{
 		token_ids:      tids
 		positions:      poss
 		seq_lens:       [i32(0)]
@@ -789,7 +818,7 @@ fn run_warmup_bsz1_check(mut qm model.Qwen4ExpModel, stride int, is_prefill bool
 	return res
 }
 
-fn run_boot_warmup(mut qm model.Qwen4ExpModel, snap &config.RuntimeConfig) !int {
+fn run_boot_warmup(mut qm &qwen4.Qwen4ExpModel, snap &config.RuntimeConfig) !int {
 	shapes := plan_warmup_shapes(snap.graph_buckets, snap.draft_tokens, snap.max_batch_size)
 	use_graphs := snap.graph_buckets.len > 0
 	mut pos := 0
@@ -805,7 +834,7 @@ fn run_boot_warmup(mut qm model.Qwen4ExpModel, snap &config.RuntimeConfig) !int 
 			poss[k] = i32(pos + k)
 			slens[k] = i32(pos + k)
 		}
-		res := qm.forward_step(&model.ForwardBatch{
+		res := qm.forward_step(&infra.ForwardBatch{
 			token_ids:      tids
 			positions:      poss
 			seq_lens:       slens
@@ -834,7 +863,7 @@ fn run_boot_warmup(mut qm model.Qwen4ExpModel, snap &config.RuntimeConfig) !int 
 	// Deterministic bsz=1 self-checks: verify finite logits across stride={2,4,48},
 	// prefill stride=64 (want_logprobs=true), and exact clean-state repeat parity post-64.
 	max_seq := snap.max_seq_len
-	mut pre2 := model.ForwardResult{}
+	mut pre2 := infra.ForwardResult{}
 	mut have_pre2 := false
 	if max_seq <= 0 || max_seq >= 2 {
 		pre2 = run_warmup_bsz1_check(mut qm, 2, false, 'pre64_s2')!
@@ -886,14 +915,14 @@ fn probe_vram_gib(model_dir string, allow_cuda bool) f64 {
 			return f64(total_b) / f64(u64(1) << 30)
 		}
 	}
-	host_caps := substrate.probe_host(model_dir)
+	host_caps := telemetry.probe_host(model_dir)
 	if host_caps.vram_gib > 0.0 {
 		return host_caps.vram_gib
 	}
 	return 95.6
 }
 
-fn is_embedding_only_model(cfg &loader.ModelConfig) bool {
+fn is_embedding_only_model(cfg &loader_manifest.ModelConfig) bool {
 	mt := cfg.model_type.to_lower()
 	if mt in ['embedding_gemma2', 'embedding_gemma2_text'] {
 		return true
@@ -904,15 +933,15 @@ fn is_embedding_only_model(cfg &loader.ModelConfig) bool {
 	return false
 }
 
-fn print_dry_run(cfg &config.RuntimeConfig, opts &server.ServerOptions, mode string) {
+fn print_dry_run(cfg &config.RuntimeConfig, opts &srv_http.ServerOptions, mode string) {
 	println('[dry-run] mode=${mode} host=${opts.host} port=${cfg.port} served=${cfg.served_name} cache_mode=${opts.cache_mode} auth=${opts.api_key.len > 0}')
 	println('[dry-run] model_dir=${cfg.model_dir} batch=${cfg.max_batch_size} seq=${cfg.max_seq_len} loop_passes=${cfg.loop_passes} buckets=${cfg.graph_buckets}')
 	println('[dry-run] sealkv=${cfg.sealkv_enabled} gdn_staged=${cfg.gdn_staged} xpool=${cfg.xpool_reclaim} cow=${cfg.cow_snapshots} ple_hot=${cfg.ple_hot_rows} ple_markov=${cfg.ple_markov_pref} moe_topk=${cfg.moe_conf_topk}')
 	println('[dry-run] replay_max=${cfg.replay_max_tokens} relax_veto=${cfg.replay_relax_veto} skip_mtp=${cfg.replay_skip_mtp} batch_cap=${cfg.replay_batch_cap} ramp_cap=${cfg.replay_ramp_cap} gs_mmap=${cfg.gs_mmap_path}')
 	println('[dry-run] prefill_profile=${cfg.prefill_profile} demo_tiny=${cfg.demo_tiny} gpu_health_s=${cfg.gpu_health_interval_s} stall_s=${cfg.stall_sentinel_s} exit_dead=${cfg.exit_if_gpu_dead} drop_cache=${cfg.drop_cache_on_exit}')
 	println('[dry-run] ui_locale=${cfg.ui_locale} tui_sixel=${cfg.tui_sixel} otlp=${cfg.otlp_endpoint.len > 0} tls=${cfg.tls_cert_path.len > 0 && cfg.tls_key_path.len > 0} cidrs=${cfg.allowed_cidrs} lifeline_ppid=${cfg.lifeline_ppid}')
-	println('[dry-run] seccomp_af_vsock_deny=${substrate.seccomp_af_vsock_deny_rule_json()}')
-	host_caps := substrate.probe_host(cfg.model_dir)
+	println('[dry-run] seccomp_af_vsock_deny=${security.seccomp_af_vsock_deny_rule_json()}')
+	host_caps := telemetry.probe_host(cfg.model_dir)
 	vram_gib := probe_vram_gib(cfg.model_dir, false)
 	bw_gbs := infer_gpu_bw_gbs(&host_caps)
 	rep := planner.compute_plan(*cfg, vram_gib, bw_gbs)
@@ -971,7 +1000,7 @@ fn parse_cli_bool(flag string, raw string) bool {
 }
 
 fn run_plan_mode(snap &config.RuntimeConfig) {
-	host_caps := substrate.probe_host(snap.model_dir)
+	host_caps := telemetry.probe_host(snap.model_dir)
 	vram_gib := if host_caps.vram_gib > 0.0 { host_caps.vram_gib } else { 95.6 }
 	bw_gbs := infer_gpu_bw_gbs(&host_caps)
 	rep := planner.validate_plan(*snap, vram_gib, bw_gbs) or {
@@ -982,9 +1011,9 @@ fn run_plan_mode(snap &config.RuntimeConfig) {
 }
 
 fn run_doctor_mode(snap &config.RuntimeConfig) {
-	host_caps := substrate.probe_host(snap.model_dir)
-	rep := substrate.run_operator_doctor(host_caps, snap.model_dir, snap.port)
-	print(substrate.format_doctor_report(rep))
+	host_caps := telemetry.probe_host(snap.model_dir)
+	rep := telemetry.run_operator_doctor(host_caps, snap.model_dir, snap.port)
+	print(telemetry.format_doctor_report(rep))
 	pf := evaluate_doctor_preflight(snap, &rep) or {
 		eprintln('[engine-synthesis] --doctor preflight registry error: ${err}')
 		exit(1)
@@ -996,9 +1025,9 @@ fn run_doctor_mode(snap &config.RuntimeConfig) {
 }
 
 fn run_calibrate_mode(snap &config.RuntimeConfig) {
-	host_caps := substrate.probe_host(snap.model_dir)
+	host_caps := telemetry.probe_host(snap.model_dir)
 	bw_gbs := infer_gpu_bw_gbs(&host_caps)
-	rec := substrate.autotune_runtime_knobs(substrate.ModelFitSpec{
+	rec := telemetry.autotune_runtime_knobs(telemetry.ModelFitSpec{
 		name:            snap.served_name
 		params_b:        35.0
 		active_params_b: 3.0
@@ -1009,8 +1038,8 @@ fn run_calibrate_mode(snap &config.RuntimeConfig) {
 }
 
 fn run_tui_mode(snap &config.RuntimeConfig) {
-	host_caps := substrate.probe_host(snap.model_dir)
-	dash := substrate.render_tui_dashboard(substrate.TuiMetricsSnapshot{
+	host_caps := telemetry.probe_host(snap.model_dir)
+	dash := es_cli.render_tui_dashboard(es_cli.TuiMetricsSnapshot{
 		model_name:     snap.served_name
 		vram_total_gib: host_caps.vram_gib
 		history_tps:    [0.0]
@@ -1043,12 +1072,12 @@ fn read_file_prefix_capped(path string, cap_bytes int) ![]u8 {
 	return buf
 }
 
-fn print_fitq_header_summary(f &loader.FitqFile, label string) {
-	names_list := loader.fitq_enumerate(f)
+fn print_fitq_header_summary(f &fitq.FitqFile, label string) {
+	names_list := fitq.fitq_enumerate(f)
 	println('[inspect] fitq=${label} container_version=${f.container_version} snapshot=${f.snapshot} header_bytes=${f.header_len} payload_bytes=${f.payload_len} tensors=${names_list.len} source_files=${f.source_files.len} partial=${f.has_partial} drafter=${f.has_drafter} weights_sha256=${f.weights_sha256}')
 	println('[inspect] fitq_names layers=${f.names.layers} experts=${f.names.experts} embedding=${f.names.embedding} head=${f.names.head}')
 	for name in names_list {
-		info := loader.fitq_tensor(f, name) or { continue }
+		info := fitq.fitq_tensor(f, name) or { continue }
 		code := if info.has_code { info.code_name } else { '-' }
 		dtype := if info.dtype.len > 0 { info.dtype } else { '-' }
 		println('[inspect] fitq_tensor name=${name} kind=${info.kind_name} code=${code} dtype=${dtype} shape=${info.shape} role=${info.role} rot_in=${info.rot_in} rot_out=${info.rot_out} layer=${info.layer}')
@@ -1059,12 +1088,12 @@ fn inspect_fitq_file(path string, label string) ! {
 	head := read_file_prefix_capped(path, 16)!
 	// Auto-detect the container version from the 16-byte prefix and fail closed
 	// on unknown versions before full header validation.
-	loader.fitq_parse_prefix(head)!
-	f := loader.fitq_open_file(path)!
+	runtime.fitq_parse_prefix(head)!
+	f := fitq.fitq_open_file(path)!
 	print_fitq_header_summary(&f, label)
 }
 
-fn inspect_espack_payload(path string, hdr &loader.EspackHeader) !string {
+fn inspect_espack_payload(path string, hdr &runtime.EspackHeader) !string {
 	if hdr.payload_bytes == 0 || os.file_size(path) > u64(inspect_header_read_cap) {
 		return ''
 	}
@@ -1075,9 +1104,9 @@ fn inspect_espack_payload(path string, hdr &loader.EspackHeader) !string {
 	}
 	payload := full[hdr_len..]
 	if hdr.quant == .rans_256 {
-		_, syms := loader.decode_espack_rans256_archive(full)!
-		re_arch := loader.encode_espack_rans256_archive(hdr.arch, syms)!
-		re_hdr := loader.parse_espack_header(re_arch)!
+		_, syms := runtime.decode_espack_rans256_archive(full)!
+		re_arch := runtime.encode_espack_rans256_archive(hdr.arch, syms)!
+		re_hdr := runtime.parse_espack_header(re_arch)!
 		if re_hdr.crc32c != hdr.crc32c {
 			return error('.espack rans_256 re-encode CRC mismatch for ${os.file_name(path)}')
 		}
@@ -1105,15 +1134,15 @@ fn inspect_espack_payload(path string, hdr &loader.EspackHeader) !string {
 			bits := u32(payload[off]) | (u32(payload[off + 1]) << 8) | (u32(payload[off + 2]) << 16) | (u32(payload[off + 3]) << 24)
 			scales[g] = math.f32_from_bits(bits)
 		}
-		blk := loader.PackedWeightBlock{
+		blk := runtime.PackedWeightBlock{
 			target_format: .nvfp4
 			group_size:    gs
 			num_elements:  n_elem
 			packed_bytes:  payload[8 + scales_bytes..8 + scales_bytes + packed_bytes].clone()
 			scales:        scales
 		}
-		deq := loader.decode_espack_nvfp4_to_f32(blk, false)!
-		re_blk := loader.encode_espack_f32_to_nvfp4(deq, gs, false)!
+		deq := runtime.decode_espack_nvfp4_to_f32(blk, false)!
+		re_blk := runtime.encode_espack_f32_to_nvfp4(deq, gs, false)!
 		if re_blk.packed_bytes.len != blk.packed_bytes.len {
 			return error('.espack nvfp4 re-encode length mismatch')
 		}
@@ -1122,7 +1151,7 @@ fn inspect_espack_payload(path string, hdr &loader.EspackHeader) !string {
 	if hdr.quant == .mxfp8_ue8m0 && payload.len >= 33 && payload.len % 33 == 0 {
 		n_blocks := payload.len / 33
 		n_vals := n_blocks * 32
-		blk := loader.convert_espack_mxfp8_block(payload[..n_vals], payload[n_vals..], 32)!
+		blk := runtime.convert_espack_mxfp8_block(payload[..n_vals], payload[n_vals..], 32)!
 		return ' mxfp8_blocks=${blk.scales.len}'
 	}
 	return ''
@@ -1140,9 +1169,9 @@ fn inspect_pack_file(path string) !bool {
 			return error('GGUF ${os.file_name(path)} size ${fsize} exceeds inspect header read cap ${inspect_header_read_cap}; refusing partial parse')
 		}
 		raw := read_file_prefix_capped(path, inspect_header_read_cap)!
-		mf := loader.parse_gguf_buffer(raw)!
-		re_raw := loader.encode_gguf_minimal(mf.arch, mf.tensors, mf.split_idx, mf.split_count)
-		re_mf := loader.parse_gguf_buffer(re_raw)!
+		mf := runtime.parse_gguf_buffer(raw)!
+		re_raw := runtime.encode_gguf_minimal(mf.arch, mf.tensors, mf.split_idx, mf.split_count)
+		re_mf := runtime.parse_gguf_buffer(re_raw)!
 		if re_mf.arch != mf.arch || re_mf.tensors.len != mf.tensors.len {
 			return error('GGUF minimal header re-encode mismatch for ${os.file_name(path)}')
 		}
@@ -1151,9 +1180,9 @@ fn inspect_pack_file(path string) !bool {
 	}
 	if low.ends_with('.espack') {
 		raw := read_file_prefix_capped(path, 4096)!
-		hdr := loader.parse_espack_header(raw)!
-		re_raw := loader.encode_espack_header(hdr)
-		re_hdr := loader.parse_espack_header(re_raw)!
+		hdr := runtime.parse_espack_header(raw)!
+		re_raw := runtime.encode_espack_header(hdr)
+		re_hdr := runtime.parse_espack_header(re_raw)!
 		if re_hdr.crc32c != hdr.crc32c {
 			return error('.espack header re-encode CRC mismatch for ${os.file_name(path)}')
 		}
@@ -1179,17 +1208,17 @@ fn run_inspect_mode(cfg &config.RuntimeConfig) ! {
 		return
 	}
 	entries := os.ls(cfg.model_dir)!
-	mut gguf_parts := []loader.GgufManifest{}
+	mut gguf_parts := []runtime.GgufManifest{}
 	mut gguf_count := 0
 	mut espack_count := 0
 	mut fitq_count := 0
-	if loader.fitq_dir_has_weights(cfg.model_dir) {
+	if runtime.fitq_dir_has_weights(cfg.model_dir) {
 		// Validate the full FITQ model-folder contract (exactly one *.fitq,
 		// required config/tokenizer/stats pairing, hashes) and print the
 		// header + tensor summary. Fail closed on any violation.
-		fitq_file := loader.fitq_validate_model_folder(cfg.model_dir)!
+		fitq_file := runtime.fitq_validate_model_folder(cfg.model_dir)!
 		print_fitq_header_summary(&fitq_file, os.file_name(fitq_file.path))
-		stats_raw := loader.fitq_read_stats_sidecar(&fitq_file)!
+		stats_raw := fitq.fitq_read_stats_sidecar(&fitq_file)!
 		println('[inspect] fitq_stats_sidecar_bytes=${stats_raw.len} ok=true')
 		for ei := 0; ei < entries.len; ei++ {
 			entry := entries[ei]
@@ -1211,9 +1240,9 @@ fn run_inspect_mode(cfg &config.RuntimeConfig) ! {
 				return error('GGUF ${name} size ${fsize} exceeds inspect header read cap ${inspect_header_read_cap}; refusing partial parse')
 			}
 			raw := read_file_prefix_capped(full, inspect_header_read_cap)!
-			mf := loader.parse_gguf_buffer(raw)!
-			re_raw := loader.encode_gguf_minimal(mf.arch, mf.tensors, mf.split_idx, mf.split_count)
-			re_mf := loader.parse_gguf_buffer(re_raw)!
+			mf := runtime.parse_gguf_buffer(raw)!
+			re_raw := runtime.encode_gguf_minimal(mf.arch, mf.tensors, mf.split_idx, mf.split_count)
+			re_mf := runtime.parse_gguf_buffer(re_raw)!
 			if re_mf.arch != mf.arch || re_mf.tensors.len != mf.tensors.len {
 				return error('GGUF minimal header re-encode mismatch for ${name}')
 			}
@@ -1222,9 +1251,9 @@ fn run_inspect_mode(cfg &config.RuntimeConfig) ! {
 			println('[inspect] gguf=${name} version=${mf.version} arch=${mf.arch} split=${mf.split_idx}/${mf.split_count} tensors=${mf.tensors.len}')
 		} else if low.ends_with('.espack') {
 			raw := read_file_prefix_capped(full, 4096)!
-			hdr := loader.parse_espack_header(raw)!
-			re_raw := loader.encode_espack_header(hdr)
-			re_hdr := loader.parse_espack_header(re_raw)!
+			hdr := runtime.parse_espack_header(raw)!
+			re_raw := runtime.encode_espack_header(hdr)
+			re_hdr := runtime.parse_espack_header(re_raw)!
 			if re_hdr.crc32c != hdr.crc32c {
 				return error('.espack header re-encode CRC mismatch for ${name}')
 			}
@@ -1233,17 +1262,17 @@ fn run_inspect_mode(cfg &config.RuntimeConfig) ! {
 		}
 	}
 	if gguf_parts.len > 1 || (gguf_parts.len == 1 && gguf_parts[0].split_count > 1) {
-		total_gguf_tensors := loader.validate_split_gguf_set(gguf_parts)!
+		total_gguf_tensors := runtime.validate_split_gguf_set(gguf_parts)!
 		println('[inspect] split_gguf_valid shards=${gguf_parts.len} total_tensors=${total_gguf_tensors}')
 	}
-	is_exlr8 := loader.exlr8_dir_is_release(cfg.model_dir)
+	is_exlr8 := exlr8.exlr8_dir_is_release(cfg.model_dir)
 	if !os.exists(os.join_path(cfg.model_dir, 'config.json')) {
 		if gguf_count == 0 && espack_count == 0 && fitq_count == 0 && !is_exlr8 {
 			return error('no config.json, .fitq, .gguf, .espack, or EXLR8 release found in: ${cfg.model_dir}')
 		}
 		return
 	}
-	m := loader.load_model_manifest(cfg.model_dir)!
+	m := runtime.load_model_manifest(cfg.model_dir)!
 	mut total_tensors := 0
 	mut ple_off := u64(0)
 	for s in m.shards {
@@ -1259,7 +1288,7 @@ fn run_inspect_mode(cfg &config.RuntimeConfig) ! {
 		// tensor index that weight loading will materialize instead of 0.
 		total_tensors = m.tensor_index.len
 		println('[inspect] exlr8=1 manifest_valid=true decoded_tensors=${total_tensors} decoded_bytes=${m.total_bytes}')
-		ref_diff := model.exlr8_dense_cpu_reference_diff(m)!
+		ref_diff := infra.exlr8_dense_cpu_reference_diff(m)!
 		if ref_diff >= 0 {
 			if ref_diff > f32(1e-3) {
 				return error('EXLR8 CPU reference check failed: max_abs=${ref_diff}')
@@ -1274,27 +1303,27 @@ fn run_inspect_mode(cfg &config.RuntimeConfig) ! {
 	kv_layers := u64(if m.cfg.kv_layer_count() > 0 { m.cfg.kv_layer_count() } else { 1 })
 	kv_bpt := kv_layers * 2 * kv_h * hd * 2
 	card_gib := probe_vram_gib(cfg.model_dir, false)
-	if arena := loader.plan_model_arenas(m, cfg.max_batch_size, cfg.max_seq_len, kv_bpt, card_gib, cfg.total_kv_tokens, cfg.vram_reserve_gib) {
+	if arena := runtime.plan_model_arenas(m, cfg.max_batch_size, cfg.max_seq_len, kv_bpt, card_gib, cfg.total_kv_tokens, cfg.vram_reserve_gib) {
 		println('[inspect] arena_plan=${arena.regions.len} regions resolved_max_batch=${arena.resolved_max_batch} cursor_mib=${arena.cursor / (1024 * 1024)} budget_mib=${arena.total_budget / (1024 * 1024)}')
 	} else {
 		eprintln('[inspect] warning: arena planning failed: ${err}')
 	}
 	if m.ple_path.len > 0 {
-		mut ple := loader.new_ple_table(m.ple_path, ple_off, cfg.ple_hot_rows, cfg.ple_markov_pref)
+		mut ple := loader_ple.new_ple_table(m.ple_path, ple_off, cfg.ple_hot_rows, cfg.ple_markov_pref)
 		defer {
 			ple.close()
 		}
 		row := ple.read_row_bytes(0, 64)!
 		ple_sz := os.file_size(m.ple_path)
-		ple_cfg := loader.PlePlannerConfig{
-			total_host_ram_bytes: if ple_sz > 0 { ple_sz * 2 } else { loader.ple_min_headroom_bytes * 2 }
-			avail_host_ram_bytes: if ple_sz > 0 { ple_sz * 2 } else { loader.ple_min_headroom_bytes * 2 }
+		ple_cfg := loader_ple.PlePlannerConfig{
+			total_host_ram_bytes: if ple_sz > 0 { ple_sz * 2 } else { loader_ple.ple_min_headroom_bytes * 2 }
+			avail_host_ram_bytes: if ple_sz > 0 { ple_sz * 2 } else { loader_ple.ple_min_headroom_bytes * 2 }
 			ple_shard_bytes:      if ple_sz > 0 { ple_sz } else { u64(row.len) }
 			row_bytes:            u32(row.len)
 			num_threads:          1
 		}
-		ple_plan := loader.plan_ple_gather(ple_cfg, [u32(0)])!
-		gathered := loader.execute_ple_gather_cpu(row, [u32(0)], u32(row.len), &ple_plan)!
+		ple_plan := loader_ple.plan_ple_gather(ple_cfg, [u32(0)])!
+		gathered := loader_ple.execute_ple_gather_cpu(row, [u32(0)], u32(row.len), &ple_plan)!
 		println('[inspect] ple=${os.file_name(m.ple_path)} data_offset=${ple_off} pread_64B_ok=${row.len == 64} gather_ok=${gathered == row} mode=${ple_plan.mode} reads=${ple.disk_reads}')
 	}
 	tmp_dir := config.create_private_temp_dir('es_inspect')!
@@ -1302,7 +1331,7 @@ fn run_inspect_mode(cfg &config.RuntimeConfig) ! {
 		os.rmdir_all(tmp_dir) or {}
 	}
 	mmap_tmp := os.join_path(tmp_dir, 'store.mmap')
-	mut ms := draft.open_mmap_file(mmap_tmp, 1024)!
+	mut ms := draft_store.open_mmap_file(mmap_tmp, 1024)!
 	defer {
 		ms.close()
 		os.rm(mmap_tmp) or {}
@@ -1326,32 +1355,13 @@ fn run_weight_keeper_mode(cfg &config.RuntimeConfig) {
 		}
 		os.join_path(wk_dir, 'esv-weight-keeper.sock')
 	}
-	loader.run_weight_keeper_daemon(sock, cfg.model_dir, cfg.embed_host) or {
+	runtime.run_weight_keeper_daemon(sock, cfg.model_dir, cfg.embed_host) or {
 		eprintln('[engine-synthesis] weight-keeper error: ${err}')
 		exit(1)
 	}
 }
 
-
-fn read_abl_prompts(path string) ![]string {
-	if !os.is_file(path) {
-		return error('prompt file not found: ${path}')
-	}
-	txt := os.read_file(path)!
-	mut out := []string{}
-	for line in txt.split_into_lines() {
-		v := line.trim_space()
-		if v.len > 0 {
-			out << v
-		}
-	}
-	if out.len == 0 {
-		return error('prompt file is empty: ${path}')
-	}
-	return out
-}
-
-fn capture_activation_class(mut qm model.Qwen4ExpModel, mut tok tokenizer.BpeTokenizer, prompts []string, layer int, class_id int, max_samples int) !int {
+fn capture_activation_class(mut qm &qwen4.Qwen4ExpModel, mut tok tokenizer.BpeTokenizer, prompts []string, layer int, class_id int, max_samples int) !int {
 	qm.reset_slot_state(0)
 	qm.steering.reset_activation_capture()
 	qm.steering.begin_activation_capture(layer, class_id, max_samples)!
@@ -1372,7 +1382,7 @@ fn capture_activation_class(mut qm model.Qwen4ExpModel, mut tok tokenizer.BpeTok
 			poss << i32(i)
 		}
 		before := qm.steering.activation_capture_count()
-		res := qm.forward_step(&model.ForwardBatch{
+		res := qm.forward_step(&infra.ForwardBatch{
 			token_ids:      toks
 			positions:      poss
 			seq_lens:       [i32(ids.len)]
@@ -1414,9 +1424,9 @@ fn run_abliterate_mode(snap &config.RuntimeConfig, layer int, pos_path string, n
 	if !cuda.is_cuda_enabled() {
 		return error('--abliterate-bake requires a live CUDA runtime for activation capture')
 	}
-	manifest := loader.load_model_manifest(snap.model_dir)!
+	manifest := runtime.load_model_manifest(snap.model_dir)!
 	vram_gib := probe_vram_gib(snap.model_dir, true)
-	mut qm := model.build_qwen4_exp(*snap, manifest, vram_gib)!
+	mut qm := build_qwen4_exp_from_env(*snap, manifest, vram_gib)!
 	defer {
 		qm.close()
 	}
@@ -1457,14 +1467,6 @@ fn run_abliterate_mode(snap &config.RuntimeConfig, layer int, pos_path string, n
 	if tname.len == 0 {
 		return error('no abliteration target weight tensor found for layer ${layer}; pass --abl-tensor <name>')
 	}
-	rep := model.bake_safetensors_tensor(snap.model_dir, tname, dir.primary_dir, strength, out_path)!
+	rep := adapters.bake_safetensors_tensor(snap.model_dir, tname, dir.primary_dir, strength, out_path)!
 	println('[abliterate] layer=${layer} pos=${pos_n} neg=${neg_n} dir_dim=${dir.primary_dir.len} dir_norm=${norm:.4f} strength=${strength} tensor=${rep.tensor_name} rows=${rep.rows} cols=${rep.cols} residual=${rep.max_direction_residual} out=${rep.out_path}')
-}
-
-fn validate_backend_cli(req &model.BackendStartupRequest) {
-	dec := model.validate_backend_startup(*req, substrate.probe_host_ram_gib()) or {
-		eprintln('[engine-synthesis] backend configuration error: ${err}')
-		exit(2)
-	}
-	println('[backend] selected=${dec.selected.backend} vendor=${dec.selected.vendor} arch=${dec.selected.arch_tag} detected=${dec.detected.len} vulkan_smem=${dec.vulkan_checked} seismic=${dec.seismic_checked} nvrtc_flags=${dec.nvrtc_flags.len} peer_staged=${dec.peer_plan.requires_host_staging} uma_guard=${dec.uma_checked}')
 }

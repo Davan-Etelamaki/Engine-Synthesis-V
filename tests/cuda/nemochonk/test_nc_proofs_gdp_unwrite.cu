@@ -3,6 +3,7 @@
 // Bounds: Unwrite FP32 max_err < 1e-5 (Gamma_m < 2^-8 triggers fallback_flags=1 + ckpt restore);
 //   TreeWY & batched verify_dpos match FP64 recurrence (out_raw < 2e-3, node_states < 1e-4, sid=-1 untouched).
 // Guards: 256B OOB canaries, verified poison, invalid-arg checks, sabotage RED controls, device-probed roofline.
+#include "es_kernels/nemochonk.h"
 #include "test_common.cuh"
 #include <algorithm>
 #include <cmath>
@@ -127,7 +128,7 @@ static void test_wy_prewarm_and_dv_splits() {
 
     cudaStream_t stream = nullptr;
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    ES_CHECK(es_nc_gdp_wy_prewarm_scratch(4, 128, 24, stream));
+    ES_CHECK(es_nc_gdp_wy_prewarm_scratch(4, 128, 24, reinterpret_cast<es_stream_t>(stream)));
 
     // Verify DV_SPLITS=8 single-token decode parity (b=1, h_v=24 -> grid=192) vs FP64.
     constexpr int B = 1, H_V = 24, D_K = 128, D_V = 64, N_HH = 3, CONV_K = 4, CONV_S = 3;
@@ -195,7 +196,7 @@ static void test_wy_prewarm_and_dv_splits() {
         d_q.cptr(), d_k.cptr(), d_v.cptr(), d_beta.cptr(), d_decay.cptr(), d_gate.cptr(),
         d_cwq.cptr(), d_cwk.cptr(), d_cwv.cptr(), d_alog.cptr(), d_dt.cptr(), d_onorm.cptr(),
         d_csq.ptr(), d_csk.ptr(), d_csv.ptr(), d_ssm.ptr(), d_out.ptr(),
-        B, 1, H_V, D_K, D_V, stream));
+        B, 1, H_V, D_K, D_V, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
     const auto got_out = d_out.download();
@@ -212,7 +213,7 @@ static void test_wy_prewarm_and_dv_splits() {
         d_q.cptr(), d_k.cptr(), d_v.cptr(), d_beta.cptr(), d_decay.cptr(), d_gate.cptr(),
         d_cwq.cptr(), d_cwk.cptr(), d_cwv.cptr(), d_alog.cptr(), d_dt.cptr(), d_onorm.cptr(),
         d_csq.ptr(), d_csk.ptr(), d_csv.ptr(), d_ssm.ptr(), d_out.ptr(),
-        B, 1, H_V, D_K, D_V, stream));
+        B, 1, H_V, D_K, D_V, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
     CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
     CUDA_CHECK(cudaGraphLaunch(exec, stream));
@@ -232,7 +233,7 @@ static void test_wy_prewarm_and_dv_splits() {
             d_q.cptr(), d_k.cptr(), d_v.cptr(), d_beta.cptr(), d_decay.cptr(), d_gate.cptr(),
             d_cwq.cptr(), d_cwk.cptr(), d_cwv.cptr(), d_alog.cptr(), d_dt.cptr(), d_onorm.cptr(),
             d_csq.ptr(), d_csk.ptr(), d_csv.ptr(), d_ssm.ptr(), d_out.ptr(),
-            B, 1, H_V, D_K, D_V, stream));
+            B, 1, H_V, D_K, D_V, reinterpret_cast<es_stream_t>(stream)));
     }, stream);
     law33::report_roofline("gdp_wy_prewarm_and_dv_splits8", ok, eo.max_abs, eo.rel_l2, rm,
                            "grid=192_last_cta_ldcg", g_fails);
@@ -244,7 +245,7 @@ static void test_verify_dpos_batched() {
     constexpr int N_HH = 3, CONV_K = 4, CONV_S = 3;
     cudaStream_t stream = nullptr;
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    ES_CHECK(es_nc_gdp_wy_prewarm_scratch(B, STRIDE, H_V, stream));
+    ES_CHECK(es_nc_gdp_wy_prewarm_scratch(B, STRIDE, H_V, reinterpret_cast<es_stream_t>(stream)));
 
     Xorshift32 rng(0xBA7C4ED1u);
     const int rows = B * STRIDE;
@@ -364,23 +365,23 @@ static void test_verify_dpos_batched() {
             d_q.cptr(), d_k.cptr(), d_v.cptr(), d_beta.cptr(), d_decay.cptr(), d_gate.cptr(),
             d_cwq.cptr(), d_cwk.cptr(), d_cwv.cptr(), d_alog.cptr(), d_dt.cptr(), d_onorm.cptr(),
             d_cq_p, d_ck_p, d_cv_p, d_ss_p, d_vcq_p, d_vck_p, d_vcv_p, d_vss_p,
-            d_out.ptr(), d_sids.cptr(), 0, STRIDE, STRIDE, H_V, D_K, D_V, stream) == ES_ERR_INVALID_ARG) &&
+            d_out.ptr(), d_sids.cptr(), 0, STRIDE, STRIDE, H_V, D_K, D_V, reinterpret_cast<es_stream_t>(stream)) == ES_ERR_INVALID_ARG) &&
         (es_nc_gdp_step_verify_dpos_batched_f16(
             d_q.cptr(), d_k.cptr(), d_v.cptr(), d_beta.cptr(), d_decay.cptr(), d_gate.cptr(),
             d_cwq.cptr(), d_cwk.cptr(), d_cwv.cptr(), d_alog.cptr(), d_dt.cptr(), d_onorm.cptr(),
             d_cq_p, d_ck_p, d_cv_p, d_ss_p, d_vcq_p, d_vck_p, d_vcv_p, d_vss_p,
-            d_out.ptr(), d_sids.cptr(), B, 0, STRIDE, H_V, D_K, D_V, stream) == ES_ERR_INVALID_ARG) &&
+            d_out.ptr(), d_sids.cptr(), B, 0, STRIDE, H_V, D_K, D_V, reinterpret_cast<es_stream_t>(stream)) == ES_ERR_INVALID_ARG) &&
         (es_nc_gdp_step_verify_dpos_batched_f16(
             d_q.cptr(), d_k.cptr(), d_v.cptr(), d_beta.cptr(), d_decay.cptr(), d_gate.cptr(),
             d_cwq.cptr(), d_cwk.cptr(), d_cwv.cptr(), d_alog.cptr(), d_dt.cptr(), d_onorm.cptr(),
             d_cq_p, d_ck_p, d_cv_p, d_ss_p, d_vcq_p, d_vck_p, d_vcv_p, d_vss_p,
-            d_out.ptr(), d_sids.cptr(), B, STRIDE, 9, H_V, D_K, D_V, stream) == ES_ERR_INVALID_ARG);
+            d_out.ptr(), d_sids.cptr(), B, STRIDE, 9, H_V, D_K, D_V, reinterpret_cast<es_stream_t>(stream)) == ES_ERR_INVALID_ARG);
 
     ES_CHECK(es_nc_gdp_step_verify_dpos_batched_f16(
         d_q.cptr(), d_k.cptr(), d_v.cptr(), d_beta.cptr(), d_decay.cptr(), d_gate.cptr(),
         d_cwq.cptr(), d_cwk.cptr(), d_cwv.cptr(), d_alog.cptr(), d_dt.cptr(), d_onorm.cptr(),
         d_cq_p, d_ck_p, d_cv_p, d_ss_p, d_vcq_p, d_vck_p, d_vcv_p, d_vss_p,
-        d_out.ptr(), d_sids.cptr(), B, STRIDE, STRIDE, H_V, D_K, D_V, stream));
+        d_out.ptr(), d_sids.cptr(), B, STRIDE, STRIDE, H_V, D_K, D_V, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
     const auto got_out = d_out.download();
@@ -419,7 +420,7 @@ static void test_verify_dpos_batched() {
             d_q.cptr(), d_k.cptr(), d_v.cptr(), d_beta.cptr(), d_decay.cptr(), d_gate.cptr(),
             d_cwq.cptr(), d_cwk.cptr(), d_cwv.cptr(), d_alog.cptr(), d_dt.cptr(), d_onorm.cptr(),
             d_cq_p, d_ck_p, d_cv_p, d_ss_p, d_vcq_p, d_vck_p, d_vcv_p, d_vss_p,
-            d_out.ptr(), d_sids.cptr(), B, STRIDE, STRIDE, H_V, D_K, D_V, stream));
+            d_out.ptr(), d_sids.cptr(), B, STRIDE, STRIDE, H_V, D_K, D_V, reinterpret_cast<es_stream_t>(stream)));
     }, stream);
     law33::report_roofline("gdp_verify_dpos_batched_4x4", ok, max_out, max_ckpt, rm,
                            "blockIdx_y_dv_splits8", g_fails);
@@ -494,13 +495,13 @@ static void test_unwrite_rank3m() {
     // Invalid-arg guards
     const bool bad_ok =
         (es_nc_gdp_unwrite_rank3m_f32(d_s.ptr(), d_u.cptr(), d_k.cptr(), d_g.cptr(), d_ckpt.cptr(),
-                                       d_fb.ptr(), B, 65, H_V, D_K, D_V, 0.0f, stream) == ES_ERR_INVALID_ARG) &&
+                                       d_fb.ptr(), B, 65, H_V, D_K, D_V, 0.0f, reinterpret_cast<es_stream_t>(stream)) == ES_ERR_INVALID_ARG) &&
         (es_nc_gdp_unwrite_rank3m_f32(d_s.ptr(), d_u.cptr(), d_k.cptr(), d_g.cptr(), d_ckpt.cptr(),
-                                       d_fb.ptr(), B, M, H_V, 64, D_V, 0.0f, stream) == ES_ERR_INVALID_ARG);
+                                       d_fb.ptr(), B, M, H_V, 64, D_V, 0.0f, reinterpret_cast<es_stream_t>(stream)) == ES_ERR_INVALID_ARG);
 
     ES_CHECK(es_nc_gdp_unwrite_rank3m_f32(
         d_s.ptr(), d_u.cptr(), d_k.cptr(), d_g.cptr(), d_ckpt.cptr(), d_fb.ptr(),
-        B, M, H_V, D_K, D_V, 0.0f, stream));
+        B, M, H_V, D_K, D_V, 0.0f, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const auto got_s0 = d_s.download();
     const auto got_fb = d_fb.download();
@@ -514,7 +515,7 @@ static void test_unwrite_rank3m() {
     d_s.poison_and_verify(9);
     ES_CHECK(es_nc_gdp_unwrite_rank3m_f32(
         d_s.ptr(), d_u.cptr(), d_k.cptr(), d_g.cptr(), d_ckpt.cptr(), d_fb.ptr(),
-        B, M, H_V, D_K, D_V, 0.0f, stream));
+        B, M, H_V, D_K, D_V, 0.0f, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const auto got_fb_ill = d_fb.download();
     const auto got_restored = d_s.download();
@@ -536,7 +537,7 @@ static void test_unwrite_rank3m() {
     d_g.upload(gamma_log);
     ES_CHECK(es_nc_gdp_unwrite_rank3m_f32(
         d_s.ptr(), d_u.cptr(), d_k.cptr(), d_g.cptr(), nullptr, d_fb.ptr(),
-        B, M, H_V, D_K, D_V, 0.0f, stream));
+        B, M, H_V, D_K, D_V, 0.0f, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const auto got_sab = d_s.download();
     const ErrStats e_sab = compute_err_f32(got_sab.data(), s0.data(), s0.size());
@@ -550,7 +551,7 @@ static void test_unwrite_rank3m() {
     RooflineMetrics rm = law33::measure_roofline(3, 20, min_bytes, [&]() {
         ES_CHECK(es_nc_gdp_unwrite_rank3m_f32(
             d_s.ptr(), d_u.cptr(), d_k.cptr(), d_g.cptr(), nullptr, d_fb.ptr(),
-            B, M, H_V, D_K, D_V, 0.0f, stream));
+            B, M, H_V, D_K, D_V, 0.0f, reinterpret_cast<es_stream_t>(stream)));
     }, stream);
     law33::report_roofline("gdp_unwrite_rank3m_f32_m6", ok, e_ok.max_abs, e_ok.rel_l2, rm,
                            "exact_additive_gamma_guard", g_fails);
@@ -660,14 +661,14 @@ static void test_tree_wy_verify() {
     const bool bad_ok =
         (es_nc_gdp_wy_tree_verify_f16(d_q.cptr(), d_k.cptr(), d_v.cptr(), d_beta.cptr(),
                                       d_g.cptr(), d_ssm.cptr(), d_par.cptr(), d_out.ptr(), d_states.ptr(),
-                                      B, 17, H_V, D_K, D_V, stream) == ES_ERR_INVALID_ARG) &&
+                                      B, 17, H_V, D_K, D_V, reinterpret_cast<es_stream_t>(stream)) == ES_ERR_INVALID_ARG) &&
         (es_nc_gdp_wy_tree_verify_f16(d_q.cptr(), d_k.cptr(), d_v.cptr(), d_beta.cptr(),
                                       d_g.cptr(), d_ssm.cptr(), d_par.cptr(), d_out.ptr(), d_states.ptr(),
-                                      B, N, H_V, 64, D_V, stream) == ES_ERR_INVALID_ARG);
+                                      B, N, H_V, 64, D_V, reinterpret_cast<es_stream_t>(stream)) == ES_ERR_INVALID_ARG);
 
     ES_CHECK(es_nc_gdp_wy_tree_verify_f16(
         d_q.cptr(), d_k.cptr(), d_v.cptr(), d_beta.cptr(), d_g.cptr(), d_ssm.cptr(),
-        d_par.cptr(), d_out.ptr(), d_states.ptr(), B, N, H_V, D_K, D_V, stream));
+        d_par.cptr(), d_out.ptr(), d_states.ptr(), B, N, H_V, D_K, D_V, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const auto got_out = d_out.download();
     const auto got_st = d_states.download();
@@ -678,7 +679,7 @@ static void test_tree_wy_verify() {
     d_par.upload(parent_sab);
     ES_CHECK(es_nc_gdp_wy_tree_verify_f16(
         d_q.cptr(), d_k.cptr(), d_v.cptr(), d_beta.cptr(), d_g.cptr(), d_ssm.cptr(),
-        d_par.cptr(), d_out.ptr(), nullptr, B, N, H_V, D_K, D_V, stream));
+        d_par.cptr(), d_out.ptr(), nullptr, B, N, H_V, D_K, D_V, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const auto got_sab = d_out.download();
     const ErrStats e_sab = compute_err_f16(got_sab.data(), ref_out.data(), got_sab.size());
@@ -692,7 +693,7 @@ static void test_tree_wy_verify() {
     RooflineMetrics rm = law33::measure_roofline(3, 20, min_bytes, [&]() {
         ES_CHECK(es_nc_gdp_wy_tree_verify_f16(
             d_q.cptr(), d_k.cptr(), d_v.cptr(), d_beta.cptr(), d_g.cptr(), d_ssm.cptr(),
-            d_par.cptr(), d_out.ptr(), nullptr, B, N, H_V, D_K, D_V, stream));
+            d_par.cptr(), d_out.ptr(), nullptr, B, N, H_V, D_K, D_V, reinterpret_cast<es_stream_t>(stream)));
     }, stream);
     law33::report_roofline("gdp_wy_tree_verify_n10", ok, eo.max_abs, es.max_abs, rm,
                            "ancestor_masked_wy_exact", g_fails);

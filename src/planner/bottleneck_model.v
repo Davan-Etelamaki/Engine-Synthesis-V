@@ -1,7 +1,7 @@
 // Native V op-DAG, formal complexity, coupon-collector, and additive shortfall model.
 module planner
 
-import loader
+import loader.manifest
 import math
 import os
 
@@ -136,7 +136,7 @@ fn resolve_prefill_arch_dims(wp &ModelWeightProfile) PrefillArchDims {
 		gdp_wy_c:         16
 	}
 	if wp.model_dir.len > 0 && os.is_dir(wp.model_dir) {
-		if cfg := loader.load_model_config(wp.model_dir) {
+		if cfg := manifest.load_model_config(wp.model_dir) {
 			if cfg.wide_residual_num_residuals > 0 { d.wide_res_streams = cfg.wide_residual_num_residuals }
 			if cfg.num_attention_heads > 0 { d.q_heads = cfg.num_attention_heads }
 			if cfg.num_key_value_heads > 0 { d.kv_heads = cfg.num_key_value_heads }

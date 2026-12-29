@@ -257,7 +257,7 @@ int es_spec_leviathan_verify_f16(
     float top_p,
     int top_k,
     unsigned long long seed,
-    void* stream);
+    es_stream_t stream);
 
 int es_spec_leviathan_accept_f32(
     int* out_accepted_count,
@@ -267,7 +267,7 @@ int es_spec_leviathan_accept_f32(
     int vocab,
     float temperature,
     unsigned long long seed,
-    void* stream);
+    es_stream_t stream);
 
 int es_loopcd_extrapolate_f16(
     void* dst_f16,
@@ -277,7 +277,7 @@ int es_loopcd_extrapolate_f16(
     int dim,
     float omega,
     int preserve_rms,
-    void* stream);
+    es_stream_t stream);
 
 int es_lora_apply_f16(
     void* y_f16,
@@ -289,21 +289,21 @@ int es_lora_apply_f16(
     int out_dim,
     int rank,
     float scale,
-    void* stream);
+    es_stream_t stream);
 
 int es_spec_select_bucket_dev(
     int* out_bucket,
     const float* draft_conf,
     int max_draft,
     float thresh,
-    void* stream);
+    es_stream_t stream);
 
 int es_gdn_fold_bg_copy(
     void* dst_state,
     const void* src_state,
     unsigned long long bytes,
     int max_ctas,
-    void* aux_stream);
+    es_stream_t aux_stream);
 
 int es_rope_mrope_3d_yarn_f16(
     void* q_f16, void* k_f16,
@@ -311,7 +311,7 @@ int es_rope_mrope_3d_yarn_f16(
     int n_toks, int n_q_heads, int n_kv_heads, int head_dim, int rot_dim,
     int sec_t, int sec_h, int sec_w, float rope_theta, float yarn_factor,
     float yarn_attn_factor, float beta_fast, float beta_slow, int orig_max_pos,
-    void* stream);
+    es_stream_t stream);
 
 int es_set_deterministic_mode(int enabled);
 
@@ -319,20 +319,20 @@ int es_get_deterministic_mode(void);
 
 int es_vision_layernorm_f16(
     void* dst_f16, const void* src_f16, const void* w_f16, const void* b_f16,
-    int rows, int dim, float eps, void* stream);
+    int rows, int dim, float eps, es_stream_t stream);
 
 int es_vision_add_bias_f16(
-    void* dst_f16, const void* bias_f16, int rows, int dim, void* stream);
+    void* dst_f16, const void* bias_f16, int rows, int dim, es_stream_t stream);
 
 int es_vision_add_residual_f16(
-    void* dst_f16, const void* add_f16, int n, void* stream);
+    void* dst_f16, const void* add_f16, int n, es_stream_t stream);
 
 int es_vision_gelu_tanh_f16(
-    void* dst_f16, const void* src_f16, int n, void* stream);
+    void* dst_f16, const void* src_f16, int n, es_stream_t stream);
 
 int es_vision_rope_2d_f16(
     void* q_f16, void* k_f16, const void* inv_freq_f32,
-    int seq_len, int num_heads, int head_dim, void* stream);
+    int seq_len, int num_heads, int head_dim, es_stream_t stream);
 
 int es_vision_transpose_merge_f16(
     const void* src_f16, void* dst_f16,
@@ -340,14 +340,14 @@ int es_vision_transpose_merge_f16(
 
 int es_vision_sdpa_f16(
     void* out_f16, const void* q_f16, const void* k_f16, const void* v_f16,
-    int seq_len, int num_heads, int head_dim, void* stream);
+    int seq_len, int num_heads, int head_dim, es_stream_t stream);
 
 int es_vision_bf16_to_f16(
-    void* dst_f16, const void* src_bf16, int n, void* stream);
+    void* dst_f16, const void* src_bf16, int n, es_stream_t stream);
 
 int es_vision_split_qkv_f16(
     void* q_f16, void* k_f16, void* v_f16, const void* qkv_f16,
-    int seq_len, int hidden_size, void* stream);
+    int seq_len, int hidden_size, es_stream_t stream);
 
 int es_vision_resize_norm_patchify_f16(
     void* dst_patches_f16,
@@ -357,7 +357,7 @@ int es_vision_resize_norm_patchify_f16(
     int patch_size, int merge_size, int temporal_patch_size,
     float mean0, float mean1, float mean2,
     float inv_std0, float inv_std1, float inv_std2,
-    void* stream);
+    es_stream_t stream);
 
 int es_vision_f16_to_bf16(
     void* dst_bf16, const void* src_f16, int n, es_stream_t stream);
@@ -417,7 +417,7 @@ int es_loopcd_extrapolate_guarded_f16(
     float alpha,
     float outlier_rms_mult,
     int preserve_rms,
-    void* stream);
+    es_stream_t stream);
 
 es_status_t es_loopcd_extrapolate_guarded_f32(
     float* dst,
@@ -681,7 +681,7 @@ int es_philox_gumbel_max_sample_f32(
     int32_t vocab_size,
     float temperature,
     uint64_t seed,
-    void* stream);
+    es_stream_t stream);
 
 /* Epilogue-fused next-layer NVFP4 quantization, Givens-rotation lop3 INT4
  * dequantization, hardware swizzle-atom NHD layout routing, 2D raised-cosine

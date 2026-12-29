@@ -1,3 +1,6 @@
+// Scope: Exhaustive equivalence proof for Level-2 Ordered Hashing pair-merge lookup.
+// Targets: tokenizer ordered-hashing open-addressed table and probe-chain early exit.
+// Invariants: matches reference map lookup across dense prefix overflow and missing keys.
 module tokenizer
 
 fn test_ordered_hashing_exhaustive_equivalence_and_early_exit() {

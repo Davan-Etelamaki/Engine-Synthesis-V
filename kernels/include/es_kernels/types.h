@@ -8,8 +8,13 @@
 extern "C" {
 #endif
 
-/* Opaque CUDA stream handle (matches cudaStream_t at ABI level). */
-typedef void* es_stream_t;
+/* Opaque CUDA handles (pointer-sized ABI match to cudaStream_t, cudaEvent_t,
+ * cudaGraph_t, cudaGraphNode_t, and graph-switch verify handle; zero raw void*). */
+typedef struct es_stream_st* es_stream_t;
+typedef struct es_event_st* es_event_t;
+typedef struct es_graph_st* es_graph_t;
+typedef struct es_graph_node_st* es_graph_node_t;
+typedef struct es_graph_switch_handle_st* es_graph_switch_handle_t;
 
 /* Status codes returned by all kernel entry points (0 = success). */
 typedef enum {

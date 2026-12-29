@@ -1,5 +1,7 @@
 module main
 
+import checks
+import model
 import json2
 import os
 import time
@@ -28,6 +30,8 @@ fn print_usage() {
 	println('  --impact-rank <seed>    Reverse-edge Personalized PageRank impact ranking')
 	println('  --treemap-json <path>   Emit hierarchical treemap JSON (or - for stdout)')
 	println('  --export-dot <path>     Emit weighted call-graph DOT with sqrt heat coloring')
+	println('  --arch-dag              Validate allowed edges, denylist, cycles, debt TSV, and ADRs')
+	println('  --arch-dag-selftest     Run arch-DAG/debt/ADR positive GREEN + sabotage RED proofs')
 	println('  --self-test             Run positive GREEN + sabotage RED proofs')
 	println('Exit codes:')
 	println('  0 success | 1 audit/invariant error | 2 CLI/git error | 3 seed not found | 4 ambiguous seed')
@@ -71,6 +75,18 @@ fn main() {
 	mut project_tree_mods := []string{}
 	mut overlay_trace_path := ''
 	mut strict_seed := false
+	mut allowed_edges_path := ''
+	mut allowed_edges_set := false
+	mut edge_denylist_path := ''
+	mut edge_denylist_set := false
+	mut debt_register_path := ''
+	mut debt_register_set := false
+	mut debt_meta_path := ''
+	mut debt_meta_set := false
+	mut adr_dir_path := ''
+	mut adr_dir_set := false
+	mut today_override := ''
+	mut today_set := false
 
 	mut i := 0
 	for i < args.len {
@@ -79,7 +95,7 @@ fn main() {
 			'--build', '--diff', '--affected-tests', '--cycles', '--health', '--audit',
 			'--file-drift', '--dynamic-boundaries', '--compact-members', '--self-test',
 			'--audit-suppressions', '--branch-guards', '--include-report', '--fixits-jsonl',
-			'--refgraph' {
+			'--refgraph', '--arch-dag', '--arch-dag-selftest' {
 				cmd = a
 			}
 			'--affected', '--explain', '--treemap-json', '--export-dot', '--dominators',
@@ -153,6 +169,24 @@ fn main() {
 							project_tree_mods << t
 						}
 					}
+				} else if a.starts_with('--allowed-edges=') {
+					allowed_edges_path = a['--allowed-edges='.len..]
+					allowed_edges_set = true
+				} else if a.starts_with('--edge-denylist=') {
+					edge_denylist_path = a['--edge-denylist='.len..]
+					edge_denylist_set = true
+				} else if a.starts_with('--debt-register=') {
+					debt_register_path = a['--debt-register='.len..]
+					debt_register_set = true
+				} else if a.starts_with('--debt-meta=') {
+					debt_meta_path = a['--debt-meta='.len..]
+					debt_meta_set = true
+				} else if a.starts_with('--adr-dir=') {
+					adr_dir_path = a['--adr-dir='.len..]
+					adr_dir_set = true
+				} else if a.starts_with('--today=') {
+					today_override = a['--today='.len..]
+					today_set = true
 				} else if a.starts_with('--files=') {
 					raw := a['--files='.len..]
 					for f in raw.split(',') {
@@ -169,6 +203,30 @@ fn main() {
 
 	if cmd == '--self-test' {
 		exit(run_self_test())
+	}
+	if cmd == '--arch-dag-selftest' {
+		exit(run_arch_dag_selftest())
+	}
+	if cmd == '--arch-dag' {
+		if (allowed_edges_set && allowed_edges_path.len == 0)
+			|| (edge_denylist_set && edge_denylist_path.len == 0)
+			|| (debt_register_set && debt_register_path.len == 0)
+			|| (debt_meta_set && debt_meta_path.len == 0)
+			|| (adr_dir_set && adr_dir_path.len == 0)
+			|| (today_set && today_override.len == 0) {
+			eprintln('ERROR: empty value forbidden for --allowed-edges/--edge-denylist/--debt-register/--debt-meta/--adr-dir/--today')
+			exit(1)
+		}
+		cfg := ArchDagConfig{
+			repo_root:     repo_root
+			allowed_edges: if allowed_edges_set { allowed_edges_path } else { os.join_path(repo_root, 'scripts/gates/data/allowed_edges.manifest') }
+			edge_denylist: if edge_denylist_set { edge_denylist_path } else { os.join_path(repo_root, 'scripts/gates/data/edge_denylist.baseline') }
+			debt_register: if debt_register_set { debt_register_path } else { os.join_path(repo_root, 'docs/architecture/debt_register.tsv') }
+			debt_meta:     if debt_meta_set { debt_meta_path } else { os.join_path(repo_root, 'docs/architecture/debt_register.meta.json') }
+			adr_dir:       if adr_dir_set { adr_dir_path } else { os.join_path(repo_root, 'docs/adr') }
+			today:         today_override
+		}
+		exit(run_arch_dag_check(cfg))
 	}
 	if cmd.len == 0 {
 		print_usage()
@@ -192,7 +250,7 @@ fn main() {
 
 	sw := time.new_stopwatch()
 	cache_res := if force_full {
-		CacheLoadResult{ kind: .missing, graph: none }
+		model.CacheLoadResult{ kind: .missing, graph: none }
 	} else {
 		load_session_cached_graph(cache_path, repo_root)
 	}
@@ -234,17 +292,17 @@ fn main() {
 		'--diff' {
 			idx := build_graph_index(g)
 			mut rep := compute_diff(prev, g, &idx, false)
-			mut reg := new_check_registry(checks_spec, exclude_spec)
+			mut reg := checks.new_check_registry(checks_spec, exclude_spec)
 			lf := if line_filter_spec.len > 0 {
-				parse_line_filter_spec(line_filter_spec)
+				checks.parse_line_filter_spec(line_filter_spec)
 			} else if use_git_diff {
-				git_diff_line_filter(repo_root)
+				checks.git_diff_line_filter(repo_root)
 			} else {
-				LineFilter{
+				checks.LineFilter{
 					active: false
 				}
 			}
-			rep.diagnostics = collect_filtered_diagnostics(g, &idx, mut reg, &lf)
+			rep.diagnostics = collect_all_diagnostics(g, &idx, mut reg, &lf)
 			mut err_diags := 0
 			mut adv_diags := 0
 			for d in rep.diagnostics {
@@ -355,7 +413,7 @@ fn main() {
 				}
 				reached := reverse_reachable_nodes(&idx, starts)
 				if json_out {
-					println(json2.encode(AffectedReport{
+					println(json2.encode(model.AffectedReport{
 						affected:       reached
 						unmapped_files: unmapped
 					}))
@@ -383,7 +441,7 @@ fn main() {
 			}
 			tests, unmapped := affected_tests_and_unmapped(&idx, files)
 			if json_out {
-				println(json2.encode(AffectedTestsReport{
+				println(json2.encode(model.AffectedTestsReport{
 					tests:          tests
 					unmapped_files: unmapped
 				}))
@@ -491,22 +549,22 @@ fn main() {
 		}
 		'--audit' {
 			idx := build_graph_index(g)
-			mut reg := new_check_registry(checks_spec, exclude_spec)
+			mut reg := checks.new_check_registry(checks_spec, exclude_spec)
 			lf := if line_filter_spec.len > 0 {
-				parse_line_filter_spec(line_filter_spec)
+				checks.parse_line_filter_spec(line_filter_spec)
 			} else if use_git_diff {
-				git_diff_line_filter(repo_root)
+				checks.git_diff_line_filter(repo_root)
 			} else {
-				LineFilter{
+				checks.LineFilter{
 					active: false
 				}
 			}
-			diags := collect_filtered_diagnostics(g, &idx, mut reg, &lf)
+			diags := collect_all_diagnostics(g, &idx, mut reg, &lf)
 			if json_out {
 				println(json2.encode(diags))
 			} else {
 				mut counts := map[string]int{}
-				mut by_check := map[string][]CheckDiagnostic{}
+				mut by_check := map[string][]model.CheckDiagnostic{}
 				mut err_total := 0
 				mut adv_total := 0
 				for d in diags {
@@ -519,7 +577,7 @@ fn main() {
 					}
 				}
 				println('=== es-solution-graph --audit ===')
-				crit_banner := format_critical_alert_banner(diags)
+				crit_banner := checks.format_critical_alert_banner(diags)
 				for bl in crit_banner {
 					println(bl)
 				}
@@ -601,7 +659,7 @@ fn main() {
 			mut dadj := map[string][]string{}
 			for id in dnodes {
 				for e in idx.out_edges[id] {
-					if e.kind == edge_kind_calls {
+					if e.kind == model.edge_kind_calls {
 						dadj[id] << e.to
 					}
 				}
@@ -653,15 +711,15 @@ fn main() {
 		}
 		'--fixits-jsonl' {
 			idx := build_graph_index(g)
-			mut reg := new_check_registry(checks_spec, exclude_spec)
+			mut reg := checks.new_check_registry(checks_spec, exclude_spec)
 			lf := if line_filter_spec.len > 0 {
-				parse_line_filter_spec(line_filter_spec)
+				checks.parse_line_filter_spec(line_filter_spec)
 			} else if use_git_diff {
-				git_diff_line_filter(repo_root)
+				checks.git_diff_line_filter(repo_root)
 			} else {
-				LineFilter{ active: false }
+				checks.LineFilter{ active: false }
 			}
-			diags := collect_filtered_diagnostics(g, &idx, mut reg, &lf)
+			diags := collect_all_diagnostics(g, &idx, mut reg, &lf)
 			fixits := build_fixits_jsonl(diags, repo_root)
 			for fx in fixits {
 				println(json2.encode(fx))
@@ -681,7 +739,7 @@ fn main() {
 		'--impact-rank' {
 			if arg1.len == 0 {
 				eprintln('ERROR: --impact-rank requires <seed>')
-				exit(exit_seed_not_found)
+				exit(model.exit_seed_not_found)
 			}
 			idx := build_graph_index(g)
 			sres := resolve_seed_strict(&idx, arg1)

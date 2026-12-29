@@ -2,7 +2,8 @@
 // Targets: es_compensated_bf16_pair_dot_f32, es_gpu_sort_verify_trie_u32, es_fa2_bias_ssmax_f16,
 //   es_cumulant_hull_attn_f16, es_ple_ngram_gather_f16, es_swiglu_patch_f16.
 // Invariants: max_err bounds vs FP64 CPU reference, NaN poison/readback, sabotage control, and CUDA-event roofline.
-#include "es_kernels.h"
+#include "es_kernels/kv_attn.h"
+#include "es_kernels/ops.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>

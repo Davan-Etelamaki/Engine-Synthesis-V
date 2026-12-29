@@ -1,6 +1,7 @@
 // Scope: GDN direct KH prefill and FP8-scaled state step verification.
 // Targets: es_gdn_prefill_kh_direct_v2, es_gdn_step_v2_fp8s_state.
 // Invariants: max_abs and rel_l2 within tolerance against FP32 reference recurrence.
+#include "es_kernels/gdn.h"
 #include "test_common.cuh"
 
 extern "C" {

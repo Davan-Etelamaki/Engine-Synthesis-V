@@ -2,6 +2,7 @@
 // Targets: es_gr_apply_and_norm_{inject_prefill,quant_int8}_f32, es_gr_apply_down_up_int8{,_f16inj}_f32,
 //   es_gr_mix{,_int8}{,_prenorm}_f32, es_ple_inject_f32, es_quant_hc_int8_g128, es_quantize_gr_up_repack_i8.
 // Invariants: max_abs and rel_l2 bounds vs FP32 reference across decode and prefill shapes.
+#include "es_kernels/gr_mix.h"
 #include "test_common.cuh"
 #include <algorithm>
 #include <cmath>
@@ -541,7 +542,7 @@ static void run_ple_inject_multirow_case(
         CUDA_CHECK(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeGlobal));
         ES_CHECK(es_ple_inject_f32(
             d_s_got, d_key, d_val, d_nk, d_nq, d_nc, d_cw, d_st_got, d_slots,
-            rows, hidden_dim, hc_mult, conv_k, dilation, max_slots, eps, cap_stream));
+            rows, hidden_dim, hc_mult, conv_k, dilation, max_slots, eps, reinterpret_cast<es_stream_t>(cap_stream)));
         CUDA_CHECK(cudaStreamEndCapture(cap_stream, &graph));
         CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
         CUDA_CHECK(cudaGraphLaunch(exec, cap_stream));
@@ -797,11 +798,11 @@ static void run_wave25_gr_mix_r1_case(
         ES_CHECK(es_gr_apply_down_up_int8_f32(
             d_streams_i8, d_sub, d_prev_post, d_nw,
             d_down_i8, d_down_sc, d_up_i8, d_up_sc, d_inj_i8, d_inj_sc,
-            eps, d_post_i8, d_mix_i8, d_dots_i8, rows, hidden_dim, hc_mult, lowrank, cap_stream));
+            eps, d_post_i8, d_mix_i8, d_dots_i8, rows, hidden_dim, hc_mult, lowrank, reinterpret_cast<es_stream_t>(cap_stream)));
         ES_CHECK(es_gr_apply_down_up_int8_f16inj_f32(
             d_streams_f16i, d_sub, d_prev_post, d_nw,
             d_down_i8, d_down_sc, d_up_i8, d_up_sc, d_inj,
-            eps, d_post_f16i, d_mix_f16i, d_dots_f16i, rows, hidden_dim, hc_mult, lowrank, cap_stream));
+            eps, d_post_f16i, d_mix_f16i, d_dots_f16i, rows, hidden_dim, hc_mult, lowrank, reinterpret_cast<es_stream_t>(cap_stream)));
         CUDA_CHECK(cudaStreamEndCapture(cap_stream, &graph));
         CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
 

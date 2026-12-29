@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # check_public_hygiene.sh — Generic public-repository leak & zero-dynamic-script guard.
 # Delegates scanning to the mmap-backed build/bin/es_gate_scan binary (public-hygiene).
-# Preserves --repo <path>, --files <file1> ..., and --self-test (3 GREEN + 22 RED arms).
+# Preserves --repo <path>, --files <file1> ..., and --self-test (4 GREEN + 24 RED arms).
 set -euo pipefail
 
 trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]}:${LINENO}: command failed (rc=${rc}): ${BASH_COMMAND}" >&2; exit ${rc}' ERR
@@ -39,8 +39,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Ensure mmap-backed es_gate_scan binary is built and up to date.
-# shellcheck source=lib/ensure_gate_scan.sh
-source "${DEFAULT_REPO_ROOT}/scripts/lib/ensure_gate_scan.sh"
+# shellcheck source=lib/gate_helpers/ensure_gate_scan.sh
+source "${DEFAULT_REPO_ROOT}/scripts/lib/gate_helpers/ensure_gate_scan.sh"
 
 scan_file_list() {
     local root="$1"
@@ -57,9 +57,12 @@ if [[ "${SELF_TEST}" -eq 1 ]]; then
     TMP_DIR="$(mktemp -d)"
     TMP_GIT="$(mktemp -d)"
     trap 'rm -rf "${TMP_DIR}" "${TMP_GIT}"' EXIT
-    mkdir -p "${TMP_DIR}/web" "${TMP_DIR}/scripts/bench"
+    mkdir -p "${TMP_DIR}/web/admin/js/core" "${TMP_DIR}/scripts/bench"
     printf 'url = "https://example.org/admin"\n' > "${TMP_DIR}/clean.txt"
     printf '// allowed browser UI asset\n' > "${TMP_DIR}/web/admin.js"
+    printf '// allowed modular browser UI asset\n' > "${TMP_DIR}/web/admin/js/core/boot.js"
+    printf '// forbidden sibling web JS asset\n' > "${TMP_DIR}/web/other.js"
+    printf '// forbidden traversal JS asset\n' > "${TMP_DIR}/web/admin/evil.js"
     printf '#!/usr/bin/env bash\n# comment mentioning %s -c\necho "pure bash"\n' "python3" > "${TMP_DIR}/scripts/clean.sh"
     printf 'path = "/home/alice/models/foo"\n' > "${TMP_DIR}/bad_home.txt"
     printf 'host = "http://192.168.42.99:8888"\n' > "${TMP_DIR}/bad_ip.txt"
@@ -82,14 +85,14 @@ if [[ "${SELF_TEST}" -eq 1 ]]; then
     printf '#!/usr/bin/env bash\n%s -e "puts 1"\n' "ruby" > "${TMP_DIR}/scripts/bad_ruby.sh"
     printf '#!/usr/bin/env bash\n%s -c "print(1)"\n' "python3" > "${TMP_DIR}/scripts/bench/legacy_allowed.sh"
 
-    if ! scan_file_list "${TMP_DIR}" "clean.txt" "web/admin.js" "scripts/clean.sh" >/dev/null 2>&1; then
-        echo "FAIL: self-test GREEN arm (clean.txt + web/admin.js + scripts/clean.sh) unexpectedly failed" >&2
+    if ! scan_file_list "${TMP_DIR}" "clean.txt" "web/admin.js" "web/admin/js/core/boot.js" "scripts/clean.sh" >/dev/null 2>&1; then
+        echo "FAIL: self-test GREEN arm (clean.txt + web/admin.js + web/admin/js/core/boot.js + scripts/clean.sh) unexpectedly failed" >&2
         exit 1
     fi
     for bad in \
         bad_home.txt bad_ip.txt bad_email.txt bad_model.txt bad_host.txt \
         bad_host_under.txt bad_mount.txt "${bad_host_fn}" \
-        bad_script.py helper.rb scripts/foo.js bad_ref_repo.txt bad_tmp_audit.txt \
+        bad_script.py helper.rb scripts/foo.js web/other.js "web/admin/js/../evil.js" bad_ref_repo.txt bad_tmp_audit.txt \
         scripts/bad_py3.sh scripts/bad_py.sh scripts/bad_node.sh scripts/bad_perl.sh scripts/bad_ruby.sh; do
         if scan_file_list "${TMP_DIR}" "${bad}" >/dev/null 2>&1; then
             echo "FAIL: self-test RED sabotage arm did not catch ${bad}" >&2
@@ -120,21 +123,21 @@ if [[ "${SELF_TEST}" -eq 1 ]]; then
         exit 1
     fi
 
-    echo "[PASS] check_public_hygiene.sh --self-test (3 GREEN + 22 RED sabotage arms)"
+    echo "[PASS] check_public_hygiene.sh --self-test (4 GREEN + 24 RED sabotage arms)"
     exit 0
 fi
 
 if [[ "${#EXPLICIT_FILES[@]}" -gt 0 ]]; then
     exec "${ES_GATE_SCAN}" public-hygiene "${REPO_ROOT}" --files "${EXPLICIT_FILES[@]}"
 fi
-if [[ -f "${DEFAULT_REPO_ROOT}/scripts/lib/gate_cache.sh" && -d "${REPO_ROOT}/.git" ]]; then
-    # shellcheck source=lib/gate_cache.sh
-    source "${DEFAULT_REPO_ROOT}/scripts/lib/gate_cache.sh"
+if [[ -f "${DEFAULT_REPO_ROOT}/scripts/lib/gate_helpers/gate_cache.sh" && -d "${REPO_ROOT}/.git" ]]; then
+    # shellcheck source=lib/gate_helpers/gate_cache.sh
+    source "${DEFAULT_REPO_ROOT}/scripts/lib/gate_helpers/gate_cache.sh"
     PH_ROOT_ABS="$(cd "${REPO_ROOT}" && pwd)"
     PH_SELF_HASH="$(gate_cache_hash_files "${DEFAULT_REPO_ROOT}" \
         "scripts/check_public_hygiene.sh" \
-        "scripts/lib/ensure_gate_scan.sh" \
-        "scripts/lib/gate_cache.sh" \
+        "scripts/lib/gate_helpers/ensure_gate_scan.sh" \
+        "scripts/lib/gate_helpers/gate_cache.sh" \
         "${ES_GATE_SCAN}")" || PH_SELF_HASH=""
     if [[ -n "${PH_SELF_HASH}" ]]; then
         PH_LS_TMP="$(mktemp "${TMPDIR:-/tmp}/es_ph_ls.XXXXXX")"

@@ -8,7 +8,7 @@ import config
 import contracts
 import os
 import strconv
-import substrate
+import sys.telemetry
 
 const contracts_cli_max_file_bytes = u64(16 * 1024 * 1024)
 
@@ -29,7 +29,7 @@ fn read_contract_file_bounded(path string) !string {
 	return os.read_file(path)
 }
 
-fn evaluate_doctor_preflight(snap &config.RuntimeConfig, doc &substrate.DoctorReport) !contracts.PreflightReport {
+fn evaluate_doctor_preflight(snap &config.RuntimeConfig, doc &telemetry.DoctorReport) !contracts.PreflightReport {
 	mut reg := contracts.new_preflight_registry()
 	cfg_copy := *snap
 	reg.register('runtime_config', fn [cfg_copy] () contracts.PreflightCheckResult {
@@ -184,5 +184,47 @@ fn maybe_run_contracts_cli(args []string) bool {
 		else {
 			return false
 		}
+	}
+}
+
+fn read_abl_prompts(path string) ![]string {
+	if !os.is_file(path) {
+		return error('prompt file not found: ${path}')
+	}
+	txt := os.read_file(path)!
+	mut out := []string{}
+	for line in txt.split_into_lines() {
+		v := line.trim_space()
+		if v.len > 0 {
+			out << v
+		}
+	}
+	if out.len == 0 {
+		return error('prompt file is empty: ${path}')
+	}
+	return out
+}
+
+fn build_serve_bootstrap_opts(log_format string, log_level string, img_enabled bool, img_only bool, img_audio_ready bool, img_models_dir string, img_te_dir string, img_lora_dir string, img_emb_dir string, img_cn_dir string, img_lora_mb int, img_cn_mb int, img_vram_mb int, allowed_model_roots string, pa_url string, pa_model string, pa_key string, pa_allow_net string, pa_allow_private bool) &ServeBootstrapOptions {
+	return &ServeBootstrapOptions{
+		log_format:          log_format
+		log_level:           log_level
+		img_enabled:         img_enabled
+		img_only:            img_only
+		img_audio_ready:     img_audio_ready
+		img_models_dir:      img_models_dir
+		img_te_dir:          img_te_dir
+		img_lora_dir:        img_lora_dir
+		img_emb_dir:         img_emb_dir
+		img_cn_dir:          img_cn_dir
+		img_lora_mb:         img_lora_mb
+		img_cn_mb:           img_cn_mb
+		img_vram_mb:         img_vram_mb
+		allowed_model_roots: allowed_model_roots
+		pa_url:              pa_url
+		pa_model:            pa_model
+		pa_key:              pa_key
+		pa_allow_net:        pa_allow_net
+		pa_allow_private:    pa_allow_private
 	}
 }

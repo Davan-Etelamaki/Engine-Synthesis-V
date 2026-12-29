@@ -1,8 +1,9 @@
 module planner
 
 import config
-import kv
-import loader
+import kv.codecs
+import loader.manifest
+import loader.runtime
 import os
 
 pub struct PlanReport {
@@ -45,7 +46,7 @@ fn safetensors_dtype_bytes(dtype string) u64 {
 	}
 }
 
-fn manifest_embed_bytes(m &loader.ModelManifest) u64 {
+fn manifest_embed_bytes(m &manifest.ModelManifest) u64 {
 	names := ['model.embed_tokens.weight', 'embed_tokens.weight', 'transformer.wte.weight',
 		'tok_embeddings.weight', 'language_model.model.embed_tokens.weight']
 	for nm in names {
@@ -64,7 +65,7 @@ fn manifest_embed_bytes(m &loader.ModelManifest) u64 {
 	return 0
 }
 
-fn compute_recurrent_bytes_per_ctx(m_cfg &loader.ModelConfig, has_manifest bool, gdn_staged bool) u64 {
+fn compute_recurrent_bytes_per_ctx(m_cfg &manifest.ModelConfig, has_manifest bool, gdn_staged bool) u64 {
 	if has_manifest {
 		if m_cfg.gdp_n_v_heads > 0 || m_cfg.model_type.to_lower().contains('nemochonk') {
 			n_gdp := u64(if m_cfg.num_hidden_layers > 0 { m_cfg.num_hidden_layers / 2 } else { 0 })
@@ -85,7 +86,7 @@ fn compute_recurrent_bytes_per_ctx(m_cfg &loader.ModelConfig, has_manifest bool,
 		copies := u64(if gdn_staged { 2 } else { 1 })
 		return n_gdn * (conv_b + ssm_b) * copies
 	}
-	default_cfg := loader.ModelConfig{}
+	default_cfg := manifest.ModelConfig{}
 	conv_b, ssm_b := default_cfg.gdn_state_strides()
 	copies := u64(if gdn_staged { 2 } else { 1 })
 	return u64(36) * (conv_b + ssm_b) * copies
@@ -131,9 +132,9 @@ pub fn compute_plan(cfg config.RuntimeConfig, card_gib f64, hbm_bw_gbs f64) Plan
 	mut vocab_size := 151936
 	mut ple_file_bytes := u64(0)
 	mut from_manifest := false
-	mut loaded_cfg := loader.ModelConfig{}
+	mut loaded_cfg := manifest.ModelConfig{}
 	if cfg.model_dir.len > 0 {
-		if m := loader.load_model_manifest(cfg.model_dir) {
+		if m := runtime.load_model_manifest(cfg.model_dir) {
 			loaded_cfg = m.cfg
 			if m.total_bytes > 0 {
 				weights_gib = f64(m.total_bytes) / f64(u64(1) << 30)
@@ -178,9 +179,9 @@ pub fn compute_plan(cfg config.RuntimeConfig, card_gib f64, hbm_bw_gbs f64) Plan
 	if cfg.kva_split_layer >= 0 && cfg.kva_split_layer < num_kv_layers {
 		num_kv_layers = if cfg.kva_split_layer > 0 { cfg.kva_split_layer } else { 1 }
 	}
-	codec := kv.parse_kv_codec_strict(cfg.kv_codec) or {
+	codec := codecs.parse_kv_codec_strict(cfg.kv_codec) or {
 		if cfg.kv_codec.trim_space().len == 0 {
-			kv.KvCodec.nvfp4
+			codecs.KvCodec.nvfp4
 		} else {
 			panic(err.msg())
 		}
@@ -188,7 +189,7 @@ pub fn compute_plan(cfg config.RuntimeConfig, card_gib f64, hbm_bw_gbs f64) Plan
 	ctx_count := if cfg.contexts > 0 { cfg.contexts } else { cfg.max_batch_size }
 	pool_tokens_i64 := config.total_context_tokens(cfg)
 	pool_tokens := f64(pool_tokens_i64)
-	mut bytes_per_tok := kv.kv_codec_bytes_per_token(codec, num_kv_layers, num_kv_heads, head_dim)
+	mut bytes_per_tok := codecs.kv_codec_bytes_per_token(codec, num_kv_layers, num_kv_heads, head_dim)
 	if cfg.kv_resident_tokens > 0 && f64(cfg.kv_resident_tokens) < pool_tokens {
 		bytes_per_tok *= f64(cfg.kv_resident_tokens) / pool_tokens
 	}
@@ -314,7 +315,7 @@ pub fn compute_plan(cfg config.RuntimeConfig, card_gib f64, hbm_bw_gbs f64) Plan
 		disk_tier_gib: disk_gb
 		sealkv_enabled: cfg.sealkv_enabled
 		gdn_staged: cfg.gdn_staged
-		kv_codec: kv.kv_codec_name(codec)
+		kv_codec: codecs.kv_codec_name(codec)
 		recommended_buckets: rec_buckets
 		host_plan: host_plan
 		kv_pool_plan: kv_pool_plan

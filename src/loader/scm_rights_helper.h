@@ -1,8 +1,19 @@
 #ifndef ES_SCM_RIGHTS_HELPER_H
 #define ES_SCM_RIGHTS_HELPER_H
 
-#include <errno.h>
 #include <stdint.h>
+
+static inline int es_set_recv_timeout_ms(int fd, int timeout_ms);
+static inline int es_check_peer_uid(int fd);
+static inline int es_is_fuse_fs(const char* path);
+static inline int es_unix_listen(const char* path);
+static inline int es_unix_connect(const char* path);
+static inline int es_unix_accept(int listen_fd);
+static inline int es_scm_send_fd(int sock_fd, const uint8_t* payload, int payload_len, int pass_fd);
+static inline int es_scm_recv_fd(int sock_fd, uint8_t* out_payload, int max_payload, int* out_fd);
+
+#if !defined(V3CACHE_NATIVE_INTERFACE) || defined(V3CACHE_NATIVE_OWNER)
+#include <errno.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -195,5 +206,6 @@ static inline int es_scm_recv_fd(int sock_fd, uint8_t* out_payload, int max_payl
     *out_fd = first_fd;
     return (int)n;
 }
+#endif /* !defined(V3CACHE_NATIVE_INTERFACE) || defined(V3CACHE_NATIVE_OWNER) */
 
 #endif

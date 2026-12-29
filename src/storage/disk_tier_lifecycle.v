@@ -1,26 +1,9 @@
 module storage
 
 import os
+import sys
 
-#flag linux -D_GNU_SOURCE
-#include <fcntl.h>
-#include <signal.h>
-#include <stdio.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
-fn C.fstat(fd int, buf &C.stat) int
-fn C.fstatat(dirfd int, pathname &char, buf &C.stat, flags int) int
-fn C.openat(dirfd int, pathname &char, flags int, mode u32) int
-fn C.unlinkat(dirfd int, pathname &char, flags int) int
-fn C.renameat2(olddirfd int, oldpath &char, newdirfd int, newpath &char, flags u32) int
-fn C.kill(pid int, sig int) int
-
-const l13_s_ifmt = u32(0o170000)
-const l13_s_ifreg = u32(0o100000)
-const l13_at_symlink_nofollow = 0x100
-const l13_rename_noreplace = u32(1)
-pub const rename_exchange_flag = u32(2)
+pub const rename_exchange_flag = sys.rename_exchange
 pub const gen_pins_dir_name = '.gen_pins'
 pub const default_seg_fd_pool_cap = 64
 pub const default_wal_valve_min_growth_bytes = u64(64 * 1024)
@@ -211,25 +194,25 @@ pub fn new_bounded_seg_fd_pool(max_fds int) BoundedSegFdPool {
 }
 
 fn stat_fd_identity(fd int) !(u64, u64) {
-	mut st := C.stat{}
-	if C.fstat(fd, &st) != 0 {
-		return error('fstat failed on fd=${fd} (errno=${C.errno})')
+	rc, st := sys.fstat(fd)
+	if rc != 0 {
+		return error('fstat failed on fd=${fd} (errno=${sys.last_errno()})')
 	}
-	if (u32(st.st_mode) & l13_s_ifmt) != l13_s_ifreg {
+	if !st.is_reg() {
 		return error('fd=${fd} is not a regular file')
 	}
-	return u64(st.st_dev), u64(st.st_ino)
+	return st.dev, st.ino
 }
 
 fn stat_path_identity(path string) !(u64, u64) {
-	mut st := C.stat{}
-	if unsafe { C.stat(&char(path.str), &st) } != 0 {
-		return error('stat failed on ${path} (errno=${C.errno})')
+	rc, st := sys.stat(path)
+	if rc != 0 {
+		return error('stat failed on ${path} (errno=${sys.last_errno()})')
 	}
-	if (u32(st.st_mode) & l13_s_ifmt) != l13_s_ifreg {
+	if !st.is_reg() {
 		return error('path ${path} is not a regular file')
 	}
-	return u64(st.st_dev), u64(st.st_ino)
+	return st.dev, st.ino
 }
 
 // get_validated returns a cached FD only if both fstat(fd) and stat(path) match
@@ -262,8 +245,8 @@ pub fn (mut p BoundedSegFdPool) get_validated(seg_id int, path string) ?int {
 
 fn (mut p BoundedSegFdPool) drop_entry(seg_id int, is_stale bool) {
 	if entry := p.entries[seg_id] {
-		if entry.fd >= 0 && C.close(entry.fd) != 0 {
-			eprintln('[disk_tier] WARN: close failed on pooled seg ${seg_id} fd=${entry.fd} (errno=${C.errno})')
+		if entry.fd >= 0 && sys.close(entry.fd) != 0 {
+			eprintln('[disk_tier] WARN: close failed on pooled seg ${seg_id} fd=${entry.fd} (errno=${sys.last_errno()})')
 		}
 		p.entries.delete(seg_id)
 		if is_stale {
@@ -362,25 +345,26 @@ fn is_safe_generation_name(gen_name string) bool {
 
 fn read_linux_boot_id() string {
 	path := '/proc/sys/kernel/random/boot_id'
-	fd := C.open(&char(path.str), C.O_RDONLY | disk_open_safe_flags, u32(0))
+	fd := sys.open(path, sys.o_rdonly | disk_open_safe_flags)
 	if fd < 0 {
-		eprintln('[disk_tier] WARN: unable to read ${path} (errno=${C.errno})')
+		eprintln('[disk_tier] WARN: unable to read ${path} (errno=${sys.last_errno()})')
 		return ''
 	}
 	defer {
-		if C.close(fd) != 0 {
-			eprintln('[disk_tier] WARN: close failed on ${path} (errno=${C.errno})')
+		if sys.close(fd) != 0 {
+			eprintln('[disk_tier] WARN: close failed on ${path} (errno=${sys.last_errno()})')
 		}
 	}
 	mut buf := []u8{len: 128}
 	mut total := 0
 	for total < buf.len {
-		n := C.read(fd, unsafe { voidptr(u64(buf.data) + u64(total)) }, u64(buf.len - total))
+		n := sys.read(fd, unsafe { voidptr(u64(buf.data) + u64(total)) }, u64(buf.len - total))
 		if n < 0 {
-			if C.errno == C.EINTR {
+			err_no := sys.last_errno()
+			if err_no == sys.eintr {
 				continue
 			}
-			eprintln('[disk_tier] WARN: read failed on ${path} (errno=${C.errno})')
+			eprintln('[disk_tier] WARN: read failed on ${path} (errno=${err_no})')
 			return ''
 		}
 		if n == 0 {
@@ -421,16 +405,17 @@ fn is_pin_record_alive(pin_pid int, pin_boot_id string, cur_boot_id string) bool
 	if pin_boot_id.len > 0 && cur_boot_id.len > 0 && pin_boot_id != cur_boot_id {
 		return false
 	}
-	if C.kill(pin_pid, 0) == 0 {
+	if sys.kill_pid(pin_pid, 0) == 0 {
 		return true
 	}
-	if C.errno == C.ESRCH {
+	err_no := sys.last_errno()
+	if err_no == sys.esrch {
 		return false
 	}
-	if C.errno == C.EPERM {
+	if err_no == sys.eperm {
 		return true
 	}
-	eprintln('[disk_tier] WARN: kill(${pin_pid}, 0) returned errno=${C.errno}; treating pin as alive')
+	eprintln('[disk_tier] WARN: kill(${pin_pid}, 0) returned errno=${err_no}; treating pin as alive')
 	return true
 }
 
@@ -442,14 +427,13 @@ fn open_or_create_gen_pins_dir(dir string, create bool) !int {
 				return error('gen_pins: mkdir failed for ${pins_path}: ${err}')
 			}
 		}
-		if C.chmod(&char(pins_path.str), u32(0o700)) != 0 {
-			eprintln('[disk_tier] WARN: chmod(0700) failed on ${pins_path} (errno=${C.errno})')
+		if sys.chmod(pins_path, u32(0o700)) != 0 {
+			eprintln('[disk_tier] WARN: chmod(0700) failed on ${pins_path} (errno=${sys.last_errno()})')
 		}
 	}
-	dfd := C.open(&char(pins_path.str), C.O_RDONLY | C.O_DIRECTORY | C.O_NOFOLLOW | C.O_CLOEXEC,
-		u32(0))
+	dfd := sys.open(pins_path, sys.o_rdonly | sys.o_directory | sys.o_nofollow | sys.o_cloexec)
 	if dfd < 0 {
-		return error('gen_pins: open dir failed ${pins_path} (errno=${C.errno})')
+		return error('gen_pins: open dir failed ${pins_path} (errno=${sys.last_errno()})')
 	}
 	return dfd
 }
@@ -462,57 +446,59 @@ pub fn acquire_session_generation_pin(dir string, gen_name string) !SessionGener
 		return error('acquire_session_generation_pin: invalid generation name "${gen_name}"')
 	}
 	lock_path := os.join_path(dir, '.gen_gc.lock')
-	lfd := C.open(&char(lock_path.str), C.O_RDWR | C.O_CREAT | disk_open_safe_flags, u32(0o600))
+	lfd := sys.open_mode(lock_path, sys.o_rdwr | sys.o_creat | disk_open_safe_flags, u32(0o600))
 	if lfd < 0 {
-		return error('acquire_session_generation_pin: failed to open lock ${lock_path} (errno=${C.errno})')
+		return error('acquire_session_generation_pin: failed to open lock ${lock_path} (errno=${sys.last_errno()})')
 	}
 	defer {
-		if C.flock(lfd, disk_lock_un) != 0 {
-			eprintln('[disk_tier] WARN: flock unlock failed on ${lock_path} (errno=${C.errno})')
+		if sys.flock(lfd, disk_lock_un) != 0 {
+			eprintln('[disk_tier] WARN: flock unlock failed on ${lock_path} (errno=${sys.last_errno()})')
 		}
-		if C.close(lfd) != 0 {
-			eprintln('[disk_tier] WARN: close failed on ${lock_path} (errno=${C.errno})')
+		if sys.close(lfd) != 0 {
+			eprintln('[disk_tier] WARN: close failed on ${lock_path} (errno=${sys.last_errno()})')
 		}
 	}
-	if C.flock(lfd, disk_lock_ex) != 0 {
-		return error('acquire_session_generation_pin: flock failed on ${lock_path} (errno=${C.errno})')
+	if sys.flock(lfd, disk_lock_ex) != 0 {
+		return error('acquire_session_generation_pin: flock failed on ${lock_path} (errno=${sys.last_errno()})')
 	}
 	pins_dfd := open_or_create_gen_pins_dir(dir, true)!
 	defer {
-		if C.close(pins_dfd) != 0 {
-			eprintln('[disk_tier] WARN: close failed on pins dirfd in ${dir} (errno=${C.errno})')
+		if sys.close(pins_dfd) != 0 {
+			eprintln('[disk_tier] WARN: close failed on pins dirfd in ${dir} (errno=${sys.last_errno()})')
 		}
 	}
 	pid := os.getpid()
 	boot_id := read_linux_boot_id()
 	pin_file := '${gen_name}.${pid}.${random_hex_12()}.pin'
 	pin_path := os.join_path(os.join_path(dir, gen_pins_dir_name), pin_file)
-	fd := C.openat(pins_dfd, &char(pin_file.str),
-		C.O_WRONLY | C.O_CREAT | C.O_EXCL | disk_open_safe_flags, u32(0o600))
+	fd := sys.openat(pins_dfd, pin_file,
+		sys.o_wronly | sys.o_creat | sys.o_excl | disk_open_safe_flags, u32(0o600))
 	if fd < 0 {
-		return error('acquire_session_generation_pin: openat failed for ${pin_path} (errno=${C.errno})')
+		return error('acquire_session_generation_pin: openat failed for ${pin_path} (errno=${sys.last_errno()})')
 	}
 	payload := 'gen=${gen_name}\npid=${pid}\nboot_id=${boot_id}\n'
 	wn := pwrite_all(fd, payload.str, payload.len, 0)
 	if wn != payload.len {
-		if C.close(fd) != 0 {
-			eprintln('[disk_tier] WARN: close failed on ${pin_path} (errno=${C.errno})')
+		if sys.close(fd) != 0 {
+			eprintln('[disk_tier] WARN: close failed on ${pin_path} (errno=${sys.last_errno()})')
 		}
-		if C.unlinkat(pins_dfd, &char(pin_file.str), 0) != 0 {
-			eprintln('[disk_tier] WARN: unlinkat cleanup failed on ${pin_path} (errno=${C.errno})')
+		if sys.unlinkat(pins_dfd, pin_file, 0) != 0 {
+			eprintln('[disk_tier] WARN: unlinkat cleanup failed on ${pin_path} (errno=${sys.last_errno()})')
 		}
 		return error('acquire_session_generation_pin: short write ${wn}/${payload.len} on ${pin_path}')
 	}
-	fs_rc := C.fsync(fd)
-	cl_rc := C.close(fd)
+	fs_rc := sys.fsync(fd)
+	fs_err := if fs_rc != 0 { sys.last_errno() } else { 0 }
+	cl_rc := sys.close(fd)
 	if fs_rc != 0 || cl_rc != 0 {
-		if C.unlinkat(pins_dfd, &char(pin_file.str), 0) != 0 {
-			eprintln('[disk_tier] WARN: unlinkat cleanup failed on ${pin_path} (errno=${C.errno})')
+		sync_err := if fs_rc != 0 { fs_err } else { sys.last_errno() }
+		if sys.unlinkat(pins_dfd, pin_file, 0) != 0 {
+			eprintln('[disk_tier] WARN: unlinkat cleanup failed on ${pin_path} (errno=${sys.last_errno()})')
 		}
-		return error('acquire_session_generation_pin: fsync/close failed on ${pin_path} (errno=${C.errno})')
+		return error('acquire_session_generation_pin: fsync/close failed on ${pin_path} (errno=${sync_err})')
 	}
-	if C.fsync(pins_dfd) != 0 {
-		return error('acquire_session_generation_pin: fsync pins dir failed in ${dir} (errno=${C.errno})')
+	if sys.fsync(pins_dfd) != 0 {
+		return error('acquire_session_generation_pin: fsync pins dir failed in ${dir} (errno=${sys.last_errno()})')
 	}
 	return SessionGenerationPin{
 		dir:      dir
@@ -537,40 +523,43 @@ pub fn (mut p SessionGenerationPin) release() ! {
 		return
 	}
 	defer {
-		if C.close(pins_dfd) != 0 {
-			eprintln('[disk_tier] WARN: close failed on pins dirfd during release (errno=${C.errno})')
+		if sys.close(pins_dfd) != 0 {
+			eprintln('[disk_tier] WARN: close failed on pins dirfd during release (errno=${sys.last_errno()})')
 		}
 	}
 	leaf := os.file_name(p.pin_path)
 	if leaf.len > 0 && leaf != '.' && leaf != '..' {
-		if C.unlinkat(pins_dfd, &char(leaf.str), 0) != 0 && C.errno != C.ENOENT {
-			return error('SessionGenerationPin.release: unlinkat failed for ${p.pin_path} (errno=${C.errno})')
+		if sys.unlinkat(pins_dfd, leaf, 0) != 0 {
+			ul_err := sys.last_errno()
+			if ul_err != sys.enoent {
+				return error('SessionGenerationPin.release: unlinkat failed for ${p.pin_path} (errno=${ul_err})')
+			}
 		}
-		if C.fsync(pins_dfd) != 0 {
-			return error('SessionGenerationPin.release: fsync pins dir failed for ${p.dir} (errno=${C.errno})')
+		if sys.fsync(pins_dfd) != 0 {
+			return error('SessionGenerationPin.release: fsync pins dir failed for ${p.dir} (errno=${sys.last_errno()})')
 		}
 	}
 	p.released = true
 }
 
 fn read_pin_file_at(pins_dfd int, name string) !(string, int, string) {
-	fd := C.openat(pins_dfd, &char(name.str), C.O_RDONLY | disk_open_safe_flags, u32(0))
+	fd := sys.openat(pins_dfd, name, sys.o_rdonly | disk_open_safe_flags, u32(0))
 	if fd < 0 {
-		return error('openat pin failed (errno=${C.errno})')
+		return error('openat pin failed (errno=${sys.last_errno()})')
 	}
 	defer {
-		if C.close(fd) != 0 {
-			eprintln('[disk_tier] WARN: close failed on pin ${name} (errno=${C.errno})')
+		if sys.close(fd) != 0 {
+			eprintln('[disk_tier] WARN: close failed on pin ${name} (errno=${sys.last_errno()})')
 		}
 	}
-	mut st := C.stat{}
-	if C.fstat(fd, &st) != 0 {
-		return error('fstat pin failed (errno=${C.errno})')
+	st_rc, st := sys.fstat(fd)
+	if st_rc != 0 {
+		return error('fstat pin failed (errno=${sys.last_errno()})')
 	}
-	if (u32(st.st_mode) & l13_s_ifmt) != l13_s_ifreg || st.st_size <= 0 || st.st_size > 4096 {
-		return error('invalid pin file type or size (${st.st_size})')
+	if !st.is_reg() || st.size <= 0 || st.size > 4096 {
+		return error('invalid pin file type or size (${st.size})')
 	}
-	mut buf := []u8{len: int(st.st_size)}
+	mut buf := []u8{len: int(st.size)}
 	nr := pread_all(fd, buf.data, buf.len, 0)
 	if nr != buf.len {
 		return error('short pin read (${nr}/${buf.len})')
@@ -602,8 +591,8 @@ fn collect_live_pinned_generations_and_reap(dir string) !(map[string]bool, int) 
 	}
 	pins_dfd := open_or_create_gen_pins_dir(dir, false)!
 	defer {
-		if C.close(pins_dfd) != 0 {
-			eprintln('[disk_tier] WARN: close failed on pins dirfd in ${dir} (errno=${C.errno})')
+		if sys.close(pins_dfd) != 0 {
+			eprintln('[disk_tier] WARN: close failed on pins dirfd in ${dir} (errno=${sys.last_errno()})')
 		}
 	}
 	entries := os.ls(pins_path) or {
@@ -615,29 +604,36 @@ fn collect_live_pinned_generations_and_reap(dir string) !(map[string]bool, int) 
 		if !name.ends_with('.pin') {
 			continue
 		}
-		mut st := C.stat{}
-		if C.fstatat(pins_dfd, &char(name.str), &st, l13_at_symlink_nofollow) != 0 {
-			if C.errno != C.ENOENT {
-				eprintln('[disk_tier] WARN: fstatat failed on pin ${name} (errno=${C.errno})')
+		st_rc, st := sys.fstatat(pins_dfd, name, sys.at_symlink_nofollow)
+		if st_rc != 0 {
+			st_err := sys.last_errno()
+			if st_err != sys.enoent {
+				eprintln('[disk_tier] WARN: fstatat failed on pin ${name} (errno=${st_err})')
 			}
 			continue
 		}
-		if (u32(st.st_mode) & l13_s_ifmt) != l13_s_ifreg {
+		if !st.is_reg() {
 			eprintln('[disk_tier] WARN: ignoring non-regular entry in .gen_pins: ${name}')
 			continue
 		}
 		gen_name, pin_pid, pin_boot_id := read_pin_file_at(pins_dfd, name) or {
 			eprintln('[disk_tier] WARN: reaping malformed pin ${name} in ${pins_path}: ${err}')
-			if C.unlinkat(pins_dfd, &char(name.str), 0) != 0 && C.errno != C.ENOENT {
-				eprintln('[disk_tier] WARN: unlinkat failed reaping malformed pin ${name} (errno=${C.errno})')
+			if sys.unlinkat(pins_dfd, name, 0) != 0 {
+				ul_err := sys.last_errno()
+				if ul_err != sys.enoent {
+					eprintln('[disk_tier] WARN: unlinkat failed reaping malformed pin ${name} (errno=${ul_err})')
+				}
 			} else {
 				reaped++
 			}
 			continue
 		}
 		if !is_pin_record_alive(pin_pid, pin_boot_id, cur_boot_id) {
-			if C.unlinkat(pins_dfd, &char(name.str), 0) != 0 && C.errno != C.ENOENT {
-				eprintln('[disk_tier] WARN: unlinkat failed reaping dead pin ${name} (errno=${C.errno})')
+			if sys.unlinkat(pins_dfd, name, 0) != 0 {
+				ul_err := sys.last_errno()
+				if ul_err != sys.enoent {
+					eprintln('[disk_tier] WARN: unlinkat failed reaping dead pin ${name} (errno=${ul_err})')
+				}
 			} else {
 				reaped++
 			}
@@ -646,8 +642,8 @@ fn collect_live_pinned_generations_and_reap(dir string) !(map[string]bool, int) 
 		pinned[gen_name] = true
 	}
 	if reaped > 0 {
-		if C.fsync(pins_dfd) != 0 {
-			return error('collect_live_pinned_generations_and_reap: fsync pins dir failed in ${dir} (errno=${C.errno})')
+		if sys.fsync(pins_dfd) != 0 {
+			return error('collect_live_pinned_generations_and_reap: fsync pins dir failed in ${dir} (errno=${sys.last_errno()})')
 		}
 	}
 	return pinned, reaped
@@ -675,62 +671,61 @@ pub fn atomic_exchange_files(path_a string, path_b string) ! {
 	if os.real_path(dir_a) == os.real_path(dir_b) && name_a == name_b {
 		return error('atomic_exchange_files: refusing self-exchange on ${path_a}')
 	}
-	dir_flags := C.O_RDONLY | C.O_DIRECTORY | C.O_NOFOLLOW | C.O_CLOEXEC
-	dfd_a := C.open(&char(dir_a.str), dir_flags, u32(0))
+	dir_flags := sys.o_rdonly | sys.o_directory | sys.o_nofollow | sys.o_cloexec
+	dfd_a := sys.open(dir_a, dir_flags)
 	if dfd_a < 0 {
-		return error('atomic_exchange_files: open dir failed ${dir_a} (errno=${C.errno})')
+		return error('atomic_exchange_files: open dir failed ${dir_a} (errno=${sys.last_errno()})')
 	}
 	defer {
-		if C.close(dfd_a) != 0 {
-			eprintln('[storage] WARN: close failed on exchange dirfd ${dir_a} (errno=${C.errno})')
+		if sys.close(dfd_a) != 0 {
+			eprintln('[storage] WARN: close failed on exchange dirfd ${dir_a} (errno=${sys.last_errno()})')
 		}
 	}
 	same_dir := os.real_path(dir_a) == os.real_path(dir_b)
 	mut dfd_b := dfd_a
 	if !same_dir {
-		dfd_b = C.open(&char(dir_b.str), dir_flags, u32(0))
+		dfd_b = sys.open(dir_b, dir_flags)
 		if dfd_b < 0 {
-			return error('atomic_exchange_files: open dir failed ${dir_b} (errno=${C.errno})')
+			return error('atomic_exchange_files: open dir failed ${dir_b} (errno=${sys.last_errno()})')
 		}
 	}
 	defer {
-		if !same_dir && dfd_b >= 0 && C.close(dfd_b) != 0 {
-			eprintln('[storage] WARN: close failed on exchange dirfd ${dir_b} (errno=${C.errno})')
+		if !same_dir && dfd_b >= 0 && sys.close(dfd_b) != 0 {
+			eprintln('[storage] WARN: close failed on exchange dirfd ${dir_b} (errno=${sys.last_errno()})')
 		}
 	}
 	for entry_pair in [[dfd_a, 0], [dfd_b, 1]] {
 		cur_dfd := entry_pair[0]
 		cur_name := if entry_pair[1] == 0 { name_a } else { name_b }
 		cur_path := if entry_pair[1] == 0 { path_a } else { path_b }
-		pfd := C.openat(cur_dfd, &char(cur_name.str), C.O_RDONLY | disk_open_safe_flags, u32(0))
+		pfd := sys.openat(cur_dfd, cur_name, sys.o_rdonly | disk_open_safe_flags, u32(0))
 		if pfd < 0 {
-			return error('atomic_exchange_files: probe failed for ${cur_path} (errno=${C.errno})')
+			return error('atomic_exchange_files: probe failed for ${cur_path} (errno=${sys.last_errno()})')
 		}
-		mut st := C.stat{}
-		fst_rc := C.fstat(pfd, &st)
-		fst_err := C.errno
-		if C.close(pfd) != 0 {
-			eprintln('[storage] WARN: close failed on probe fd for ${cur_path} (errno=${C.errno})')
+		fst_rc, st := sys.fstat(pfd)
+		fst_err := sys.last_errno()
+		if sys.close(pfd) != 0 {
+			eprintln('[storage] WARN: close failed on probe fd for ${cur_path} (errno=${sys.last_errno()})')
 		}
 		if fst_rc != 0 {
 			return error('atomic_exchange_files: fstat failed for ${cur_path} (errno=${fst_err})')
 		}
-		if (u32(st.st_mode) & l13_s_ifmt) != l13_s_ifreg {
+		if !st.is_reg() {
 			return error('atomic_exchange_files: target is not a regular file: ${cur_path}')
 		}
 	}
-	if C.renameat2(dfd_a, &char(name_a.str), dfd_b, &char(name_b.str), rename_exchange_flag) != 0 {
-		err_no := C.errno
-		if err_no == C.ENOSYS || err_no == C.EINVAL || err_no == C.EOPNOTSUPP {
+	if sys.renameat2(dfd_a, name_a, dfd_b, name_b, rename_exchange_flag) != 0 {
+		err_no := sys.last_errno()
+		if err_no == sys.enosys || err_no == sys.einval || err_no == sys.eopnotsupp {
 			return error('atomic_exchange_files: renameat2(RENAME_EXCHANGE) unsupported (errno=${err_no}); refusing non-atomic fallback for ${path_a} <-> ${path_b}')
 		}
 		return error('atomic_exchange_files: renameat2(RENAME_EXCHANGE) failed for ${path_a} <-> ${path_b} (errno=${err_no})')
 	}
-	if C.fsync(dfd_a) != 0 {
-		return error('atomic_exchange_files: fsync dir failed ${dir_a} (errno=${C.errno})')
+	if sys.fsync(dfd_a) != 0 {
+		return error('atomic_exchange_files: fsync dir failed ${dir_a} (errno=${sys.last_errno()})')
 	}
-	if !same_dir && C.fsync(dfd_b) != 0 {
-		return error('atomic_exchange_files: fsync dir failed ${dir_b} (errno=${C.errno})')
+	if !same_dir && sys.fsync(dfd_b) != 0 {
+		return error('atomic_exchange_files: fsync dir failed ${dir_b} (errno=${sys.last_errno()})')
 	}
 }
 
@@ -748,32 +743,32 @@ fn atomic_install_or_exchange_file(tmp_path string, dst_path string, label strin
 	if !is_valid_swap_leaf(tmp_name) || !is_valid_swap_leaf(dst_name) {
 		return error('atomic_install_or_exchange_file(${label}): invalid filename component')
 	}
-	dfd := C.open(&char(parent.str), C.O_RDONLY | C.O_DIRECTORY | C.O_NOFOLLOW | C.O_CLOEXEC, u32(0))
+	dfd := sys.open(parent, sys.o_rdonly | sys.o_directory | sys.o_nofollow | sys.o_cloexec)
 	if dfd < 0 {
-		return error('atomic_install_or_exchange_file(${label}): open dir failed ${parent} (errno=${C.errno})')
+		return error('atomic_install_or_exchange_file(${label}): open dir failed ${parent} (errno=${sys.last_errno()})')
 	}
 	defer {
-		if C.close(dfd) != 0 {
-			eprintln('[storage] WARN: close failed on install dirfd ${parent} (errno=${C.errno})')
+		if sys.close(dfd) != 0 {
+			eprintln('[storage] WARN: close failed on install dirfd ${parent} (errno=${sys.last_errno()})')
 		}
 	}
-	rc := C.renameat2(dfd, &char(tmp_name.str), dfd, &char(dst_name.str), l13_rename_noreplace)
+	rc := sys.renameat2(dfd, tmp_name, dfd, dst_name, sys.rename_noreplace)
 	if rc == 0 {
-		if C.fsync(dfd) != 0 {
-			return error('atomic_install_or_exchange_file(${label}): fsync dir failed ${parent} (errno=${C.errno})')
+		if sys.fsync(dfd) != 0 {
+			return error('atomic_install_or_exchange_file(${label}): fsync dir failed ${parent} (errno=${sys.last_errno()})')
 		}
 		return
 	}
-	err_no := C.errno
-	if err_no == C.EEXIST {
+	err_no := sys.last_errno()
+	if err_no == sys.eexist {
 		atomic_exchange_files(tmp_path, dst_path)!
 		remove_tmp_checked(tmp_path, label)
-		if C.fsync(dfd) != 0 {
-			return error('atomic_install_or_exchange_file(${label}): fsync dir failed after exchange ${parent} (errno=${C.errno})')
+		if sys.fsync(dfd) != 0 {
+			return error('atomic_install_or_exchange_file(${label}): fsync dir failed after exchange ${parent} (errno=${sys.last_errno()})')
 		}
 		return
 	}
-	if err_no == C.ENOSYS || err_no == C.EINVAL || err_no == C.EOPNOTSUPP {
+	if err_no == sys.enosys || err_no == sys.einval || err_no == sys.eopnotsupp {
 		return error('atomic_install_or_exchange_file(${label}): renameat2(RENAME_NOREPLACE) unsupported (errno=${err_no}); refusing non-atomic fallback')
 	}
 	return error('atomic_install_or_exchange_file(${label}): renameat2 failed ${tmp_path} -> ${dst_path} (errno=${err_no})')
@@ -788,32 +783,33 @@ pub fn gc_stale_generations(dir string, active_gen string) !int {
 		return 0
 	}
 	lock_path := os.join_path(dir, '.gen_gc.lock')
-	lfd := C.open(&char(lock_path.str), C.O_RDWR | C.O_CREAT | disk_open_safe_flags, u32(0o600))
+	lfd := sys.open_mode(lock_path, sys.o_rdwr | sys.o_creat | disk_open_safe_flags, u32(0o600))
 	if lfd < 0 {
-		return error('gc_stale_generations: failed to open lock ${lock_path} (errno=${C.errno})')
+		return error('gc_stale_generations: failed to open lock ${lock_path} (errno=${sys.last_errno()})')
 	}
 	defer {
-		if C.flock(lfd, disk_lock_un) != 0 {
-			eprintln('[disk_tier] WARN: flock unlock failed on ${lock_path} (errno=${C.errno})')
+		if sys.flock(lfd, disk_lock_un) != 0 {
+			eprintln('[disk_tier] WARN: flock unlock failed on ${lock_path} (errno=${sys.last_errno()})')
 		}
-		if C.close(lfd) != 0 {
-			eprintln('[disk_tier] WARN: close failed on ${lock_path} (errno=${C.errno})')
+		if sys.close(lfd) != 0 {
+			eprintln('[disk_tier] WARN: close failed on ${lock_path} (errno=${sys.last_errno()})')
 		}
 	}
-	if C.flock(lfd, disk_lock_ex | disk_lock_nb) != 0 {
-		if C.errno == C.EWOULDBLOCK || C.errno == C.EAGAIN {
+	if sys.flock(lfd, disk_lock_ex | disk_lock_nb) != 0 {
+		flock_err := sys.last_errno()
+		if flock_err == sys.ewouldblock || flock_err == sys.eagain {
 			return 0
 		}
-		return error('gc_stale_generations: flock failed on ${lock_path} (errno=${C.errno})')
+		return error('gc_stale_generations: flock failed on ${lock_path} (errno=${flock_err})')
 	}
 	pinned_gens, _ := collect_live_pinned_generations_and_reap(dir)!
-	dfd := C.open(&char(dir.str), C.O_RDONLY | C.O_DIRECTORY | C.O_NOFOLLOW | C.O_CLOEXEC, u32(0))
+	dfd := sys.open(dir, sys.o_rdonly | sys.o_directory | sys.o_nofollow | sys.o_cloexec)
 	if dfd < 0 {
-		return error('gc_stale_generations: open dir failed ${dir} (errno=${C.errno})')
+		return error('gc_stale_generations: open dir failed ${dir} (errno=${sys.last_errno()})')
 	}
 	defer {
-		if C.close(dfd) != 0 {
-			eprintln('[disk_tier] WARN: close failed on gc dirfd ${dir} (errno=${C.errno})')
+		if sys.close(dfd) != 0 {
+			eprintln('[disk_tier] WARN: close failed on gc dirfd ${dir} (errno=${sys.last_errno()})')
 		}
 	}
 	entries := os.ls(dir) or {
@@ -837,27 +833,29 @@ pub fn gc_stale_generations(dir string, active_gen string) !int {
 		if is_pinned {
 			continue
 		}
-		mut st := C.stat{}
-		if C.fstatat(dfd, &char(name.str), &st, l13_at_symlink_nofollow) != 0 {
-			if C.errno != C.ENOENT {
-				eprintln('[disk_tier] WARN: fstatat failed on ${name} in ${dir} (errno=${C.errno})')
+		st_rc, st := sys.fstatat(dfd, name, sys.at_symlink_nofollow)
+		if st_rc != 0 {
+			st_err := sys.last_errno()
+			if st_err != sys.enoent {
+				eprintln('[disk_tier] WARN: fstatat failed on ${name} in ${dir} (errno=${st_err})')
 			}
 			continue
 		}
-		if (u32(st.st_mode) & l13_s_ifmt) != l13_s_ifreg {
+		if !st.is_reg() {
 			continue
 		}
-		if C.unlinkat(dfd, &char(name.str), 0) != 0 {
-			if C.errno != C.ENOENT {
-				eprintln('[disk_tier] WARN: unlinkat failed on stale gen ${name} in ${dir} (errno=${C.errno})')
+		if sys.unlinkat(dfd, name, 0) != 0 {
+			ul_err := sys.last_errno()
+			if ul_err != sys.enoent {
+				eprintln('[disk_tier] WARN: unlinkat failed on stale gen ${name} in ${dir} (errno=${ul_err})')
 			}
 			continue
 		}
 		removed++
 	}
 	if removed > 0 {
-		if C.fsync(dfd) != 0 {
-			return error('gc_stale_generations: fsync dir failed ${dir} (errno=${C.errno})')
+		if sys.fsync(dfd) != 0 {
+			return error('gc_stale_generations: fsync dir failed ${dir} (errno=${sys.last_errno()})')
 		}
 	}
 	return removed

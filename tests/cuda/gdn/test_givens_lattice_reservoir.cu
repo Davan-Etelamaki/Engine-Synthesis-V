@@ -2,7 +2,7 @@
 // Targets: es_epilogue_nextlayer_nvfp4_quant_f16, es_givens_rot_lop3_int4_dequant_f16,
 //   es_gpu_algo_r_reservoir_sketch_f16, es_raised_cosine_2d_bump_bridge_f32, es_swizzle_atom_nhd_layout_f16.
 // Invariants: ULP, max_err, and rel_l2 bounds vs CPU reference across all 5 kernels.
-#include "es_kernels.h"
+#include "es_kernels/ops.h"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>

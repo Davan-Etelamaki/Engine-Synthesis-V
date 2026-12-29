@@ -1,6 +1,7 @@
 // Scope: GR-Mix decode/prefill, INT8 down-up, HC collapse, and PLE injection verification.
 // Targets: es_gr_mix_{f32,int8_f32,prenorm_f32}, es_gr_apply_down_up_int8*, es_hc_collapse*, es_ple_inject_f32.
 // Invariants: max_abs/rel_l2 vs FP32 ref, NaN poison+canary readback, sabotage divergence, and CUDA-event roofline.
+#include "es_kernels/gr_mix.h"
 #include "test_common.cuh"
 #include <algorithm>
 #include <cmath>
@@ -269,7 +270,7 @@ void run_gr_apply_down_up_int8_case(
     ES_CHECK(es_gr_apply_down_up_int8_f32(
         d_streams_got, d_sub, d_prev_post, d_nw,
         d_down_i8, d_down_sc, d_up_i8, d_up_sc, d_inj_i8, d_inj_sc,
-        eps, d_post_got, d_mix_got, d_dots_got, rows, hidden_dim, hc_mult, lowrank, cap_stream));
+        eps, d_post_got, d_mix_got, d_dots_got, rows, hidden_dim, hc_mult, lowrank, reinterpret_cast<es_stream_t>(cap_stream)));
     CUDA_CHECK(cudaStreamSynchronize(cap_stream));
 
     cudaGraph_t graph = nullptr;
@@ -278,7 +279,7 @@ void run_gr_apply_down_up_int8_case(
     ES_CHECK(es_gr_apply_down_up_int8_f32(
         d_streams_got, d_sub, d_prev_post, d_nw,
         d_down_i8, d_down_sc, d_up_i8, d_up_sc, d_inj_i8, d_inj_sc,
-        eps, d_post_got, d_mix_got, d_dots_got, rows, hidden_dim, hc_mult, lowrank, cap_stream));
+        eps, d_post_got, d_mix_got, d_dots_got, rows, hidden_dim, hc_mult, lowrank, reinterpret_cast<es_stream_t>(cap_stream)));
     CUDA_CHECK(cudaStreamEndCapture(cap_stream, &graph));
     CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
     for (int rep = 0; rep < 4; ++rep) {
@@ -302,7 +303,7 @@ void run_gr_apply_down_up_int8_case(
     es_status_t unwarmed_rc = es_gr_apply_down_up_int8_f32(
         d_streams_got, d_sub, d_prev_post, d_nw,
         d_down_i8, d_down_sc, d_up_i8, d_up_sc, d_inj_i8, d_inj_sc,
-        eps, d_post_got, d_mix_got, d_dots_got, rows, hidden_dim, hc_mult, lowrank, unwarmed_stream);
+        eps, d_post_got, d_mix_got, d_dots_got, rows, hidden_dim, hc_mult, lowrank, reinterpret_cast<es_stream_t>(unwarmed_stream));
     cudaError_t end_err = cudaStreamEndCapture(unwarmed_stream, &unwarmed_graph);
     if (unwarmed_graph != nullptr) CUDA_CHECK(cudaGraphDestroy(unwarmed_graph));
     CUDA_CHECK(cudaStreamDestroy(unwarmed_stream));

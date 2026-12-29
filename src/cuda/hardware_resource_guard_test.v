@@ -6,6 +6,23 @@
 module cuda
 
 import os
+import sys
+
+@[inline]
+fn saturating_sub_u64(a u64, b u64) u64 { return sys.saturating_sub_u64(a, b) }
+@[inline]
+fn saturating_add_u64(a u64, b u64) u64 { return sys.saturating_add_u64(a, b) }
+@[inline]
+fn checked_kib_to_bytes(kib u64) u64 { return sys.checked_kib_to_bytes(kib) }
+@[inline]
+fn checked_mib_to_bytes(mib int) u64 { return sys.checked_mib_to_bytes(mib) }
+fn parse_proc_meminfo(raw string) sys.ProcMemInfo { return sys.parse_proc_meminfo(raw) }
+fn parse_cgroup_v2_path(proc_self_cgroup string) string { return sys.parse_cgroup_v2_path(proc_self_cgroup) }
+fn parse_cgroup_v1_memory_path(proc_self_cgroup string) string { return sys.parse_cgroup_v1_memory_path(proc_self_cgroup) }
+fn read_cgroup_mem_for_root(proc_self_cgroup string, cgroup_root string) sys.CgroupMemReading { return sys.read_cgroup_mem_for_root(proc_self_cgroup, cgroup_root) }
+fn parse_psi_line(raw string) PsiPressure { return sys.parse_psi_line(raw) }
+fn compute_effective_available(mem_avail u64, cg sys.CgroupMemReading, configured_limit u64, rss_bytes u64, pinned_bytes u64) u64 { return sys.compute_effective_available(mem_avail, cg, configured_limit, rss_bytes, pinned_bytes) }
+fn classify_hardware_bottleneck(snap &HardwareResourceSnapshot) HardwareBottleneckKind { return sys.classify_hardware_bottleneck(snap) }
 
 fn test_parse_proc_meminfo_valid_and_fail_closed() {
 	valid := 'MemTotal:       65536000 kB\nMemFree:        12000000 kB\nMemAvailable:   32768000 kB\nSwapTotal:       8192000 kB\nSwapFree:        4096000 kB\n'
@@ -275,27 +292,28 @@ fn test_saturating_and_checked_unit_conversions() {
 }
 
 fn test_process_rss_and_host_gc_unmap() {
-	rss := read_process_rss_bytes()
+	rss := sys.read_process_rss_bytes()
 	assert rss > 0, 'read_process_rss_bytes() must return positive VmRSS on Linux'
 
 	hw := probe_hardware_resources('/')
 	assert hw.process_rss_bytes > 0, 'HardwareResourceSnapshot.process_rss_bytes must be populated'
 
-	configure_host_gc_hygiene()
+	sys.configure_host_gc_hygiene()
 	mut g := g_host_ram_guard
 	g.mu.lock()
 	configured_first := g.gc_hygiene_configured
 	g.mu.unlock()
 	assert configured_first, 'configure_host_gc_hygiene() must set gc_hygiene_configured'
 	// Idempotent second call must also succeed cleanly and preserve state.
-	configure_host_gc_hygiene()
+	sys.configure_host_gc_hygiene()
 	g.mu.lock()
 	configured_second := g.gc_hygiene_configured
 	g.mu.unlock()
 	assert configured_second
 
-	rss_after := trigger_host_gc_unmap()
+	rss_after := sys.trigger_host_gc_unmap()
 	assert rss_after > 0, 'trigger_host_gc_unmap() must execute cleanly and report live RSS'
+	assert event_query(unsafe { nil }) == 0
 
 	// Regression check: repeated 4 MiB allocations interspersed with GC unmap
 	// must not trigger Boehm GC_alloc_large retry exhaustion.
@@ -304,7 +322,7 @@ fn test_process_rss_and_host_gc_unmap() {
 		chunk[0] = f32(i + 1)
 		chunk[chunk.len - 1] = f32(i + 2)
 		assert chunk[0] == f32(i + 1) && chunk[chunk.len - 1] == f32(i + 2)
-		rss_iter := trigger_host_gc_unmap()
+		rss_iter := sys.trigger_host_gc_unmap()
 		assert rss_iter > 0, 'trigger_host_gc_unmap() iteration ${i} must report live RSS'
 	}
 

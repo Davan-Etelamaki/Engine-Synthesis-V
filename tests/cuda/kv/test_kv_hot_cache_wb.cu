@@ -6,7 +6,7 @@
 //   pinned blocks admit directly into [0, pin_blocks), concurrent admission produces
 //   exactly 1 matching way per block, promote_bm never set on queue overflow,
 //   writeback DMA clears dirty bit post __threadfence_system(), OOB canary preserved.
-#include "kv/kv_hot_cache_internal.cuh"
+#include "kv/index_photon/kv_hot_cache_internal.cuh"
 #include "test_common.cuh"
 #include <cstdint>
 #include <cstdio>

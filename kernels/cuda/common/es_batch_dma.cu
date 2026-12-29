@@ -10,7 +10,7 @@ extern "C" int es_memcpy_batch_async(
     const uint64_t* sizes,
     int count,
     int kind,
-    void* stream)
+    es_stream_t stream)
 {
     if (count < 0) {
         return ES_ERR_INVALID_ARG;

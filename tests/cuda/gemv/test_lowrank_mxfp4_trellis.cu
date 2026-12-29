@@ -3,6 +3,8 @@
 //   es_mxfp4_fp8_int8_dequant_f16, es_sm120_multiwarp_mxmma_f16, es_swap_ab_masked_moe_gemm_f16,
 //   es_exl3_dual_dp4a_mul1_gemv_f16, es_exl3_coop_decode_moe_f16.
 // Invariants: ULP and max_err bounds vs reference with NaN safety checks.
+#include "es_kernels/gemv.h"
+#include "es_kernels/moe.h"
 #include "test_common.cuh"
 #include <cuda_fp8.h>
 

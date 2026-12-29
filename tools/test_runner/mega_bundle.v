@@ -29,65 +29,56 @@ fn mega_tier_for_pkg(mode string, pkg string) string {
 		return pkg
 	}
 	if mode == 'gpu' {
-		return match pkg {
-			'src/cuda', 'src/loader', 'src/config' { 'gpu_leaf' }
-			'src/model', 'src/diffusion', 'src/multimodal' { 'gpu_modeldiff' }
-			else { 'gpu_leaf' }
+		if pkg == 'src/cuda' || pkg == 'src/loader' || pkg.starts_with('src/loader/')
+			|| pkg == 'src/config' {
+			return 'gpu_leaf'
 		}
+		if pkg == 'src/model' || pkg.starts_with('src/model/')
+			|| pkg == 'src/diffusion' || pkg.starts_with('src/diffusion/')
+			|| pkg == 'src/multimodal' || pkg == 'src/integration'
+			|| pkg == 'src/integration/truth' {
+			return 'gpu_modeldiff'
+		}
+		return 'gpu_leaf'
 	}
-	return match pkg {
-		'src' { 'root' }
-		'src/server', 'src/substrate', 'src/truth' { 'server' }
-		'src/model', 'src/kv', 'src/scheduler', 'src/planner' { 'model' }
-		'src/diffusion', 'src/multimodal' { 'diff' }
-		'src/loader', 'src/storage', 'src/weight_reader', 'src/config' { 'leaf_io' }
-		'src/tokenizer', 'src/cognition', 'src/draft', 'src/audio' { 'leaf_tok' }
-		else { 'leaf_ops' }
+	if pkg == 'src' {
+		return 'root'
 	}
+	if pkg == 'src/integration' {
+		return 'integration'
+	}
+	if pkg == 'src/server' || pkg.starts_with('src/server/')
+		|| pkg == 'src/integration/truth' {
+		return 'server'
+	}
+	if pkg == 'src/model' || pkg.starts_with('src/model/') || pkg == 'src/kv'
+		|| pkg.starts_with('src/kv/') || pkg == 'src/scheduler'
+		|| pkg.starts_with('src/scheduler/') || pkg == 'src/planner' {
+		return 'model'
+	}
+	if pkg == 'src/diffusion' || pkg.starts_with('src/diffusion/') || pkg == 'src/multimodal' {
+		return 'diff'
+	}
+	if pkg == 'src/loader' || pkg.starts_with('src/loader/') || pkg == 'src/storage'
+		|| pkg == 'src/weight_reader' || pkg == 'src/config' || pkg == 'src/sys' {
+		return 'leaf_io'
+	}
+	if pkg == 'src/tokenizer' || pkg == 'src/cognition' || pkg.starts_with('src/cognition/')
+		|| pkg == 'src/draft' || pkg.starts_with('src/draft/') || pkg == 'src/audio' {
+		return 'leaf_tok'
+	}
+	return 'leaf_ops'
 }
 
 fn pack_unit_shards(units_in []GpuBundleUnit, target_shards int) [][]GpuBundleUnit {
-	mut units := units_in.clone()
+	units := units_in.clone()
 	if units.len <= 1 {
 		return if units.len == 0 { [][]GpuBundleUnit{} } else { [units] }
 	}
 	mut deg := []int{len: units.len}
 	for i := 0; i < units.len; i++ {
 		for j := i + 1; j < units.len; j++ {
-			mut c := false
-			for sym in units[i].symbols {
-				if sym in units[j].symbols {
-					c = true
-					break
-				}
-			}
-			if !c {
-				for alias, path in units[i].import_path_by_alias {
-					if existing := units[j].import_path_by_alias[alias] {
-						if existing != path {
-							c = true
-							break
-						}
-					}
-				}
-			}
-			if !c {
-				for imp in units[i].import_syms {
-					if imp in units[j].local_decls {
-						c = true
-						break
-					}
-				}
-			}
-			if !c {
-				for imp in units[j].import_syms {
-					if imp in units[i].local_decls {
-						c = true
-						break
-					}
-				}
-			}
-			if c {
+			if gpu_units_conflict(&units[i], &units[j]) {
 				deg[i]++
 				deg[j]++
 			}
@@ -97,10 +88,8 @@ fn pack_unit_shards(units_in []GpuBundleUnit, target_shards int) [][]GpuBundleUn
 	order.sort_with_compare(fn [units, deg] (a &int, b &int) int {
 		ai := *a
 		bi := *b
-		ac := deg[ai] > 0
-		bc := deg[bi] > 0
-		if ac != bc {
-			return if ac { -1 } else { 1 }
+		if deg[ai] != deg[bi] {
+			return if deg[ai] > deg[bi] { -1 } else { 1 }
 		}
 		if units[ai].est_ms != units[bi].est_ms {
 			return if units[ai].est_ms > units[bi].est_ms { -1 } else { 1 }
@@ -214,18 +203,199 @@ fn finalize_mega_layer(mode string, tier string, layer int, excl bool, shards []
 	}
 }
 
-fn has_option_test_prop(repo string, rel string) bool {
-	content := os.read_file(os.join_path(repo, rel)) or { return false }
-	for line in content.split_into_lines() {
-		trimmed := line.trim_space()
-		if trimmed.starts_with('//') || trimmed.starts_with('/*') {
-			continue
+fn find_matching_rparen(s string, open_idx int) int {
+	mut depth := 0
+	for i := open_idx; i < s.len; i++ {
+		if s[i] == `(` {
+			depth++
+		} else if s[i] == `)` {
+			depth--
+			if depth == 0 {
+				return i
+			}
 		}
-		if trimmed.contains(')?') {
-			return true
+	}
+	return -1
+}
+
+// has_option_test_prop_src returns true only when a top-level fn test_*
+// declaration returns an Option (?) or contains unquoted, uncommented )?
+// option propagation inside its own body (so upgrade_test_fns_to_result
+// cannot safely rewrite it to return Result !).
+fn has_option_test_prop_src(content string) bool {
+	mut depth := 0
+	mut bc := 0
+	mut quote := u8(0)
+	mut raw_quote := false
+	mut interp_quotes := []u8{}
+	mut interp_raw := []bool{}
+	mut interp_depths := []int{}
+	mut in_test_fn := false
+	mut seen_test_body := false
+	mut last_code_ch := u8(0)
+	for line in content.split_into_lines() {
+		mut start_col := 0
+		if depth == 0 && bc == 0 && quote == 0 && interp_depths.len == 0 {
+			trimmed := line.trim_space()
+			if trimmed.starts_with('fn ') || trimmed.starts_with('pub fn ') {
+				mut pos := if trimmed.starts_with('pub fn ') { 7 } else { 3 }
+				pos = skip_ws(trimmed, pos)
+				if pos < trimmed.len && trimmed[pos] != `(` {
+					fname := read_ident(trimmed, pos)
+					if fname.starts_with('test_') {
+						p := skip_ws(trimmed, pos + fname.len)
+						if p < trimmed.len && trimmed[p] == `(` {
+							rp := find_matching_rparen(trimmed, p)
+							if rp > p {
+								mut after := trimmed[rp + 1..].trim_space()
+								for after.starts_with('/*') {
+									mut abc := 1
+									mut ai := 2
+									for ai < after.len && abc > 0 {
+										if after[ai] == `/` && ai + 1 < after.len
+											&& after[ai + 1] == `*` {
+											abc++
+											ai += 2
+											continue
+										}
+										if after[ai] == `*` && ai + 1 < after.len
+											&& after[ai + 1] == `/` {
+											abc--
+											ai += 2
+											continue
+										}
+										ai++
+									}
+									if abc > 0 {
+										break
+									}
+									after = after[ai..].trim_space()
+								}
+								if after.starts_with('?') {
+									return true
+								}
+								in_test_fn = true
+								seen_test_body = false
+								last_code_ch = 0
+								if open_idx := line.index_after('(', (line.index(fname) or { 0 }) + fname.len) {
+									orig_rp := find_matching_rparen(line, open_idx)
+									if orig_rp > open_idx {
+										start_col = orig_rp + 1
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		n := line.len
+		mut i := start_col
+		for i < n {
+			c := line[i]
+			if quote != 0 {
+				if !raw_quote && c == `\\` && i + 1 < n {
+					i += 2
+					continue
+				}
+				if !raw_quote && quote != `\`` && c == `$` && i + 1 < n && line[i + 1] == `{` {
+					interp_quotes << quote
+					interp_raw << raw_quote
+					interp_depths << 0
+					quote = 0
+					raw_quote = false
+					last_code_ch = 0
+					i += 2
+					continue
+				}
+				if c == quote {
+					quote = 0
+					raw_quote = false
+				}
+				i++
+				continue
+			}
+			if bc > 0 {
+				if c == `/` && i + 1 < n && line[i + 1] == `*` {
+					bc++
+					i += 2
+					continue
+				}
+				if c == `*` && i + 1 < n && line[i + 1] == `/` {
+					bc--
+					i += 2
+					continue
+				}
+				i++
+				continue
+			}
+			if c == `/` && i + 1 < n && line[i + 1] == `/` {
+				break
+			}
+			if c == `/` && i + 1 < n && line[i + 1] == `*` {
+				bc++
+				i += 2
+				continue
+			}
+			if c == `'` || c == `"` || c == `\`` {
+				raw_quote = (c == `'` || c == `"`) && i > 0 && line[i - 1] == `r`
+					&& (i == 1 || !is_ident_char(line[i - 2]))
+				quote = c
+				last_code_ch = 0
+				i++
+				continue
+			}
+			if c == `{` {
+				if interp_depths.len > 0 {
+					interp_depths[interp_depths.len - 1]++
+				} else {
+					depth++
+					if in_test_fn {
+						seen_test_body = true
+					}
+				}
+				last_code_ch = c
+				i++
+				continue
+			}
+			if c == `}` {
+				if interp_depths.len > 0 {
+					top := interp_depths.len - 1
+					if interp_depths[top] == 0 {
+						quote = interp_quotes.pop()
+						raw_quote = interp_raw.pop()
+						_ = interp_depths.pop()
+						last_code_ch = 0
+						i++
+						continue
+					}
+					interp_depths[top]--
+				} else if depth > 0 {
+					depth--
+					if in_test_fn && seen_test_body && depth == 0 {
+						in_test_fn = false
+						seen_test_body = false
+					}
+				}
+				last_code_ch = c
+				i++
+				continue
+			}
+			if in_test_fn && c == `?` && last_code_ch == `)` {
+				return true
+			}
+			if c != ` ` && c != `\t` && c != `\r` {
+				last_code_ch = c
+			}
+			i++
 		}
 	}
 	return false
+}
+
+fn has_option_test_prop(repo string, rel string) bool {
+	content := os.read_file(os.join_path(repo, rel)) or { return false }
+	return has_option_test_prop_src(content)
 }
 
 fn is_transient_bundle_file(rel string) bool {
@@ -308,11 +478,11 @@ fn plan_mega_bundles(repo string, test_files []string, mode string, excl_map map
 
 		mut layers := [][]GpuBundleSpec{}
 		if mode == 'cpu' && tier == 'server' {
-			// Pack src/server into 2 shards first, then attach src/substrate and src/truth.
+			// Pack src/server (and src/server/*) into 1 shard first, then attach src/integration/truth.
 			mut ordered := []string{}
 			mut rest := []string{}
 			for pk in pkeys {
-				if pk.starts_with('src/server|') {
+				if pk.starts_with('src/server|') || pk.starts_with('src/server/') {
 					ordered << pk
 				} else {
 					rest << pk
@@ -341,9 +511,7 @@ fn plan_mega_bundles(repo string, test_files []string, mode string, excl_map map
 				pp := pk.split('|')
 				pkg := pp[0]
 				mod_name := pp[1]
-				tshards := if mode == 'ccov' && pkg == 'src/server' && units.len >= 3 {
-					2
-				} else if mode == 'gpu' && !excl && tier == 'gpu_leaf' && units.len >= 6 {
+				tshards := if mode == 'gpu' && !excl && tier == 'gpu_leaf' && units.len >= 6 {
 					6
 				} else if mode == 'gpu' && !excl && tier == 'gpu_modeldiff' && units.len >= 6 {
 					2
@@ -844,6 +1012,42 @@ fn create_mega_symlink_farm(repo string, farm_dir string) ! {
 	}
 }
 
+fn build_mega_entry_source(mega_shards []GpuBundleSpec) (string, bool) {
+	mut has_main_pkg := false
+	mut entry_imports := []string{}
+	mut entry_calls := []string{}
+	for ps in mega_shards {
+		if ps.pkg == 'src' {
+			has_main_pkg = true
+			entry_calls << 'es_mega_run_main()'
+		} else {
+			imp_path := mega_import_path(ps.pkg)
+			imp_alias := mega_mod_ident(ps.pkg)
+			imp_line := 'import ${imp_path} as ${imp_alias}'
+			if imp_line !in entry_imports {
+				entry_imports << imp_line
+			}
+			entry_calls << '${imp_alias}.es_mega_run_${imp_alias}()'
+		}
+	}
+	mut entry_sb := strings.new_builder(1024)
+	entry_sb.write_string('// Auto-generated mega-bundle test entrypoint.\n')
+	entry_sb.write_string('module main\n\n')
+	for imp in entry_imports {
+		entry_sb.write_string(imp)
+		entry_sb.write_u8(`\n`)
+	}
+	if entry_imports.len > 0 {
+		entry_sb.write_u8(`\n`)
+	}
+	entry_sb.write_string('fn test_es_mega_run() {\n')
+	for call in entry_calls {
+		entry_sb.write_string('\t${call}\n')
+	}
+	entry_sb.write_string('}\n')
+	return entry_sb.str(), has_main_pkg
+}
+
 fn (mut st RunnerState) compile_mega_test(job TestJob, worker_id int) (bool, i64, string) {
 	sw := time.new_stopwatch()
 	slug := job.tfile.replace('/', '__').replace(':', '_').replace('(', '_').replace(')', '')
@@ -860,14 +1064,8 @@ fn (mut st RunnerState) compile_mega_test(job TestJob, worker_id int) (bool, i64
 		return false, sw.elapsed().milliseconds(), 'mega symlink farm failed: ${err}'
 	}
 
-	mut has_main_pkg := false
-	mut entry_imports := []string{}
-	mut entry_calls := []string{}
 	for ps in job.mega_shards {
 		is_main := ps.pkg == 'src'
-		if is_main {
-			has_main_pkg = true
-		}
 		src_text := assemble_mega_pkg_source(st.cfg.repo, ps, is_main) or {
 			return false, sw.elapsed().milliseconds(), 'mega assemble failed (${ps.label}): ${err}'
 		}
@@ -880,16 +1078,6 @@ fn (mut st RunnerState) compile_mega_test(job TestJob, worker_id int) (bool, i64
 		os.write_file(mod_file, src_text) or {
 			return false, sw.elapsed().milliseconds(), 'write mega module failed: ${err}'
 		}
-		if is_main {
-			entry_calls << 'es_mega_run_main()'
-		} else {
-			imp_path := mega_import_path(ps.pkg)
-			imp_line := 'import ${imp_path}'
-			if imp_line !in entry_imports {
-				entry_imports << imp_line
-			}
-			entry_calls << '${ps.mod_name}.es_mega_run_${mega_mod_ident(ps.pkg)}()'
-		}
 	}
 	if st.cfg.mode == 'ccov' {
 		ccov_targets := load_ccov_target_map(st.cfg.cov_target_map) or {
@@ -900,21 +1088,7 @@ fn (mut st RunnerState) compile_mega_test(job TestJob, worker_id int) (bool, i64
 		}
 	}
 
-	mut entry_sb := strings.new_builder(1024)
-	entry_sb.write_string('// Auto-generated mega-bundle test entrypoint.\n')
-	entry_sb.write_string('module main\n\n')
-	for imp in entry_imports {
-		entry_sb.write_string(imp)
-		entry_sb.write_u8(`\n`)
-	}
-	if entry_imports.len > 0 {
-		entry_sb.write_u8(`\n`)
-	}
-	entry_sb.write_string('fn test_es_mega_run() {\n')
-	for call in entry_calls {
-		entry_sb.write_string('\t${call}\n')
-	}
-	entry_sb.write_string('}\n')
+	entry_src, has_main_pkg := build_mega_entry_source(job.mega_shards)
 
 	entry_abs := if has_main_pkg {
 		os.join_path(farm, 'src', '_es_mega_entry_test.v')
@@ -925,7 +1099,7 @@ fn (mut st RunnerState) compile_mega_test(job TestJob, worker_id int) (bool, i64
 		}
 		os.join_path(entry_dir, '_es_mega_entry_test.v')
 	}
-	os.write_file(entry_abs, entry_sb.str()) or {
+	os.write_file(entry_abs, entry_src) or {
 		return false, sw.elapsed().milliseconds(), 'write mega entry failed: ${err}'
 	}
 
@@ -981,7 +1155,7 @@ fn (mut st RunnerState) compile_mega_test(job TestJob, worker_id int) (bool, i64
 			args << '-L${st.cfg.local_cuda_dir} -Wl,-rpath,${st.cfg.local_cuda_dir}'
 		}
 		args << '-path'
-		args << '${farm}/src:@vlib:@vmodules'
+		args << '${farm}/src:${st.cfg.repo}/tools:@vlib:@vmodules'
 		args << '-o'
 		args << tmp_bin
 		args << entry_abs

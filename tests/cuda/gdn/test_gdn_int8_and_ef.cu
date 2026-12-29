@@ -1,6 +1,7 @@
 // Scope: GDN INT8 state quantization/step and INT8 error-feedback (EF) pack/unpack/decode suite.
 // Targets: es_gdn_state_{quant,dequant}_i8, es_gdn_step_v2_int8state, es_gdn_v2_{pack,unpack}_int8_ef*, es_gdn_v2_decode_int8_ef_f16.
 // Invariants: max_abs/rel_l2 vs FP32 ref, NaN poison+canary readback, sabotage divergence, and CUDA-event roofline.
+#include "es_kernels/gdn.h"
 #include "test_common.cuh"
 #include <algorithm>
 #include <cmath>

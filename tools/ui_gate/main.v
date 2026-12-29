@@ -15,27 +15,57 @@ fn run_node(args []string) (int, string) {
 	return p.code, out
 }
 
+fn collect_files_by_ext(dir string, ext string) []string {
+	mut out := []string{}
+	if !os.is_dir(dir) || os.is_link(dir) {
+		return out
+	}
+	mut entries := os.ls(dir) or { return out }
+	entries.sort()
+	for name in entries {
+		full := os.join_path(dir, name)
+		if os.is_link(full) {
+			continue
+		}
+		if os.is_dir(full) {
+			out << collect_files_by_ext(full, ext)
+		} else if os.is_file(full) && name.ends_with(ext) {
+			out << full
+		}
+	}
+	return out
+}
+
 fn run_gate(repo string) int {
 	js_file := os.join_path(repo, 'web', 'admin.js')
+	js_dir := os.join_path(repo, 'web', 'admin', 'js')
 	html_file := os.join_path(repo, 'web', 'admin.html')
+	partials_dir := os.join_path(repo, 'web', 'admin', 'partials')
 	node_bin := os.find_abs_path_of_executable('node') or {
 		eprintln('FAIL [admin_ui_runtime_gate]: node binary not found in PATH')
 		return 1
 	}
-	if !os.is_file(js_file) {
-		eprintln('FAIL [admin_ui_runtime_gate]: missing ${js_file}')
+	mut js_files := []string{}
+	if os.is_file(js_file) {
+		js_files << js_file
+	}
+	js_files << collect_files_by_ext(js_dir, '.js')
+	if js_files.len == 0 {
+		eprintln('FAIL [admin_ui_runtime_gate]: missing ${js_file} and no files under ${js_dir}')
 		return 1
 	}
-	js_src := os.read_file(js_file) or {
-		eprintln('FAIL [admin_ui_runtime_gate]: cannot read ${js_file}: ${err}')
-		return 1
-	}
-	js_spoof := scan_spoof_unicode(js_src, js_file)
-	if js_spoof.len > 0 {
-		for sf in js_spoof {
-			eprintln('FAIL [admin_ui_runtime_gate]: spoof unicode U+${sf.rune:04X} (${sf.kind}) in ${sf.label}:${sf.line}:${sf.col}')
+	for jf in js_files {
+		js_src := os.read_file(jf) or {
+			eprintln('FAIL [admin_ui_runtime_gate]: cannot read ${jf}: ${err}')
+			return 1
 		}
-		return 1
+		js_spoof := scan_spoof_unicode(js_src, jf)
+		if js_spoof.len > 0 {
+			for sf in js_spoof {
+				eprintln('FAIL [admin_ui_runtime_gate]: spoof unicode U+${sf.rune:04X} (${sf.kind}) in ${sf.label}:${sf.line}:${sf.col}')
+			}
+			return 1
+		}
 	}
 	mut html_arg := ''
 	mut wcag_count := 0
@@ -52,6 +82,19 @@ fn run_gate(repo string) int {
 			}
 			return 1
 		}
+		for pf in collect_files_by_ext(partials_dir, '.html') {
+			p_src := os.read_file(pf) or {
+				eprintln('FAIL [admin_ui_runtime_gate]: cannot read ${pf}: ${err}')
+				return 1
+			}
+			p_spoof := scan_spoof_unicode(p_src, pf)
+			if p_spoof.len > 0 {
+				for sf in p_spoof {
+					eprintln('FAIL [admin_ui_runtime_gate]: spoof unicode U+${sf.rune:04X} (${sf.kind}) in ${sf.label}:${sf.line}:${sf.col}')
+				}
+				return 1
+			}
+		}
 		wcag_findings := audit_wcag_html(html_src)
 		if wcag_findings.len > 0 {
 			for wf in wcag_findings {
@@ -61,13 +104,15 @@ fn run_gate(repo string) int {
 		}
 		wcag_count = 1
 	}
-	rc_chk, out_chk := run_node([node_bin, '--check', js_file])
-	if rc_chk != 0 {
-		eprintln('FAIL [admin_ui_runtime_gate]: node --check failed on ${js_file}')
-		if out_chk.len > 0 {
-			eprintln(out_chk.trim_right('\n'))
+	for jf in js_files {
+		rc_chk, out_chk := run_node([node_bin, '--check', jf])
+		if rc_chk != 0 {
+			eprintln('FAIL [admin_ui_runtime_gate]: node --check failed on ${jf}')
+			if out_chk.len > 0 {
+				eprintln(out_chk.trim_right('\n'))
+			}
+			return 1
 		}
-		return 1
 	}
 	rc_vm, out_vm := run_node([node_bin, '-e', vm_harness_js, js_file, html_arg])
 	if out_vm.len > 0 {
@@ -77,7 +122,7 @@ fn run_gate(repo string) int {
 		return rc_vm
 	}
 	if wcag_count > 0 {
-		println('PASS [admin_ui_wcag_spoof]: WCAG 2.2 static checks + bidi/zero-width spoof scan GREEN (${html_file}, ${js_file})')
+		println('PASS [admin_ui_wcag_spoof]: WCAG 2.2 static checks + bidi/zero-width spoof scan GREEN (${html_file}, ${js_files.len} JS file(s))')
 	}
 	return 0
 }

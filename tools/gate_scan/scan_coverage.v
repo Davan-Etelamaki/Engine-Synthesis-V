@@ -1,5 +1,6 @@
 module main
 
+import corpus
 import os
 
 struct VPubFnEntry {
@@ -46,7 +47,7 @@ fn extract_v_pub_fns_from_buf(rel string, data []u8, mut out []VPubFnEntry) {
 				}
 			}
 			id_start := p
-			for p < line_end && is_ident_char(data[p]) {
+			for p < line_end && corpus.is_ident_char(data[p]) {
 				p++
 			}
 			if p > id_start && p < line_end && data[p] == `(` {
@@ -63,23 +64,22 @@ fn extract_v_pub_fns_from_buf(rel string, data []u8, mut out []VPubFnEntry) {
 }
 
 fn extract_cuda_exports_from_headers(header_file string) []string {
-	mut header_files := [header_file]
+	mut header_files := []string{}
+	if os.is_file(header_file) {
+		header_files << header_file
+	}
 	split_dir := os.dir(header_file) + '/es_kernels'
 	if os.is_dir(split_dir) {
-		entries := os.ls(split_dir) or { []string{} }
-		for e in entries {
-			if e.ends_with('.h') {
-				full := '${split_dir}/${e}'
-				if os.is_file(full) {
-					header_files << full
-				}
+		for full in corpus.walk_corpus(split_dir, corpus.default_skip_dirs()) {
+			if full.ends_with('.h') && os.is_file(full) {
+				header_files << full
 			}
 		}
 	}
 	mut seen := map[string]bool{}
 	mut exports := []string{}
 	for hf in header_files {
-		mut mf := open_mapped_file(hf) or { continue }
+		mut mf := corpus.open_mapped_file(hf) or { continue }
 		data := mf.bytes()
 		stripped := strip_to_code_bytes(data, .lang_c)
 		mf.close()
@@ -113,10 +113,10 @@ fn extract_es_calls_in_slice(buf []u8, mut seen map[string]bool, mut out []strin
 	mut i := 0
 	for i < n {
 		if i + 3 < n && buf[i] == `e` && buf[i + 1] == `s` && buf[i + 2] == `_`
-			&& (i == 0 || !is_ident_char(buf[i - 1])) {
+			&& (i == 0 || !corpus.is_ident_char(buf[i - 1])) {
 			start := i
 			i += 3
-			for i < n && is_ident_char(buf[i]) {
+			for i < n && corpus.is_ident_char(buf[i]) {
 				i++
 			}
 			mut q := i
@@ -144,7 +144,7 @@ fn has_cu_assert_pattern(code []u8) bool {
 		if is_ident_start(code[i]) {
 			start := i
 			i++
-			for i < n && is_ident_char(code[i]) {
+			for i < n && corpus.is_ident_char(code[i]) {
 				i++
 			}
 			tok := unsafe { tos(&code[start], i - start) }
@@ -188,16 +188,21 @@ fn run_symbol_coverage(repo_root string, report_only bool) int {
 	clean_root := repo_root.trim_right('/')
 	src_dir := '${clean_root}/src'
 	header_file := '${clean_root}/kernels/include/es_kernels.h'
+	header_dir := '${clean_root}/kernels/include/es_kernels'
 	cuda_tests_dir := '${clean_root}/tests/cuda'
 
-	for req in [src_dir, header_file, cuda_tests_dir] {
+	for req in [src_dir, cuda_tests_dir] {
 		if !os.exists(req) {
 			eprintln('FATAL: required path missing: ${req}')
 			return 2
 		}
 	}
+	if !os.is_file(header_file) && !os.is_dir(header_dir) {
+		eprintln('FATAL: required header path missing: ${header_dir} (or ${header_file})')
+		return 2
+	}
 
-	all_src_files := walk_corpus(src_dir, default_skip_dirs())
+	all_src_files := corpus.walk_corpus(src_dir, corpus.default_skip_dirs())
 	mut v_src_files := []string{cap: 512}
 	mut v_test_files := []string{cap: 512}
 	for f in all_src_files {
@@ -214,11 +219,11 @@ fn run_symbol_coverage(repo_root string, report_only bool) int {
 	}
 
 	src_prefix := src_dir + '/'
-	pub_chunks := parallel_map[[]VPubFnEntry](v_src_files, fn [src_prefix] (chunk []string) []VPubFnEntry {
+	pub_chunks := corpus.parallel_map[[]VPubFnEntry](v_src_files, fn [src_prefix] (chunk []string) []VPubFnEntry {
 		mut out := []VPubFnEntry{}
 		for f in chunk {
 			rel := if f.starts_with(src_prefix) { f[src_prefix.len..] } else { f }
-			mut mf := open_mapped_file(f) or { continue }
+			mut mf := corpus.open_mapped_file(f) or { continue }
 			extract_v_pub_fns_from_buf(rel, mf.bytes(), mut out)
 			mf.close()
 		}
@@ -242,10 +247,10 @@ fn run_symbol_coverage(repo_root string, report_only bool) int {
 	}
 
 	// Parallel inverted identifier index over all *_test.v files
-	ident_maps := parallel_map[map[string]bool](v_test_files, fn (chunk []string) map[string]bool {
+	ident_maps := corpus.parallel_map[map[string]bool](v_test_files, fn (chunk []string) map[string]bool {
 		mut local_seen := map[string]bool{}
 		for f in chunk {
-			mut mf := open_mapped_file(f) or { continue }
+			mut mf := corpus.open_mapped_file(f) or { continue }
 			data := mf.bytes()
 			if data.len > 0 {
 				stripped := strip_to_code_bytes(data, .lang_v)
@@ -297,11 +302,11 @@ fn run_symbol_coverage(repo_root string, report_only bool) int {
 	// Check 2: CUDA Kernel Test Depth
 	cuda_exports := extract_cuda_exports_from_headers(header_file)
 	if cuda_exports.len == 0 {
-		eprintln('FATAL: extracted 0 es_* exports from ${header_file}')
+		eprintln('FATAL: extracted 0 es_* exports from ${header_dir} (and optional ${header_file})')
 		return 2
 	}
 
-	all_cuda_files := walk_corpus(cuda_tests_dir, default_skip_dirs())
+	all_cuda_files := corpus.walk_corpus(cuda_tests_dir, corpus.default_skip_dirs())
 	mut cuda_test_files := []string{cap: 256}
 	for f in all_cuda_files {
 		base := os.base(f)
@@ -310,11 +315,11 @@ fn run_symbol_coverage(repo_root string, report_only bool) int {
 		}
 	}
 
-	cu_outs := parallel_map[CuTestWorkerOut](cuda_test_files, fn (chunk []string) CuTestWorkerOut {
+	cu_outs := corpus.parallel_map[CuTestWorkerOut](cuda_test_files, fn (chunk []string) CuTestWorkerOut {
 		mut out := CuTestWorkerOut{}
 		mut local_es := map[string]bool{}
 		for f in chunk {
-			mut mf := open_mapped_file(f) or { continue }
+			mut mf := corpus.open_mapped_file(f) or { continue }
 			data := mf.bytes()
 			stripped := strip_to_code_bytes(data, .lang_c)
 			mf.close()

@@ -1,5 +1,5 @@
 // Scope: RuntimeConfig performance-knob wiring: hot bool/enum reflection, CUDA atomic sync, prefill profiles, buckets.
-// Targets: knob_descriptors hot bool/enum arms, sync_cuda_atomics, effective_sealkv_max_splits, apply_prefill_profile,
+// Targets: knob_descriptors hot bool/enum arms, cuda.sync_atomic_knobs, effective_sealkv_max_splits, apply_prefill_profile,
 //          parse_buckets, validate_startup_kv_codec, effective_vram_reserve_gib, constructor normalization.
 // Invariants: Every hot bool/enum descriptor is live-applicable and reflected in snapshot; failed updates are atomic
 //             (no epoch/config/CUDA-atomic mutation); KV policy knobs expose safe defaults, hot-apply, and reject invalid values.

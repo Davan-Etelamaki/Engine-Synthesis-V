@@ -1,0 +1,8 @@
+# baseline_id: ESV-EDGE-DENYLIST-2026-12-28
+# commit_sha: 0c555c18f4af1b6fbc9a88b8a26b94b3e9561abfd51499e0c8a41e94be97b9b7
+# tool_version: es-solution-graph-dag-v2
+# rule_set_version: 1.0.0
+# scanned_count: 0
+# entries_sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+# source_ref: DEBT-EDGE-001..039 closed (0 remaining legacy edges; src/substrate retired)
+# schema: src_pkg<TAB>dst_pkg<TAB>reason<TAB>owner<TAB>target_phase<TAB>target_date<TAB>commit_sha

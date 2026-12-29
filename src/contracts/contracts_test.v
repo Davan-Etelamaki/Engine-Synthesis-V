@@ -175,3 +175,64 @@ fn test_nemochonk_contracts() {
 	assert nc_gdp_conv_s_bound(4) == 3
 	assert nc_gdp_conv_s_bound(64) == 63
 }
+
+fn test_cidr_dto_and_eagle3_feature_mix_contracts() {
+	// Empty and delimiter-only CSV inputs produce zero rules.
+	empty := parse_cidr_list_dto('') or { panic('expected empty list: ${err}') }
+	assert empty.len == 0
+	blank := parse_cidr_list_dto('  ,  ') or { panic('expected empty list: ${err}') }
+	assert blank.len == 0
+
+	// IPv4 / IPv6 / mapped-IPv6 / bracketed / zone / bare / /0 CIDR parsing and host-bit masking.
+	rules := parse_cidr_list_dto('10.1.2.3/8,192.0.2.5/0,127.0.0.1,2001:db8:abcd::1/35,::ffff:192.0.2.1/128,[::1]/128,fe80::1%eth0') or {
+		panic('expected valid CIDR list: ${err}')
+	}
+	assert rules.len == 7
+	assert !rules[0].is_v6 && rules[0].prefix == 8
+	assert rules[0].mask == u32(0xff000000) && rules[0].network == u32(0x0a000000)
+	assert !rules[1].is_v6 && rules[1].prefix == 0
+	assert rules[1].mask == u32(0) && rules[1].network == u32(0)
+	assert !rules[2].is_v6 && rules[2].prefix == 32
+	assert rules[2].mask == u32(0xffffffff) && rules[2].network == u32(0x7f000001)
+	assert rules[3].is_v6 && rules[3].prefix == 35
+	assert rules[3].v6_bytes == [u8(0x20), 0x01, 0x0d, 0xb8, 0xa0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		0, 0]!
+	assert rules[4].is_v6 && rules[4].prefix == 128
+	assert rules[4].v6_bytes == [u8(0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xc0, 0x00,
+		0x02, 0x01]!
+	assert rules[5].is_v6 && rules[5].prefix == 128
+	assert rules[5].v6_bytes == [u8(0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]!
+	assert rules[6].is_v6 && rules[6].prefix == 128
+	assert rules[6].v6_bytes == [u8(0xfe), 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]!
+
+	validate_cidr_list_csv('127.0.0.1/32, ::1/128') or { panic('expected valid CSV: ${err}') }
+	for bad in ['not-a-cidr/99', '256.0.0.1/24', '2001:::1/64', '10.0.0.1/33', '10.0.0.1/abc',
+		'1:2:3::4:5:6:7:8'] {
+		mut rejected := false
+		validate_cidr_list_csv(bad) or { rejected = true }
+		assert rejected, 'expected invalid CIDR rejection for ${bad}'
+	}
+
+	// Eagle3FeatureMix layer-ID preservation, exact weighted fusion, and min-length truncation.
+	mix := new_eagle3_feature_mix(2, 12, 24)
+	assert mix.low_layer == 2 && mix.mid_layer == 12 && mix.high_layer == 24
+	assert mix.fuse_hidden_f32([]f32{}, [f32(1.0)], [f32(1.0)]).len == 0
+	fused := mix.fuse_hidden_f32([f32(10.0), 20.0, 30.0], [f32(10.0), 0.0], [f32(2.0), 4.0, 6.0])
+	assert fused.len == 2
+	d0 := fused[0] - f32(6.0)
+	d1 := fused[1] - f32(6.0)
+	assert (if d0 < 0 { -d0 } else { d0 }) < f32(1e-5)
+	assert (if d1 < 0 { -d1 } else { d1 }) < f32(1e-5)
+}
+
+fn test_config_kv_recovery_port_helpers() {
+	kp := KvPolicyConfig{
+		sealkv_tail_pages: 4
+	}
+	assert kp.kv_policy_config().sealkv_tail_pages == 4
+	assert (parse_ipv4_groups('192.0.2.1') or { panic(err) }) == [u8(192), 0, 2, 1]!
+	v6 := parse_ipv6_bytes('2001:db8::1') or { panic(err) }
+	assert v6[0] == 0x20 && v6[15] == 1
+	cidr := parse_cidr_dto('192.0.2.0/24') or { panic(err) }
+	assert cidr.prefix == 24
+}

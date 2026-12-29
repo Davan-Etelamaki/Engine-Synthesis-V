@@ -3,7 +3,7 @@
 // Invariants: Freeing scratch buffers always clears both device pointer and capacity to nil/0.
 module multimodal
 
-import loader
+import contracts
 
 fn test_vision_weight_scratch_free_all_clears_pad_and_recon_state() {
 	mut ws := VisionWeightScratch{}
@@ -19,11 +19,11 @@ fn test_vision_weight_scratch_free_all_clears_pad_and_recon_state() {
 fn test_vision_encoder_set_device_weights_skips_nil_and_unknown() {
 	vidx := VisionTensorIndex{
 		tensors: {
-			'vision.keep': loader.TensorLoc{}
-			'vision.nil':  loader.TensorLoc{}
+			'vision.keep': contracts.VisionTensorLoc{}
+			'vision.nil':  contracts.VisionTensorLoc{}
 		}
 	}
-	mut ve := new_vision_encoder('', loader.ModelManifest{}, vidx, 0, 0)
+	mut ve := new_vision_encoder('', contracts.EmptyVisionTensorSource{}, vidx, 0, 0)
 	defer {
 		ve.close()
 	}

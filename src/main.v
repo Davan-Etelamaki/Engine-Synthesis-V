@@ -1,15 +1,26 @@
 module main
 
+import cognition.parser as cog_parser
 import config
-import kv
-import loader
+import contracts
+import es_cli
+import kv.codecs
+import loader.runtime
 import media
-import model
+import model.cpu
+import model.qwen4.infra
 import os
 import planner
-import server
+import server.http as srv_http
+import server.image_agent
+import server.image_routes
+import server.infra as srv_infra
+import server.security
+import storage
 import strconv
+import strings
 import sync.stdatomic
+import tokenizer
 import weight_reader
 
 struct ShutdownState {
@@ -28,17 +39,177 @@ fn shutdown_requested() bool {
 	return stdatomic.load_i64(&g_shutdown.requested) != 0
 }
 
+fn main_env_or_default(primary string, env_keys []string, fallback string) string {
+	if primary.trim_space().len > 0 {
+		return primary.trim_space()
+	}
+	for k in env_keys {
+		v := os.getenv(k).trim_space()
+		if v.len > 0 {
+			return v
+		}
+	}
+	return fallback
+}
+
+fn main_parse_env_int_range(env_key string, lo int, hi int, fallback int) int {
+	raw := os.getenv(env_key).trim_space()
+	if raw.len == 0 {
+		return fallback
+	}
+	v := raw.int()
+	if v >= lo && v <= hi {
+		return v
+	}
+	return fallback
+}
+
+fn populate_server_env_opts(cfg &config.RuntimeConfig, mut opts srv_http.ServerOptions, log_format string, log_level string) {
+	home_dir := os.getenv('HOME')
+	no_proxy_env := os.getenv('NO_PROXY')
+	eff_no_proxy := if no_proxy_env.len > 0 { no_proxy_env } else { os.getenv('no_proxy') }
+	rl_raw := os.getenv('ESV_RATE_LIMIT_RPS').trim_space().i64()
+	gen_to_raw := os.getenv_opt('ESV_IMAGE_GEN_TIMEOUT_MS') or { '' }
+	gen_to_val := gen_to_raw.trim_space().i64()
+	opts.auth_cfg = security.ServerAuthConfig{
+		tenant_quotas_raw:           os.getenv('ESV_TENANT_QUOTAS')
+		scoped_api_keys_raw:         os.getenv('ESV_SCOPED_API_KEYS')
+		thinking_sig_key:            os.getenv('ES_THINKING_SIG_KEY').trim_space()
+		ephemeral_compaction_secret: os.getenv('ESV_EPHEMERAL_COMPACTION_SECRET') == '1'
+		home_dir:                    home_dir
+	}
+	raw_log_mode := os.getenv('ESV_STRUCTURED_LOG').trim_space().to_lower()
+	opts.log_cfg = srv_infra.LogConfig{
+		mode:   if raw_log_mode.len > 0 { raw_log_mode } else { 'auto' }
+		format: if log_format.len > 0 { log_format } else { 'auto' }
+		level:  if log_level.len > 0 { log_level } else { 'info' }
+		is_tty: os.is_atty(2) != 0
+	}
+	opts.transport_cfg = srv_infra.TransportConfig{
+		read_deadline_sec:  main_parse_env_int_range('ESV_READ_DEADLINE_SEC', 1, 300, 30)
+		write_timeout_sec:  main_parse_env_int_range('ESV_WRITE_TIMEOUT_SEC', 1, 600, 30)
+		sse_keepalive_sec:  main_parse_env_int_range('ESV_SSE_KEEPALIVE_SEC', 1, 120, 15)
+		cors_origin:        os.getenv('ESV_CORS_ORIGIN').trim_space()
+		prompt_lp_chunk_sz: main_parse_env_int_range('HQ_PROMPT_LOGPROBS_CHUNK', 1, 1024, 128)
+		rate_limit_rps:     if rl_raw > 0 { rl_raw } else { i64(0) }
+		draft_confidence:   os.getenv('DRAFT_CONFIDENCE')
+	}
+	opts.tool_cfg = srv_infra.ServerToolConfig{
+		searxng_url:    main_env_or_default(cfg.searxng_url, ['SEARXNG_API_BASE', 'ESV_SEARXNG_URL', 'ES_SEARXNG_URL'], '')
+		allowed_nets:   main_env_or_default(cfg.web_fetch_allowed_nets, ['WEB_FETCH_ALLOWED_NETS', 'ESV_WEB_FETCH_ALLOWED_NETS', 'ES_WEB_FETCH_ALLOWED_NETS'], '')
+		obscura_bin:    main_env_or_default(cfg.obscura_bin, ['ESV_OBSCURA_BIN', 'ES_OBSCURA_BIN'], '')
+		enable_obscura: os.getenv('ESV_ENABLE_OBSCURA').trim_space() == '1'
+		home_dir:       home_dir
+		tz:             os.getenv_opt('TZ') or { 'UTC' }
+		no_proxy:       eff_no_proxy
+	}
+	opts.image_opts = image_routes.ImageWatchdogOptions{
+		gen_timeout_ms: if gen_to_val > 0 && gen_to_val <= 600_000 { gen_to_val } else { i64(0) }
+	}
+	opts.skills_cfg = image_agent.AgentSkillsConfig{
+		path:       os.getenv('ES_AGENT_SKILLS_PATH').trim_space()
+		dir_sha256: os.getenv('ES_AGENT_SKILLS_DIR_SHA256').trim_space()
+		home_dir:   home_dir
+	}
+	opts.sched_owner_mode = os.getenv('ESV_SCHED_OWNER').trim_space().to_lower()
+	opts.tool_parser_hooks = srv_infra.ToolParserHooks{
+		repair_tool_call_fn:         fn (tc contracts.ParsedToolCall, offered_tools []tokenizer.ChatTool, recent_history []string) srv_infra.ToolCallRepairResult {
+			rep := cog_parser.repair_tool_call(cog_parser.ParsedToolCall{
+				id:   tc.id
+				name: tc.name
+				args: tc.args.clone()
+			}, offered_tools, recent_history)
+			return srv_infra.ToolCallRepairResult{
+				name:     rep.name
+				args:     rep.args.clone()
+				call_id:  rep.call_id
+				repaired: rep.repaired
+				reason:   rep.reason
+			}
+		}
+		normalize_tool_args_json_fn:    cog_parser.normalize_tool_args_json
+		recover_truncated_tool_call_fn: fn (raw string, offered []tokenizer.ChatTool, hist []string) srv_infra.ToolCallRecovery {
+			rec, pos := cog_parser.recover_truncated_tool_call(raw, offered, hist)
+			return srv_infra.ToolCallRecovery{
+				call:    rec
+				tag_pos: pos
+			}
+		}
+	}
+}
+
+fn run_storage_csr_graph_search(query_vec []f32, raw_passages [][]u8, top_k int, dim int, embed_fn fn ([]int, [][]u8) ![][]f32) !srv_http.CsrSearchOutput {
+	mut nodes := []contracts.CsrGraphNodeSpec{cap: raw_passages.len}
+	for i in 0 .. raw_passages.len {
+		mut nbs := []int{}
+		if i > 0 {
+			nbs << i - 1
+		}
+		if i + 1 < raw_passages.len {
+			nbs << i + 1
+		}
+		if i + 2 < raw_passages.len {
+			nbs << i + 2
+		}
+		nodes << contracts.CsrGraphNodeSpec{
+			id:     i
+			levels: [nbs]
+		}
+	}
+	raw_graph := storage.build_pruned_csr_graph(nodes, 0, dim)!
+	graph, relayout := storage.ldg_partition_and_relayout(&raw_graph, contracts.LdgPartitionConfig{})!
+	savings_ratio := graph.storage_savings_ratio(4)
+	mut relayout_passages := [][]u8{cap: raw_passages.len}
+	for new_id in 0 .. raw_passages.len {
+		orig_id := if new_id < relayout.new_to_old.len { relayout.new_to_old[new_id] } else { new_id }
+		relayout_passages << raw_passages[orig_id]
+	}
+	pmap := storage.build_passage_offset_map(relayout_passages)
+	hits, stats := storage.beam_search_on_demand(&graph, &pmap, query_vec, contracts.BeamSearchConfig{
+		top_k:     top_k
+		ef_search: if top_k * 2 > 8 { top_k * 2 } else { 8 }
+	}, embed_fn)!
+	mut hits_sb := strings.new_builder(hits.len * 48 + 2)
+	hits_sb.write_u8(`[`)
+	mut top_passage_idx := -1
+	for hi, hit in hits {
+		if hi > 0 {
+			hits_sb.write_u8(`,`)
+		}
+		orig_pid := if hit.passage_id >= 0 && hit.passage_id < relayout.new_to_old.len {
+			relayout.new_to_old[hit.passage_id]
+		} else {
+			hit.passage_id
+		}
+		if hi == 0 {
+			top_passage_idx = orig_pid
+		}
+		hits_sb.write_string('{"passage_id":${orig_pid},"distance":${hit.distance:.6f}}')
+	}
+	hits_sb.write_u8(`]`)
+	return srv_http.CsrSearchOutput{
+		hits_json:             hits_sb.str()
+		top_passage_idx:       top_passage_idx
+		recomputed_nodes:      stats.recomputed_nodes
+		recomputed_batches:    stats.recomputed_batches
+		storage_savings_ratio: savings_ratio
+		cut_edges_before:      relayout.cut_edges_before
+		cut_edges_after:       relayout.cut_edges_after
+		num_blocks:            relayout.num_blocks
+	}
+}
+
 fn main() {
 	run_main_with_args(os.args[1..])
 }
 
 fn run_main_with_args(args []string) {
-	if server.maybe_run_cli_tool(args) { return }
+	if es_cli.maybe_run_cli_tool(args) { return }
 	if maybe_run_contracts_cli(args) { return }
 	if args.len > 0 {
 		match args[0] {
 			'--verify-kernels' {
-				run_kernel_selftest() or {
+				infra.run_kernel_selftest() or {
 					eprintln('[engine-synthesis] --verify-kernels error: ${err}')
 					exit(1)
 				}
@@ -100,7 +271,7 @@ fn run_main_with_args(args []string) {
 					32
 				}
 				pp := if args.len >= 6 { args[5] } else { '' }
-				model.run_cpu_chat(args[1], args[2], args[3], mt, pp) or {
+				cpu.run_cpu_chat_with_cfg(args[1], args[2], args[3], mt, pp, build_cpu_kv_env_config()) or {
 					eprintln('[engine-synthesis] --cpu-chat error: ${err}')
 					exit(1)
 				}
@@ -130,8 +301,14 @@ fn run_main_with_args(args []string) {
 			else {}
 		}
 	}
+	// Inject composition-root runtime directory env before RuntimeConfig{} defaults evaluate.
+	config.set_runtime_dirs_env(config.RuntimeDirsEnv{
+		xdg_runtime_dir: os.getenv('XDG_RUNTIME_DIR')
+		xdg_cache_home:  os.getenv('XDG_CACHE_HOME')
+		home:            os.getenv('HOME')
+	})
 	mut cfg := config.RuntimeConfig{}
-	mut opts := server.ServerOptions{}
+	mut opts := srv_http.ServerOptions{}
 	apply_env_overrides(mut cfg, mut opts)
 	mut mode := 'serve'
 	mut cli_sets := map[string]string{}
@@ -707,7 +884,7 @@ fn run_main_with_args(args []string) {
 					exit(2)
 				}
 				cfg.kv_codec = codec
-				sync_cache_mode(mut cfg, mut opts, kv.kv_codec_name(kv.parse_kv_codec(codec)).to_upper())
+				sync_cache_mode(mut cfg, mut opts, codecs.kv_codec_name(codecs.parse_kv_codec(codec)).to_upper())
 			}
 			'--power-mode' {
 				val, ni := require_flag_val('--power-mode', has_eq, eq_val, args, i)
@@ -741,6 +918,9 @@ fn run_main_with_args(args []string) {
 					clean, _, _ := config.split_violation(err.msg())
 					eprintln('[engine-synthesis] --prefill-profile error: ${clean}')
 					exit(2)
+				}
+				if env_prefill_fp4_disabled() {
+					cfg.prefill_nvfp4_enabled = false
 				}
 			}
 			'--demo-tiny' {
@@ -1098,7 +1278,7 @@ fn run_main_with_args(args []string) {
 		|| vulkan_smem_bytes > 0 || seismic_plan_raw.len > 0 || nvrtc_validate || dual_gpu_raw.len > 0
 		|| rdna_uma_bytes > 0
 	if backend_requested {
-		mut seismic_plan := model.SeismicKernelPlan{}
+		mut seismic_plan := infra.SeismicKernelPlan{}
 		if seismic_plan_raw.len > 0 {
 			parts := seismic_plan_raw.split(':')
 			if parts.len < 5 || parts.len > 7 {
@@ -1106,17 +1286,17 @@ fn run_main_with_args(args []string) {
 				exit(2)
 			}
 			sop := match parts[0].trim_space().to_lower() {
-				'gemv_quant' { model.SeismicOpKind.gemv_quant }
-				'rmsnorm_fused' { model.SeismicOpKind.rmsnorm_fused }
-				'flash_attn' { model.SeismicOpKind.flash_attn }
-				'moe_route' { model.SeismicOpKind.moe_route }
-				'gdn_recur' { model.SeismicOpKind.gdn_recur }
+				'gemv_quant' { infra.SeismicOpKind.gemv_quant }
+				'rmsnorm_fused' { infra.SeismicOpKind.rmsnorm_fused }
+				'flash_attn' { infra.SeismicOpKind.flash_attn }
+				'moe_route' { infra.SeismicOpKind.moe_route }
+				'gdn_recur' { infra.SeismicOpKind.gdn_recur }
 				else {
 					eprintln('[engine-synthesis] unknown --seismic-plan op: ${parts[0]}')
 					exit(2)
 				}
 			}
-			seismic_plan = model.SeismicKernelPlan{
+			seismic_plan = infra.SeismicKernelPlan{
 				op:             sop
 				tile_m:         u32(parse_cli_int_range('--seismic-plan tile_m', parts[1], 1, 65536))
 				tile_n:         u32(parse_cli_int_range('--seismic-plan tile_n', parts[2], 1, 65536))
@@ -1147,7 +1327,7 @@ fn run_main_with_args(args []string) {
 			}
 			peer_payload = u64(payload)
 		}
-		validate_backend_cli(&model.BackendStartupRequest{
+		validate_backend_cli(&infra.BackendStartupRequest{
 			requested_backend:     backend_name
 			require_fp8:           backend_require_fp8
 			min_smem_bytes:        u32(backend_min_smem)
@@ -1173,6 +1353,11 @@ fn run_main_with_args(args []string) {
 	}
 
 	mut store := config.new_config_store(cfg)
+	// Inject env-level EXL3_PREFILL_FP4=0 and runtime hooks before --set so explicit
+	// CLI --set prefill_nvfp4_enabled=true wins and all modes honor the env setting.
+	store.set_prefill_fp4_disabled(env_prefill_fp4_disabled())
+	store.set_cidr_validator(validate_cidr_list_port)
+	store.set_apply_hook(sync_cuda_atomics_from_config)
 	if cli_sets.len > 0 {
 		_ = store.update_knobs(cli_sets) or {
 			clean, _, _ := config.split_violation(err.msg())
@@ -1234,12 +1419,12 @@ fn run_main_with_args(args []string) {
 				eprintln('[engine-synthesis] --trace-layers requires --model-dir <path>')
 				exit(2)
 			}
-			m := loader.load_model_manifest(cfg.model_dir) or {
+			m := runtime.load_model_manifest(cfg.model_dir) or {
 				eprintln('[engine-synthesis] manifest error: ${err}')
 				exit(1)
 			}
 			vram_gib := probe_vram_gib(cfg.model_dir, !opts.dry_run)
-			q := model.build_qwen4_exp(store.snapshot(), m, vram_gib) or {
+			q := build_qwen4_exp_from_env(store.snapshot(), m, vram_gib) or {
 				eprintln('[engine-synthesis] model build error: ${err}')
 				exit(1)
 			}
@@ -1266,7 +1451,8 @@ fn run_main_with_args(args []string) {
 			}
 		}
 		'conformance' {
-			run_conformance_mode(&cfg)
+			eprintln('[engine-synthesis] --conformance moved to standalone es-conformance (run make conformance)')
+			exit(2)
 		}
 		'kld' {
 			kld_snap := store.snapshot()
@@ -1274,27 +1460,11 @@ fn run_main_with_args(args []string) {
 				kld_ref_path)
 		}
 		else {
-			run_serve_mode(mut store, mut opts, &ServeBootstrapOptions{
-				log_format:          log_format
-				log_level:           log_level
-				img_enabled:         img_enabled
-				img_only:            img_only
-				img_audio_ready:     img_audio_ready
-				img_models_dir:      img_models_dir
-				img_te_dir:          img_te_dir
-				img_lora_dir:        img_lora_dir
-				img_emb_dir:         img_emb_dir
-				img_cn_dir:          img_cn_dir
-				img_lora_mb:         img_lora_mb
-				img_cn_mb:           img_cn_mb
-				img_vram_mb:         img_vram_mb
-				allowed_model_roots: allowed_model_roots
-				pa_url:              pa_url
-				pa_model:            pa_model
-				pa_key:              pa_key
-				pa_allow_net:        pa_allow_net
-				pa_allow_private:    pa_allow_private
-			})
+			populate_server_env_opts(&cfg, mut opts, log_format, log_level)
+			run_serve_mode(mut store, mut opts, build_serve_bootstrap_opts(log_format, log_level,
+				img_enabled, img_only, img_audio_ready, img_models_dir, img_te_dir, img_lora_dir,
+				img_emb_dir, img_cn_dir, img_lora_mb, img_cn_mb, img_vram_mb, allowed_model_roots,
+				pa_url, pa_model, pa_key, pa_allow_net, pa_allow_private))
 		}
 	}
 }

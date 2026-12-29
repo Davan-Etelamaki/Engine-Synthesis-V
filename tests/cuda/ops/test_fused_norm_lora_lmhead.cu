@@ -2,7 +2,8 @@
 // Targets: es_folded_rmsnorm_splitk_add_f16, es_sys_acquire_spin_wait_u64, es_lora_stacked_sibling_blockdiag_f16,
 //   es_shared_gumbel_couple_sample_f32, es_lmhead_3bit_mma_f16, es_fwht128_nosmem_swizzle_f16, es_gdn_compact_decode_prep_f16.
 // Invariants: max_err bounds vs FP64 CPU reference, NaN poison/readback, sabotage control, and CUDA-event roofline.
-#include "es_kernels.h"
+#include "es_kernels/kv_attn.h"
+#include "es_kernels/ops.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>

@@ -5,6 +5,8 @@
 // Invariants: zero regex hacks on V code, positive GREEN + sabotage RED on dead-end fields, orphan pub fns, SCC cycles.
 module main
 
+import checks
+import model
 import os
 
 fn test_ast_extraction_nodes_edges_cc_and_cuda_ffi() {
@@ -66,17 +68,17 @@ fn handle_req() string {
 	mut has_ffi := false
 	for e in fg.edges {
 		if e.from == 'fn:demo.parse_cfg' && e.to == 'field:RuntimeConfig.dead_knob'
-			&& e.kind == edge_kind_writes_field && e.confidence == conf_extracted {
+			&& e.kind == model.edge_kind_writes_field && e.confidence == model.conf_extracted {
 			has_write_dead = true
 		}
 		if e.from == 'fn:demo.run_step' && e.to == 'field:RuntimeConfig.max_seq_len'
-			&& e.kind == edge_kind_reads_field {
+			&& e.kind == model.edge_kind_reads_field {
 			has_read_max = true
 			// max_seq_len is read 3 times in run_step, folded into also_seen.
 			assert e.also_seen.len >= 1
 		}
 		if e.from == 'fn:demo.run_step' && e.to == 'cuda:C.es_launch_step'
-			&& e.kind == edge_kind_ffi_binds {
+			&& e.kind == model.edge_kind_ffi_binds {
 			has_ffi = true
 		}
 	}
@@ -122,7 +124,7 @@ fn test_exec_used() {
 }
 ', 'sha2')
 
-	g := SolutionGraph{
+	g := model.SolutionGraph{
 		files: {
 			'src/demo/app.v':      fg_prod
 			'src/demo/app_test.v': fg_test
@@ -196,22 +198,22 @@ fn test_transactional_cache_skips_failed_parse_and_binds_receipts() {
 	assert receipts.len == 1
 	assert receipts[0].test_name == 'test_exposure'
 
-	mut g := SolutionGraph{
+	mut g := model.SolutionGraph{
 		receipts: receipts
 		files:    {
-			'src/ok.v':  FileGraph{
+			'src/ok.v':  model.FileGraph{
 				path:     'src/ok.v'
 				sha256:   'aaa'
 				parse_ok: true
 				nodes:    [
-					GraphNode{
+					model.GraphNode{
 						id:   'test:src/ok.v:test_exposure'
-						kind: node_kind_test_fn
+						kind: model.node_kind_test_fn
 						name: 'test_exposure'
 					},
 				]
 			}
-			'src/bad.v': FileGraph{
+			'src/bad.v': model.FileGraph{
 				path:     'src/bad.v'
 				sha256:   'bbb'
 				parse_ok: false
@@ -268,36 +270,36 @@ fn may_fail() !int {
 }
 '
 	fg := extract_text_ast('src/demo/bad.v', src, 'sha_bad')
-	g := SolutionGraph{
+	g := model.SolutionGraph{
 		files: {
 			'src/demo/bad.v': fg
 		}
 	}
 	idx := build_graph_index(g)
-	mut reg := new_check_registry('', '')
-	lf_all := LineFilter{ active: false }
-	diags := collect_filtered_diagnostics(g, &idx, mut reg, &lf_all)
+	mut reg := checks.new_check_registry('', '')
+	lf_all := checks.LineFilter{ active: false }
+	diags := collect_all_diagnostics(g, &idx, mut reg, &lf_all)
 	mut seen := map[string]bool{}
 	for d in diags {
 		seen[d.check_id] = true
 	}
-	assert check_swallowed_error_or in seen
-	assert check_discarded_result in seen
-	assert check_unused_param in seen
-	assert check_dead_store in seen
-	assert check_unreachable_code in seen
-	assert check_narrowing_ptr_cast in seen
-	assert check_loop_heap_alloc in seen
-	assert check_large_value_param in seen
+	assert checks.check_swallowed_error_or in seen
+	assert checks.check_discarded_result in seen
+	assert checks.check_unused_param in seen
+	assert checks.check_dead_store in seen
+	assert checks.check_unreachable_code in seen
+	assert checks.check_narrowing_ptr_cast in seen
+	assert checks.check_loop_heap_alloc in seen
+	assert checks.check_large_value_param in seen
 
 	// CachedGlobFilter + --checks + --exclude-paths.
-	mut reg_excl := new_check_registry('loop-*', 'src/demo/*')
-	assert collect_filtered_diagnostics(g, &idx, mut reg_excl, &lf_all).len == 0
+	mut reg_excl := checks.new_check_registry('loop-*', 'src/demo/*')
+	assert collect_all_diagnostics(g, &idx, mut reg_excl, &lf_all).len == 0
 
 	// LineFilter narrows to exact line range.
-	mut reg_lf := new_check_registry('', '')
-	lf := parse_line_filter_spec('src/demo/bad.v:24-25')
-	scoped := collect_filtered_diagnostics(g, &idx, mut reg_lf, &lf)
+	mut reg_lf := checks.new_check_registry('', '')
+	lf := checks.parse_line_filter_spec('src/demo/bad.v:24-25')
+	scoped := collect_all_diagnostics(g, &idx, mut reg_lf, &lf)
 	assert scoped.len >= 1
 	for d in scoped {
 		assert d.line >= 24 && d.line <= 25
@@ -308,7 +310,7 @@ fn test_phase3_coverage_treemap_dot_and_cuda_advisory() {
 	assert sqrt_heat_hex(0, 100) == '#e8eef5'
 	assert sqrt_heat_hex(100, 100) == '#ef4444'
 
-	mut g := SolutionGraph{
+	mut g := model.SolutionGraph{
 		files: {
 			'src/demo/a.v': extract_text_ast('src/demo/a.v', 'module demo
 pub fn hot_fn(x int) int {
@@ -319,10 +321,10 @@ pub fn hot_fn(x int) int {
 ', 'sha_a')
 		}
 	}
-	cov := CoverageEncounters{
+	cov := model.CoverageEncounters{
 		schema_version: 1
 		files:          [
-			CoverageEncounterFile{
+			model.CoverageEncounterFile{
 				file:             'src/demo/a.v'
 				covered_lines:    5
 				executable_lines: 10
@@ -336,8 +338,8 @@ pub fn hot_fn(x int) int {
 	apply_coverage_encounters(mut g, cov)
 	assert g.files['src/demo/a.v'].nodes[0].line_cov_pct == 50.0
 
-	matched := apply_trace_overlay(mut g, TraceOverlaySnapshot{
-		entries: [TraceOverlayEntry{ kind: 'fn', name: 'hot_fn', hits: 25 }]
+	matched := apply_trace_overlay(mut g, model.TraceOverlaySnapshot{
+		entries: [model.TraceOverlayEntry{ kind: 'fn', name: 'hot_fn', hits: 25 }]
 	})
 	assert matched == 1
 	idx := build_graph_index(g)
@@ -379,8 +381,8 @@ fn use_all(items []int, pos int, mut dst []int, mut cells []Cell, cb fn(int) int
 	}
 	assert saw_gpu_edge
 	for d in fg.diagnostics {
-		assert d.check_id != check_unused_param
-		assert d.check_id != check_dead_store
+		assert d.check_id != checks.check_unused_param
+		assert d.check_id != checks.check_dead_store
 	}
 }
 
@@ -482,38 +484,38 @@ pub fn paired_mmap(n usize) {
 '
 	fg_bad := extract_text_ast('src/membad/bad.v', bad_src, 'sha_membad')
 	fg_good := extract_text_ast('src/memgood/good.v', good_src, 'sha_memgood')
-	g := SolutionGraph{
+	g := model.SolutionGraph{
 		files: {
 			'src/membad/bad.v':   fg_bad
 			'src/memgood/good.v': fg_good
 		}
 	}
 	idx := build_graph_index(g)
-	mut reg := new_check_registry('unbounded-*,goroutine-*,unpaired-*', '')
-	lf_all := LineFilter{ active: false }
-	diags := collect_filtered_diagnostics(g, &idx, mut reg, &lf_all)
+	mut reg := checks.new_check_registry('unbounded-*,goroutine-*,unpaired-*', '')
+	lf_all := checks.LineFilter{ active: false }
+	diags := collect_all_diagnostics(g, &idx, mut reg, &lf_all)
 
 	mut bad_counts := map[string]int{}
 	for d in diags {
 		assert d.file != 'src/memgood/good.v', 'unexpected false positive on clean fixture: ${d.check_id}: ${d.message}'
 		bad_counts[d.check_id] = (bad_counts[d.check_id] or { 0 }) + 1
 	}
-	assert (bad_counts[check_unbounded_struct_collection] or { 0 }) >= 2
-	assert (bad_counts[check_goroutine_spawn_in_hot_path] or { 0 }) >= 2
-	assert (bad_counts[check_unpaired_native_alloc] or { 0 }) >= 2
-	assert (bad_counts[check_unbounded_cache_zero_limit] or { 0 }) == 1
+	assert (bad_counts[checks.check_unbounded_struct_collection] or { 0 }) >= 2
+	assert (bad_counts[checks.check_goroutine_spawn_in_hot_path] or { 0 }) >= 2
+	assert (bad_counts[checks.check_unpaired_native_alloc] or { 0 }) >= 2
+	assert (bad_counts[checks.check_unbounded_cache_zero_limit] or { 0 }) == 1
 
 	// LineFilter on dirty mutation line catches unbounded-struct-collection even when struct decl is untouched.
-	mut reg_diff := new_check_registry('unbounded-struct-collection', '')
-	lf_mut := parse_line_filter_spec('src/membad/bad.v:11-11')
-	scoped := collect_filtered_diagnostics(g, &idx, mut reg_diff, &lf_mut)
+	mut reg_diff := checks.new_check_registry('unbounded-struct-collection', '')
+	lf_mut := checks.parse_line_filter_spec('src/membad/bad.v:11-11')
+	scoped := collect_all_diagnostics(g, &idx, mut reg_diff, &lf_mut)
 	assert scoped.len == 1
-	assert scoped[0].check_id == check_unbounded_struct_collection
+	assert scoped[0].check_id == checks.check_unbounded_struct_collection
 }
 
 fn test_t1_per_fn_coverage_call_scoping_and_leak_bypasses() {
 	// 1. Per-function [start_line, end_line] coverage attribution.
-	mut g_cov := SolutionGraph{
+	mut g_cov := model.SolutionGraph{
 		files: {
 			'src/cov/a.v': extract_text_ast('src/cov/a.v', 'module cov
 pub fn live_fn(x int) int {
@@ -526,10 +528,10 @@ pub fn dead_fn(x int) int {
 ', 'sha_cov')
 		}
 	}
-	apply_coverage_encounters(mut g_cov, CoverageEncounters{
+	apply_coverage_encounters(mut g_cov, model.CoverageEncounters{
 		schema_version: 1
 		files:          [
-			CoverageEncounterFile{
+			model.CoverageEncounterFile{
 				file:                'src/cov/a.v'
 				covered_lines:       3
 				executable_lines:    6
@@ -566,7 +568,7 @@ fn test_untyped() {
 	_ = x.forward_step()
 }
 ', 'sha_m3')
-	idx_call := build_graph_index(SolutionGraph{
+	idx_call := build_graph_index(model.SolutionGraph{
 		files: {
 			'src/m1/a.v':      fg_m1
 			'src/m2/b.v':      fg_m2
@@ -603,22 +605,22 @@ pub fn alloc_dev_leak(n usize) !voidptr {
 	return cuda.malloc_device(n)!
 }
 ', 'sha_leak2')
-	g_leak := SolutionGraph{
+	g_leak := model.SolutionGraph{
 		files: {
 			'src/leak2/x.v': fg_leak
 		}
 	}
 	idx_leak := build_graph_index(g_leak)
-	mut reg_leak := new_check_registry('unbounded-struct-collection,unpaired-native-alloc', '')
-	lf_all := LineFilter{ active: false }
-	diags_leak := collect_filtered_diagnostics(g_leak, &idx_leak, mut reg_leak, &lf_all)
+	mut reg_leak := checks.new_check_registry('unbounded-struct-collection,unpaired-native-alloc', '')
+	lf_all := checks.LineFilter{ active: false }
+	diags_leak := collect_all_diagnostics(g_leak, &idx_leak, mut reg_leak, &lf_all)
 	mut saw_a_unbounded := false
 	mut saw_dev_unpaired := false
 	for d in diags_leak {
-		if d.check_id == check_unbounded_struct_collection && d.message.contains('StructA.items') {
+		if d.check_id == checks.check_unbounded_struct_collection && d.message.contains('StructA.items') {
 			saw_a_unbounded = true
 		}
-		if d.check_id == check_unpaired_native_alloc && d.message.contains('cuda_device') {
+		if d.check_id == checks.check_unpaired_native_alloc && d.message.contains('cuda_device') {
 			saw_dev_unpaired = true
 		}
 	}
@@ -650,12 +652,12 @@ pub fn alloc_dev_leak(n usize) !voidptr {
 	os.write_file(os.join_path(tmp, 'kernels/cuda/t1/ok.cu'), '// __shared__ float ignore_comment[32][32];\n__shared__ uint8_t bytes[32][32];\nvoid f(uint16_t b) { if ((b & 0x7C00u) == 0x7C00u) return; }\nvoid leak_fn() { void* p = 0; cudaMalloc(&p, 16); }\n') or {
 		panic(err)
 	}
-	mut reg_cu := new_check_registry('cuda-*,unpaired-native-alloc', '')
+	mut reg_cu := checks.new_check_registry('cuda-*,unpaired-native-alloc', '')
 	cu_adv := scan_cuda_advisory_checks(tmp, mut reg_cu)
 	assert cu_adv.len == 0
-	cu_alloc := scan_native_cuda_c_allocs(tmp, mut reg_cu)
+	cu_alloc := checks.scan_native_cuda_c_allocs(tmp, mut reg_cu)
 	assert cu_alloc.len == 1
-	assert cu_alloc[0].check_id == check_unpaired_native_alloc
+	assert cu_alloc[0].check_id == checks.check_unpaired_native_alloc
 }
 
 fn test_z1_result_vs_option_cross_mod_receiver_and_sdapi_readonly() {
@@ -682,15 +684,15 @@ pub fn check_cases(s string) int {
 	return 1
 }
 ', 'sha_z1_or')
-	g_or := SolutionGraph{
+	g_or := model.SolutionGraph{
 		files: {
 			'src/z1/errs.v': fg_or
 		}
 	}
 	idx_or := build_graph_index(g_or)
-	mut reg_or := new_check_registry('swallowed-error-or', '')
-	lf_all := LineFilter{ active: false }
-	diags_or := collect_filtered_diagnostics(g_or, &idx_or, mut reg_or, &lf_all)
+	mut reg_or := checks.new_check_registry('swallowed-error-or', '')
+	lf_all := checks.LineFilter{ active: false }
+	diags_or := collect_all_diagnostics(g_or, &idx_or, mut reg_or, &lf_all)
 	assert diags_or.len == 2, 'expected exactly 2 Result swallows (return 0 + break), got ${diags_or}'
 
 	// 2. Cross-module constructor assignment (x := modb.new_store()) + self.field.method().
@@ -721,7 +723,7 @@ pub fn run_app() {
 	a.store.commit()
 }
 ', 'sha_z1_a')
-	g_xm := SolutionGraph{
+	g_xm := model.SolutionGraph{
 		files: {
 			'src/modb/store.v': fg_b
 			'src/moda/app.v':   fg_a
@@ -737,12 +739,12 @@ pub fn run_app() {
 	assert found_commit_caller, 'expected fn:moda.run_app -> method:modb.Store.commit edge'
 
 	// 3. Readonly SDAPI route classification: GET readonly flagged, POST mutating NOT flagged.
-	assert is_readonly_catalog_handler('handle_sdapi_models', 'src/server/image_routes.v')
-	assert is_readonly_catalog_handler('handle_sdapi_progress', 'src/server/image_api_ext.v')
-	assert !is_readonly_catalog_handler('handle_sdapi_txt2img', 'src/server/image_routes.v')
-	assert !is_readonly_catalog_handler('handle_sdapi_img2img', 'src/server/image_routes.v')
-	assert !is_readonly_catalog_handler('handle_sdapi_interrupt', 'src/server/image_api_ext.v')
-	assert !is_readonly_catalog_handler('handle_sdapi_options', 'src/server/image_api_ext.v')
+	assert checks.is_readonly_catalog_handler('handle_sdapi_models', 'src/server/image_routes.v')
+	assert checks.is_readonly_catalog_handler('handle_sdapi_progress', 'src/server/image_api_ext.v')
+	assert !checks.is_readonly_catalog_handler('handle_sdapi_txt2img', 'src/server/image_routes.v')
+	assert !checks.is_readonly_catalog_handler('handle_sdapi_img2img', 'src/server/image_routes.v')
+	assert !checks.is_readonly_catalog_handler('handle_sdapi_interrupt', 'src/server/image_api_ext.v')
+	assert !checks.is_readonly_catalog_handler('handle_sdapi_options', 'src/server/image_api_ext.v')
 }
 
 fn test_g1_option_calls_chained_selector_interfaces_and_field_defaults() {
@@ -809,7 +811,7 @@ pub fn check_opt_vs_res(o Outer, s string, items []int) int {
 	return 1
 }
 ', 'sha_g1_a')
-	g := SolutionGraph{
+	g := model.SolutionGraph{
 		files: {
 			'src/g1/inner.v': fg_b
 			'src/g1/outer.v': fg_a
@@ -818,9 +820,9 @@ pub fn check_opt_vs_res(o Outer, s string, items []int) int {
 	idx := build_graph_index(g)
 
 	// Only save_res, os.read_file, os.ls, os.open, strconv.parse_int (5 Result swallows) flagged.
-	mut reg_or := new_check_registry('swallowed-error-or', '')
-	lf_all := LineFilter{ active: false }
-	diags_or := collect_filtered_diagnostics(g, &idx, mut reg_or, &lf_all)
+	mut reg_or := checks.new_check_registry('swallowed-error-or', '')
+	lf_all := checks.LineFilter{ active: false }
+	diags_or := collect_all_diagnostics(g, &idx, mut reg_or, &lf_all)
 	assert diags_or.len == 5, 'expected 5 Result swallows, got ${diags_or}'
 
 	// Field default initializer creates struct:g1.Outer -> fn:g1.new_inner edge.
@@ -936,25 +938,25 @@ pub fn forward_step_cold_abort(xs []int) ! {
 }
 '
 	fg := extract_text_ast('src/model/g1mem.v', src, 'sha_g1_mem')
-	g := SolutionGraph{
+	g := model.SolutionGraph{
 		files: {
 			'src/model/g1mem.v': fg
 		}
 	}
 	idx := build_graph_index(g)
-	mut reg := new_check_registry('unbounded-struct-collection,goroutine-spawn-in-hot-path,loop-heap-alloc', '')
-	lf_all := LineFilter{ active: false }
-	diags := collect_filtered_diagnostics(g, &idx, mut reg, &lf_all)
+	mut reg := checks.new_check_registry('unbounded-struct-collection,goroutine-spawn-in-hot-path,loop-heap-alloc', '')
+	lf_all := checks.LineFilter{ active: false }
+	diags := collect_all_diagnostics(g, &idx, mut reg, &lf_all)
 
 	mut unbounded_fields := []string{}
 	mut spawn_fns := []string{}
 	mut loop_allocs := 0
 	for d in diags {
-		if d.check_id == check_unbounded_struct_collection {
+		if d.check_id == checks.check_unbounded_struct_collection {
 			unbounded_fields << d.message
-		} else if d.check_id == check_goroutine_spawn_in_hot_path {
+		} else if d.check_id == checks.check_goroutine_spawn_in_hot_path {
 			spawn_fns << d.fn_id
-		} else if d.check_id == check_loop_heap_alloc {
+		} else if d.check_id == checks.check_loop_heap_alloc {
 			loop_allocs++
 		}
 	}
@@ -970,11 +972,11 @@ pub fn forward_step_cold_abort(xs []int) ! {
 	assert loop_allocs == 0, 'expected 0 loop-heap-alloc in cold abort blocks, got ${loop_allocs}'
 
 	// Hot runtime fn token matching precision.
-	assert !is_hot_runtime_fn('convert_bf16_to_f32')
-	assert !is_hot_runtime_fn('verify_header_magic')
-	assert !is_hot_runtime_fn('verify_model_weights')
-	assert is_hot_runtime_fn('conv2d_tiled')
-	assert is_hot_runtime_fn('forward_step')
+	assert !checks.is_hot_runtime_fn('convert_bf16_to_f32')
+	assert !checks.is_hot_runtime_fn('verify_header_magic')
+	assert !checks.is_hot_runtime_fn('verify_model_weights')
+	assert checks.is_hot_runtime_fn('conv2d_tiled')
+	assert checks.is_hot_runtime_fn('forward_step')
 
 	// CUDA XOR-swizzle detection in enclosing kernel body.
 	tmp := os.join_path(os.temp_dir(), 'es_graph_g1_${os.getpid()}')
@@ -985,7 +987,7 @@ pub fn forward_step_cold_abort(xs []int) ! {
 	os.write_file(os.join_path(tmp, 'kernels/cuda/g1/swiz.cu'), '__global__ void k_ok(float* out) {\n  __shared__ float s_tile[32][32];\n  int r = threadIdx.y;\n  int c = threadIdx.x;\n  s_tile[r][c ^ (r & 7)] = 1.0f;\n  out[0] = s_tile[r][c ^ (r & 7)];\n}\n__global__ void k_bad(float* out) {\n  __shared__ float s_plain[32][32];\n  int r = threadIdx.y;\n  int c = threadIdx.x;\n  s_plain[r][c] = 1.0f;\n  out[0] = s_plain[r][c];\n}\n') or {
 		panic(err)
 	}
-	mut reg_cu := new_check_registry('cuda-bank-conflict-pow2', '')
+	mut reg_cu := checks.new_check_registry('cuda-bank-conflict-pow2', '')
 	cu_diags := scan_cuda_advisory_checks(tmp, mut reg_cu)
 	assert cu_diags.len == 1, 'expected 1 bank conflict (k_bad only), got ${cu_diags}'
 	assert cu_diags[0].line == 9
@@ -1046,7 +1048,7 @@ pub fn handle_edit() {
 	fg_c := extract_text_ast('src/server/call.v', call_src, 'sha_h1_c')
 	fg_md := extract_text_ast('src/app/decl.v', same_mod_decl, 'sha_h1_md')
 	fg_mc := extract_text_ast('src/app/call.v', same_mod_call, 'sha_h1_mc')
-	g := SolutionGraph{
+	g := model.SolutionGraph{
 		files: {
 			'src/storage/decl.v': fg_d
 			'src/server/call.v':  fg_c
@@ -1126,15 +1128,15 @@ pub fn build_local_out() LocalOut {
 }
 '
 	fg_mem := extract_text_ast('src/kv/h1_mem.v', mem_src, 'sha_h1_mem')
-	g_mem := SolutionGraph{
+	g_mem := model.SolutionGraph{
 		files: {
 			'src/kv/h1_mem.v': fg_mem
 		}
 	}
 	idx_mem := build_graph_index(g_mem)
-	mut reg_mem := new_check_registry('unbounded-struct-collection', '')
-	lf_all := LineFilter{ active: false }
-	mem_diags := collect_filtered_diagnostics(g_mem, &idx_mem, mut reg_mem, &lf_all)
+	mut reg_mem := checks.new_check_registry('unbounded-struct-collection', '')
+	lf_all := checks.LineFilter{ active: false }
+	mem_diags := collect_all_diagnostics(g_mem, &idx_mem, mut reg_mem, &lf_all)
 	assert mem_diags.len == 1, 'expected only RingStore.unbounded_bad, got ${mem_diags}'
 	assert mem_diags[0].message.contains('RingStore.unbounded_bad')
 
@@ -1167,15 +1169,15 @@ pub fn forward_step_sim(n int) {
 '
 	fg_p := extract_text_ast('src/model/h1_perf.v', perf_src, 'sha_h1_p')
 	fg_dst := extract_text_ast('src/scheduler/h1_dst.v', dst_src, 'sha_h1_dst')
-	g_p := SolutionGraph{
+	g_p := model.SolutionGraph{
 		files: {
 			'src/model/h1_perf.v':    fg_p
 			'src/scheduler/h1_dst.v': fg_dst
 		}
 	}
 	idx_p := build_graph_index(g_p)
-	mut reg_p := new_check_registry('loop-heap-alloc', '')
-	p_diags := collect_filtered_diagnostics(g_p, &idx_p, mut reg_p, &lf_all)
+	mut reg_p := checks.new_check_registry('loop-heap-alloc', '')
+	p_diags := collect_all_diagnostics(g_p, &idx_p, mut reg_p, &lf_all)
 	assert p_diags.len == 0, 'expected 0 loop-heap-alloc in ensure_*, *_dst.v, dry_run, trace; got ${p_diags}'
 
 	// 4. CUDA bank-conflict: [WARPS][32] lane-indexed is GREEN; non-lane [WARPS][32] & [8][128] are RED.
@@ -1186,7 +1188,7 @@ pub fn forward_step_sim(n int) {
 	}
 	cu_code := '__global__ void k_lane_ok(float* out) {\n  const int lane = threadIdx.x & 31;\n  const int warp = threadIdx.x >> 5;\n  __shared__ float s_ok[8][32];\n  s_ok[warp][lane] = 1.0f;\n  out[lane] = s_ok[warp][lane];\n}\n__global__ void k_nonlane_bad(float* out) {\n  const int r = threadIdx.y;\n  const int c = threadIdx.x;\n  __shared__ float s_bad32[8][32];\n  s_bad32[r][c] = 1.0f;\n  out[0] = s_bad32[r][c];\n}\n__global__ void k_wide_bad(float* out) {\n  const int lane = threadIdx.x & 31;\n  __shared__ float s_bad128[8][128];\n  s_bad128[0][lane] = 1.0f;\n  out[0] = s_bad128[0][lane];\n}\n'
 	os.write_file(os.join_path(tmp, 'kernels/cuda/h1/bc.cu'), cu_code) or { panic(err) }
-	mut reg_cu := new_check_registry('cuda-bank-conflict-pow2', '')
+	mut reg_cu := checks.new_check_registry('cuda-bank-conflict-pow2', '')
 	cu_diags := scan_cuda_advisory_checks(tmp, mut reg_cu)
 	assert cu_diags.len == 2, 'expected 2 bank conflicts (s_bad32 and s_bad128), got ${cu_diags}'
 	assert cu_diags[0].line == 11
@@ -1231,7 +1233,7 @@ pub fn call_via_unsafe_and_if(mut h dep.Holder, job_id int) string {
 '
 	fg_d := extract_text_ast('src/dep/dep.v', decl_src, 'sha_d')
 	fg_c := extract_text_ast('src/app/app.v', call_src, 'sha_c')
-	g := SolutionGraph{
+	g := model.SolutionGraph{
 		files: {
 			'src/dep/dep.v': fg_d
 			'src/app/app.v': fg_c
@@ -1246,8 +1248,8 @@ pub fn call_via_unsafe_and_if(mut h dep.Holder, job_id int) string {
 		}
 	}
 	assert orphan_ids.len == 0, 'expected 0 dep method orphans, got ${orphan_ids}'
-	assert strip_type_wrappers('map[int]JobForwardState') == 'JobForwardState'
-	assert strip_type_wrappers('map[string]map[int]&Inner') == 'Inner'
+	assert model.strip_type_wrappers('map[int]JobForwardState') == 'JobForwardState'
+	assert model.strip_type_wrappers('map[string]map[int]&Inner') == 'Inner'
 }
 
 fn test_flag_c_symbols_indexing_positive_and_sabotage() {
@@ -1287,11 +1289,11 @@ fn test_flag_c_symbols_indexing_positive_and_sabotage() {
 	assert 'C.es_fi_missing' !in g.cpu_c_symbols
 	assert 'C.es_fi_escaped' !in g.cpu_c_symbols
 	idx := build_graph_index(g)
-	mut reg := new_check_registry('cuda-ffi-elf-mismatch', '')
-	lf := LineFilter{
+	mut reg := checks.new_check_registry('cuda-ffi-elf-mismatch', '')
+	lf := checks.LineFilter{
 		active: false
 	}
-	diags := collect_filtered_diagnostics(g, &idx, mut reg, &lf)
+	diags := collect_all_diagnostics(g, &idx, mut reg, &lf)
 	mut got_ids := map[string]bool{}
 	for d in diags {
 		got_ids[d.fn_id] = true
@@ -1301,4 +1303,115 @@ fn test_flag_c_symbols_indexing_positive_and_sabotage() {
 	assert 'cuda:C.es_fi_missing' in got_ids
 	assert 'cuda:C.es_fi_escaped' in got_ids
 }
+
+fn test_wave7b_resolver_gaps_comptime_closure_assoc_and_interface() {
+	// 1. Compound `$if` expression extracts all `?` flags and walks the active branch.
+	ct_src := 'module demo
+fn hw_crc() int { return 7 }
+fn sw_crc() int { return 1 }
+pub fn compute() int {
+	\$if (amd64 && sse42_crc32c ? ) || arm64_crc32c ? {
+		return hw_crc()
+	}
+	return sw_crc()
+}
+'
+	flags := extract_comptime_flags(ct_src)
+	assert 'sse42_crc32c' in flags
+	assert 'arm64_crc32c' in flags
+	ct_fg := extract_text_ast('src/demo/crc.v', ct_src, 'ct')
+	assert ct_fg.edges.any(it.to == 'fn:demo.hw_crc' && it.kind == model.edge_kind_calls)
+
+	// 2. Closure-captured pointer-cast receiver, `.assoc` spread init, and interface implementor (positive + negative).
+	res_src := 'module demo
+pub interface Port {
+	do_work() int
+}
+pub struct LiveImpl {}
+pub fn (l &LiveImpl) do_work() int { return 1 }
+pub struct DeadImpl {}
+pub fn (d &DeadImpl) do_work() int { return 2 }
+pub struct TargetA {}
+pub fn (mut a TargetA) shared_op() int { return 3 }
+pub struct TargetB {}
+pub fn (mut b TargetB) shared_op() int { return 4 }
+pub struct ReqA { x int }
+pub fn (r &ReqA) validate() int { return r.x }
+pub struct ReqB { x int }
+pub fn (r &ReqB) validate() int { return r.x }
+fn register_hook(cb fn () int) int { return cb() }
+pub fn entry(base ReqA) int {
+	mut p := &TargetA(unsafe { nil })
+	mut q := p
+	_ = register_hook(fn [mut q] () int {
+		return q.shared_op()
+	})
+	snapped := ReqA{
+		...base
+		x: 9
+	}
+	_ = Port(&LiveImpl{})
+	return snapped.validate()
+}
+'
+	res_fg := extract_text_ast('src/demo/res.v', res_src, 'res')
+	g := model.SolutionGraph{
+		files: {
+			'src/demo/res.v': res_fg
+		}
+	}
+	idx := build_graph_index(g)
+	_, orphans, _ := check_invariants(&idx, []string{}, false)
+	mut orphan_ids := map[string]bool{}
+	for o in orphans {
+		orphan_ids[o.node_id] = true
+	}
+	assert 'method:demo.TargetA.shared_op' !in orphan_ids, 'closure-captured cast receiver failed: ${orphans}'
+	assert 'method:demo.TargetB.shared_op' in orphan_ids, 'disambiguation weakened onto TargetB'
+	assert 'method:demo.ReqA.validate' !in orphan_ids, '.assoc spread init receiver failed: ${orphans}'
+	assert 'method:demo.ReqB.validate' in orphan_ids, 'disambiguation weakened onto ReqB'
+	assert 'method:demo.LiveImpl.do_work' !in orphan_ids, 'live interface implementor missed: ${orphans}'
+	assert 'method:demo.DeadImpl.do_work' in orphan_ids, 'uninstantiated interface implementor falsely exempted'
+}
+
+fn test_iface_chained_return_and_for_in_elem_receiver() {
+	src := 'module demo
+pub struct Snap { v int }
+pub fn (s Snap) to_json() int { return s.v }
+pub struct OtherSnap { v int }
+pub fn (s OtherSnap) to_json() int { return s.v }
+pub interface IProbe {
+	snapshot() Snap
+}
+pub struct Holder { probe &IProbe }
+pub struct PoolA {}
+pub fn (mut p PoolA) close() int { return 1 }
+pub struct PoolB {}
+pub fn (mut p PoolB) close() int { return 2 }
+pub struct Table { pools []PoolA }
+pub fn entry(h &Holder, mut t Table) int {
+	p := h.probe
+	for mut x in t.pools {
+		_ = x.close()
+	}
+	return p.snapshot().to_json()
+}
+'
+	fg := extract_text_ast('src/demo/chain.v', src, 'ch')
+	idx := build_graph_index(model.SolutionGraph{
+		files: {
+			'src/demo/chain.v': fg
+		}
+	})
+	_, orphans, _ := check_invariants(&idx, []string{}, false)
+	mut orphan_ids := map[string]bool{}
+	for o in orphans {
+		orphan_ids[o.node_id] = true
+	}
+	assert 'method:demo.Snap.to_json' !in orphan_ids, 'chained interface return failed: ${orphans}'
+	assert 'method:demo.OtherSnap.to_json' in orphan_ids, 'disambiguation weakened onto OtherSnap'
+	assert 'method:demo.PoolA.close' !in orphan_ids, 'for-in element receiver failed: ${orphans}'
+	assert 'method:demo.PoolB.close' in orphan_ids, 'disambiguation weakened onto PoolB'
+}
+
 

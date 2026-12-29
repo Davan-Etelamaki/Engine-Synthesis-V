@@ -44,6 +44,9 @@ pub fn canonical_telemetry_schema() TelemetrySchema {
 			TelemetrySchemaField{ key: 'active_slots', typ: .t_array, required: true },
 			TelemetrySchemaField{ key: 'active_slot_count', typ: .t_int, required: true, min_f64: 0.0, max_f64: 65536.0, has_bounds: true },
 			TelemetrySchemaField{ key: 'active_jobs', typ: .t_int, required: true, min_f64: 0.0, max_f64: 65536.0, has_bounds: true },
+			TelemetrySchemaField{ key: 'sm_count', typ: .t_int, required: true, min_f64: 0.0, max_f64: 65536.0, has_bounds: true },
+			TelemetrySchemaField{ key: 'prefill_jobs', typ: .t_int, required: true, min_f64: 0.0, max_f64: 65536.0, has_bounds: true },
+			TelemetrySchemaField{ key: 'decode_jobs', typ: .t_int, required: true, min_f64: 0.0, max_f64: 65536.0, has_bounds: true },
 			TelemetrySchemaField{ key: 'requests_total', typ: .t_int, required: true, min_f64: 0.0, max_f64: 9007199254740991.0, has_bounds: true },
 			TelemetrySchemaField{ key: 'prompt_tokens_total', typ: .t_int, required: true, min_f64: 0.0, max_f64: 9007199254740991.0, has_bounds: true },
 			TelemetrySchemaField{ key: 'completion_tokens_total', typ: .t_int, required: true, min_f64: 0.0, max_f64: 9007199254740991.0, has_bounds: true },
@@ -63,6 +66,13 @@ pub fn canonical_telemetry_schema() TelemetrySchema {
 					TelemetrySchemaField{ key: 'radix_prefix_hits', typ: .t_int, required: true, min_f64: 0.0, max_f64: 9007199254740991.0, has_bounds: true },
 					TelemetrySchemaField{ key: 'prefix_ram_hits', typ: .t_int, required: true, min_f64: 0.0, max_f64: 9007199254740991.0, has_bounds: true },
 					TelemetrySchemaField{ key: 'prefix_disk_hits', typ: .t_int, required: true, min_f64: 0.0, max_f64: 9007199254740991.0, has_bounds: true },
+					TelemetrySchemaField{ key: 'kv_vram_bytes', typ: .t_int, required: true, min_f64: 0.0, max_f64: 9007199254740991.0, has_bounds: true },
+					TelemetrySchemaField{ key: 'radix_index_bytes', typ: .t_int, required: true, min_f64: 0.0, max_f64: 9007199254740991.0, has_bounds: true },
+					TelemetrySchemaField{ key: 'evicted_pages', typ: .t_int, required: true, min_f64: 0.0, max_f64: 9007199254740991.0, has_bounds: true },
+					TelemetrySchemaField{ key: 'dropped_tokens', typ: .t_int, required: true, min_f64: 0.0, max_f64: 9007199254740991.0, has_bounds: true },
+					TelemetrySchemaField{ key: 'xpool_evictions', typ: .t_int, required: true, min_f64: 0.0, max_f64: 9007199254740991.0, has_bounds: true },
+					TelemetrySchemaField{ key: 'page_size', typ: .t_int, required: true, min_f64: 0.0, max_f64: 1_048_576.0, has_bounds: true },
+					TelemetrySchemaField{ key: 'disk_encrypted', typ: .t_bool, required: true },
 				]
 			},
 			TelemetrySchemaField{
@@ -121,10 +131,30 @@ pub fn canonical_telemetry_schema() TelemetrySchema {
 				children: [
 					TelemetrySchemaField{ key: 'top_k_count', typ: .t_int, required: true, min_f64: 0.0, max_f64: 4096.0, has_bounds: true },
 					TelemetrySchemaField{ key: 'layer0_entropy', typ: .t_float, required: true, min_f64: 0.0, max_f64: 64.0, has_bounds: true },
+					TelemetrySchemaField{ key: 'sampling_mode', typ: .t_string, required: true, enum_values: ['per_layer_d2h', 'layer0_eager_fallback', 'graph_replay_no_d2h', 'unavailable'] },
 				]
 			},
 			TelemetrySchemaField{ key: 'nvtx_folded', typ: .t_object, required: false },
-			TelemetrySchemaField{ key: 'nvml', typ: .t_object, required: false },
+			TelemetrySchemaField{
+				key:      'nvml'
+				typ:      .t_object
+				required: false
+				children: [
+					TelemetrySchemaField{ key: 'available', typ: .t_bool, required: true },
+					TelemetrySchemaField{ key: 'gated_reason', typ: .t_string, required: true },
+					TelemetrySchemaField{ key: 'gpu_util_pct', typ: .t_int, required: true, min_f64: 0.0, max_f64: 100.0, has_bounds: true },
+					TelemetrySchemaField{ key: 'mem_util_pct', typ: .t_int, required: true, min_f64: 0.0, max_f64: 100.0, has_bounds: true },
+					TelemetrySchemaField{ key: 'temp_c', typ: .t_int, required: true, min_f64: 0.0, max_f64: 200.0, has_bounds: true },
+					TelemetrySchemaField{ key: 'power_w', typ: .t_float, required: true, min_f64: 0.0, max_f64: 10000.0, has_bounds: true },
+					TelemetrySchemaField{ key: 'power_limit_w', typ: .t_float, required: true, min_f64: 0.0, max_f64: 10000.0, has_bounds: true },
+					TelemetrySchemaField{ key: 'sm_clock_mhz', typ: .t_int, required: true, min_f64: 0.0, max_f64: 10000.0, has_bounds: true },
+					TelemetrySchemaField{ key: 'vram_used_mib', typ: .t_int, required: true, min_f64: 0.0, max_f64: 100_000_000.0, has_bounds: true },
+					TelemetrySchemaField{ key: 'vram_total_mib', typ: .t_int, required: true, min_f64: 0.0, max_f64: 100_000_000.0, has_bounds: true },
+					TelemetrySchemaField{ key: 'throttle_mask', typ: .t_int, required: true, min_f64: 0.0, max_f64: 9007199254740991.0, has_bounds: true },
+					TelemetrySchemaField{ key: 'cuda_vram_used_bytes', typ: .t_int, required: false, min_f64: 0.0, max_f64: 9007199254740991.0, has_bounds: true },
+					TelemetrySchemaField{ key: 'cuda_vram_total_bytes', typ: .t_int, required: false, min_f64: 0.0, max_f64: 9007199254740991.0, has_bounds: true },
+				]
+			},
 			TelemetrySchemaField{ key: 'gpu_health', typ: .t_object, required: false, nullable: true },
 			TelemetrySchemaField{ key: 'api_monitor', typ: .t_object, required: false },
 			TelemetrySchemaField{

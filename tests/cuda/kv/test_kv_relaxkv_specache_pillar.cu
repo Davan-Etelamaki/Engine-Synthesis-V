@@ -1,6 +1,9 @@
 // Scope: RelaxKV Re-RoPE, SpecCache 2-bit page proxy scoring, and Pillar attention page reuse.
 // Targets: es_relaxkv_rerope_k_f16, es_specache_{pack_k_2bit,score_pages_2bit}, es_pillar_*.
 // Invariants: Re-RoPE group laws, 2-bit proxy monotonicity, NaN poison, HBM roofline, and sabotage RED arm.
+#include "es_kernels/kv_attn.h"
+#include "es_kernels/kv_cache.h"
+#include "es_kernels/ops.h"
 #include "test_common.cuh"
 #include <cuda_fp8.h>
 #include <algorithm>

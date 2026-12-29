@@ -60,7 +60,7 @@ Name files after the **domain, kernel, or invariant** they implement or verify â
 - `*_full_coverage*`
 - `test_hotpath_*_coverage*`
 
-Prefer specific, durable names such as `tests/cuda/kv/test_sealkv_paged_tc_prefill.cu` or `src/kv/kv_radix_pagetable_test.v`.
+Prefer specific, durable names such as `tests/cuda/kv/test_sealkv_paged_tc_prefill.cu` or `src/integration/kv_radix_pagetable_test.v`.
 
 ## 3. Mandatory Header Docblock (Test & Proof Files)
 

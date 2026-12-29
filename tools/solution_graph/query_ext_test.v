@@ -4,6 +4,8 @@
 // C include_report, JSONL fixit expect guards, refgraph, and PageRank.
 module main
 
+import checks
+import model
 import math
 import os
 
@@ -20,23 +22,23 @@ fn test_transactional_partial_cache_invalidation_and_lock() {
 	}
 	os.write_file(os.join_path(dir, 'src/keep.v'), 'module m\n') or { assert false }
 	cache_path := os.join_path(dir, '.v3cache/sg.json')
-	mut g := SolutionGraph{
-		schema_version: graph_schema_version
+	mut g := model.SolutionGraph{
+		schema_version: model.graph_schema_version
 		repo_root:      dir
 		files:          {
-			'src/keep.v':    FileGraph{
+			'src/keep.v':    model.FileGraph{
 				path:           'src/keep.v'
 				sha256:         'aaa'
 				api_sig_sha256: 'bbb'
 				parse_ok:       true
 			}
-			'src/gone.v':    FileGraph{
+			'src/gone.v':    model.FileGraph{
 				path:           'src/gone.v'
 				sha256:         'ccc'
 				api_sig_sha256: 'ddd'
 				parse_ok:       true
 			}
-			'src/nostr.v':   FileGraph{
+			'src/nostr.v':   model.FileGraph{
 				path:           'src/nostr.v'
 				sha256:         'eee'
 				api_sig_sha256: ''
@@ -62,12 +64,12 @@ fn test_transactional_partial_cache_invalidation_and_lock() {
 	assert 'src/nostr.v' !in loaded.files
 
 	// Only STALE_NAME when gone.v is removed and nostr.v is omitted.
-	g2 := SolutionGraph{
-		schema_version: graph_schema_version
+	g2 := model.SolutionGraph{
+		schema_version: model.graph_schema_version
 		repo_root:      dir
 		files:          {
-			'src/keep.v': FileGraph{ path: 'src/keep.v', sha256: 'aaa', api_sig_sha256: 'bbb', parse_ok: true }
-			'src/gone.v': FileGraph{ path: 'src/gone.v', sha256: 'ccc', api_sig_sha256: 'ddd', parse_ok: true }
+			'src/keep.v': model.FileGraph{ path: 'src/keep.v', sha256: 'aaa', api_sig_sha256: 'bbb', parse_ok: true }
+			'src/gone.v': model.FileGraph{ path: 'src/gone.v', sha256: 'ccc', api_sig_sha256: 'ddd', parse_ok: true }
 		}
 	}
 	save_cached_graph(cache_path, g2) or { assert false }
@@ -76,31 +78,31 @@ fn test_transactional_partial_cache_invalidation_and_lock() {
 }
 
 fn test_strict_seed_resolution_exit_codes_and_via_metadata() {
-	g := SolutionGraph{
+	g := model.SolutionGraph{
 		files: {
-			'src/a/a.v': FileGraph{
+			'src/a/a.v': model.FileGraph{
 				path:        'src/a/a.v'
 				module_name: 'a'
 				nodes:       [
-					GraphNode{ id: 'fn:a.dup', kind: node_kind_fn, name: 'dup', module_name: 'a', file: 'src/a/a.v', line: 10, end_line: 20 },
-					GraphNode{ id: 'fn:a.uniq', kind: node_kind_fn, name: 'uniq', module_name: 'a', file: 'src/a/a.v', line: 30, end_line: 30 },
+					model.GraphNode{ id: 'fn:a.dup', kind: model.node_kind_fn, name: 'dup', module_name: 'a', file: 'src/a/a.v', line: 10, end_line: 20 },
+					model.GraphNode{ id: 'fn:a.uniq', kind: model.node_kind_fn, name: 'uniq', module_name: 'a', file: 'src/a/a.v', line: 30, end_line: 30 },
 				]
 			}
-			'src/b/b.v': FileGraph{
+			'src/b/b.v': model.FileGraph{
 				path:        'src/b/b.v'
 				module_name: 'b'
 				nodes:       [
-					GraphNode{ id: 'fn:b.dup', kind: node_kind_fn, name: 'dup', module_name: 'b', file: 'src/b/b.v', line: 5, end_line: 9 },
+					model.GraphNode{ id: 'fn:b.dup', kind: model.node_kind_fn, name: 'dup', module_name: 'b', file: 'src/b/b.v', line: 5, end_line: 9 },
 				]
 			}
 		}
 	}
 	idx := build_graph_index(g)
 	r_miss := resolve_seed_strict(&idx, 'no_such_sym')
-	assert r_miss.exit_rc == exit_seed_not_found && r_miss.matches.len == 0
+	assert r_miss.exit_rc == model.exit_seed_not_found && r_miss.matches.len == 0
 
 	r_amb := resolve_seed_strict(&idx, 'dup')
-	assert r_amb.exit_rc == exit_seed_ambiguous && r_amb.matches.len == 2
+	assert r_amb.exit_rc == model.exit_seed_ambiguous && r_amb.matches.len == 2
 
 	r_exact := resolve_seed_strict(&idx, 'fn:a.dup')
 	assert r_exact.exit_rc == 0 && r_exact.matches.len == 1
@@ -171,14 +173,14 @@ fn test_branch_guards_suppressions_include_report_fixits_refgraph_pagerank() {
 
 	// 4. JSONL fixits expect guard.
 	fixits := build_fixits_jsonl([
-		CheckDiagnostic{
-			check_id: check_unused_param
+		model.CheckDiagnostic{
+			check_id: checks.check_unused_param
 			severity: 'warn'
 			file:     'src/demo/alpha_core.v'
 			line:     3
 			message:  'unused parameter `unused_x`'
 		},
-		CheckDiagnostic{
+		model.CheckDiagnostic{
 			check_id: 'other-check'
 			severity: 'error'
 			file:     'src/demo/alpha_core.v'
@@ -201,19 +203,19 @@ fn test_branch_guards_suppressions_include_report_fixits_refgraph_pagerank() {
 		&& redges[0].to_file == 'src/demo/alpha_core.v' && redges[0].token == 'alpha_core'
 
 	// 6. Personalized PageRank mass conservation and ordering (seed > direct caller > transitive).
-	pg := SolutionGraph{
+	pg := model.SolutionGraph{
 		files: {
-			'src/p/p.v': FileGraph{
+			'src/p/p.v': model.FileGraph{
 				path:        'src/p/p.v'
 				module_name: 'p'
 				nodes:       [
-					GraphNode{ id: 'fn:p.seed', kind: node_kind_fn, name: 'seed', file: 'src/p/p.v', line: 1 },
-					GraphNode{ id: 'fn:p.caller1', kind: node_kind_fn, name: 'caller1', file: 'src/p/p.v', line: 5 },
-					GraphNode{ id: 'fn:p.caller2', kind: node_kind_fn, name: 'caller2', file: 'src/p/p.v', line: 9 },
+					model.GraphNode{ id: 'fn:p.seed', kind: model.node_kind_fn, name: 'seed', file: 'src/p/p.v', line: 1 },
+					model.GraphNode{ id: 'fn:p.caller1', kind: model.node_kind_fn, name: 'caller1', file: 'src/p/p.v', line: 5 },
+					model.GraphNode{ id: 'fn:p.caller2', kind: model.node_kind_fn, name: 'caller2', file: 'src/p/p.v', line: 9 },
 				]
 				edges:       [
-					GraphEdge{ from: 'fn:p.caller1', to: 'fn:p.seed', kind: edge_kind_calls, file: 'src/p/p.v', line: 6 },
-					GraphEdge{ from: 'fn:p.caller2', to: 'fn:p.caller1', kind: edge_kind_calls, file: 'src/p/p.v', line: 10 },
+					model.GraphEdge{ from: 'fn:p.caller1', to: 'fn:p.seed', kind: model.edge_kind_calls, file: 'src/p/p.v', line: 6 },
+					model.GraphEdge{ from: 'fn:p.caller2', to: 'fn:p.caller1', kind: model.edge_kind_calls, file: 'src/p/p.v', line: 10 },
 				]
 			}
 		}

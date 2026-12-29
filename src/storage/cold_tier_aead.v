@@ -4,15 +4,7 @@ import crypto.aes
 import crypto.hmac
 import crypto.sha256
 import os
-
-#flag -I @VMODROOT/src/storage
-#include <stddef.h>
-
-// Emit a volatile byte-wipe helper so optimizing compilers cannot eliminate
-// key/buffer zeroization as a dead store.
-#insert "@VMODROOT/src/storage/volatile_zero.h"
-
-fn C.esv_volatile_zero(ptr voidptr, len u64)
+import sys
 
 pub const cold_aead_key_len = 32
 pub const cold_aead_nonce_len = 12
@@ -35,7 +27,7 @@ pub fn shred_bytes(mut buf []u8) {
 	if buf.len == 0 {
 		return
 	}
-	C.esv_volatile_zero(buf.data, u64(buf.len))
+	sys.volatile_zero(buf.data, u64(buf.len))
 }
 
 // hkdf_sha256 implements RFC 5869 HKDF with HMAC-SHA256.
@@ -325,26 +317,26 @@ const disk_tier_epoch_file = 'index.epoch'
 const disk_tier_gen_file = 'index.gen'
 
 fn read_bytes_safe_nofollow(path string) ![]u8 {
-	fd := C.open(&char(path.str), C.O_RDONLY | disk_open_safe_flags, u32(0))
+	fd := sys.open(path, sys.o_rdonly | disk_open_safe_flags)
 	if fd < 0 {
-		return error('safe open failed for ${path} (errno=${C.errno})')
+		return error('safe open failed for ${path} (errno=${sys.last_errno()})')
 	}
 	defer {
-		if C.close(fd) != 0 {
-			eprintln('[disk_tier] WARN: close failed on ${path} (errno=${C.errno})')
+		if sys.close(fd) != 0 {
+			eprintln('[disk_tier] WARN: close failed on ${path} (errno=${sys.last_errno()})')
 		}
 	}
-	mut st := C.stat{}
-	if C.fstat(fd, &st) != 0 {
-		return error('fstat failed for ${path} (errno=${C.errno})')
+	st_rc, st := sys.fstat(fd)
+	if st_rc != 0 {
+		return error('fstat failed for ${path} (errno=${sys.last_errno()})')
 	}
-	if (u32(st.st_mode) & l13_s_ifmt) != l13_s_ifreg || st.st_size < 0 {
+	if !st.is_reg() || st.size < 0 {
 		return error('not a valid regular file: ${path}')
 	}
-	if u64(st.st_size) > u64(0x7fffffff) {
-		return error('file too large: ${path} (${st.st_size} B)')
+	if u64(st.size) > u64(0x7fffffff) {
+		return error('file too large: ${path} (${st.size} B)')
 	}
-	sz := int(st.st_size)
+	sz := int(st.size)
 	mut out := []u8{len: sz}
 	if sz > 0 {
 		nr := pread_all(fd, out.data, sz, 0)
@@ -366,24 +358,26 @@ fn write_sidecar_atomic(dir string, filename string, buf []u8, tmp_tag string) !
 	}
 	target := os.join_path(dir, filename)
 	tmp_path := unique_temp_path(target)
-	fd := C.open(&char(tmp_path.str), C.O_WRONLY | C.O_CREAT | C.O_EXCL | disk_open_safe_flags,
+	fd := sys.open_mode(tmp_path, sys.o_wronly | sys.o_creat | sys.o_excl | disk_open_safe_flags,
 		u32(0o600))
 	if fd < 0 {
-		return error('failed to open sidecar tmp ${tmp_path} (errno=${C.errno})')
+		return error('failed to open sidecar tmp ${tmp_path} (errno=${sys.last_errno()})')
 	}
 	wn := pwrite_all(fd, buf.data, buf.len, 0)
 	if wn != buf.len {
-		if C.close(fd) != 0 {
-			eprintln('[disk_tier] WARN: close failed on ${tmp_path} (errno=${C.errno})')
+		if sys.close(fd) != 0 {
+			eprintln('[disk_tier] WARN: close failed on ${tmp_path} (errno=${sys.last_errno()})')
 		}
 		remove_tmp_checked(tmp_path, tmp_tag)
 		return error('short write on sidecar tmp ${tmp_path}: ${wn}/${buf.len}')
 	}
-	fs_rc := C.fsync(fd)
-	cl_rc := C.close(fd)
+	fs_rc := sys.fsync(fd)
+	fs_err := if fs_rc != 0 { sys.last_errno() } else { 0 }
+	cl_rc := sys.close(fd)
 	if fs_rc != 0 || cl_rc != 0 {
+		err_no := if fs_rc != 0 { fs_err } else { sys.last_errno() }
 		remove_tmp_checked(tmp_path, tmp_tag)
-		return error('fsync/close failed on sidecar tmp ${tmp_path} (errno=${C.errno})')
+		return error('fsync/close failed on sidecar tmp ${tmp_path} (errno=${err_no})')
 	}
 	os.mv(tmp_path, target) or {
 		remove_tmp_checked(tmp_path, tmp_tag)

@@ -4,14 +4,19 @@
 //   Prune block B strictly when sum_h UB_h + eps_w < tau_2048 => recall@2048 == 1.0000 exact.
 //   Shared-prefix LSE combine: exact associative base-2 log-sum-exp merge for prefix + suffix attention.
 
+#include "es_kernels/nemochonk.h"
 #include "nc_proof_common.cuh"
-#include "../../../kernels/cuda/nemochonk/nc_dsa_fp8_common.cuh"
+#include "../../../kernels/cuda/nemochonk/dsa/nc_dsa_fp8_common.cuh"
 
 extern "C" {
 es_status_t es_nc_dsa_kv_quant_append_fp8(
     const void* k_f16, const void* v_f16, const void* idx_k_f16,
     void* k_fp8, float* k_scale, void* v_fp8, float* v_scale, void* idx_k_fp8, float* idx_k_scale,
     int32_t rows, int32_t dst_pos, int32_t kv_heads, int32_t head_dim, int32_t idx_dim, int32_t kv_cap, es_stream_t stream);
+es_status_t es_nc_dsa_indexer_topk_f16(
+    const void* q_idx, const void* k_idx, const void* w_idx,
+    int32_t* out_topk_indices, int32_t num_queries, int32_t kv_len, int32_t q_pos_offset,
+    int32_t h_idx, int32_t d_idx, int32_t topk, es_stream_t stream);
 es_status_t es_nc_dsa_indexer_topk_fp8(
     const void* q_idx_f16, const void* k_idx_fp8, const float* k_idx_scale, const void* w_idx_f16,
     int32_t* out_topk, int32_t num_queries, int32_t kv_len, int32_t q_pos_offset,
@@ -355,7 +360,10 @@ static void test_dsa_pruned_exact_recall_scales() {
             ES_CHECK(es_nc_dsa_indexer_topk_fp8(gq.cptr(), gk8_ref.cptr(), gks_ref.cptr(), gw.cptr(), go_r.ptr(), 1, kv_len, kv_len - 1, kH, kD, kTopk, nullptr));
             CUDA_CHECK(cudaDeviceSynchronize());
             rp = go_p.download(); rr = go_r.download();
-            int32_t ov_bad = 0; for (int32_t i = 0; i < kTopk; ++i) if (rp[i] != rr[i]) ++ov_bad;
+            int32_t ov_bad = 0;
+            for (int32_t i = 0; i < kTopk; ++i) {
+                if (rp[i] != rr[i]) ++ov_bad;
+            }
             Err eo; eo.max_abs = static_cast<double>(ov_bad);
             report("p10b_idx_pruned_overwrite_invalidates", ov_bad == 0 && go_p.verify_canaries("idx_ov"), eo, 0.0, 0.0, "[spike overwrite exact]");
         }
@@ -368,8 +376,11 @@ static void test_prefix_lse_combine_exact() {
     // Build single-pass exact attention over kP + kS and split (prefix, suffix) LSE merge.
     std::vector<double> q(kDim), k(kTot * kDim), v(kTot * kDim);
     for (int32_t d = 0; d < kDim; ++d) q[d] = rng.uniform(-0.4f, 0.4f);
-    for (int32_t t = 0; t < kTot; ++t) for (int32_t d = 0; d < kDim; ++d) {
-        k[t * kDim + d] = rng.uniform(-0.4f, 0.4f); v[t * kDim + d] = rng.uniform(-0.8f, 0.8f);
+    for (int32_t t = 0; t < kTot; ++t) {
+        for (int32_t d = 0; d < kDim; ++d) {
+            k[t * kDim + d] = rng.uniform(-0.4f, 0.4f);
+            v[t * kDim + d] = rng.uniform(-0.8f, 0.8f);
+        }
     }
     const double sm_log2 = (1.0 / std::sqrt(static_cast<double>(kDim))) * 1.4426950408889634074;
     auto run_range = [&](int32_t lo, int32_t hi, std::vector<double>& out_acc, double& m_out, double& l_out) {
@@ -378,7 +389,8 @@ static void test_prefix_lse_combine_exact() {
         l_out = 0.0;
         std::vector<double> sc(hi - lo);
         for (int32_t t = lo; t < hi; ++t) {
-            double dot = 0.0; for (int32_t d = 0; d < kDim; ++d) dot += q[d] * k[t * kDim + d];
+            double dot = 0.0;
+            for (int32_t d = 0; d < kDim; ++d) dot += q[d] * k[t * kDim + d];
             sc[t - lo] = dot * sm_log2; m_out = std::max(m_out, sc[t - lo]);
         }
         for (int32_t t = lo; t < hi; ++t) {
@@ -398,9 +410,11 @@ static void test_prefix_lse_combine_exact() {
     std::vector<float> hlp = {static_cast<float>(l_p), 3.0f, 0.0f, static_cast<float>(l_p)};
     std::vector<float> hms = {static_cast<float>(m_s), -40.0f, static_cast<float>(m_s), -INFINITY};
     std::vector<float> hls = {static_cast<float>(l_s), 5.0f, static_cast<float>(l_s), 0.0f};
-    for (int32_t c = 0; c < kCases; ++c) for (int32_t d = 0; d < kDim; ++d) {
-        hop[c * kDim + d] = (c == 2) ? 0.0f : static_cast<float>(acc_p[d]);
-        hos[c * kDim + d] = (c == 3) ? 0.0f : static_cast<float>(acc_s[d]);
+    for (int32_t c = 0; c < kCases; ++c) {
+        for (int32_t d = 0; d < kDim; ++d) {
+            hop[c * kDim + d] = (c == 2) ? 0.0f : static_cast<float>(acc_p[d]);
+            hos[c * kDim + d] = (c == 3) ? 0.0f : static_cast<float>(acc_s[d]);
+        }
     }
     GuardedBuf<float> gop(hop.size()), gos(hos.size()), gmp(kCases), glp(kCases), gms(kCases), gls(kCases);
     GuardedBuf<float> gono(hop.size()), gonu(hop.size()), glsen(kCases), gmout(kCases), glout(kCases);
@@ -436,6 +450,99 @@ static void test_prefix_lse_combine_exact() {
            e, 1e-5, 1e-5, "[prefix+suffix+shift+empty exact]");
 }
 
+static void test_dsa_prefill_multitile_parity() {
+    // At kv_len=262144, per_row_bytes ~= 1.04 MiB => max_chunk=48 (rounded down to multiple of 16).
+    // num_queries=53 forces two tiles: tile 0 = 48 (TC fast path on FP8), tile 1 = 5 (non-TC tail).
+    Rng rng(0xF41601u);
+    constexpr int32_t kKvLen = 262144, kQueries = 53, kTile0 = 48, kH = 4, kD = 128, kTopk = 2048;
+    const int32_t q_off = kKvLen - kQueries;
+    std::vector<half> hq(static_cast<size_t>(kQueries) * kH * kD);
+    std::vector<half> hw(static_cast<size_t>(kQueries) * kH);
+    for (auto& v : hq) v = f32_to_h(rng.uniform(-0.4f, 0.4f));
+    for (auto& v : hw) v = f32_to_h(rng.uniform(0.1f, 0.9f));
+
+    std::vector<uint8_t> hk8(static_cast<size_t>(kKvLen) * kD);
+    std::vector<float> hks(kKvLen);
+    std::vector<half> hk16(static_cast<size_t>(kKvLen) * kD);
+    for (int32_t j = 0; j < kKvLen; ++j) {
+        const bool spike = ((j % 127) == 0);
+        hks[j] = spike ? 0.5f : 0.125f;
+        for (int32_t d = 0; d < kD; ++d) {
+            const uint8_t mag = static_cast<uint8_t>(1u + ((j * 17 + d * 31) % 60));
+            const uint8_t sign = (((j + d * 3) & 1) != 0) ? 0x80u : 0x00u;
+            const uint8_t b = static_cast<uint8_t>(sign | mag);
+            hk8[static_cast<size_t>(j) * kD + d] = b;
+            hk16[static_cast<size_t>(j) * kD + d] = f32_to_h(nc_e4m3fn_to_f32_sw(b) * hks[j]);
+        }
+    }
+
+    GuardedBuf<half> gq(hq.size()), gw(hw.size()), gk16(hk16.size());
+    GuardedBuf<uint8_t> gk8(hk8.size());
+    GuardedBuf<float> gks(hks.size());
+    gq.upload(hq);
+    gw.upload(hw);
+    gk16.upload(hk16);
+    gk8.upload(hk8);
+    gks.upload(hks);
+
+    GuardedBuf<int32_t> go_mt(static_cast<size_t>(kQueries) * kTopk);
+    GuardedBuf<int32_t> go_t0(static_cast<size_t>(kTile0) * kTopk);
+    GuardedBuf<int32_t> go_r1(kTopk);
+    go_mt.poison_and_verify();
+    go_t0.poison_and_verify();
+    go_r1.poison_and_verify();
+
+    // FP8 multi-tile (48 + 5) vs single-tile TC reference (tile 0) & single-row vec reference (tile 1).
+    ES_CHECK(es_nc_dsa_indexer_topk_fp8(gq.cptr(), gk8.cptr(), gks.cptr(), gw.cptr(), go_mt.ptr(), kQueries, kKvLen, q_off, kH, kD, kTopk, nullptr));
+    ES_CHECK(es_nc_dsa_indexer_topk_fp8(gq.cptr(), gk8.cptr(), gks.cptr(), gw.cptr(), go_t0.ptr(), kTile0, kKvLen, q_off, kH, kD, kTopk, nullptr));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    auto r_mt = go_mt.download(), r_t0 = go_t0.download();
+    int32_t bad_fp8 = 0;
+    const int32_t t0_rows[] = {0, 15, 16, 47};
+    for (int32_t r : t0_rows) {
+        for (int32_t i = 0; i < kTopk; ++i) {
+            if (r_mt[static_cast<size_t>(r) * kTopk + i] != r_t0[static_cast<size_t>(r) * kTopk + i]) ++bad_fp8;
+        }
+    }
+    const int32_t tail_rows[] = {48, 52};
+    for (int32_t r : tail_rows) {
+        ES_CHECK(es_nc_dsa_indexer_topk_fp8(
+            gq.cptr() + static_cast<size_t>(r) * kH * kD, gk8.cptr(), gks.cptr(),
+            gw.cptr() + static_cast<size_t>(r) * kH, go_r1.ptr(), 1, kKvLen, q_off + r, kH, kD, kTopk, nullptr));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        auto rr = go_r1.download();
+        for (int32_t i = 0; i < kTopk; ++i) {
+            if (r_mt[static_cast<size_t>(r) * kTopk + i] != rr[i]) ++bad_fp8;
+        }
+    }
+    Err ef8; ef8.max_abs = static_cast<double>(bad_fp8);
+    report("f4_dsa_fp8_prefill_multitile_parity",
+           bad_fp8 == 0 && go_mt.verify_canaries("f4_fp8_mt") && go_t0.verify_canaries("f4_fp8_t0") && go_r1.verify_canaries("f4_fp8_r1"),
+           ef8, 0.0, 0.0, "[256K kv_len, 53 rows => 48(TC)+5(vec) exact]");
+
+    // FP16 multi-tile (48 + 5) vs single-row reference across all boundary rows.
+    go_mt.poison_and_verify(); go_r1.poison_and_verify();
+    ES_CHECK(es_nc_dsa_indexer_topk_f16(gq.cptr(), gk16.cptr(), gw.cptr(), go_mt.ptr(), kQueries, kKvLen, q_off, kH, kD, kTopk, nullptr));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    auto r_mt16 = go_mt.download();
+    int32_t bad_f16 = 0;
+    const int32_t all_rows[] = {0, 15, 16, 47, 48, 52};
+    for (int32_t r : all_rows) {
+        ES_CHECK(es_nc_dsa_indexer_topk_f16(
+            gq.cptr() + static_cast<size_t>(r) * kH * kD, gk16.cptr(),
+            gw.cptr() + static_cast<size_t>(r) * kH, go_r1.ptr(), 1, kKvLen, q_off + r, kH, kD, kTopk, nullptr));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        auto rr = go_r1.download();
+        for (int32_t i = 0; i < kTopk; ++i) {
+            if (r_mt16[static_cast<size_t>(r) * kTopk + i] != rr[i]) ++bad_f16;
+        }
+    }
+    Err ef16; ef16.max_abs = static_cast<double>(bad_f16);
+    report("f4_dsa_f16_prefill_multitile_parity",
+           bad_f16 == 0 && go_mt.verify_canaries("f4_f16_mt") && go_r1.verify_canaries("f4_f16_r1"),
+           ef16, 0.0, 0.0, "[256K kv_len, 53 rows => 48+5 exact]");
+}
+
 }  // namespace
 
 int main() {
@@ -446,5 +553,6 @@ int main() {
     test_dsa_block_ub_sabotage_red();
     test_dsa_pruned_exact_recall_scales();
     test_prefix_lse_combine_exact();
+    test_dsa_prefill_multitile_parity();
     return print_suite_summary("test_nc_proofs_dsa_pruning");
 }

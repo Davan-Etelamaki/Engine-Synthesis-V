@@ -2,7 +2,7 @@
 // Targets: es_gdn_neumann_inv64_f32, es_gdn_sparse_state_snap_f32.
 // Invariants: FP64 CPU sequential oracle parity, residual ||(I+A)T-I||, NaN poison + 256B OOB canaries, 2-stream iso.
 #include "test_common.cuh"
-#include "es_kernels/es_gdn_tp_gap.h"
+#include "es_kernels/gdn.h"
 
 namespace {
 
@@ -379,8 +379,8 @@ static void test_two_stream_and_invalid_args(int& fails) {
     cudaStream_t s1 = nullptr, s2 = nullptr;
     CUDA_CHECK(cudaStreamCreate(&s1));
     CUDA_CHECK(cudaStreamCreate(&s2));
-    ES_CHECK(es_gdn_neumann_inv64_f32(da1.cptr(), dt1.ptr(), n_mats, BT, s1));
-    ES_CHECK(es_gdn_neumann_inv64_f32(da2.cptr(), dt2.ptr(), n_mats, BT, s2));
+    ES_CHECK(es_gdn_neumann_inv64_f32(da1.cptr(), dt1.ptr(), n_mats, BT, reinterpret_cast<es_stream_t>(s1)));
+    ES_CHECK(es_gdn_neumann_inv64_f32(da2.cptr(), dt2.ptr(), n_mats, BT, reinterpret_cast<es_stream_t>(s2)));
     CUDA_CHECK(cudaStreamSynchronize(s1));
     CUDA_CHECK(cudaStreamSynchronize(s2));
     CUDA_CHECK(cudaStreamDestroy(s1));

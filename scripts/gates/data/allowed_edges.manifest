@@ -1,0 +1,634 @@
+# manifest_id: ESV-ALLOWED-EDGES-2026-12-28
+# standard_ref: docs/ARCHITECTURE_STANDARD.md#4
+# repo_contract_version: 1.0.1
+# zero_range_grants: true
+# schema: src_pkg<TAB>dst_pkg (exact single-edge grants only; no wildcards, braces, or ranges)
+#
+# Exact live acyclic production DAG (74 packages, 433 edges, 0 SCC cycles).
+# All legacy substrate entries and TEMP_PRESPLIT_COMPAT sections retired.
+# Known live cross-edges retained verbatim to match current src/ without illegal edges:
+#   - config -> contracts (L0 -> L0 DTO types; src/config/runtime_config*.v)
+#   - media -> sys (L0 -> L1 open-flag constants; src/media/residency.v:5)
+#   - cuda -> sys (L1 -> L1 resource guard forwarding shim; src/cuda/hardware_resource_guard.v:7)
+#
+# Layer map (Layers 0-5):
+#   L5: main, server/{admin,http,image_agent,image_agent/critic,image_routes,infra,
+#       prompt_assist,protocols/anthropic,protocols/mcp,protocols/ollama,protocols/openai,
+#       protocols/shared,security,web_tools,wire}
+#   L4: scheduler, scheduler/{core,infra,policy}
+#   L3: model/{adapters,cpu,dflash,embed,nemochonk,qwen4,qwen4/dispatch,qwen4/infra,qwen4/runtime},
+#       diffusion/{core,cpu_arch,cpu_arch_te,engine,gpu_pipeline,gpu_qwen,gpu_sd_flux,
+#       gpu_weights,guidance,imaging,ops,preproc}, planner
+#   L2: loader/{exlr8,fitq,manifest,ple,runtime}, multimodal,
+#       cognition/{consensus,dfa,grammar,jinja,parser,policy},
+#       kv/{alloc,codecs,core,gdn}, draft/{control,methods,replay,store,template}
+#   L1: cuda, storage, weight_reader, recovery, sys, sys/{cpu_ops,telemetry}
+#   L0: contracts, config, media, tokenizer
+#
+# Non-prod: src/integration/ may import L0-L5 (outbound exempt); prod -> integration FORBIDDEN.
+# Tooling: tools/gate_scan/, tools/solution_graph/ are standalone CLIs (never imported by src/ prod).
+
+# ============================================================================
+# Layer 5
+# ============================================================================
+
+# L5: main (38 edges)
+main	cognition/parser
+main	cognition/policy
+main	config
+main	contracts
+main	cuda
+main	diffusion/engine
+main	draft/control
+main	draft/store
+main	kv/codecs
+main	kv/core
+main	loader/exlr8
+main	loader/fitq
+main	loader/manifest
+main	loader/ple
+main	loader/runtime
+main	media
+main	model/adapters
+main	model/cpu
+main	model/dflash
+main	model/embed
+main	model/qwen4
+main	model/qwen4/infra
+main	multimodal
+main	planner
+main	scheduler/core
+main	scheduler/policy
+main	server/admin
+main	server/http
+main	server/image_agent
+main	server/image_routes
+main	server/infra
+main	server/prompt_assist
+main	server/security
+main	storage
+main	sys
+main	sys/telemetry
+main	tokenizer
+main	weight_reader
+
+# L5: server/admin (9 edges)
+server/admin	config
+server/admin	contracts
+server/admin	diffusion/engine
+server/admin	scheduler
+server/admin	server/image_routes
+server/admin	server/infra
+server/admin	sys
+server/admin	sys/telemetry
+server/admin	tokenizer
+
+# L5: server/http (20 edges)
+server/http	cognition/consensus
+server/http	config
+server/http	contracts
+server/http	diffusion/core
+server/http	diffusion/engine
+server/http	kv/codecs
+server/http	scheduler
+server/http	server/admin
+server/http	server/image_agent
+server/http	server/image_routes
+server/http	server/infra
+server/http	server/prompt_assist
+server/http	server/protocols/anthropic
+server/http	server/protocols/mcp
+server/http	server/protocols/ollama
+server/http	server/protocols/openai
+server/http	server/security
+server/http	server/web_tools
+server/http	server/wire
+server/http	sys
+server/http	sys/telemetry
+server/http	tokenizer
+
+# L5: server/image_agent (13 edges)
+server/image_agent	contracts
+server/image_agent	diffusion/core
+server/image_agent	diffusion/engine
+server/image_agent	diffusion/imaging
+server/image_agent	diffusion/ops
+server/image_agent	diffusion/preproc
+server/image_agent	media
+server/image_agent	server/image_agent/critic
+server/image_agent	server/infra
+server/image_agent	server/prompt_assist
+server/image_agent	server/web_tools
+server/image_agent	server/wire
+server/image_agent	sys
+
+# L5: server/image_agent/critic (8 edges)
+server/image_agent/critic	contracts
+server/image_agent/critic	diffusion/core
+server/image_agent/critic	diffusion/imaging
+server/image_agent/critic	server/infra
+server/image_agent/critic	server/prompt_assist
+server/image_agent/critic	server/web_tools
+server/image_agent/critic	server/wire
+server/image_agent/critic	sys
+
+# L5: server/image_routes (10 edges)
+server/image_routes	diffusion/core
+server/image_routes	diffusion/engine
+server/image_routes	diffusion/imaging
+server/image_routes	diffusion/ops
+server/image_routes	diffusion/preproc
+server/image_routes	media
+server/image_routes	server/image_agent
+server/image_routes	server/infra
+server/image_routes	server/prompt_assist
+server/image_routes	server/wire
+
+# L5: server/infra (7 edges)
+server/infra	config
+server/infra	contracts
+server/infra	server/security
+server/infra	server/wire
+server/infra	sys
+server/infra	sys/telemetry
+server/infra	tokenizer
+
+# L5: server/prompt_assist (5 edges)
+server/prompt_assist	diffusion/core
+server/prompt_assist	diffusion/ops
+server/prompt_assist	diffusion/preproc
+server/prompt_assist	server/infra
+server/prompt_assist	server/wire
+
+# L5: server/protocols/anthropic (7 edges)
+server/protocols/anthropic	config
+server/protocols/anthropic	contracts
+server/protocols/anthropic	server/infra
+server/protocols/anthropic	server/protocols/shared
+server/protocols/anthropic	server/security
+server/protocols/anthropic	server/wire
+server/protocols/anthropic	tokenizer
+
+# L5: server/protocols/mcp (3 edges)
+server/protocols/mcp	contracts
+server/protocols/mcp	server/security
+server/protocols/mcp	server/wire
+
+# L5: server/protocols/ollama (0 internal package imports)
+
+# L5: server/protocols/openai (8 edges)
+server/protocols/openai	config
+server/protocols/openai	contracts
+server/protocols/openai	server/infra
+server/protocols/openai	server/protocols/shared
+server/protocols/openai	server/security
+server/protocols/openai	server/wire
+server/protocols/openai	sys
+server/protocols/openai	tokenizer
+
+# L5: server/protocols/shared (4 edges)
+server/protocols/shared	contracts
+server/protocols/shared	server/infra
+server/protocols/shared	server/wire
+server/protocols/shared	tokenizer
+
+# L5: server/security (3 edges)
+server/security	config
+server/security	contracts
+server/security	server/wire
+
+# L5: server/web_tools (10 edges)
+server/web_tools	config
+server/web_tools	contracts
+server/web_tools	scheduler
+server/web_tools	server/infra
+server/web_tools	server/protocols/openai
+server/web_tools	server/protocols/shared
+server/web_tools	server/security
+server/web_tools	server/wire
+server/web_tools	sys
+server/web_tools	tokenizer
+
+# L5: server/wire (0 internal package imports)
+
+# ============================================================================
+# Layer 4
+# ============================================================================
+
+# L4: scheduler (23 edges)
+scheduler	cognition/consensus
+scheduler	cognition/dfa
+scheduler	cognition/grammar
+scheduler	cognition/jinja
+scheduler	cognition/parser
+scheduler	cognition/policy
+scheduler	config
+scheduler	contracts
+scheduler	cuda
+scheduler	draft/store
+scheduler	draft/template
+scheduler	kv/codecs
+scheduler	kv/core
+scheduler	model/adapters
+scheduler	model/dflash
+scheduler	model/qwen4
+scheduler	model/qwen4/infra
+scheduler	model/qwen4/runtime
+scheduler	multimodal
+scheduler	scheduler/core
+scheduler	scheduler/infra
+scheduler	scheduler/policy
+scheduler	tokenizer
+
+# L4: scheduler/core (17 edges)
+scheduler/core	cognition/policy
+scheduler/core	config
+scheduler/core	contracts
+scheduler/core	cuda
+scheduler/core	draft/control
+scheduler/core	draft/methods
+scheduler/core	draft/replay
+scheduler/core	draft/store
+scheduler/core	draft/template
+scheduler/core	kv/alloc
+scheduler/core	kv/core
+scheduler/core	kv/gdn
+scheduler/core	multimodal
+scheduler/core	recovery
+scheduler/core	scheduler/infra
+scheduler/core	scheduler/policy
+scheduler/core	sys
+
+# L4: scheduler/infra (8 edges)
+scheduler/infra	config
+scheduler/infra	contracts
+scheduler/infra	cuda
+scheduler/infra	kv/core
+scheduler/infra	model/adapters
+scheduler/infra	model/qwen4
+scheduler/infra	scheduler/policy
+scheduler/infra	sys
+
+# L4: scheduler/policy (3 edges)
+scheduler/policy	cuda
+scheduler/policy	multimodal
+scheduler/policy	sys
+
+# ============================================================================
+# Layer 3
+# ============================================================================
+
+# L3: diffusion/core (3 edges)
+diffusion/core	contracts
+diffusion/core	cuda
+diffusion/core	media
+
+# L3: diffusion/cpu_arch (4 edges)
+diffusion/cpu_arch	diffusion/core
+diffusion/cpu_arch	diffusion/cpu_arch_te
+diffusion/cpu_arch	diffusion/guidance
+diffusion/cpu_arch	diffusion/imaging
+
+# L3: diffusion/cpu_arch_te (3 edges)
+diffusion/cpu_arch_te	diffusion/core
+diffusion/cpu_arch_te	diffusion/preproc
+diffusion/cpu_arch_te	tokenizer
+
+# L3: diffusion/engine (14 edges)
+diffusion/engine	cuda
+diffusion/engine	diffusion/core
+diffusion/engine	diffusion/cpu_arch
+diffusion/engine	diffusion/cpu_arch_te
+diffusion/engine	diffusion/gpu_pipeline
+diffusion/engine	diffusion/gpu_qwen
+diffusion/engine	diffusion/gpu_sd_flux
+diffusion/engine	diffusion/gpu_weights
+diffusion/engine	diffusion/guidance
+diffusion/engine	diffusion/imaging
+diffusion/engine	diffusion/ops
+diffusion/engine	diffusion/preproc
+diffusion/engine	media
+diffusion/engine	tokenizer
+
+# L3: diffusion/gpu_pipeline (10 edges)
+diffusion/gpu_pipeline	cuda
+diffusion/gpu_pipeline	diffusion/core
+diffusion/gpu_pipeline	diffusion/cpu_arch
+diffusion/gpu_pipeline	diffusion/cpu_arch_te
+diffusion/gpu_pipeline	diffusion/gpu_qwen
+diffusion/gpu_pipeline	diffusion/gpu_sd_flux
+diffusion/gpu_pipeline	diffusion/gpu_weights
+diffusion/gpu_pipeline	diffusion/guidance
+diffusion/gpu_pipeline	diffusion/imaging
+diffusion/gpu_pipeline	tokenizer
+
+# L3: diffusion/gpu_qwen (6 edges)
+diffusion/gpu_qwen	cuda
+diffusion/gpu_qwen	diffusion/core
+diffusion/gpu_qwen	diffusion/cpu_arch
+diffusion/gpu_qwen	diffusion/cpu_arch_te
+diffusion/gpu_qwen	diffusion/gpu_weights
+diffusion/gpu_qwen	tokenizer
+
+# L3: diffusion/gpu_sd_flux (6 edges)
+diffusion/gpu_sd_flux	cuda
+diffusion/gpu_sd_flux	diffusion/core
+diffusion/gpu_sd_flux	diffusion/cpu_arch
+diffusion/gpu_sd_flux	diffusion/cpu_arch_te
+diffusion/gpu_sd_flux	diffusion/gpu_weights
+diffusion/gpu_sd_flux	diffusion/guidance
+
+# L3: diffusion/gpu_weights (3 edges)
+diffusion/gpu_weights	cuda
+diffusion/gpu_weights	diffusion/core
+diffusion/gpu_weights	diffusion/cpu_arch_te
+
+# L3: diffusion/guidance (1 edge)
+diffusion/guidance	diffusion/core
+
+# L3: diffusion/imaging (1 edge)
+diffusion/imaging	diffusion/core
+
+# L3: diffusion/ops (5 edges)
+diffusion/ops	cuda
+diffusion/ops	diffusion/core
+diffusion/ops	diffusion/guidance
+diffusion/ops	diffusion/imaging
+diffusion/ops	sys/cpu_ops
+
+# L3: diffusion/preproc (5 edges)
+diffusion/preproc	cuda
+diffusion/preproc	diffusion/core
+diffusion/preproc	diffusion/imaging
+diffusion/preproc	media
+diffusion/preproc	sys/cpu_ops
+
+# L3: model/adapters (5 edges)
+model/adapters	contracts
+model/adapters	cuda
+model/adapters	kv/gdn
+model/adapters	loader/manifest
+model/adapters	loader/runtime
+
+# L3: model/cpu (9 edges)
+model/cpu	cuda
+model/cpu	kv/alloc
+model/cpu	kv/codecs
+model/cpu	kv/gdn
+model/cpu	loader/manifest
+model/cpu	model/adapters
+model/cpu	sys/cpu_ops
+model/cpu	tokenizer
+model/cpu	weight_reader
+
+# L3: model/dflash (9 edges)
+model/dflash	contracts
+model/dflash	cuda
+model/dflash	draft/control
+model/dflash	draft/methods
+model/dflash	loader/exlr8
+model/dflash	loader/fitq
+model/dflash	loader/manifest
+model/dflash	loader/runtime
+model/dflash	sys
+
+# L3: model/embed (7 edges)
+model/embed	contracts
+model/embed	cuda
+model/embed	loader/manifest
+model/embed	loader/runtime
+model/embed	model/adapters
+model/embed	model/qwen4/infra
+model/embed	tokenizer
+
+# L3: model/nemochonk (12 edges)
+model/nemochonk	config
+model/nemochonk	contracts
+model/nemochonk	cuda
+model/nemochonk	loader/exlr8
+model/nemochonk	loader/fitq
+model/nemochonk	loader/manifest
+model/nemochonk	loader/runtime
+model/nemochonk	model/adapters
+model/nemochonk	model/qwen4/infra
+model/nemochonk	model/qwen4/runtime
+model/nemochonk	multimodal
+model/nemochonk	sys
+
+# L3: model/qwen4 (19 edges)
+model/qwen4	config
+model/qwen4	contracts
+model/qwen4	cuda
+model/qwen4	draft/control
+model/qwen4	kv/alloc
+model/qwen4	kv/codecs
+model/qwen4	kv/core
+model/qwen4	loader/exlr8
+model/qwen4	loader/manifest
+model/qwen4	loader/ple
+model/qwen4	loader/runtime
+model/qwen4	model/adapters
+model/qwen4	model/dflash
+model/qwen4	model/nemochonk
+model/qwen4	model/qwen4/dispatch
+model/qwen4	model/qwen4/infra
+model/qwen4	model/qwen4/runtime
+model/qwen4	multimodal
+model/qwen4	sys
+
+# L3: model/qwen4/dispatch (4 edges)
+model/qwen4/dispatch	config
+model/qwen4/dispatch	cuda
+model/qwen4/dispatch	model/adapters
+model/qwen4/dispatch	model/qwen4/infra
+
+# L3: model/qwen4/infra (11 edges)
+model/qwen4/infra	contracts
+model/qwen4/infra	cuda
+model/qwen4/infra	kv/core
+model/qwen4/infra	loader/exlr8
+model/qwen4/infra	loader/fitq
+model/qwen4/infra	loader/manifest
+model/qwen4/infra	loader/runtime
+model/qwen4/infra	model/adapters
+model/qwen4/infra	model/cpu
+model/qwen4/infra	sys
+model/qwen4/infra	weight_reader
+
+# L3: model/qwen4/runtime (16 edges)
+model/qwen4/runtime	config
+model/qwen4/runtime	cuda
+model/qwen4/runtime	draft/control
+model/qwen4/runtime	draft/methods
+model/qwen4/runtime	kv/alloc
+model/qwen4/runtime	kv/codecs
+model/qwen4/runtime	loader/exlr8
+model/qwen4/runtime	loader/fitq
+model/qwen4/runtime	loader/manifest
+model/qwen4/runtime	loader/ple
+model/qwen4/runtime	loader/runtime
+model/qwen4/runtime	model/adapters
+model/qwen4/runtime	model/dflash
+model/qwen4/runtime	model/qwen4/infra
+model/qwen4/runtime	multimodal
+model/qwen4/runtime	sys
+
+# L3: planner (5 edges)
+planner	config
+planner	kv/codecs
+planner	loader/manifest
+planner	loader/runtime
+planner	sys
+
+# ============================================================================
+# Layer 2
+# ============================================================================
+
+# L2: cognition/consensus (2 edges)
+cognition/consensus	cognition/parser
+cognition/consensus	contracts
+
+# L2: cognition/dfa (0 internal package imports)
+
+# L2: cognition/grammar (4 edges)
+cognition/grammar	cognition/dfa
+cognition/grammar	cognition/parser
+cognition/grammar	contracts
+cognition/grammar	tokenizer
+
+# L2: cognition/jinja (3 edges)
+cognition/jinja	cognition/parser
+cognition/jinja	contracts
+cognition/jinja	tokenizer
+
+# L2: cognition/parser (3 edges)
+cognition/parser	cognition/dfa
+cognition/parser	contracts
+cognition/parser	tokenizer
+
+# L2: cognition/policy (5 edges)
+cognition/policy	cognition/consensus
+cognition/policy	cognition/grammar
+cognition/policy	cognition/parser
+cognition/policy	contracts
+cognition/policy	tokenizer
+
+# L2: draft/control (5 edges)
+draft/control	contracts
+draft/control	draft/methods
+draft/control	draft/replay
+draft/control	draft/store
+draft/control	draft/template
+
+# L2: draft/methods (0 internal package imports)
+
+# L2: draft/replay (2 edges)
+draft/replay	contracts
+draft/replay	draft/store
+
+# L2: draft/store (2 edges)
+draft/store	contracts
+draft/store	sys
+
+# L2: draft/template (2 edges)
+draft/template	contracts
+draft/template	draft/replay
+
+# L2: kv/alloc (4 edges)
+kv/alloc	contracts
+kv/alloc	cuda
+kv/alloc	kv/codecs
+kv/alloc	sys
+
+# L2: kv/codecs (4 edges)
+kv/codecs	contracts
+kv/codecs	cuda
+kv/codecs	storage
+kv/codecs	sys
+
+# L2: kv/core (6 edges)
+kv/core	contracts
+kv/core	cuda
+kv/core	kv/alloc
+kv/core	kv/codecs
+kv/core	kv/gdn
+kv/core	storage
+
+# L2: kv/gdn (4 edges)
+kv/gdn	contracts
+kv/gdn	kv/codecs
+kv/gdn	storage
+kv/gdn	sys
+
+# L2: loader/exlr8 (3 edges)
+loader/exlr8	cuda
+loader/exlr8	loader/fitq
+loader/exlr8	loader/manifest
+
+# L2: loader/fitq (0 internal package imports)
+
+# L2: loader/manifest (2 edges)
+loader/manifest	contracts
+loader/manifest	loader/fitq
+
+# L2: loader/ple (4 edges)
+loader/ple	cuda
+loader/ple	loader/fitq
+loader/ple	loader/manifest
+loader/ple	sys
+
+# L2: loader/runtime (8 edges)
+loader/runtime	contracts
+loader/runtime	cuda
+loader/runtime	loader/exlr8
+loader/runtime	loader/fitq
+loader/runtime	loader/manifest
+loader/runtime	loader/ple
+loader/runtime	sys
+loader/runtime	weight_reader
+
+# L2: multimodal (3 edges)
+multimodal	contracts
+multimodal	cuda
+multimodal	sys
+
+# ============================================================================
+# Layer 1
+# ============================================================================
+
+# L1: cuda (2 edges)
+cuda	contracts
+cuda	sys
+
+# L1: recovery (2 edges)
+recovery	contracts
+recovery	sys
+
+# L1: storage (2 edges)
+storage	contracts
+storage	sys
+
+# L1: sys (0 internal package imports)
+
+# L1: sys/cpu_ops (0 internal package imports)
+
+# L1: sys/telemetry (1 edge)
+sys/telemetry	sys
+
+# L1: weight_reader (2 edges)
+weight_reader	contracts
+weight_reader	sys
+
+# ============================================================================
+# Layer 0
+# ============================================================================
+
+# L0: config (1 edge)
+config	contracts
+
+# L0: contracts (0 internal package imports)
+
+# L0: media (1 edge)
+media	sys
+
+# L0: tokenizer (0 internal package imports)

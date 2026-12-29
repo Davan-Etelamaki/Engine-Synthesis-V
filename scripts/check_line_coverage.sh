@@ -22,9 +22,9 @@ trap cleanup EXIT
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-if [[ -f "${SCRIPT_DIR}/lib/cpu_budget.sh" ]]; then
-    # shellcheck source=lib/cpu_budget.sh
-    source "${SCRIPT_DIR}/lib/cpu_budget.sh"
+if [[ -f "${SCRIPT_DIR}/lib/verify_cov/cpu_budget.sh" ]]; then
+    # shellcheck source=lib/verify_cov/cpu_budget.sh
+    source "${SCRIPT_DIR}/lib/verify_cov/cpu_budget.sh"
 fi
 esv_cov_jobs() {
     local j="${ESV_COV_JOBS:-6}"
@@ -32,6 +32,21 @@ esv_cov_jobs() {
     local cap=6
     if declare -F esv_max_cpu_jobs >/dev/null 2>&1; then
         cap="$(esv_max_cpu_jobs)"
+    fi
+    if [[ -n "${ESV_FV_WORK_TMP:-}" && -f "${ESV_FV_WORK_TMP}/lanes_recorded" && -f "${ESV_FV_WORK_TMP}/lane_slots" ]]; then
+        local maxt="${ESV_FV_MAX_TOTAL:-${cap}}"
+        if [[ ! "${maxt}" =~ ^[0-9]+$ || "${maxt}" -gt "${cap}" ]]; then maxt="${cap}"; fi
+        local my="${ESV_FV_LANE_PID:-0}" ao=0 lp="" ls=""
+        while read -r lp ls; do
+            [[ "${lp}" =~ ^[0-9]+$ && "${ls}" =~ ^[0-9]+$ ]] || continue
+            [[ "${lp}" == "${my}" ]] && continue
+            if kill -0 "${lp}" >/dev/null 2>&1; then
+                ao=$((ao + ls))
+            fi
+        done < "${ESV_FV_WORK_TMP}/lane_slots"
+        local av=$((maxt - ao))
+        if (( av > j )); then j="${av}"; fi
+        if (( j > maxt )); then j="${maxt}"; fi
     fi
     if (( j > cap )); then j="${cap}"; fi
     if (( j < 1 )); then j=1; fi
@@ -118,20 +133,20 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Pure-Bash helpers for collection, ordering, matching, and report construction.
-# shellcheck source=lib/line_coverage_helpers.sh
-source "${SCRIPT_DIR}/lib/line_coverage_helpers.sh"
-# shellcheck source=lib/line_coverage_v_helpers.sh
-source "${SCRIPT_DIR}/lib/line_coverage_v_helpers.sh"
-# shellcheck source=lib/coverage_encounters.sh
-source "${SCRIPT_DIR}/lib/coverage_encounters.sh"
-if [[ -f "${SCRIPT_DIR}/lib/gate_cache.sh" ]]; then
-    # shellcheck source=lib/gate_cache.sh
-    source "${SCRIPT_DIR}/lib/gate_cache.sh"
+# shellcheck source=lib/verify_cov/line_coverage_helpers.sh
+source "${SCRIPT_DIR}/lib/verify_cov/line_coverage_helpers.sh"
+# shellcheck source=lib/verify_cov/line_coverage_v_helpers.sh
+source "${SCRIPT_DIR}/lib/verify_cov/line_coverage_v_helpers.sh"
+# shellcheck source=lib/verify_cov/coverage_encounters.sh
+source "${SCRIPT_DIR}/lib/verify_cov/coverage_encounters.sh"
+if [[ -f "${SCRIPT_DIR}/lib/gate_helpers/gate_cache.sh" ]]; then
+    # shellcheck source=lib/gate_helpers/gate_cache.sh
+    source "${SCRIPT_DIR}/lib/gate_helpers/gate_cache.sh"
 fi
 
 if [[ "${SELF_TEST}" -eq 1 ]]; then
-    # shellcheck source=lib/line_coverage_selftest.sh
-    source "${SCRIPT_DIR}/lib/line_coverage_selftest.sh"
+    # shellcheck source=lib/verify_cov/line_coverage_selftest.sh
+    source "${SCRIPT_DIR}/lib/verify_cov/line_coverage_selftest.sh"
     run_line_coverage_selftest "${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
     exit 0
 fi
@@ -147,7 +162,7 @@ is_gpu_test_path() {
     esac
 }
 
-# resolve_tests_for_target lives in scripts/lib/line_coverage_helpers.sh.
+# resolve_tests_for_target lives in scripts/lib/verify_cov/line_coverage_helpers.sh.
 
 TARGET_RELS=()
 if [[ "${TARGET_ARG}" == "none" ]]; then
@@ -187,7 +202,7 @@ V_COVERAGE_MEASURED=0
 V_COVERAGE_PCT=""
 V_GPU_MAPPED=()
 
-# resolve_direct_v_tests and resolve_v_targets live in scripts/lib/line_coverage_v_helpers.sh.
+# resolve_direct_v_tests and resolve_v_targets live in scripts/lib/verify_cov/line_coverage_v_helpers.sh.
 
 # Shared helpers for coverage toolchain, persistent V3CACHE, wrapper generation, and reporting.
 COV_LLD_FLAG=""
@@ -348,11 +363,11 @@ compute_c_target_cache_hash() {
     local target_rel="$1"
     shift
     local -a test_rels=("$@")
-    if [[ "${SELF_TEST}" -ne 0 || ! -f "${REPO_ROOT}/scripts/lib/gate_cache.sh" ]] || ! declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+    if [[ "${SELF_TEST}" -ne 0 || ! -f "${REPO_ROOT}/scripts/lib/gate_helpers/gate_cache.sh" ]] || ! declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
         return 0
     fi
     local c_script_hash="" c_runner_sha="ABSENT"
-    c_script_hash="$(gate_cache_hash_files "${REPO_ROOT}" "scripts/check_line_coverage.sh" "scripts/lib/line_coverage_helpers.sh" "scripts/lib/coverage_encounters.sh" "scripts/lib/gate_cache.sh")" || return 0
+    c_script_hash="$(gate_cache_hash_files "${REPO_ROOT}" "scripts/check_line_coverage.sh" "scripts/lib/verify_cov/line_coverage_helpers.sh" "scripts/lib/verify_cov/coverage_encounters.sh" "scripts/lib/gate_helpers/gate_cache.sh")" || return 0
     [[ -n "${c_script_hash}" ]] || return 0
     if [[ -f "${REPO_ROOT}/build/bin/es_test_runner" ]]; then
         c_runner_sha="$(sha256sum "${REPO_ROOT}/build/bin/es_test_runner")" || c_runner_sha=""
@@ -536,7 +551,7 @@ measure_target() {
                 GCOV_PREFIX_STRIP=0 \
                 VTMP="${run_dir}/vtmp" \
                 V3CACHE="${c_vcache}" \
-                _clc_run_lowprio timeout --foreground -k 5 30 v -enable-globals -path "src:@vlib:@vmodules" -cc "${cov_wrap}" test -timeout 28 "${test_rels[${i}]}" > "${run_dir}/vtest.log" 2>&1
+                _clc_run_lowprio timeout --foreground -k 5 30 v -enable-globals -path "src:tools:@vlib:@vmodules" -cc "${cov_wrap}" test -timeout 28 "${test_rels[${i}]}" > "${run_dir}/vtest.log" 2>&1
             ) &
             pids+=("$!")
             active_c=$((active_c + 1))
@@ -629,12 +644,12 @@ measure_targets_bundled() {
         local -a t_objs=() t_gcnos=()
         for ((i = 0; i < n; i++)); do t_objs+=(""); t_gcnos+=(""); done
         c_budget="$(esv_cov_jobs)"
-        cc_jobs=2
-        if (( c_budget < 2 )); then cc_jobs=1; fi
+        cc_jobs="${c_budget}"
+        if (( cc_jobs < 1 )); then cc_jobs=1; fi
         local -a g_pids=()
         for idx in "${miss_idxs[@]}"; do
             obj_hash=""
-            if [[ -f "${REPO_ROOT}/scripts/lib/gate_cache.sh" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+            if [[ -f "${REPO_ROOT}/scripts/lib/gate_helpers/gate_cache.sh" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
                 local oh_rc=0
                 obj_hash="$(
                     if declare -F gate_cache_emit_c_include_closure_nul >/dev/null 2>&1; then
@@ -734,7 +749,7 @@ measure_targets_bundled() {
             set +e
             ES_COV_LINK_CC="${COV_LINK_CC}" \
             ES_COV_GCOV_LINK_ARG="${COV_GCOV_LINK_ARG}" \
-            _clc_run_lowprio timeout --foreground -k 5 30 "${runner_bin}" \
+            _clc_run_lowprio timeout --foreground -k 5 30 env -u ESV_FV_WORK_TMP -u ESV_FV_LANE_PID -u ESV_FV_MAX_TOTAL "${runner_bin}" \
                 --repo "${REPO_ROOT}" --mode ccov --list "${ccov_list}" \
                 --v-bin "${v_bin}" --vcache "${c_vcache}" --cc-wrap "${cov_wrap}" \
                 --cov-target-map "${tmap}" --cov-linked-dir "${linked_dir}" \
@@ -774,7 +789,7 @@ measure_targets_bundled() {
                     GCOV_PREFIX_STRIP=0 \
                     VTMP="${fb_d}/vtmp" \
                     V3CACHE="${c_vcache}" \
-                    _clc_run_lowprio timeout --foreground -k 5 30 "${v_bin}" -enable-globals -path "src:@vlib:@vmodules" -cc "${cov_wrap}" test -timeout 28 "${all_miss_tests[${ti}]}" > "${fb_d}/vtest.log" 2>&1
+                    _clc_run_lowprio timeout --foreground -k 5 30 "${v_bin}" -enable-globals -path "src:tools:@vlib:@vmodules" -cc "${cov_wrap}" test -timeout 28 "${all_miss_tests[${ti}]}" > "${fb_d}/vtest.log" 2>&1
                 ) &
                 fb_pids+=("$!")
                 active_f=$((active_f + 1))
@@ -818,7 +833,7 @@ measure_targets_bundled() {
     return "${overall_t}"
 }
 
-# measure_v_targets lives in scripts/lib/line_coverage_v_helpers.sh.
+# measure_v_targets lives in scripts/lib/verify_cov/line_coverage_v_helpers.sh.
 
 print_coverage_scope_gaps() {
     echo "COVERAGE_SCOPE: cpu_c=measured(gcov line+branch)"
@@ -842,13 +857,13 @@ print_coverage_scope_gaps() {
 
 CLC_TOP_HASH=""
 CLC_TOP_OUT=""
-if [[ "${SELF_TEST}" -eq 0 && -f "${REPO_ROOT}/scripts/lib/gate_cache.sh" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+if [[ "${SELF_TEST}" -eq 0 && -f "${REPO_ROOT}/scripts/lib/gate_helpers/gate_cache.sh" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
     _clc_self_hash="$(gate_cache_hash_files "${REPO_ROOT}" \
         "scripts/check_line_coverage.sh" \
-        "scripts/lib/line_coverage_helpers.sh" \
-        "scripts/lib/line_coverage_v_helpers.sh" \
-        "scripts/lib/coverage_encounters.sh" \
-        "scripts/lib/gate_cache.sh")" || _clc_self_hash=""
+        "scripts/lib/verify_cov/line_coverage_helpers.sh" \
+        "scripts/lib/verify_cov/line_coverage_v_helpers.sh" \
+        "scripts/lib/verify_cov/coverage_encounters.sh" \
+        "scripts/lib/gate_helpers/gate_cache.sh")" || _clc_self_hash=""
     if [[ -n "${_clc_self_hash}" ]]; then
         _clc_runner_sha="ABSENT"
         if [[ -f "${REPO_ROOT}/build/bin/es_test_runner" ]]; then

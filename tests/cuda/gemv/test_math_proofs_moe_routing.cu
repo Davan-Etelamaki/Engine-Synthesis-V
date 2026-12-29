@@ -1,6 +1,8 @@
 // Scope: First-principles math proofs for MoE routing, expert convexity, LDA pruning, split-K, and roofline.
 // Targets: es_moe_{route*,experts_exl3_mixed,spec_budget*,lda_prune*}, MXFP8/swap-AB/prefetch boundaries.
 // Invariants: Convex combination, homogeneity, permutation invariance, NaN poison, roofline, and sabotage.
+#include "es_kernels/gemv.h"
+#include "es_kernels/moe.h"
 #include "exl3_ref.cuh"
 #include "test_common.cuh"
 
@@ -994,7 +996,7 @@ void proof_moe_exl3_rows1_splitk_finalize_w25(const TestArgs& args, int& fails) 
                 d_scratch, d_out,
                 rows, hidden_dim, inter_dim, top_k,
                 bpw, bpw, nullptr, nullptr, nullptr,
-                cb, st));
+                cb, reinterpret_cast<es_stream_t>(st)));
         };
 
         poison_f16(d_scratch, scratch_elems);

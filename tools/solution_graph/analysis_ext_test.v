@@ -5,6 +5,8 @@
 // blob reads via `git cat-file --batch`.
 module main
 
+import checks
+import model
 import crypto.sha256
 import os
 
@@ -63,52 +65,52 @@ fn test_euler_tour_dominators_diamond_and_deep_chain() {
 }
 
 fn test_twin_name_dead_code_attribution() {
-	mut g := SolutionGraph{
-		files: map[string]FileGraph{}
+	mut g := model.SolutionGraph{
+		files: map[string]model.FileGraph{}
 	}
-	g.files['src/a/a.v'] = FileGraph{
+	g.files['src/a/a.v'] = model.FileGraph{
 		path:        'src/a/a.v'
 		module_name: 'a'
 		nodes:       [
-			GraphNode{
+			model.GraphNode{
 				id:   'fn:a.entry'
-				kind: node_kind_fn
+				kind: model.node_kind_fn
 				name: 'entry'
 				file: 'src/a/a.v'
 				line: 1
 			},
-			GraphNode{
+			model.GraphNode{
 				id:   'fn:a.helper'
-				kind: node_kind_fn
+				kind: model.node_kind_fn
 				name: 'helper'
 				file: 'src/a/a.v'
 				line: 5
 			},
 		]
 		edges:       [
-			GraphEdge{
+			model.GraphEdge{
 				from: 'fn:a.entry'
 				to:   'fn:a.helper'
-				kind: edge_kind_calls
+				kind: model.edge_kind_calls
 				file: 'src/a/a.v'
 				line: 2
 			},
 		]
 	}
-	g.files['src/b/b.v'] = FileGraph{
+	g.files['src/b/b.v'] = model.FileGraph{
 		path:        'src/b/b.v'
 		module_name: 'b'
 		nodes:       [
-			GraphNode{
+			model.GraphNode{
 				id:   'fn:b.helper'
-				kind: node_kind_fn
+				kind: model.node_kind_fn
 				name: 'helper'
 				file: 'src/b/b.v'
 				line: 3
 			},
-			GraphNode{
+			model.GraphNode{
 				id:   'fn:b.truly_dead'
-				kind: node_kind_fn
+				kind: model.node_kind_fn
 				name: 'truly_dead'
 				file: 'src/b/b.v'
 				line: 9
@@ -166,34 +168,34 @@ fn test_file_drift_and_worktree_guard() {
 	os.write_file(f_chg, 'v1') or { assert false }
 	h_cur := sha256.sum('module main\n'.bytes()).hex()
 	h_old := sha256.sum('v0'.bytes()).hex()
-	mut g := SolutionGraph{
-		files: map[string]FileGraph{}
+	mut g := model.SolutionGraph{
+		files: map[string]model.FileGraph{}
 	}
-	g.files['cur.v'] = FileGraph{ path: 'cur.v', sha256: h_cur }
-	g.files['chg.v'] = FileGraph{ path: 'chg.v', sha256: h_old }
-	g.files['gone.v'] = FileGraph{ path: 'gone.v', sha256: h_old }
-	g.files['unk.v'] = FileGraph{ path: 'unk.v', sha256: '' }
+	g.files['cur.v'] = model.FileGraph{ path: 'cur.v', sha256: h_cur }
+	g.files['chg.v'] = model.FileGraph{ path: 'chg.v', sha256: h_old }
+	g.files['gone.v'] = model.FileGraph{ path: 'gone.v', sha256: h_old }
+	g.files['unk.v'] = model.FileGraph{ path: 'unk.v', sha256: '' }
 	rep := check_graph_file_drift(dir, g)
 	assert rep.current == 1 && rep.changed == 1 && rep.missing == 1 && rep.unknown == 1
 }
 
 fn test_dynamic_boundaries_and_compact_member_index() {
-	mut g := SolutionGraph{
-		files: map[string]FileGraph{}
+	mut g := model.SolutionGraph{
+		files: map[string]model.FileGraph{}
 	}
-	g.files['src/s/s.v'] = FileGraph{
+	g.files['src/s/s.v'] = model.FileGraph{
 		path:        'src/s/s.v'
 		module_name: 's'
 		nodes:       [
-			GraphNode{ id: 'fn:s.dispatch', kind: node_kind_fn, name: 'dispatch', file: 'src/s/s.v', line: 10 },
-			GraphNode{ id: 'fn:s.h1', kind: node_kind_fn, name: 'h1', file: 'src/s/s.v', line: 20 },
-			GraphNode{ id: 'fn:s.h2', kind: node_kind_fn, name: 'h2', file: 'src/s/s.v', line: 30 },
-			GraphNode{ id: 'struct:s.Cfg.alpha', kind: node_kind_field, name: 'alpha', file: 'src/s/s.v', line: 2 },
-			GraphNode{ id: 'struct:s.Cfg.beta', kind: node_kind_field, name: 'beta', file: 'src/s/s.v', line: 5 },
+			model.GraphNode{ id: 'fn:s.dispatch', kind: model.node_kind_fn, name: 'dispatch', file: 'src/s/s.v', line: 10 },
+			model.GraphNode{ id: 'fn:s.h1', kind: model.node_kind_fn, name: 'h1', file: 'src/s/s.v', line: 20 },
+			model.GraphNode{ id: 'fn:s.h2', kind: model.node_kind_fn, name: 'h2', file: 'src/s/s.v', line: 30 },
+			model.GraphNode{ id: 'struct:s.Cfg.alpha', kind: model.node_kind_field, name: 'alpha', file: 'src/s/s.v', line: 2 },
+			model.GraphNode{ id: 'struct:s.Cfg.beta', kind: model.node_kind_field, name: 'beta', file: 'src/s/s.v', line: 5 },
 		]
 		edges:       [
-			GraphEdge{ from: 'fn:s.dispatch', to: 'fn:s.h1', kind: edge_kind_fn_ref, file: 'src/s/s.v', line: 11 },
-			GraphEdge{ from: 'fn:s.dispatch', to: 'fn:s.h2', kind: edge_kind_fn_ref, file: 'src/s/s.v', line: 12 },
+			model.GraphEdge{ from: 'fn:s.dispatch', to: 'fn:s.h1', kind: model.edge_kind_fn_ref, file: 'src/s/s.v', line: 11 },
+			model.GraphEdge{ from: 'fn:s.dispatch', to: 'fn:s.h2', kind: model.edge_kind_fn_ref, file: 'src/s/s.v', line: 12 },
 		]
 	}
 	idx := build_graph_index(g)
@@ -222,7 +224,7 @@ fn test_read_git_head_blobs_batch() {
 	os.write_file(os.join_path(dir, 'b.v'), 'module b\npub fn fb() {}\n') or { assert false }
 	assert os.exec(['git', '-C', dir, 'add', 'a.v', 'b.v']).exit_code == 0
 	assert os.exec(['git', '-C', dir, 'commit', '-q', '-m', 'init']).exit_code == 0
-	blobs := read_git_head_blobs_batch(dir, ['a.v', 'missing.v', 'b.v']) or {
+	blobs := checks.read_git_head_blobs_batch(dir, ['a.v', 'missing.v', 'b.v']) or {
 		assert false, 'read_git_head_blobs_batch failed: ${err}'
 		return
 	}
@@ -241,7 +243,7 @@ fn test_read_git_head_blobs_batch() {
 			os.rmdir_all(non_git) or { panic(err) }
 		}
 	}
-	if _ := read_git_head_blobs_batch(non_git, ['a.v']) {
+	if _ := checks.read_git_head_blobs_batch(non_git, ['a.v']) {
 		assert false, 'non-git dir must fail closed in read_git_head_blobs_batch'
 	}
 }
@@ -249,8 +251,8 @@ fn test_read_git_head_blobs_batch() {
 fn test_visibility_downgrade_interface_and_fail_closed_surface() {
 	head_src := 'module demo\npub interface Reader {\n\tread() int\n}\n'
 	work_src := 'module demo\ninterface Reader {\n\tread() int\n}\n'
-	diags := compare_visibility_downgrades(head_src, work_src, 'src/demo/reader.v')
-	assert diags.len == 1 && diags[0].check_id == check_visibility_downgrade
+	diags := checks.compare_visibility_downgrades(head_src, work_src, 'src/demo/reader.v')
+	assert diags.len == 1 && diags[0].check_id == checks.check_visibility_downgrade
 	assert diags[0].fn_id == 'interface:Reader'
 
 	// Missing required surface files MUST emit fail-closed error diagnostics.
@@ -260,13 +262,13 @@ fn test_visibility_downgrade_interface_and_fail_closed_surface() {
 	defer {
 		os.rmdir_all(empty_dir) or {}
 	}
-	g := SolutionGraph{
+	g := model.SolutionGraph{
 		repo_root: empty_dir
-		files:     map[string]FileGraph{}
+		files:     map[string]model.FileGraph{}
 	}
 	idx := build_graph_index(g)
-	mut reg := new_check_registry('', '')
-	sdiags := run_surface_checks(g, &idx, mut reg)
+	mut reg := checks.new_check_registry('', '')
+	sdiags := checks.run_surface_checks(g, &idx, mut reg)
 	assert sdiags.len >= 3, 'expected >= 3 fail-closed surface errors on empty repo, got ${sdiags.len}'
 	for d in sdiags {
 		assert d.severity == 'error'
@@ -294,7 +296,7 @@ fn test_unbounded_cache_zero_limit_default_cap_fallback() {
 	good_fg := extract_text_ast('src/storage/good_pool.v', good_src, 'sha_good')
 	mut good_hits := 0
 	for d in good_fg.diagnostics {
-		if d.check_id == check_unbounded_cache_zero_limit {
+		if d.check_id == checks.check_unbounded_cache_zero_limit {
 			good_hits++
 		}
 	}
@@ -318,7 +320,7 @@ fn test_unbounded_cache_zero_limit_default_cap_fallback() {
 	bad_fg := extract_text_ast('src/storage/bad_pool.v', bad_src, 'sha_bad')
 	mut bad_hits := 0
 	for d in bad_fg.diagnostics {
-		if d.check_id == check_unbounded_cache_zero_limit {
+		if d.check_id == checks.check_unbounded_cache_zero_limit {
 			bad_hits++
 		}
 	}

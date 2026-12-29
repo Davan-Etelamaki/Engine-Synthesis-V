@@ -208,13 +208,9 @@ fn test_dflash_banded_lm_enabled_knob() {
 }
 
 fn test_private_runtime_dirs_and_restore_snapshot() {
-	orig_xdg := os.getenv('XDG_RUNTIME_DIR')
+	orig_env := get_runtime_dirs_env()
 	defer {
-		if orig_xdg.len > 0 {
-			os.setenv('XDG_RUNTIME_DIR', orig_xdg, true)
-		} else {
-			os.unsetenv('XDG_RUNTIME_DIR')
-		}
+		set_runtime_dirs_env(orig_env)
 	}
 
 	// create_private_temp_dir sanitizes traversal chars and creates an isolated 0700 directory.
@@ -226,11 +222,18 @@ fn test_private_runtime_dirs_and_restore_snapshot() {
 	assert !os.file_name(tmp_base).contains('..')
 
 	// private_runtime_base_dir prefers valid absolute XDG_RUNTIME_DIR and falls back otherwise.
-	os.setenv('XDG_RUNTIME_DIR', tmp_base, true)
+	set_runtime_dirs_env(RuntimeDirsEnv{
+		xdg_runtime_dir: tmp_base
+	})
 	assert private_runtime_base_dir() == os.join_path(tmp_base, 'engine-synthesis')
-	os.setenv('XDG_RUNTIME_DIR', 'relative/xdg', true)
+	assert private_runtime_base_dir_for(RuntimeDirsEnv{
+		xdg_runtime_dir: tmp_base
+	}) == os.join_path(tmp_base, 'engine-synthesis')
+	set_runtime_dirs_env(RuntimeDirsEnv{
+		xdg_runtime_dir: 'relative/xdg'
+	})
 	assert private_runtime_base_dir().starts_with(os.join_path(os.temp_dir(), 'engine-synthesis-'))
-	os.unsetenv('XDG_RUNTIME_DIR')
+	set_runtime_dirs_env(RuntimeDirsEnv{})
 	assert private_runtime_base_dir().starts_with(os.join_path(os.temp_dir(), 'engine-synthesis-'))
 
 	// ensure_private_dir rejects empty path, creates nested dirs, and refuses symlinks.
@@ -264,25 +267,9 @@ fn test_private_runtime_dirs_and_restore_snapshot() {
 }
 
 fn test_private_cache_base_dir_and_disk_tier_default() {
-	orig_xdg_rt := os.getenv('XDG_RUNTIME_DIR')
-	orig_xdg_cache := os.getenv('XDG_CACHE_HOME')
-	orig_home := os.getenv('HOME')
+	orig_env := get_runtime_dirs_env()
 	defer {
-		if orig_xdg_rt.len > 0 {
-			os.setenv('XDG_RUNTIME_DIR', orig_xdg_rt, true)
-		} else {
-			os.unsetenv('XDG_RUNTIME_DIR')
-		}
-		if orig_xdg_cache.len > 0 {
-			os.setenv('XDG_CACHE_HOME', orig_xdg_cache, true)
-		} else {
-			os.unsetenv('XDG_CACHE_HOME')
-		}
-		if orig_home.len > 0 {
-			os.setenv('HOME', orig_home, true)
-		} else {
-			os.unsetenv('HOME')
-		}
+		set_runtime_dirs_env(orig_env)
 	}
 
 	tmp_root := create_private_temp_dir('esv_cache_test') or { panic(err) }
@@ -296,36 +283,59 @@ fn test_private_cache_base_dir_and_disk_tier_default() {
 	os.mkdir_all(home_dir) or { panic(err) }
 	os.mkdir_all(cache_dir) or { panic(err) }
 
-	os.setenv('XDG_RUNTIME_DIR', rt_dir, true)
-	os.setenv('HOME', home_dir, true)
-
-	// Valid absolute XDG_CACHE_HOME outside XDG_RUNTIME_DIR is preferred.
-	os.setenv('XDG_CACHE_HOME', cache_dir, true)
+	// Valid absolute xdg_cache_home outside xdg_runtime_dir is preferred.
+	set_runtime_dirs_env(RuntimeDirsEnv{
+		xdg_runtime_dir: rt_dir
+		xdg_cache_home:  cache_dir
+		home:            home_dir
+	})
 	assert private_cache_base_dir() == os.join_path(cache_dir, 'engine-synthesis')
+	assert private_cache_base_dir_for(RuntimeDirsEnv{
+		xdg_runtime_dir: rt_dir
+		xdg_cache_home:  cache_dir
+		home:            home_dir
+	}) == os.join_path(cache_dir, 'engine-synthesis')
 
-	// Relative XDG_CACHE_HOME is rejected and falls back to $HOME/.cache/engine-synthesis.
-	os.setenv('XDG_CACHE_HOME', 'relative/cache', true)
+	// Relative xdg_cache_home is rejected and falls back to $HOME/.cache/engine-synthesis.
+	set_runtime_dirs_env(RuntimeDirsEnv{
+		xdg_runtime_dir: rt_dir
+		xdg_cache_home:  'relative/cache'
+		home:            home_dir
+	})
 	assert private_cache_base_dir() == os.join_path(home_dir, '.cache', 'engine-synthesis')
 
-	// XDG_CACHE_HOME equal to or nested inside XDG_RUNTIME_DIR is rejected.
-	os.setenv('XDG_CACHE_HOME', rt_dir, true)
+	// xdg_cache_home equal to or nested inside xdg_runtime_dir is rejected.
+	set_runtime_dirs_env(RuntimeDirsEnv{
+		xdg_runtime_dir: rt_dir
+		xdg_cache_home:  rt_dir
+		home:            home_dir
+	})
 	assert private_cache_base_dir() == os.join_path(home_dir, '.cache', 'engine-synthesis')
-	os.setenv('XDG_CACHE_HOME', os.join_path(rt_dir, 'subcache'), true)
+	set_runtime_dirs_env(RuntimeDirsEnv{
+		xdg_runtime_dir: rt_dir
+		xdg_cache_home:  os.join_path(rt_dir, 'subcache')
+		home:            home_dir
+	})
 	assert private_cache_base_dir() == os.join_path(home_dir, '.cache', 'engine-synthesis')
 
-	// Unset XDG_CACHE_HOME falls back to $HOME/.cache/engine-synthesis.
-	os.unsetenv('XDG_CACHE_HOME')
+	// Unset xdg_cache_home falls back to $HOME/.cache/engine-synthesis.
+	set_runtime_dirs_env(RuntimeDirsEnv{
+		xdg_runtime_dir: rt_dir
+		home:            home_dir
+	})
 	assert private_cache_base_dir() == os.join_path(home_dir, '.cache', 'engine-synthesis')
 
-	// RuntimeConfig{}.disk_tier_path must never default inside XDG_RUNTIME_DIR.
+	// RuntimeConfig{}.disk_tier_path must never default inside xdg_runtime_dir.
 	cfg_with_rt := RuntimeConfig{}
 	assert !cfg_with_rt.disk_tier_path.starts_with(rt_dir)
 	assert cfg_with_rt.disk_tier_path == os.join_path(home_dir, '.cache', 'engine-synthesis',
 		'es_disk_tier')
 
-	// Unset HOME falls back to os.temp_dir()/engine-synthesis-cache-<euid>.
-	os.unsetenv('HOME')
-	expected_tmp := os.join_path(os.temp_dir(), 'engine-synthesis-cache-${C.geteuid()}')
+	// Unset home falls back to os.temp_dir()/engine-synthesis-cache-<euid>.
+	set_runtime_dirs_env(RuntimeDirsEnv{
+		xdg_runtime_dir: rt_dir
+	})
+	expected_tmp := os.join_path(os.temp_dir(), 'engine-synthesis-cache-${os.geteuid()}')
 	assert private_cache_base_dir() == expected_tmp
 	cfg_no_home := RuntimeConfig{}
 	assert !cfg_no_home.disk_tier_path.starts_with(rt_dir)
@@ -546,21 +556,35 @@ fn test_validate_config_answer_temp_bounds_and_finiteness() {
 	}
 }
 
-fn test_new_config_store_env_and_mtp_draft_tokens_bounds() {
-	prev := os.getenv_opt('EXL3_PREFILL_FP4')
-	defer {
-		if val := prev {
-			os.setenv('EXL3_PREFILL_FP4', val, true)
-		} else {
-			os.unsetenv('EXL3_PREFILL_FP4')
-		}
+fn test_new_config_store_prefill_fp4_and_mtp_draft_tokens_bounds() {
+	// L0 config no longer reads EXL3_PREFILL_FP4 directly; main injects via set_prefill_fp4_disabled.
+	mut s_fp4 := new_config_store(RuntimeConfig{ prefill_nvfp4_enabled: true })
+	assert s_fp4.snapshot().prefill_nvfp4_enabled
+	s_fp4.set_prefill_fp4_disabled(true)
+	assert !s_fp4.snapshot().prefill_nvfp4_enabled
+	s_fp4.set_knob('prefill_profile', 'low_latency') or { panic(err) }
+	assert !s_fp4.snapshot().prefill_nvfp4_enabled
+	s_fp4.set_prefill_fp4_disabled(false)
+	s_fp4.set_knob('prefill_profile', 'balanced') or { panic(err) }
+	assert s_fp4.snapshot().prefill_nvfp4_enabled
+
+	// Pure L0 CIDR validation fallback rejects malformed CIDRs and honors injected validator.
+	s_fp4.set_knob('allowed_cidrs', '10.0.0.0/8,2001:db8::/32,::ffff:192.0.2.1/128') or {
+		panic('valid CIDR list rejected: ${err}')
 	}
-	os.unsetenv('EXL3_PREFILL_FP4')
-	assert new_config_store(RuntimeConfig{ prefill_nvfp4_enabled: true }).snapshot().prefill_nvfp4_enabled
-	os.setenv('EXL3_PREFILL_FP4', '0', true)
-	assert !new_config_store(RuntimeConfig{ prefill_nvfp4_enabled: true }).snapshot().prefill_nvfp4_enabled
-	os.setenv('EXL3_PREFILL_FP4', '1', true)
-	assert new_config_store(RuntimeConfig{ prefill_nvfp4_enabled: true }).snapshot().prefill_nvfp4_enabled
+	mut bad_cidr := false
+	s_fp4.set_knob('allowed_cidrs', 'not-a-cidr/99') or { bad_cidr = true }
+	assert bad_cidr
+	assert s_fp4.snapshot().allowed_cidrs == '10.0.0.0/8,2001:db8::/32,::ffff:192.0.2.1/128'
+	s_fp4.set_cidr_validator(fn (csv string) ! {
+		if csv == 'blocked/32' {
+			return error('rejected by injected validator')
+		}
+	})
+	mut injected_rejected := false
+	s_fp4.set_knob('allowed_cidrs', 'blocked/32') or { injected_rejected = true }
+	assert injected_rejected
+	assert s_fp4.snapshot().allowed_cidrs == '10.0.0.0/8,2001:db8::/32,::ffff:192.0.2.1/128'
 
 	// Preserve explicit mtp_draft_tokens == 0 (kills `<` -> `<=` mutant on line 248).
 	s_zero := new_config_store(RuntimeConfig{
@@ -576,4 +600,23 @@ fn test_new_config_store_env_and_mtp_draft_tokens_bounds() {
 		draft_tokens:     3
 	}).snapshot()
 	assert s_unset.mtp_draft_tokens == 3
+}
+
+fn test_validate_config_sealkv_tail_pages_bounds() {
+	// Inclusive endpoints 1 and 16 must pass (kills `> 16` -> `>= 16` on runtime_config.v:497).
+	for ok_pages in [1, 16] {
+		validate_config(RuntimeConfig{
+			sealkv_tail_pages: ok_pages
+		}) or { panic('expected sealkv_tail_pages=${ok_pages} to pass, got: ${err}') }
+	}
+	for bad_pages in [0, 17] {
+		mut failed := false
+		validate_config(RuntimeConfig{
+			sealkv_tail_pages: bad_pages
+		}) or { failed = true }
+		assert failed, 'expected sealkv_tail_pages=${bad_pages} to fail validation'
+	}
+	assert RuntimeConfig{
+		sealkv_tail_pages: 4
+	}.kv_policy_config().sealkv_tail_pages == 4
 }

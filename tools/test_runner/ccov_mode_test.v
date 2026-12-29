@@ -112,22 +112,18 @@ fn test_ccov_mega_tier_and_cross_package_fusion() {
 		'src/server/heavy_handler_test.v',
 	]
 	specs := plan_mega_bundles(dir, files, 'ccov', map[string]bool{}, map[string]TimingRecord{})
-	assert specs.len == 5, 'expected 2 src/server shards + 1 model L0 + 1 diffusion L0 + 1 colliding diffusion L1, got ${specs.len}: ${specs}'
+	assert specs.len == 4, 'expected 1 fused src/server L0 + 1 model L0 + 1 diffusion L0 + 1 colliding diffusion L1, got ${specs.len}: ${specs}'
 	assert specs.any(it.all_files.len == 2 && it.all_files[0].starts_with('src/diffusion/')), 'non-colliding diffusion tests must fuse: ${specs}'
 	assert specs.any(it.all_files.len == 1 && it.all_files[0].starts_with('src/diffusion/')), 'colliding diffusion test must isolate: ${specs}'
 	assert specs.any(it.all_files.len == 1 && it.all_files[0] == 'src/model/a_test.v'), 'model test must stay isolated from server: ${specs}'
 	assert specs.all(it.pkg_shards.len > 0), 'every ccov bundle must route through farm-patched compile_mega_test: ${specs}'
-	assert specs[0].all_files[0].starts_with('src/server/'), 'LPT must schedule first src/server shard first: ${specs}'
-	assert specs[1].all_files[0].starts_with('src/server/'), 'LPT must schedule second src/server shard second: ${specs}'
+	assert specs[0].all_files.len == 3 && specs[0].all_files[0].starts_with('src/server/'), 'LPT must schedule fused src/server shard first: ${specs}'
 	mut srv_seen := map[string]bool{}
 	for sf in specs[0].all_files {
 		srv_seen[sf] = true
 	}
-	for sf in specs[1].all_files {
-		srv_seen[sf] = true
-	}
 	assert srv_seen.len == 3 && srv_seen['src/server/c_test.v'] && srv_seen['src/server/heavy_test.v']
-		&& srv_seen['src/server/heavy_handler_test.v'], '2 src/server shards must cover all 3 server tests: ${specs}'
+		&& srv_seen['src/server/heavy_handler_test.v'], 'fused src/server shard must cover all 3 server tests: ${specs}'
 }
 
 fn test_ccov_target_map_key_isolation_and_clang_preference() {

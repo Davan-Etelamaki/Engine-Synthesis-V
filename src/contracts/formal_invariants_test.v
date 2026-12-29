@@ -3,7 +3,9 @@
 // Invariants: exact probability mass conservation, zero torn reads, bounded <=5-load fallback, and exact rollback accounting.
 module contracts
 
-import draft
+import draft.control
+import draft.methods
+import draft.replay
 import math
 import recovery
 
@@ -38,7 +40,7 @@ fn test_formal_rollback_verify_cache_committed_and_dedup_idempotent() {
 		state: u64(0x123456789abcdef1)
 	}
 	for trial in 0 .. 120 {
-		mut ring := draft.new_gdn_replay_ring(64)
+		mut ring := replay.new_gdn_replay_ring(64)
 		mut oracle_tokens := []u32{}
 		mut oracle_windows := [][4]f32{}
 		mut cur_win := [4]f32{}
@@ -95,7 +97,7 @@ fn test_formal_recurrent_ring_single_use_budget_reset_and_trim_balance() {
 		state: u64(0xfeedfacecafebeef)
 	}
 	for _ in 0 .. 100 {
-		mut ring := draft.new_gdn_replay_ring(64)
+		mut ring := replay.new_gdn_replay_ring(64)
 		mut wd := recovery.new_coherence_watchdog()
 		mut history := []u32{}
 
@@ -212,7 +214,7 @@ fn test_formal_rejection_sampling_mass_conservation_under_width_cap() {
 		assert snapped >= 1 && snapped <= eff_cap && snapped <= base_r
 
 		// Compute analytical accepted mass = sum_i min(p_i, q_i) and residual mass z.
-		resid, z_resid, used_fallback := draft.sparse_rejection_residual_dist(target_p,
+		resid, z_resid, used_fallback := methods.sparse_rejection_residual_dist(target_p,
 			support_ids, support_probs, support_ids[0], true)
 		mut mass_p := 0.0
 		mut mass_acc := 0.0
@@ -237,9 +239,9 @@ fn test_formal_rejection_sampling_mass_conservation_under_width_cap() {
 		// Verify division-free accept step boundary at u = 0 and u = 1.
 		for m in 0 .. support_ids.len {
 			tok := support_ids[m]
-			assert draft.sparse_rejection_accept_step(target_p[tok], support_probs[m], 0.0)
+			assert methods.sparse_rejection_accept_step(target_p[tok], support_probs[m], 0.0)
 			if target_p[tok] <= support_probs[m] {
-				assert !draft.sparse_rejection_accept_step(target_p[tok], support_probs[m],
+				assert !methods.sparse_rejection_accept_step(target_p[tok], support_probs[m],
 					1.0)
 			}
 		}
@@ -259,12 +261,12 @@ fn test_formal_ema_bandit_scale_invariance_and_regime_shift() {
 		for _ in 0 .. 32 {
 			samples << (0.5 + 50.0 * rng.next_f64())
 		}
-		mut base_ema := draft.AsymmetricCostEma{}
+		mut base_ema := control.AsymmetricCostEma{}
 		for x in samples {
 			_ = base_ema.update(x)
 		}
 		for s in scales {
-			mut scaled_ema := draft.AsymmetricCostEma{}
+			mut scaled_ema := control.AsymmetricCostEma{}
 			for x in samples {
 				_ = scaled_ema.update(s * x)
 			}
@@ -279,7 +281,7 @@ fn test_formal_ema_bandit_scale_invariance_and_regime_shift() {
 	mu2_up := 20.0
 	mu2_dn := 10.0
 
-	mut ema_up := draft.AsymmetricCostEma{}
+	mut ema_up := control.AsymmetricCostEma{}
 	for _ in 0 .. 20 {
 		_ = ema_up.update(mu1)
 	}

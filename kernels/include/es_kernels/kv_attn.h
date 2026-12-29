@@ -255,7 +255,7 @@ int es_attn_cluster_decode_f16(
     int num_kv_heads,
     int head_dim,
     float scale,
-    void* stream);
+    es_stream_t stream);
 
 int es_gr_cluster_norm_down_f16(
     void* out_f16,
@@ -266,7 +266,7 @@ int es_gr_cluster_norm_down_f16(
     int n_streams,
     int dim,
     float eps,
-    void* stream);
+    es_stream_t stream);
 
 /* KV SKU Tuning, 4-Warp SWA Decode & PTHFA Int8 Attention */
 es_status_t es_kv_sku_tuning_plan(
@@ -580,7 +580,7 @@ int es_nvfp4_paged_prefill_gqa_tc(
     float sm_scale,
     const int32_t* topk_indices,
     int32_t topk_k,
-    void* stream);
+    es_stream_t stream);
 
 #ifdef __cplusplus
 }

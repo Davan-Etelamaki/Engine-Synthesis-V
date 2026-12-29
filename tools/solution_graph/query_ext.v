@@ -4,11 +4,13 @@
 // expect guards, non-AST basename token refgraph, and personalized PageRank.
 module main
 
+import checks
+import model
 import os
 import v.flat
 import v.parser
 
-fn format_via_lines(n GraphNode) string {
+fn format_via_lines(n model.GraphNode) string {
 	if n.line <= 0 {
 		return '1'
 	}
@@ -20,20 +22,20 @@ fn format_via_lines(n GraphNode) string {
 
 // resolve_seed_strict resolves exact IDs, file paths, owner.member seeds, or
 // symbol names with via_file:via_lines metadata and explicit exit codes (0/3/4).
-pub fn resolve_seed_strict(idx &GraphIndex, query string) SeedResolution {
+pub fn resolve_seed_strict(idx &model.GraphIndex, query string) model.SeedResolution {
 	q := query.trim_space()
 	if q.len == 0 {
-		return SeedResolution{
+		return model.SeedResolution{
 			query:   query
-			exit_rc: exit_seed_not_found
+			exit_rc: model.exit_seed_not_found
 			detail:  'empty seed query'
 		}
 	}
 	if n := idx.nodes[q] {
-		return SeedResolution{
+		return model.SeedResolution{
 			query:   q
 			matches: [
-				SeedMatch{
+				model.SeedMatch{
 					node_id:   n.id
 					via_file:  n.file
 					via_lines: format_via_lines(n)
@@ -46,10 +48,10 @@ pub fn resolve_seed_strict(idx &GraphIndex, query string) SeedResolution {
 	}
 	if list := idx.file_nodes[q] {
 		if list.len > 0 {
-			mut ms := []SeedMatch{cap: list.len}
+			mut ms := []model.SeedMatch{cap: list.len}
 			for nid in list {
 				if n := idx.nodes[nid] {
-					ms << SeedMatch{
+					ms << model.SeedMatch{
 						node_id:   n.id
 						via_file:  n.file
 						via_lines: format_via_lines(n)
@@ -58,7 +60,7 @@ pub fn resolve_seed_strict(idx &GraphIndex, query string) SeedResolution {
 				}
 			}
 			ms.sort(a.node_id < b.node_id)
-			return SeedResolution{
+			return model.SeedResolution{
 				query:   q
 				matches: ms
 				exit_rc: 0
@@ -68,17 +70,17 @@ pub fn resolve_seed_strict(idx &GraphIndex, query string) SeedResolution {
 	}
 	ids := resolve_query_nodes(idx, q)
 	if ids.len == 0 {
-		return SeedResolution{
+		return model.SeedResolution{
 			query:   q
-			exit_rc: exit_seed_not_found
+			exit_rc: model.exit_seed_not_found
 			detail:  'no graph node matched seed "${q}"'
 		}
 	}
-	mut ms := []SeedMatch{cap: ids.len}
+	mut ms := []model.SeedMatch{cap: ids.len}
 	for nid in ids {
 		if n := idx.nodes[nid] {
 			reason := if q.contains('.') { 'member_seed' } else { 'symbol_name' }
-			ms << SeedMatch{
+			ms << model.SeedMatch{
 				node_id:   n.id
 				via_file:  n.file
 				via_lines: format_via_lines(n)
@@ -88,14 +90,14 @@ pub fn resolve_seed_strict(idx &GraphIndex, query string) SeedResolution {
 	}
 	ms.sort(a.node_id < b.node_id)
 	if ms.len > 1 {
-		return SeedResolution{
+		return model.SeedResolution{
 			query:   q
 			matches: ms
-			exit_rc: exit_seed_ambiguous
+			exit_rc: model.exit_seed_ambiguous
 			detail:  'ambiguous seed "${q}" matched ${ms.len} nodes'
 		}
 	}
-	return SeedResolution{
+	return model.SeedResolution{
 		query:   q
 		matches: ms
 		exit_rc: 0
@@ -105,8 +107,8 @@ pub fn resolve_seed_strict(idx &GraphIndex, query string) SeedResolution {
 
 // audit_suppression_sites scans V source files under src/ for seen_* suppression
 // guards, inline ignore comments, and silent empty `or { }` handlers.
-pub fn audit_suppression_sites(repo_root string) []SuppressionSite {
-	mut out := []SuppressionSite{}
+pub fn audit_suppression_sites(repo_root string) []model.SuppressionSite {
+	mut out := []model.SuppressionSite{}
 	src_dir := os.join_path(repo_root, 'src')
 	if !os.is_dir(src_dir) {
 		return out
@@ -114,7 +116,7 @@ pub fn audit_suppression_sites(repo_root string) []SuppressionSite {
 	mut files := os.walk_ext(src_dir, '.v')
 	files.sort()
 	for full in files {
-		rel := rel_path_from(repo_root, full)
+		rel := model.rel_path_from(repo_root, full)
 		if rel.ends_with('_test.v') {
 			continue
 		}
@@ -132,7 +134,7 @@ pub fn audit_suppression_sites(repo_root string) []SuppressionSite {
 			for pfx in ['// nolint', '//nolint', '// es-ignore', '//es-ignore', '// gate-ignore',
 				'//gate-ignore', '// allow_unwired'] {
 				if lower.starts_with(pfx) {
-					out << SuppressionSite{
+					out << model.SuppressionSite{
 						file:    rel
 						line:    line_no
 						kind:    'inline_ignore'
@@ -141,7 +143,7 @@ pub fn audit_suppression_sites(repo_root string) []SuppressionSite {
 					break
 				}
 			}
-			clean, next_blk := strip_comments_stateful(raw_line, in_blk)
+			clean, next_blk := checks.strip_comments_stateful(raw_line, in_blk)
 			in_blk = next_blk
 			ct := clean.trim_space()
 			if ct.len == 0 {
@@ -149,7 +151,7 @@ pub fn audit_suppression_sites(repo_root string) []SuppressionSite {
 			}
 			if ct.contains('seen_') && (ct.contains(' in seen_') || ct.contains('!in seen_')
 				|| (ct.contains('seen_') && ct.contains('= true'))) {
-				out << SuppressionSite{
+				out << model.SuppressionSite{
 					file:    rel
 					line:    line_no
 					kind:    'seen_guard'
@@ -157,7 +159,7 @@ pub fn audit_suppression_sites(repo_root string) []SuppressionSite {
 				}
 			}
 			if ct.contains(' or { }') || ct.contains(' or {}') || ct.contains(' or { continue }') {
-				out << SuppressionSite{
+				out << model.SuppressionSite{
 					file:    rel
 					line:    line_no
 					kind:    'silent_or'
@@ -212,7 +214,7 @@ fn format_flat_expr_brief(ast &flat.FlatAst, id flat.NodeId, depth int) string {
 	}
 }
 
-fn walk_ast_branch_guards(ast &flat.FlatAst, node &flat.Node, rel_path string, cur_fn string, mut out []BranchGuard) {
+fn walk_ast_branch_guards(ast &flat.FlatAst, node &flat.Node, rel_path string, cur_fn string, mut out []model.BranchGuard) {
 	mut next_fn := cur_fn
 	if node.kind == .fn_decl {
 		next_fn = node.value_text().trim_space()
@@ -229,7 +231,7 @@ fn walk_ast_branch_guards(ast &flat.FlatAst, node &flat.Node, rel_path string, c
 			}
 			is_neg := cond_str.starts_with('!') || (cond_node.kind == .prefix
 				&& cond_node.op == .not)
-			out << BranchGuard{
+			out << model.BranchGuard{
 				file:       rel_path
 				line:       line
 				fn_name:    cur_fn
@@ -245,10 +247,10 @@ fn walk_ast_branch_guards(ast &flat.FlatAst, node &flat.Node, rel_path string, c
 
 // extract_branch_guards_from_source parses V source via v.parser/v.flat and
 // extracts if-branch guard conditions, polarity, and enclosing function name.
-pub fn extract_branch_guards_from_source(rel_path string, src string) []BranchGuard {
+pub fn extract_branch_guards_from_source(rel_path string, src string) []model.BranchGuard {
 	mut p := parser.Parser.new(new_parser_prefs(true))
 	ast := p.parse_text(rel_path, src)
-	mut out := []BranchGuard{}
+	mut out := []model.BranchGuard{}
 	for raw_id in ast.file_node_ids {
 		fn_node := ast.node(flat.NodeId(raw_id))
 		if fn_node.kind == .file {
@@ -258,7 +260,7 @@ pub fn extract_branch_guards_from_source(rel_path string, src string) []BranchGu
 	return out
 }
 
-pub fn extract_branch_guards_repo(repo_root string, filter_files []string) []BranchGuard {
+pub fn extract_branch_guards_repo(repo_root string, filter_files []string) []model.BranchGuard {
 	mut files := []string{}
 	if filter_files.len > 0 {
 		for f in filter_files {
@@ -270,7 +272,7 @@ pub fn extract_branch_guards_repo(repo_root string, filter_files []string) []Bra
 		src_dir := os.join_path(repo_root, 'src')
 		if os.is_dir(src_dir) {
 			for p in os.walk_ext(src_dir, '.v') {
-				rel := rel_path_from(repo_root, p)
+				rel := model.rel_path_from(repo_root, p)
 				if !rel.ends_with('_test.v') {
 					files << rel
 				}
@@ -278,7 +280,7 @@ pub fn extract_branch_guards_repo(repo_root string, filter_files []string) []Bra
 		}
 	}
 	files.sort()
-	mut out := []BranchGuard{}
+	mut out := []model.BranchGuard{}
 	for rel in files {
 		abs := os.join_path(repo_root, rel)
 		src := os.read_file(abs) or {
@@ -374,7 +376,7 @@ fn collect_c_ident_set(raw string) map[string]bool {
 
 // build_include_report checks local `#include "..."` directives in C/CUDA files
 // for missing headers and unused includes (skipping umbrella headers that forward includes).
-pub fn build_include_report(repo_root string, target_files []string) []HeaderIncludeReport {
+pub fn build_include_report(repo_root string, target_files []string) []model.HeaderIncludeReport {
 	mut files := []string{}
 	if target_files.len > 0 {
 		for f in target_files {
@@ -387,13 +389,13 @@ pub fn build_include_report(repo_root string, target_files []string) []HeaderInc
 		if os.is_dir(kdir) {
 			for ext in ['.c', '.cu', '.cuh', '.h'] {
 				for p in os.walk_ext(kdir, ext) {
-					files << rel_path_from(repo_root, p)
+					files << model.rel_path_from(repo_root, p)
 				}
 			}
 		}
 	}
 	files.sort()
-	mut out := []HeaderIncludeReport{}
+	mut out := []model.HeaderIncludeReport{}
 	inc_root := os.join_path(repo_root, 'kernels/include')
 	cuda_root := os.join_path(repo_root, 'kernels/cuda')
 	for rel in files {
@@ -447,7 +449,7 @@ pub fn build_include_report(repo_root string, target_files []string) []HeaderInc
 				unused << hdr
 			}
 		}
-		out << HeaderIncludeReport{
+		out << model.HeaderIncludeReport{
 			file:             rel
 			included_headers: incs
 			missing_headers:  missing
@@ -459,9 +461,9 @@ pub fn build_include_report(repo_root string, target_files []string) []HeaderInc
 
 // build_fixits_jsonl converts diagnostics into expect-guarded JSONL fixit records.
 // Safe deterministic replacements set applies=true; all others set applies=false.
-pub fn build_fixits_jsonl(diags []CheckDiagnostic, repo_root string) []FixitRecord {
+pub fn build_fixits_jsonl(diags []model.CheckDiagnostic, repo_root string) []model.FixitRecord {
 	mut file_lines := map[string][]string{}
-	mut out := []FixitRecord{cap: diags.len}
+	mut out := []model.FixitRecord{cap: diags.len}
 	for d in diags {
 		if d.file !in file_lines {
 			abs := os.join_path(repo_root, d.file)
@@ -482,7 +484,7 @@ pub fn build_fixits_jsonl(diags []CheckDiagnostic, repo_root string) []FixitReco
 		mut replacement := ''
 		mut applies := false
 		mut reason := 'manual review required'
-		if d.check_id == check_unused_param && expect.len > 0 && d.message.contains('parameter `') {
+		if d.check_id == checks.check_unused_param && expect.len > 0 && d.message.contains('parameter `') {
 			pname := d.message.all_after('parameter `').all_before('`')
 			if pname.len > 0 && !pname.starts_with('_') && expect.contains('${pname} ') {
 				replacement = expect.replace_once('${pname} ', '_${pname} ')
@@ -492,7 +494,7 @@ pub fn build_fixits_jsonl(diags []CheckDiagnostic, repo_root string) []FixitReco
 				}
 			}
 		}
-		out << FixitRecord{
+		out << model.FixitRecord{
 			file:        d.file
 			line:        d.line
 			end_line:    d.line
@@ -506,7 +508,7 @@ pub fn build_fixits_jsonl(diags []CheckDiagnostic, repo_root string) []FixitReco
 	return out
 }
 
-pub fn validate_fixit_expect(fix FixitRecord, live_line string) bool {
+pub fn validate_fixit_expect(fix model.FixitRecord, live_line string) bool {
 	return fix.applies && fix.expect.len > 0 && live_line == fix.expect
 }
 
@@ -525,7 +527,7 @@ fn is_generic_stem(stem string) bool {
 
 // build_basename_refgraph builds a non-AST lexical token cross-reference graph
 // matching file-stem identifiers across V, C, header, CUDA, and shell files.
-pub fn build_basename_refgraph(repo_root string, explicit_files []string) []RefGraphEdge {
+pub fn build_basename_refgraph(repo_root string, explicit_files []string) []model.RefGraphEdge {
 	mut files := []string{}
 	if explicit_files.len > 0 {
 		files = explicit_files.clone()
@@ -537,7 +539,7 @@ pub fn build_basename_refgraph(repo_root string, explicit_files []string) []RefG
 			}
 			for ext in ['.v', '.c', '.h', '.cu', '.cuh', '.sh'] {
 				for p in os.walk_ext(dir, ext) {
-					files << rel_path_from(repo_root, p)
+					files << model.rel_path_from(repo_root, p)
 				}
 			}
 		}
@@ -551,7 +553,7 @@ pub fn build_basename_refgraph(repo_root string, explicit_files []string) []RefG
 		}
 		stem_to_files[stem] << rel
 	}
-	mut edges := []RefGraphEdge{}
+	mut edges := []model.RefGraphEdge{}
 	for rel in files {
 		abs := os.join_path(repo_root, rel)
 		raw := os.read_file(abs) or {
@@ -585,7 +587,7 @@ pub fn build_basename_refgraph(repo_root string, explicit_files []string) []RefG
 				if target == rel {
 					continue
 				}
-				edges << RefGraphEdge{
+				edges << model.RefGraphEdge{
 					from_file: rel
 					to_file:   target
 					token:     tok
@@ -599,12 +601,12 @@ pub fn build_basename_refgraph(repo_root string, explicit_files []string) []RefG
 
 // personalized_pagerank computes reverse-edge Personalized PageRank impact
 // scores from seed_ids with dangling mass redistributed back to the seed set.
-pub fn personalized_pagerank(idx &GraphIndex, seed_ids []string, alpha f64, iters int) []ImpactRankEntry {
+pub fn personalized_pagerank(idx &model.GraphIndex, seed_ids []string, alpha f64, iters int) []model.ImpactRankEntry {
 	mut nodes := idx.nodes.keys()
 	nodes.sort()
 	n := nodes.len
 	if n == 0 || seed_ids.len == 0 {
-		return []ImpactRankEntry{}
+		return []model.ImpactRankEntry{}
 	}
 	mut id_of := map[string]int{}
 	for i, id in nodes {
@@ -621,13 +623,13 @@ pub fn personalized_pagerank(idx &GraphIndex, seed_ids []string, alpha f64, iter
 		}
 	}
 	if valid_seeds.len == 0 {
-		return []ImpactRankEntry{}
+		return []model.ImpactRankEntry{}
 	}
 	mut rev_adj := [][]int{len: n}
 	for i, id in nodes {
 		mut seen_nb := map[int]bool{}
 		for e in idx.in_edges[id] {
-			if e.kind == edge_kind_contains {
+			if e.kind == model.edge_kind_contains {
 				continue
 			}
 			if j := id_of[e.from] {
@@ -670,13 +672,13 @@ pub fn personalized_pagerank(idx &GraphIndex, seed_ids []string, alpha f64, iter
 			rank[i] = next_rank[i]
 		}
 	}
-	mut out := []ImpactRankEntry{}
+	mut out := []model.ImpactRankEntry{}
 	for i, id in nodes {
 		if rank[i] <= 0.0 {
 			continue
 		}
 		ninfo := idx.nodes[id]
-		out << ImpactRankEntry{
+		out << model.ImpactRankEntry{
 			node_id:   id
 			score:     rank[i]
 			file:      ninfo.file
@@ -685,7 +687,7 @@ pub fn personalized_pagerank(idx &GraphIndex, seed_ids []string, alpha f64, iter
 			via_lines: format_via_lines(ninfo)
 		}
 	}
-	out.sort_with_compare(fn (x &ImpactRankEntry, y &ImpactRankEntry) int {
+	out.sort_with_compare(fn (x &model.ImpactRankEntry, y &model.ImpactRankEntry) int {
 		if x.score > y.score {
 			return -1
 		}

@@ -1,6 +1,7 @@
 // Scope: Row-wise FP16 argmax verification with tie-breaking and NaN immunity.
 // Targets: es_argmax_f16_rows.
 // Invariants: exact index match across rows/vocab sizes including injected ties and NaN logits.
+#include "es_kernels/ops.h"
 #include "test_common.cuh"
 
 namespace {

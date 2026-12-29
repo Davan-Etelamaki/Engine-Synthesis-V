@@ -4,6 +4,8 @@
 //   (D=4096, heads=32, head_dim=128), NaN poison + 256B OOB canaries, sabotage
 //   negative controls, HBM roofline timing, and non-default stream isolation.
 
+#include "es_kernels/diffusion.h"
+#include "es_kernels/diffusion_ops.h"
 #include "nc_proof_common.cuh"
 
 #include <cuda_bf16.h>
@@ -132,7 +134,7 @@ static void test_adaln_and_gated_residual(bool quick, int warmup, int iters, cud
 
     // AdaLN modulate.
     dout.poison_and_verify(0x12u);
-    ES_CHECK(es_diff_adaln_modulate_bf16(dx.cptr(), dsh.cptr(), dsc.cptr(), dout.ptr(), rows, dim, eps, stream));
+    ES_CHECK(es_diff_adaln_modulate_bf16(dx.cptr(), dsh.cptr(), dsc.cptr(), dout.ptr(), rows, dim, eps, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     hout = dout.download();
 
@@ -158,7 +160,7 @@ static void test_adaln_and_gated_residual(bool quick, int warmup, int iters, cud
     const bool can_ada = dx.verify_canaries("ada_x") && dout.verify_canaries("ada_out");
     const double ada_bytes = static_cast<double>(total) * 4.0 + static_cast<double>(dim) * 4.0;
     const RooflineMetrics rm_ada = measure_roofline_stream(stream, warmup, iters, ada_bytes, [&]() {
-        ES_CHECK(es_diff_adaln_modulate_bf16(dx.cptr(), dsh.cptr(), dsc.cptr(), dout.ptr(), rows, dim, eps, stream));
+        ES_CHECK(es_diff_adaln_modulate_bf16(dx.cptr(), dsh.cptr(), dsc.cptr(), dout.ptr(), rows, dim, eps, reinterpret_cast<es_stream_t>(stream)));
     });
     report_roofline("adaln_modulate_bf16",
                     !e_ada.has_nan_inf && e_ada.max_abs <= 0.05 && e_ada.rel_l2 <= 0.01 && can_ada,
@@ -166,7 +168,7 @@ static void test_adaln_and_gated_residual(bool quick, int warmup, int iters, cud
 
     // Gated residual.
     dout.poison_and_verify(0x21u);
-    ES_CHECK(es_diff_gated_residual_bf16(dres.cptr(), dx.cptr(), dgate.cptr(), dout.ptr(), rows, dim, stream));
+    ES_CHECK(es_diff_gated_residual_bf16(dres.cptr(), dx.cptr(), dgate.cptr(), dout.ptr(), rows, dim, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     hout = dout.download();
 
@@ -178,7 +180,7 @@ static void test_adaln_and_gated_residual(bool quick, int warmup, int iters, cud
     const bool can_gr = dres.verify_canaries("gr_res") && dout.verify_canaries("gr_out");
     const double gr_bytes = static_cast<double>(total) * 6.0 + static_cast<double>(dim) * 2.0;
     const RooflineMetrics rm_gr = measure_roofline_stream(stream, warmup, iters, gr_bytes, [&]() {
-        ES_CHECK(es_diff_gated_residual_bf16(dres.cptr(), dx.cptr(), dgate.cptr(), dout.ptr(), rows, dim, stream));
+        ES_CHECK(es_diff_gated_residual_bf16(dres.cptr(), dx.cptr(), dgate.cptr(), dout.ptr(), rows, dim, reinterpret_cast<es_stream_t>(stream)));
     });
     report_roofline("gated_residual_bf16",
                     !e_gr.has_nan_inf && e_gr.max_abs <= 0.04 && e_gr.rel_l2 <= 0.01 && can_gr,
@@ -197,7 +199,7 @@ static void test_adaln_and_gated_residual(bool quick, int warmup, int iters, cud
         dsx.upload(sx);
         dsg.upload(sgate);
         dso.poison_and_verify(0x33u);
-        ES_CHECK(es_diff_gated_residual_bf16(dsr.cptr(), dsx.cptr(), dsg.cptr(), dso.ptr(), sr, sd, stream));
+        ES_CHECK(es_diff_gated_residual_bf16(dsr.cptr(), dsx.cptr(), dsg.cptr(), dso.ptr(), sr, sd, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         sout = dso.download();
         std::vector<double> sref(st);
@@ -237,7 +239,7 @@ static void test_mrope_3d(bool quick, int warmup, int iters, cudaStream_t stream
     dqk.upload(hqk);
     dpos.upload(hpos);
 
-    ES_CHECK(es_diff_mrope_3d_bf16(dqk.ptr(), dpos.cptr(), seq, heads, hd, d0, d1, d2, theta, stream));
+    ES_CHECK(es_diff_mrope_3d_bf16(dqk.ptr(), dpos.cptr(), seq, heads, hd, d0, d1, d2, theta, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     hout = dqk.download();
 
@@ -266,7 +268,7 @@ static void test_mrope_3d(bool quick, int warmup, int iters, cudaStream_t stream
     const bool can_ok = dqk.verify_canaries("mrope_qk") && dpos.verify_canaries("mrope_pos");
     const double bytes = static_cast<double>(total) * 4.0;
     const RooflineMetrics rm = measure_roofline_stream(stream, warmup, iters, bytes, [&]() {
-        ES_CHECK(es_diff_mrope_3d_bf16(dqk.ptr(), dpos.cptr(), seq, heads, hd, d0, d1, d2, theta, stream));
+        ES_CHECK(es_diff_mrope_3d_bf16(dqk.ptr(), dpos.cptr(), seq, heads, hd, d0, d1, d2, theta, reinterpret_cast<es_stream_t>(stream)));
     });
     report_roofline("mrope_3d_bf16",
                     !e.has_nan_inf && e.max_abs <= 0.04 && e.rel_l2 <= 0.01 && can_ok,
@@ -295,7 +297,7 @@ static void run_mrope_4d_case(const char* name, int seq, int heads, int d0, int 
     dqk.upload(hqk);
     dpos.upload(hpos);
 
-    ES_CHECK(es_diff_mrope_4d_bf16(dqk.ptr(), dpos.cptr(), seq, heads, hd, d0, d1, d2, d3, theta, stream));
+    ES_CHECK(es_diff_mrope_4d_bf16(dqk.ptr(), dpos.cptr(), seq, heads, hd, d0, d1, d2, d3, theta, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     hout = dqk.download();
 
@@ -325,7 +327,7 @@ static void run_mrope_4d_case(const char* name, int seq, int heads, int d0, int 
     const bool can_ok = dqk.verify_canaries("mrope4_qk") && dpos.verify_canaries("mrope4_pos");
     const double bytes = static_cast<double>(total) * 4.0;
     const RooflineMetrics rm = measure_roofline_stream(stream, warmup, iters, bytes, [&]() {
-        ES_CHECK(es_diff_mrope_4d_bf16(dqk.ptr(), dpos.cptr(), seq, heads, hd, d0, d1, d2, d3, theta, stream));
+        ES_CHECK(es_diff_mrope_4d_bf16(dqk.ptr(), dpos.cptr(), seq, heads, hd, d0, d1, d2, d3, theta, reinterpret_cast<es_stream_t>(stream)));
     });
     report_roofline(name, !e.has_nan_inf && e.max_abs <= 0.04 && e.rel_l2 <= 0.01 && can_ok,
                     e, 0.04, 0.01, rm, "bw-bound");
@@ -357,14 +359,14 @@ static void test_mrope_interleaved(bool quick, int warmup, int iters, cudaStream
 
         {
             const bool inv_ok =
-                es_diff_mrope_3d_interleaved_bf16(dqk.ptr(), dpos.cptr(), seq, heads, hd, 15, 57, 56, theta, stream) != ES_OK &&
-                es_diff_mrope_3d_interleaved_bf16(nullptr, dpos.cptr(), seq, heads, hd, d0, d1, d2, theta, stream) != ES_OK;
+                es_diff_mrope_3d_interleaved_bf16(dqk.ptr(), dpos.cptr(), seq, heads, hd, 15, 57, 56, theta, reinterpret_cast<es_stream_t>(stream)) != ES_OK &&
+                es_diff_mrope_3d_interleaved_bf16(nullptr, dpos.cptr(), seq, heads, hd, d0, d1, d2, theta, reinterpret_cast<es_stream_t>(stream)) != ES_OK;
             Err ei;
             ei.max_abs = inv_ok ? 0.0 : 1.0;
             report("mrope_3d_interleaved_invalid_args", inv_ok, ei, 0.0, 0.0, "expected invalid-arg rejections");
         }
 
-        ES_CHECK(es_diff_mrope_3d_interleaved_bf16(dqk.ptr(), dpos.cptr(), seq, heads, hd, d0, d1, d2, theta, stream));
+        ES_CHECK(es_diff_mrope_3d_interleaved_bf16(dqk.ptr(), dpos.cptr(), seq, heads, hd, d0, d1, d2, theta, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         hout = dqk.download();
 
@@ -393,7 +395,7 @@ static void test_mrope_interleaved(bool quick, int warmup, int iters, cudaStream
         const bool can_ok = dqk.verify_canaries("mrope3i_qk") && dpos.verify_canaries("mrope3i_pos");
         const double bytes = static_cast<double>(total) * 4.0;
         const RooflineMetrics rm = measure_roofline_stream(stream, warmup, iters, bytes, [&]() {
-            ES_CHECK(es_diff_mrope_3d_interleaved_bf16(dqk.ptr(), dpos.cptr(), seq, heads, hd, d0, d1, d2, theta, stream));
+            ES_CHECK(es_diff_mrope_3d_interleaved_bf16(dqk.ptr(), dpos.cptr(), seq, heads, hd, d0, d1, d2, theta, reinterpret_cast<es_stream_t>(stream)));
         });
         report_roofline("mrope_3d_interleaved_bf16",
                         !e.has_nan_inf && e.max_abs <= 0.04 && e.rel_l2 <= 0.01 && can_ok,
@@ -426,14 +428,14 @@ static void test_mrope_interleaved(bool quick, int warmup, int iters, cudaStream
 
         {
             const bool inv_ok =
-                es_diff_mrope_4d_interleaved_bf16(dqk.ptr(), dpos.cptr(), seq, heads, hd, 31, 33, 32, 32, theta, stream) != ES_OK &&
-                es_diff_mrope_4d_interleaved_bf16(nullptr, dpos.cptr(), seq, heads, hd, d0, d1, d2, d3, theta, stream) != ES_OK;
+                es_diff_mrope_4d_interleaved_bf16(dqk.ptr(), dpos.cptr(), seq, heads, hd, 31, 33, 32, 32, theta, reinterpret_cast<es_stream_t>(stream)) != ES_OK &&
+                es_diff_mrope_4d_interleaved_bf16(nullptr, dpos.cptr(), seq, heads, hd, d0, d1, d2, d3, theta, reinterpret_cast<es_stream_t>(stream)) != ES_OK;
             Err ei;
             ei.max_abs = inv_ok ? 0.0 : 1.0;
             report("mrope_4d_interleaved_invalid_args", inv_ok, ei, 0.0, 0.0, "expected invalid-arg rejections");
         }
 
-        ES_CHECK(es_diff_mrope_4d_interleaved_bf16(dqk.ptr(), dpos.cptr(), seq, heads, hd, d0, d1, d2, d3, theta, stream));
+        ES_CHECK(es_diff_mrope_4d_interleaved_bf16(dqk.ptr(), dpos.cptr(), seq, heads, hd, d0, d1, d2, d3, theta, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         hout = dqk.download();
 
@@ -462,7 +464,7 @@ static void test_mrope_interleaved(bool quick, int warmup, int iters, cudaStream
         const bool can_ok = dqk.verify_canaries("mrope4i_qk") && dpos.verify_canaries("mrope4i_pos");
         const double bytes = static_cast<double>(total) * 4.0;
         const RooflineMetrics rm = measure_roofline_stream(stream, warmup, iters, bytes, [&]() {
-            ES_CHECK(es_diff_mrope_4d_interleaved_bf16(dqk.ptr(), dpos.cptr(), seq, heads, hd, d0, d1, d2, d3, theta, stream));
+            ES_CHECK(es_diff_mrope_4d_interleaved_bf16(dqk.ptr(), dpos.cptr(), seq, heads, hd, d0, d1, d2, d3, theta, reinterpret_cast<es_stream_t>(stream)));
         });
         report_roofline("mrope_4d_interleaved_bf16",
                         !e.has_nan_inf && e.max_abs <= 0.04 && e.rel_l2 <= 0.01 && can_ok,
@@ -518,7 +520,7 @@ static void run_sdpa_case(const char* name, int q_len, int kv_len, int heads, in
     }
     ES_CHECK(es_diff_causal_mmdit_sdpa_bf16(
         dq.cptr(), dk.cptr(), dv.cptr(), dout.ptr(),
-        q_len, kv_len, heads, hd, causal_prefix, sm_scale, stream));
+        q_len, kv_len, heads, hd, causal_prefix, sm_scale, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     hout = dout.download();
 
@@ -561,7 +563,7 @@ static void run_sdpa_case(const char* name, int q_len, int kv_len, int heads, in
     const RooflineMetrics rm = measure_roofline_stream(stream, warmup, iters, bytes, [&]() {
         ES_CHECK(es_diff_causal_mmdit_sdpa_bf16(
             dq.cptr(), dk.cptr(), dv.cptr(), dout.ptr(),
-            q_len, kv_len, heads, hd, causal_prefix, sm_scale, stream));
+            q_len, kv_len, heads, hd, causal_prefix, sm_scale, reinterpret_cast<es_stream_t>(stream)));
     });
     report_roofline(name, !e.has_nan_inf && e.max_abs <= 0.03 && e.rel_l2 <= 0.01 && can_ok,
                     e, 0.03, 0.01, rm, "online-softmax");
@@ -589,7 +591,7 @@ static void run_gqa_sdpa_case(const char* name, int q_len, int kv_len, int q_hea
 
     if (poison_smem) launch_poison_smem(stream, dsink.ptr());
     ES_CHECK(es_diff_gqa_sdpa_bf16(dq.cptr(), dk.cptr(), dv.cptr(), dout.ptr(),
-                                   q_len, kv_len, q_heads, kv_heads, hd, is_causal, sm_scale, stream));
+                                   q_len, kv_len, q_heads, kv_heads, hd, is_causal, sm_scale, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     hout = dout.download();
 
@@ -597,7 +599,7 @@ static void run_gqa_sdpa_case(const char* name, int q_len, int kv_len, int q_hea
     GuardedBuf<__nv_bfloat16> dout2(q_sz);
     dout2.poison_and_verify(0xAAu);
     ES_CHECK(es_diff_gqa_sdpa_bf16(dq.cptr(), dk.cptr(), dv.cptr(), dout2.ptr(),
-                                   q_len, kv_len, q_heads, kv_heads, hd, is_causal, sm_scale, stream));
+                                   q_len, kv_len, q_heads, kv_heads, hd, is_causal, sm_scale, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const auto hout2 = dout2.download();
     int det_diffs = 0;
@@ -640,7 +642,7 @@ static void run_gqa_sdpa_case(const char* name, int q_len, int kv_len, int q_hea
     const double bytes = static_cast<double>(q_sz + kv_sz * 2 + q_sz) * 2.0;
     const RooflineMetrics rm = measure_roofline_stream(stream, warmup, iters, bytes, [&]() {
         ES_CHECK(es_diff_gqa_sdpa_bf16(dq.cptr(), dk.cptr(), dv.cptr(), dout.ptr(),
-                                       q_len, kv_len, q_heads, kv_heads, hd, is_causal, sm_scale, stream));
+                                       q_len, kv_len, q_heads, kv_heads, hd, is_causal, sm_scale, reinterpret_cast<es_stream_t>(stream)));
     });
     report_roofline(name, !e.has_nan_inf && e.max_abs <= 0.04 && e.rel_l2 <= 0.01 && can_ok && det_diffs == 0,
                     e, 0.04, 0.01, rm, (hd == 64 || hd == 128) ? "wmma-tc+det" : "online-softmax+det");
@@ -687,7 +689,7 @@ static void test_lora_apply(bool quick, int warmup, int iters, cudaStream_t stre
     dtmp.poison_and_verify(0x99u);
 
     ES_CHECK(es_diff_lora_apply_bf16(dx.cptr(), dout.ptr(), da.cptr(), db.cptr(), dtmp.ptr(),
-                                     rows, in_dim, out_dim, rank, scale, stream));
+                                     rows, in_dim, out_dim, rank, scale, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     hout = dout.download();
 
@@ -719,7 +721,7 @@ static void test_lora_apply(bool quick, int warmup, int iters, cudaStream_t stre
     const double bytes = static_cast<double>(x_sz + a_sz + b_sz + o_sz * 2) * 2.0;
     const RooflineMetrics rm = measure_roofline_stream(stream, warmup, iters, bytes, [&]() {
         ES_CHECK(es_diff_lora_apply_bf16(dx.cptr(), dout.ptr(), da.cptr(), db.cptr(), dtmp.ptr(),
-                                         rows, in_dim, out_dim, rank, scale, stream));
+                                         rows, in_dim, out_dim, rank, scale, reinterpret_cast<es_stream_t>(stream)));
     });
     report_roofline("lora_apply_nondestructive_bf16",
                     !e.has_nan_inf && e.max_abs <= 0.08 && e.rel_l2 <= 0.01 && can_ok,
@@ -780,9 +782,9 @@ int main(int argc, char** argv) {
         dout.poison_and_verify(0x55u);
         dout2.poison_and_verify(0x66u);
         ES_CHECK(es_diff_gqa_sdpa_bf16(dq.cptr() + 1, dk.cptr() + 1, dv.cptr() + 1, dout.ptr() + 1,
-                                       uq, ukv, uqh, ukvh, uhd, 0, usm, stream));
+                                       uq, ukv, uqh, ukvh, uhd, 0, usm, reinterpret_cast<es_stream_t>(stream)));
         ES_CHECK(es_diff_gqa_sdpa_bf16(dq.cptr() + 1, dk.cptr() + 1, dv.cptr() + 1, dout2.ptr() + 1,
-                                       uq, ukv, uqh, ukvh, uhd, 0, usm, stream));
+                                       uq, ukv, uqh, ukvh, uhd, 0, usm, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         std::vector<__nv_bfloat16> ho2(uqsz);
         CUDA_CHECK(cudaMemcpy(ho.data(), dout.ptr() + 1, uqsz * 2, cudaMemcpyDeviceToHost));
@@ -833,7 +835,7 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaMemsetAsync(dv.ptr(), 0x3C, kvsz * 2, stream));
         const RooflineMetrics rm = measure_roofline_stream(stream, 2, 5, bytes, [&]() {
             ES_CHECK(es_diff_gqa_sdpa_bf16(dq.cptr(), dk.cptr(), dv.cptr(), dout.ptr(),
-                                           bq, bkv, bqh, bkvh, bhd, 0, sm, stream));
+                                           bq, bkv, bqh, bkvh, bhd, 0, sm, reinterpret_cast<es_stream_t>(stream)));
         });
         std::snprintf(note, sizeof(note), "mma-tc-4096 %.1f TFLOPS", flops / (rm.ms * 1e9));
         Err eb;
@@ -849,7 +851,7 @@ int main(int argc, char** argv) {
         dv.upload(hv);
         const RooflineMetrics rm_r = measure_roofline_stream(stream, 2, 5, bytes, [&]() {
             ES_CHECK(es_diff_gqa_sdpa_bf16(dq.cptr(), dk.cptr(), dv.cptr(), dout.ptr(),
-                                           bq, bkv, bqh, bkvh, bhd, 0, sm, stream));
+                                           bq, bkv, bqh, bkvh, bhd, 0, sm, reinterpret_cast<es_stream_t>(stream)));
         });
         std::snprintf(note, sizeof(note), "mma-tc-4096-rand %.1f TFLOPS", flops / (rm_r.ms * 1e9));
         report_roofline("gqa_sdpa_4096_32q8kv_hd128_rand", rm_r.ms > 0.0, eb, 0.0, 0.0, rm_r, note);

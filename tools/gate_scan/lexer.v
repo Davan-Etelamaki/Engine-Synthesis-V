@@ -1,5 +1,7 @@
 module main
 
+import corpus
+
 enum Lang {
 	lang_v
 	lang_c
@@ -13,18 +15,8 @@ fn is_ident_start(c u8) bool {
 }
 
 @[inline]
-fn is_ident_char(c u8) bool {
-	return (c >= `a` && c <= `z`) || (c >= `A` && c <= `Z`) || (c >= `0` && c <= `9`) || c == `_`
-}
-
-@[inline]
 fn is_alnum(c u8) bool {
 	return (c >= `a` && c <= `z`) || (c >= `A` && c <= `Z`) || (c >= `0` && c <= `9`)
-}
-
-@[inline]
-fn is_digit(c u8) bool {
-	return c >= `0` && c <= `9`
 }
 
 @[inline]
@@ -143,7 +135,7 @@ fn strip_v_into(data []u8, mut out []u8) {
 			continue
 		}
 		if c == `r` && i + 1 < n && (data[i + 1] == `'` || data[i + 1] == `"`) {
-			prev_is_id := i > 0 && is_ident_char(data[i - 1])
+			prev_is_id := i > 0 && corpus.is_ident_char(data[i - 1])
 			if !prev_is_id {
 				in_str = data[i + 1]
 				str_raw = true
@@ -379,10 +371,10 @@ fn extract_idents_into(code []u8, mut seen map[string]bool) {
 	n := code.len
 	mut i := 0
 	for i < n {
-		if is_ident_char(code[i]) {
+		if corpus.is_ident_char(code[i]) {
 			start := i
 			i++
-			for i < n && is_ident_char(code[i]) {
+			for i < n && corpus.is_ident_char(code[i]) {
 				i++
 			}
 			view := unsafe { tos(&code[start], i - start) }

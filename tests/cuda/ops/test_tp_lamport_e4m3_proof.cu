@@ -2,7 +2,7 @@
 // Targets: es_tp_lamport_init_buf_bf16, es_tp_lamport_allreduce_bf16, es_e4m3x4_to_f32, es_kv_page_xor_xxhash64.
 // Invariants: Exact bit parity vs CPU oracles, host fault-release clean exit, all 256 E4M3 codes, NaN poison + 256B OOB.
 #include "test_common.cuh"
-#include "es_kernels/es_gdn_tp_gap.h"
+#include "es_kernels/gdn.h"
 #include <atomic>
 #include <chrono>
 
@@ -150,7 +150,7 @@ static void test_lamport_allreduce_multirank(
         d_out[r] = new law33::GuardedBuf<uint16_t>(num_elems);
         d_peer[r] = new law33::GuardedBuf<uint16_t>(staging_u16);
         h_peer_ptrs[r] = d_peer[r]->ptr();
-        ES_CHECK(es_tp_lamport_init_buf_bf16(d_peer[r]->ptr(), world_size, num_elems, streams[r]));
+        ES_CHECK(es_tp_lamport_init_buf_bf16(d_peer[r]->ptr(), world_size, num_elems, reinterpret_cast<es_stream_t>(streams[r])));
     }
     uint16_t** d_peer_ptrs = nullptr;
     CUDA_CHECK(cudaMalloc(&d_peer_ptrs, static_cast<size_t>(world_size) * sizeof(uint16_t*)));
@@ -193,7 +193,7 @@ static void test_lamport_allreduce_multirank(
         for (int32_t r = 0; r < world_size; ++r) {
             ES_CHECK(es_tp_lamport_allreduce_bf16(
                 d_in[r]->cptr(), d_out[r]->ptr(), d_peer_ptrs,
-                nullptr, nullptr, r, world_size, num_elems, step, streams[r]));
+                nullptr, nullptr, r, world_size, num_elems, step, reinterpret_cast<es_stream_t>(streams[r])));
         }
         for (int32_t r = 0; r < world_size; ++r) {
             CUDA_CHECK(cudaStreamSynchronize(streams[r]));
@@ -223,7 +223,7 @@ static void test_lamport_allreduce_multirank(
         for (int32_t r = 0; r < world_size; ++r) {
             ES_CHECK(es_tp_lamport_allreduce_bf16(
                 d_in[r]->cptr(), d_out[r]->ptr(), d_peer_ptrs,
-                nullptr, nullptr, r, world_size, num_elems, s, streams[r]));
+                nullptr, nullptr, r, world_size, num_elems, s, reinterpret_cast<es_stream_t>(streams[r])));
         }
         for (int32_t r = 0; r < world_size; ++r) {
             CUDA_CHECK(cudaStreamSynchronize(streams[r]));
@@ -280,7 +280,7 @@ static void test_lamport_host_fault_release(int& fails) {
     // Launch ONLY rank 0 (rank 1 intentionally absent -> rank 0 polls on 0x8000 until fault_flag != 0)
     ES_CHECK(es_tp_lamport_allreduce_bf16(
         d_in0.cptr(), d_out0.ptr(), d_ptrs,
-        d_fault_flag, d_fault_triggered, 0, world_size, num_elems, 0, s0));
+        d_fault_flag, d_fault_triggered, 0, world_size, num_elems, 0, reinterpret_cast<es_stream_t>(s0)));
 
     // Trigger host fault-release after 5 ms
     std::thread releaser([h_fault_flag]() {

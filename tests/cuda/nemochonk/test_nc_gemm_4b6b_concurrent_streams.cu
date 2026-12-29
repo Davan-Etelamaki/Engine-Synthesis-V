@@ -4,6 +4,7 @@
 // cross-stream row_exp corruption vs single-stream reference across repeated iterations.
 // Includes Law 33 NaN poison, 256B OOB canaries, roofline throughput, and sabotage RED self-check.
 
+#include "es_kernels/nemochonk.h"
 #include "nc_proof_common.cuh"
 
 #include <algorithm>
@@ -194,7 +195,7 @@ static void run_concurrent_case(
     gy_a.poison_and_verify(2);
     ES_CHECK(es_nc_gemm_4b6b_prefill_f16(
         gx_a.cptr(), gt_a.cptr(), gsuh_a.cptr(), gsvh_a.cptr(),
-        gwx_a.ptr(), gy_a.ptr(), rows, k_dim, n_dim, bpw, s_a));
+        gwx_a.ptr(), gy_a.ptr(), rows, k_dim, n_dim, bpw, reinterpret_cast<es_stream_t>(s_a)));
     CUDA_CHECK(cudaStreamSynchronize(s_a));
     const std::vector<half> ref_a = gy_a.download();
 
@@ -202,7 +203,7 @@ static void run_concurrent_case(
     gy_b.poison_and_verify(4);
     ES_CHECK(es_nc_gemm_4b6b_prefill_f16(
         gx_b.cptr(), gt_b.cptr(), gsuh_b.cptr(), gsvh_b.cptr(),
-        gwx_b.ptr(), gy_b.ptr(), rows, k_dim, n_dim, bpw, s_b));
+        gwx_b.ptr(), gy_b.ptr(), rows, k_dim, n_dim, bpw, reinterpret_cast<es_stream_t>(s_b)));
     CUDA_CHECK(cudaStreamSynchronize(s_b));
     const std::vector<half> ref_b = gy_b.download();
 
@@ -240,10 +241,10 @@ static void run_concurrent_case(
         for (size_t k = 0; k < kBurstDepth; ++k) {
             ES_CHECK(es_nc_gemm_4b6b_prefill_f16(
                 gx_a.cptr(), gt_a.cptr(), gsuh_a.cptr(), gsvh_a.cptr(),
-                burst_wxa[k]->ptr(), burst_ya[k]->ptr(), rows, k_dim, n_dim, bpw, s_a));
+                burst_wxa[k]->ptr(), burst_ya[k]->ptr(), rows, k_dim, n_dim, bpw, reinterpret_cast<es_stream_t>(s_a)));
             ES_CHECK(es_nc_gemm_4b6b_prefill_f16(
                 gx_b.cptr(), gt_b.cptr(), gsuh_b.cptr(), gsvh_b.cptr(),
-                burst_wxb[k]->ptr(), burst_yb[k]->ptr(), rows, k_dim, n_dim, bpw, s_b));
+                burst_wxb[k]->ptr(), burst_yb[k]->ptr(), rows, k_dim, n_dim, bpw, reinterpret_cast<es_stream_t>(s_b)));
         }
         CUDA_CHECK(cudaStreamSynchronize(s_a));
         CUDA_CHECK(cudaStreamSynchronize(s_b));
@@ -279,10 +280,10 @@ static void run_concurrent_case(
         args.bench_warmup, args.bench_iters, min_bytes, s_a, s_b, [&]() {
             ES_CHECK(es_nc_gemm_4b6b_prefill_f16(
                 gx_a.cptr(), gt_a.cptr(), gsuh_a.cptr(), gsvh_a.cptr(),
-                gwx_a.ptr(), gy_a.ptr(), rows, k_dim, n_dim, bpw, s_a));
+                gwx_a.ptr(), gy_a.ptr(), rows, k_dim, n_dim, bpw, reinterpret_cast<es_stream_t>(s_a)));
             ES_CHECK(es_nc_gemm_4b6b_prefill_f16(
                 gx_b.cptr(), gt_b.cptr(), gsuh_b.cptr(), gsvh_b.cptr(),
-                gwx_b.ptr(), gy_b.ptr(), rows, k_dim, n_dim, bpw, s_b));
+                gwx_b.ptr(), gy_b.ptr(), rows, k_dim, n_dim, bpw, reinterpret_cast<es_stream_t>(s_b)));
         });
 
     for (size_t k = 0; k < kBurstDepth; ++k) {

@@ -1,20 +1,58 @@
 module config
 
+import crypto.rand
+import encoding.hex
 import os
+import sync
 
-#include <stdlib.h>
-#include <sys/stat.h>
+pub struct RuntimeDirsEnv {
+pub:
+	xdg_runtime_dir string
+	xdg_cache_home  string
+	home            string
+}
 
-fn C.mkdtemp(template &char) &char
-fn C.chmod(path &char, mode u32) int
-fn C.geteuid() u32
+struct RuntimeDirsEnvState {
+mut:
+	mu  sync.Mutex
+	env RuntimeDirsEnv
+}
 
-pub fn private_runtime_base_dir() string {
-	xdg := os.getenv('XDG_RUNTIME_DIR').trim_space()
+const runtime_dirs_env_state = &RuntimeDirsEnvState{}
+
+fn runtime_dirs_env_state_ref() &RuntimeDirsEnvState {
+	return unsafe { runtime_dirs_env_state }
+}
+
+pub fn set_runtime_dirs_env(env RuntimeDirsEnv) {
+	mut st := runtime_dirs_env_state_ref()
+	st.mu.@lock()
+	st.env = RuntimeDirsEnv{
+		xdg_runtime_dir: env.xdg_runtime_dir.trim_space()
+		xdg_cache_home:  env.xdg_cache_home.trim_space()
+		home:            env.home.trim_space()
+	}
+	st.mu.unlock()
+}
+
+pub fn get_runtime_dirs_env() RuntimeDirsEnv {
+	st := runtime_dirs_env_state_ref()
+	st.mu.@lock()
+	env := st.env
+	st.mu.unlock()
+	return env
+}
+
+pub fn private_runtime_base_dir_for(env RuntimeDirsEnv) string {
+	xdg := env.xdg_runtime_dir.trim_space()
 	if xdg.len > 0 && os.is_abs_path(xdg) && os.is_dir(xdg) {
 		return os.join_path(xdg, 'engine-synthesis')
 	}
-	return os.join_path(os.temp_dir(), 'engine-synthesis-${C.geteuid()}')
+	return os.join_path(os.temp_dir(), 'engine-synthesis-${os.geteuid()}')
+}
+
+pub fn private_runtime_base_dir() string {
+	return private_runtime_base_dir_for(get_runtime_dirs_env())
 }
 
 fn is_path_within(path string, base string) bool {
@@ -26,9 +64,9 @@ fn is_path_within(path string, base string) bool {
 	return norm_path == norm_base || norm_path.starts_with('${norm_base}/')
 }
 
-pub fn private_cache_base_dir() string {
-	xdg_rt := os.getenv('XDG_RUNTIME_DIR').trim_space()
-	xdg_cache := os.getenv('XDG_CACHE_HOME').trim_space()
+pub fn private_cache_base_dir_for(env RuntimeDirsEnv) string {
+	xdg_rt := env.xdg_runtime_dir.trim_space()
+	xdg_cache := env.xdg_cache_home.trim_space()
 	if xdg_cache.len > 0 && os.is_abs_path(xdg_cache) {
 		mut inside_rt := false
 		if xdg_rt.len > 0 && os.is_abs_path(xdg_rt) {
@@ -43,11 +81,15 @@ pub fn private_cache_base_dir() string {
 			return os.join_path(xdg_cache, 'engine-synthesis')
 		}
 	}
-	home := os.getenv('HOME').trim_space()
+	home := env.home.trim_space()
 	if home.len > 0 && os.is_abs_path(home) && os.is_dir(home) {
 		return os.join_path(home, '.cache', 'engine-synthesis')
 	}
-	return os.join_path(os.temp_dir(), 'engine-synthesis-cache-${C.geteuid()}')
+	return os.join_path(os.temp_dir(), 'engine-synthesis-cache-${os.geteuid()}')
+}
+
+pub fn private_cache_base_dir() string {
+	return private_cache_base_dir_for(get_runtime_dirs_env())
 }
 
 pub fn ensure_private_dir(path string) !string {
@@ -58,20 +100,28 @@ pub fn ensure_private_dir(path string) !string {
 	if os.is_link(path) {
 		return error('refusing symlink runtime directory: ${path}')
 	}
-	C.chmod(path.str, 0o700)
+	os.chmod(path, 0o700)!
 	return path
 }
 
 pub fn create_private_temp_dir(prefix string) !string {
 	safe_pfx := prefix.replace('/', '_').replace('..', '_')
-	tmpl := os.join_path(os.temp_dir(), '${safe_pfx}-XXXXXX').bytes()
-	mut buf := tmpl.clone()
-	buf << 0
-	res := C.mkdtemp(&char(buf.data))
-	if res == unsafe { nil } {
-		return error('mkdtemp failed for prefix ${safe_pfx}')
+	for _ in 0 .. 64 {
+		rnd := rand.bytes(8)!
+		dir := os.join_path(os.temp_dir(), '${safe_pfx}-${hex.encode(rnd)}')
+		os.mkdir(dir, mode: 0o700) or {
+			if os.is_exist(err) {
+				continue
+			}
+			return error('mkdir temp failed for prefix ${safe_pfx}: ${err}')
+		}
+		os.chmod(dir, 0o700) or {
+			os.rmdir(dir) or {
+				eprintln('[config] WARN: cleanup rmdir failed for ${dir}: ${err}')
+			}
+			return error('chmod temp dir failed for prefix ${safe_pfx}: ${err}')
+		}
+		return dir
 	}
-	dir := unsafe { cstring_to_vstring(res) }
-	C.chmod(dir.str, 0o700)
-	return dir
+	return error('mkdir temp exhausted retries for prefix ${safe_pfx}')
 }

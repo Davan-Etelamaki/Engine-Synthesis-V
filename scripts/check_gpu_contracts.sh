@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # check_gpu_contracts.sh — Dispatcher for static GPU contract gates (1-26).
 # Sources domain modules under scripts/gates/ (1-16, 17-24, 25, and 26) and fast
-# mawk scanners under scripts/lib/gpu_contracts_fast.sh, enforces CPU budget via
-# scripts/lib/cpu_budget.sh (zero nested fan-out), and caches per-domain results
-# via scripts/lib/gate_cache.sh. Preserves CLI flags, output format, and exit codes.
+# mawk scanners under scripts/lib/gate_helpers/gpu_contracts_fast.sh, enforces CPU budget via
+# scripts/lib/verify_cov/cpu_budget.sh (zero nested fan-out), and caches per-domain results
+# via scripts/lib/gate_helpers/gate_cache.sh. Preserves CLI flags, output format, and exit codes.
 set -euo pipefail
 
 trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]}:${LINENO}: command failed (rc=${rc}): ${BASH_COMMAND}" >&2; exit ${rc}' ERR
@@ -13,17 +13,17 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 GATES_DIR="${SCRIPT_DIR}/gates"
 
 for _gate_mod in \
-    common.sh \
-    dflash_gates.sh \
-    pdl_gates.sh \
-    cuda_coverage_gates.sh \
-    nemochonk_wiring_gates.sh \
-    hygiene_layout_gates.sh \
-    runtime_safety_gates.sh \
-    diffusion_parity_gates.sh \
-    solution_hardening_gates.sh \
-    self_test.sh \
-    runtime_safety_self_test.sh; do
+    release_integrity/common.sh \
+    cuda/dflash_gates.sh \
+    cuda/pdl_gates.sh \
+    cuda/cuda_coverage_gates.sh \
+    cuda/nemochonk_wiring_gates.sh \
+    safety/hygiene_layout_gates.sh \
+    parity_runtime/runtime_safety_gates.sh \
+    parity_runtime/diffusion_parity_gates.sh \
+    safety/solution_hardening_gates.sh \
+    release_integrity/self_test.sh \
+    parity_runtime/runtime_safety_self_test.sh; do
     if [[ ! -f "${GATES_DIR}/${_gate_mod}" ]]; then
         echo "ERROR: missing gate module ${GATES_DIR}/${_gate_mod}" >&2
         exit 1
@@ -33,7 +33,7 @@ for _gate_mod in \
 done
 unset _gate_mod
 
-for _lib_mod in cpu_budget.sh gate_cache.sh gpu_contracts_fast.sh; do
+for _lib_mod in verify_cov/cpu_budget.sh gate_helpers/gate_cache.sh gate_helpers/gpu_contracts_fast.sh; do
     if [[ ! -f "${SCRIPT_DIR}/lib/${_lib_mod}" ]]; then
         echo "ERROR: missing helper library ${SCRIPT_DIR}/lib/${_lib_mod}" >&2
         exit 1
@@ -225,14 +225,14 @@ check_gate_26b_security_and_parsers() {
         rc=1
     else
         local -a raw_srv=() srv_files=() cand_srv=()
-        _es_collect_sorted_files raw_srv "${srv_dir}" 1 '*.v'
+        _es_collect_sorted_files raw_srv "${srv_dir}" -1 '*.v'
         local f
         for f in "${raw_srv[@]}"; do
             [[ "${f##*/}" == *_test.v || "${f##*/}" == *_gpu_test.v ]] && continue
             srv_files+=("${f}")
         done
         if [[ "${#srv_files[@]}" -eq 0 ]]; then
-            echo "  [FAIL] Gate 26b: scanned 0 non-test src/server/*.v files" >&2
+            echo "  [FAIL] Gate 26b: scanned 0 non-test src/server/**/*.v files" >&2
             rc=1
         else
             _es_rg_prefilter 'reset_for_test|is_localhost_name' cand_srv "${srv_files[@]}" || return 1
@@ -293,11 +293,11 @@ _gc_scan_26d_cuda_part() {
         )
         local launch_entries=(
             "kernels/cuda/common/es_graph_switch_dma.cu=1"
-            "kernels/cuda/ops/ops_fused_norm_lora_gumbel.cu=1"
+            "kernels/cuda/ops/sampling/ops_fused_norm_lora_gumbel.cu=1"
             "kernels/cuda/gr_mix/gr_mix_fp16_prefill.cu=4"
             "kernels/cuda/gemv/gemv_had128_exl3_unembed.cu=2"
             "kernels/cuda/moe/moe_routing_fused.cu=1"
-            "kernels/cuda/gdn/gdn_reap_quant_audit.cu=1"
+            "kernels/cuda/gdn/core/gdn_reap_quant_audit.cu=1"
         )
         sync_base="$(IFS=,; echo "${sync_entries[*]}")"
         launch_base="$(IFS=,; echo "${launch_entries[*]}")"
@@ -319,14 +319,14 @@ _gc_scan_26d_srv_part() {
     local srv_dir="${root}/src/server"
     [[ -d "${srv_dir}" ]] || { echo "  [FAIL] Gate 26d: missing ${srv_dir}" >&2; return 1; }
     local -a raw_srv=() srv_files=() srv_cands=()
-    _es_collect_sorted_files raw_srv "${srv_dir}" 1 '*.v'
+    _es_collect_sorted_files raw_srv "${srv_dir}" -1 '*.v'
     local f
     for f in "${raw_srv[@]}"; do
         [[ "${f##*/}" == *_test.v || "${f##*/}" == *_gpu_test.v ]] && continue
         srv_files+=("${f}")
     done
     if [[ "${#srv_files[@]}" -eq 0 ]]; then
-        echo "  [FAIL] Gate 26d: scanned 0 non-test src/server/*.v files" >&2
+        echo "  [FAIL] Gate 26d: scanned 0 non-test src/server/**/*.v files" >&2
         return 1
     fi
     _es_rg_prefilter 'run_barrier|run_serialized|\bspawn\b' srv_cands "${srv_files[@]}" || return 1
@@ -452,26 +452,26 @@ _gc_self_test_fast_scanners() {
     # 5. Gate 17: mutable __device__ global
     printf '__constant__ float g_ok[4];\n' > "${td}/g17_pos.cu"
     printf '__device__ float g_bad_global[4];\n' > "${td}/g17_sab.cu"
-    _gcf_expect_pos "gcf_g17" bash -c 'source "$1"; out="$(gcf_scan_gate17 "$2" "$3")"; [[ -z "${out}" ]]' _ "${SCRIPT_DIR}/lib/gpu_contracts_fast.sh" "${td}" "${td}/g17_pos.cu"
-    _gcf_expect_red "gcf_g17" bash -c 'source "$1"; out="$(gcf_scan_gate17 "$2" "$3")"; [[ -z "${out}" ]]' _ "${SCRIPT_DIR}/lib/gpu_contracts_fast.sh" "${td}" "${td}/g17_sab.cu"
+    _gcf_expect_pos "gcf_g17" bash -c 'source "$1"; out="$(gcf_scan_gate17 "$2" "$3")"; [[ -z "${out}" ]]' _ "${SCRIPT_DIR}/lib/gate_helpers/gpu_contracts_fast.sh" "${td}" "${td}/g17_pos.cu"
+    _gcf_expect_red "gcf_g17" bash -c 'source "$1"; out="$(gcf_scan_gate17 "$2" "$3")"; [[ -z "${out}" ]]' _ "${SCRIPT_DIR}/lib/gate_helpers/gpu_contracts_fast.sh" "${td}" "${td}/g17_sab.cu"
 
     # 6. Gate 20: multiple cudaFree(p) lambda (guards RSTART/RLENGTH regression) + un-pinned free
     printf 'void grow(void* a, void* b){ auto f = [](void* p){ if (p) cudaFree(p); }; f(a); f(b); }\n' > "${td}/g20_pos.cu"
     printf 'void grow(){ void* p = 0; cudaMalloc(&p, 16); cudaFree(s.buf); }\n' > "${td}/g20_sab.cu"
-    _gcf_expect_pos "gcf_g20" bash -c 'source "$1"; out="$(gcf_scan_gate20 "$2" "$3")"; [[ -z "${out}" ]]' _ "${SCRIPT_DIR}/lib/gpu_contracts_fast.sh" "${td}" "${td}/g20_pos.cu"
-    _gcf_expect_red "gcf_g20" bash -c 'source "$1"; out="$(gcf_scan_gate20 "$2" "$3")"; [[ -z "${out}" ]]' _ "${SCRIPT_DIR}/lib/gpu_contracts_fast.sh" "${td}" "${td}/g20_sab.cu"
+    _gcf_expect_pos "gcf_g20" bash -c 'source "$1"; out="$(gcf_scan_gate20 "$2" "$3")"; [[ -z "${out}" ]]' _ "${SCRIPT_DIR}/lib/gate_helpers/gpu_contracts_fast.sh" "${td}" "${td}/g20_pos.cu"
+    _gcf_expect_red "gcf_g20" bash -c 'source "$1"; out="$(gcf_scan_gate20 "$2" "$3")"; [[ -z "${out}" ]]' _ "${SCRIPT_DIR}/lib/gate_helpers/gpu_contracts_fast.sh" "${td}" "${td}/g20_sab.cu"
 
     # 7. Gate 21: V free_device invalidation
     printf 'fn shrink(mut m M) { m.invalidate_captured(); cuda.free_device(m.p) }\n' > "${td}/g21_pos.v"
     printf 'fn shrink(mut m M) { cuda.free_device(m.p) }\n' > "${td}/g21_sab.v"
-    _gcf_expect_pos "gcf_g21" bash -c 'source "$1"; out="$(gcf_scan_gate21 "$2" "$3")"; [[ -z "${out}" ]]' _ "${SCRIPT_DIR}/lib/gpu_contracts_fast.sh" "${td}" "${td}/g21_pos.v"
-    _gcf_expect_red "gcf_g21" bash -c 'source "$1"; out="$(gcf_scan_gate21 "$2" "$3")"; [[ -z "${out}" ]]' _ "${SCRIPT_DIR}/lib/gpu_contracts_fast.sh" "${td}" "${td}/g21_sab.v"
+    _gcf_expect_pos "gcf_g21" bash -c 'source "$1"; out="$(gcf_scan_gate21 "$2" "$3")"; [[ -z "${out}" ]]' _ "${SCRIPT_DIR}/lib/gate_helpers/gpu_contracts_fast.sh" "${td}" "${td}/g21_pos.v"
+    _gcf_expect_red "gcf_g21" bash -c 'source "$1"; out="$(gcf_scan_gate21 "$2" "$3")"; [[ -z "${out}" ]]' _ "${SCRIPT_DIR}/lib/gate_helpers/gpu_contracts_fast.sh" "${td}" "${td}/g21_sab.v"
 
     # 8. Gate 23: static handle unlocked matmul
     printf 'void mm() {\n    std::lock_guard<std::mutex> lk(mu);\n    static cublasLtHandle_t h;\n    cublasLtMatmul(h);\n}\n' > "${td}/g23_pos.cu"
     printf 'void mm() {\n    static cublasLtHandle_t h;\n    cublasLtMatmul(h);\n}\n' > "${td}/g23_sab.cu"
-    _gcf_expect_pos "gcf_g23" bash -c 'source "$1"; out="$(gcf_scan_gate23 "$2" "$3")"; [[ -z "${out}" ]]' _ "${SCRIPT_DIR}/lib/gpu_contracts_fast.sh" "${td}" "${td}/g23_pos.cu"
-    _gcf_expect_red "gcf_g23" bash -c 'source "$1"; out="$(gcf_scan_gate23 "$2" "$3")"; [[ -z "${out}" ]]' _ "${SCRIPT_DIR}/lib/gpu_contracts_fast.sh" "${td}" "${td}/g23_sab.cu"
+    _gcf_expect_pos "gcf_g23" bash -c 'source "$1"; out="$(gcf_scan_gate23 "$2" "$3")"; [[ -z "${out}" ]]' _ "${SCRIPT_DIR}/lib/gate_helpers/gpu_contracts_fast.sh" "${td}" "${td}/g23_pos.cu"
+    _gcf_expect_red "gcf_g23" bash -c 'source "$1"; out="$(gcf_scan_gate23 "$2" "$3")"; [[ -z "${out}" ]]' _ "${SCRIPT_DIR}/lib/gate_helpers/gpu_contracts_fast.sh" "${td}" "${td}/g23_sab.cu"
 
     # 9-10. Gate 24a/24b
     printf 'fn ok() { x := forward_step() or { return err } _ = x }\n' > "${td}/g24a_pos.v"
@@ -538,6 +538,35 @@ _gc_self_test_fast_scanners() {
     return 0
 }
 
+_gc_self_test_nested_scanners() {
+    local td="" fails=0 nc_found=""
+    td="$(mktemp -d)"
+    es_gates_register_tmp "${td}"
+    mkdir -p "${td}/a/src/model/sub" "${td}/a/src/server/sub" "${td}/a/src/tokenizer" "${td}/a/src/weight_reader" "${td}/b/src/cognition/sub" "${td}/c/src/model/sub"
+    printf 'fn bad_free(mut m M) { cuda.free_device(m.p) }\n' > "${td}/a/src/model/sub/bad.v"
+    printf 'fn bad_sw() { _ = forward_step() or { false } }\n' > "${td}/a/src/server/sub/bad_sw.v"
+    printf 'fn bad_srv() { reset_for_test() }\n' > "${td}/a/src/server/sub/bad_srv.v"
+    printf 'fn bad_sp() { for i in 0..4 { spawn worker() } }\n' > "${td}/a/src/server/sub/bad_sp.v"
+    printf 'fn ok(s string) { _ = Segment{ text: s, allow_special: false } }\n' > "${td}/a/src/tokenizer/bpe_chat.v"
+    printf 'fn ok(base_dir string, shard_rel string) { if shard_rel.contains("..") { return } p := os.real_path(os.join_path(base_dir, shard_rel)); if !p.starts_with(base_dir) { return } }\n' > "${td}/a/src/weight_reader/safetensors.v"
+    printf 'const t = "<think></think>"\n' > "${td}/b/src/cognition/sub/bad_think.v"
+    printf 'module model\nfn nc_ok() {}\n' > "${td}/c/src/model/sub/nemochonk_part.v"
+    if check_gate_21_v_free_device_graph_invalidate "${td}/a" >/dev/null 2>&1; then fails=$((fails + 1)); fi
+    if check_gate_24_no_swallows_and_think_dialect "${td}/a" >/dev/null 2>&1; then fails=$((fails + 1)); fi
+    if check_gate_24_no_swallows_and_think_dialect "${td}/b" >/dev/null 2>&1; then fails=$((fails + 1)); fi
+    if check_gate_26b_security_and_parsers "${td}/a" >/dev/null 2>&1; then fails=$((fails + 1)); fi
+    if _gc_scan_26d_srv_part "${td}/a" >/dev/null 2>&1; then fails=$((fails + 1)); fi
+    nc_found="$(find "${td}/c/src/model" -type f -name 'nemochonk_*.v' ! -name '*_test.v')"
+    [[ "${nc_found}" == *"src/model/sub/nemochonk_part.v" ]] || fails=$((fails + 1))
+    rm -rf "${td}"
+    if (( fails > 0 )); then
+        echo "SELF-TEST FAIL [nested]: ${fails} nested scanner proof(s) failed" >&2
+        return 1
+    fi
+    echo "  [PASS] nested: Gates 21/24a/24b/26b/26d + nemochonk_*.v caught nested subpackages"
+    return 0
+}
+
 if [[ "${SELF_TEST}" -eq 1 ]]; then
     _HL_NO_CACHE=1
     export ESV_MAX_TOTAL_JOBS=1
@@ -545,6 +574,7 @@ if [[ "${SELF_TEST}" -eq 1 ]]; then
     run_runtime_safety_self_tests
     run_solution_hardening_self_tests
     _gc_self_test_fast_scanners
+    _gc_self_test_nested_scanners
     exit $?
 fi
 
@@ -597,12 +627,12 @@ _gc_compute_domain_hashes() {
     local _dspec="" _dgrp="" _droots="" _dh=""
     local -a _droot_arr=()
     for _dspec in \
-        "g1_4_9_11_13:scripts/gates/common.sh scripts/gates/dflash_gates.sh scripts/gates/pdl_gates.sh scripts/gates/cuda_coverage_gates.sh scripts/gates/nemochonk_wiring_gates.sh scripts/lib/cpu_budget.sh scripts/lib/gate_cache.sh" \
-        "cuda:scripts/gates/common.sh scripts/gates/pdl_gates.sh scripts/gates/cuda_coverage_gates.sh scripts/gates/runtime_safety_gates.sh scripts/gates/solution_hardening_gates.sh scripts/lib/gpu_contracts_fast.sh scripts/lib/cpu_budget.sh scripts/lib/gate_cache.sh" \
-        "diff:scripts/gates/common.sh scripts/gates/diffusion_parity_gates.sh scripts/lib/cpu_budget.sh scripts/lib/gate_cache.sh" \
-        "hyg:scripts/gates/common.sh scripts/gates/hygiene_layout_gates.sh scripts/lib/cpu_budget.sh scripts/lib/gate_cache.sh" \
-        "rt:scripts/gates/common.sh scripts/gates/runtime_safety_gates.sh scripts/lib/gpu_contracts_fast.sh scripts/lib/cpu_budget.sh scripts/lib/gate_cache.sh" \
-        "g26:scripts/gates/common.sh scripts/gates/solution_hardening_gates.sh scripts/lib/gpu_contracts_fast.sh scripts/lib/cpu_budget.sh scripts/lib/gate_cache.sh"; do
+        "g1_4_9_11_13:scripts/gates/release_integrity/common.sh scripts/gates/cuda/dflash_gates.sh scripts/gates/cuda/pdl_gates.sh scripts/gates/cuda/cuda_coverage_gates.sh scripts/gates/cuda/nemochonk_wiring_gates.sh scripts/lib/verify_cov/cpu_budget.sh scripts/lib/gate_helpers/gate_cache.sh" \
+        "cuda:scripts/gates/release_integrity/common.sh scripts/gates/cuda/pdl_gates.sh scripts/gates/cuda/cuda_coverage_gates.sh scripts/gates/parity_runtime/runtime_safety_gates.sh scripts/gates/safety/solution_hardening_gates.sh scripts/lib/gate_helpers/gpu_contracts_fast.sh scripts/lib/verify_cov/cpu_budget.sh scripts/lib/gate_helpers/gate_cache.sh" \
+        "diff:scripts/gates/release_integrity/common.sh scripts/gates/parity_runtime/diffusion_parity_gates.sh scripts/lib/verify_cov/cpu_budget.sh scripts/lib/gate_helpers/gate_cache.sh" \
+        "hyg:scripts/gates/release_integrity/common.sh scripts/gates/safety/hygiene_layout_gates.sh scripts/lib/verify_cov/cpu_budget.sh scripts/lib/gate_helpers/gate_cache.sh" \
+        "rt:scripts/gates/release_integrity/common.sh scripts/gates/parity_runtime/runtime_safety_gates.sh scripts/lib/gate_helpers/gpu_contracts_fast.sh scripts/lib/verify_cov/cpu_budget.sh scripts/lib/gate_helpers/gate_cache.sh" \
+        "g26:scripts/gates/release_integrity/common.sh scripts/gates/safety/solution_hardening_gates.sh scripts/lib/gate_helpers/gpu_contracts_fast.sh scripts/lib/verify_cov/cpu_budget.sh scripts/lib/gate_helpers/gate_cache.sh"; do
         _dgrp="${_dspec%%:*}"
         _droots="${_dspec#*:}"
         read -r -a _droot_arr <<< "${_droots}"
@@ -635,7 +665,7 @@ _gc_compute_domain_hashes() {
         [[ -d kernels/include ]] && find kernels/include -type f -name '*.h' -print0
         [[ -d tests/cuda ]] && find tests/cuda -type f \( -name '*.cu' -o -name '*.cuh' \) -print0
         [[ -d scripts ]] && find scripts -maxdepth 1 -type f -name '*.sh' -print0
-        [[ -d scripts/gates ]] && find scripts/gates -maxdepth 1 -type f -name '*.sh' -print0
+        [[ -d scripts/gates ]] && find scripts/gates -type f -name '*.sh' -print0
     ) | LC_ALL=C awk '
         BEGIN { RS = "\0"; ORS = "\0" }
         {
@@ -677,30 +707,30 @@ _gc_compute_domain_hashes() {
                 emit("diff", $0)
             } else if (index(p, "kernels/cuda/") == 1 || index(p, "kernels/include/") == 1) {
                 emit("cuda", $0)
-                if (index(p, "kernels/cuda/nemochonk/") == 1) emit("g16", $0)
+                if (p ~ /^kernels\/cuda\/(.*\/)?nemochonk\//) emit("g16", $0)
                 if (index(p, "kernels/cuda/") == 1 && bn !~ /_test\.(cu|cuh)$/ && bn !~ /^test_/ && p !~ /\/(tests|third_party|vendor)\//) emit("g14", $0)
             } else if (index(p, "tests/cuda/") == 1) {
                 emit("g22", $0)
                 if (p ~ /\.cu$/) emit("g15", $0)
-                if (index(p, "tests/cuda/nemochonk/") == 1) emit("g16", $0)
+                if (p ~ /^tests\/cuda\/(.*\/)?nemochonk\//) emit("g16", $0)
                 if (p == "tests/cuda/draft/test_dflash2_e2e_gpu.cu") emit("g1_4_9_11_13", $0)
             } else if (index(p, "src/") == 1) {
-                if (p ~ /^src\/server\/[^\/]+\.v$/) {
+                if (p ~ /^src\/server\/.*\.v$/) {
                     emit("srv", $0); emit("g24", $0); emit("g26b", $0)
                 }
                 if (p ~ /^src\/diffusion\/.*\.v$/) emit("diff", $0)
-                if (p ~ /^src\/model\/[^\/]+\.v$/) {
+                if (p ~ /^src\/model\/.*\.v$/) {
                     emit("g21", $0); emit("g24", $0); emit("g1_4_9_11_13", $0)
                 }
-                if (p ~ /^src\/cognition\/[^\/]+\.v$/) emit("g24", $0)
+                if (p ~ /^src\/cognition\/.*\.v$/) emit("g24", $0)
                 if (p ~ /^src\/cuda\/.*_gpu_test\.v$/) emit("g1_4_9_11_13", $0)
                 if (p ~ /_gpu_test\.v$/) emit("g22", $0)
                 if (p ~ /_test\.v$/) emit("g15", $0)
                 if (bn !~ /_test\.(cu|cuh|v)$/ && bn !~ /^test_/ && p !~ /\/(tests|third_party|vendor)\//) emit("g14", $0)
-                if (p ~ /^src\/tokenizer\/tekken/ || p ~ /^src\/model\/nemochonk/) emit("g16", $0)
+                if (p ~ /^src\/tokenizer\/(.*\/)?tekken/ || p ~ /^src\/model\/(.*\/)?nemochonk/) emit("g16", $0)
                 if (p == "src/tokenizer/bpe_chat.v" || p == "src/weight_reader/safetensors.v") emit("g26b", $0)
-                if (p == "src/scheduler/scheduler_step.v" || p == "src/scheduler/owner_loop.v" || p == "src/multimodal/vision_media_ext.v") emit("g26c", $0)
-                if (p == "src/nemochonk_config_tokenizer_test.v") emit("g1_4_9_11_13", $0)
+                if (p == "src/scheduler/core/scheduler_step.v" || p == "src/scheduler/core/owner_loop.v" || p == "src/multimodal/vision_media_ext.v") emit("g26c", $0)
+                if (p == "src/integration/nemochonk_config_tokenizer_test.v" || p ~ /^src\/.*\/nemochonk_config_tokenizer_test\.v$/) emit("g1_4_9_11_13", $0)
             }
         }
     ' "${manifest}" || return 1
@@ -741,21 +771,21 @@ _gc_nc_tmp=""
 if [[ -f "${REPO_ROOT}/src/model/nemochonk.v" ]]; then
     _gc_nc_files=("${REPO_ROOT}/src/model/nemochonk.v")
     _gc_nc_arg="${REPO_ROOT}/src/model/nemochonk.v"
-else
-    for _f in "${REPO_ROOT}"/src/model/nemochonk_*.v; do
+elif [[ -d "${REPO_ROOT}/src/model" ]]; then
+    _gc_nc_list="$(find "${REPO_ROOT}/src/model" -type f -name 'nemochonk_*.v' ! -name '*_test.v' | LC_ALL=C sort)"
+    while IFS= read -r _f; do
         [[ -f "${_f}" ]] || continue
-        [[ "${_f}" == *_test.v ]] && continue
         _gc_nc_files+=("${_f}")
-    done
+    done <<< "${_gc_nc_list}"
     if [[ "${#_gc_nc_files[@]}" -gt 0 ]]; then
         _gc_nc_tmp="${_par_tmp}/nemochonk_joined.v"
         cat "${_gc_nc_files[@]}" > "${_gc_nc_tmp}"
         _gc_nc_arg="${_gc_nc_tmp}"
     fi
 fi
-_gc_drafter="${REPO_ROOT}/src/model/dflash_drafter.v"
+_gc_drafter="${REPO_ROOT}/src/model/dflash/dflash_drafter.v"
 _gc_cu_test="${REPO_ROOT}/tests/cuda/draft/test_dflash2_e2e_gpu.cu"
-_gc_nc_cfg_test="${REPO_ROOT}/src/nemochonk_config_tokenizer_test.v"
+_gc_nc_cfg_test="${REPO_ROOT}/src/integration/nemochonk_config_tokenizer_test.v"
 _gc_kdir="${REPO_ROOT}/kernels/cuda"
 
 _gc_run_cached() {

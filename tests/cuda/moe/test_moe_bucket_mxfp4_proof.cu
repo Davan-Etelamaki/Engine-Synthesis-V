@@ -3,7 +3,7 @@
 // OCP MXFP4 E2M1/E8M0 exact edge-case decoding (u8=0 subnormal, u8=255 -> 0.0).
 // Validates CPU reference oracles and Law 33 NaN poison + 256B OOB canaries.
 
-#include "es_kernels/es_gemv_moe_synth.h"
+#include "es_kernels/gemv.h"
 #include "test_common.cuh"
 
 #include <algorithm>

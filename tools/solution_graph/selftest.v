@@ -1,5 +1,8 @@
 module main
 
+import checks
+import model
+import crypto.sha256
 import os
 
 pub fn run_self_test() int {
@@ -243,17 +246,17 @@ fn hot_alloc() int {
 ') or { return 1 }
 	g5, _ := build_or_update_graph(tmp_dir, g4, false, '')
 	idx5 := build_graph_index(g5)
-	mut reg := new_check_registry('', '')
-	all_lf := LineFilter{ active: false }
-	diags5 := collect_filtered_diagnostics(g5, &idx5, mut reg, &all_lf)
+	mut reg := checks.new_check_registry('', '')
+	all_lf := checks.LineFilter{ active: false }
+	diags5 := collect_all_diagnostics(g5, &idx5, mut reg, &all_lf)
 	mut got_ids := map[string]bool{}
 	for d in diags5 {
 		got_ids[d.check_id] = true
 	}
-	for req_id in [check_unused_param, check_dead_store, check_swallowed_error_or,
-		check_discarded_result, check_unreachable_code, check_narrowing_ptr_cast,
-		check_http_param_dead_end, check_ui_server_mismatch, check_lock_in_readonly_route,
-		check_loop_heap_alloc, check_large_value_param] {
+	for req_id in [checks.check_unused_param, checks.check_dead_store, checks.check_swallowed_error_or,
+		checks.check_discarded_result, checks.check_unreachable_code, checks.check_narrowing_ptr_cast,
+		checks.check_http_param_dead_end, checks.check_ui_server_mismatch, checks.check_lock_in_readonly_route,
+		checks.check_loop_heap_alloc, checks.check_large_value_param] {
 		if req_id !in got_ids {
 			eprintln('FAIL [sabotage deep checks]: missing expected check ${req_id}; got ${got_ids.keys()}')
 			return 1
@@ -262,9 +265,9 @@ fn hot_alloc() int {
 	println('PASS [5/6] Sabotage RED (all 11 CFG/flow/perf checks): ${got_ids.keys()}')
 
 	// 6. Diff-filtered line scoping (--line-filter + --checks glob filter).
-	mut reg_cfg := new_check_registry('swallowed-*,discarded-*', '')
-	lf_narrow := parse_line_filter_spec('src/server/ro.v:28-31')
-	diags6 := collect_filtered_diagnostics(g5, &idx5, mut reg_cfg, &lf_narrow)
+	mut reg_cfg := checks.new_check_registry('swallowed-*,discarded-*', '')
+	lf_narrow := checks.parse_line_filter_spec('src/server/ro.v:28-31')
+	diags6 := collect_all_diagnostics(g5, &idx5, mut reg_cfg, &lf_narrow)
 	if diags6.len < 2 {
 		eprintln('FAIL [line-filter]: expected >=2 diagnostics on lines 28-31, got ${diags6.len}')
 		return 1
@@ -332,8 +335,8 @@ fn call_both() {
 ') or { return 1 }
 	g8, _ := build_or_update_graph(tmp_dir, none, true, '')
 	idx8 := build_graph_index(g8)
-	mut reg_ffi := new_check_registry('cuda-ffi-elf-mismatch', '')
-	diags8 := collect_filtered_diagnostics(g8, &idx8, mut reg_ffi, &all_lf)
+	mut reg_ffi := checks.new_check_registry('cuda-ffi-elf-mismatch', '')
+	diags8 := collect_all_diagnostics(g8, &idx8, mut reg_ffi, &all_lf)
 	mut caught_missing := false
 	mut caught_fi_missing := false
 	mut caught_fi_static := false
@@ -368,11 +371,11 @@ fn call_both() {
 		return 1
 	}
 	mut g9 := g8
-	snap := TraceOverlaySnapshot{
+	snap := model.TraceOverlaySnapshot{
 		total_symbols: 1
 		total_hits:    42
 		entries:       [
-			TraceOverlayEntry{
+			model.TraceOverlayEntry{
 				kind: 'fn'
 				name: 'call_both'
 				hits: 42
@@ -384,7 +387,7 @@ fn call_both() {
 	dot_path := os.join_path(tmp_dir, 'out.dot')
 	export_weighted_dot(dot_path, g9, &idx9, ['demo']) or { return 1 }
 	dot_raw := os.read_file(dot_path) or { return 1 }
-	mut reg_cu := new_check_registry('cuda-*', '')
+	mut reg_cu := checks.new_check_registry('cuda-*', '')
 	cu_diags := scan_cuda_advisory_checks(tmp_dir, mut reg_cu)
 	if matched < 1 || !dot_raw.contains('hits=42') || !dot_raw.contains('#ef4444')
 		|| cu_diags.len < 2 {
@@ -426,7 +429,7 @@ fn clean_iter_and_cb(items []int, idx int, mut out []int, mut boxes []Box, cb fn
 		return 1
 	}
 	for d in fg_pos.diagnostics {
-		if d.check_id in [check_unused_param, check_dead_store] {
+		if d.check_id in [checks.check_unused_param, checks.check_dead_store] {
 			eprintln('FAIL [positive GREEN def-use]: false positive ${d.check_id}: ${d.message}')
 			return 1
 		}
@@ -533,8 +536,8 @@ pub fn raw_c_paired(n usize) {
 ') or { return 1 }
 	g11, _ := build_or_update_graph(tmp_dir, none, true, '')
 	idx11 := build_graph_index(g11)
-	mut reg_mem := new_check_registry('unbounded-*,goroutine-*,unpaired-*', '')
-	diags11 := collect_filtered_diagnostics(g11, &idx11, mut reg_mem, &all_lf)
+	mut reg_mem := checks.new_check_registry('unbounded-*,goroutine-*,unpaired-*', '')
+	diags11 := collect_all_diagnostics(g11, &idx11, mut reg_mem, &all_lf)
 	mut bad_seen := map[string]bool{}
 	for d in diags11 {
 		if d.file.starts_with('src/memclean/') {
@@ -545,8 +548,8 @@ pub fn raw_c_paired(n usize) {
 			bad_seen[d.check_id] = true
 		}
 	}
-	for req_id in [check_unbounded_struct_collection, check_goroutine_spawn_in_hot_path,
-		check_unpaired_native_alloc, check_unbounded_cache_zero_limit] {
+	for req_id in [checks.check_unbounded_struct_collection, checks.check_goroutine_spawn_in_hot_path,
+		checks.check_unpaired_native_alloc, checks.check_unbounded_cache_zero_limit] {
 		if req_id !in bad_seen {
 			eprintln('FAIL [sabotage RED memory]: missing expected check ${req_id}; got ${bad_seen.keys()}')
 			return 1
@@ -554,5 +557,288 @@ pub fn raw_c_paired(n usize) {
 	}
 	println('PASS [11/11] Memory leak checks (positive GREEN + sabotage RED): ${bad_seen.keys()}')
 	println('VERDICT: SELF-TEST GREEN (11/11)')
+	return 0
+}
+
+const test_commit_sha = '0c555c18f4af1b6fbc9a88b8a26b94b3e9561abfd51499e0c8a41e94be97b9b7'
+
+fn write_test_denylist(path string, rows []string, sha_override string) ! {
+	payload := if rows.len > 0 { rows.join('\n') + '\n' } else { '' }
+	digest := if sha_override.len > 0 { sha_override } else { sha256.hexhash(payload) }
+	content := '# baseline_id: TEST-DENYLIST\n# commit_sha: ${test_commit_sha}\n# tool_version: test-v2\n# scanned_count: ${rows.len}\n# entries_sha256: ${digest}\n${payload}'
+	os.write_file(path, content)!
+}
+
+fn has_err_prefix(errs []string, prefix string) bool {
+	for e in errs {
+		if e.starts_with(prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+pub fn run_arch_dag_selftest() int {
+	println('=== es-solution-graph --arch-dag-selftest ===')
+	tmp := os.join_path(os.temp_dir(), 'es_arch_dag_selftest_${os.getpid()}')
+	os.mkdir_all(tmp) or {
+		eprintln('FAIL: mkdir ${tmp}: ${err}')
+		return 1
+	}
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	today := '2026-12-28'
+	make_cfg := fn [tmp, today] (name string) ArchDagConfig {
+		root := os.join_path(tmp, name)
+		return ArchDagConfig{
+			repo_root:     root
+			allowed_edges: os.join_path(root, 'scripts/gates/data/allowed_edges.manifest')
+			edge_denylist: os.join_path(root, 'scripts/gates/data/edge_denylist.baseline')
+			debt_register: os.join_path(root, 'docs/architecture/debt_register.tsv')
+			debt_meta:     os.join_path(root, 'docs/architecture/debt_register.meta.json')
+			adr_dir:       os.join_path(root, 'docs/adr')
+			today:         today
+		}
+	}
+	init_clean := fn (cfg ArchDagConfig) ! {
+		for d in ['src/config', 'src/cuda', 'src/contracts', 'src/draft', 'src/cognition',
+			'src/integration', 'scripts/gates/data', 'docs/architecture', 'docs/adr'] {
+			os.mkdir_all(os.join_path(cfg.repo_root, d))!
+		}
+		os.write_file(os.join_path(cfg.repo_root, 'src/main.v'), 'module main\nimport config\nfn main() {}\n')!
+		os.write_file(os.join_path(cfg.repo_root, 'src/contracts/c.v'), 'module contracts\npub struct X {}\n')!
+		os.write_file(os.join_path(cfg.repo_root, 'src/config/cfg.v'), 'module config\npub const k = 1\n')!
+		os.write_file(os.join_path(cfg.repo_root, 'src/cuda/cu.v'), 'module cuda\nimport contracts\npub fn ok() int { return 0 }\n')!
+		os.write_file(os.join_path(cfg.repo_root, 'src/draft/d.v'), 'module draft\npub fn ok() int { return 0 }\n')!
+		os.write_file(os.join_path(cfg.repo_root, 'src/cognition/cg.v'), 'module cognition\npub fn ok() int { return 0 }\n')!
+		os.write_file(os.join_path(cfg.repo_root, 'src/integration/it.v'), 'module integration\nimport config\nimport cuda\npub fn run() {}\n')!
+		os.write_file(cfg.allowed_edges, 'main\tconfig\ncuda\tcontracts\n')!
+		write_test_denylist(cfg.edge_denylist, [
+			'legacy\tcuda\told edge\tArch-Owner\tPHASE-2\t2027-02-07\t${test_commit_sha}',
+		], '')!
+		hdr := canonical_debt_header.join('\t')
+		row := 'DEBT-T-001\tlayer_edge\tlegacy_audit\tLAY-DAG-01\ta->b\tedge_count\t1\t0\tHIGH\tbad\tref\tfix\tArch-Owner\tPHASE-2\t2027-02-07\tgate\tabsent\tnone\t${test_commit_sha}\tOPEN'
+		debt_raw := '${hdr}\n${row}\n'
+		os.write_file(cfg.debt_register, debt_raw)!
+		debt_sha := sha256.hexhash(debt_raw)
+		os.write_file(cfg.debt_meta, '{"baseline_id":"T","commit_sha":"${test_commit_sha}","tool_version":"test-v2","scanned_count":1,"entries_sha256":"${debt_sha}"}\n')!
+		adr := '---\nid: ADR-0001\ntype: waiver\ntitle: "Test waiver #1"\nstatus: Accepted # active\nowner: Alice\napprover: Bob\ndecision_date: 2026-12-28\neffective_date: 2026-12-28\nreview_cadence: 30d\nexpires_on: 2027-01-20\nvalidated_against_standard_version: 1.0.0\naffected_rules: [LAY-DAG-01]\naffected_gates: [solution_graph_gate]\ndebt_ids: [DEBT-T-001]\ninvalidation_triggers:\n  - rule change # check\n---\n# Test ADR\n'
+		os.write_file(os.join_path(cfg.adr_dir, 'ADR-0001-test.md'), adr)!
+	}
+
+	// 1. Clean compliant fixture (incl. main->config and integration->config/cuda exempt) -> GREEN.
+	c1 := make_cfg('clean')
+	init_clean(c1) or { eprintln('FAIL init clean: ${err}'); return 1 }
+	r1 := evaluate_arch_dag(c1)
+	if r1.errors.len != 0 || r1.shrink_ready != 1 {
+		eprintln('FAIL [1/12 clean]: errors=${r1.errors} shrink_ready=${r1.shrink_ready}')
+		return 1
+	}
+	println('PASS [1/12] Clean compliant fixture (incl. main + integration exempt): GREEN (shrink_ready=1)')
+
+	// 2. Upward edge (config -> cuda unlisted) -> RED.
+	c2 := make_cfg('upward')
+	init_clean(c2) or { return 1 }
+	os.write_file(os.join_path(c2.repo_root, 'src/config/cfg.v'), 'module config\nimport cuda\npub const k = 1\n') or { return 1 }
+	r2 := evaluate_arch_dag(c2)
+	if !has_err_prefix(r2.errors, 'ILLEGAL_EDGE: config -> cuda') {
+		eprintln('FAIL [2/12 upward]: got ${r2.errors}')
+		return 1
+	}
+	println('PASS [2/12] Sabotage RED: upward edge config -> cuda caught')
+
+	// 3. Sideways edge (draft -> cognition unlisted) -> RED.
+	c3 := make_cfg('sideways')
+	init_clean(c3) or { return 1 }
+	os.write_file(os.join_path(c3.repo_root, 'src/draft/d.v'), 'module draft\nimport cognition\npub fn ok() int { return 0 }\n') or { return 1 }
+	r3 := evaluate_arch_dag(c3)
+	if !has_err_prefix(r3.errors, 'ILLEGAL_EDGE: draft -> cognition') {
+		eprintln('FAIL [3/12 sideways]: got ${r3.errors}')
+		return 1
+	}
+	println('PASS [3/12] Sabotage RED: sideways edge draft -> cognition caught')
+
+	// 4. Package cycle (a -> b -> a, even if listed in allowed_edges) -> RED.
+	c4 := make_cfg('cycle')
+	init_clean(c4) or { return 1 }
+	os.mkdir_all(os.join_path(c4.repo_root, 'src/a')) or { return 1 }
+	os.mkdir_all(os.join_path(c4.repo_root, 'src/b')) or { return 1 }
+	os.write_file(os.join_path(c4.repo_root, 'src/a/a.v'), 'module a\nimport b\npub fn f() {}\n') or { return 1 }
+	os.write_file(os.join_path(c4.repo_root, 'src/b/b.v'), 'module b\nimport a\npub fn g() {}\n') or { return 1 }
+	os.write_file(c4.allowed_edges, 'main\tconfig\ncuda\tcontracts\na\tb\nb\ta\n') or { return 1 }
+	r4 := evaluate_arch_dag(c4)
+	if !has_err_prefix(r4.errors, 'PKG_CYCLE:') {
+		eprintln('FAIL [4/12 cycle]: got ${r4.errors}')
+		return 1
+	}
+	println('PASS [4/12] Sabotage RED: package cycle a <-> b caught')
+
+	// 5. Lexer hardening: backtick escapes, raw string backslash, /*...*/ space separator -> RED.
+	c5 := make_cfg('lexer')
+	init_clean(c5) or { return 1 }
+	lexer_src := 'module config\npub const bt = `\\``\npub const bs = `\\\\`\npub const rs = r\'tail\\\'\nimport/*sep*/cuda\n'
+	os.write_file(os.join_path(c5.repo_root, 'src/config/cfg.v'), lexer_src) or { return 1 }
+	r5 := evaluate_arch_dag(c5)
+	if !has_err_prefix(r5.errors, 'ILLEGAL_EDGE: config -> cuda') {
+		eprintln('FAIL [5/12 lexer]: got ${r5.errors}')
+		return 1
+	}
+	println('PASS [5/12] Sabotage RED: lexer parsed import across backtick/raw-string/comment')
+
+	// 6. Root main edge enforcement + prod -> integration forbidden + longest prefix match -> RED.
+	c6 := make_cfg('scope_prefix')
+	init_clean(c6) or { return 1 }
+	os.mkdir_all(os.join_path(c6.repo_root, 'src/server/protocols/openai')) or { return 1 }
+	os.write_file(os.join_path(c6.repo_root, 'src/server/s.v'), 'module server\n') or { return 1 }
+	os.write_file(os.join_path(c6.repo_root, 'src/server/protocols/p.v'), 'module protocols\n') or { return 1 }
+	os.write_file(os.join_path(c6.repo_root, 'src/server/protocols/openai/o.v'), 'module openai\n') or { return 1 }
+	os.write_file(os.join_path(c6.repo_root, 'src/main.v'), 'module main\nimport cuda\nfn main() {}\n') or { return 1 }
+	os.write_file(os.join_path(c6.repo_root, 'src/config/cfg.v'), 'module config\nimport integration\n') or { return 1 }
+	os.write_file(os.join_path(c6.repo_root, 'src/draft/d.v'), 'module draft\nimport server.protocols.openai\n') or { return 1 }
+	r6 := evaluate_arch_dag(c6)
+	if !has_err_prefix(r6.errors, 'ILLEGAL_EDGE: main -> cuda')
+		|| !has_err_prefix(r6.errors, 'ILLEGAL_EDGE: config -> integration')
+		|| !has_err_prefix(r6.errors, 'ILLEGAL_EDGE: draft -> server/protocols/openai') {
+		eprintln('FAIL [6/12 scope_prefix]: got ${r6.errors}')
+		return 1
+	}
+	println('PASS [6/12] Sabotage RED: main edge + prod->integration + longest prefix match caught')
+
+	// 7. Missing/empty/range/self/dup manifest & conflict edge -> RED.
+	c7 := make_cfg('manifest_fail')
+	init_clean(c7) or { return 1 }
+	os.rm(c7.allowed_edges) or { return 1 }
+	r7a := evaluate_arch_dag(c7)
+	os.write_file(c7.allowed_edges, '   \n') or { return 1 }
+	r7b := evaluate_arch_dag(c7)
+	os.write_file(c7.allowed_edges, 'cuda\t*\n') or { return 1 }
+	r7c := evaluate_arch_dag(c7)
+	os.write_file(c7.allowed_edges, 'cuda\tcuda\n') or { return 1 }
+	r7d := evaluate_arch_dag(c7)
+	os.write_file(c7.allowed_edges, 'cuda\tcontracts\ncuda\tcontracts\n') or { return 1 }
+	r7e := evaluate_arch_dag(c7)
+	os.write_file(c7.allowed_edges, 'main\tconfig\ncuda\tcontracts\nlegacy\tcuda\n') or { return 1 }
+	r7f := evaluate_arch_dag(c7)
+	if !has_err_prefix(r7a.errors, 'MANIFEST_MISSING:')
+		|| !has_err_prefix(r7b.errors, 'MANIFEST_EMPTY:')
+		|| !has_err_prefix(r7c.errors, 'MANIFEST_RANGE_GRANT:')
+		|| !has_err_prefix(r7d.errors, 'MANIFEST_SELF_EDGE:')
+		|| !has_err_prefix(r7e.errors, 'MANIFEST_DUP_EDGE:')
+		|| !has_err_prefix(r7f.errors, 'CONFLICT_EDGE:') {
+		eprintln('FAIL [7/12 manifest]: a=${r7a.errors} b=${r7b.errors} c=${r7c.errors} d=${r7d.errors} e=${r7e.errors} f=${r7f.errors}')
+		return 1
+	}
+	println('PASS [7/12] Sabotage RED: missing/empty/range/self/dup manifest + conflict edge caught')
+
+	// 8. Denylist missing/empty/tampered/bad-count/dup/bad-commit/stale -> RED.
+	c8 := make_cfg('denylist_fail')
+	init_clean(c8) or { return 1 }
+	os.rm(c8.edge_denylist) or { return 1 }
+	r8a := evaluate_arch_dag(c8)
+	os.write_file(c8.edge_denylist, '') or { return 1 }
+	r8b := evaluate_arch_dag(c8)
+	write_test_denylist(c8.edge_denylist, [
+		'legacy\tcuda\told\tArch-Owner\tPHASE-2\t2026-01-01\t${test_commit_sha}',
+	], '0000000000000000000000000000000000000000000000000000000000000000') or { return 1 }
+	r8c := evaluate_arch_dag(c8)
+	write_test_denylist(c8.edge_denylist, [
+		'legacy\tcuda\told\tArch-Owner\tPHASE-2\t2026-01-01\t${test_commit_sha}',
+	], '') or { return 1 }
+	r8d := evaluate_arch_dag(c8)
+	bad_cnt_dl := '# baseline_id: T\n# commit_sha: ${test_commit_sha}\n# tool_version: t\n# scanned_count: abc\n# entries_sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n'
+	os.write_file(c8.edge_denylist, bad_cnt_dl) or { return 1 }
+	r8e := evaluate_arch_dag(c8)
+	write_test_denylist(c8.edge_denylist, [
+		'legacy\tcuda\told\tArch-Owner\tPHASE-2\t2027-02-07\tbadsha',
+	], '') or { return 1 }
+	r8f := evaluate_arch_dag(c8)
+	if !has_err_prefix(r8a.errors, 'DENYLIST_MISSING:')
+		|| !has_err_prefix(r8b.errors, 'DENYLIST_EMPTY:')
+		|| !has_err_prefix(r8c.errors, 'DENYLIST_SHA_MISMATCH:')
+		|| !has_err_prefix(r8d.errors, 'STALE_BASELINE:')
+		|| !has_err_prefix(r8e.errors, 'DENYLIST_BAD_COUNT:')
+		|| !has_err_prefix(r8f.errors, 'DENYLIST_BAD_COMMIT:') {
+		eprintln('FAIL [8/12 denylist]: a=${r8a.errors} b=${r8b.errors} c=${r8c.errors} d=${r8d.errors} e=${r8e.errors} f=${r8f.errors}')
+		return 1
+	}
+	println('PASS [8/12] Sabotage RED: denylist missing/empty/tampered/stale/bad-count/bad-commit caught')
+
+	// 9. Debt register & meta missing -> FAIL CLOSED.
+	c9 := make_cfg('debt_missing')
+	init_clean(c9) or { return 1 }
+	os.rm(c9.debt_register) or { return 1 }
+	r9a := evaluate_arch_dag(c9)
+	init_clean(c9) or { return 1 }
+	os.rm(c9.debt_meta) or { return 1 }
+	r9b := evaluate_arch_dag(c9)
+	if !has_err_prefix(r9a.errors, 'DEBT_MISSING:') || !has_err_prefix(r9b.errors, 'DEBT_META_MISSING:') {
+		eprintln('FAIL [9/12 debt missing]: a=${r9a.errors} b=${r9b.errors}')
+		return 1
+	}
+	println('PASS [9/12] Sabotage RED: missing debt_register.tsv and debt_register.meta.json fail closed')
+
+	// 10. Debt wrong column count -> RED.
+	c10 := make_cfg('debt_cols')
+	init_clean(c10) or { return 1 }
+	hdr := canonical_debt_header.join('\t')
+	bad_cols := 'DEBT-T-001\tlayer_edge\tlegacy_audit\tLAY-DAG-01\ta->b\tedge_count\t1\t0\tHIGH\tbad\tref\tfix\tArch-Owner\tPHASE-2\t2027-02-07\tgate\tabsent\tnone\tOPEN'
+	os.write_file(c10.debt_register, '${hdr}\n${bad_cols}\n') or { return 1 }
+	r10 := evaluate_arch_dag(c10)
+	if !has_err_prefix(r10.errors, 'DEBT_BAD_COLS:') {
+		eprintln('FAIL [10/12 debt cols]: got ${r10.errors}')
+		return 1
+	}
+	println('PASS [10/12] Sabotage RED: debt_register.tsv wrong column count caught')
+
+	// 11. Debt bad status, dup ID, empty, overdue, bad meta fields/sha/strict int -> RED.
+	c11 := make_cfg('debt_meta')
+	init_clean(c11) or { return 1 }
+	r11_1 := 'DEBT-T-001\tlayer_edge\tlegacy_audit\tLAY-DAG-01\ta->b\tedge_count\t1\t0\tHIGH\tbad\tref\tfix\tArch-Owner\tPHASE-2\t2026-01-01\tgate\tabsent\tnone\t${test_commit_sha}\tOPEN'
+	r11_2 := 'DEBT-T-001\tlayer_edge\tlegacy_audit\tLAY-DAG-01\ta->c\tedge_count\t1\t0\tHIGH\tbad\tref\tfix\tArch-Owner\tPHASE-2\t2027-02-07\tgate\tabsent\tnone\t${test_commit_sha}\topen'
+	r11_3 := 'DEBT-T-002\tlayer_edge\tlegacy_audit\tLAY-DAG-01\ta->d\tedge_count\t1\t0\tHIGH\tbad\tref\tfix\tArch-Owner\tPHASE-2\t2027-02-07\tgate\t\tnone\t${test_commit_sha}\tOPEN'
+	os.write_file(c11.debt_register, '${hdr}\n${r11_1}\n${r11_2}\n${r11_3}\n') or { return 1 }
+	os.write_file(c11.debt_meta, '{"baseline_id":"","commit_sha":"bad","tool_version":"","scanned_count":-1,"entries_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}\n') or { return 1 }
+	r11 := evaluate_arch_dag(c11)
+	os.write_file(c11.debt_meta, '{"baseline_id":"T","commit_sha":"${test_commit_sha}","tool_version":"test-v2","scanned_count":"1","entries_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}\n') or { return 1 }
+	r11_str := evaluate_arch_dag(c11)
+	if !has_err_prefix(r11.errors, 'DEBT_META_SHA_MISMATCH:')
+		|| !has_err_prefix(r11.errors, 'DEBT_META_BAD_COMMIT:')
+		|| !has_err_prefix(r11.errors, 'DEBT_META_MISSING_FIELD:')
+		|| !has_err_prefix(r11.errors, 'DEBT_META_BAD_COUNT:')
+		|| !has_err_prefix(r11.errors, 'DEBT_OVERDUE:')
+		|| !has_err_prefix(r11.errors, 'DEBT_BAD_STATUS:')
+		|| !has_err_prefix(r11.errors, 'DEBT_DUP_ID:')
+		|| !has_err_prefix(r11.errors, 'DEBT_EMPTY_FIELD:')
+		|| (!has_err_prefix(r11_str.errors, 'DEBT_META_BAD_COUNT:')
+			&& !has_err_prefix(r11_str.errors, 'DEBT_META_JSON_ERROR:')) {
+		eprintln('FAIL [11/12 debt meta]: r11=${r11.errors} r11_str=${r11_str.errors}')
+		return 1
+	}
+	println('PASS [11/12] Sabotage RED: debt status/dup/empty/overdue + meta fields/sha/strict-int caught')
+
+	// 12. ADR dup key, inline comment status, ci self-approval, missing §0.4 fields, duration caps -> RED.
+	c12 := make_cfg('adr_fail')
+	init_clean(c12) or { return 1 }
+	bad_adr := '---\nid: ADR-0002\nid: ADR-0002\ntype: waiver\nstatus: Accepted\nowner: bob\napprover: Bob\neffective_date: 2026-09-01\nexpires_on: 2026-12-20\naffected_rules: [SEC-AUTH-01]\n---\n# Bad ADR\n'
+	bad_st := '---\nid: ADR-0003\ntype: security\ntitle: "Sec"\nstatus: Bogus # inline\nowner: Sam\napprover: sam\ndecision_date: 2026-12-28\neffective_date: 2026-12-28\nreview_cadence: 30d\nvalidated_against_standard_version: 1.0.0\naffected_rules: [SEC-AUTH-01]\naffected_gates: [security_and_tool_gates]\ndebt_ids: [none]\ninvalidation_triggers: [drift]\n---\n# Sec\n'
+	no_exp := '---\nid: ADR-0004\ntype: waiver\ntitle: "No exp"\nstatus: Proposed\nowner: Alice\napprover: Bob\ndecision_date: 2026-12-28\neffective_date: 2026-12-28\nreview_cadence: 30d\nvalidated_against_standard_version: 1.0.0\naffected_rules: [LAY-DAG-01]\naffected_gates: [solution_graph_gate]\ndebt_ids: [none]\ninvalidation_triggers: [drift]\n---\n# No exp\n'
+	os.write_file(os.join_path(c12.adr_dir, 'ADR-0002-bad.md'), bad_adr) or { return 1 }
+	os.write_file(os.join_path(c12.adr_dir, 'ADR-0003-sec.md'), bad_st) or { return 1 }
+	os.write_file(os.join_path(c12.adr_dir, 'ADR-0004-noexp.md'), no_exp) or { return 1 }
+	r12 := evaluate_arch_dag(c12)
+	if !has_err_prefix(r12.errors, 'ADR_DUP_KEY:')
+		|| !has_err_prefix(r12.errors, 'ADR_MISSING_FIELD:')
+		|| !has_err_prefix(r12.errors, 'ADR_MISSING_TRIGGERS:')
+		|| !has_err_prefix(r12.errors, 'ADR_SELF_APPROVAL:')
+		|| !has_err_prefix(r12.errors, 'ADR_WAIVER_EXPIRED:')
+		|| !has_err_prefix(r12.errors, 'ADR_WAIVER_TOO_LONG:')
+		|| !has_err_prefix(r12.errors, 'ADR_BAD_STATUS:')
+		|| !has_err_prefix(r12.errors, 'ADR_WAIVER_NO_EXPIRY:') {
+		eprintln('FAIL [12/12 adr]: got ${r12.errors}')
+		return 1
+	}
+	println('PASS [12/12] Sabotage RED: ADR dup/comment/status/ci-self-approval/missing-§0.4/waiver-cap caught')
+	println('VERDICT: ARCH-DAG SELF-TEST GREEN (12/12)')
 	return 0
 }

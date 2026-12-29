@@ -3,16 +3,15 @@ module recovery
 import crypto.rand
 import encoding.hex
 import os
-import storage
+import sys
 
-#include <fcntl.h>
-#include <unistd.h>
+fn wal_open_safe_flags() int {
+	return sys.o_nofollow | sys.o_nonblock | sys.o_cloexec
+}
 
-fn C.fsync(fd int) int
-fn C.read(fd int, buf voidptr, count u64) i64
-
-const wal_open_safe_flags = C.O_NOFOLLOW | C.O_NONBLOCK | C.O_CLOEXEC
-const wal_dir_safe_flags = C.O_RDONLY | C.O_DIRECTORY | C.O_NOFOLLOW | C.O_CLOEXEC
+fn wal_dir_safe_flags() int {
+	return sys.o_rdonly | sys.o_directory | sys.o_nofollow | sys.o_cloexec
+}
 
 // Append-only intent-logged crash recovery WAL journal.
 // Framing:
@@ -114,21 +113,21 @@ fn wal_remove_tmp_checked(path string, label string) {
 }
 
 fn wal_read_all_safe(path string) ![]u8 {
-	fd := C.open(&char(path.str), C.O_RDONLY | wal_open_safe_flags, u32(0))
+	fd := sys.open(path, sys.o_rdonly | wal_open_safe_flags())
 	if fd < 0 {
-		return error('intent journal: safe open failed for ${path} (errno=${C.errno})')
+		return error('intent journal: safe open failed for ${path} (errno=${sys.last_errno()})')
 	}
 	mut out := []u8{}
 	mut buf := []u8{len: 8192}
 	for {
-		n := C.read(fd, buf.data, u64(buf.len))
+		n := sys.read(fd, buf.data, u64(buf.len))
 		if n < 0 {
-			if C.errno == C.EINTR {
+			err_no := sys.last_errno()
+			if err_no == sys.eintr {
 				continue
 			}
-			err_no := C.errno
-			if C.close(fd) != 0 {
-				eprintln('[recovery] WARN: close failed after read error on ${path} (errno=${C.errno})')
+			if sys.close(fd) != 0 {
+				eprintln('[recovery] WARN: close failed after read error on ${path} (errno=${sys.last_errno()})')
 			}
 			return error('intent journal: read failed for ${path} (errno=${err_no})')
 		}
@@ -137,42 +136,44 @@ fn wal_read_all_safe(path string) ![]u8 {
 		}
 		out << buf[..int(n)]
 	}
-	if C.close(fd) != 0 {
-		return error('intent journal: close failed after read on ${path} (errno=${C.errno})')
+	if sys.close(fd) != 0 {
+		return error('intent journal: close failed after read on ${path} (errno=${sys.last_errno()})')
 	}
 	return out
 }
 
 fn wal_write_temp_atomic(target_path string, parent string, data []u8, label string) ! {
 	tmp_path := wal_unique_temp_path(target_path)!
-	fd := C.open(&char(tmp_path.str), C.O_WRONLY | C.O_CREAT | C.O_EXCL | wal_open_safe_flags,
+	fd := sys.open_mode(tmp_path, sys.o_wronly | sys.o_creat | sys.o_excl | wal_open_safe_flags(),
 		u32(0o600))
 	if fd < 0 {
-		return error('intent journal ${label}: failed to create ${tmp_path} (errno=${C.errno})')
+		return error('intent journal ${label}: failed to create ${tmp_path} (errno=${sys.last_errno()})')
 	}
 	wal_write_all(fd, data) or {
-		if C.close(fd) != 0 {
-			eprintln('[recovery] WARN: close failed on ${tmp_path} (errno=${C.errno})')
+		if sys.close(fd) != 0 {
+			eprintln('[recovery] WARN: close failed on ${tmp_path} (errno=${sys.last_errno()})')
 		}
 		wal_remove_tmp_checked(tmp_path, label)
 		return err
 	}
-	fs_rc := C.fsync(fd)
-	cl_rc := C.close(fd)
+	fs_rc := sys.fsync(fd)
+	fs_err := if fs_rc != 0 { sys.last_errno() } else { 0 }
+	cl_rc := sys.close(fd)
+	cl_err := if cl_rc != 0 { sys.last_errno() } else { 0 }
 	if fs_rc != 0 {
 		wal_remove_tmp_checked(tmp_path, label)
-		return error('intent journal ${label}: fsync failed on ${tmp_path} (errno=${C.errno})')
+		return error('intent journal ${label}: fsync failed on ${tmp_path} (errno=${fs_err})')
 	}
 	if cl_rc != 0 {
 		wal_remove_tmp_checked(tmp_path, label)
-		return error('intent journal ${label}: close failed on ${tmp_path} (errno=${C.errno})')
+		return error('intent journal ${label}: close failed on ${tmp_path} (errno=${cl_err})')
 	}
 	// Readback verification before atomic rename.
 	verify_bytes := wal_read_all_safe(tmp_path) or {
 		wal_remove_tmp_checked(tmp_path, label)
 		return error('intent journal ${label}: readback failed on ${tmp_path}: ${err}')
 	}
-	if verify_bytes.len != data.len || storage.crc32c(verify_bytes) != storage.crc32c(data) {
+	if verify_bytes.len != data.len || sys.crc32c(verify_bytes) != sys.crc32c(data) {
 		wal_remove_tmp_checked(tmp_path, label)
 		return error('intent journal ${label}: readback CRC32C/length mismatch on ${tmp_path}')
 	}
@@ -217,15 +218,16 @@ fn wal_write_all(fd int, data []u8) ! {
 	for written < data.len {
 		ptr := unsafe { &u8(data.data) + written }
 		rem := data.len - written
-		n := C.write(fd, voidptr(ptr), uint(rem))
+		n := sys.write(fd, voidptr(ptr), u64(rem))
 		if n < 0 {
-			if C.errno == C.EINTR {
+			err_no := sys.last_errno()
+			if err_no == sys.eintr {
 				continue
 			}
-			return error('intent journal: write failed at ${written}/${data.len} (errno=${C.errno})')
+			return error('intent journal: write failed at ${written}/${data.len} (errno=${err_no})')
 		}
 		if n == 0 {
-			return error('intent journal: short write at ${written}/${data.len} (errno=${C.errno})')
+			return error('intent journal: short write at ${written}/${data.len} (errno=${sys.last_errno()})')
 		}
 		written += int(n)
 	}
@@ -235,17 +237,19 @@ fn wal_fsync_dir(dir string) ! {
 	if dir.len == 0 {
 		return
 	}
-	dfd := C.open(&char(dir.str), wal_dir_safe_flags, u32(0))
+	dfd := sys.open(dir, wal_dir_safe_flags())
 	if dfd < 0 {
-		return error('intent journal: open parent dir failed for ${dir} (errno=${C.errno})')
+		return error('intent journal: open parent dir failed for ${dir} (errno=${sys.last_errno()})')
 	}
-	rc := C.fsync(dfd)
-	crc := C.close(dfd)
+	rc := sys.fsync(dfd)
+	rc_err := if rc != 0 { sys.last_errno() } else { 0 }
+	crc := sys.close(dfd)
+	crc_err := if crc != 0 { sys.last_errno() } else { 0 }
 	if rc != 0 {
-		return error('intent journal: fsync parent dir failed for ${dir} (errno=${C.errno})')
+		return error('intent journal: fsync parent dir failed for ${dir} (errno=${rc_err})')
 	}
 	if crc != 0 {
-		return error('intent journal: close parent dir failed for ${dir} (errno=${C.errno})')
+		return error('intent journal: close parent dir failed for ${dir} (errno=${crc_err})')
 	}
 }
 
@@ -314,7 +318,7 @@ fn encode_wal_record(rec_kind u8, op_kind u8, tx_id u64, payload []u8) []u8 {
 	wal_append_u32_le(mut rec, u32(payload.len))
 	wal_append_u64_le(mut rec, tx_id)
 	rec << payload
-	crc := storage.crc32c(rec)
+	crc := sys.crc32c(rec)
 	wal_append_u32_le(mut rec, crc)
 	return rec
 }
@@ -356,23 +360,25 @@ fn (mut j IntentJournal) append_durable(rec []u8) ! {
 		j.durable_writes++
 		return
 	}
-	fd := C.open(&char(j.path.str), C.O_WRONLY | C.O_APPEND | wal_open_safe_flags, u32(0o600))
+	fd := sys.open_mode(j.path, sys.o_wronly | sys.o_append | wal_open_safe_flags(), u32(0o600))
 	if fd < 0 {
-		return error('intent journal: failed to open ${j.path} for append (errno=${C.errno})')
+		return error('intent journal: failed to open ${j.path} for append (errno=${sys.last_errno()})')
 	}
 	wal_write_all(fd, rec) or {
-		if C.close(fd) != 0 {
-			eprintln('[recovery] WARN: close failed after append error on ${j.path} (errno=${C.errno})')
+		if sys.close(fd) != 0 {
+			eprintln('[recovery] WARN: close failed after append error on ${j.path} (errno=${sys.last_errno()})')
 		}
 		return err
 	}
-	rc := C.fsync(fd)
-	clc := C.close(fd)
+	rc := sys.fsync(fd)
+	rc_err := if rc != 0 { sys.last_errno() } else { 0 }
+	clc := sys.close(fd)
+	clc_err := if clc != 0 { sys.last_errno() } else { 0 }
 	if rc != 0 {
-		return error('intent journal: fsync append failed for ${j.path} (errno=${C.errno})')
+		return error('intent journal: fsync append failed for ${j.path} (errno=${rc_err})')
 	}
 	if clc != 0 {
-		return error('intent journal: close append failed for ${j.path} (errno=${C.errno})')
+		return error('intent journal: close append failed for ${j.path} (errno=${clc_err})')
 	}
 	j.durable_writes++
 }
@@ -477,7 +483,7 @@ pub fn recover_intent_journal(path string) !JournalRecoveryReport {
 		}
 		body := raw[pos..pos + intent_rec_hdr_len + int(plen)]
 		stored_crc := wal_read_u32_le(raw, pos + intent_rec_hdr_len + int(plen))
-		got_crc := storage.crc32c(body)
+		got_crc := sys.crc32c(body)
 		if got_crc != stored_crc {
 			// If this is the final trailing record (torn crash write), stop cleanly;
 			// if more valid records exist after it, this is mid-stream corruption.

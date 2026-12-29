@@ -2,7 +2,9 @@
 // Targets: es_gdn_state_lossless_{encode,decode}_f32, es_green_ctx_{create,destroy}_trio,
 //   es_graph_add_deps_flushed, es_kv_gqa_splitkv_verify_f16.
 // Invariants: lossless bit-exact state roundtrip, ULP/max_err bounds vs CPU ref.
-#include "es_kernels.h"
+#include "es_kernels/common.h"
+#include "es_kernels/gdn.h"
+#include "es_kernels/kv_attn.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -19,23 +21,23 @@ es_status_t es_green_ctx_create_trio(
     int32_t transfer_sms,
     int32_t aux_sms,
     int32_t coscheduled_sm_count,
-    void** out_compute_stream,
-    void** out_transfer_stream,
-    void** out_aux_stream,
+    es_stream_t* out_compute_stream,
+    es_stream_t* out_transfer_stream,
+    es_stream_t* out_aux_stream,
     int32_t* out_active,
     int32_t* out_compute_sms,
     int32_t* out_transfer_sms,
     int32_t* out_aux_sms);
 
 es_status_t es_green_ctx_destroy_trio(
-    void* compute_stream,
-    void* transfer_stream,
-    void* aux_stream);
+    es_stream_t compute_stream,
+    es_stream_t transfer_stream,
+    es_stream_t aux_stream);
 
 es_status_t es_graph_add_deps_flushed(
-    void* graph,
-    void* const* from_nodes,
-    void* const* to_nodes,
+    es_graph_t graph,
+    const es_graph_node_t* from_nodes,
+    const es_graph_node_t* to_nodes,
     const int32_t* edge_types,
     int32_t num_deps,
     int32_t* out_flush_count);
@@ -148,9 +150,9 @@ void test_green_ctx_trio() {
     std::printf("[green_ctx_trio] Testing es_green_ctx_create_trio / es_green_ctx_destroy_trio...\n");
 
     // Negative controls: invalid args.
-    void* s0 = nullptr;
-    void* s1 = nullptr;
-    void* s2 = nullptr;
+    es_stream_t s0 = nullptr;
+    es_stream_t s1 = nullptr;
+    es_stream_t s2 = nullptr;
     REQUIRE(es_green_ctx_create_trio(8, 8, 16, nullptr, &s1, &s2, nullptr, nullptr, nullptr, nullptr) == ES_ERR_INVALID_ARG,
             "expected ES_ERR_INVALID_ARG on null out_compute_stream");
     REQUIRE(es_green_ctx_create_trio(-1, 8, 16, &s0, &s1, &s2, nullptr, nullptr, nullptr, nullptr) == ES_ERR_INVALID_ARG,
@@ -209,7 +211,7 @@ void test_graph_pdl_flush() {
     int32_t flushes = -1;
     REQUIRE(es_graph_add_deps_flushed(nullptr, nullptr, nullptr, nullptr, 1, &flushes) == ES_ERR_INVALID_ARG,
             "expected ES_ERR_INVALID_ARG on null graph");
-    REQUIRE(es_graph_add_deps_flushed(reinterpret_cast<void*>(1), nullptr, nullptr, nullptr, -1, &flushes) == ES_ERR_INVALID_ARG,
+    REQUIRE(es_graph_add_deps_flushed(reinterpret_cast<es_graph_t>(1), nullptr, nullptr, nullptr, -1, &flushes) == ES_ERR_INVALID_ARG,
             "expected ES_ERR_INVALID_ARG on negative num_deps");
 
     constexpr int kN = 128;
@@ -238,16 +240,22 @@ void test_graph_pdl_flush() {
         for (int i = 0; i < 3; ++i) {
             CUDA_CHECK(cudaGraphAddKernelNode(&nodes[i], g_homo, nullptr, 0, &kp[i]));
         }
-        void* from_arr[2] = { nodes[0], nodes[1] };
-        void* to_arr[2] = { nodes[1], nodes[2] };
+        es_graph_node_t from_arr[2] = {
+            reinterpret_cast<es_graph_node_t>(nodes[0]),
+            reinterpret_cast<es_graph_node_t>(nodes[1])
+        };
+        es_graph_node_t to_arr[2] = {
+            reinterpret_cast<es_graph_node_t>(nodes[1]),
+            reinterpret_cast<es_graph_node_t>(nodes[2])
+        };
         int32_t types[2] = { 0, 0 };
-        REQUIRE(es_graph_add_deps_flushed(g_homo, from_arr, to_arr, types, 2, &flushes) == ES_OK,
+        REQUIRE(es_graph_add_deps_flushed(reinterpret_cast<es_graph_t>(g_homo), from_arr, to_arr, types, 2, &flushes) == ES_OK,
                 "homogeneous add_deps_flushed failed");
         REQUIRE(flushes == 1, "homogeneous batch must flush exactly once");
 
         // Sabotage arm: invalid edge type 99 must be rejected.
         int32_t bad_types[2] = { 0, 99 };
-        REQUIRE(es_graph_add_deps_flushed(g_homo, from_arr, to_arr, bad_types, 2, &flushes) == ES_ERR_INVALID_ARG,
+        REQUIRE(es_graph_add_deps_flushed(reinterpret_cast<es_graph_t>(g_homo), from_arr, to_arr, bad_types, 2, &flushes) == ES_ERR_INVALID_ARG,
                 "sabotage arm: invalid edge type must return ES_ERR_INVALID_ARG");
         CUDA_CHECK(cudaGraphDestroy(g_homo));
     }
@@ -289,18 +297,26 @@ void test_graph_pdl_flush() {
             CUDA_CHECK(cudaGraphAddKernelNode(&nodes[i], g_mix, nullptr, 0, &kp[i]));
         }
 
-        void* from_arr[3] = { nodes[0], nodes[1], nodes[2] };
-        void* to_arr[3] = { nodes[1], nodes[2], nodes[3] };
+        es_graph_node_t from_arr[3] = {
+            reinterpret_cast<es_graph_node_t>(nodes[0]),
+            reinterpret_cast<es_graph_node_t>(nodes[1]),
+            reinterpret_cast<es_graph_node_t>(nodes[2])
+        };
+        es_graph_node_t to_arr[3] = {
+            reinterpret_cast<es_graph_node_t>(nodes[1]),
+            reinterpret_cast<es_graph_node_t>(nodes[2]),
+            reinterpret_cast<es_graph_node_t>(nodes[3])
+        };
         if (cc_major >= 9) {
             int32_t types[3] = { 0, 1, 0 };  // Default, Programmatic, Default
-            REQUIRE(es_graph_add_deps_flushed(g_mix, from_arr, to_arr, types, 3, &flushes) == ES_OK,
+            REQUIRE(es_graph_add_deps_flushed(reinterpret_cast<es_graph_t>(g_mix), from_arr, to_arr, types, 3, &flushes) == ES_OK,
                     "mixed PDL add_deps_flushed failed");
             REQUIRE(flushes == 3, "mixed {0, 1, 0} batch must flush 3 times");
         } else {
             std::printf("  sm_%d: exercising default-only PDL graph edge fallback (programmatic edges need sm_90+)\n",
                         cc_major * 10 + cc_minor);
             int32_t types[3] = { 0, 0, 0 };  // Default-only on < sm_90
-            REQUIRE(es_graph_add_deps_flushed(g_mix, from_arr, to_arr, types, 3, &flushes) == ES_OK,
+            REQUIRE(es_graph_add_deps_flushed(reinterpret_cast<es_graph_t>(g_mix), from_arr, to_arr, types, 3, &flushes) == ES_OK,
                     "default 3-edge add_deps_flushed failed");
             REQUIRE(flushes == 1, "default {0, 0, 0} batch must flush once");
         }

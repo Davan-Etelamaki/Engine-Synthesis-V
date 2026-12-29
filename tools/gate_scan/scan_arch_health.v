@@ -1,5 +1,6 @@
 module main
 
+import corpus
 import os
 
 struct ArchFileFacts {
@@ -58,6 +59,7 @@ fn arch_layer_map() map[string]int {
 		'model':         3
 		'truth':         4
 		'server':        4
+		'integration':   4
 		'main':          4
 	}
 }
@@ -105,7 +107,7 @@ fn arch_starts_with_kw(line []u8, kw string) bool {
 }
 
 fn arch_scan_bytes(data []u8, rel string, internal_pkgs map[string]bool) ArchFileFacts {
-	loc := count_newlines_fast(data)
+	loc := corpus.count_newlines_fast(data)
 	dir_mod := if slash := rel.index('/') { rel[..slash] } else { 'main' }
 
 	mut mod_name := dir_mod
@@ -161,7 +163,7 @@ fn arch_scan_bytes(data []u8, rel string, internal_pkgs map[string]bool) ArchFil
 				k++
 			}
 			s := k
-			for k < line.len && is_ident_char(line[k]) {
+			for k < line.len && corpus.is_ident_char(line[k]) {
 				k++
 			}
 			if k > s {
@@ -175,7 +177,7 @@ fn arch_scan_bytes(data []u8, rel string, internal_pkgs map[string]bool) ArchFil
 				k++
 			}
 			s := k
-			for k < line.len && (is_ident_char(line[k]) || line[k] == `.`) {
+			for k < line.len && (corpus.is_ident_char(line[k]) || line[k] == `.`) {
 				k++
 			}
 			if k > s {
@@ -202,7 +204,7 @@ fn arch_scan_bytes(data []u8, rel string, internal_pkgs map[string]bool) ArchFil
 }
 
 fn arch_scan_file(path string, src_prefix string, internal_pkgs map[string]bool) !ArchFileFacts {
-	mut mf := open_mapped_file(path)!
+	mut mf := corpus.open_mapped_file(path)!
 	defer {
 		mf.close()
 	}
@@ -389,7 +391,7 @@ fn run_arch_health(repo_root string, json_out bool) int {
 
 	layer_map := arch_layer_map()
 	internal_pkgs := arch_discover_internal_pkgs(src_dir, layer_map)
-	raw_files := walk_corpus(src_dir, default_skip_dirs())
+	raw_files := corpus.walk_corpus(src_dir, corpus.default_skip_dirs())
 	mut src_files := []string{cap: raw_files.len}
 	for f in raw_files {
 		if f.ends_with('.v') && !f.ends_with('_test.v') {
@@ -398,7 +400,7 @@ fn run_arch_health(repo_root string, json_out bool) int {
 	}
 
 	src_prefix := src_dir + '/'
-	worker_out := parallel_map[[]ArchFileFacts](src_files, fn [src_prefix, internal_pkgs] (chunk []string) []ArchFileFacts {
+	worker_out := corpus.parallel_map[[]ArchFileFacts](src_files, fn [src_prefix, internal_pkgs] (chunk []string) []ArchFileFacts {
 		mut out := []ArchFileFacts{cap: chunk.len}
 		for f in chunk {
 			fact := arch_scan_file(f, src_prefix, internal_pkgs) or { continue }

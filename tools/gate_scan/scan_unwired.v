@@ -1,5 +1,6 @@
 module main
 
+import corpus
 import os
 
 struct FfiFnEntry {
@@ -35,13 +36,13 @@ fn extract_calls_from_stripped(path string, stripped []u8, is_cuda_dir bool, is_
 			if !is_cuda_dir && is_ident_start(c) {
 				s := i
 				i++
-				for i < slice.len && is_ident_char(slice[i]) {
+				for i < slice.len && corpus.is_ident_char(slice[i]) {
 					i++
 				}
 				if i - s == 1 && slice[s] == `C` && i + 1 < slice.len && slice[i] == `.` {
 					id2_s := i + 1
 					mut id2_e := id2_s
-					for id2_e < slice.len && is_ident_char(slice[id2_e]) {
+					for id2_e < slice.len && corpus.is_ident_char(slice[id2_e]) {
 						id2_e++
 					}
 					sub := unsafe { tos(&slice[id2_s], id2_e - id2_s) }
@@ -75,7 +76,7 @@ fn extract_calls_from_stripped(path string, stripped []u8, is_cuda_dir bool, is_
 							a++
 						}
 						if a < slice.len && slice[a] >= `A` && slice[a] <= `Z` {
-							for a < slice.len && is_ident_char(slice[a]) {
+							for a < slice.len && corpus.is_ident_char(slice[a]) {
 								a++
 							}
 							if a + 1 < slice.len && slice[a] == `{` && slice[a + 1] == `}` {
@@ -90,7 +91,7 @@ fn extract_calls_from_stripped(path string, stripped []u8, is_cuda_dir bool, is_
 				&& slice[i + 1] <= `z` {
 				fs := i + 1
 				mut fe := fs + 1
-				for fe < slice.len && is_ident_char(slice[fe]) {
+				for fe < slice.len && corpus.is_ident_char(slice[fe]) {
 					fe++
 				}
 				mut q := fe
@@ -126,11 +127,12 @@ fn extract_calls_from_stripped(path string, stripped []u8, is_cuda_dir bool, is_
 
 fn scan_ffi_files(src_dir string) ([]FfiFnEntry, map[string][]string) {
 	cuda_dir := '${src_dir}/cuda'
-	entries := os.ls(cuda_dir) or { []string{} }
+	all_cuda := corpus.walk_corpus(cuda_dir, corpus.default_skip_dirs())
 	mut ffi_files := []string{}
-	for e in entries {
-		if e.starts_with('ffi') && e.ends_with('.v') && !e.ends_with('_test.v') {
-			ffi_files << '${cuda_dir}/${e}'
+	for f in all_cuda {
+		base := os.base(f)
+		if base.starts_with('ffi') && base.ends_with('.v') && !base.ends_with('_test.v') {
+			ffi_files << f
 		}
 	}
 	ffi_files.sort()
@@ -138,7 +140,7 @@ fn scan_ffi_files(src_dir string) ([]FfiFnEntry, map[string][]string) {
 	mut ffi_fns := []FfiFnEntry{}
 	mut es_to_ffi := map[string][]string{}
 	for fpath in ffi_files {
-		mut mf := open_mapped_file(fpath) or { continue }
+		mut mf := corpus.open_mapped_file(fpath) or { continue }
 		content := mf.bytes().bytestr()
 		mf.close()
 		mut cur_fn := ''
@@ -153,7 +155,7 @@ fn scan_ffi_files(src_dir string) ([]FfiFnEntry, map[string][]string) {
 					}
 				}
 				mut id_e := 0
-				for id_e < rest.len && is_ident_char(rest[id_e]) {
+				for id_e < rest.len && corpus.is_ident_char(rest[id_e]) {
 					id_e++
 				}
 				if id_e > 0 {
@@ -177,7 +179,7 @@ fn scan_ffi_files(src_dir string) ([]FfiFnEntry, map[string][]string) {
 						break
 					}
 					mut e := idx + 5
-					for e < line.len && is_ident_char(line[e]) {
+					for e < line.len && corpus.is_ident_char(line[e]) {
 						e++
 					}
 					sym := line[idx + 2..e]
@@ -193,7 +195,7 @@ fn scan_ffi_files(src_dir string) ([]FfiFnEntry, map[string][]string) {
 fn scan_runtime_config(cfg_file string, prod_calls map[string]bool) ([]string, map[string]bool) {
 	mut fields := []string{}
 	mut helper_reads := map[string]bool{}
-	mut mf := open_mapped_file(cfg_file) or { return fields, helper_reads }
+	mut mf := corpus.open_mapped_file(cfg_file) or { return fields, helper_reads }
 	content := mf.bytes().bytestr()
 	mf.close()
 
@@ -233,7 +235,7 @@ fn scan_runtime_config(cfg_file string, prod_calls map[string]bool) ([]string, m
 				}
 			}
 			mut id_e := 0
-			for id_e < rest.len && is_ident_char(rest[id_e]) {
+			for id_e < rest.len && corpus.is_ident_char(rest[id_e]) {
 				id_e++
 			}
 			cur_fn = if id_e > 0 { rest[..id_e] } else { '' }
@@ -251,7 +253,7 @@ fn scan_runtime_config(cfg_file string, prod_calls map[string]bool) ([]string, m
 			for i := 0; i < code.len; i++ {
 				if code[i] == `.` && i + 1 < code.len && code[i + 1] >= `a` && code[i + 1] <= `z` {
 					mut fe := i + 2
-					for fe < code.len && is_ident_char(code[fe]) {
+					for fe < code.len && corpus.is_ident_char(code[fe]) {
 						fe++
 					}
 					mut q := fe
@@ -273,43 +275,80 @@ fn scan_runtime_config(cfg_file string, prod_calls map[string]bool) ([]string, m
 fn run_zero_unwired(repo_root string, report_only bool, json_out bool) int {
 	clean_root := repo_root.trim_right('/')
 	header_file := '${clean_root}/kernels/include/es_kernels.h'
+	header_dir := '${clean_root}/kernels/include/es_kernels'
 	cfg_file := '${clean_root}/src/config/runtime_config.v'
 	cuda_dir := '${clean_root}/kernels/cuda'
 	src_dir := '${clean_root}/src'
 
-	for req in [header_file, cfg_file, cuda_dir, src_dir] {
+	for req in [cfg_file, cuda_dir, src_dir] {
 		if !os.exists(req) {
 			eprintln('FATAL: required path missing: ${req}')
 			return 2
 		}
 	}
+	if !os.is_file(header_file) && !os.is_dir(header_dir) {
+		eprintln('FATAL: required header path missing: ${header_dir} (or ${header_file})')
+		return 2
+	}
 
-	all_src := walk_corpus(src_dir, default_skip_dirs())
+	all_src := corpus.walk_corpus(src_dir, corpus.default_skip_dirs())
 	mut prod_v_files := []string{cap: 512}
 	mut mod_has_test := map[string]bool{}
+	mut mod_has_prod := map[string]bool{}
 	src_prefix := src_dir + '/'
 	for f in all_src {
 		if !f.ends_with('.v') {
 			continue
 		}
 		rel := if f.starts_with(src_prefix) { f[src_prefix.len..] } else { f }
+		rel_dir := if idx := rel.last_index('/') { rel[..idx] } else { '' }
 		if f.ends_with('_test.v') {
-			if idx := rel.index('/') {
-				mod_has_test[rel[..idx]] = true
+			if rel_dir.len > 0 {
+				mod_has_test[rel_dir] = true
 			}
 		} else {
 			prod_v_files << f
+			if rel_dir.len > 0 {
+				mod_has_prod[rel_dir] = true
+			}
 		}
 	}
 
 	// Single-pass parallel mmap scan of all production src/**/*.v
-	worker_facts := parallel_map[RepoScanFacts](prod_v_files, fn [src_prefix] (chunk []string) RepoScanFacts {
+	mut worker_facts := corpus.parallel_map[RepoScanFacts](prod_v_files, fn [src_prefix] (chunk []string) RepoScanFacts {
 		mut f := RepoScanFacts{}
 		for path in chunk {
 			scan_single_v_file_facts(path, src_prefix, mut f)
 		}
 		return f
 	})
+	// Also scan tools/es_cli/*.v and tools/conformance/*.v as live production callers.
+	for tool_name in ['es_cli', 'conformance'] {
+		tool_dir := '${clean_root}/tools/${tool_name}'
+		if !os.is_dir(tool_dir) {
+			continue
+		}
+		mut tool_files := []string{}
+		for f in corpus.walk_corpus(tool_dir, corpus.default_skip_dirs()) {
+			if f.ends_with('.v') && !f.ends_with('_test.v') {
+				tool_files << f
+			}
+		}
+		if tool_files.len > 0 {
+			tool_prefix := tool_dir + '/'
+			mod_tag := tool_name
+			caller_facts := corpus.parallel_map[RepoScanFacts](tool_files, fn [tool_prefix, mod_tag] (chunk []string) RepoScanFacts {
+				mut f := RepoScanFacts{}
+				for path in chunk {
+					scan_single_v_file_facts_as_caller(path, tool_prefix, mod_tag, mut f)
+				}
+				return f
+			})
+			for cf in caller_facts {
+				worker_facts << cf
+			}
+		}
+	}
 
 	mut g := RepoScanFacts{}
 	for wf in worker_facts {
@@ -318,6 +357,16 @@ fn run_zero_unwired(repo_root string, report_only bool, json_out bool) int {
 		}
 		for k, v in wf.import_alias {
 			g.import_alias[k] = v
+		}
+		for k, v in wf.short_import_alias {
+			if k !in g.short_import_alias {
+				g.short_import_alias[k] = v
+			} else if g.short_import_alias[k] != v {
+				g.short_import_alias[k] = '__AMBIG__'
+			}
+		}
+		for ta in wf.type_aliases {
+			g.type_aliases << ta
 		}
 		for iface in wf.ifaces {
 			g.ifaces << iface
@@ -355,6 +404,18 @@ fn run_zero_unwired(repo_root string, report_only bool, json_out bool) int {
 		}
 		for k, _ in wf.mod_refs {
 			g.mod_refs[k] = true
+		}
+		for tok, mods in wf.struct_ref_mods {
+			mut dst := g.struct_ref_mods[tok] or { []string{} }
+			for m in mods {
+				if m !in dst {
+					dst << m
+				}
+			}
+			g.struct_ref_mods[tok] = dst
+		}
+		for qr in wf.mod_qual_refs {
+			g.mod_qual_refs << qr
 		}
 		for k, _ in wf.prod_calls {
 			g.prod_calls[k] = true
@@ -465,19 +526,23 @@ fn run_zero_unwired(repo_root string, report_only bool, json_out bool) int {
 			watchdogs << 'ISA guard missing __CUDA_ARCH__ in ${l2_hint}'
 		}
 	}
-	// Check src/*/ module zero-unwired compliance (hard 0) and test coverage
-	src_subdirs := os.ls(src_dir) or { []string{} }
-	for sub in src_subdirs {
-		full := '${src_dir}/${sub}'
-		if !os.is_dir(full) {
+	// Check all src/ modules and nested subpackages: zero-unwired (hard 0) and test coverage
+	mut unwired_mods := mod_counts.keys()
+	unwired_mods.sort()
+	for m in unwired_mods {
+		if m == '__root__' {
 			continue
 		}
-		cur_cnt := mod_counts[sub]
+		cur_cnt := mod_counts[m]
 		if cur_cnt > 0 {
-			watchdogs << 'module src/${sub} unwired pub fn=${cur_cnt} (must be 0)'
+			watchdogs << 'module src/${m} unwired pub fn=${cur_cnt} (must be 0)'
 		}
-		if sub !in mod_has_test {
-			watchdogs << 'module src/${sub} has 0 *_test.v files'
+	}
+	mut prod_mods := mod_has_prod.keys()
+	prod_mods.sort()
+	for m in prod_mods {
+		if m !in mod_has_test {
+			watchdogs << 'module src/${m} has 0 *_test.v files'
 		}
 	}
 
@@ -487,7 +552,7 @@ fn run_zero_unwired(repo_root string, report_only bool, json_out bool) int {
 	} else {
 		println('=== zero-unwired ===')
 		println('Repo: ${clean_root}')
-		println('CUDA es_* exports (kernels/include/es_kernels.h): ${cuda_unwired.len} unwired / ${cuda_exports.len} total')
+		println('CUDA es_* exports (kernels/include/es_kernels/*.h): ${cuda_unwired.len} unwired / ${cuda_exports.len} total')
 		println('FFI pub fn wrappers (src/cuda/ffi*.v):            ${ffi_unwired.len} unwired / ${ffi_fns.len} total')
 		println('RuntimeConfig fields (src/config/runtime_config): ${cfg_unwired.len} unwired / ${cfg_fields.len} total')
 		println('Model entrypoints (src/model/*.v):                ${model_unwired.len} unwired / ${model_eps.len} total')

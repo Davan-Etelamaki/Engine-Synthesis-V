@@ -1,6 +1,6 @@
-// Scope: Backed-cache minimal-shard V line coverage runner for es_test_runner (--mode vcov).
-// Bundles tests into minimal conflict-free per-package shards, caches normalized HIT/PT
-// records in .v3cache/vcov_bundles/, and merges exact (rel_file, line) hit/point unions.
+// Scope: Backed-cache minimal-shard V line+function coverage runner for es_test_runner (--mode vcov).
+// Uses V 0.5.3 `-no-skip-unused -coverage` and parses `v cover --json` + `--lcov`, caches normalized
+// HIT/PT/FN records in .v3cache/vcov_bundles/, and reports v_branch=UNMEASURED honestly.
 module main
 
 import crypto.sha256
@@ -166,10 +166,32 @@ fn print_job_pass_lines(mode string, job TestJob) {
 	}
 }
 
-struct VcovMetaJson {
-	file   string
-	fhash  string
-	points []int
+struct VcoverFunctionJson {
+	name    string
+	line    int
+	covered bool
+	hits    u64
+}
+
+struct VcoverFileJson {
+	file             string
+	points           int
+	covered          int
+	percent          f64
+	functions        []VcoverFunctionJson
+	function_points  int
+	function_covered int
+}
+
+struct VcoverTotalsJson {
+	points  int
+	covered int
+}
+
+struct VcoverReportJson {
+	contract_version string
+	files            []VcoverFileJson
+	totals           VcoverTotalsJson
 }
 
 struct VcovJob {
@@ -192,6 +214,7 @@ mut:
 	ok         bool
 	hits       []string
 	points     []string
+	funcs      []string
 }
 
 struct VcovState {
@@ -256,10 +279,11 @@ fn (mut st VcovState) record_failure(reason string, label string, out_text strin
 	st.out_mu.unlock()
 }
 
-fn parse_vcov_cache_tsv(path string) !([]string, []string) {
+fn parse_vcov_cache_tsv(path string) !([]string, []string, []string) {
 	lines := os.read_lines(path)!
 	mut hits := []string{}
 	mut pts := []string{}
+	mut funcs := []string{}
 	for ln in lines {
 		parts := ln.split('\t')
 		if parts.len < 3 {
@@ -269,117 +293,107 @@ fn parse_vcov_cache_tsv(path string) !([]string, []string) {
 			hits << '${parts[1]}\t${parts[2]}'
 		} else if parts[0] == 'PT' {
 			pts << '${parts[1]}\t${parts[2]}'
+		} else if parts[0] == 'FN' && parts.len >= 5 {
+			funcs << '${parts[1]}\t${parts[2]}\t${parts[3]}\t${parts[4]}'
 		}
 	}
-	return hits, pts
+	return hits, pts, funcs
 }
 
-fn parse_vcov_cov_dir(cov_dir string, repo_real string) !([]string, []string) {
-	meta_dir := os.join_path(cov_dir, 'meta')
-	if !os.is_dir(cov_dir) || !os.is_dir(meta_dir) {
-		return error('missing coverage output directories in ${cov_dir}')
+fn normalize_vcover_rel(raw string, root_norm string, src_prefix string) string {
+	norm := raw.replace('\\', '/')
+	mut rel := ''
+	if norm.starts_with(src_prefix) {
+		rel = norm[root_norm.len + 1..]
+	} else if norm.starts_with('src/') {
+		rel = norm
+	} else {
+		return ''
 	}
-	cov_entries := os.ls(cov_dir) or { return error('ls(${cov_dir}) failed: ${err}') }
-	mut csv_files := []string{}
-	for name in cov_entries {
-		if name.starts_with('vcounters_') && name.ends_with('.csv') {
-			csv_files << os.join_path(cov_dir, name)
-		}
+	if rel.contains('/_es_vcov_bundle_') {
+		return ''
 	}
-	meta_entries := os.ls(meta_dir) or { return error('ls(${meta_dir}) failed: ${err}') }
-	mut meta_files := []string{}
-	for name in meta_entries {
-		if name.ends_with('.json') {
-			meta_files << os.join_path(meta_dir, name)
-		}
-	}
-	if csv_files.len == 0 || meta_files.len == 0 {
-		return error('zero vcounters_*.csv (${csv_files.len}) or meta/*.json (${meta_files.len}) emitted')
-	}
+	return rel
+}
 
+fn parse_vcover_reports(json_path string, lcov_path string, repo_real string) !([]string, []string, []string) {
+	if !os.is_file(json_path) || !os.is_file(lcov_path) {
+		return error('missing v cover output files (${json_path}, ${lcov_path})')
+	}
 	root_norm := repo_real.trim_right('/')
 	src_prefix := '${root_norm}/src/'
-	// Map fhash -> (rel_file, points[])
-	mut meta_file_map := map[string]string{}
-	mut meta_pts_map := map[string][]int{}
-	mut pt_seen := map[string]bool{}
-	mut pts_out := []string{}
-
-	for mf in meta_files {
-		raw := os.read_file(mf) or { continue }
-		meta := json2.decode[VcovMetaJson](raw) or { continue }
-		if !meta.file.starts_with(src_prefix) || meta.file.contains('/_es_vcov_bundle_') {
+	raw_json := os.read_file(json_path)!
+	report := json2.decode[VcoverReportJson](raw_json) or {
+		return error('failed to decode v cover --json (${json_path}): ${err}')
+	}
+	mut funcs_out := []string{}
+	mut fn_seen := map[string]bool{}
+	for f in report.files {
+		rel := normalize_vcover_rel(f.file, root_norm, src_prefix)
+		if rel.len == 0 {
 			continue
 		}
-		rel := meta.file[root_norm.len + 1..]
-		meta_file_map[meta.fhash] = rel
-		meta_pts_map[meta.fhash] = meta.points
-		for lno in meta.points {
-			if lno <= 0 {
-				continue
-			}
-			k := '${rel}\t${lno}'
-			if !pt_seen[k] {
-				pt_seen[k] = true
-				pts_out << k
+		for fn_rep in f.functions {
+			row := '${rel}\t${fn_rep.line}\t${fn_rep.name}\t${fn_rep.hits}'
+			if !fn_seen[row] {
+				fn_seen[row] = true
+				funcs_out << row
 			}
 		}
 	}
 
+	lines := os.read_lines(lcov_path)!
+	mut cur_rel := ''
+	mut pt_seen := map[string]bool{}
 	mut hit_seen := map[string]bool{}
+	mut pts_out := []string{}
 	mut hits_out := []string{}
-	for cf in csv_files {
-		lines := os.read_lines(cf) or { continue }
-		for li, ln in lines {
-			if li == 0 {
-				continue
-			}
-			t := ln.trim_space()
-			if t.len == 0 || t.starts_with('#') {
-				continue
-			}
-			parts := t.split(',')
-			if parts.len < 3 {
-				continue
-			}
-			fhash := parts[0].trim_space()
-			idx_s := parts[1].trim_space()
-			hits_s := parts[2].trim_space()
-			if idx_s.len == 0 || hits_s.len == 0 || !hits_s[0].is_digit() {
-				continue
-			}
-			if hits_s.i64() <= 0 {
-				continue
-			}
-			pidx := idx_s.int()
-			rel := meta_file_map[fhash] or { continue }
-			pts := meta_pts_map[fhash] or { continue }
-			if pidx < 0 || pidx >= pts.len {
-				continue
-			}
-			lno := pts[pidx]
-			if lno <= 0 {
-				continue
-			}
-			k := '${rel}\t${lno}'
-			if !hit_seen[k] {
-				hit_seen[k] = true
-				hits_out << k
-			}
+	for raw in lines {
+		ln := raw.trim_space()
+		if ln.starts_with('SF:') {
+			cur_rel = normalize_vcover_rel(ln[3..], root_norm, src_prefix)
+			continue
+		}
+		if cur_rel.len == 0 || !ln.starts_with('DA:') {
+			continue
+		}
+		rec := ln[3..]
+		comma := rec.index(',') or { continue }
+		lno_s := rec[..comma].trim_space()
+		hc_s := rec[comma + 1..].trim_space()
+		if lno_s.len == 0 || hc_s.len == 0 || !lno_s[0].is_digit() || !hc_s[0].is_digit() {
+			continue
+		}
+		lno := lno_s.int()
+		if lno <= 0 {
+			continue
+		}
+		k := '${cur_rel}\t${lno}'
+		if !pt_seen[k] {
+			pt_seen[k] = true
+			pts_out << k
+		}
+		if hc_s.i64() > 0 && !hit_seen[k] {
+			hit_seen[k] = true
+			hits_out << k
 		}
 	}
 	hits_out.sort()
 	pts_out.sort()
-	return hits_out, pts_out
+	funcs_out.sort()
+	return hits_out, pts_out, funcs_out
 }
 
-fn write_vcov_cache_tsv(cache_path string, hits []string, pts []string) {
-	mut sb := strings.new_builder((hits.len + pts.len) * 48)
+fn write_vcov_cache_tsv(cache_path string, hits []string, pts []string, funcs []string) {
+	mut sb := strings.new_builder((hits.len + pts.len + funcs.len) * 48)
 	for h in hits {
 		sb.write_string('HIT\t${h}\n')
 	}
 	for p in pts {
 		sb.write_string('PT\t${p}\n')
+	}
+	for fn_row in funcs {
+		sb.write_string('FN\t${fn_row}\n')
 	}
 	tmp := '${cache_path}.tmp.${os.getpid()}'
 	os.write_file(tmp, sb.str()) or { return }
@@ -416,25 +430,26 @@ fn prune_vcov_cache(cache_dir string) {
 	}
 }
 
-fn (mut st VcovState) run_vcov_job(job VcovJob, worker_id int) (bool, bool, i64, i64, []string, []string, string) {
-	if !os.is_file(job.cache_path) && job.legacy_cache_path.len > 0 {
-		promote_file_atomic(job.legacy_cache_path, job.cache_path)
-	}
+fn (mut st VcovState) run_vcov_job(job VcovJob, worker_id int) (bool, bool, i64, i64, []string, []string, []string, string) {
 	if os.is_file(job.cache_path) && os.file_size(job.cache_path) > 0 {
-		hits, pts := parse_vcov_cache_tsv(job.cache_path) or {
+		hits, pts, funcs := parse_vcov_cache_tsv(job.cache_path) or {
 			os.rm(job.cache_path) or {}
-			[]string{}, []string{}
+			[]string{}, []string{}, []string{}
 		}
 		if pts.len > 0 {
-			return true, true, 0, 0, hits, pts, ''
+			return true, true, 0, 0, hits, pts, funcs, ''
 		}
 	}
 
 	run_dir := os.join_path(st.cfg.work_tmp, 'vcov_${os.getpid()}_${worker_id}_${job.idx}')
 	cov_dir := os.join_path(run_dir, 'cov')
 	vtmp := os.join_path(run_dir, 'vtmp')
-	os.mkdir_all(cov_dir) or { return false, false, 0, 0, []string{}, []string{}, 'mkdir_all failed: ${err}' }
-	os.mkdir_all(vtmp) or { return false, false, 0, 0, []string{}, []string{}, 'mkdir_all failed: ${err}' }
+	os.mkdir_all(cov_dir) or {
+		return false, false, 0, 0, []string{}, []string{}, []string{}, 'mkdir_all failed: ${err}'
+	}
+	os.mkdir_all(vtmp) or {
+		return false, false, 0, 0, []string{}, []string{}, []string{}, 'mkdir_all failed: ${err}'
+	}
 	tmp_bin := os.join_path(run_dir, 'vcov_test_bin')
 	mut temp_bundle_abs := ''
 	mut target_v_file := job.target_file
@@ -450,12 +465,12 @@ fn (mut st VcovState) run_vcov_job(job VcovJob, worker_id int) (bool, bool, i64,
 
 	if job.bundle_files.len > 1 {
 		src_text := assemble_v_bundle_source(st.cfg.repo, job.bundle_mod, job.bundle_files) or {
-			return false, false, 0, 0, []string{}, []string{}, 'bundle assemble failed: ${err}'
+			return false, false, 0, 0, []string{}, []string{}, []string{}, 'bundle assemble failed: ${err}'
 		}
 		bundle_rel := os.join_path(job.bundle_pkg, '_es_vcov_bundle_${os.getpid()}_${worker_id}_${job.idx}_test.v')
 		temp_bundle_abs = os.join_path(st.cfg.repo, bundle_rel)
 		os.write_file(temp_bundle_abs, src_text) or {
-			return false, false, 0, 0, []string{}, []string{}, 'bundle write failed: ${err}'
+			return false, false, 0, 0, []string{}, []string{}, []string{}, 'bundle write failed: ${err}'
 		}
 		st.q_mu.lock()
 		st.active_tmp_files[temp_bundle_abs] = true
@@ -469,16 +484,20 @@ fn (mut st VcovState) run_vcov_job(job VcovJob, worker_id int) (bool, bool, i64,
 	mut comp_out := ''
 	for attempt := 0; attempt < 2; attempt++ {
 		if st.is_failed() {
-			return false, false, csw.elapsed().milliseconds(), 0, []string{}, []string{}, 'aborted'
+			return false, false, csw.elapsed().milliseconds(), 0, []string{}, []string{}, []string{}, 'aborted'
 		}
 		mut args := []string{}
 		if attempt == 0 {
-			args << ['-cc', 'tcc']
+			args << ['-no-retry-compilation', '-cc', 'tcc']
 		} else {
-			args << ['-cc', resolve_preferred_cc(), '-cflags', '-O0 -pipe']
+			mut cflags := '-O0 -pipe'
+			if _ := os.find_abs_path_of_executable('ld.lld') {
+				cflags = '-O0 -pipe -fuse-ld=lld'
+			}
+			args << ['-no-retry-compilation', '-cc', resolve_preferred_cc(), '-cflags', cflags]
 		}
-		args << ['-coverage', cov_dir, '-enable-globals', '-path', 'src:@vlib:@vmodules', '-o',
-			tmp_bin, target_v_file]
+		args << ['-no-skip-unused', '-coverage', cov_dir, '-enable-globals', '-path',
+			'src:tools:@vlib:@vmodules', '-o', tmp_bin, target_v_file]
 		comp_rc, comp_out = run_proc_capture_abortable(st.cfg.v_bin, args, st.cfg.repo, env, fn [mut st] () bool {
 			return st.is_failed()
 		})
@@ -493,7 +512,7 @@ fn (mut st VcovState) run_vcov_job(job VcovJob, worker_id int) (bool, bool, i64,
 	}
 	comp_ms := csw.elapsed().milliseconds()
 	if comp_rc != 0 || !os.is_file(tmp_bin) {
-		return false, false, comp_ms, 0, []string{}, []string{}, comp_out
+		return false, false, comp_ms, 0, []string{}, []string{}, []string{}, comp_out
 	}
 
 	rsw := time.new_stopwatch()
@@ -512,14 +531,31 @@ fn (mut st VcovState) run_vcov_job(job VcovJob, worker_id int) (bool, bool, i64,
 	}
 	run_ms := rsw.elapsed().milliseconds()
 	if run_rc != 0 {
-		return false, false, comp_ms, run_ms, []string{}, []string{}, run_out
+		return false, false, comp_ms, run_ms, []string{}, []string{}, []string{}, run_out
 	}
 
-	hits, pts := parse_vcov_cov_dir(cov_dir, st.repo_real) or {
-		return false, false, comp_ms, run_ms, []string{}, []string{}, '${err}'
+	vcover_json := os.join_path(run_dir, 'vcover.json')
+	vcover_lcov := os.join_path(run_dir, 'vcover.info')
+	json_rc, json_out := run_proc_capture_abortable(st.cfg.v_bin, ['cover', cov_dir, '--json',
+		vcover_json], st.cfg.repo, env, fn [mut st] () bool {
+		return st.is_failed()
+	})
+	if json_rc != 0 {
+		return false, false, comp_ms, run_ms, []string{}, []string{}, []string{}, 'v cover --json failed (rc=${json_rc}): ${json_out}'
 	}
-	write_vcov_cache_tsv(job.cache_path, hits, pts)
-	return true, false, comp_ms, run_ms, hits, pts, ''
+	lcov_rc, lcov_out := run_proc_capture_abortable(st.cfg.v_bin, ['cover', cov_dir, '--lcov',
+		vcover_lcov], st.cfg.repo, env, fn [mut st] () bool {
+		return st.is_failed()
+	})
+	if lcov_rc != 0 {
+		return false, false, comp_ms, run_ms, []string{}, []string{}, []string{}, 'v cover --lcov failed (rc=${lcov_rc}): ${lcov_out}'
+	}
+
+	hits, pts, funcs := parse_vcover_reports(vcover_json, vcover_lcov, st.repo_real) or {
+		return false, false, comp_ms, run_ms, []string{}, []string{}, []string{}, '${err}'
+	}
+	write_vcov_cache_tsv(job.cache_path, hits, pts, funcs)
+	return true, false, comp_ms, run_ms, hits, pts, funcs, ''
 }
 
 fn (mut st VcovState) run_worker(worker_id int) {
@@ -537,7 +573,7 @@ fn (mut st VcovState) run_worker(worker_id int) {
 		st.q_mu.unlock()
 
 		job := st.jobs_list[idx]
-		ok, hit, cms, rms, hits, pts, msg := st.run_vcov_job(job, worker_id)
+		ok, hit, cms, rms, hits, pts, funcs, msg := st.run_vcov_job(job, worker_id)
 		if !ok {
 			st.record_failure('vcov:${job.label}', 'FAIL [vcov] ${job.label}', msg)
 			return
@@ -560,6 +596,7 @@ fn (mut st VcovState) run_worker(worker_id int) {
 			ok:         true
 			hits:       hits
 			points:     pts
+			funcs:      funcs
 		}
 		if hit {
 			st.hits_count++
@@ -640,7 +677,7 @@ fn compute_pkg_closure(start_pkg string, member_files []string, file_imports map
 	return queue
 }
 
-fn run_vcov_mode(cfg RunnerConfig, test_files []string, file_hash map[string]string, file_imports map[string][]string, file_excl_gpu map[string]bool, pkg_imports map[string][]string, pkg_hash map[string]string, pkg_non_test_files map[string][]string, mod_to_pkg map[string]string, dep_graph DepGraph, legacy_v1 LegacyV1Hashes, web_admin_hash string, compiler_ver string, base_env map[string]string, timings map[string]TimingRecord, hash_ms i64, wall_sw time.StopWatch) ! {
+fn run_vcov_mode(cfg RunnerConfig, test_files []string, file_hash map[string]string, file_imports map[string][]string, file_excl_gpu map[string]bool, pkg_imports map[string][]string, pkg_hash map[string]string, pkg_non_test_files map[string][]string, mod_to_pkg map[string]string, dep_graph DepGraph, web_admin_hash string, compiler_ver string, base_env map[string]string, timings map[string]TimingRecord, hash_ms i64, wall_sw time.StopWatch) ! {
 	vcov_cache_dir := os.join_path(cfg.repo, '.v3cache', 'vcov_bundles')
 	os.mkdir_all(vcov_cache_dir) or {
 		return error('mkdir_all(${vcov_cache_dir}) failed: ${err}')
@@ -677,7 +714,7 @@ fn run_vcov_mode(cfg RunnerConfig, test_files []string, file_hash map[string]str
 		queue := compute_pkg_closure(spec.pkg, spec.files, file_imports, pkg_imports, mod_to_pkg)
 		c_dep_hash := dep_graph.closure_c_dep_hash('vcov', spec.files, queue, pkg_non_test_files)
 		mut key_sb := strings.new_builder(1024)
-		key_sb.write_string(if is_bundle { 'es_vcov_bundle_v2\n' } else { 'es_vcov_unit_v2\n' })
+		key_sb.write_string(if is_bundle { 'es_vcov_bundle_v3\n' } else { 'es_vcov_unit_v3\n' })
 		key_sb.write_string(cfg.v_bin)
 		key_sb.write_u8(`:`)
 		key_sb.write_string(compiler_ver)
@@ -705,16 +742,13 @@ fn run_vcov_mode(cfg RunnerConfig, test_files []string, file_hash map[string]str
 			}
 		}
 		bkey := sha256.sum(key_sb.str().bytes()).hex()
-		legacy_bkey := compute_legacy_v1_vcov_key(is_bundle, cfg.v_bin, compiler_ver, legacy_v1,
-			web_admin_hash, spec.files, file_hash, queue, pkg_hash)
 		slug := spec.label.replace('/', '__').replace(':', '_').replace('(', '_').replace(')', '')
 		cache_path := os.join_path(vcov_cache_dir, '${slug}.${bkey[..32]}.tsv')
-		legacy_cache_path := os.join_path(vcov_cache_dir, '${slug}.${legacy_bkey[..32]}.tsv')
 		jobs_list << VcovJob{
 			idx:               idx
 			label:             spec.label
 			cache_path:        cache_path
-			legacy_cache_path: legacy_cache_path
+			legacy_cache_path: ''
 			bundle_pkg:        spec.pkg
 			bundle_mod:        spec.mod_name
 			bundle_files:      if is_bundle { spec.files } else { []string{} }
@@ -763,6 +797,7 @@ fn run_vcov_mode(cfg RunnerConfig, test_files []string, file_hash map[string]str
 
 	mut merged_hits := map[string]bool{}
 	mut merged_pts := map[string]bool{}
+	mut merged_fn_hits := map[string]bool{}
 	for r in st.results {
 		if !r.ok {
 			continue
@@ -772,6 +807,23 @@ fn run_vcov_mode(cfg RunnerConfig, test_files []string, file_hash map[string]str
 		}
 		for p in r.points {
 			merged_pts[p] = true
+		}
+		for fn_row in r.funcs {
+			parts := fn_row.split('\t')
+			if parts.len < 4 {
+				continue
+			}
+			fk := '${parts[0]}\t${parts[1]}\t${parts[2]}'
+			hit_ok := parts[3].u64() > 0
+			if fk !in merged_fn_hits || hit_ok {
+				merged_fn_hits[fk] = hit_ok
+			}
+		}
+	}
+	mut fn_covered := 0
+	for _, covered in merged_fn_hits {
+		if covered {
+			fn_covered++
 		}
 	}
 	mut hit_keys := merged_hits.keys()
@@ -802,5 +854,5 @@ fn run_vcov_mode(cfg RunnerConfig, test_files []string, file_hash map[string]str
 	}
 
 	wall_ms := wall_sw.elapsed().milliseconds()
-	println('[test_runner] mode=vcov total=${test_files.len} procs=${jobs_list.len} hits=${st.hits_count} misses=${st.misses_count} vcov_hits=${hit_keys.len} vcov_points=${pt_keys.len} hash_ms=${hash_ms} compile_ms=${st.sum_comp_ms} run_ms=${st.sum_run_ms} wall_ms=${wall_ms}')
+	println('[test_runner] mode=vcov total=${test_files.len} procs=${jobs_list.len} hits=${st.hits_count} misses=${st.misses_count} vcov_hits=${hit_keys.len} vcov_points=${pt_keys.len} vcov_fn_covered=${fn_covered} vcov_fn_points=${merged_fn_hits.len} v_branch=UNMEASURED hash_ms=${hash_ms} compile_ms=${st.sum_comp_ms} run_ms=${st.sum_run_ms} wall_ms=${wall_ms}')
 }

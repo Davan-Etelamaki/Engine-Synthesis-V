@@ -1,7 +1,8 @@
 // Scope: EXL3 pair codebook fixes, deterministic MoE down-proj, INT8 TC prefill, and Had128 TC MMA checks.
 // Targets: es_exl3_pair_codebook_dequant_f16, es_gemv_exl3_had, es_had128_tc_mma_f16, es_moe_experts_exl3_mixed.
 // Invariants: max_err and rel_l2 vs FP32 reference, wide activation prescaling, and deterministic MoE accumulation.
-#include "es_kernels.h"
+#include "es_kernels/gemv.h"
+#include "es_kernels/moe.h"
 #include "exl3_ref.cuh"
 #include "test_common.cuh"
 #include <cuda_fp8.h>

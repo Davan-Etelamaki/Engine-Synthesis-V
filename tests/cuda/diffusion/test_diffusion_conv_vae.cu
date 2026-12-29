@@ -5,6 +5,9 @@
 //   (C=64, H=64, W=64), NaN poison + 256B OOB canaries, sabotage negative controls,
 //   HBM roofline timing, and non-default stream isolation verification.
 
+#include "es_kernels/common.h"
+#include "es_kernels/diffusion.h"
+#include "es_kernels/diffusion_ops.h"
 #include "nc_proof_common.cuh"
 
 #include <cuda_bf16.h>
@@ -159,7 +162,7 @@ static void test_groupnorm_silu(bool quick, int warmup, int iters, cudaStream_t 
         dout.poison_and_verify(0xA5u);
         ES_CHECK(es_diff_groupnorm_silu_bf16(
             dx.cptr(), use_affine ? dg.cptr() : nullptr, use_affine ? db.cptr() : nullptr,
-            dout.ptr(), n, c, hw, groups, eps, apply_silu, stream));
+            dout.ptr(), n, c, hw, groups, eps, apply_silu, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         hout = dout.download();
 
@@ -196,7 +199,7 @@ static void test_groupnorm_silu(bool quick, int warmup, int iters, cudaStream_t 
         const RooflineMetrics rm = measure_roofline_stream(stream, warmup, iters, bytes, [&]() {
             ES_CHECK(es_diff_groupnorm_silu_bf16(
                 dx.cptr(), use_affine ? dg.cptr() : nullptr, use_affine ? db.cptr() : nullptr,
-                dout.ptr(), n, c, hw, groups, eps, apply_silu, stream));
+                dout.ptr(), n, c, hw, groups, eps, apply_silu, reinterpret_cast<es_stream_t>(stream)));
         });
         const bool ok = !e.has_nan_inf && e.max_abs <= 0.06 && e.rel_l2 <= 0.01 && can_ok;
         report_roofline(apply_silu ? "groupnorm_silu_affine_bf16" : "groupnorm_no_silu_no_affine_bf16",
@@ -222,9 +225,9 @@ static void run_rmsnorm_case(const char* name, int n, int c, int hw, bool use_ga
     cudaStream_t stream_b = nullptr;
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream_b, cudaStreamNonBlocking));
     ES_CHECK(es_diff_rmsnorm_2d_gamma_bf16(
-        dx.cptr(), use_gamma ? dg.cptr() : nullptr, dout.ptr(), n, c, hw, eps, apply_silu, stream));
+        dx.cptr(), use_gamma ? dg.cptr() : nullptr, dout.ptr(), n, c, hw, eps, apply_silu, reinterpret_cast<es_stream_t>(stream)));
     ES_CHECK(es_diff_rmsnorm_2d_gamma_bf16(
-        dx.cptr(), use_gamma ? dg.cptr() : nullptr, dout_b.ptr(), n, c, hw, eps, apply_silu, stream_b));
+        dx.cptr(), use_gamma ? dg.cptr() : nullptr, dout_b.ptr(), n, c, hw, eps, apply_silu, reinterpret_cast<es_stream_t>(stream_b)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     CUDA_CHECK(cudaStreamSynchronize(stream_b));
     CUDA_CHECK(cudaStreamDestroy(stream_b));
@@ -257,7 +260,7 @@ static void run_rmsnorm_case(const char* name, int n, int c, int hw, bool use_ga
     const double bytes = static_cast<double>(total) * 4.0 + (use_gamma ? c * 2.0 : 0.0);
     const RooflineMetrics rm = measure_roofline_stream(stream, warmup, iters, bytes, [&]() {
         ES_CHECK(es_diff_rmsnorm_2d_gamma_bf16(
-            dx.cptr(), use_gamma ? dg.cptr() : nullptr, dout.ptr(), n, c, hw, eps, apply_silu, stream));
+            dx.cptr(), use_gamma ? dg.cptr() : nullptr, dout.ptr(), n, c, hw, eps, apply_silu, reinterpret_cast<es_stream_t>(stream)));
     });
     const bool ok = !e.has_nan_inf && e.max_abs <= 0.05 && e.rel_l2 <= 0.01 && can_ok && e_iso.max_abs == 0.0;
     report_roofline(name, ok, e, 0.05, 0.01, rm, "bw-bound");
@@ -301,7 +304,7 @@ static void test_conv2d(bool quick, int warmup, int iters, cudaStream_t stream) 
 
         ES_CHECK(es_diff_conv2d_bf16(
             dx.cptr(), dw.cptr(), db.cptr(), dout.ptr(),
-            n, c_in, h, w, c_out, kh, kw, sh, sw, ph, pw, stream));
+            n, c_in, h, w, c_out, kh, kw, sh, sw, ph, pw, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         hout = dout.download();
 
@@ -339,7 +342,7 @@ static void test_conv2d(bool quick, int warmup, int iters, cudaStream_t stream) 
         const RooflineMetrics rm = measure_roofline_stream(stream, warmup, iters, bytes, [&]() {
             ES_CHECK(es_diff_conv2d_bf16(
                 dx.cptr(), dw.cptr(), db.cptr(), dout.ptr(),
-                n, c_in, h, w, c_out, kh, kw, sh, sw, ph, pw, stream));
+                n, c_in, h, w, c_out, kh, kw, sh, sw, ph, pw, reinterpret_cast<es_stream_t>(stream)));
         });
         const bool ok = !e.has_nan_inf && e.max_abs <= 0.08 && e.rel_l2 <= 0.01 && can_ok;
         report_roofline("conv2d_3x3_s1_tiled_bf16", ok, e, 0.08, 0.01, rm, "compute/shmem",
@@ -371,7 +374,7 @@ static void test_conv2d(bool quick, int warmup, int iters, cudaStream_t stream) 
 
         ES_CHECK(es_diff_conv2d_bf16(
             dx.cptr(), dw.cptr(), db.cptr(), dout.ptr(),
-            n, c_in, h, w, c_out, 1, 1, 1, 1, 0, 0, stream));
+            n, c_in, h, w, c_out, 1, 1, 1, 1, 0, 0, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         hout = dout.download();
 
@@ -398,7 +401,7 @@ static void test_conv2d(bool quick, int warmup, int iters, cudaStream_t stream) 
         const RooflineMetrics rm = measure_roofline_stream(stream, warmup, iters, bytes, [&]() {
             ES_CHECK(es_diff_conv2d_bf16(
                 dx.cptr(), dw.cptr(), db.cptr(), dout.ptr(),
-                n, c_in, h, w, c_out, 1, 1, 1, 1, 0, 0, stream));
+                n, c_in, h, w, c_out, 1, 1, 1, 1, 0, 0, reinterpret_cast<es_stream_t>(stream)));
         });
         const bool ok = !e.has_nan_inf && e.max_abs <= 0.05 && e.rel_l2 <= 0.01 && can_ok;
         report_roofline("conv2d_1x1_s1_tiled_bf16", ok, e, 0.05, 0.01, rm, "compute/shmem",
@@ -426,7 +429,7 @@ static void test_conv2d(bool quick, int warmup, int iters, cudaStream_t stream) 
 
         ES_CHECK(es_diff_conv2d_bf16(
             dx.cptr(), dw.cptr(), nullptr, dout.ptr(),
-            n, c_in, h, w, c_out, kh, kw, sh, sw, ph, pw, stream));
+            n, c_in, h, w, c_out, kh, kw, sh, sw, ph, pw, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         hout = dout.download();
 
@@ -460,7 +463,7 @@ static void test_conv2d(bool quick, int warmup, int iters, cudaStream_t stream) 
         const RooflineMetrics rm = measure_roofline_stream(stream, warmup, iters, bytes, [&]() {
             ES_CHECK(es_diff_conv2d_bf16(
                 dx.cptr(), dw.cptr(), nullptr, dout.ptr(),
-                n, c_in, h, w, c_out, kh, kw, sh, sw, ph, pw, stream));
+                n, c_in, h, w, c_out, kh, kw, sh, sw, ph, pw, reinterpret_cast<es_stream_t>(stream)));
         });
         const bool ok = !e.has_nan_inf && e.max_abs <= 0.05 && e.rel_l2 <= 0.01 && can_ok;
         report_roofline("conv2d_general_2x4_s2_nobias_bf16", ok, e, 0.05, 0.01, rm, "direct");
@@ -483,7 +486,7 @@ static void test_upsample_and_channel_norm(bool quick, int warmup, int iters, cu
         dx.upload(hx);
         dout.poison_and_verify(0x77u);
 
-        ES_CHECK(es_diff_upsample2d_nearest_bf16(dx.cptr(), dout.ptr(), n, c, h_in, w_in, scale, stream));
+        ES_CHECK(es_diff_upsample2d_nearest_bf16(dx.cptr(), dout.ptr(), n, c, h_in, w_in, scale, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         hout = dout.download();
 
@@ -503,7 +506,7 @@ static void test_upsample_and_channel_norm(bool quick, int warmup, int iters, cu
         const bool can_ok = dx.verify_canaries("up_x") && dout.verify_canaries("up_out");
         const double bytes = static_cast<double>(in_sz + out_sz) * 2.0;
         const RooflineMetrics rm = measure_roofline_stream(stream, warmup, iters, bytes, [&]() {
-            ES_CHECK(es_diff_upsample2d_nearest_bf16(dx.cptr(), dout.ptr(), n, c, h_in, w_in, scale, stream));
+            ES_CHECK(es_diff_upsample2d_nearest_bf16(dx.cptr(), dout.ptr(), n, c, h_in, w_in, scale, reinterpret_cast<es_stream_t>(stream)));
         });
         const bool ok = !e.has_nan_inf && e.max_abs == 0.0 && can_ok;
         report_roofline("upsample2d_nearest_bf16", ok, e, 0.0, 0.0, rm, "bw-bound");
@@ -532,9 +535,9 @@ static void test_upsample_and_channel_norm(bool quick, int warmup, int iters, cu
         cudaStream_t stream_b = nullptr;
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream_b, cudaStreamNonBlocking));
 
-        ES_CHECK(es_diff_channel_norm_bf16(dx.cptr(), dmean.cptr(), dstd.cptr(), dnorm.ptr(), n, c, hw, 0, stream));
-        ES_CHECK(es_diff_channel_norm_bf16(dnorm.cptr(), dmean.cptr(), dstd.cptr(), dinv.ptr(), n, c, hw, 1, stream));
-        ES_CHECK(es_diff_channel_norm_bf16(dx.cptr(), dmean.cptr(), dstd.cptr(), dnorm_b.ptr(), n, c, hw, 0, stream_b));
+        ES_CHECK(es_diff_channel_norm_bf16(dx.cptr(), dmean.cptr(), dstd.cptr(), dnorm.ptr(), n, c, hw, 0, reinterpret_cast<es_stream_t>(stream)));
+        ES_CHECK(es_diff_channel_norm_bf16(dnorm.cptr(), dmean.cptr(), dstd.cptr(), dinv.ptr(), n, c, hw, 1, reinterpret_cast<es_stream_t>(stream)));
+        ES_CHECK(es_diff_channel_norm_bf16(dx.cptr(), dmean.cptr(), dstd.cptr(), dnorm_b.ptr(), n, c, hw, 0, reinterpret_cast<es_stream_t>(stream_b)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         CUDA_CHECK(cudaStreamSynchronize(stream_b));
         CUDA_CHECK(cudaStreamDestroy(stream_b));
@@ -557,7 +560,7 @@ static void test_upsample_and_channel_norm(bool quick, int warmup, int iters, cu
         const bool can_ok = dx.verify_canaries("cn_x") && dnorm.verify_canaries("cn_norm") && dinv.verify_canaries("cn_inv");
         const double bytes = static_cast<double>(total) * 4.0 + static_cast<double>(c) * 8.0;
         const RooflineMetrics rm = measure_roofline_stream(stream, warmup, iters, bytes, [&]() {
-            ES_CHECK(es_diff_channel_norm_bf16(dx.cptr(), dmean.cptr(), dstd.cptr(), dnorm.ptr(), n, c, hw, 0, stream));
+            ES_CHECK(es_diff_channel_norm_bf16(dx.cptr(), dmean.cptr(), dstd.cptr(), dnorm.ptr(), n, c, hw, 0, reinterpret_cast<es_stream_t>(stream)));
         });
         const bool ok_fwd = !e_fwd.has_nan_inf && e_fwd.max_abs <= 0.04 && e_fwd.rel_l2 <= 0.01 && can_ok && e_iso.max_abs == 0.0;
         const bool ok_inv = !e_inv.has_nan_inf && e_inv.max_abs <= 0.05 && e_inv.rel_l2 <= 0.01;
@@ -666,7 +669,7 @@ int main(int argc, char** argv) {
             dx.upload(hx);
             dout.upload(ho_init);
             ES_CHECK(es_diff_qwen21_res_shortcut_bf16(
-                dx.cptr(), dout.ptr(), 1, cc.in_c, cc.out_c, cc.h_in, cc.w_in, cc.ft, cc.fs, cc.mode, stream));
+                dx.cptr(), dout.ptr(), 1, cc.in_c, cc.out_c, cc.h_in, cc.w_in, cc.ft, cc.fs, cc.mode, reinterpret_cast<es_stream_t>(stream)));
             CUDA_CHECK(cudaStreamSynchronize(stream));
             const auto got = dout.download();
             const Err er = compare_bf16_vs_f64(got, ref);
@@ -674,7 +677,7 @@ int main(int argc, char** argv) {
             const RooflineMetrics rm = measure_roofline_stream(stream, warmup, iters,
                 static_cast<double>(x_sz + o_sz * 2) * 2.0, [&]() {
                     ES_CHECK(es_diff_qwen21_res_shortcut_bf16(
-                        dx.cptr(), dout.ptr(), 1, cc.in_c, cc.out_c, cc.h_in, cc.w_in, cc.ft, cc.fs, cc.mode, stream));
+                        dx.cptr(), dout.ptr(), 1, cc.in_c, cc.out_c, cc.h_in, cc.w_in, cc.ft, cc.fs, cc.mode, reinterpret_cast<es_stream_t>(stream)));
                 });
             report_roofline(cc.name, !er.has_nan_inf && er.max_abs <= 0.03 && er.rel_l2 <= 0.01 && can_ok,
                             er, 0.03, 0.01, rm, cc.mode == 0 ? "DupUp3D_T1" : "AvgDown3D_T1");
@@ -697,7 +700,7 @@ int main(int argc, char** argv) {
         dw.upload(hw_v);
         db.upload(hb);
         ES_CHECK(es_diff_conv2d_bf16(dx.cptr(), dw.cptr(), db.cptr(), dout.ptr(),
-                                     n, c_in, h, w, c_out, 3, 3, 1, 1, 1, 1, stream));
+                                     n, c_in, h, w, c_out, 3, 3, 1, 1, 1, 1, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         const auto hout = dout.download();
         // Verify points across chunk boundaries (chunk_p = 14560 at c_in=64, 3x3).
@@ -740,7 +743,7 @@ int main(int argc, char** argv) {
             dw2.upload(bw2);
             db2.upload(bb2);
             ES_CHECK(es_diff_conv2d_bf16(dx2.cptr(), dw2.cptr(), db2.cptr(), do2.ptr(),
-                                         bn, bc, bh_s, bw_s, bo_c, 1, 1, 1, 1, 0, 0, stream));
+                                         bn, bc, bh_s, bw_s, bo_c, 1, 1, 1, 1, 0, 0, reinterpret_cast<es_stream_t>(stream)));
             CUDA_CHECK(cudaStreamSynchronize(stream));
             const auto ho2 = do2.download();
             std::vector<__nv_bfloat16> got2; std::vector<double> ref2;
@@ -759,7 +762,7 @@ int main(int argc, char** argv) {
             const int oh_p0 = h - 2, ow_p0 = w - 2;
             GuardedBuf<__nv_bfloat16> dp0(static_cast<size_t>(c_out) * oh_p0 * ow_p0);
             ES_CHECK(es_diff_conv2d_bf16(dx.cptr(), dw.cptr(), db.cptr(), dp0.ptr(),
-                                         n, c_in, h, w, c_out, 3, 3, 1, 1, 0, 0, stream));
+                                         n, c_in, h, w, c_out, 3, 3, 1, 1, 0, 0, reinterpret_cast<es_stream_t>(stream)));
             CUDA_CHECK(cudaStreamSynchronize(stream));
             const auto hp0 = dp0.download();
             const int check_p0[] = {0, 14559, 14560, 29120, oh_p0 * ow_p0 - 1};
@@ -790,15 +793,15 @@ int main(int argc, char** argv) {
         const double bbytes = static_cast<double>(bxy) * 4.0;
         const RooflineMetrics rm1 = measure_roofline_stream(stream, 2, 5, bbytes, [&]() {
             ES_CHECK(es_diff_conv2d_bf16(bx.cptr(), bw1.cptr(), bb.cptr(), bo.ptr(),
-                                         1, c_in, bh, bw, c_out, 1, 1, 1, 1, 0, 0, stream));
+                                         1, c_in, bh, bw, c_out, 1, 1, 1, 1, 0, 0, reinterpret_cast<es_stream_t>(stream)));
         });
         const RooflineMetrics rm3 = measure_roofline_stream(stream, 2, 5, bbytes, [&]() {
             ES_CHECK(es_diff_conv2d_bf16(bx.cptr(), bw3.cptr(), bb.cptr(), bo.ptr(),
-                                         1, c_in, bh, bw, c_out, 3, 3, 1, 1, 1, 1, stream));
+                                         1, c_in, bh, bw, c_out, 3, 3, 1, 1, 1, 1, reinterpret_cast<es_stream_t>(stream)));
         });
         const RooflineMetrics rm3_im = measure_roofline_stream(stream, 1, 3, bbytes, [&]() {
             ES_CHECK(es_diff_conv2d_bf16(bx.cptr(), bw3.cptr(), bb.cptr(), bo.ptr(),
-                                         1, c_in, bh, bw, c_out, 3, 3, 1, 1, 0, 0, stream));
+                                         1, c_in, bh, bw, c_out, 3, 3, 1, 1, 0, 0, reinterpret_cast<es_stream_t>(stream)));
         });
         Err eb;
         report_roofline("conv2d_1x1_1024x1024_tc_bench", rm1.ms > 0.0, eb, 0.0, 0.0, rm1, "1x1_64ch_1024x1024");
@@ -816,17 +819,17 @@ int main(int argc, char** argv) {
         cudaStream_t ls = nullptr;
         CUDA_CHECK(cudaStreamCreateWithFlags(&ls, cudaStreamNonBlocking));
         const size_t total_before = es_diff_live_workspace_bytes(nullptr);
-        const size_t ws_before = es_diff_live_workspace_bytes(ls);
-        const uint32_t handles_before = es_diff_live_lt_handle_count(ls);
+        const size_t ws_before = es_diff_live_workspace_bytes(reinterpret_cast<es_stream_t>(ls));
+        const uint32_t handles_before = es_diff_live_lt_handle_count(reinterpret_cast<es_stream_t>(ls));
         ES_CHECK(es_diff_conv2d_bf16(lx.cptr(), lw.cptr(), lb.cptr(), lo.ptr(),
-                                     1, 64, 32, 32, 64, 3, 3, 1, 1, 0, 0, ls));
-        const size_t ws_during = es_diff_live_workspace_bytes(ls);
-        const uint32_t handles_during = es_diff_live_lt_handle_count(ls);
+                                     1, 64, 32, 32, 64, 3, 3, 1, 1, 0, 0, reinterpret_cast<es_stream_t>(ls)));
+        const size_t ws_during = es_diff_live_workspace_bytes(reinterpret_cast<es_stream_t>(ls));
+        const uint32_t handles_during = es_diff_live_lt_handle_count(reinterpret_cast<es_stream_t>(ls));
         CUDA_CHECK(cudaStreamSynchronize(ls));
-        es_cublas_release_stream(ls);
+        es_cublas_release_stream(reinterpret_cast<es_stream_t>(ls));
         CUDA_CHECK(cudaStreamDestroy(ls));
-        const size_t ws_after = es_diff_live_workspace_bytes(ls);
-        const uint32_t handles_after = es_diff_live_lt_handle_count(ls);
+        const size_t ws_after = es_diff_live_workspace_bytes(reinterpret_cast<es_stream_t>(ls));
+        const uint32_t handles_after = es_diff_live_lt_handle_count(reinterpret_cast<es_stream_t>(ls));
         const size_t total_after = es_diff_live_workspace_bytes(nullptr);
         const bool leak_ok = ws_before == 0 && ws_during > 0 && ws_after == 0 &&
                              handles_before == 0 && handles_during > 0 && handles_after == 0 &&
@@ -843,7 +846,7 @@ int main(int argc, char** argv) {
         report("conv2d_stream_ws_zero_leak", leak_ok, el, 0.0, 0.0, lnote);
     }
 
-    es_cublas_release_stream(stream);
+    es_cublas_release_stream(reinterpret_cast<es_stream_t>(stream));
     CUDA_CHECK(cudaStreamDestroy(stream));
     return print_suite_summary("diffusion_conv_vae");
 }

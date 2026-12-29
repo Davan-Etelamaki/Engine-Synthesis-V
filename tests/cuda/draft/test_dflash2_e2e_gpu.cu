@@ -4,6 +4,9 @@
 // selector projection, FP16 lm_head, chain & tree candidate selection, and 4
 // sabotage-sensitivity checks against an independent FP32 CPU reference.
 
+#include "es_kernels/draft.h"
+#include "es_kernels/gemv.h"
+#include "es_kernels/ops.h"
 #include "test_common.cuh"
 #include <algorithm>
 #include <cmath>

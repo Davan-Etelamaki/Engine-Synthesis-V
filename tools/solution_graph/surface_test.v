@@ -4,6 +4,8 @@
 // role-asset lookup call edges, and CSS viewport cap / overlay z-index stacking.
 module main
 
+import checks
+import model
 import os
 
 fn test_agent_tool_dispatch_parity_green_and_red() {
@@ -14,7 +16,7 @@ fn image_agent_tool_schemas_json_ex(enable_web_search bool, enable_web_fetch boo
 		"{\"type\":\"function\",\"function\":{\"name\":\"control_studio\",\"parameters\":{\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"clear_mask\",\"undo\"]}}}}}" +
 		"]"
 }'
-	schema := extract_agent_tool_schema_surface(schema_src, 'src/server/image_agent_schemas.v')
+	schema := checks.extract_agent_tool_schema_surface(schema_src, 'src/server/image_agent_schemas.v')
 	assert schema.tool_names == ['list_assets', 'control_studio']
 	assert schema.control_studio_actions == ['clear_mask', 'undo']
 
@@ -28,8 +30,8 @@ fn exec_tool(tool_name string) {
 	}
 }"
 	}
-	disp_ok := extract_agent_dispatched_tools(tools_ok)
-	assert check_agent_tool_dispatch_parity_data(schema, []string{}, disp_ok).len == 0
+	disp_ok := checks.extract_agent_dispatched_tools(tools_ok)
+	assert checks.check_agent_tool_dispatch_parity_data(schema, []string{}, disp_ok).len == 0
 
 	// Sabotage RED: missing dispatcher arm for control_studio + undeclared ghost tool.
 	tools_bad := {
@@ -42,15 +44,15 @@ fn exec_tool(tool_name string) {
 	}
 }"
 	}
-	disp_bad := extract_agent_dispatched_tools(tools_bad)
-	diags := check_agent_tool_dispatch_parity_data(schema, []string{}, disp_bad)
+	disp_bad := checks.extract_agent_dispatched_tools(tools_bad)
+	diags := checks.check_agent_tool_dispatch_parity_data(schema, []string{}, disp_bad)
 	assert diags.len == 2
 	assert diags.any(it.fn_id == 'tool:control_studio')
 	assert diags.any(it.fn_id == 'tool:ghost_unschemaed_tool')
 }
 
 fn test_agent_skill_tool_refs_green_and_red() {
-	schema := AgentSchemaSurface{
+	schema := checks.AgentSchemaSurface{
 		tool_names:             ['control_studio', 'run_selection_mask', 'inspect_result']
 		control_studio_actions: ['clear_mask', 'undo']
 		schema_file:            'src/server/image_agent_schemas.v'
@@ -64,8 +66,8 @@ fn builtin_image_agent_skills() []ImageAgentSkill {
 		},
 	]
 }'
-	tr_ok, ar_ok := extract_skill_tool_refs(skill_ok, 'src/server/image_agent_skills.v')
-	assert check_agent_skill_tool_refs_data(schema, []string{}, tr_ok, ar_ok).len == 0
+	tr_ok, ar_ok := checks.extract_skill_tool_refs(skill_ok, 'src/server/image_agent_skills.v')
+	assert checks.check_agent_skill_tool_refs_data(schema, []string{}, tr_ok, ar_ok).len == 0
 
 	// Sabotage RED: stale tool name + invalid control_studio action.
 	skill_bad := '
@@ -77,8 +79,8 @@ fn builtin_image_agent_skills() []ImageAgentSkill {
 		},
 	]
 }'
-	tr_bad, ar_bad := extract_skill_tool_refs(skill_bad, 'src/server/image_agent_skills.v')
-	diags := check_agent_skill_tool_refs_data(schema, []string{}, tr_bad, ar_bad)
+	tr_bad, ar_bad := checks.extract_skill_tool_refs(skill_bad, 'src/server/image_agent_skills.v')
+	diags := checks.check_agent_skill_tool_refs_data(schema, []string{}, tr_bad, ar_bad)
 	assert diags.len == 2
 	assert diags.any(it.message.contains('run_deleted_tool'))
 	assert diags.any(it.message.contains('teleport_canvas'))
@@ -86,18 +88,18 @@ fn builtin_image_agent_skills() []ImageAgentSkill {
 
 fn test_ui_dom_integrity_green_and_red() {
 	html_ok := '<html><body><div id="app"></div><button id="run_btn"></button><script>const s = \'<div id="app"></div>\';</script></body></html>'
-	decls_ok, dups_ok := extract_html_dom_ids_with_dups(html_ok, 'web/admin.html')
+	decls_ok, dups_ok := checks.extract_html_dom_ids_with_dups(html_ok, 'web/admin.html')
 	js_ok := 'document.getElementById(\'app\'); document.getElementById("run_btn");'
-	refs_ok := extract_js_get_element_by_id_refs(js_ok, 'web/admin.js')
+	refs_ok := checks.extract_js_get_element_by_id_refs(js_ok, 'web/admin.js')
 	assert dups_ok.len == 0
-	assert check_ui_dom_integrity_data(decls_ok, dups_ok, refs_ok).len == 0
+	assert checks.check_ui_dom_integrity_data(decls_ok, dups_ok, refs_ok).len == 0
 
 	// Sabotage RED: duplicate HTML id + broken JS getElementById reference.
 	html_bad := '<html><body><div id="dup_box"></div><span id="dup_box"></span></body></html>'
-	decls_bad, dups_bad := extract_html_dom_ids_with_dups(html_bad, 'web/admin.html')
+	decls_bad, dups_bad := checks.extract_html_dom_ids_with_dups(html_bad, 'web/admin.html')
 	js_bad := "document.getElementById('missing_node_xyz');"
-	refs_bad := extract_js_get_element_by_id_refs(js_bad, 'web/admin.js')
-	diags := check_ui_dom_integrity_data(decls_bad, dups_bad, refs_bad)
+	refs_bad := checks.extract_js_get_element_by_id_refs(js_bad, 'web/admin.js')
+	diags := checks.check_ui_dom_integrity_data(decls_bad, dups_bad, refs_bad)
 	assert diags.len == 2
 	assert diags.any(it.message.contains('duplicate HTML id="dup_box"'))
 	assert diags.any(it.message.contains('missing_node_xyz'))
@@ -110,7 +112,7 @@ pub enum DiffusionArch {
 	sdxl
 	unknown
 }'
-	arches := extract_diffusion_arch_variants(types_src)
+	arches := checks.extract_diffusion_arch_variants(types_src)
 	assert arches == ['flux1', 'sdxl']
 
 	// Green: both arches have non-mock CPU parity and GPU forward tests.
@@ -132,7 +134,7 @@ fn test_sdxl_load_gpu_forward() {
 	_ = sdxl_forward()
 }'
 	}
-	assert check_diffusion_arch_test_cov_data(arches, tests_ok, 'src/diffusion/types.v').len == 0
+	assert checks.check_diffusion_arch_test_cov_data(arches, tests_ok, 'src/diffusion/types.v').len == 0
 
 	// Sabotage RED: sdxl only has TinyTest mock refs and no GPU test.
 	tests_bad := {
@@ -150,31 +152,31 @@ fn test_flux1_load_gpu_forward() {
 	_ = flux1_forward()
 }'
 	}
-	diags := check_diffusion_arch_test_cov_data(arches, tests_bad, 'src/diffusion/types.v')
+	diags := checks.check_diffusion_arch_test_cov_data(arches, tests_bad, 'src/diffusion/types.v')
 	assert diags.len == 1
 	assert diags[0].fn_id == 'arch:sdxl'
 	assert diags[0].message.contains('TinyTest mock')
 }
 
 fn test_asset_lookup_canonical_green_and_red() {
-	mut g := SolutionGraph{
+	mut g := model.SolutionGraph{
 		files: {
-			'src/server/image_agent_tools_edit.v': FileGraph{
+			'src/server/image_agent_tools_edit.v': model.FileGraph{
 				path:        'src/server/image_agent_tools_edit.v'
 				module_name: 'server'
 				parse_ok:    true
 				nodes:       [
-					GraphNode{
+					model.GraphNode{
 						id:          'fn:server.resolve_agent_lora_catalog_names'
-						kind:        node_kind_fn
+						kind:        model.node_kind_fn
 						name:        'resolve_agent_lora_catalog_names'
 						module_name: 'server'
 						file:        'src/server/image_agent_tools_edit.v'
 						line:        39
 					},
-					GraphNode{
+					model.GraphNode{
 						id:          'fn:server.resolve_agent_controlnet_catalog_names'
-						kind:        node_kind_fn
+						kind:        model.node_kind_fn
 						name:        'resolve_agent_controlnet_catalog_names'
 						module_name: 'server'
 						file:        'src/server/image_agent_tools_edit.v'
@@ -182,18 +184,18 @@ fn test_asset_lookup_canonical_green_and_red() {
 					},
 				]
 				edges:       [
-					GraphEdge{
+					model.GraphEdge{
 						from:       'fn:server.resolve_agent_lora_catalog_names'
 						to:         'fn:diffusion.match_role_asset_entry'
-						kind:       edge_kind_calls
-						confidence: conf_extracted
+						kind:       model.edge_kind_calls
+						confidence: model.conf_extracted
 					},
 				]
 			}
 		}
 	}
 	idx := build_graph_index(g)
-	diags := check_asset_lookup_canonical_data(&idx)
+	diags := checks.check_asset_lookup_canonical_data(&idx)
 	assert diags.len == 1
 	assert diags[0].fn_id == 'fn:server.resolve_agent_controlnet_catalog_names'
 }
@@ -205,8 +207,8 @@ fn test_ui_css_layout_stacking_green_and_red() {
 @media (max-width: 1280px) { .workspace { max-width: 1200px; } }
 .img-studio-lightbox { position: fixed; inset: 0; z-index: 120; }
 </style>'
-	rules_ok := extract_css_rules(html_ok, 'web/admin.html')
-	assert check_ui_css_layout_stacking_data(rules_ok).len == 0
+	rules_ok := checks.extract_css_rules(html_ok, 'web/admin.html')
+	assert checks.check_ui_css_layout_stacking_data(rules_ok).len == 0
 
 	// Sabotage RED: .workspace max-width cap 1680px + preview/modal z-index <= topbar (40).
 	html_bad := '<style>
@@ -215,8 +217,8 @@ fn test_ui_css_layout_stacking_green_and_red() {
 .img-studio-modal { position: fixed; inset: 0; z-index: 20; }
 .img-studio-popover { position: absolute; }
 </style>'
-	rules_bad := extract_css_rules(html_bad, 'web/admin.html')
-	diags := check_ui_css_layout_stacking_data(rules_bad)
+	rules_bad := checks.extract_css_rules(html_bad, 'web/admin.html')
+	diags := checks.check_ui_css_layout_stacking_data(rules_bad)
 	assert diags.len == 3
 	assert diags.any(it.message.contains('max-width: 1680px'))
 	assert diags.any(it.message.contains('z-index: 20'))
@@ -240,7 +242,7 @@ pub fn compute(a int) int {
 pub fn (c &Config) reset() {}
 '
 	// GREEN: all declarations retain pub visibility.
-	assert compare_visibility_downgrades(head_src, head_src, 'src/demo/a.v').len == 0
+	assert checks.compare_visibility_downgrades(head_src, head_src, 'src/demo/a.v').len == 0
 
 	// RED: every pub declaration downgraded to private must fail with severity error.
 	work_bad := '
@@ -258,9 +260,9 @@ fn compute(a int) int {
 }
 fn (c &Config) reset() {}
 '
-	diags := compare_visibility_downgrades(head_src, work_bad, 'src/demo/a.v')
+	diags := checks.compare_visibility_downgrades(head_src, work_bad, 'src/demo/a.v')
 	assert diags.len == 6
-	assert diags.all(it.check_id == check_visibility_downgrade && it.severity == 'error')
+	assert diags.all(it.check_id == checks.check_visibility_downgrade && it.severity == 'error')
 	assert diags.any(it.fn_id == 'const:max_items')
 	assert diags.any(it.fn_id == 'enum:Mode')
 	assert diags.any(it.fn_id == 'struct:Config')
@@ -270,60 +272,60 @@ fn (c &Config) reset() {}
 }
 
 fn test_orphan_pub_and_private_and_receiver_isolation() {
-	g := SolutionGraph{
+	g := model.SolutionGraph{
 		files: {
-			'src/demo/app.v': FileGraph{
+			'src/demo/app.v': model.FileGraph{
 				path:        'src/demo/app.v'
 				module_name: 'demo'
 				parse_ok:    true
 				nodes:       [
-					GraphNode{
+					model.GraphNode{
 						id:          'fn:demo.main'
-						kind:        node_kind_fn
+						kind:        model.node_kind_fn
 						name:        'main'
 						module_name: 'demo'
 						file:        'src/demo/app.v'
 						line:        1
 					},
-					GraphNode{
+					model.GraphNode{
 						id:          'fn:demo.wired_pub'
-						kind:        node_kind_fn
+						kind:        model.node_kind_fn
 						name:        'wired_pub'
 						module_name: 'demo'
 						is_pub:      true
 						file:        'src/demo/app.v'
 						line:        5
 					},
-					GraphNode{
+					model.GraphNode{
 						id:          'fn:demo.wired_priv'
-						kind:        node_kind_fn
+						kind:        model.node_kind_fn
 						name:        'wired_priv'
 						module_name: 'demo'
 						is_pub:      false
 						file:        'src/demo/app.v'
 						line:        10
 					},
-					GraphNode{
+					model.GraphNode{
 						id:          'fn:demo.orphan_pub'
-						kind:        node_kind_fn
+						kind:        model.node_kind_fn
 						name:        'orphan_pub'
 						module_name: 'demo'
 						is_pub:      true
 						file:        'src/demo/app.v'
 						line:        15
 					},
-					GraphNode{
+					model.GraphNode{
 						id:          'fn:demo.orphan_priv'
-						kind:        node_kind_fn
+						kind:        model.node_kind_fn
 						name:        'orphan_priv'
 						module_name: 'demo'
 						is_pub:      false
 						file:        'src/demo/app.v'
 						line:        20
 					},
-					GraphNode{
+					model.GraphNode{
 						id:          'method:demo.Bar.reset'
-						kind:        node_kind_method
+						kind:        model.node_kind_method
 						name:        'reset'
 						receiver:    'Bar'
 						module_name: 'demo'
@@ -331,9 +333,9 @@ fn test_orphan_pub_and_private_and_receiver_isolation() {
 						file:        'src/demo/app.v'
 						line:        25
 					},
-					GraphNode{
+					model.GraphNode{
 						id:          'method:demo.Foo.reset'
-						kind:        node_kind_method
+						kind:        model.node_kind_method
 						name:        'reset'
 						receiver:    'Foo'
 						module_name: 'demo'
@@ -343,24 +345,24 @@ fn test_orphan_pub_and_private_and_receiver_isolation() {
 					},
 				]
 				edges:       [
-					GraphEdge{
+					model.GraphEdge{
 						from:       'fn:demo.main'
 						to:         'fn:demo.wired_pub'
-						kind:       edge_kind_calls
-						confidence: conf_extracted
+						kind:       model.edge_kind_calls
+						confidence: model.conf_extracted
 					},
-					GraphEdge{
+					model.GraphEdge{
 						from:       'fn:demo.main'
 						to:         'fn:demo.wired_priv'
-						kind:       edge_kind_calls
-						confidence: conf_extracted
+						kind:       model.edge_kind_calls
+						confidence: model.conf_extracted
 					},
 					// Call Bar.reset() explicitly: must NOT satisfy Foo.reset().
-					GraphEdge{
+					model.GraphEdge{
 						from:       'fn:demo.main'
 						to:         'method:*.Bar.reset'
-						kind:       edge_kind_calls
-						confidence: conf_extracted
+						kind:       model.edge_kind_calls
+						confidence: model.conf_extracted
 					},
 				]
 			}
@@ -378,8 +380,8 @@ fn test_orphan_pub_and_private_and_receiver_isolation() {
 
 	// Verify [CRITICAL/SEVERE] alert banner formatting for visibility-downgrade and orphan-private-fn.
 	crit_diags := [
-		CheckDiagnostic{
-			check_id: check_visibility_downgrade
+		model.CheckDiagnostic{
+			check_id: checks.check_visibility_downgrade
 			severity: 'error'
 			category: 'flow'
 			file:     'src/demo/a.v'
@@ -387,8 +389,8 @@ fn test_orphan_pub_and_private_and_receiver_isolation() {
 			fn_id:    'fn:compute'
 			message:  'visibility downgraded'
 		},
-		CheckDiagnostic{
-			check_id: check_orphan_private_fn
+		model.CheckDiagnostic{
+			check_id: checks.check_orphan_private_fn
 			severity: 'error'
 			category: 'flow'
 			file:     'src/demo/app.v'
@@ -397,13 +399,13 @@ fn test_orphan_pub_and_private_and_receiver_isolation() {
 			message:  'private fn orphan_priv has 0 incoming non-test call edges'
 		},
 	]
-	banner := format_critical_alert_banner(crit_diags)
+	banner := checks.format_critical_alert_banner(crit_diags)
 	assert banner.len > 0
 	assert banner.any(it.contains('[CRITICAL/SEVERE]'))
 	assert banner.any(it.contains('src/demo/a.v:10:fn:compute'))
 	assert banner.any(it.contains('src/demo/app.v:20:fn:demo.orphan_priv'))
 	assert banner.any(it.contains('AUDIT ALL CODE CHANGED AROUND THIS SYMBOL'))
-	assert format_critical_alert_banner([]CheckDiagnostic{}).len == 0
+	assert checks.format_critical_alert_banner([]model.CheckDiagnostic{}).len == 0
 }
 
 fn test_web_tool_def_and_css_var_resolution() {
@@ -414,7 +416,7 @@ fn canonical_web_tool_schema_entries(include_search bool, include_fetch bool) []
 	entries << build_tool_def('web_fetch', desc, schema, 'openai').json_str()
 	return entries
 }"
-	assert extract_web_tool_names(web_src) == ['web_search', 'web_fetch']
+	assert checks.extract_web_tool_names(web_src) == ['web_search', 'web_fetch']
 
 	html := '<style>
 :root { --z-header: 40; --z-lightbox: 120; --z-bad: 30; }
@@ -422,8 +424,8 @@ fn canonical_web_tool_schema_entries(include_search bool, include_fetch bool) []
 .img-studio-lightbox { position: fixed; z-index: var(--z-lightbox); }
 .img-studio-modal { position: fixed; z-index: var(--z-bad); }
 </style>'
-	rules := extract_css_rules(html, 'web/admin.html')
-	diags := check_ui_css_layout_stacking_data(rules)
+	rules := checks.extract_css_rules(html, 'web/admin.html')
+	diags := checks.check_ui_css_layout_stacking_data(rules)
 	assert diags.len == 1
 	assert diags[0].fn_id == 'css:.img-studio-modal'
 	assert diags[0].message.contains('z-index: 30')
@@ -497,7 +499,7 @@ fn main() {
 	abs := os.join_path(src_dir, 'edges.v')
 	os.write_file(abs, v_src) or { panic(err) }
 	fg := extract_file_ast(abs, 'src/demo/edges.v', 'deadbeef')
-	g := SolutionGraph{
+	g := model.SolutionGraph{
 		files: {
 			'src/demo/edges.v': fg
 		}
@@ -517,16 +519,16 @@ fn main() {
 }
 
 fn test_synthetic_probe_caller_excluded_from_orphan_check() {
-	g := SolutionGraph{
+	g := model.SolutionGraph{
 		files: {
-			'src/server/runtime_integrations.v': FileGraph{
+			'src/server/runtime_integrations.v': model.FileGraph{
 				path:        'src/server/runtime_integrations.v'
 				module_name: 'server'
 				parse_ok:    true
 				nodes:       [
-					GraphNode{
+					model.GraphNode{
 						id:          'method:server.Handler.handle_runtime_cognition'
-						kind:        node_kind_method
+						kind:        model.node_kind_method
 						name:        'handle_runtime_cognition'
 						receiver:    'Handler'
 						module_name: 'server'
@@ -535,28 +537,28 @@ fn test_synthetic_probe_caller_excluded_from_orphan_check() {
 					},
 				]
 				edges:       [
-					GraphEdge{
+					model.GraphEdge{
 						from:       'method:server.Handler.handle_runtime_cognition'
 						to:         'method:cognition.JsonSchemaPda.forced_bytes'
-						kind:       edge_kind_calls
-						confidence: conf_extracted
+						kind:       model.edge_kind_calls
+						confidence: model.conf_extracted
 					},
-					GraphEdge{
+					model.GraphEdge{
 						from:       'method:server.Handler.handle_runtime_cognition'
 						to:         'fn:cognition.probe_only_pub'
-						kind:       edge_kind_calls
-						confidence: conf_extracted
+						kind:       model.edge_kind_calls
+						confidence: model.conf_extracted
 					},
 				]
 			}
-			'src/cognition/pda.v':               FileGraph{
+			'src/cognition/pda.v':               model.FileGraph{
 				path:        'src/cognition/pda.v'
 				module_name: 'cognition'
 				parse_ok:    true
 				nodes:       [
-					GraphNode{
+					model.GraphNode{
 						id:          'method:cognition.JsonSchemaPda.forced_bytes'
-						kind:        node_kind_method
+						kind:        model.node_kind_method
 						name:        'forced_bytes'
 						receiver:    'JsonSchemaPda'
 						module_name: 'cognition'
@@ -564,27 +566,27 @@ fn test_synthetic_probe_caller_excluded_from_orphan_check() {
 						file:        'src/cognition/pda.v'
 						line:        10
 					},
-					GraphNode{
+					model.GraphNode{
 						id:          'fn:cognition.probe_only_pub'
-						kind:        node_kind_fn
+						kind:        model.node_kind_fn
 						name:        'probe_only_pub'
 						module_name: 'cognition'
 						is_pub:      true
 						file:        'src/cognition/pda.v'
 						line:        20
 					},
-					GraphNode{
+					model.GraphNode{
 						id:          'fn:cognition.real_wired_fn'
-						kind:        node_kind_fn
+						kind:        model.node_kind_fn
 						name:        'real_wired_fn'
 						module_name: 'cognition'
 						is_pub:      false
 						file:        'src/cognition/pda.v'
 						line:        30
 					},
-					GraphNode{
+					model.GraphNode{
 						id:          'fn:cognition.decode_step'
-						kind:        node_kind_fn
+						kind:        model.node_kind_fn
 						name:        'decode_step'
 						module_name: 'cognition'
 						is_pub:      true
@@ -593,11 +595,11 @@ fn test_synthetic_probe_caller_excluded_from_orphan_check() {
 					},
 				]
 				edges:       [
-					GraphEdge{
+					model.GraphEdge{
 						from:       'fn:cognition.decode_step'
 						to:         'fn:cognition.real_wired_fn'
-						kind:       edge_kind_calls
-						confidence: conf_extracted
+						kind:       model.edge_kind_calls
+						confidence: model.conf_extracted
 					},
 				]
 			}

@@ -249,35 +249,35 @@ static void test_invalid_args_and_poison(cudaStream_t stream) {
 
     // FP8 strict null w_scale enforcement + other null/bad-dim checks.
     const es_status_t f1 = es_diff_linear_fp8_e4m3_bf16(
-        x.cptr(), wp.cptr(), nullptr, nullptr, out.ptr(), xp.ptr(), xs.ptr(), 16, 32, 16, 0, stream);
+        x.cptr(), wp.cptr(), nullptr, nullptr, out.ptr(), xp.ptr(), xs.ptr(), 16, 32, 16, 0, reinterpret_cast<es_stream_t>(stream));
     const es_status_t f2 = es_diff_linear_fp8_e4m3_bf16(
-        nullptr, wp.cptr(), ws.cptr(), nullptr, out.ptr(), xp.ptr(), xs.ptr(), 16, 32, 16, 0, stream);
+        nullptr, wp.cptr(), ws.cptr(), nullptr, out.ptr(), xp.ptr(), xs.ptr(), 16, 32, 16, 0, reinterpret_cast<es_stream_t>(stream));
     const es_status_t f3 = es_diff_linear_fp8_e4m3_bf16(
-        x.cptr(), wp.cptr(), ws.cptr(), nullptr, out.ptr(), nullptr, xs.ptr(), 16, 32, 16, 0, stream);
+        x.cptr(), wp.cptr(), ws.cptr(), nullptr, out.ptr(), nullptr, xs.ptr(), 16, 32, 16, 0, reinterpret_cast<es_stream_t>(stream));
     const es_status_t f4 = es_diff_linear_fp8_e4m3_bf16(
-        x.cptr(), wp.cptr(), ws.cptr(), nullptr, out.ptr(), xp.ptr(), nullptr, 16, 32, 16, 0, stream);
+        x.cptr(), wp.cptr(), ws.cptr(), nullptr, out.ptr(), xp.ptr(), nullptr, 16, 32, 16, 0, reinterpret_cast<es_stream_t>(stream));
     const es_status_t f5 = es_diff_linear_fp8_e4m3_bf16(
-        x.cptr(), wp.cptr(), ws.cptr(), nullptr, out.ptr(), xp.ptr(), xs.ptr(), 0, 32, 16, 0, stream);
+        x.cptr(), wp.cptr(), ws.cptr(), nullptr, out.ptr(), xp.ptr(), xs.ptr(), 0, 32, 16, 0, reinterpret_cast<es_stream_t>(stream));
 
     // SVDQuant group_size % 32 != 0, k % group_size != 0, missing asymmetric zero-points, missing lr mats.
-    const es_status_t s1 = es_diff_svdquant_pack_w4(x.cptr(), wp.ptr(), ws.ptr(), nullptr, 4, 64, 16, stream);
-    const es_status_t s2 = es_diff_svdquant_pack_w4(x.cptr(), wp.ptr(), ws.ptr(), nullptr, 4, 64, 48, stream);
-    const es_status_t s3 = es_diff_svdquant_pack_w4(x.cptr(), wp.ptr(), ws.ptr(), nullptr, 4, 96, 64, stream);
+    const es_status_t s1 = es_diff_svdquant_pack_w4(x.cptr(), wp.ptr(), ws.ptr(), nullptr, 4, 64, 16, reinterpret_cast<es_stream_t>(stream));
+    const es_status_t s2 = es_diff_svdquant_pack_w4(x.cptr(), wp.ptr(), ws.ptr(), nullptr, 4, 64, 48, reinterpret_cast<es_stream_t>(stream));
+    const es_status_t s3 = es_diff_svdquant_pack_w4(x.cptr(), wp.ptr(), ws.ptr(), nullptr, 4, 96, 64, reinterpret_cast<es_stream_t>(stream));
     const es_status_t s4 = es_diff_svdquant_w4a4_bf16(
         x.cptr(), wp.cptr(), ws.cptr(), nullptr, nullptr, nullptr, nullptr, out.ptr(),
-        xp.ptr(), xs.ptr(), xz.ptr(), nullptr, 8, 8, 64, 32, 0, 0, stream);
+        xp.ptr(), xs.ptr(), xz.ptr(), nullptr, 8, 8, 64, 32, 0, 0, reinterpret_cast<es_stream_t>(stream));
     const es_status_t s5 = es_diff_svdquant_w4a4_bf16(
         x.cptr(), wp.cptr(), ws.cptr(), wz.cptr(), nullptr, nullptr, nullptr, out.ptr(),
-        xp.ptr(), xs.ptr(), nullptr, nullptr, 8, 8, 64, 32, 0, 0, stream);
+        xp.ptr(), xs.ptr(), nullptr, nullptr, 8, 8, 64, 32, 0, 0, reinterpret_cast<es_stream_t>(stream));
     const es_status_t s6 = es_diff_svdquant_w4a4_bf16(
         x.cptr(), wp.cptr(), ws.cptr(), nullptr, nullptr, l2.cptr(), nullptr, out.ptr(),
-        xp.ptr(), xs.ptr(), nullptr, nullptr, 8, 8, 64, 32, 4, 1, stream);
+        xp.ptr(), xs.ptr(), nullptr, nullptr, 8, 8, 64, 32, 4, 1, reinterpret_cast<es_stream_t>(stream));
     const es_status_t s7 = es_diff_svdquant_w4a4_bf16(
         x.cptr(), wp.cptr(), ws.cptr(), nullptr, l1.cptr(), nullptr, nullptr, out.ptr(),
-        xp.ptr(), xs.ptr(), nullptr, nullptr, 8, 8, 64, 32, 4, 1, stream);
+        xp.ptr(), xs.ptr(), nullptr, nullptr, 8, 8, 64, 32, 4, 1, reinterpret_cast<es_stream_t>(stream));
     const es_status_t s8 = es_diff_svdquant_w4a4_bf16(
         x.cptr(), wp.cptr(), ws.cptr(), nullptr, nullptr, nullptr, nullptr, out.ptr(),
-        nullptr, xs.ptr(), nullptr, lr.ptr(), 8, 8, 64, 32, 0, 1, stream);
+        nullptr, xs.ptr(), nullptr, lr.ptr(), 8, 8, 64, 32, 0, 1, reinterpret_cast<es_stream_t>(stream));
 
     const bool ok =
         f1 == ES_ERR_INVALID_ARG && f2 == ES_ERR_INVALID_ARG && f3 == ES_ERR_INVALID_ARG &&
@@ -313,7 +313,7 @@ static void test_nan_propagation(cudaStream_t stream) {
     // SVDQuant NaN propagation.
     ES_CHECK(es_diff_svdquant_w4a4_bf16(
         dx.cptr(), dwp.cptr(), dws.cptr(), nullptr, nullptr, nullptr, nullptr, dout.ptr(),
-        dxp.ptr(), dxs.ptr(), nullptr, nullptr, m, n, k, gs, 0, 1, stream));
+        dxp.ptr(), dxs.ptr(), nullptr, nullptr, m, n, k, gs, 0, 1, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     auto hxs = dxs.download();
     auto ho_sq = dout.download();
@@ -325,7 +325,7 @@ static void test_nan_propagation(cudaStream_t stream) {
     // FP8 E4M3 NaN propagation.
     ES_CHECK(es_diff_linear_fp8_e4m3_bf16(
         dx.cptr(), dw8.cptr(), dw8s.cptr(), nullptr, dout.ptr(), dx8.ptr(), dx8s.ptr(),
-        m, k, n, 0, stream));
+        m, k, n, 0, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     auto hx8s = dx8s.download();
     auto ho_f8 = dout.download();
@@ -356,7 +356,7 @@ static void test_sota_edge_cases(cudaStream_t stream) {
     GuardedBuf<uint8_t> dwp(n * (k / 2));
     GuardedBuf<float> dws(n * ng), dwz(n * ng);
     dw.upload(hw);
-    ES_CHECK(es_diff_svdquant_pack_w4(dw.cptr(), dwp.ptr(), dws.ptr(), dwz.ptr(), n, k, gs, stream));
+    ES_CHECK(es_diff_svdquant_pack_w4(dw.cptr(), dwp.ptr(), dws.ptr(), dwz.ptr(), n, k, gs, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const auto hp = dwp.download();
     const auto hs = dws.download();
@@ -383,7 +383,7 @@ static void test_sota_edge_cases(cudaStream_t stream) {
     std::vector<float> hws8(fn, 1.0f);
     dw8.upload(hw8); dws8.upload(hws8);
     ES_CHECK(es_diff_linear_fp8_e4m3_bf16(dfx.cptr(), dw8.cptr(), dws8.cptr(), nullptr, dfo.ptr(),
-                                           dx8.ptr(), dxs8.ptr(), fm, fk, fn, 0, stream));
+                                           dx8.ptr(), dxs8.ptr(), fm, fk, fn, 0, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const auto hxs8 = dxs8.download();
     const auto hx8 = dx8.download();
@@ -395,23 +395,23 @@ static void test_sota_edge_cases(cudaStream_t stream) {
     dfo.poison_and_verify(0x63u);
     const es_status_t gy_sq = es_diff_svdquant_w4a4_bf16(
         dfx.cptr(), dwp.cptr(), dws.cptr(), nullptr, nullptr, nullptr, nullptr, dfo.ptr(),
-        dx8.ptr(), dxs8.ptr(), nullptr, nullptr, 65536 * 64, fn, fk, 32, 0, 1, stream);
+        dx8.ptr(), dxs8.ptr(), nullptr, nullptr, 65536 * 64, fn, fk, 32, 0, 1, reinterpret_cast<es_stream_t>(stream));
     const es_status_t gy_sq_lr_null = es_diff_svdquant_w4a4_bf16(
         dfx.cptr(), dwp.cptr(), dws.cptr(), nullptr, dfx.cptr(), dfx.cptr(), nullptr, dfo.ptr(),
-        dx8.ptr(), dxs8.ptr(), nullptr, nullptr, 65536 * 16, fn, fk, 32, 16, 1, stream);
+        dx8.ptr(), dxs8.ptr(), nullptr, nullptr, 65536 * 16, fn, fk, 32, 16, 1, reinterpret_cast<es_stream_t>(stream));
     const es_status_t gy_sq_lr_tmp = es_diff_svdquant_w4a4_bf16(
         dfx.cptr(), dwp.cptr(), dws.cptr(), nullptr, dfx.cptr(), dfx.cptr(), nullptr, dfo.ptr(),
-        dx8.ptr(), dxs8.ptr(), nullptr, dws.ptr(), 65536 * 16, fn, fk, 32, 16, 1, stream);
+        dx8.ptr(), dxs8.ptr(), nullptr, dws.ptr(), 65536 * 16, fn, fk, 32, 16, 1, reinterpret_cast<es_stream_t>(stream));
     const es_status_t gx_q_pack = es_diff_svdquant_pack_w4(
-        dfx.cptr(), dx8.ptr(), dxs8.ptr(), nullptr, 1000000, 2000000, 32, stream);
+        dfx.cptr(), dx8.ptr(), dxs8.ptr(), nullptr, 1000000, 2000000, 32, reinterpret_cast<es_stream_t>(stream));
     const es_status_t gx_q_act = es_diff_svdquant_quant_act_w4(
-        dfx.cptr(), dx8.ptr(), dxs8.ptr(), nullptr, 1000000, 2000000, 32, stream);
+        dfx.cptr(), dx8.ptr(), dxs8.ptr(), nullptr, 1000000, 2000000, 32, reinterpret_cast<es_stream_t>(stream));
     const es_status_t gx_w4_q = es_diff_svdquant_w4a4_bf16(
         dfx.cptr(), dwp.cptr(), dws.cptr(), nullptr, nullptr, nullptr, nullptr, dfo.ptr(),
-        dx8.ptr(), dxs8.ptr(), nullptr, nullptr, 1000000, fn, 2000000, 32, 0, 1, stream);
+        dx8.ptr(), dxs8.ptr(), nullptr, nullptr, 1000000, fn, 2000000, 32, 0, 1, reinterpret_cast<es_stream_t>(stream));
     const es_status_t gy_f8 = es_diff_linear_fp8_e4m3_bf16(
         dfx.cptr(), dw8.cptr(), dws8.cptr(), nullptr, dfo.ptr(),
-        dx8.ptr(), dxs8.ptr(), 65536 * 64, fk, fn, 0, stream);
+        dx8.ptr(), dxs8.ptr(), 65536 * 64, fk, fn, 0, reinterpret_cast<es_stream_t>(stream));
     const bool gy_ok =
         (gy_sq == ES_ERR_INVALID_ARG) &&
         (gy_sq_lr_null == ES_ERR_INVALID_ARG) &&
@@ -463,7 +463,7 @@ static void test_svdquant_pack_and_quant(cudaStream_t stream) {
             dwz.poison_and_verify(0x3Cu);
 
             ES_CHECK(es_diff_svdquant_pack_w4(
-                dw.cptr(), dwp.ptr(), dws.ptr(), asym ? dwz.ptr() : nullptr, n, k, gs, stream));
+                dw.cptr(), dwp.ptr(), dws.ptr(), asym ? dwz.ptr() : nullptr, n, k, gs, reinterpret_cast<es_stream_t>(stream)));
             CUDA_CHECK(cudaStreamSynchronize(stream));
 
             auto hp = dwp.download();
@@ -535,7 +535,7 @@ static void run_svdquant_case(
     dout.poison_and_verify(0x77u);
 
     ES_CHECK(es_diff_svdquant_pack_w4(
-        dw.cptr(), dwp.ptr(), dws.ptr(), asym ? dwz.ptr() : nullptr, n, k, gs, stream));
+        dw.cptr(), dwp.ptr(), dws.ptr(), asym ? dwz.ptr() : nullptr, n, k, gs, reinterpret_cast<es_stream_t>(stream)));
     ES_CHECK(es_diff_svdquant_w4a4_bf16(
         dx.cptr(),
         dwp.cptr(),
@@ -549,7 +549,7 @@ static void run_svdquant_case(
         dxs.ptr(),
         asym ? dxz.ptr() : nullptr,
         (rank > 0 && use_tmp_lr) ? dlr.ptr() : nullptr,
-        m, n, k, gs, rank, asym ? 0 : 1, stream));
+        m, n, k, gs, rank, asym ? 0 : 1, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
     auto ho = dout.download();
@@ -622,7 +622,7 @@ static void run_svdquant_case(
                 with_bias ? db.cptr() : nullptr, dout.ptr(),
                 dxp.ptr(), dxs.ptr(), asym ? dxz.ptr() : nullptr,
                 (rank > 0 && use_tmp_lr) ? dlr.ptr() : nullptr,
-                m, n, k, gs, rank, asym ? 0 : 1, stream));
+                m, n, k, gs, rank, asym ? 0 : 1, reinterpret_cast<es_stream_t>(stream)));
         });
         report_roofline(name, ok, e, 1e30, 0.008, rm, "dp4a-w4a4");
     } else {
@@ -700,7 +700,7 @@ static void test_fp8_e4m3_linear(bool quick, int warmup, int iters, cudaStream_t
 
         ES_CHECK(es_diff_linear_fp8_e4m3_bf16(
             dx.cptr(), dw8.cptr(), dws.cptr(), cs.bias ? db.cptr() : nullptr,
-            dout_nat.ptr(), dx8.ptr(), dxs.ptr(), cs.m, cs.k, cs.n, 0, stream));
+            dout_nat.ptr(), dx8.ptr(), dxs.ptr(), cs.m, cs.k, cs.n, 0, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         auto hx8 = dx8.download();
         auto hxs = dxs.download();
@@ -708,7 +708,7 @@ static void test_fp8_e4m3_linear(bool quick, int warmup, int iters, cudaStream_t
 
         ES_CHECK(es_diff_linear_fp8_e4m3_bf16(
             dx.cptr(), dw8.cptr(), dws.cptr(), cs.bias ? db.cptr() : nullptr,
-            dout_s87.ptr(), dx8.ptr(), dxs.ptr(), cs.m, cs.k, cs.n, 1, stream));
+            dout_s87.ptr(), dx8.ptr(), dxs.ptr(), cs.m, cs.k, cs.n, 1, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         auto h_s87 = dout_s87.download();
 
@@ -758,12 +758,12 @@ static void test_fp8_e4m3_linear(bool quick, int warmup, int iters, cudaStream_t
             const RooflineMetrics rm_nat = measure_stream(stream, warmup, iters, bytes, [&]() {
                 ES_CHECK(es_diff_linear_fp8_e4m3_bf16(
                     dx.cptr(), dw8.cptr(), dws.cptr(), cs.bias ? db.cptr() : nullptr,
-                    dout_nat.ptr(), dx8.ptr(), dxs.ptr(), cs.m, cs.k, cs.n, 0, stream));
+                    dout_nat.ptr(), dx8.ptr(), dxs.ptr(), cs.m, cs.k, cs.n, 0, reinterpret_cast<es_stream_t>(stream)));
             });
             const RooflineMetrics rm_s87 = measure_stream(stream, warmup, iters, bytes, [&]() {
                 ES_CHECK(es_diff_linear_fp8_e4m3_bf16(
                     dx.cptr(), dw8.cptr(), dws.cptr(), cs.bias ? db.cptr() : nullptr,
-                    dout_s87.ptr(), dx8.ptr(), dxs.ptr(), cs.m, cs.k, cs.n, 1, stream));
+                    dout_s87.ptr(), dx8.ptr(), dxs.ptr(), cs.m, cs.k, cs.n, 1, reinterpret_cast<es_stream_t>(stream)));
             });
             report_roofline(name_nat, !e_nat.has_nan_inf && e_nat.rel_l2 <= 0.008 && can_ok,
                             e_nat, 1e30, 0.008, rm_nat, "e4m3-mma");

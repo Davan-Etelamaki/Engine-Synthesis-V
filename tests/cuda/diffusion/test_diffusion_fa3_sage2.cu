@@ -4,6 +4,8 @@
 //   poison + 256B OOB canaries, FP64 CPU reference oracle error bounds, positive + sabotage
 //   controls, explicit force_bf16_path=1 & force_sm87_pv_bf16=1 silicon execution, and --bench TFLOPS.
 
+#include "es_kernels/diffusion.h"
+#include "es_kernels/diffusion_ops.h"
 #include "nc_proof_common.cuh"
 
 #include <cuda_bf16.h>
@@ -246,27 +248,27 @@ static void run_shape_suite(const ShapeCfg& c, cudaStream_t stream, Rng& rng) {
 
     check_one("fa3_bf16", 0.01, [&](void* o) {
         return es_diff_fa3_bf16(o, dq.cptr(), dk.cptr(), dv.cptr(),
-            c.batch, c.q_len, c.kv_len, c.n_qh, c.n_kvh, c.hd, scale, c.is_causal, 0, stream);
+            c.batch, c.q_len, c.kv_len, c.n_qh, c.n_kvh, c.hd, scale, c.is_causal, 0, reinterpret_cast<es_stream_t>(stream));
     });
     check_one("fa3_fp8_no_fwht", 0.05, [&](void* o) {
         return es_diff_fa3_fp8(o, dq.cptr(), dk.cptr(), dv.cptr(),
-            c.batch, c.q_len, c.kv_len, c.n_qh, c.n_kvh, c.hd, scale, c.is_causal, 0, 0, stream);
+            c.batch, c.q_len, c.kv_len, c.n_qh, c.n_kvh, c.hd, scale, c.is_causal, 0, 0, reinterpret_cast<es_stream_t>(stream));
     });
     check_one("fa3_fp8_fwht", 0.05, [&](void* o) {
         return es_diff_fa3_fp8(o, dq.cptr(), dk.cptr(), dv.cptr(),
-            c.batch, c.q_len, c.kv_len, c.n_qh, c.n_kvh, c.hd, scale, c.is_causal, 1, 0, stream);
+            c.batch, c.q_len, c.kv_len, c.n_qh, c.n_kvh, c.hd, scale, c.is_causal, 1, 0, reinterpret_cast<es_stream_t>(stream));
     });
     check_one("fa3_fp8_force_sm87", 0.01, [&](void* o) {
         return es_diff_fa3_fp8(o, dq.cptr(), dk.cptr(), dv.cptr(),
-            c.batch, c.q_len, c.kv_len, c.n_qh, c.n_kvh, c.hd, scale, c.is_causal, 1, 1, stream);
+            c.batch, c.q_len, c.kv_len, c.n_qh, c.n_kvh, c.hd, scale, c.is_causal, 1, 1, reinterpret_cast<es_stream_t>(stream));
     });
     check_one("sage2_fp8_pv", 0.05, [&](void* o) {
         return es_diff_sage_attn2_bf16(o, dq.cptr(), dk.cptr(), dv.cptr(),
-            c.batch, c.q_len, c.kv_len, c.n_qh, c.n_kvh, c.hd, scale, c.is_causal, 0, stream);
+            c.batch, c.q_len, c.kv_len, c.n_qh, c.n_kvh, c.hd, scale, c.is_causal, 0, reinterpret_cast<es_stream_t>(stream));
     });
     check_one("sage2_sm87_bf16_pv", 0.03, [&](void* o) {
         return es_diff_sage_attn2_bf16(o, dq.cptr(), dk.cptr(), dv.cptr(),
-            c.batch, c.q_len, c.kv_len, c.n_qh, c.n_kvh, c.hd, scale, c.is_causal, 1, stream);
+            c.batch, c.q_len, c.kv_len, c.n_qh, c.n_kvh, c.hd, scale, c.is_causal, 1, reinterpret_cast<es_stream_t>(stream));
     });
 }
 
@@ -283,9 +285,9 @@ static void test_semantic_sabotage_and_specials(cudaStream_t stream, Rng& rng) {
     dq.upload(hq);
     dk.upload(hk);
     dv.upload(hv);
-    ES_CHECK(es_diff_fa3_bf16(o_bi.ptr(), dq.cptr(), dk.cptr(), dv.cptr(), b, s, s, n_qh, n_kvh, hd, sc, 0, 0, stream));
-    ES_CHECK(es_diff_fa3_bf16(o_ca.ptr(), dq.cptr(), dk.cptr(), dv.cptr(), b, s, s, n_qh, n_kvh, hd, sc, 1, 0, stream));
-    ES_CHECK(es_diff_fa3_bf16(o_ws.ptr(), dq.cptr(), dk.cptr(), dv.cptr(), b, s, s, n_qh, n_kvh, hd, sc * 4.0f, 0, 0, stream));
+    ES_CHECK(es_diff_fa3_bf16(o_bi.ptr(), dq.cptr(), dk.cptr(), dv.cptr(), b, s, s, n_qh, n_kvh, hd, sc, 0, 0, reinterpret_cast<es_stream_t>(stream)));
+    ES_CHECK(es_diff_fa3_bf16(o_ca.ptr(), dq.cptr(), dk.cptr(), dv.cptr(), b, s, s, n_qh, n_kvh, hd, sc, 1, 0, reinterpret_cast<es_stream_t>(stream)));
+    ES_CHECK(es_diff_fa3_bf16(o_ws.ptr(), dq.cptr(), dk.cptr(), dv.cptr(), b, s, s, n_qh, n_kvh, hd, sc * 4.0f, 0, 0, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const Err d_cb = cmp_bf16_diff(o_bi.download(), o_ca.download());
     const Err d_ws = cmp_bf16_diff(o_bi.download(), o_ws.download());
@@ -304,7 +306,7 @@ static void test_semantic_sabotage_and_specials(cudaStream_t stream, Rng& rng) {
     GuardedBuf<__nv_bfloat16> dvb(kvn);
     dvb.upload(hv_bias);
     o_ca.poison_and_verify(0x3Cu);
-    ES_CHECK(es_diff_sage_attn2_bf16(o_ca.ptr(), dq.cptr(), dk.cptr(), dvb.cptr(), b, s, s, n_qh, n_kvh, hd, sc, 1, 0, stream));
+    ES_CHECK(es_diff_sage_attn2_bf16(o_ca.ptr(), dq.cptr(), dk.cptr(), dvb.cptr(), b, s, s, n_qh, n_kvh, hd, sc, 1, 0, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const Err e_vb = cmp_bf16_f64(o_ca.download(), ref_bias, rows, b, s, n_qh, hd);
     report("sage2_v_mean_bias_restoration_causal", !e_vb.has_nan_inf && e_vb.max_abs <= 2.0 && e_vb.rel_l2 < 0.03, e_vb, 2.0, 0.03);
@@ -319,7 +321,7 @@ static void test_semantic_sabotage_and_specials(cudaStream_t stream, Rng& rng) {
     cpu_sdpa_f64(hq_out, hk_out, hv, ref_out, rows, b, s, s, n_qh, n_kvh, hd, sc, 0);
     GuardedBuf<__nv_bfloat16> dqo(qn), dko(kvn);
     dqo.upload(hq_out); dko.upload(hk_out);
-    ES_CHECK(es_diff_fa3_fp8(o_bi.ptr(), dqo.cptr(), dko.cptr(), dv.cptr(), b, s, s, n_qh, n_kvh, hd, sc, 0, 1, 0, stream));
+    ES_CHECK(es_diff_fa3_fp8(o_bi.ptr(), dqo.cptr(), dko.cptr(), dv.cptr(), b, s, s, n_qh, n_kvh, hd, sc, 0, 1, 0, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const Err e_fw = cmp_bf16_f64(o_bi.download(), ref_out, rows, b, s, n_qh, hd);
     report("fa3_fp8_hadamard_outlier_resilience", !e_fw.has_nan_inf && e_fw.max_abs <= 1.0 && e_fw.rel_l2 < 0.05, e_fw, 1.0, 0.05);
@@ -335,7 +337,7 @@ static void test_semantic_sabotage_and_specials(cudaStream_t stream, Rng& rng) {
     dv_u.upload(tv);
     std::vector<double> ref_u;
     cpu_sdpa_f64(hq, hk, hv, ref_u, rows, b, s, s, n_qh, n_kvh, hd, sc, 0);
-    ES_CHECK(es_diff_fa3_bf16(do_u.ptr() + 1, dq_u.cptr() + 1, dk_u.cptr() + 1, dv_u.cptr() + 1, b, s, s, n_qh, n_kvh, hd, sc, 0, 0, stream));
+    ES_CHECK(es_diff_fa3_bf16(do_u.ptr() + 1, dq_u.cptr() + 1, dk_u.cptr() + 1, dv_u.cptr() + 1, b, s, s, n_qh, n_kvh, hd, sc, 0, 0, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const auto g_raw = do_u.download();
     std::vector<__nv_bfloat16> g_u(g_raw.begin() + 1, g_raw.end());
@@ -386,10 +388,10 @@ static void test_semantic_sabotage_and_specials(cudaStream_t stream, Rng& rng) {
                 report(lbl, ei.max_abs == 0.0 && do1.verify_canaries(lbl), ei, 0.0, 0.0, "expect_exact_0.0");
             };
             check_iso("sage2_fp8pv", [&](void* o, const void* k, const void* v) {
-                return es_diff_sage_attn2_bf16(o, dcq.cptr(), k, v, 1, cs, cs, n_qh, n_kvh, chd, csc, 1, 0, stream);
+                return es_diff_sage_attn2_bf16(o, dcq.cptr(), k, v, 1, cs, cs, n_qh, n_kvh, chd, csc, 1, 0, reinterpret_cast<es_stream_t>(stream));
             });
             check_iso("sage2_bf16pv", [&](void* o, const void* k, const void* v) {
-                return es_diff_sage_attn2_bf16(o, dcq.cptr(), k, v, 1, cs, cs, n_qh, n_kvh, chd, csc, 1, 1, stream);
+                return es_diff_sage_attn2_bf16(o, dcq.cptr(), k, v, 1, cs, cs, n_qh, n_kvh, chd, csc, 1, 1, reinterpret_cast<es_stream_t>(stream));
             });
         }
     }
@@ -425,16 +427,16 @@ static void test_semantic_sabotage_and_specials(cudaStream_t stream, Rng& rng) {
                    "expect_nonfin_prop_and_clean_fin");
         };
         check_prop("nan_inf_propagate_fa3_fp8_nofwht", [&](void* o, const void* q, const void* k, const void* v) {
-            return es_diff_fa3_fp8(o, q, k, v, b, s, s, n_qh, n_kvh, hd, sc, 0, 0, 0, stream);
+            return es_diff_fa3_fp8(o, q, k, v, b, s, s, n_qh, n_kvh, hd, sc, 0, 0, 0, reinterpret_cast<es_stream_t>(stream));
         });
         check_prop("nan_inf_propagate_fa3_fp8_fwht", [&](void* o, const void* q, const void* k, const void* v) {
-            return es_diff_fa3_fp8(o, q, k, v, b, s, s, n_qh, n_kvh, hd, sc, 0, 1, 0, stream);
+            return es_diff_fa3_fp8(o, q, k, v, b, s, s, n_qh, n_kvh, hd, sc, 0, 1, 0, reinterpret_cast<es_stream_t>(stream));
         });
         check_prop("nan_inf_propagate_sage2_fp8pv", [&](void* o, const void* q, const void* k, const void* v) {
-            return es_diff_sage_attn2_bf16(o, q, k, v, b, s, s, n_qh, n_kvh, hd, sc, 0, 0, stream);
+            return es_diff_sage_attn2_bf16(o, q, k, v, b, s, s, n_qh, n_kvh, hd, sc, 0, 0, reinterpret_cast<es_stream_t>(stream));
         });
         check_prop("nan_inf_propagate_sage2_bf16pv", [&](void* o, const void* q, const void* k, const void* v) {
-            return es_diff_sage_attn2_bf16(o, q, k, v, b, s, s, n_qh, n_kvh, hd, sc, 0, 1, stream);
+            return es_diff_sage_attn2_bf16(o, q, k, v, b, s, s, n_qh, n_kvh, hd, sc, 0, 1, reinterpret_cast<es_stream_t>(stream));
         });
 
         auto check_fin = [&](const char* lbl, auto&& fn) {
@@ -454,10 +456,10 @@ static void test_semantic_sabotage_and_specials(cudaStream_t stream, Rng& rng) {
         dnk.upload(sk);
         dnv.upload(sv);
         check_fin("subnormal_amax_fa3_fp8", [&](void* o) {
-            return es_diff_fa3_fp8(o, dnq.cptr(), dnk.cptr(), dnv.cptr(), b, s, s, n_qh, n_kvh, hd, sc, 0, 0, 0, stream);
+            return es_diff_fa3_fp8(o, dnq.cptr(), dnk.cptr(), dnv.cptr(), b, s, s, n_qh, n_kvh, hd, sc, 0, 0, 0, reinterpret_cast<es_stream_t>(stream));
         });
         check_fin("subnormal_amax_sage2_fp8pv", [&](void* o) {
-            return es_diff_sage_attn2_bf16(o, dnq.cptr(), dnk.cptr(), dnv.cptr(), b, s, s, n_qh, n_kvh, hd, sc, 0, 0, stream);
+            return es_diff_sage_attn2_bf16(o, dnq.cptr(), dnk.cptr(), dnv.cptr(), b, s, s, n_qh, n_kvh, hd, sc, 0, 0, reinterpret_cast<es_stream_t>(stream));
         });
     }
 }
@@ -496,11 +498,11 @@ static void run_bench(cudaStream_t stream, Rng& rng) {
                 std::printf("[BENCH] %-24s hd=%3d s=%4d causal=%d  %.4f ms  %.2f TFLOPS\n",
                             name, hd, s, is_causal, ms_it, tflops);
             };
-            bench_one("fa3_bf16", [&]() { return es_diff_fa3_bf16(dout.ptr(), dq.cptr(), dk.cptr(), dv.cptr(), b, s, s, n_qh, n_kvh, hd, sc, is_causal, 0, stream); });
-            bench_one("fa3_fp8_no_fwht", [&]() { return es_diff_fa3_fp8(dout.ptr(), dq.cptr(), dk.cptr(), dv.cptr(), b, s, s, n_qh, n_kvh, hd, sc, is_causal, 0, 0, stream); });
-            bench_one("fa3_fp8_fwht", [&]() { return es_diff_fa3_fp8(dout.ptr(), dq.cptr(), dk.cptr(), dv.cptr(), b, s, s, n_qh, n_kvh, hd, sc, is_causal, 1, 0, stream); });
-            bench_one("sage2_fp8_pv", [&]() { return es_diff_sage_attn2_bf16(dout.ptr(), dq.cptr(), dk.cptr(), dv.cptr(), b, s, s, n_qh, n_kvh, hd, sc, is_causal, 0, stream); });
-            bench_one("sage2_sm87_bf16_pv", [&]() { return es_diff_sage_attn2_bf16(dout.ptr(), dq.cptr(), dk.cptr(), dv.cptr(), b, s, s, n_qh, n_kvh, hd, sc, is_causal, 1, stream); });
+            bench_one("fa3_bf16", [&]() { return es_diff_fa3_bf16(dout.ptr(), dq.cptr(), dk.cptr(), dv.cptr(), b, s, s, n_qh, n_kvh, hd, sc, is_causal, 0, reinterpret_cast<es_stream_t>(stream)); });
+            bench_one("fa3_fp8_no_fwht", [&]() { return es_diff_fa3_fp8(dout.ptr(), dq.cptr(), dk.cptr(), dv.cptr(), b, s, s, n_qh, n_kvh, hd, sc, is_causal, 0, 0, reinterpret_cast<es_stream_t>(stream)); });
+            bench_one("fa3_fp8_fwht", [&]() { return es_diff_fa3_fp8(dout.ptr(), dq.cptr(), dk.cptr(), dv.cptr(), b, s, s, n_qh, n_kvh, hd, sc, is_causal, 1, 0, reinterpret_cast<es_stream_t>(stream)); });
+            bench_one("sage2_fp8_pv", [&]() { return es_diff_sage_attn2_bf16(dout.ptr(), dq.cptr(), dk.cptr(), dv.cptr(), b, s, s, n_qh, n_kvh, hd, sc, is_causal, 0, reinterpret_cast<es_stream_t>(stream)); });
+            bench_one("sage2_sm87_bf16_pv", [&]() { return es_diff_sage_attn2_bf16(dout.ptr(), dq.cptr(), dk.cptr(), dv.cptr(), b, s, s, n_qh, n_kvh, hd, sc, is_causal, 1, reinterpret_cast<es_stream_t>(stream)); });
         }
     }
 }

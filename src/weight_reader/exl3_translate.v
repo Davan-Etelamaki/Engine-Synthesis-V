@@ -1,7 +1,6 @@
 module weight_reader
 
 import encoding.binary
-import loader
 import math
 
 // Pure-V EXL3 -> Plain Safetensors Format Translator.
@@ -268,7 +267,7 @@ pub fn translate_exl3_to_safetensors(in_path string, out_path string) ! {
 	println('TRANSLATE_EXL3 in=${in_path} out=${out_path} exl3_translated=${n_exl3} plain_copied=${n_plain}')
 }
 
-fn tensor_spec_to_q4bin_input(name string, spec TensorSpec) loader.Q4BinTensorInput {
+fn tensor_spec_to_q4bin_input(name string, spec TensorSpec) Q4BinTensorInput {
 	mut shape := []i64{cap: spec.shape.len}
 	for d in spec.shape {
 		shape << i64(d)
@@ -280,7 +279,7 @@ fn tensor_spec_to_q4bin_input(name string, spec TensorSpec) loader.Q4BinTensorIn
 			data[i * 2] = u8(bf & 0xff)
 			data[i * 2 + 1] = u8((bf >> 8) & 0xff)
 		}
-		return loader.Q4BinTensorInput{
+		return Q4BinTensorInput{
 			name:  name
 			dtype: 'BF16'
 			shape: shape
@@ -295,7 +294,7 @@ fn tensor_spec_to_q4bin_input(name string, spec TensorSpec) loader.Q4BinTensorIn
 		data[i * 4 + 2] = u8((bits >> 16) & 0xff)
 		data[i * 4 + 3] = u8((bits >> 24) & 0xff)
 	}
-	return loader.Q4BinTensorInput{
+	return Q4BinTensorInput{
 		name:  name
 		dtype: 'F32'
 		shape: shape
@@ -310,11 +309,11 @@ pub fn translate_exl3_to_q4bin(in_path string, out_path string) ! {
 	out_tensors, n_exl3, n_plain := collect_exl3_translated_tensors(in_path)!
 	mut names := out_tensors.keys()
 	names.sort()
-	mut inputs := []loader.Q4BinTensorInput{cap: names.len}
+	mut inputs := []Q4BinTensorInput{cap: names.len}
 	for name in names {
 		inputs << tensor_spec_to_q4bin_input(name, out_tensors[name])
 	}
-	manifest := loader.write_q4bin_image(out_path, inputs)!
+	manifest := write_q4bin_image(out_path, inputs)!
 	println('TRANSLATE_EXL3_Q4BIN in=${in_path} out=${out_path} exl3_translated=${n_exl3} plain_copied=${n_plain} tensors=${manifest.entry_order.len} fingerprint=${manifest.fingerprint_hex}')
 }
 

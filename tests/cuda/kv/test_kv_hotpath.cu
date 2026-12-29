@@ -20,6 +20,8 @@
 // 7. es_compute_srh_head_scores_f32: grouped Q/K cosine similarity with exact
 //    zero-norm guard (denom <= 1e-6 -> 0.0) matches FP32 reference
 //    (max_abs < 1e-5, rel_l2 < 1e-5).
+#include "es_kernels/kv_attn.h"
+#include "es_kernels/kv_cache.h"
 #include "test_common.cuh"
 #include <cuda_fp8.h>
 #include <algorithm>

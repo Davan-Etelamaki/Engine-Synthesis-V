@@ -1,6 +1,8 @@
 // Scope: GDN v2 core step/verify/commit, suffix replay, unwrite inversion, PDL INT8 dequant, and NaN poison suite.
 // Targets: es_gdn_{step_v2*,suffix_replay_f16,unwrite_*,commit_step_all*}.
 // Invariants: max_abs/rel_l2 vs CPU ref, rollback exactness, NaN poison+canary, sabotage RED arm, and roofline.
+#include "es_kernels/gdn.h"
+#include "es_kernels/gr_mix.h"
 #include "test_common.cuh"
 #include <algorithm>
 #include <cmath>

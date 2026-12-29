@@ -100,7 +100,8 @@ fn test_unused_ignore_positive_and_negative_controls() {
 	struct_fields := { 'LiveCfg.keep_field': true }
 	file_idents := { 'src/demo/big.v': { 'keep_field': true } }
 
-	unused := detect_unused_ignores(entries, inline_refs, active, struct_fields, file_idents)
+	unused := detect_unused_ignores_with_ns(entries, inline_refs, active, struct_fields,
+		file_idents, map[string]int{}, map[string]int{}, false)
 	assert unused.len == 4, 'expected 4 UNUSEDIGNORE hits (fixed monolith, ghost CHECK 11, gone CHECK 12, stale inline), got ${unused.len}: ${unused}'
 	mut reasons := []string{}
 	for u in unused {

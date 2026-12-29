@@ -19,6 +19,7 @@
 //    after an intervening WY chunk prefill (seqlen = 128) on a separate slot.
 // 7. Determinism (10 runs): es_gdn_step_v2_f16state WY prefill produces
 //    bit-identical FP16 output across 10 independent NaN-poisoned launches.
+#include "es_kernels/gdn.h"
 #include "test_common.cuh"
 #include <algorithm>
 #include <cmath>

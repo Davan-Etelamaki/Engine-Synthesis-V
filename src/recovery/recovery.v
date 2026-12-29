@@ -1,18 +1,10 @@
 module recovery
 
-import draft
+import contracts
 import os
 import sync
+import sys
 
-#flag linux -D_GNU_SOURCE
-#include <fcntl.h>
-#include <stdio.h>
-#include <unistd.h>
-
-fn C.openat(dirfd int, pathname &char, flags int, mode u32) int
-fn C.renameat2(olddirfd int, oldpath &char, newdirfd int, newpath &char, flags u32) int
-
-const quarantine_rename_noreplace = u32(1)
 const quarantine_max_suffix = 1024
 
 pub enum FaultAction {
@@ -107,56 +99,57 @@ pub fn quarantine_corrupt_file(path string, backup_dir string) !string {
 	if src_name.len == 0 || src_name == '.' || src_name == '..' {
 		return error('quarantine_corrupt_file: invalid target filename in ${path}')
 	}
-	src_dfd := C.open(&char(src_dir.str), wal_dir_safe_flags, u32(0))
+	dir_flags := wal_dir_safe_flags()
+	src_dfd := sys.open(src_dir, dir_flags)
 	if src_dfd < 0 {
-		return error('quarantine_corrupt_file: open source dir failed ${src_dir} (errno=${C.errno})')
+		return error('quarantine_corrupt_file: open source dir failed ${src_dir} (errno=${sys.last_errno()})')
 	}
 	defer {
-		if C.close(src_dfd) != 0 {
-			eprintln('[recovery] WARN: close failed on source dirfd ${src_dir} (errno=${C.errno})')
+		if sys.close(src_dfd) != 0 {
+			eprintln('[recovery] WARN: close failed on source dirfd ${src_dir} (errno=${sys.last_errno()})')
 		}
 	}
 	// Verify source target exists and is not a symlink using dirfd-relative O_NOFOLLOW.
-	probe_fd := C.openat(src_dfd, &char(src_name.str), C.O_RDONLY | wal_open_safe_flags, u32(0))
+	probe_fd := sys.openat(src_dfd, src_name, sys.o_rdonly | wal_open_safe_flags(), u32(0))
 	if probe_fd < 0 {
-		if C.errno == C.ENOENT {
+		probe_err := sys.last_errno()
+		if probe_err == sys.enoent {
 			return error('missing target to quarantine: ${path}')
 		}
-		if C.errno == C.ELOOP {
+		if probe_err == sys.eloop {
 			return error('quarantine_corrupt_file: refusing symlink target ${path}')
 		}
-		return error('quarantine_corrupt_file: openat probe failed for ${path} (errno=${C.errno})')
+		return error('quarantine_corrupt_file: openat probe failed for ${path} (errno=${probe_err})')
 	}
-	if C.close(probe_fd) != 0 {
-		return error('quarantine_corrupt_file: close failed on probe fd for ${path} (errno=${C.errno})')
+	if sys.close(probe_fd) != 0 {
+		return error('quarantine_corrupt_file: close failed on probe fd for ${path} (errno=${sys.last_errno()})')
 	}
-	dst_dfd := C.open(&char(backup_dir.str), wal_dir_safe_flags, u32(0))
+	dst_dfd := sys.open(backup_dir, dir_flags)
 	if dst_dfd < 0 {
-		return error('quarantine_corrupt_file: open backup dir failed ${backup_dir} (errno=${C.errno})')
+		return error('quarantine_corrupt_file: open backup dir failed ${backup_dir} (errno=${sys.last_errno()})')
 	}
 	defer {
-		if C.close(dst_dfd) != 0 {
-			eprintln('[recovery] WARN: close failed on backup dirfd ${backup_dir} (errno=${C.errno})')
+		if sys.close(dst_dfd) != 0 {
+			eprintln('[recovery] WARN: close failed on backup dirfd ${backup_dir} (errno=${sys.last_errno()})')
 		}
 	}
 	base_name := src_name + '.corrupt'
 	for suffix := 0; suffix < quarantine_max_suffix; suffix++ {
 		dst_name := if suffix == 0 { base_name } else { '${base_name}.${suffix}' }
-		rc := C.renameat2(src_dfd, &char(src_name.str), dst_dfd, &char(dst_name.str),
-			quarantine_rename_noreplace)
+		rc := sys.renameat2(src_dfd, src_name, dst_dfd, dst_name, sys.rename_noreplace)
 		if rc == 0 {
-			if C.fsync(dst_dfd) != 0 {
-				eprintln('[recovery] WARN: fsync failed on backup dir ${backup_dir} (errno=${C.errno})')
+			if sys.fsync(dst_dfd) != 0 {
+				eprintln('[recovery] WARN: fsync failed on backup dir ${backup_dir} (errno=${sys.last_errno()})')
 			}
-			if C.fsync(src_dfd) != 0 {
-				eprintln('[recovery] WARN: fsync failed on source dir ${src_dir} (errno=${C.errno})')
+			if sys.fsync(src_dfd) != 0 {
+				eprintln('[recovery] WARN: fsync failed on source dir ${src_dir} (errno=${sys.last_errno()})')
 			}
 			return os.join_path(backup_dir, dst_name)
 		}
-		if C.errno == C.EEXIST {
+		err_no := sys.last_errno()
+		if err_no == sys.eexist {
 			continue
 		}
-		err_no := C.errno
 		eprintln('[recovery] quarantine_corrupt_file renameat2 failed (${path} -> ${os.join_path(backup_dir, dst_name)}, errno=${err_no})')
 		return error('quarantine_corrupt_file: renameat2 failed for ${path} (errno=${err_no})')
 	}
@@ -502,7 +495,7 @@ pub fn (mut r RecoveryManager) clear_job_fault(job_id int) {
 	}
 }
 
-pub fn (mut r RecoveryManager) quarantine_and_rebuild_mmap(path string, cap int) !(string, draft.MmapStore) {
+pub fn (mut r RecoveryManager) quarantine_and_rebuild_mmap(path string, cap int, rebuild_fn contracts.MmapRebuildFn) !string {
 	backup_dir := r.backup_dir
 	r.mu.@lock()
 	tx_id := r.journal.begin_intent(.quarantine_file, path, path.bytes(), backup_dir.bytes()) or {
@@ -523,8 +516,8 @@ pub fn (mut r RecoveryManager) quarantine_and_rebuild_mmap(path string, cap int)
 			return err
 		}
 	}
-	store := draft.open_mmap_file(path, cap) or {
-		eprintln('[recovery] open_mmap_file failed after quarantine for ${path} (quarantined=${quarantined}): ${err}')
+	rebuild_fn(path, cap) or {
+		eprintln('[recovery] rebuild_fn failed after quarantine for ${path} (quarantined=${quarantined}): ${err}')
 		r.mu.@lock()
 		if tx_id != 0 {
 			r.journal.abort_intent(tx_id, 'reopen_failed') or {
@@ -555,7 +548,7 @@ pub fn (mut r RecoveryManager) quarantine_and_rebuild_mmap(path string, cap int)
 		action: .quarantine_store
 	})
 	r.mu.unlock()
-	return quarantined, store
+	return quarantined
 }
 
 fn (mut r RecoveryManager) compact_intent_journal() !CompactionStats {

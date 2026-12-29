@@ -1,6 +1,9 @@
 // Scope: PDL-scheduled wide GEMV, fused MoE gate-up decode, and SM120 NVFP4 grouped MMA verification.
 // Targets: es_moe_sm120_nvfp4_grouped_mma_f16, es_gemv_exl3_had, es_moe_experts_exl3_mixed.
 // Invariants: max_abs and rel_l2 vs CPU ref with NaN input handling across decode and grouped MMA shapes.
+#include "es_kernels/common.h"
+#include "es_kernels/gemv.h"
+#include "es_kernels/moe.h"
 #include "exl3_ref.cuh"
 #include "test_common.cuh"
 #include <cuda_fp8.h>

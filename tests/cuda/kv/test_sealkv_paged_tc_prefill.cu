@@ -1,6 +1,7 @@
 // Scope: SealKV NVFP4 paged tensor-core GQA prefill verification.
 // Targets: es_nvfp4_paged_prefill_gqa_tc.
 // Invariants: max_abs and rel_l2 within tolerance against FP32 CPU reference.
+#include "es_kernels/kv_attn.h"
 #include "test_common.cuh"
 #include <cuda_fp8.h>
 #include <algorithm>
@@ -31,7 +32,7 @@ extern "C" int es_nvfp4_paged_prefill_gqa_tc(
     float sm_scale,
     const int32_t* topk_indices,
     int32_t topk_k,
-    void* stream);
+    es_stream_t stream);
 
 namespace {
 

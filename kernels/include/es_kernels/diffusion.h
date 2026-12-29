@@ -920,6 +920,6 @@ uint32_t es_diff_live_lt_handle_count(es_stream_t stream);
 }
 #endif
 
-#include "es_kernels/diffusion_ops.h"
+#include "diffusion_ops.h"
 
 #endif /* ES_KERNELS_DIFFUSION_H */

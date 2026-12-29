@@ -102,14 +102,14 @@ int main() {
     CUDA_CHECK(cudaMemcpyAsync(d_v, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(d_o, h_po.data(), h_po.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
     bool ok_fd_inv =
-        (es_kv_flash_decode_6tier_f32(d_q, d_k, d_v, d_o + kCan, kSeq, kHd, 7, sm, stream) == ES_ERR_INVALID_ARG) &&
-        (es_kv_flash_decode_6tier_f32(d_q, d_k, d_v, d_o + kCan, kSeq, kHd, 6, NAN, stream) == ES_ERR_INVALID_ARG) &&
-        (es_kv_flash_decode_6tier_f32(d_q, d_k, d_v, d_o + kCan, kSeq, kHd, 6, INFINITY, stream) == ES_ERR_INVALID_ARG);
+        (es_kv_flash_decode_6tier_f32(d_q, d_k, d_v, d_o + kCan, kSeq, kHd, 7, sm, reinterpret_cast<es_stream_t>(stream)) == ES_ERR_INVALID_ARG) &&
+        (es_kv_flash_decode_6tier_f32(d_q, d_k, d_v, d_o + kCan, kSeq, kHd, 6, NAN, reinterpret_cast<es_stream_t>(stream)) == ES_ERR_INVALID_ARG) &&
+        (es_kv_flash_decode_6tier_f32(d_q, d_k, d_v, d_o + kCan, kSeq, kHd, 6, INFINITY, reinterpret_cast<es_stream_t>(stream)) == ES_ERR_INVALID_ARG);
     cudaEvent_t e0 = nullptr, e1 = nullptr;
     CUDA_CHECK(cudaEventCreate(&e0));
     CUDA_CHECK(cudaEventCreate(&e1));
     CUDA_CHECK(cudaEventRecord(e0, stream));
-    ES_CHECK(es_kv_flash_decode_6tier_f32(d_q, d_k, d_v, d_o + kCan, kSeq, kHd, 6, sm, stream));
+    ES_CHECK(es_kv_flash_decode_6tier_f32(d_q, d_k, d_v, d_o + kCan, kSeq, kHd, 6, sm, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaEventRecord(e1, stream));
     std::vector<float> h_o(kHd + 2 * kCan);
     CUDA_CHECK(cudaMemcpyAsync(h_o.data(), d_o, h_o.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
@@ -184,7 +184,7 @@ int main() {
     CUDA_CHECK(cudaMemcpyAsync(gb0, hb0.data(), kH * sizeof(float), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(gd1, hd1.data(), kH * sizeof(float), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(gb1, hb1.data(), kH * sizeof(float), cudaMemcpyHostToDevice, stream));
-    ES_CHECK(es_gdn_pingpong_b2_f32(gm0, gm1 + kCan, gm2 + kCan, gq0, gk0, gv0, gq1, gk1, gv1, gd0, gb0, gd1, gb1, gy0, gy1, kH, kD, stream));
+    ES_CHECK(es_gdn_pingpong_b2_f32(gm0, gm1 + kCan, gm2 + kCan, gq0, gk0, gv0, gq1, gk1, gv1, gd0, gb0, gd1, gb1, gy0, gy1, kH, kD, reinterpret_cast<es_stream_t>(stream)));
     std::vector<float> om2(kSN + 2 * kCan), oy1(kVN);
     CUDA_CHECK(cudaMemcpyAsync(om2.data(), gm2, om2.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaMemcpyAsync(oy1.data(), gy1, oy1.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
@@ -212,7 +212,7 @@ int main() {
     std::vector<float> hb0_sab = hb0;
     hb0_sab[0] = -hb0_sab[0];
     CUDA_CHECK(cudaMemcpyAsync(gb0, hb0_sab.data(), kH * sizeof(float), cudaMemcpyHostToDevice, stream));
-    ES_CHECK(es_gdn_pingpong_b2_f32(gm0, gm1 + kCan, gm2 + kCan, gq0, gk0, gv0, gq1, gk1, gv1, gd0, gb0, gd1, gb1, gy0, gy1, kH, kD, stream));
+    ES_CHECK(es_gdn_pingpong_b2_f32(gm0, gm1 + kCan, gm2 + kCan, gq0, gk0, gv0, gq1, gk1, gv1, gd0, gb0, gd1, gb1, gy0, gy1, kH, kD, reinterpret_cast<es_stream_t>(stream)));
     std::vector<float> om2_sab(kSN + 2 * kCan);
     CUDA_CHECK(cudaMemcpyAsync(om2_sab.data(), gm2, om2_sab.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -243,7 +243,7 @@ int main() {
     CUDA_CHECK(cudaMalloc(&dpair, 2 * sizeof(int32_t)));
     CUDA_CHECK(cudaMemcpyAsync(dl0, hl0.data(), kV * sizeof(float), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(dl1, hl1.data(), kV * sizeof(float), cudaMemcpyHostToDevice, stream));
-    ES_CHECK(es_common_dual_argmax_f32(dl0, dl1, kV, dpair, stream));
+    ES_CHECK(es_common_dual_argmax_f32(dl0, dl1, kV, dpair, reinterpret_cast<es_stream_t>(stream)));
     int32_t hpair[2] = {-1, -1};
     CUDA_CHECK(cudaMemcpyAsync(hpair, dpair, sizeof(hpair), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));

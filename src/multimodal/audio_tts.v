@@ -4,6 +4,7 @@ import json2
 import math
 import os
 import sync
+import sys
 import time
 
 // ============================================================================
@@ -54,9 +55,6 @@ const audio_config_max_bytes = 1024 * 1024
 const audio_native_output_cap = 64 * 1024
 const audio_native_cleanup_wait_ms = 2000
 const audio_native_max_timeout_ms = i64(30000)
-
-fn C.open(pathname &char, flags int, mode u32) int
-fn C.close(fd int) int
 
 pub enum TtsBackendKind {
 	unloaded
@@ -117,9 +115,11 @@ pub:
 
 struct AudioBackendRegistry {
 mut:
-	mu  sync.Mutex
-	tts TtsBackend
-	asr AsrBackend
+	mu      sync.Mutex
+	tts     TtsBackend
+	asr     AsrBackend
+	tts_cfg TtsBackendConfig
+	asr_cfg AsrBackendConfig
 }
 
 const audio_backend_registry = &AudioBackendRegistry{}
@@ -144,8 +144,8 @@ mut:
 
 fn kill_native_process_group(pid int) {
 	if pid > 0 {
-		if C.kill(-pid, 9) != 0 {
-			C.kill(pid, 9)
+		if sys.kill_pid(-pid, sys.sigkill) != 0 {
+			sys.kill_pid(pid, sys.sigkill)
 		}
 	}
 }
@@ -168,14 +168,10 @@ fn drain_native_output(mut p os.Process, mut out []u8, overflow_in bool) bool {
 fn poll_native_wait(fd int, wait_ms int) {
 	w := if wait_ms < 1 { 1 } else { wait_ms }
 	if fd >= 0 {
-		mut pfd := C.pollfd{
-			fd:     i32(fd)
-			events: i16(C.POLLIN)
-		}
-		_ = C.poll(&pfd, 1, w)
+		_, _ = sys.poll_single(fd, sys.pollin, w)
 		return
 	}
-	_ = C.poll(unsafe { nil }, 0, w)
+	_ = sys.poll_sleep_ms(w)
 }
 
 fn run_native_cmd(exe string, args []string, timeout_ms i64) !NativeCmdResult {
@@ -384,12 +380,12 @@ fn read_audio_shared_config_bounded(path string, max_bytes u64) ![]u8 {
 }
 
 fn read_audio_file_bounded_ex(path string, max_bytes u64, allow_empty bool, allow_shared_readonly bool) ![]u8 {
-	fd := unsafe { C.open(&char(path.str), C.O_RDONLY | C.O_NOFOLLOW | C.O_NONBLOCK | C.O_CLOEXEC, 0) }
+	fd := sys.open(path, sys.o_rdonly | sys.o_nofollow | sys.o_nonblock | sys.o_cloexec)
 	if fd < 0 {
 		return error('audio artifact unavailable')
 	}
 	defer {
-		unsafe { C.close(fd) }
+		sys.close(fd)
 	}
 	fst := os.stat('/proc/self/fd/${fd}') or { return error('failed to verify audio artifact') }
 	lst := os.lstat(path) or { return error('audio artifact missing') }
@@ -556,48 +552,132 @@ fn clear_asr_backend() {
 	reg.mu.unlock()
 }
 
-pub fn configure_tts_backend_from_env() !bool {
-	mut requested := os.getenv('ESV_TTS_BACKEND').trim_space()
+pub fn tts_backend_config_from_vars(backend string, model_dir string, espeak_bin string, runtime_bin string, data_dir string, voice string, ffmpeg_bin string) !TtsBackendConfig {
+	mut requested := backend.trim_space()
+	md := model_dir.trim_space()
+	eb := espeak_bin.trim_space()
 	if requested.len == 0 {
-		if os.getenv('ESV_TTS_MODEL_DIR').trim_space().len > 0 {
+		if md.len > 0 {
 			requested = 'lfm3-omni'
-		} else if os.getenv('ESV_TTS_ESPEAK_BIN').trim_space().len > 0 {
+		} else if eb.len > 0 {
 			requested = 'espeak-ng'
 		}
 	}
 	kind := tts_kind_from_name(requested)!
 	if kind == .unloaded {
-		clear_tts_backend()
-		return false
+		return TtsBackendConfig{}
 	}
-	mut default_voice := os.getenv('ESV_TTS_VOICE').trim_space()
+	mut default_voice := voice.trim_space()
 	if default_voice.len == 0 {
 		default_voice = if kind == .espeak_ng { 'en-us' } else { 'lfm3' }
 	}
-	cfg := TtsBackendConfig{
+	return TtsBackendConfig{
 		kind:          kind
-		model_dir:     if kind == .lfm3_omni {
-			os.getenv('ESV_TTS_MODEL_DIR').trim_space()
-		} else {
-			''
-		}
-		executable:    if kind == .espeak_ng {
-			os.getenv('ESV_TTS_ESPEAK_BIN').trim_space()
-		} else {
-			os.getenv('ESV_TTS_RUNTIME').trim_space()
-		}
-		data_dir:      if kind == .espeak_ng {
-			os.getenv('ESV_TTS_DATA_DIR').trim_space()
-		} else {
-			''
-		}
+		model_dir:     if kind == .lfm3_omni { md } else { '' }
+		executable:    if kind == .espeak_ng { eb } else { runtime_bin.trim_space() }
+		data_dir:      if kind == .espeak_ng { data_dir.trim_space() } else { '' }
 		default_voice: default_voice
-		ffmpeg_exe:    os.getenv('ESV_TTS_FFMPEG_BIN').trim_space()
+		ffmpeg_exe:    ffmpeg_bin.trim_space()
+	}
+}
+
+pub fn asr_backend_config_from_vars(backend string, model_path string, bin string, language string, raw_threads string, ffmpeg_bin string) !AsrBackendConfig {
+	mut requested := backend.trim_space()
+	mp := model_path.trim_space()
+	if requested.len == 0 && mp.len > 0 {
+		requested = 'whisper-cpp'
+	}
+	kind := asr_kind_from_name(requested)!
+	if kind == .unloaded {
+		return AsrBackendConfig{}
+	}
+	mut threads := 4
+	rt := raw_threads.trim_space()
+	if rt.len > 0 {
+		threads = rt.int()
+	}
+	return AsrBackendConfig{
+		kind:             kind
+		executable:       bin.trim_space()
+		model_path:       mp
+		default_language: language.trim_space()
+		threads:          threads
+		ffmpeg_exe:       ffmpeg_bin.trim_space()
+	}
+}
+
+pub fn set_tts_backend_config(cfg TtsBackendConfig) {
+	mut reg := audio_backend_registry_ref()
+	reg.mu.@lock()
+	reg.tts_cfg = cfg
+	reg.mu.unlock()
+}
+
+pub fn current_tts_backend_config() TtsBackendConfig {
+	reg := audio_backend_registry_ref()
+	reg.mu.@lock()
+	cfg := reg.tts_cfg
+	reg.mu.unlock()
+	return cfg
+}
+
+pub fn set_asr_backend_config(cfg AsrBackendConfig) {
+	mut reg := audio_backend_registry_ref()
+	reg.mu.@lock()
+	reg.asr_cfg = cfg
+	reg.mu.unlock()
+}
+
+pub fn current_asr_backend_config() AsrBackendConfig {
+	reg := audio_backend_registry_ref()
+	reg.mu.@lock()
+	cfg := reg.asr_cfg
+	reg.mu.unlock()
+	return cfg
+}
+
+fn normalize_tts_backend_config(cfg TtsBackendConfig) TtsBackendConfig {
+	if cfg.kind == .unloaded {
+		return TtsBackendConfig{}
+	}
+	mut default_voice := cfg.default_voice.trim_space()
+	if default_voice.len == 0 {
+		default_voice = if cfg.kind == .espeak_ng { 'en-us' } else { 'lfm3' }
+	}
+	return TtsBackendConfig{
+		kind:          cfg.kind
+		model_dir:     if cfg.kind == .lfm3_omni { cfg.model_dir.trim_space() } else { '' }
+		executable:    cfg.executable.trim_space()
+		data_dir:      if cfg.kind == .espeak_ng { cfg.data_dir.trim_space() } else { '' }
+		default_voice: default_voice
+		ffmpeg_exe:    cfg.ffmpeg_exe.trim_space()
+	}
+}
+
+fn normalize_asr_backend_config(cfg AsrBackendConfig) AsrBackendConfig {
+	if cfg.kind == .unloaded {
+		return AsrBackendConfig{}
+	}
+	return AsrBackendConfig{
+		kind:             cfg.kind
+		executable:       cfg.executable.trim_space()
+		model_path:       cfg.model_path.trim_space()
+		default_language: cfg.default_language.trim_space()
+		threads:          if cfg.threads > 0 && cfg.threads <= 64 { cfg.threads } else { 4 }
+		ffmpeg_exe:       cfg.ffmpeg_exe.trim_space()
+	}
+}
+
+pub fn configure_tts_backend(cfg_in TtsBackendConfig) !bool {
+	cfg := normalize_tts_backend_config(cfg_in)
+	if cfg.kind == .unloaded {
+		clear_tts_backend()
+		return false
 	}
 	want_key := tts_config_key(cfg)
 	reg := audio_backend_registry_ref()
 	reg.mu.@lock()
-	same := reg.tts.kind == kind && reg.tts.config_key == want_key
+	same := reg.tts.kind == cfg.kind && reg.tts.config_key == want_key
 	reg.mu.unlock()
 	if same {
 		return true
@@ -606,41 +686,34 @@ pub fn configure_tts_backend_from_env() !bool {
 	return true
 }
 
-pub fn configure_asr_backend_from_env() !bool {
-	mut requested := os.getenv('ESV_ASR_BACKEND').trim_space()
-	if requested.len == 0 {
-		if os.getenv('ESV_ASR_MODEL').trim_space().len > 0 {
-			requested = 'whisper-cpp'
-		}
-	}
-	kind := asr_kind_from_name(requested)!
-	if kind == .unloaded {
+pub fn configure_asr_backend(cfg_in AsrBackendConfig) !bool {
+	cfg := normalize_asr_backend_config(cfg_in)
+	if cfg.kind == .unloaded {
 		clear_asr_backend()
 		return false
-	}
-	mut threads := 4
-	raw_threads := os.getenv('ESV_ASR_THREADS').trim_space()
-	if raw_threads.len > 0 {
-		threads = raw_threads.int()
-	}
-	cfg := AsrBackendConfig{
-		kind:             kind
-		executable:       os.getenv('ESV_ASR_BIN').trim_space()
-		model_path:       os.getenv('ESV_ASR_MODEL').trim_space()
-		default_language: os.getenv('ESV_ASR_LANGUAGE').trim_space()
-		threads:          threads
-		ffmpeg_exe:       os.getenv('ESV_ASR_FFMPEG_BIN').trim_space()
 	}
 	want_key := asr_config_key(cfg)
 	reg := audio_backend_registry_ref()
 	reg.mu.@lock()
-	same := reg.asr.kind == kind && reg.asr.config_key == want_key
+	same := reg.asr.kind == cfg.kind && reg.asr.config_key == want_key
 	reg.mu.unlock()
 	if same {
 		return true
 	}
 	load_asr_backend(cfg)!
 	return true
+}
+
+// configure_tts_backend_from_env applies the typed TtsBackendConfig injected
+// by the composition root via set_tts_backend_config (zero os.getenv calls).
+pub fn configure_tts_backend_from_env() !bool {
+	return configure_tts_backend(current_tts_backend_config())
+}
+
+// configure_asr_backend_from_env applies the typed AsrBackendConfig injected
+// by the composition root via set_asr_backend_config (zero os.getenv calls).
+pub fn configure_asr_backend_from_env() !bool {
+	return configure_asr_backend(current_asr_backend_config())
 }
 
 pub fn load_tts_backend(cfg TtsBackendConfig) !TtsBackend {

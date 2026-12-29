@@ -3,6 +3,9 @@
 //   es_moe_sublayer_pdl_megakernel_f16, es_fp8_w8a8_linear_f16, es_gemv_splitk_det_f16,
 //   es_exl3_tall_m_relu2_f16, route prior soft-keep, lookahead, and L2 prefetch.
 // Invariants: max_abs, max_err, and rel_l2 vs CPU reference across router and MMA paths.
+#include "es_kernels/gemv.h"
+#include "es_kernels/moe.h"
+#include "es_kernels/ops.h"
 #include "exl3_ref.cuh"
 #include "test_common.cuh"
 #include <cuda_fp8.h>

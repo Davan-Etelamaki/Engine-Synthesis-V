@@ -1,29 +1,40 @@
 module main
 
-pub struct GraphIndex {
-pub mut:
-	nodes           map[string]GraphNode
-	fn_by_name      map[string][]string
-	method_by_recv  map[string][]string          // "Recv.method" -> []node_id
-	method_by_name  map[string][]string          // "method" -> []node_id
-	field_by_name   map[string][]string          // "field" -> []field_id
-	field_types     map[string]string            // "Recv.field" -> stripped type name
-	const_types     map[string]string            // "mod.name" or "name" -> stripped type name
-	fn_ret_type     map[string]string            // "mod.fn" or "fn" -> stripped return type
-	method_ret_type map[string]string            // "Recv.method" -> stripped return type
-	interfaces      map[string][]string          // "InterfaceName" -> []method_name
-	interface_impls map[string][]string          // "InterfaceName.method" -> []method_node_id
-	struct_methods  map[string]map[string]string // "StructName" -> { method_name: node_id }
-	out_edges       map[string][]GraphEdge
-	in_edges        map[string][]GraphEdge
-	module_files    map[string][]string
-	file_nodes      map[string][]string
-	all_edges       []GraphEdge
+import checks
+import model
+
+fn orphan_invariants_cb(idx &model.GraphIndex) []model.InvariantViolation {
+	_, orphans, _ := check_invariants(idx, []string{}, false)
+	return orphans
 }
 
-pub fn build_graph_index(g SolutionGraph) GraphIndex {
-	mut idx := GraphIndex{
-		nodes:           map[string]GraphNode{}
+fn collect_all_diagnostics(g model.SolutionGraph, idx &model.GraphIndex, mut reg checks.CheckRegistry, lf &checks.LineFilter) []model.CheckDiagnostic {
+	mut out := checks.collect_filtered_diagnostics(g, idx, mut reg, lf, checks.FlowCallbacks{
+		orphans_fn:   orphan_invariants_cb
+		rev_tests_fn: reverse_reachable_tests
+	})
+	if g.repo_root.len > 0 {
+		for d in scan_cuda_advisory_checks(g.repo_root, mut reg) {
+			if lf.matches(d.file, d.line) {
+				out << d
+			}
+		}
+		out.sort_with_compare(fn (a &model.CheckDiagnostic, b &model.CheckDiagnostic) int {
+			if a.file != b.file {
+				return if a.file < b.file { -1 } else { 1 }
+			}
+			if a.line != b.line {
+				return if a.line < b.line { -1 } else { 1 }
+			}
+			return if a.check_id < b.check_id { -1 } else { 1 }
+		})
+	}
+	return out
+}
+
+pub fn build_graph_index(g model.SolutionGraph) model.GraphIndex {
+	mut idx := model.GraphIndex{
+		nodes:           map[string]model.GraphNode{}
 		fn_by_name:      map[string][]string{}
 		method_by_recv:  map[string][]string{}
 		method_by_name:  map[string][]string{}
@@ -35,17 +46,37 @@ pub fn build_graph_index(g SolutionGraph) GraphIndex {
 		interfaces:      map[string][]string{}
 		interface_impls: map[string][]string{}
 		struct_methods:  map[string]map[string]string{}
-		out_edges:       map[string][]GraphEdge{}
-		in_edges:        map[string][]GraphEdge{}
+		out_edges:       map[string][]model.GraphEdge{}
+		in_edges:        map[string][]model.GraphEdge{}
 		module_files:    map[string][]string{}
 		file_nodes:      map[string][]string{}
 	}
 
-	// Pass 1: register all declared nodes, interfaces, and module const types.
+	// Pass 1: register all declared nodes, interfaces, type aliases, imports, and module const types.
 	for path, fg in g.files {
 		idx.module_files[fg.module_name] << path
+		if fg.module_name !in idx.mod_imports {
+			idx.mod_imports[fg.module_name] = map[string]bool{}
+		}
+		for imp in fg.imports {
+			idx.mod_imports[fg.module_name][imp] = true
+			short_imp := imp.all_after_last('.')
+			if short_imp.len > 0 {
+				idx.mod_imports[fg.module_name][short_imp] = true
+			}
+		}
+		for ta in fg.type_aliases {
+			if ta.alias_name.len == 0 || ta.target_type.len == 0 || ta.alias_name == ta.target_type {
+				continue
+			}
+			if ta.alias_name !in idx.type_aliases {
+				idx.type_aliases[ta.alias_name] = ta.target_type
+			} else if idx.type_aliases[ta.alias_name] != ta.target_type {
+				idx.type_aliases[ta.alias_name] = '__AMBIG__'
+			}
+		}
 		for cname, ctype in fg.const_types {
-			ct := strip_type_wrappers(ctype)
+			ct := model.strip_type_wrappers(ctype)
 			if ct.len > 0 && ct[0].is_capital() {
 				idx.const_types['${fg.module_name}.${cname}'] = ct
 				if cname !in idx.const_types {
@@ -56,6 +87,13 @@ pub fn build_graph_index(g SolutionGraph) GraphIndex {
 		for iface in fg.interfaces {
 			if iface.name.len > 0 && iface.methods.len > 0 {
 				idx.interfaces[iface.name] = iface.methods
+				idx.interface_mods[iface.name] = iface.module_name
+				for mname, mret in iface.method_rets {
+					rm_key := '${iface.name}.${mname}'
+					if rm_key !in idx.method_ret_type && mret.len > 0 {
+						idx.method_ret_type[rm_key] = mret
+					}
+				}
 			}
 		}
 		for n in fg.nodes {
@@ -73,9 +111,9 @@ pub fn build_graph_index(g SolutionGraph) GraphIndex {
 			}
 			idx.file_nodes[path] << n.id
 			match n.kind {
-				node_kind_fn, node_kind_test_fn {
+				model.node_kind_fn, model.node_kind_test_fn {
 					idx.fn_by_name[n.name] << n.id
-					rt := strip_type_wrappers(n.type_name)
+					rt := model.strip_type_wrappers(n.type_name)
 					if rt.len > 0 && rt[0].is_capital() {
 						idx.fn_ret_type['${n.module_name}.${n.name}'] = rt
 						if n.name !in idx.fn_ret_type {
@@ -83,7 +121,7 @@ pub fn build_graph_index(g SolutionGraph) GraphIndex {
 						}
 					}
 				}
-				node_kind_method {
+				model.node_kind_method {
 					rm_key := '${n.receiver}.${n.name}'
 					idx.method_by_recv[rm_key] << n.id
 					idx.method_by_name[n.name] << n.id
@@ -93,14 +131,14 @@ pub fn build_graph_index(g SolutionGraph) GraphIndex {
 						}
 						idx.struct_methods[n.receiver][n.name] = n.id
 					}
-					rt := strip_type_wrappers(n.type_name)
+					rt := model.strip_type_wrappers(n.type_name)
 					if rt.len > 0 && rt[0].is_capital() {
 						idx.method_ret_type[rm_key] = rt
 					}
 				}
-				node_kind_field {
+				model.node_kind_field {
 					idx.field_by_name[n.name] << n.id
-					ft := strip_type_wrappers(n.type_name)
+					ft := model.strip_type_wrappers(n.type_name)
 					if n.receiver.len > 0 && ft.len > 0 && ft[0].is_capital() {
 						idx.field_types['${n.receiver}.${n.name}'] = ft
 					}
@@ -137,7 +175,7 @@ pub fn build_graph_index(g SolutionGraph) GraphIndex {
 		for e in fg.edges {
 			targets := idx.resolve_edge_targets(e)
 			for t in targets {
-				resolved := GraphEdge{
+				resolved := model.GraphEdge{
 					from:       e.from
 					to:         t
 					kind:       e.kind
@@ -155,188 +193,9 @@ pub fn build_graph_index(g SolutionGraph) GraphIndex {
 	return idx
 }
 
-fn (idx &GraphIndex) resolve_edge_targets(e GraphEdge) []string {
-	if e.to in idx.nodes {
-		return [e.to]
-	}
-	if e.to.starts_with('field:*.') {
-		fname := e.to['field:*.'.len..]
-		if list := idx.field_by_name[fname] {
-			return list
-		}
-		return [e.to]
-	}
-	if e.to.starts_with('method_sym:') {
-		body := e.to['method_sym:'.len..]
-		sep := body.last_index('|') or { return [e.to] }
-		sym_type := body[..sep]
-		mname := body[sep + 1..]
-		resolved_t := idx.resolve_symbolic_type(sym_type, 0)
-		if resolved_t.len > 0 && resolved_t[0].is_capital() {
-			rm_key := '${resolved_t}.${mname}'
-			if list := idx.method_by_recv[rm_key] {
-				return list
-			}
-			if impls := idx.interface_impls[rm_key] {
-				return impls
-			}
-			return ['method:*.${resolved_t}.${mname}']
-		}
-		return idx.resolve_edge_targets(GraphEdge{
-			from:       e.from
-			to:         'call:${mname}'
-			kind:       e.kind
-			confidence: e.confidence
-			file:       e.file
-			line:       e.line
-		})
-	}
-	if e.to.starts_with('method:*.') {
-		rm := e.to['method:*.'.len..]
-		if list := idx.method_by_recv[rm] {
-			return list
-		}
-		if impls := idx.interface_impls[rm] {
-			return impls
-		}
-		// Never wildcard-match an explicit typed receiver onto unrelated types.
-		return [e.to]
-	}
-	if e.to.starts_with('call:') {
-		cname := e.to['call:'.len..]
-		mut candidates := []string{}
-		if mlist := idx.method_by_name[cname] {
-			candidates << mlist
-		}
-		if flist := idx.fn_by_name[cname] {
-			candidates << flist
-		}
-		if candidates.len == 0 {
-			return [e.to]
-		}
-		// Never fan out an untyped `x.foo()` call across unrelated modules.
-		if candidates.len == 1 {
-			return candidates
-		}
-		src_mod := if src := idx.nodes[e.from] { src.module_name } else { '' }
-		if src_mod.len > 0 {
-			mut same_mod := []string{}
-			for cid in candidates {
-				if tn := idx.nodes[cid] {
-					if tn.module_name == src_mod {
-						same_mod << cid
-					}
-				}
-			}
-			if same_mod.len > 0 {
-				return same_mod
-			}
-		}
-		return [e.to]
-	}
-	if e.to.starts_with('iface_reg:') {
-		sname := e.to['iface_reg:'.len..]
-		if sname !in idx.struct_methods {
-			return []string{}
-		}
-		mut out := []string{}
-		for _, req_methods in idx.interfaces {
-			mut implements_all := true
-			for rm in req_methods {
-				if rm !in idx.struct_methods[sname] {
-					implements_all = false
-					break
-				}
-			}
-			if implements_all {
-				for rm in req_methods {
-					mid := idx.struct_methods[sname][rm]
-					if mid !in out {
-						out << mid
-					}
-				}
-			}
-		}
-		return out
-	}
-	if e.to.starts_with('ref:') {
-		rest := e.to['ref:'.len..]
-		fn_id := 'fn:${rest}'
-		if fn_id in idx.nodes {
-			return [fn_id]
-		}
-		fname := rest.all_after_last('.')
-		if flist := idx.fn_by_name[fname] {
-			return flist
-		}
-		return []string{}
-	}
-	if e.to.starts_with('fn:') {
-		rest := e.to['fn:'.len..]
-		fname := rest.all_after_last('.')
-		if flist := idx.fn_by_name[fname] {
-			return flist
-		}
-	}
-	return [e.to]
-}
-
-fn (idx &GraphIndex) resolve_symbolic_type(sym string, depth int) string {
-	if depth >= 6 || sym.len == 0 {
-		return ''
-	}
-	if !sym.starts_with('@') {
-		return if sym[0].is_capital() { sym } else { '' }
-	}
-	if sym.starts_with('@elem:') {
-		return idx.resolve_symbolic_type(sym['@elem:'.len..], depth + 1)
-	}
-	if sym.starts_with('@const:') {
-		key := sym['@const:'.len..]
-		if ct := idx.const_types[key] {
-			return ct
-		}
-		short := key.all_after_last('.')
-		return idx.const_types[short] or { '' }
-	}
-	if sym.starts_with('@ret:') {
-		key := sym['@ret:'.len..]
-		if key.contains('|') {
-			sep := key.last_index('|') or { return '' }
-			base_t := idx.resolve_symbolic_type(key[..sep], depth + 1)
-			mname := key[sep + 1..]
-			if base_t.len > 0 {
-				return idx.method_ret_type['${base_t}.${mname}'] or { '' }
-			}
-			return ''
-		}
-		if rt := idx.fn_ret_type[key] {
-			return rt
-		}
-		short := key.all_after_last('.')
-		return idx.fn_ret_type[short] or { '' }
-	}
-	if sym.starts_with('@field:') {
-		key := sym['@field:'.len..]
-		sep := key.last_index('|') or { return '' }
-		base_t := idx.resolve_symbolic_type(key[..sep], depth + 1)
-		fname := key[sep + 1..]
-		if base_t.len > 0 {
-			return idx.field_types['${base_t}.${fname}'] or { '' }
-		}
-		return ''
-	}
-	return ''
-}
-
-fn is_parser_or_knob_fn(n GraphNode) bool {
-	return n.name.starts_with('parse_') || n.name == 'knob_descriptors'
-		|| n.name.starts_with('apply_') && n.file.contains('config')
-}
-
 // is_synthetic_probe_caller identifies synthetic runtime-integration probe handlers
 // that must never count as real production callers for orphan-pub-fn / orphan-private-fn.
-fn is_synthetic_probe_caller(n GraphNode) bool {
+fn is_synthetic_probe_caller(n model.GraphNode) bool {
 	return n.file.ends_with('/runtime_integrations.v') && n.name.starts_with('handle_runtime_')
 }
 
@@ -344,17 +203,17 @@ fn is_synthetic_probe_caller(n GraphNode) bool {
 // 1. dead_end_fields: tracked struct fields written in parse_* or knob_descriptors with 0 non-test, non-parser readers.
 // 2. orphan_pub_fns: pub fn/method nodes with 0 incoming non-test call/fn_ref edges.
 // 3. unverified_changed_nodes: modified non-test fns with 0 incoming test edges and !runtime_verified.
-pub fn check_invariants(idx &GraphIndex, changed_files []string, check_all_structs bool) ([]InvariantViolation, []InvariantViolation, []InvariantViolation) {
-	mut dead_ends := []InvariantViolation{}
-	mut orphans := []InvariantViolation{}
-	mut unverified := []InvariantViolation{}
+pub fn check_invariants(idx &model.GraphIndex, changed_files []string, check_all_structs bool) ([]model.InvariantViolation, []model.InvariantViolation, []model.InvariantViolation) {
+	mut dead_ends := []model.InvariantViolation{}
+	mut orphans := []model.InvariantViolation{}
+	mut unverified := []model.InvariantViolation{}
 
 	// 1. dead_end_fields
 	for id, node in idx.nodes {
-		if node.kind != node_kind_field || node.is_test {
+		if node.kind != model.node_kind_field || node.is_test {
 			continue
 		}
-		if !check_all_structs && !is_tracked_config_struct(node.receiver) {
+		if !check_all_structs && !model.is_tracked_config_struct(node.receiver) {
 			continue
 		}
 		mut written_in_parser := false
@@ -364,16 +223,16 @@ pub fn check_invariants(idx &GraphIndex, changed_files []string, check_all_struc
 			if src.is_test {
 				continue
 			}
-			if e.kind == edge_kind_knob_desc
-				|| (e.kind == edge_kind_writes_field && is_parser_or_knob_fn(src)) {
+			if e.kind == model.edge_kind_knob_desc
+				|| (e.kind == model.edge_kind_writes_field && model.is_parser_or_knob_fn(src)) {
 				written_in_parser = true
 			}
-			if e.kind == edge_kind_reads_field && !is_parser_or_knob_fn(src) {
+			if e.kind == model.edge_kind_reads_field && !model.is_parser_or_knob_fn(src) {
 				read_in_exec = true
 			}
 		}
 		if written_in_parser && !read_in_exec {
-			dead_ends << InvariantViolation{
+			dead_ends << model.InvariantViolation{
 				kind:    'dead_end_field'
 				node_id: id
 				file:    node.file
@@ -390,7 +249,7 @@ pub fn check_invariants(idx &GraphIndex, changed_files []string, check_all_struc
 		if node.is_test {
 			continue
 		}
-		if node.kind !in [node_kind_fn, node_kind_method] {
+		if node.kind !in [model.node_kind_fn, model.node_kind_method] {
 			continue
 		}
 		if !node.file.starts_with('src/') {
@@ -401,7 +260,7 @@ pub fn check_invariants(idx &GraphIndex, changed_files []string, check_all_struc
 		}
 		mut has_prod_caller := false
 		for e in idx.in_edges[id] {
-			if e.kind !in [edge_kind_calls, edge_kind_fn_ref] {
+			if e.kind !in [model.edge_kind_calls, model.edge_kind_fn_ref] {
 				continue
 			}
 			src := idx.nodes[e.from] or { continue }
@@ -412,7 +271,7 @@ pub fn check_invariants(idx &GraphIndex, changed_files []string, check_all_struc
 		}
 		if !has_prod_caller {
 			if node.is_pub {
-				orphans << InvariantViolation{
+				orphans << model.InvariantViolation{
 					kind:    'orphan_pub_fn'
 					node_id: id
 					file:    node.file
@@ -420,7 +279,7 @@ pub fn check_invariants(idx &GraphIndex, changed_files []string, check_all_struc
 					detail:  'pub ${node.kind} ${node.name} has 0 incoming non-test call edges'
 				}
 			} else {
-				orphans << InvariantViolation{
+				orphans << model.InvariantViolation{
 					kind:    'orphan_private_fn'
 					node_id: id
 					file:    node.file
@@ -441,7 +300,7 @@ pub fn check_invariants(idx &GraphIndex, changed_files []string, check_all_struc
 			if node.is_test || node.file !in changed_set {
 				continue
 			}
-			if node.kind !in [node_kind_fn, node_kind_method] {
+			if node.kind !in [model.node_kind_fn, model.node_kind_method] {
 				continue
 			}
 			if node.runtime_verified {
@@ -449,7 +308,7 @@ pub fn check_invariants(idx &GraphIndex, changed_files []string, check_all_struc
 			}
 			tests := reverse_reachable_tests(idx, [id])
 			if tests.len == 0 {
-				unverified << InvariantViolation{
+				unverified << model.InvariantViolation{
 					kind:    'unverified_changed_node'
 					node_id: id
 					file:    node.file
@@ -467,9 +326,9 @@ pub fn check_invariants(idx &GraphIndex, changed_files []string, check_all_struc
 }
 
 // compute_diff computes structural diff + dependent invalidation between old and new graphs.
-pub fn compute_diff(old_opt ?SolutionGraph, new_g SolutionGraph, idx &GraphIndex, check_all_structs bool) DiffReport {
-	mut rep := DiffReport{}
-	old_g := old_opt or { SolutionGraph{} }
+pub fn compute_diff(old_opt ?model.SolutionGraph, new_g model.SolutionGraph, idx &model.GraphIndex, check_all_structs bool) model.DiffReport {
+	mut rep := model.DiffReport{}
+	old_g := old_opt or { model.SolutionGraph{} }
 
 	mut changed_modules := map[string]bool{}
 	for path, new_fg in new_g.files {
@@ -522,7 +381,7 @@ pub fn compute_diff(old_opt ?SolutionGraph, new_g SolutionGraph, idx &GraphIndex
 			old_nodes[n.id] = true
 		}
 		for e in fg.edges {
-			old_edges[edge_key(e)] = true
+			old_edges[model.edge_key(e)] = true
 		}
 	}
 	for _, fg in new_g.files {
@@ -530,7 +389,7 @@ pub fn compute_diff(old_opt ?SolutionGraph, new_g SolutionGraph, idx &GraphIndex
 			new_nodes[n.id] = true
 		}
 		for e in fg.edges {
-			new_edges[edge_key(e)] = true
+			new_edges[model.edge_key(e)] = true
 		}
 	}
 	for nid, _ in new_nodes {
@@ -571,7 +430,7 @@ pub fn compute_diff(old_opt ?SolutionGraph, new_g SolutionGraph, idx &GraphIndex
 }
 
 // resolve_query_nodes finds matching node IDs for a user CLI query (file path, exact ID, or symbol name).
-pub fn resolve_query_nodes(idx &GraphIndex, query string) []string {
+pub fn resolve_query_nodes(idx &model.GraphIndex, query string) []string {
 	if query in idx.nodes {
 		return [query]
 	}
@@ -615,7 +474,7 @@ pub fn resolve_query_nodes(idx &GraphIndex, query string) []string {
 }
 
 // reverse_reachable_nodes runs iterative BFS backward along incoming call/dataflow edges.
-pub fn reverse_reachable_nodes(idx &GraphIndex, start_ids []string) []string {
+pub fn reverse_reachable_nodes(idx &model.GraphIndex, start_ids []string) []string {
 	mut visited := map[string]bool{}
 	mut queue := []string{}
 	for s in start_ids {
@@ -629,7 +488,7 @@ pub fn reverse_reachable_nodes(idx &GraphIndex, start_ids []string) []string {
 		cur := queue[head]
 		head++
 		for e in idx.in_edges[cur] {
-			if e.kind == edge_kind_contains {
+			if e.kind == model.edge_kind_contains {
 				continue
 			}
 			if e.from !in visited {
@@ -644,7 +503,7 @@ pub fn reverse_reachable_nodes(idx &GraphIndex, start_ids []string) []string {
 }
 
 // reverse_reachable_tests returns sorted *_test.v file paths reachable from start_ids.
-pub fn reverse_reachable_tests(idx &GraphIndex, start_ids []string) []string {
+pub fn reverse_reachable_tests(idx &model.GraphIndex, start_ids []string) []string {
 	reached := reverse_reachable_nodes(idx, start_ids)
 	mut test_files := map[string]bool{}
 	for nid in reached {
@@ -661,7 +520,7 @@ pub fn reverse_reachable_tests(idx &GraphIndex, start_ids []string) []string {
 
 // affected_nodes_for_files computes reverse-reachable affected nodes for changed files
 // and surfaces any file that cannot be mapped to a graph node in unmapped_files.
-pub fn affected_nodes_for_files(idx &GraphIndex, files []string) AffectedReport {
+pub fn affected_nodes_for_files(idx &model.GraphIndex, files []string) model.AffectedReport {
 	mut starts := []string{}
 	mut unmapped := []string{}
 	mut seen_unmapped := map[string]bool{}
@@ -680,7 +539,7 @@ pub fn affected_nodes_for_files(idx &GraphIndex, files []string) AffectedReport 
 		}
 	}
 	unmapped.sort()
-	return AffectedReport{
+	return model.AffectedReport{
 		affected:       reverse_reachable_nodes(idx, starts)
 		unmapped_files: unmapped
 	}
@@ -688,7 +547,7 @@ pub fn affected_nodes_for_files(idx &GraphIndex, files []string) AffectedReport 
 
 // affected_tests_and_unmapped computes impacted *_test.v files and surfaces any
 // dirty/changed file that cannot be mapped to a graph node.
-pub fn affected_tests_and_unmapped(idx &GraphIndex, files []string) ([]string, []string) {
+pub fn affected_tests_and_unmapped(idx &model.GraphIndex, files []string) ([]string, []string) {
 	mut starts := []string{}
 	mut test_files := map[string]bool{}
 	mut unmapped := []string{}
@@ -722,13 +581,13 @@ pub fn affected_tests_and_unmapped(idx &GraphIndex, files []string) ([]string, [
 }
 
 // affected_tests_for_files computes all *_test.v files impacted by a set of changed source files.
-pub fn affected_tests_for_files(idx &GraphIndex, files []string) []string {
+pub fn affected_tests_for_files(idx &model.GraphIndex, files []string) []string {
 	tests, _ := affected_tests_and_unmapped(idx, files)
 	return tests
 }
 
 // shortest_path finds the shortest directed path between two symbols/files via BFS.
-pub fn shortest_path(idx &GraphIndex, from_q string, to_q string) []string {
+pub fn shortest_path(idx &model.GraphIndex, from_q string, to_q string) []string {
 	starts := resolve_query_nodes(idx, from_q)
 	targets := resolve_query_nodes(idx, to_q)
 	if starts.len == 0 || targets.len == 0 {
@@ -787,17 +646,17 @@ pub fn shortest_path(idx &GraphIndex, from_q string, to_q string) []string {
 }
 
 // explain_node builds a comprehensive explanation card for a symbol or file query.
-pub fn explain_node(idx &GraphIndex, query string) ExplainReport {
+pub fn explain_node(idx &model.GraphIndex, query string) model.ExplainReport {
 	matches := resolve_query_nodes(idx, query)
 	if matches.len == 0 {
-		return ExplainReport{
+		return model.ExplainReport{
 			query: query
 			found: false
 		}
 	}
 	nid := matches[0]
 	node := idx.nodes[nid] or {
-		return ExplainReport{
+		return model.ExplainReport{
 			query: query
 			found: false
 		}
@@ -810,17 +669,17 @@ pub fn explain_node(idx &GraphIndex, query string) ExplainReport {
 	mut routes := map[string]bool{}
 
 	for e in idx.in_edges[nid] {
-		if e.kind in [edge_kind_calls, edge_kind_fn_ref, edge_kind_covers_test] {
+		if e.kind in [model.edge_kind_calls, model.edge_kind_fn_ref, model.edge_kind_covers_test] {
 			callers[e.from] = true
 		}
 	}
 	for e in idx.out_edges[nid] {
 		match e.kind {
-			edge_kind_calls, edge_kind_covers_test { callees[e.to] = true }
-			edge_kind_reads_field { reads[e.to] = true }
-			edge_kind_writes_field, edge_kind_knob_desc { writes[e.to] = true }
-			edge_kind_ffi_binds { cudas[e.to] = true }
-			edge_kind_handles_route { routes[e.to] = true }
+			model.edge_kind_calls, model.edge_kind_covers_test { callees[e.to] = true }
+			model.edge_kind_reads_field { reads[e.to] = true }
+			model.edge_kind_writes_field, model.edge_kind_knob_desc { writes[e.to] = true }
+			model.edge_kind_ffi_binds { cudas[e.to] = true }
+			model.edge_kind_handles_route { routes[e.to] = true }
 			else {}
 		}
 	}
@@ -845,7 +704,7 @@ pub fn explain_node(idx &GraphIndex, query string) ExplainReport {
 	cudas_l.sort()
 	routes_l.sort()
 
-	return ExplainReport{
+	return model.ExplainReport{
 		query:          query
 		found:          true
 		node:           node

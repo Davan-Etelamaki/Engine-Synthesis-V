@@ -27,8 +27,9 @@
 //   - Indexer top-k (N=393,216 & batched_dpos 2x32,768): k_idx_r + scores_w + out_w.
 //   - Sparse/TC attn (q=32,kv=2,hd in {128,256}): unique KV + q + out (+ idx).
 
+#include "es_kernels/nemochonk.h"
 #include "nc_proof_common.cuh"
-#include "../../../kernels/cuda/nemochonk/nc_dsa_fp8_common.cuh"
+#include "../../../kernels/cuda/nemochonk/dsa/nc_dsa_fp8_common.cuh"
 
 extern "C" {
 es_status_t es_nc_dsa_indexer_prewarm_scratch(int32_t max_batch_size, es_stream_t stream);
@@ -551,17 +552,17 @@ static void test_dsa_prewarm_and_graph_capture_24k() {
     CUDA_CHECK(cudaStreamCreateWithFlags(&cap_stream, cudaStreamNonBlocking));
 
     const bool guards_ok =
-        (es_nc_dsa_indexer_prewarm_scratch(0, cap_stream) == ES_ERR_INVALID_ARG) &&
-        (es_nc_dsa_indexer_prewarm_scratch(-1, cap_stream) == ES_ERR_INVALID_ARG) &&
-        (es_nc_dsa_indexer_prewarm_scratch(65, cap_stream) == ES_ERR_INVALID_ARG) &&
-        (es_nc_dsa_attn_prewarm_scratch(0, 32, 128, cap_stream) == ES_ERR_INVALID_ARG) &&
-        (es_nc_dsa_attn_prewarm_scratch(-2, 32, 128, cap_stream) == ES_ERR_INVALID_ARG) &&
-        (es_nc_dsa_attn_prewarm_scratch(65, 32, 128, cap_stream) == ES_ERR_INVALID_ARG) &&
-        (es_nc_dsa_attn_prewarm_scratch(4, 0, 128, cap_stream) == ES_ERR_INVALID_ARG) &&
-        (es_nc_dsa_attn_prewarm_scratch(4, 129, 128, cap_stream) == ES_ERR_INVALID_ARG) &&
-        (es_nc_dsa_attn_prewarm_scratch(4, 32, 64, cap_stream) == ES_ERR_INVALID_ARG) &&
-        (es_nc_dsa_attn_prewarm_scratch(4, 32, 192, cap_stream) == ES_ERR_INVALID_ARG) &&
-        (es_nc_dsa_attn_prewarm_scratch(4, 32, 0, cap_stream) == ES_ERR_INVALID_ARG);
+        (es_nc_dsa_indexer_prewarm_scratch(0, reinterpret_cast<es_stream_t>(cap_stream)) == ES_ERR_INVALID_ARG) &&
+        (es_nc_dsa_indexer_prewarm_scratch(-1, reinterpret_cast<es_stream_t>(cap_stream)) == ES_ERR_INVALID_ARG) &&
+        (es_nc_dsa_indexer_prewarm_scratch(65, reinterpret_cast<es_stream_t>(cap_stream)) == ES_ERR_INVALID_ARG) &&
+        (es_nc_dsa_attn_prewarm_scratch(0, 32, 128, reinterpret_cast<es_stream_t>(cap_stream)) == ES_ERR_INVALID_ARG) &&
+        (es_nc_dsa_attn_prewarm_scratch(-2, 32, 128, reinterpret_cast<es_stream_t>(cap_stream)) == ES_ERR_INVALID_ARG) &&
+        (es_nc_dsa_attn_prewarm_scratch(65, 32, 128, reinterpret_cast<es_stream_t>(cap_stream)) == ES_ERR_INVALID_ARG) &&
+        (es_nc_dsa_attn_prewarm_scratch(4, 0, 128, reinterpret_cast<es_stream_t>(cap_stream)) == ES_ERR_INVALID_ARG) &&
+        (es_nc_dsa_attn_prewarm_scratch(4, 129, 128, reinterpret_cast<es_stream_t>(cap_stream)) == ES_ERR_INVALID_ARG) &&
+        (es_nc_dsa_attn_prewarm_scratch(4, 32, 64, reinterpret_cast<es_stream_t>(cap_stream)) == ES_ERR_INVALID_ARG) &&
+        (es_nc_dsa_attn_prewarm_scratch(4, 32, 192, reinterpret_cast<es_stream_t>(cap_stream)) == ES_ERR_INVALID_ARG) &&
+        (es_nc_dsa_attn_prewarm_scratch(4, 32, 0, reinterpret_cast<es_stream_t>(cap_stream)) == ES_ERR_INVALID_ARG);
 
     // (b) Prewarm cold dpos pools BEFORE any eager batched_dpos launch (idempotent re-call ok).
     constexpr int32_t kMaxBsz = 4;
@@ -576,10 +577,10 @@ static void test_dsa_prewarm_and_graph_capture_24k() {
     const float sm_scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
 
     const bool prewarm_ok =
-        (es_nc_dsa_indexer_prewarm_scratch(kMaxBsz, cap_stream) == ES_OK) &&
-        (es_nc_dsa_indexer_prewarm_scratch(kMaxBsz, cap_stream) == ES_OK) &&
-        (es_nc_dsa_attn_prewarm_scratch(kMaxBsz, kQHeads, kHeadDim, cap_stream) == ES_OK) &&
-        (es_nc_dsa_attn_prewarm_scratch(kMaxBsz, kQHeads, kHeadDim, cap_stream) == ES_OK);
+        (es_nc_dsa_indexer_prewarm_scratch(kMaxBsz, reinterpret_cast<es_stream_t>(cap_stream)) == ES_OK) &&
+        (es_nc_dsa_indexer_prewarm_scratch(kMaxBsz, reinterpret_cast<es_stream_t>(cap_stream)) == ES_OK) &&
+        (es_nc_dsa_attn_prewarm_scratch(kMaxBsz, kQHeads, kHeadDim, reinterpret_cast<es_stream_t>(cap_stream)) == ES_OK) &&
+        (es_nc_dsa_attn_prewarm_scratch(kMaxBsz, kQHeads, kHeadDim, reinterpret_cast<es_stream_t>(cap_stream)) == ES_OK);
 
     // Allocate 2 slots of kv_len=24576 (~60 MiB total).
     Rng rng(6424);
@@ -651,13 +652,13 @@ static void test_dsa_prewarm_and_graph_capture_24k() {
         CUDA_CHECK(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeGlobal));
         if (es_nc_dsa_indexer_topk_batched_dpos_f16(
                 gq_idx.cptr(), dp_kidx, gw_idx.cptr(), g_idx_cap.ptr(),
-                g_sids.cptr(), g_pos.cptr(), bsz, kHIdx, kDIdx, kTopk, cap_stream) != ES_OK) {
+                g_sids.cptr(), g_pos.cptr(), bsz, kHIdx, kDIdx, kTopk, reinterpret_cast<es_stream_t>(cap_stream)) != ES_OK) {
             ++bad_rc;
         }
         if (es_nc_dsa_sparse_attn_batched_dpos_f16(
                 gq_attn.cptr(), dp_kc, dp_vc, g_idx_cap.cptr(), g_out_cap.ptr(),
                 g_sids.cptr(), g_pos.cptr(), bsz, kQHeads, kKvHeads, kHeadDim, kTopk,
-                sm_scale, cap_stream) != ES_OK) {
+                sm_scale, reinterpret_cast<es_stream_t>(cap_stream)) != ES_OK) {
             ++bad_rc;
         }
         CUDA_CHECK(cudaStreamEndCapture(cap_stream, &graph));
@@ -668,13 +669,13 @@ static void test_dsa_prewarm_and_graph_capture_24k() {
         g_out_ref.poison_and_verify();
         if (es_nc_dsa_indexer_topk_batched_dpos_f16(
                 gq_idx.cptr(), dp_kidx, gw_idx.cptr(), g_idx_ref.ptr(),
-                g_sids.cptr(), g_pos.cptr(), bsz, kHIdx, kDIdx, kTopk, cap_stream) != ES_OK) {
+                g_sids.cptr(), g_pos.cptr(), bsz, kHIdx, kDIdx, kTopk, reinterpret_cast<es_stream_t>(cap_stream)) != ES_OK) {
             ++bad_rc;
         }
         if (es_nc_dsa_sparse_attn_batched_dpos_f16(
                 gq_attn.cptr(), dp_kc, dp_vc, g_idx_ref.cptr(), g_out_ref.ptr(),
                 g_sids.cptr(), g_pos.cptr(), bsz, kQHeads, kKvHeads, kHeadDim, kTopk,
-                sm_scale, cap_stream) != ES_OK) {
+                sm_scale, reinterpret_cast<es_stream_t>(cap_stream)) != ES_OK) {
             ++bad_rc;
         }
         CUDA_CHECK(cudaStreamSynchronize(cap_stream));
@@ -812,12 +813,12 @@ static void test_dsa_4k_prefill_preserves_decode_graph() {
         const size_t n_out = static_cast<size_t>(bsz) * kTopk;
         gout_ref[bsz].reset(new GuardedBuf<int32_t>(n_out)); gout_cap[bsz].reset(new GuardedBuf<int32_t>(n_out));
         gout_ref[bsz]->poison_and_verify();
-        if (es_nc_dsa_indexer_topk_batched_dpos_f16(gq_dec.cptr(), d_k_ptrs, gw_dec.cptr(), gout_ref[bsz]->ptr(), gsids.cptr(), gpos.cptr(), bsz, kHIdx, kDIdx, kTopk, cap_stream) != ES_OK) ++bad_rc;
+        if (es_nc_dsa_indexer_topk_batched_dpos_f16(gq_dec.cptr(), d_k_ptrs, gw_dec.cptr(), gout_ref[bsz]->ptr(), gsids.cptr(), gpos.cptr(), bsz, kHIdx, kDIdx, kTopk, reinterpret_cast<es_stream_t>(cap_stream)) != ES_OK) ++bad_rc;
         CUDA_CHECK(cudaStreamSynchronize(cap_stream));
         h_ref[bsz] = gout_ref[bsz]->download(); ok = ok && gout_ref[bsz]->verify_canaries("dsa_4k_graph_ref");
         gout_cap[bsz]->poison_and_verify();
         CUDA_CHECK(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeGlobal));
-        if (es_nc_dsa_indexer_topk_batched_dpos_f16(gq_dec.cptr(), d_k_ptrs, gw_dec.cptr(), gout_cap[bsz]->ptr(), gsids.cptr(), gpos.cptr(), bsz, kHIdx, kDIdx, kTopk, cap_stream) != ES_OK) ++bad_rc;
+        if (es_nc_dsa_indexer_topk_batched_dpos_f16(gq_dec.cptr(), d_k_ptrs, gw_dec.cptr(), gout_cap[bsz]->ptr(), gsids.cptr(), gpos.cptr(), bsz, kHIdx, kDIdx, kTopk, reinterpret_cast<es_stream_t>(cap_stream)) != ES_OK) ++bad_rc;
         CUDA_CHECK(cudaStreamEndCapture(cap_stream, &graphs[bsz]));
         CUDA_CHECK(cudaGraphInstantiate(&execs[bsz], graphs[bsz], nullptr, nullptr, 0));
     }
@@ -1199,7 +1200,7 @@ static void test_dsa_fp8_graph_capture_24k_and_4k_pf() {
     constexpr int32_t kBsz = 4, kKv = 24576, kH = 4, kD = 128, kTopk = 2048, kQH = 16, kKVH = 1, kHD = 256, kSlots = 2;
     const float sm = 1.0f / std::sqrt(static_cast<float>(kHD));
     cudaStream_t cs = nullptr; CUDA_CHECK(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking));
-    const bool pw = (es_nc_dsa_indexer_fp8_prewarm_scratch(kBsz, cs) == ES_OK) && (es_nc_dsa_attn_mqa_prewarm_scratch(kBsz, kQH, kHD, cs) == ES_OK);
+    const bool pw = (es_nc_dsa_indexer_fp8_prewarm_scratch(kBsz, reinterpret_cast<es_stream_t>(cs)) == ES_OK) && (es_nc_dsa_attn_mqa_prewarm_scratch(kBsz, kQH, kHD, reinterpret_cast<es_stream_t>(cs)) == ES_OK);
     std::vector<std::unique_ptr<GuardedBuf<uint8_t>>> sk8, sv8, si8; std::vector<std::unique_ptr<GuardedBuf<float>>> sks, svs, sis;
     std::vector<void*> pk8(kSlots), pv8(kSlots), pi8(kSlots); std::vector<float*> pks(kSlots), pvs(kSlots), pis(kSlots);
     for (int32_t s = 0; s < kSlots; ++s) {
@@ -1239,11 +1240,11 @@ static void test_dsa_fp8_graph_capture_24k_and_4k_pf() {
     gpo.upload(std::vector<int32_t>{kKv - 1, kKv - 1, 20000, kKv - 8});
     cudaGraph_t gr = nullptr; cudaGraphExec_t ex = nullptr;
     CUDA_CHECK(cudaStreamBeginCapture(cs, cudaStreamCaptureModeGlobal));
-    ES_CHECK(es_nc_dsa_indexer_topk_batched_dpos_fp8(gqi.cptr(), dpi8, dpis, gwi.cptr(), gid_c.ptr(), gsl.cptr(), gpo.cptr(), kBsz, kH, kD, kTopk, cs));
-    ES_CHECK(es_nc_dsa_sparse_attn_batched_dpos_fp8(gqa.cptr(), dpk8, dpks, dpv8, dpvs, gid_c.cptr(), go_c.ptr(), gsl.cptr(), gpo.cptr(), kBsz, kQH, kKVH, kHD, kTopk, sm, cs));
+    ES_CHECK(es_nc_dsa_indexer_topk_batched_dpos_fp8(gqi.cptr(), dpi8, dpis, gwi.cptr(), gid_c.ptr(), gsl.cptr(), gpo.cptr(), kBsz, kH, kD, kTopk, reinterpret_cast<es_stream_t>(cs)));
+    ES_CHECK(es_nc_dsa_sparse_attn_batched_dpos_fp8(gqa.cptr(), dpk8, dpks, dpv8, dpvs, gid_c.cptr(), go_c.ptr(), gsl.cptr(), gpo.cptr(), kBsz, kQH, kKVH, kHD, kTopk, sm, reinterpret_cast<es_stream_t>(cs)));
     CUDA_CHECK(cudaStreamEndCapture(cs, &gr)); CUDA_CHECK(cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0));
-    ES_CHECK(es_nc_dsa_indexer_topk_batched_dpos_fp8(gqi.cptr(), dpi8, dpis, gwi.cptr(), gid_r.ptr(), gsl.cptr(), gpo.cptr(), kBsz, kH, kD, kTopk, cs));
-    ES_CHECK(es_nc_dsa_sparse_attn_batched_dpos_fp8(gqa.cptr(), dpk8, dpks, dpv8, dpvs, gid_r.cptr(), go_r.ptr(), gsl.cptr(), gpo.cptr(), kBsz, kQH, kKVH, kHD, kTopk, sm, cs));
+    ES_CHECK(es_nc_dsa_indexer_topk_batched_dpos_fp8(gqi.cptr(), dpi8, dpis, gwi.cptr(), gid_r.ptr(), gsl.cptr(), gpo.cptr(), kBsz, kH, kD, kTopk, reinterpret_cast<es_stream_t>(cs)));
+    ES_CHECK(es_nc_dsa_sparse_attn_batched_dpos_fp8(gqa.cptr(), dpk8, dpks, dpv8, dpvs, gid_r.cptr(), go_r.ptr(), gsl.cptr(), gpo.cptr(), kBsz, kQH, kKVH, kHD, kTopk, sm, reinterpret_cast<es_stream_t>(cs)));
     CUDA_CHECK(cudaStreamSynchronize(cs));
     gid_c.poison_and_verify();
     go_c.poison_and_verify();

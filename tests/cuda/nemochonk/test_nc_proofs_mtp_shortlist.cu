@@ -3,6 +3,7 @@
 // Law 33 NaN poison + 256B OOB canaries, sabotage RED detectors + invalid-arg rejection,
 // device-probed HBM roofline + BENCH nc_mtp_shortlist_32k_us, and CUDA-graph capture/replay parity.
 
+#include "es_kernels/nemochonk.h"
 #include "nc_proof_common.cuh"
 
 #include <algorithm>
@@ -354,7 +355,7 @@ inline void test_graph_capture_and_roofline_bench(bool bench) {
     CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     ES_CHECK(es_nc_mtp_shortlist_argmax_6b_f16(
         gx.cptr(), gt.cptr(), gsuh.cptr(), gsvh.cptr(), nullptr,
-        n_blocks, k_dim, n_dim, gout_eager.ptr(), gsv.ptr(), gsi.ptr(), st));
+        n_blocks, k_dim, n_dim, gout_eager.ptr(), gsv.ptr(), gsi.ptr(), reinterpret_cast<es_stream_t>(st)));
     CUDA_CHECK(cudaStreamSynchronize(st));
 
     cudaGraph_t graph = nullptr;
@@ -362,7 +363,7 @@ inline void test_graph_capture_and_roofline_bench(bool bench) {
     CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
     ES_CHECK(es_nc_mtp_shortlist_argmax_6b_f16(
         gx.cptr(), gt.cptr(), gsuh.cptr(), gsvh.cptr(), nullptr,
-        n_blocks, k_dim, n_dim, gout_graph.ptr(), gsv.ptr(), gsi.ptr(), st));
+        n_blocks, k_dim, n_dim, gout_graph.ptr(), gsv.ptr(), gsi.ptr(), reinterpret_cast<es_stream_t>(st)));
     CUDA_CHECK(cudaStreamEndCapture(st, &graph));
     CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
     CUDA_CHECK(cudaGraphLaunch(exec, st));
@@ -495,7 +496,7 @@ inline void test_subvocab_int8_parity_and_bench(bool bench) {
     CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     ES_CHECK(es_nc_mtp_subvocab_int8_argmax_f16(
         gx.cptr(), gw.cptr(), gsc.cptr(), gids.cptr(), cap, k_dim,
-        gout_e.ptr(), gsv.ptr(), gsi.ptr(), st));
+        gout_e.ptr(), gsv.ptr(), gsi.ptr(), reinterpret_cast<es_stream_t>(st)));
     CUDA_CHECK(cudaStreamSynchronize(st));
 
     cudaGraph_t graph = nullptr;
@@ -503,7 +504,7 @@ inline void test_subvocab_int8_parity_and_bench(bool bench) {
     CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
     ES_CHECK(es_nc_mtp_subvocab_int8_argmax_f16(
         gx.cptr(), gw.cptr(), gsc.cptr(), gids.cptr(), cap, k_dim,
-        gout_g.ptr(), gsv.ptr(), gsi.ptr(), st));
+        gout_g.ptr(), gsv.ptr(), gsi.ptr(), reinterpret_cast<es_stream_t>(st)));
     CUDA_CHECK(cudaStreamEndCapture(st, &graph));
     CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
     CUDA_CHECK(cudaGraphLaunch(exec, st));

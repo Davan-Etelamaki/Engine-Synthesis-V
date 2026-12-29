@@ -2,6 +2,8 @@
 // Targets: es_gdn_cell_parallel_ranked_scan_f32, es_moe_reap_corouting_audit_f32, es_quant_fragility_qdq_audit_f32,
 //   es_mtp_chain_graph_stage_meta_i32, es_kv_kdtree_dual_bound_prune_f32, es_kv_affine8_lut32_score_f32.
 // Invariants: max_err bounds vs CPU reference and NaN handling across all 6 diagnostic/scan kernels.
+#include "es_kernels/gdn.h"
+#include "es_kernels/kv_cache.h"
 #include "test_common.cuh"
 
 #include <algorithm>

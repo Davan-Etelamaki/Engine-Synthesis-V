@@ -1,9 +1,8 @@
 module multimodal
 
+import contracts
 import cuda
-import diffusion
 import encoding.binary
-import loader
 import sync
 
 // ---- GPU Vision Tower Encoder (27-layer Qwen3-VL / Qwen4Exp / Qwen4Moe) ----
@@ -11,7 +10,7 @@ import sync
 pub struct VisionEncoder {
 pub:
 	model_dir string
-	manifest  loader.ModelManifest
+	manifest  contracts.VisionTensorSource = contracts.EmptyVisionTensorSource{}
 	vidx      VisionTensorIndex
 	vcfg      VisionModelConfig
 pub mut:
@@ -23,7 +22,7 @@ pub mut:
 	gpu_mu        &sync.Mutex        = sync.new_mutex()
 }
 
-pub fn new_vision_encoder(model_dir string, manifest loader.ModelManifest, vidx VisionTensorIndex, fallback_out_hidden int, cache_mb int) VisionEncoder {
+pub fn new_vision_encoder(model_dir string, manifest contracts.VisionTensorSource, vidx VisionTensorIndex, fallback_out_hidden int, cache_mb int) VisionEncoder {
 	mut vcfg := load_vision_model_config(model_dir, fallback_out_hidden)
 	if vidx.find_tensor('vision_encoder.patch_conv.weight') != none {
 		if !vcfg.is_pixtral {
@@ -90,7 +89,7 @@ pub fn (mut ve VisionEncoder) set_device_weights(ptrs map[string]voidptr) {
 }
 
 fn (ve &VisionEncoder) pinned_bf16_ptr(name string) voidptr {
-	if !ve.vcfg.is_pixtral || !loader.is_native_bf16_vision_tensor(name) {
+	if !ve.vcfg.is_pixtral || !contracts.is_native_bf16_vision_tensor(name) {
 		return unsafe { nil }
 	}
 	loc := ve.find_loc(name) or { return unsafe { nil } }
@@ -101,14 +100,14 @@ fn (ve &VisionEncoder) pinned_bf16_ptr(name string) voidptr {
 }
 
 fn (ve &VisionEncoder) pinned_f16_ptr(name string) voidptr {
-	if ve.vcfg.is_pixtral || loader.is_native_bf16_vision_tensor(name) {
+	if ve.vcfg.is_pixtral || contracts.is_native_bf16_vision_tensor(name) {
 		return unsafe { nil }
 	}
 	loc := ve.find_loc(name) or { return unsafe { nil } }
-	if loc.meta.dtype != 'F16' && loc.meta.dtype != loader.fitq_decoded_dtype {
+	if loc.meta.dtype != 'F16' && loc.meta.dtype != contracts.fitq_decoded_dtype {
 		return unsafe { nil }
 	}
-	if loc.meta.dtype == loader.fitq_decoded_dtype && (loc.meta.length % 2) != 0 {
+	if loc.meta.dtype == contracts.fitq_decoded_dtype && (loc.meta.length % 2) != 0 {
 		return unsafe { nil }
 	}
 	return ve.device_ptrs[name] or { unsafe { nil } }
@@ -120,7 +119,7 @@ fn (ve &VisionEncoder) resolve_bf16_ptr(name string, dst voidptr, cap u64, strea
 		return p
 	}
 	if loc := ve.find_loc(name) {
-		if loc.meta.dtype == loader.fitq_decoded_dtype {
+		if loc.meta.dtype == contracts.fitq_decoded_dtype {
 			pf16 := ve.device_ptrs[name] or {
 				return error('FITQ_DECODED vision tensor ${name} has no preloaded f16 device pointer')
 			}
@@ -164,7 +163,7 @@ fn (ve &VisionEncoder) resolve_optional_f16_ptr(name string, dst voidptr, cap u6
 	return unsafe { nil }
 }
 
-fn (ve &VisionEncoder) find_loc(name string) ?loader.TensorLoc {
+fn (ve &VisionEncoder) find_loc(name string) ?contracts.VisionTensorLoc {
 	if loc := ve.vidx.find_tensor(name) {
 		return loc
 	}
@@ -173,7 +172,7 @@ fn (ve &VisionEncoder) find_loc(name string) ?loader.TensorLoc {
 
 fn (ve &VisionEncoder) load_tensor_f32_host(name string) ![]f32 {
 	loc := ve.find_loc(name) or { return error('vision tensor not found: ${name}') }
-	if loc.meta.dtype == loader.fitq_decoded_dtype && !cuda.is_cuda_enabled() {
+	if loc.meta.dtype == contracts.fitq_decoded_dtype && !cuda.is_cuda_enabled() {
 		return error('FITQ_DECODED vision tensor ${name} requires CUDA preloaded f16 pointer; raw payload read refused')
 	}
 	if cuda.is_cuda_enabled() {
@@ -196,10 +195,10 @@ fn (ve &VisionEncoder) load_tensor_f32_host(name string) ![]f32 {
 			return out
 		}
 	}
-	if loc.meta.dtype == loader.fitq_decoded_dtype {
+	if loc.meta.dtype == contracts.fitq_decoded_dtype {
 		return error('FITQ_DECODED vision tensor ${name} requires a preloaded CUDA f16 device pointer; raw payload read refused')
 	}
-	raw := loader.read_tensor_loc_bytes(loc)!
+	raw := ve.manifest.read_bytes(loc)!
 	match loc.meta.dtype {
 		'F32' {
 			n := raw.len / 4
@@ -270,10 +269,10 @@ fn (mut ws VisionWeightScratch) free_all() {
 
 fn (ve &VisionEncoder) load_dense_f16_into(name string, dst voidptr, cap u64, stream cuda.Stream) ! {
 	loc := ve.find_loc(name) or { return error('vision tensor not found: ${name}') }
-	if loc.meta.dtype == loader.fitq_decoded_dtype {
+	if loc.meta.dtype == contracts.fitq_decoded_dtype {
 		return error('FITQ_DECODED vision tensor ${name} has no preloaded f16 device pointer; raw payload read refused')
 	}
-	raw := loader.read_tensor_loc_bytes(loc)!
+	raw := ve.manifest.read_bytes(loc)!
 	match loc.meta.dtype {
 		'F16' {
 			if u64(raw.len) > cap {
@@ -333,10 +332,10 @@ fn f32_to_bf16_bits_rn(v f32) u16 {
 
 fn (ve &VisionEncoder) load_dense_bf16_into(name string, dst voidptr, cap u64, stream cuda.Stream) ! {
 	loc := ve.find_loc(name) or { return error('vision tensor not found: ${name}') }
-	if loc.meta.dtype == loader.fitq_decoded_dtype {
+	if loc.meta.dtype == contracts.fitq_decoded_dtype {
 		return error('FITQ_DECODED vision tensor ${name} has no preloaded f16 device pointer; raw payload read refused')
 	}
-	raw := loader.read_tensor_loc_bytes(loc)!
+	raw := ve.manifest.read_bytes(loc)!
 	match loc.meta.dtype {
 		'BF16' {
 			if u64(raw.len) > cap {
@@ -405,8 +404,8 @@ fn (ve &VisionEncoder) run_vision_linear_bf16_gpu(base_name string, x_dev voidpt
 	}
 }
 
-fn (ve &VisionEncoder) upload_raw_into(loc loader.TensorLoc, dst voidptr, cap u64, stream cuda.Stream) ! {
-	raw := loader.read_tensor_loc_bytes(loc)!
+fn (ve &VisionEncoder) upload_raw_into(loc contracts.VisionTensorLoc, dst voidptr, cap u64, stream cuda.Stream) ! {
+	raw := ve.manifest.read_bytes(loc)!
 	if u64(raw.len) > cap {
 		return error('vision raw scratch overflow: need ${raw.len}, cap ${cap}')
 	}
@@ -458,7 +457,7 @@ fn (ve &VisionEncoder) run_vision_linear_gpu(base_name string, x_dev voidptr, y_
 		x_in := if use_pad_x { ws.pad_x } else { x_dev }
 		y_out := if use_pad_y { ws.pad_y } else { y_dev }
 
-		desc := diffusion.Exl3LinearDesc{
+		desc := contracts.Exl3LinearDesc{
 			name:            base_name
 			bits_per_weight: q.bits_per_weight
 			codebook_id:     q.codebook_id
@@ -467,7 +466,20 @@ fn (ve &VisionEncoder) run_vision_linear_gpu(base_name string, x_dev voidptr, y_
 			has_suh:         d_suh != unsafe { nil }
 			has_svh:         d_svh != unsafe { nil }
 		}
-		rc := diffusion.exl3_linear_forward_f16_gpu(&desc, x_in, w_ptr, d_suh, d_svh, work_x_dev, ws.w_recon, y_out, rows, stream)
+		is_exlr8, val_rc := contracts.validate_exl3_linear_launch(&desc, rows, x_in != unsafe { nil },
+			w_ptr != unsafe { nil }, d_suh != unsafe { nil }, d_svh != unsafe { nil },
+			work_x_dev != unsafe { nil }, ws.w_recon != unsafe { nil }, y_out != unsafe { nil })
+		rc := if val_rc != 0 {
+			val_rc
+		} else if is_exlr8 {
+			cuda.exlr8_gemv_had_f16_scratch(x_in, w_ptr, d_suh, d_svh, work_x_dev, ws.w_recon, y_out,
+				i32(rows), i32(k_pad), i32(n_pad), i32(desc.bits_per_weight), i32(desc.codebook_id),
+				i32(0), stream)
+		} else {
+			cuda.gemv_exl3_had_f16_scratch(x_in, w_ptr, d_suh, d_svh, work_x_dev, ws.w_recon, y_out,
+				i32(rows), i32(k_pad), i32(n_pad), i32(desc.bits_per_weight), i32(desc.codebook_id),
+				stream)
+		}
 		if rc != 0 {
 			return error('gemv_exl3_had_f16_scratch failed for ${base_name} (${rows}x${k_pad}->${n_pad}): rc=${rc}')
 		}

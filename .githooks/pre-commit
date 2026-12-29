@@ -10,9 +10,9 @@ cd "${REPO_ROOT}"
 echo "[pre-commit] Running compliance scorecard, public hygiene, admin UI runtime gate, V check, tool unit tests, contracts verify, and C check..."
 bash scripts/check_compliance.sh
 bash scripts/check_public_hygiene.sh
-bash scripts/gates/admin_ui_runtime_gate.sh
-v -path "src:@vlib:@vmodules" -d cuda -check src
-v -path "src:@vlib:@vmodules" verify src/contracts/contracts.v
+bash scripts/gates/parity_runtime/admin_ui_runtime_gate.sh
+v -path "src:tools:@vlib:@vmodules" -d cuda -check src
+v -path "src:tools:@vlib:@vmodules" verify --jobs 6 src/contracts/contracts.v
 v test tools/cuda_inspect tools/proc_bench
-make check-c
+make check-c JOBS=6
 echo "[pre-commit] ALL GATES GREEN"

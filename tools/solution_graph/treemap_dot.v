@@ -1,17 +1,16 @@
 module main
 
+import checks
+import model
 import json2
 import math
 import os
 import strings
 import time
 
-pub const check_cuda_bank_conflict = 'cuda-bank-conflict-pow2'
-pub const check_cuda_sw_fp16_mask = 'cuda-sw-fp16-bitmask'
-
 // build_treemap_payload projects SolutionGraph into hierarchical module -> file -> symbol
 // nodes matching GET /v1/admin/trace/treemap in src/server/live_trace.v.
-pub fn build_treemap_payload(g SolutionGraph, idx &GraphIndex, mod_filter []string) TreemapPayload {
+pub fn build_treemap_payload(g model.SolutionGraph, idx &model.GraphIndex, mod_filter []string) model.TreemapPayload {
 	mut filter_set := map[string]bool{}
 	for m in mod_filter {
 		t := m.trim_space()
@@ -31,7 +30,7 @@ pub fn build_treemap_payload(g SolutionGraph, idx &GraphIndex, mod_filter []stri
 		}
 	}
 
-	mut nodes := []TreemapNode{}
+	mut nodes := []model.TreemapNode{}
 	mut file_keys := g.files.keys()
 	file_keys.sort()
 
@@ -50,12 +49,12 @@ pub fn build_treemap_payload(g SolutionGraph, idx &GraphIndex, mod_filter []stri
 			fg.module_name
 		}
 		for n in fg.nodes {
-			if n.kind !in [node_kind_fn, node_kind_method, node_kind_http_route,
-				node_kind_cuda_kernel, node_kind_ui_handler] {
+			if n.kind !in [model.node_kind_fn, model.node_kind_method, model.node_kind_http_route,
+				model.node_kind_cuda_kernel, model.node_kind_ui_handler] {
 				continue
 			}
 			est_loc := if n.cc > 0 { n.cc * 4 + 4 } else { 4 }
-			is_surf := n.kind in [node_kind_http_route, node_kind_ui_handler]
+			is_surf := n.kind in [model.node_kind_http_route, model.node_kind_ui_handler]
 				|| (n.is_pub && n.module_name in ['server', 'main'])
 			mut suites := n.covering_suites.clone()
 			if suites.len == 0 {
@@ -65,7 +64,7 @@ pub fn build_treemap_payload(g SolutionGraph, idx &GraphIndex, mod_filter []stri
 					suites = tests[..limit].clone()
 				}
 			}
-			nodes << TreemapNode{
+			nodes << model.TreemapNode{
 				id:              n.id
 				name:            n.name
 				mod_name:        mod_label
@@ -81,14 +80,14 @@ pub fn build_treemap_payload(g SolutionGraph, idx &GraphIndex, mod_filter []stri
 			}
 		}
 	}
-	return TreemapPayload{
+	return model.TreemapPayload{
 		available:       true
 		generated_at_ms: time.now().unix_milli()
 		nodes:           nodes
 	}
 }
 
-pub fn write_treemap_json(out_path string, payload TreemapPayload) ! {
+pub fn write_treemap_json(out_path string, payload model.TreemapPayload) ! {
 	encoded := json2.encode(payload)
 	if out_path == '-' {
 		println(encoded)
@@ -103,14 +102,14 @@ pub fn write_treemap_json(out_path string, payload TreemapPayload) ! {
 	os.mv(tmp, out_path)!
 }
 
-pub fn load_trace_overlay(path string) !TraceOverlaySnapshot {
+pub fn load_trace_overlay(path string) !model.TraceOverlaySnapshot {
 	raw := os.read_file(path)!
-	return json2.decode[TraceOverlaySnapshot](raw)!
+	return json2.decode[model.TraceOverlaySnapshot](raw)!
 }
 
-pub fn apply_trace_overlay(mut g SolutionGraph, snap TraceOverlaySnapshot) int {
-	mut by_name := map[string]TraceOverlayEntry{}
-	mut by_kind_name := map[string]TraceOverlayEntry{}
+pub fn apply_trace_overlay(mut g model.SolutionGraph, snap model.TraceOverlaySnapshot) int {
+	mut by_name := map[string]model.TraceOverlayEntry{}
+	mut by_kind_name := map[string]model.TraceOverlayEntry{}
 	for e in snap.entries {
 		by_name[e.name] = e
 		by_kind_name['${e.kind}:${e.name}'] = e
@@ -118,7 +117,7 @@ pub fn apply_trace_overlay(mut g SolutionGraph, snap TraceOverlaySnapshot) int {
 	mut matched_count := 0
 	for path, mut fg in g.files {
 		for mut n in fg.nodes {
-			mut hit_entry := TraceOverlayEntry{}
+			mut hit_entry := model.TraceOverlayEntry{}
 			mut ok := false
 			if e := by_kind_name['${n.kind}:${n.name}'] {
 				hit_entry = e
@@ -169,7 +168,7 @@ fn dot_escape(s string) string {
 }
 
 // export_weighted_dot emits a Graphviz DOT call graph with sqrt-normalized heat coloring.
-pub fn export_weighted_dot(out_path string, g SolutionGraph, idx &GraphIndex, mod_filter []string) ! {
+pub fn export_weighted_dot(out_path string, g model.SolutionGraph, idx &model.GraphIndex, mod_filter []string) ! {
 	mut filter_set := map[string]bool{}
 	for m in mod_filter {
 		t := m.trim_space()
@@ -178,10 +177,10 @@ pub fn export_weighted_dot(out_path string, g SolutionGraph, idx &GraphIndex, mo
 		}
 	}
 	mut max_hits := i64(0)
-	mut included := map[string]GraphNode{}
+	mut included := map[string]model.GraphNode{}
 	for id, n in idx.nodes {
-		if n.is_test || n.kind !in [node_kind_fn, node_kind_method, node_kind_http_route,
-			node_kind_cuda_kernel] {
+		if n.is_test || n.kind !in [model.node_kind_fn, model.node_kind_method, model.node_kind_http_route,
+			model.node_kind_cuda_kernel] {
 			continue
 		}
 		if filter_set.len > 0 && n.module_name !in filter_set {
@@ -208,7 +207,7 @@ pub fn export_weighted_dot(out_path string, g SolutionGraph, idx &GraphIndex, mo
 	mut seen_e := map[string]bool{}
 	for id in ids {
 		for e in idx.out_edges[id] {
-			if e.kind !in [edge_kind_calls, edge_kind_ffi_binds, edge_kind_handles_route] {
+			if e.kind !in [model.edge_kind_calls, model.edge_kind_ffi_binds, model.edge_kind_handles_route] {
 				continue
 			}
 			if e.to !in included {
@@ -456,23 +455,23 @@ fn has_explicit_smem_padding(inner string) bool {
 
 // scan_cuda_advisory_checks scans kernels/cuda/**/*.{cu,cuh} for pow2 shared-memory bank
 // conflicts and software FP16 bitmask emulation.
-pub fn scan_cuda_advisory_checks(repo_root string, mut reg CheckRegistry) []CheckDiagnostic {
-	check_bank := reg.is_check_enabled(check_cuda_bank_conflict)
-	check_fp16 := reg.is_check_enabled(check_cuda_sw_fp16_mask)
+pub fn scan_cuda_advisory_checks(repo_root string, mut reg checks.CheckRegistry) []model.CheckDiagnostic {
+	check_bank := reg.is_check_enabled(checks.check_cuda_bank_conflict)
+	check_fp16 := reg.is_check_enabled(checks.check_cuda_sw_fp16_mask)
 	if !check_bank && !check_fp16 {
-		return []CheckDiagnostic{}
+		return []model.CheckDiagnostic{}
 	}
 	cuda_dir := os.join_path(repo_root, 'kernels/cuda')
 	if !os.is_dir(cuda_dir) {
-		return []CheckDiagnostic{}
+		return []model.CheckDiagnostic{}
 	}
 	mut files := os.walk_ext(cuda_dir, '.cu')
 	files << os.walk_ext(cuda_dir, '.cuh')
 	files.sort()
 
-	mut out := []CheckDiagnostic{}
+	mut out := []model.CheckDiagnostic{}
 	for abs in files {
-		rel := rel_path_from(repo_root, abs)
+		rel := model.rel_path_from(repo_root, abs)
 		if reg.is_path_excluded(rel) {
 			continue
 		}
@@ -501,8 +500,8 @@ pub fn scan_cuda_advisory_checks(repo_root string, mut reg CheckRegistry) []Chec
 					&& !has_xor_swizzle_in_enclosing_kernel(lines, idx, arr_name)
 					&& !(cols == 32 && elem_bytes in [4, 8]
 					&& is_warp_lane_scratch_access_only(lines, idx, arr_name)) {
-					out << CheckDiagnostic{
-						check_id: check_cuda_bank_conflict
+					out << model.CheckDiagnostic{
+						check_id: checks.check_cuda_bank_conflict
 						severity: 'advisory'
 						category: 'perf'
 						file:     rel
@@ -511,7 +510,7 @@ pub fn scan_cuda_advisory_checks(repo_root string, mut reg CheckRegistry) []Chec
 						message:  '2D __shared__ array with stride ${cols * elem_bytes}B (${cols} * ${elem_bytes}B % 128 == 0) without +1 padding/swizzle'
 					}
 				}
-				reg.add_timing(check_cuda_bank_conflict, (time.sys_mono_now() - t0) / 1000)
+				reg.add_timing(checks.check_cuda_bank_conflict, (time.sys_mono_now() - t0) / 1000)
 			}
 			if check_fp16 {
 				t0 := time.sys_mono_now()
@@ -521,8 +520,8 @@ pub fn scan_cuda_advisory_checks(repo_root string, mut reg CheckRegistry) []Chec
 					|| !low.contains('== 0x7c00')))
 					|| (low.contains('0x03ff') && low.contains('fp16'))
 				if is_fp16_emul {
-					out << CheckDiagnostic{
-						check_id: check_cuda_sw_fp16_mask
+					out << model.CheckDiagnostic{
+						check_id: checks.check_cuda_sw_fp16_mask
 						severity: 'advisory'
 						category: 'perf'
 						file:     rel
@@ -531,7 +530,7 @@ pub fn scan_cuda_advisory_checks(repo_root string, mut reg CheckRegistry) []Chec
 						message:  'software FP16 bitmask (${code}) instead of hardware __half/PTX'
 					}
 				}
-				reg.add_timing(check_cuda_sw_fp16_mask, (time.sys_mono_now() - t0) / 1000)
+				reg.add_timing(checks.check_cuda_sw_fp16_mask, (time.sys_mono_now() - t0) / 1000)
 			}
 		}
 	}

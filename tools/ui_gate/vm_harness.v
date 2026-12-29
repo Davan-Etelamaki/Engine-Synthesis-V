@@ -4,12 +4,38 @@ module main
 
 const vm_harness_js = r'
 const fs = require("fs");
+const path = require("path");
 const vm = require("vm");
 const assert = require("assert");
 
 const jsPath = process.argv[1];
 const htmlPath = process.argv[2] || "";
-const src = fs.readFileSync(jsPath, "utf8");
+
+function collectFilesByExt(dir, ext) {
+  const out = [];
+  if (!fs.existsSync(dir)) return out;
+  let st;
+  try { st = fs.lstatSync(dir); } catch (_) { return out; }
+  if (st.isSymbolicLink() || !st.isDirectory()) return out;
+  const entries = fs.readdirSync(dir).sort();
+  for (const name of entries) {
+    const full = path.join(dir, name);
+    let est;
+    try { est = fs.lstatSync(full); } catch (_) { continue; }
+    if (est.isSymbolicLink()) continue;
+    if (est.isDirectory()) out.push(...collectFilesByExt(full, ext));
+    else if (est.isFile() && name.endsWith(ext)) out.push(full);
+  }
+  return out;
+}
+
+const jsParts = [];
+if (fs.existsSync(jsPath)) jsParts.push(fs.readFileSync(jsPath, "utf8"));
+const modularJsDir = path.join(path.dirname(jsPath), "admin", "js");
+const modularJsFiles = collectFilesByExt(modularJsDir, ".js");
+for (const mf of modularJsFiles) jsParts.push(fs.readFileSync(mf, "utf8"));
+const src = jsParts.join("\n");
+const jsLabel = modularJsFiles.length > 0 ? (jsPath + " + " + modularJsDir + " (" + modularJsFiles.length + " files)") : jsPath;
 
 function extractFn(name) {
   const markers = ["async function " + name + "(", "function " + name + "("];
@@ -436,12 +462,12 @@ assert(errDoc.querySelector("parsererror") !== null, "malformed XML must emit pa
 
 const sanSrc = extractFn("imgStudioSanitizeSvg");
 if (!sanSrc) {
-  console.error("FAIL [admin_ui_runtime_gate]: missing imgStudioSanitizeSvg in " + jsPath);
+  console.error("FAIL [admin_ui_runtime_gate]: missing imgStudioSanitizeSvg in " + jsLabel);
   process.exit(1);
 }
 const snippetSrc = extractFn("buildConnectSnippet");
 if (!snippetSrc) {
-  console.error("FAIL [admin_ui_runtime_gate]: missing buildConnectSnippet in " + jsPath);
+  console.error("FAIL [admin_ui_runtime_gate]: missing buildConnectSnippet in " + jsLabel);
   process.exit(1);
 }
 const svgConsts = [
@@ -536,9 +562,12 @@ if (goodRes && typeof goodRes === "object") {
 // Verify UI action dispatcher DOM IDs exist in web/admin.html (fail-closed if missing or 0 IDs).
 let checkedIds = 0;
 const uiActionSrc = extractFn("imgStudioAgentHandleUiAction");
-assert(uiActionSrc, "FAIL [admin_ui_runtime_gate]: missing imgStudioAgentHandleUiAction dispatcher in " + jsPath);
+assert(uiActionSrc, "FAIL [admin_ui_runtime_gate]: missing imgStudioAgentHandleUiAction dispatcher in " + jsLabel);
 if (htmlPath && fs.existsSync(htmlPath)) {
-  const html = fs.readFileSync(htmlPath, "utf8");
+  const htmlParts = [fs.readFileSync(htmlPath, "utf8")];
+  const partialsDir = path.join(path.dirname(htmlPath), "admin", "partials");
+  for (const pf of collectFilesByExt(partialsDir, ".html")) htmlParts.push(fs.readFileSync(pf, "utf8"));
+  const html = htmlParts.join("\n");
   const idSet = new Set();
   const idRe = /\bid=["\x27]([^"\x27]+)["\x27]/g;
   let im;
@@ -629,6 +658,7 @@ const pollSimBox = {
   timer: 0,
   POLL_MS: 2000,
   paused: false,
+  state: { timer: 0, POLL_MS: 2000, paused: false },
   document: { hidden: false },
   esvSseState: { connected: false, persistentStream: false, usingFallback: false, lastEpoch: 1 },
   pollAll: () => { pollTimerFired++; },
@@ -794,6 +824,7 @@ const noSurfBox = {
   timer: 0,
   POLL_MS: 2000,
   paused: false,
+  state: { timer: 0, POLL_MS: 2000, paused: false },
   document: { hidden: false, querySelector: () => mkPanel(false, "", false, null) },
   esvSseState: { connected: false, persistentStream: false },
   pollAll: () => { noSurfPollCalls++; },
@@ -815,6 +846,7 @@ const edgeBox = {
   ESV_SSE_MAX_SETTLE_MS: 1600,
   Date: { now: () => fakeNowMs },
   paused: false,
+  state: { paused: false },
   document: { hidden: false, getElementById: () => null, querySelector: () => mkPanel(true, "", false, null) },
   esvSseState: { edgeTimer: 0, edgeFirstQueuedAt: 0, edgeTopics: Object.create(null) },
   setTimeout: (fn, ms) => { edgeCb = fn; edgeLastDelay = ms; return ++edgeTimerId; },
@@ -862,6 +894,7 @@ const kaBox = {
   lastOkAt: 99000,
   downSince: 0,
   downNote: "",
+  state: { POLL_MS: 2000, paused: false, lastOkAt: 99000, downSince: 0, downNote: "" },
   Date: { now: () => kaNowMs },
   el: () => kaSpan,
   document: { hidden: false, getElementById: (id) => (id === "stale_alarm_banner" ? kaBanner : null) },
@@ -958,5 +991,5 @@ const iouNeg = checkLayoutBoundsParity(
 assert.strictEqual(iouNeg.ok, false, "shifted a11y box must fail layout-bounds IoU parity");
 assert.strictEqual(iouNeg.failures.length, 1, "expected 1 IoU failure for shifted box");
 
-console.log("PASS [admin_ui_runtime_gate]: node --check + real DOM/SVG VM harness (12 attacks + local url(#g) + WP-11b + WP-11c A1-#77/#89 + A2-N2 IoU) + action DOM IDs=" + checkedIds + " GREEN (" + jsPath + ")");
+console.log("PASS [admin_ui_runtime_gate]: node --check + real DOM/SVG VM harness (12 attacks + local url(#g) + WP-11b + WP-11c A1-#77/#89 + A2-N2 IoU) + action DOM IDs=" + checkedIds + " GREEN (" + jsLabel + ")");
 '

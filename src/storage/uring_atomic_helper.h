@@ -3,6 +3,10 @@
 
 #include <stdint.h>
 
+static inline uint32_t esv_atomic_load_acquire_u32(const uint32_t* p);
+static inline void esv_atomic_store_release_u32(uint32_t* p, uint32_t v);
+
+#if !defined(V3CACHE_NATIVE_INTERFACE) || defined(V3CACHE_NATIVE_OWNER)
 static inline uint32_t esv_atomic_load_acquire_u32(const uint32_t* p) {
 #ifdef __TINYC__
 #if defined(__x86_64__)
@@ -36,5 +40,6 @@ static inline void esv_atomic_store_release_u32(uint32_t* p, uint32_t v) {
     __atomic_store_n(p, v, __ATOMIC_RELEASE);
 #endif
 }
+#endif /* !defined(V3CACHE_NATIVE_INTERFACE) || defined(V3CACHE_NATIVE_OWNER) */
 
 #endif

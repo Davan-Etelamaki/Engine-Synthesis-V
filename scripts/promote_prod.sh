@@ -513,8 +513,8 @@ do_swap() {
 	acquire_promote_lock "$LOCK_FILE"
 	trap 'release_promote_lock; trap - RETURN' RETURN
 	verify_receipt_and_freshness "$repo"
-	risk_gate="${repo}/scripts/gates/release_risk_gate.sh"
-	[[ -f "$risk_gate" ]] || risk_gate="${SCRIPT_DIR}/gates/release_risk_gate.sh"
+	risk_gate="${repo}/scripts/gates/release_integrity/release_risk_gate.sh"
+	[[ -f "$risk_gate" ]] || risk_gate="${SCRIPT_DIR}/gates/release_integrity/release_risk_gate.sh"
 	[[ -f "$risk_gate" ]] || { echo "ERROR: missing release_risk_gate.sh (${risk_gate})" >&2; return 1; }
 	bash "$risk_gate" --repo "$repo" || { echo "ERROR: release_risk_gate.sh blocked promotion" >&2; return 1; }
 	[[ -n "$WK_SOCK" && -S "$WK_SOCK" ]] || { echo "ERROR: --wk-sock must point to an existing UNIX socket (got '${WK_SOCK}')" >&2; return 1; }

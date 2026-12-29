@@ -115,11 +115,11 @@ int main() {
     }
 
     // 1. Two overlapping graphs on s1: destroying graph 1 must keep pin & retired list.
-    REQUIRE(es_stream_graph_pin_begin(s1) == ES_OK, "pin_begin s1 #1");
-    REQUIRE(es_stream_graph_pin_begin(s1) == ES_OK, "pin_begin s1 #2");
+    REQUIRE(es_stream_graph_pin_begin(reinterpret_cast<es_stream_t>(s1)) == ES_OK, "pin_begin s1 #1");
+    REQUIRE(es_stream_graph_pin_begin(reinterpret_cast<es_stream_t>(s1)) == ES_OK, "pin_begin s1 #2");
     REQUIRE(es_internal::es_get_stream_graph_pin_count(s1) == 2, "pin count must be 2");
 
-    REQUIRE(es_stream_graph_pin_end(s1) == ES_OK, "pin_end s1 #1");
+    REQUIRE(es_stream_graph_pin_end(reinterpret_cast<es_stream_t>(s1)) == ES_OK, "pin_end s1 #1");
     REQUIRE(es_internal::es_get_stream_graph_pin_count(s1) == 1, "pin count must be 1");
     auto* sl1 = find_slot(dev, s1);
     REQUIRE(sl1 != nullptr && sl1->pinned_by_graph, "s1 must remain pinned after destroying graph 1");
@@ -130,7 +130,7 @@ int main() {
     }
 
     // 2. Destroying graph 2 clears pinned_by_graph, invokes cb, and drains retired buffers.
-    REQUIRE(es_stream_graph_pin_end(s1) == ES_OK, "pin_end s1 #2");
+    REQUIRE(es_stream_graph_pin_end(reinterpret_cast<es_stream_t>(s1)) == ES_OK, "pin_end s1 #2");
     REQUIRE(es_internal::es_get_stream_graph_pin_count(s1) == 0, "pin count must be 0");
     sl1 = find_slot(dev, s1);
     REQUIRE(sl1 != nullptr && !sl1->pinned_by_graph, "s1 must be unpinned when refcount hits 0");
@@ -141,7 +141,7 @@ int main() {
     }
 
     // 3. Sabotage / underflow guard: extra unpin returns ES_ERR_INVALID_ARG, clamps at 0.
-    const bool sabotage_underflow_ok = (es_stream_graph_pin_end(s1) == ES_ERR_INVALID_ARG);
+    const bool sabotage_underflow_ok = (es_stream_graph_pin_end(reinterpret_cast<es_stream_t>(s1)) == ES_ERR_INVALID_ARG);
     REQUIRE(sabotage_underflow_ok, "underflow must return ES_ERR_INVALID_ARG");
     REQUIRE(es_internal::es_get_stream_graph_pin_count(s1) == 0, "underflow must clamp at 0");
     REQUIRE(g_cb_calls.load() == 1, "underflow must not fire unpin cb again");
@@ -161,16 +161,16 @@ int main() {
         }
         REQUIRE(g_retired[dev] != nullptr, "expected retired buffer for multi-stream test");
     }
-    REQUIRE(es_stream_graph_pin_begin(s1) == ES_OK, "pin s1 multi");
-    REQUIRE(es_stream_graph_pin_begin(s2) == ES_OK, "pin s2 multi");
-    REQUIRE(es_stream_graph_pin_end(s1) == ES_OK, "unpin s1 multi");
+    REQUIRE(es_stream_graph_pin_begin(reinterpret_cast<es_stream_t>(s1)) == ES_OK, "pin s1 multi");
+    REQUIRE(es_stream_graph_pin_begin(reinterpret_cast<es_stream_t>(s2)) == ES_OK, "pin s2 multi");
+    REQUIRE(es_stream_graph_pin_end(reinterpret_cast<es_stream_t>(s1)) == ES_OK, "unpin s1 multi");
     REQUIRE(!find_slot(dev, s1)->pinned_by_graph, "s1 unpinned");
     REQUIRE(find_slot(dev, s2)->pinned_by_graph, "s2 must stay pinned");
     {
         std::lock_guard<std::mutex> lock(g_pool_mu);
         REQUIRE(g_retired[dev] != nullptr, "retired drain must defer while s2 graph active");
     }
-    REQUIRE(es_stream_graph_pin_end(s2) == ES_OK, "unpin s2 multi");
+    REQUIRE(es_stream_graph_pin_end(reinterpret_cast<es_stream_t>(s2)) == ES_OK, "unpin s2 multi");
     REQUIRE(!find_slot(dev, s2)->pinned_by_graph, "s2 unpinned");
     {
         std::lock_guard<std::mutex> lock(g_pool_mu);
@@ -194,7 +194,7 @@ int main() {
             }
         }
     }
-    REQUIRE(es_stream_graph_pin_begin(s3) == ES_OK, "leaked pin s3");
+    REQUIRE(es_stream_graph_pin_begin(reinterpret_cast<es_stream_t>(s3)) == ES_OK, "leaked pin s3");
     es_internal::es_run_stream_cleanups(s3);
     REQUIRE(es_internal::es_get_stream_graph_pin_count(s3) == 0, "cleanup must reset pin slot");
     {
@@ -211,13 +211,13 @@ int main() {
                 "canary corrupted on pinned buffer retained across es_run_stream_cleanups");
     }
     REQUIRE(std::isnan(h_p3_read[kCanElems]), "NaN poison lost on retained pinned buffer");
-    REQUIRE(es_stream_graph_pin_begin(s1) == ES_OK, "drain pin s1");
-    REQUIRE(es_stream_graph_pin_end(s1) == ES_OK, "drain unpin s1");
+    REQUIRE(es_stream_graph_pin_begin(reinterpret_cast<es_stream_t>(s1)) == ES_OK, "drain pin s1");
+    REQUIRE(es_stream_graph_pin_end(reinterpret_cast<es_stream_t>(s1)) == ES_OK, "drain unpin s1");
     {
         std::lock_guard<std::mutex> lock(g_pool_mu);
         REQUIRE(g_retired[dev] == nullptr, "retired buffer must drain cleanly after unpin");
     }
-    REQUIRE(es_stream_graph_pin_begin(s2) == ES_OK, "leaked pin s2");
+    REQUIRE(es_stream_graph_pin_begin(reinterpret_cast<es_stream_t>(s2)) == ES_OK, "leaked pin s2");
     es_internal::es_run_stream_cleanups(s2);
     REQUIRE(es_internal::es_get_stream_graph_pin_count(s2) == 0, "cleanup must reset pin slot");
     es_internal::es_run_stream_cleanups(s1);

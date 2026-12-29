@@ -3,6 +3,7 @@
 //   es_gdn_single_pass_kq_step_f32, es_householder_qr_beta_lloydmax_f32, es_kronecker_lstm_chunk_f32,
 //   es_thin_m_apage_dual_attn_f16.
 // Invariants: max_abs and rel_l2 vs FP32 reference with NaN safety checks.
+#include "es_kernels/ops.h"
 #include "test_common.cuh"
 #include <cuda_fp8.h>
 

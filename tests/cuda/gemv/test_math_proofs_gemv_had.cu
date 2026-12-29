@@ -1,6 +1,7 @@
 // Scope: First-principles math proofs for FWHT-128, EXL3 Hadamard, dense/dual/QKV GEMV, and NVFP4.
 // Targets: es_gemv_{dense,dense_dual,exl3_had,exl3_had_dual,exl3_had_qkv_deinterleave,nvfp4*}.
 // Invariants: Parseval/involution, linearity, superposition, NaN poison, HBM roofline, and sabotage RED arm.
+#include "es_kernels/gemv.h"
 #include "exl3_ref.cuh"
 #include "test_common.cuh"
 

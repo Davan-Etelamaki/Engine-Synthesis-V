@@ -2,11 +2,8 @@ module storage
 
 import os
 import sync
+import sys
 import time
-
-#include <errno.h>
-#include <fcntl.h>
-#include <unistd.h>
 
 pub struct DiskPrefetchJob {
 pub:
@@ -91,10 +88,10 @@ pub fn new_disk_prefetch_ring(max_workers int) DiskPrefetchRing {
 fn pread_all(fd int, dst voidptr, length int, offset u64) int {
 	mut total := 0
 	for total < length {
-		got := C.pread(fd, unsafe { voidptr(u64(dst) + u64(total)) }, u64(length - total),
+		got := sys.pread(fd, unsafe { voidptr(u64(dst) + u64(total)) }, u64(length - total),
 			i64(offset + u64(total)))
 		if got < 0 {
-			if C.errno == C.EINTR {
+			if sys.last_errno() == sys.eintr {
 				continue
 			}
 			break
@@ -110,10 +107,10 @@ fn pread_all(fd int, dst voidptr, length int, offset u64) int {
 fn pwrite_all(fd int, src voidptr, length int, offset u64) int {
 	mut written := 0
 	for written < length {
-		n := C.pwrite(fd, unsafe { voidptr(u64(src) + u64(written)) }, u64(length - written),
+		n := sys.pwrite(fd, unsafe { voidptr(u64(src) + u64(written)) }, u64(length - written),
 			i64(offset + u64(written)))
 		if n < 0 {
-			if C.errno == C.EINTR {
+			if sys.last_errno() == sys.eintr {
 				continue
 			}
 			break
@@ -143,13 +140,13 @@ fn disk_prefetch_exec_range(jobs_ptr voidptr, results_ptr voidptr, result_lens v
 		mut opened_tmp := false
 		if fd < 0 {
 			flags := if job.use_o_direct {
-				C.O_RDONLY | disk_open_safe_flags | disk_o_direct
+				sys.o_rdonly | disk_open_safe_flags | disk_o_direct
 			} else {
-				C.O_RDONLY | disk_open_safe_flags
+				sys.o_rdonly | disk_open_safe_flags
 			}
-			fd = C.open(&char(job.path.str), flags, u32(0))
+			fd = sys.open(job.path, flags)
 			if fd < 0 && job.use_o_direct {
-				fd = C.open(&char(job.path.str), C.O_RDONLY | disk_open_safe_flags, u32(0))
+				fd = sys.open(job.path, sys.o_rdonly | disk_open_safe_flags)
 			}
 			if fd < 0 {
 				unsafe {
@@ -164,12 +161,11 @@ fn disk_prefetch_exec_range(jobs_ptr voidptr, results_ptr voidptr, result_lens v
 		if job.use_o_direct {
 			aligned_len := int(align4k(u64(job.length)))
 			if u64(aligned_len) > unsafe { *abuf_cap_ptr } {
-				mut new_abuf := unsafe { nil }
-				if C.posix_memalign(&new_abuf, u64(4096), u64(aligned_len)) == 0
-					&& new_abuf != unsafe { nil } {
+				pm_rc, new_abuf := sys.posix_memalign(u64(4096), u64(aligned_len))
+				if pm_rc == 0 && new_abuf != unsafe { nil } {
 					unsafe {
 						if *abuf_ptr != nil {
-							C.free(*abuf_ptr)
+							sys.c_free(*abuf_ptr)
 						}
 						*abuf_ptr = new_abuf
 						*abuf_cap_ptr = u64(aligned_len)
@@ -181,15 +177,15 @@ fn disk_prefetch_exec_range(jobs_ptr voidptr, results_ptr voidptr, result_lens v
 			if abuf != unsafe { nil } && abuf_cap >= u64(aligned_len) {
 				total = pread_all(fd, abuf, aligned_len, job.offset)
 				if total >= job.length {
-					unsafe { C.memcpy(dst, abuf, u64(job.length)) }
+					unsafe { sys.c_memcpy(dst, abuf, u64(job.length)) }
 				}
 			}
 			if total < job.length {
-				bfd := C.open(&char(job.path.str), C.O_RDONLY | disk_open_safe_flags, u32(0))
+				bfd := sys.open(job.path, sys.o_rdonly | disk_open_safe_flags)
 				if bfd >= 0 {
 					total = pread_all(bfd, dst, job.length, job.offset)
-					if C.close(bfd) != 0 {
-						eprintln('[disk_prefetch] WARN: close failed on buffered fallback ${job.path} (errno=${C.errno})')
+					if sys.close(bfd) != 0 {
+						eprintln('[disk_prefetch] WARN: close failed on buffered fallback ${job.path} (errno=${sys.last_errno()})')
 					}
 				}
 			}
@@ -197,7 +193,7 @@ fn disk_prefetch_exec_range(jobs_ptr voidptr, results_ptr voidptr, result_lens v
 			total = pread_all(fd, dst, job.length, job.offset)
 		}
 		if opened_tmp {
-			C.close(fd)
+			sys.close(fd)
 		}
 		mut ok := total >= job.length
 		if ok {
@@ -218,7 +214,7 @@ fn disk_prefetch_pool_worker(work_ch chan DiskPrefetchWorkItem) {
 	mut abuf_cap := u64(0)
 	defer {
 		if abuf != unsafe { nil } {
-			C.free(abuf)
+			sys.c_free(abuf)
 		}
 	}
 	for {
@@ -269,7 +265,7 @@ pub fn (mut r DiskPrefetchRing) close() {
 		r.work_ch.close()
 	}
 	if r.sync_abuf != unsafe { nil } {
-		C.free(r.sync_abuf)
+		sys.c_free(r.sync_abuf)
 		r.sync_abuf = unsafe { nil }
 		r.sync_abuf_cap = 0
 	}
@@ -348,7 +344,7 @@ pub fn (mut r DiskPrefetchRing) issue_prefetch(jobs []DiskPrefetchJob, hashes []
 			disk_prefetch_exec_range(ticket.jobs.data, ticket.ptrs.data, ticket.lens.data, 0,
 				ticket.jobs.len, &local_abuf, &local_cap)
 			if local_abuf != unsafe { nil } {
-				C.free(local_abuf)
+				sys.c_free(local_abuf)
 			}
 		} else {
 			disk_prefetch_exec_range(ticket.jobs.data, ticket.ptrs.data, ticket.lens.data, 0,
@@ -427,16 +423,14 @@ pub fn probe_volume(dir string) VolumeProbeResult {
 	mut tmp_path := unique_temp_path(os.join_path(target_dir, '.disk_tier_probe'))
 	mut created_probe := false
 
-	mut wbuf := unsafe { nil }
-	mut rbuf := unsafe { nil }
-	wrc := C.posix_memalign(&wbuf, u64(4096), u64(probe_sz))
-	rrc := C.posix_memalign(&rbuf, u64(4096), u64(probe_sz))
+	wrc, wbuf := sys.posix_memalign(u64(4096), u64(probe_sz))
+	rrc, rbuf := sys.posix_memalign(u64(4096), u64(probe_sz))
 	if wrc != 0 || rrc != 0 || wbuf == unsafe { nil } || rbuf == unsafe { nil } {
 		if wbuf != unsafe { nil } {
-			C.free(wbuf)
+			sys.c_free(wbuf)
 		}
 		if rbuf != unsafe { nil } {
-			C.free(rbuf)
+			sys.c_free(rbuf)
 		}
 		return VolumeProbeResult{
 			dir:                     target_dir
@@ -446,8 +440,8 @@ pub fn probe_volume(dir string) VolumeProbeResult {
 		}
 	}
 	defer {
-		C.free(wbuf)
-		C.free(rbuf)
+		sys.c_free(wbuf)
+		sys.c_free(rbuf)
 		if created_probe {
 			remove_tmp_checked(tmp_path, 'disk_tier_probe_tmp')
 		}
@@ -459,12 +453,12 @@ pub fn probe_volume(dir string) VolumeProbeResult {
 		for i := 0; i < probe_sz; i++ {
 			wp[i] = u8((i * 31 + 17) & 0xff)
 		}
-		C.memset(rbuf, 0, u64(probe_sz))
+		sys.c_memset(rbuf, 0, u64(probe_sz))
 	}
 
 	mut o_direct_ok := false
-	mut fd := C.open(&char(tmp_path.str),
-		C.O_RDWR | C.O_CREAT | C.O_EXCL | disk_open_safe_flags | disk_o_direct, u32(0o600))
+	mut fd := sys.open_mode(tmp_path,
+		sys.o_rdwr | sys.o_creat | sys.o_excl | disk_open_safe_flags | disk_o_direct, u32(0o600))
 	mut w_ns := i64(0)
 	mut r_ns := i64(0)
 
@@ -475,8 +469,8 @@ pub fn probe_volume(dir string) VolumeProbeResult {
 		t1 := time.sys_mono_now()
 		rn := if wn == probe_sz { pread_all(fd, rbuf, probe_sz, 0) } else { 0 }
 		t2 := time.sys_mono_now()
-		if C.close(fd) != 0 {
-			eprintln('[disk_prefetch] WARN: close failed on O_DIRECT probe ${tmp_path} (errno=${C.errno})')
+		if sys.close(fd) != 0 {
+			eprintln('[disk_prefetch] WARN: close failed on O_DIRECT probe ${tmp_path} (errno=${sys.last_errno()})')
 		}
 		if wn == probe_sz && rn == probe_sz {
 			o_direct_ok = true
@@ -491,8 +485,8 @@ pub fn probe_volume(dir string) VolumeProbeResult {
 			created_probe = false
 		}
 		tmp_path = unique_temp_path(os.join_path(target_dir, '.disk_tier_probe'))
-		fd = C.open(&char(tmp_path.str),
-			C.O_RDWR | C.O_CREAT | C.O_EXCL | disk_open_safe_flags, u32(0o600))
+		fd = sys.open_mode(tmp_path,
+			sys.o_rdwr | sys.o_creat | sys.o_excl | disk_open_safe_flags, u32(0o600))
 		if fd < 0 {
 			return VolumeProbeResult{
 				dir:                     target_dir
@@ -510,8 +504,8 @@ pub fn probe_volume(dir string) VolumeProbeResult {
 		t1 := time.sys_mono_now()
 		_ = if wn == probe_sz { pread_all(fd, rbuf, probe_sz, 0) } else { 0 }
 		t2 := time.sys_mono_now()
-		if C.close(fd) != 0 {
-			eprintln('[disk_prefetch] WARN: close failed on buffered probe ${tmp_path} (errno=${C.errno})')
+		if sys.close(fd) != 0 {
+			eprintln('[disk_prefetch] WARN: close failed on buffered probe ${tmp_path} (errno=${sys.last_errno()})')
 		}
 		w_ns = t1 - t0
 		r_ns = t2 - t1
@@ -574,8 +568,8 @@ fn (mut r AlignedRingAllocator) ensure_init() bool {
 	r.slot_size = aligned_ring_default_slot_bytes
 	r.slots = aligned_ring_default_slots
 	total := u64(r.slot_size) * u64(r.slots)
-	mut mem := unsafe { nil }
-	if C.posix_memalign(&mem, u64(4096), total) == 0 && mem != unsafe { nil } {
+	pm_rc, mem := sys.posix_memalign(u64(4096), total)
+	if pm_rc == 0 && mem != unsafe { nil } {
 		r.base = mem
 		r.cursor = 0
 		r.in_use = 0
@@ -624,7 +618,7 @@ fn (mut r AlignedRingAllocator) release(ptr voidptr) bool {
 
 fn (mut r AlignedRingAllocator) clear() {
 	if r.base != unsafe { nil } {
-		C.free(r.base)
+		sys.c_free(r.base)
 		r.base = unsafe { nil }
 	}
 	r.cursor = 0

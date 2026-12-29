@@ -186,3 +186,4 @@ void test_gemv_nvfp4(const TestArgs& args, int& fails) {
     CUDA_CHECK(cudaFree(d_sc));
     CUDA_CHECK(cudaFree(d_y));
 }
+#include "es_kernels/gemv.h"

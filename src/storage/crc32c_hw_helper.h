@@ -5,6 +5,16 @@
 
 #if (defined(__x86_64__) || defined(_M_X64)) && defined(__SSE4_2__)
 #define ESV_HAS_HW_CRC32C 1
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+#define ESV_HAS_HW_CRC32C 1
+#else
+#define ESV_HAS_HW_CRC32C 0
+#endif
+
+static inline uint32_t esv_crc32c_hw(const uint8_t* data, uint64_t len);
+
+#if !defined(V3CACHE_NATIVE_INTERFACE) || defined(V3CACHE_NATIVE_OWNER)
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__SSE4_2__)
 static inline uint32_t esv_crc32c_hw(const uint8_t* data, uint64_t len) {
     uint64_t crc = 0xffffffffULL;
     uint64_t i = 0;
@@ -22,7 +32,6 @@ static inline uint32_t esv_crc32c_hw(const uint8_t* data, uint64_t len) {
 }
 #elif defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
 #include <arm_acle.h>
-#define ESV_HAS_HW_CRC32C 1
 static inline uint32_t esv_crc32c_hw(const uint8_t* data, uint64_t len) {
     uint32_t crc = 0xffffffffU;
     uint64_t i = 0;
@@ -39,12 +48,12 @@ static inline uint32_t esv_crc32c_hw(const uint8_t* data, uint64_t len) {
     return ~crc;
 }
 #else
-#define ESV_HAS_HW_CRC32C 0
 static inline uint32_t esv_crc32c_hw(const uint8_t* data, uint64_t len) {
     (void)data;
     (void)len;
     return 0U;
 }
 #endif
+#endif /* !defined(V3CACHE_NATIVE_INTERFACE) || defined(V3CACHE_NATIVE_OWNER) */
 
 #endif

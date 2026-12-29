@@ -1,7 +1,8 @@
 // Scope: Multi-scale residual VQ step/upsample accumulation and 4-warp split-KV SWA attention.
 // Targets: es_ncm_residual_vq_step_f16, es_ncm_upsample_accum_f16, es_kv_swa_4warp_splitkv_f16.
 // Invariants: ULP and max_err bounds vs reference, poison checks, and NCM boundary handling.
-#include "es_kernels.h"
+#include "es_kernels/kv_attn.h"
+#include "es_kernels/ops.h"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <algorithm>

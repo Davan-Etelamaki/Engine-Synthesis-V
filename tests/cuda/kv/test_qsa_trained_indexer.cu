@@ -1,6 +1,7 @@
 // Scope: Trained QSA 4-token indexer compression and top-k scoring verification.
 // Targets: es_qsa_indexer_compress_4tok_f16, es_qsa_indexer_score_topk_f16.
 // Invariants: max_abs/max_err/rel_l2 vs CPU ref, deterministic tie-breaking, hot-page recency, sabotage flip.
+#include "es_kernels/kv_cache.h"
 #include "test_common.cuh"
 #include <algorithm>
 #include <numeric>
@@ -13,7 +14,7 @@ extern "C" int es_qsa_indexer_compress_4tok_f16(
     int n_heads,
     int head_dim,
     int compress_ratio,
-    void* stream);
+    es_stream_t stream);
 
 extern "C" int es_qsa_indexer_score_topk_f16(
     int* out_block_ids,
@@ -28,7 +29,7 @@ extern "C" int es_qsa_indexer_score_topk_f16(
     int top_k,
     int page_blocks,
     int token_pos,
-    void* stream);
+    es_stream_t stream);
 
 namespace {
 

@@ -1,6 +1,9 @@
 // Scope: SealKV mirror/kvarn dequant, NVFP4 paged decode, FA2 prefill, PHOTON, and triangle-mix prefill.
 // Targets: es_sealkv_seal_page_kvarn, es_nvfp4_{dequant_kv_layer_f16_kvarn,paged_attn_decode}, es_flash_attn_*.
 // Invariants: max_abs/rel_l2 vs FP32 ref, NaN poison guards, HBM roofline, and sabotage RED arm.
+#include "es_kernels/kv_attn.h"
+#include "es_kernels/kv_cache.h"
+#include "es_kernels/ops.h"
 #include "test_common.cuh"
 #include <cuda_fp8.h>
 #include <algorithm>

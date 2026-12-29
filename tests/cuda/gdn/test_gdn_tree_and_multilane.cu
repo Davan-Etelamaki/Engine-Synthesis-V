@@ -2,6 +2,7 @@
 // Targets: es_gdn_tree_{keep_commit,verify_strahler}_v2, es_gdn_proj_replay_many_v2,
 //   es_gdn_step_v2{,_f16state}.
 // Invariants: max_abs and rel_l2 equivalence against sequential reference across tree branches and lanes.
+#include "es_kernels/gdn.h"
 #include "test_common.cuh"
 
 extern "C" {
@@ -414,7 +415,7 @@ void run_tree_suite(const char* dtype_tag, const TestArgs& args, int& fail_count
                 d_base_conv, d_base_ssm,
                 d_acc, d_slots, 0, keep,
                 kh, dk, vh, dv, num_gdn_layers, slots, gf, target_layer,
-                state_is_f16, aux_stream);
+                state_is_f16, reinterpret_cast<es_stream_t>(aux_stream));
             CUDA_CHECK(cudaStreamEndCapture(aux_stream, &graph));
             CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
             CUDA_CHECK(cudaGraphLaunch(exec, aux_stream));
@@ -428,7 +429,7 @@ void run_tree_suite(const char* dtype_tag, const TestArgs& args, int& fail_count
                 d_base_conv, d_base_ssm,
                 d_acc, d_slots, 0, keep,
                 kh, dk, vh, dv, num_gdn_layers, slots, gf, target_layer,
-                state_is_f16, aux_stream);
+                state_is_f16, reinterpret_cast<es_stream_t>(aux_stream));
             CUDA_CHECK(cudaStreamSynchronize(aux_stream));
         }
 
@@ -631,7 +632,7 @@ void run_multilane_suite(const char* dtype_tag, const TestArgs& args, int& fail_
         d_base_conv, d_base_ssm,
         d_slots, d_keep, num_lanes, lane_proj_stride,
         kh, dk, vh, dv, num_gdn_layers, slots, gf, target_layer,
-        state_is_f16, aux_stream);
+        state_is_f16, reinterpret_cast<es_stream_t>(aux_stream));
     CUDA_CHECK(cudaStreamSynchronize(aux_stream));
 
     CUDA_CHECK(cudaMemcpy(h_got_conv.data(), d_base_conv, total_conv_elems * sizeof(half), cudaMemcpyDeviceToHost));
@@ -651,7 +652,7 @@ void run_multilane_suite(const char* dtype_tag, const TestArgs& args, int& fail_
                 d_base_conv, d_base_ssm,
                 d_slots, d_keep, num_lanes, lane_proj_stride,
                 kh, dk, vh, dv, num_gdn_layers, slots, gf, target_layer,
-                state_is_f16, aux_stream);
+                state_is_f16, reinterpret_cast<es_stream_t>(aux_stream));
         }, args.warmup, args.iters, aux_stream);
     }
 
@@ -676,7 +677,7 @@ void run_multilane_suite(const char* dtype_tag, const TestArgs& args, int& fail_
             d_base_conv, d_base_ssm,
             d_slots, d_keep, num_lanes, lane_proj_stride,
             kh, dk, vh, dv, num_gdn_layers, slots, gf, target_layer,
-            state_is_f16, aux_stream);
+            state_is_f16, reinterpret_cast<es_stream_t>(aux_stream));
         CUDA_CHECK(cudaStreamEndCapture(aux_stream, &graph));
         CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
         CUDA_CHECK(cudaGraphLaunch(exec, aux_stream));

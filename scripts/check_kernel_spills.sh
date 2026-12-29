@@ -41,12 +41,12 @@ drain_parallel_logs() {
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-if [[ -f "${SCRIPT_DIR}/lib/cpu_budget.sh" ]]; then
-    # shellcheck source=lib/cpu_budget.sh
-    source "${SCRIPT_DIR}/lib/cpu_budget.sh"
+if [[ -f "${SCRIPT_DIR}/lib/verify_cov/cpu_budget.sh" ]]; then
+    # shellcheck source=lib/verify_cov/cpu_budget.sh
+    source "${SCRIPT_DIR}/lib/verify_cov/cpu_budget.sh"
 fi
-# shellcheck source=lib/kernel_spills_inspect.sh
-source "${SCRIPT_DIR}/lib/kernel_spills_inspect.sh"
+# shellcheck source=lib/gate_helpers/kernel_spills_inspect.sh
+source "${SCRIPT_DIR}/lib/gate_helpers/kernel_spills_inspect.sh"
 _cks_run_lowprio() {
     if declare -F esv_run_lowprio >/dev/null 2>&1; then
         esv_run_lowprio "$@"
@@ -589,11 +589,11 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "${SELF_TEST}" -eq 1 ]]; then
-    if [[ ! -f "${SCRIPT_DIR}/lib/kernel_spills_selftest.sh" ]]; then
-        echo "FATAL: missing ${SCRIPT_DIR}/lib/kernel_spills_selftest.sh" >&2
+    if [[ ! -f "${SCRIPT_DIR}/lib/gate_helpers/kernel_spills_selftest.sh" ]]; then
+        echo "FATAL: missing ${SCRIPT_DIR}/lib/gate_helpers/kernel_spills_selftest.sh" >&2
         exit 1
     fi
-    source "${SCRIPT_DIR}/lib/kernel_spills_selftest.sh"
+    source "${SCRIPT_DIR}/lib/gate_helpers/kernel_spills_selftest.sh"
     _cks_run_self_test
     exit 0
 fi
@@ -636,7 +636,7 @@ SPILLS_CI_META=""
 compute_spills_receipt() {
     [[ "${REPORT_ONLY}" -eq 0 ]] || return 0
     command -v sha256sum >/dev/null 2>&1 || return 0
-    SPILLS_SELF_SHA="$(sha256sum "${SPILLS_SELF_PATH}" "${SCRIPT_DIR}/lib/kernel_spills_inspect.sh" | sha256sum | awk '{print $1}')" || return 0
+    SPILLS_SELF_SHA="$(sha256sum "${SPILLS_SELF_PATH}" "${SCRIPT_DIR}/lib/gate_helpers/kernel_spills_inspect.sh" | sha256sum | awk '{print $1}')" || return 0
     SPILLS_CU_META="$(stat -c '%n:%Y:%s' "${CUOBJDUMP}" 2>/dev/null || printf '%s' "${CUOBJDUMP}")"
     SPILLS_CI_META=""
     if [[ -x "${CUDA_INSPECT_BIN}" ]]; then
@@ -727,13 +727,31 @@ if [[ -n "${SPILLS_CAPTURE_OUT}" ]]; then
 fi
 
 overall_rc=0
-diffusion_cu_has_global() {
+find_diffusion_cu_file() {
     local base="$1"
-    local cu_file="${REPO_ROOT}/kernels/cuda/diffusion/${base}.cu"
-    # Fail closed if the matching .cu source file is absent.
-    if [[ ! -f "${cu_file}" ]]; then
+    local direct="${REPO_ROOT}/kernels/cuda/diffusion/${base}.cu"
+    if [[ -f "${direct}" ]]; then
+        printf '%s\n' "${direct}"
         return 0
     fi
+    local -a matches=()
+    local f
+    shopt -s nullglob
+    for f in "${REPO_ROOT}"/kernels/cuda/diffusion/*/"${base}.cu"; do
+        matches+=("${f}")
+    done
+    shopt -u nullglob
+    if [[ "${#matches[@]}" -eq 1 ]]; then
+        printf '%s\n' "${matches[0]}"
+        return 0
+    fi
+    return 1
+}
+
+diffusion_cu_has_global() {
+    local base="$1"
+    local cu_file=""
+    cu_file="$(find_diffusion_cu_file "${base}")" || return 0
     if [[ ! -r "${cu_file}" ]]; then
         echo "FAIL [diffusion_cu_has_global]: cannot read ${cu_file}" >&2
         return 2
@@ -950,7 +968,7 @@ _cks_per_obj_covers_diffusion() {
     shopt -s nullglob
     for extra_obj in "${diff_dir}"/*.o; do
         extra_base="$(basename "${extra_obj}" .o)"
-        if [[ ! -f "${REPO_ROOT}/kernels/cuda/diffusion/${extra_base}.cu" ]]; then
+        if ! find_diffusion_cu_file "${extra_base}" >/dev/null; then
             shopt -u nullglob
             return 1
         fi

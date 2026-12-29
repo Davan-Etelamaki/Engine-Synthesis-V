@@ -506,22 +506,20 @@ fn test_common_objs_strict_scope_isolation() {
 }
 
 fn test_cuda_proof_header_hash_filters_split_domain_headers() {
-	umbrella := '#ifndef ES_KERNELS_H\n#define ES_KERNELS_H\n#include "es_kernels/types.h"\n#include "es_kernels/gdn.h"\n#include "es_kernels/gemv.h"\n#include "es_kernels/custom_struct.h"\n#endif\n'
-	types_v1 := '#ifndef ES_KERNELS_TYPES_H\n#define ES_KERNELS_TYPES_H\ntypedef struct { int x; } es_t;\n#endif\n'
-	types_v2 := '#ifndef ES_KERNELS_TYPES_H\n#define ES_KERNELS_TYPES_H\ntypedef struct { int x; int y; } es_t;\n#endif\n'
+	types_v1 := '#ifndef ES_KERNELS_TYPES_H\n#define ES_KERNELS_TYPES_H\ntypedef struct { int x; } es_t;\n#include "es_kernels/gdn.h"\n#include "es_kernels/gemv.h"\n#include "es_kernels/custom_struct.h"\n#endif\n'
+	types_v2 := '#ifndef ES_KERNELS_TYPES_H\n#define ES_KERNELS_TYPES_H\ntypedef struct { int x; int y; } es_t;\n#include "es_kernels/gdn.h"\n#include "es_kernels/gemv.h"\n#include "es_kernels/custom_struct.h"\n#endif\n'
 	gdn_v1 := '#ifndef ES_KERNELS_GDN_H\n#define ES_KERNELS_GDN_H\nint es_gdn_foo(void);\n#endif\n'
 	gdn_v2 := '#ifndef ES_KERNELS_GDN_H\n#define ES_KERNELS_GDN_H\nint es_gdn_foo(int extra);\n#endif\n'
 	gemv_v1 := '#ifndef ES_KERNELS_GEMV_H\n#define ES_KERNELS_GEMV_H\nint es_gemv_bar(void);\n#endif\n'
 	custom_v1 := '#ifndef ES_CUSTOM_STRUCT_H\n#define ES_CUSTOM_STRUCT_H\ntypedef struct { int z; } es_c;\nint es_custom_fn(void);\n#endif\n'
 	custom_v2 := '#ifndef ES_CUSTOM_STRUCT_H\n#define ES_CUSTOM_STRUCT_H\ntypedef struct { int z; int w; } es_c;\nint es_custom_fn(void);\n#endif\n'
-	cu_gdn := '#include "es_kernels.h"\nint main() { return es_gdn_foo(); }\n'
-	cu_gemv := '#include "es_kernels.h"\nint main() { return es_gemv_bar(); }\n'
+	cu_gdn := '#include "es_kernels/types.h"\nint main() { return es_gdn_foo(); }\n'
+	cu_gemv := '#include "es_kernels/types.h"\nint main() { return es_gemv_bar(); }\n'
 
-	build_g := fn (t_src string, g_src string, c_src string, cu_gdn_s string, cu_gemv_s string, umb string, gm_src string) DepGraph {
+	build_g := fn (t_src string, g_src string, c_src string, cu_gdn_s string, cu_gemv_s string, gm_src string) DepGraph {
 		mut fh := map[string]string{}
 		mut fm := map[string]DepFileMeta{}
 		for pair in [
-			['kernels/include/es_kernels.h', umb],
 			['kernels/include/es_kernels/types.h', t_src],
 			['kernels/include/es_kernels/gdn.h', g_src],
 			['kernels/include/es_kernels/gemv.h', gm_src],
@@ -537,25 +535,25 @@ fn test_cuda_proof_header_hash_filters_split_domain_headers() {
 		return new_dep_graph(fh, fm)
 	}
 
-	g1 := build_g(types_v1, gdn_v1, custom_v1, cu_gdn, cu_gemv, umbrella, gemv_v1)
+	g1 := build_g(types_v1, gdn_v1, custom_v1, cu_gdn, cu_gemv, gemv_v1)
 	gdn_h1, _ := g1.cuda_proof_header_hash('tests/cuda/gdn/test_gdn.cu')
 	gemv_h1, _ := g1.cuda_proof_header_hash('tests/cuda/gemv/test_gemv.cu')
 
 	// Pure-prototype domain header edit invalidates gdn proof ONLY, NOT gemv proof.
-	g2 := build_g(types_v1, gdn_v2, custom_v1, cu_gdn, cu_gemv, umbrella, gemv_v1)
+	g2 := build_g(types_v1, gdn_v2, custom_v1, cu_gdn, cu_gemv, gemv_v1)
 	gdn_h2, _ := g2.cuda_proof_header_hash('tests/cuda/gdn/test_gdn.cu')
 	gemv_h2, _ := g2.cuda_proof_header_hash('tests/cuda/gemv/test_gemv.cu')
 	assert gdn_h2 != gdn_h1, 'editing gdn.h MUST invalidate proof calling es_gdn_foo'
 	assert gemv_h2 == gemv_h1, 'editing gdn.h must NOT invalidate unrelated gemv proof'
 
 	// Editing types.h MUST invalidate BOTH proofs.
-	g3 := build_g(types_v2, gdn_v1, custom_v1, cu_gdn, cu_gemv, umbrella, gemv_v1)
+	g3 := build_g(types_v2, gdn_v1, custom_v1, cu_gdn, cu_gemv, gemv_v1)
 	gdn_h3, _ := g3.cuda_proof_header_hash('tests/cuda/gdn/test_gdn.cu')
 	gemv_h3, _ := g3.cuda_proof_header_hash('tests/cuda/gemv/test_gemv.cu')
 	assert gdn_h3 != gdn_h1 && gemv_h3 != gemv_h1, 'editing types.h MUST invalidate ALL proofs'
 
 	// Dynamically-detected struct/typedef header edit MUST invalidate BOTH proofs.
-	g4 := build_g(types_v1, gdn_v1, custom_v2, cu_gdn, cu_gemv, umbrella, gemv_v1)
+	g4 := build_g(types_v1, gdn_v1, custom_v2, cu_gdn, cu_gemv, gemv_v1)
 	gdn_h4, _ := g4.cuda_proof_header_hash('tests/cuda/gdn/test_gdn.cu')
 	gemv_h4, _ := g4.cuda_proof_header_hash('tests/cuda/gemv/test_gemv.cu')
 	assert gdn_h4 != gdn_h1 && gemv_h4 != gemv_h1, 'editing struct-defining split header MUST invalidate ALL proofs'

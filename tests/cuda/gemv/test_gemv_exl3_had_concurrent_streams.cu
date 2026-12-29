@@ -3,6 +3,7 @@
 // and exact post-64 rows=2..46 clean-state parity vs pre-64 single-stream reference.
 // Includes Law 33 NaN poison, 256B OOB canaries, roofline throughput, and sabotage RED self-check.
 
+#include "es_kernels/gemv.h"
 #include "exl3_ref.cuh"
 #include "test_common.cuh"
 
@@ -207,7 +208,7 @@ int main(int argc, char** argv) {
         gy_a.poison_and_verify(static_cast<uint8_t>((r + 3) & 0x0Fu));
         ES_CHECK(es_gemv_exl3_had(
             gx_a.cptr(), gt_a.cptr(), gsuh_a.cptr(), gsvh_a.cptr(),
-            gwx_a.ptr(), gy_a.ptr(), r, kDimK, kDimN, kBpw, kCodebook, s_a));
+            gwx_a.ptr(), gy_a.ptr(), r, kDimK, kDimN, kBpw, kCodebook, reinterpret_cast<es_stream_t>(s_a)));
         CUDA_CHECK(cudaStreamSynchronize(s_a));
         ref_a[r] = slice_prefix(gy_a.download(), r, kDimN);
 
@@ -215,7 +216,7 @@ int main(int argc, char** argv) {
         gy_b.poison_and_verify(static_cast<uint8_t>((r + 7) & 0x0Fu));
         ES_CHECK(es_gemv_exl3_had(
             gx_b.cptr(), gt_b.cptr(), gsuh_b.cptr(), gsvh_b.cptr(),
-            gwx_b.ptr(), gy_b.ptr(), r, kDimK, kDimN, kBpw, kCodebook, s_b));
+            gwx_b.ptr(), gy_b.ptr(), r, kDimK, kDimN, kBpw, kCodebook, reinterpret_cast<es_stream_t>(s_b)));
         CUDA_CHECK(cudaStreamSynchronize(s_b));
         ref_b[r] = slice_prefix(gy_b.download(), r, kDimN);
 
@@ -249,10 +250,10 @@ int main(int argc, char** argv) {
 
                 ES_CHECK(es_gemv_exl3_had(
                     gx_a.cptr(), gt_a.cptr(), gsuh_a.cptr(), gsvh_a.cptr(),
-                    gwx_a.ptr(), gy_a.ptr(), r_a, kDimK, kDimN, kBpw, kCodebook, s_a));
+                    gwx_a.ptr(), gy_a.ptr(), r_a, kDimK, kDimN, kBpw, kCodebook, reinterpret_cast<es_stream_t>(s_a)));
                 ES_CHECK(es_gemv_exl3_had(
                     gx_b.cptr(), gt_b.cptr(), gsuh_b.cptr(), gsvh_b.cptr(),
-                    gwx_b.ptr(), gy_b.ptr(), r_b, kDimK, kDimN, kBpw, kCodebook, s_b));
+                    gwx_b.ptr(), gy_b.ptr(), r_b, kDimK, kDimN, kBpw, kCodebook, reinterpret_cast<es_stream_t>(s_b)));
                 CUDA_CHECK(cudaStreamSynchronize(s_a));
                 CUDA_CHECK(cudaStreamSynchronize(s_b));
 
@@ -291,10 +292,10 @@ int main(int argc, char** argv) {
 
         ES_CHECK(es_gemv_exl3_had(
             gx_a.cptr(), gt_a.cptr(), gsuh_a.cptr(), gsvh_a.cptr(),
-            gwx_a.ptr(), gy_a.ptr(), r, kDimK, kDimN, kBpw, kCodebook, s_a));
+            gwx_a.ptr(), gy_a.ptr(), r, kDimK, kDimN, kBpw, kCodebook, reinterpret_cast<es_stream_t>(s_a)));
         ES_CHECK(es_gemv_exl3_had(
             gx_b.cptr(), gt_b.cptr(), gsuh_b.cptr(), gsvh_b.cptr(),
-            gwx_b.ptr(), gy_b.ptr(), r, kDimK, kDimN, kBpw, kCodebook, s_b));
+            gwx_b.ptr(), gy_b.ptr(), r, kDimK, kDimN, kBpw, kCodebook, reinterpret_cast<es_stream_t>(s_b)));
         CUDA_CHECK(cudaStreamSynchronize(s_a));
         CUDA_CHECK(cudaStreamSynchronize(s_b));
 
@@ -325,10 +326,10 @@ int main(int argc, char** argv) {
         args.warmup, args.iters, min_bytes, s_a, s_b, [&]() {
             ES_CHECK(es_gemv_exl3_had(
                 gx_a.cptr(), gt_a.cptr(), gsuh_a.cptr(), gsvh_a.cptr(),
-                gwx_a.ptr(), gy_a.ptr(), 48, kDimK, kDimN, kBpw, kCodebook, s_a));
+                gwx_a.ptr(), gy_a.ptr(), 48, kDimK, kDimN, kBpw, kCodebook, reinterpret_cast<es_stream_t>(s_a)));
             ES_CHECK(es_gemv_exl3_had(
                 gx_b.cptr(), gt_b.cptr(), gsuh_b.cptr(), gsvh_b.cptr(),
-                gwx_b.ptr(), gy_b.ptr(), 64, kDimK, kDimN, kBpw, kCodebook, s_b));
+                gwx_b.ptr(), gy_b.ptr(), 64, kDimK, kDimN, kBpw, kCodebook, reinterpret_cast<es_stream_t>(s_b)));
         });
     law33::report_roofline("roofline_2s_r48_plus_r64", overlap_ok && post64_ok,
                            post64_worst.max_abs, post64_worst.rel_l2, rm,

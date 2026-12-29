@@ -11,10 +11,16 @@ trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]}:${LINENO}: command failed (rc=${rc})
 
 SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 REPO_ROOT="$(cd "$(dirname "${SCRIPT_PATH}")/.." && pwd)"
-if [[ -f "${REPO_ROOT}/scripts/lib/cpu_budget.sh" ]]; then
-    # shellcheck source=lib/cpu_budget.sh
-    source "${REPO_ROOT}/scripts/lib/cpu_budget.sh"
+if [[ -f "${REPO_ROOT}/scripts/lib/verify_cov/cpu_budget.sh" ]]; then
+    # shellcheck source=lib/verify_cov/cpu_budget.sh
+    source "${REPO_ROOT}/scripts/lib/verify_cov/cpu_budget.sh"
 fi
+if [[ ! -f "${REPO_ROOT}/scripts/lib/verify_cov/mutation_suite_resolve.sh" ]]; then
+    echo "FATAL: missing ${REPO_ROOT}/scripts/lib/verify_cov/mutation_suite_resolve.sh" >&2
+    exit 2
+fi
+# shellcheck source=lib/verify_cov/mutation_suite_resolve.sh
+source "${REPO_ROOT}/scripts/lib/verify_cov/mutation_suite_resolve.sh"
 
 DEFAULT_DIRS="src/cognition,src/kv,src/scheduler,src/tokenizer,src/diffusion,src/server,src/loader,src/model,src/draft,src/weight_reader,src/cuda,src/multimodal"
 DIRS_RAW=()
@@ -38,7 +44,7 @@ fi
 JOBS="${DEFAULT_JOBS}"
 SEED=42
 OUT_FILE="/tmp/esv_mutation_report.jsonl"
-TIMEOUT_SEC=30
+TIMEOUT_SEC=28
 MAX_FALLBACK_TESTS=6
 AFFECTED_TESTS=0
 SELF_TEST=0
@@ -64,7 +70,7 @@ Options:
   --jobs <J>           Parallel workers (default: esv_max_cpu_jobs, strictly < 50% host CPU).
   --seed <S>           Deterministic shuffle seed (default: 42).
   --out <path>         JSONL output path (default: /tmp/esv_mutation_report.jsonl).
-  --timeout <sec>      Per-mutant test timeout in seconds (default: 30).
+  --timeout <sec>      Per-mutant test timeout in seconds (default: 28; +2s kill grace <= 30s).
   --affected-tests     Prefer solution_graph --affected-tests when available.
   --self-test          Run isolated smoke test proving baseline pass, killed mutant, and cleanup.
   -h, --help           Show this help message.
@@ -215,90 +221,6 @@ classify_result() {
     printf 'KILLED'
 }
 
-# Resolve the minimal test suite for a single mutated file.
-# 1. Prefer matching <stem>_test.v and <stem>*_test.v files in the same dir.
-# 2. Only when zero matching files exist, fall back to a bounded package set
-#    (capped at MAX_FALLBACK_TESTS).
-# Prints: "<suite_label>\t<space-separated test files>"
-resolve_test_suite() {
-    local fdir="$1"
-    local rel_file="$2"
-    local all_tests_str="$3"
-    local max_fallback="${4:-${MAX_FALLBACK_TESTS}}"
-
-    local stem pkg_base
-    stem="$(basename "${rel_file}" .v)"
-    pkg_base="$(basename "${fdir}")"
-
-    local -a all_tests=()
-    local -a exact_matches=()
-    local -a prefix_matches=()
-    local -a fallback_prio=()
-    local -a fallback_rest=()
-
-    local t tbase
-    for t in ${all_tests_str}; do
-        all_tests+=("${t}")
-        tbase="$(basename "${t}")"
-        if [[ "${tbase}" == "${stem}_test.v" ]]; then
-            exact_matches+=("${t}")
-        elif [[ "${tbase}" == "${stem}"*_test.v ]]; then
-            prefix_matches+=("${t}")
-        fi
-        if [[ "${tbase}" == "${pkg_base}_test.v" || "${tbase}" == *_logic_test.v || "${tbase}" == *_regression_test.v ]]; then
-            fallback_prio+=("${t}")
-        else
-            fallback_rest+=("${t}")
-        fi
-    done
-
-    local total="${#all_tests[@]}"
-    if [[ "${total}" -eq 0 ]]; then
-        return 1
-    fi
-
-    local -a chosen=()
-    local label=""
-    if [[ "${rel_file}" == "src/main.v" ]] && [[ " ${all_tests_str} " == *" src/main_modes_test.v "* ]]; then
-        chosen=("src/main_modes_test.v")
-        label="src/main_modes_test.v"
-    elif [[ "${#exact_matches[@]}" -gt 0 || "${#prefix_matches[@]}" -gt 0 ]]; then
-        chosen=("${exact_matches[@]}" "${prefix_matches[@]}")
-        if [[ "${#chosen[@]}" -eq 1 ]]; then
-            label="${chosen[0]}"
-        else
-            local -a base_names=()
-            local c
-            for c in "${chosen[@]}"; do
-                base_names+=("$(basename "${c}")")
-            done
-            local joined
-            joined="$(IFS=,; printf '%s' "${base_names[*]}")"
-            label="${fdir}:[${joined}]"
-        fi
-    else
-        local -a pool=("${fallback_prio[@]}" "${fallback_rest[@]}")
-        local limit="${max_fallback}"
-        if [[ "${limit}" -gt "${#pool[@]}" ]]; then
-            limit="${#pool[@]}"
-        fi
-        local i
-        for ((i = 0; i < limit; i++)); do
-            chosen+=("${pool[${i}]}")
-        done
-        local -a base_names=()
-        local c
-        for c in "${chosen[@]}"; do
-            base_names+=("$(basename "${c}")")
-        done
-        local joined
-        joined="$(IFS=,; printf '%s' "${base_names[*]}")"
-        label="${fdir}:fallback(${#chosen[@]}/${total}):[${joined}]"
-    fi
-
-    printf '%s\t%s\n' "${label}" "${chosen[*]}"
-}
-
 # Detect whether target_line lies inside a `$if cuda ? { ... }` block.
 is_line_in_cuda_if_block() {
     local src_file="$1"
@@ -380,7 +302,7 @@ run_one_mutant() {
 
     local worker_dir="${snap_root}/workers/w_${id}"
     local vtmp="${worker_dir}/.vtmp"
-    local vcache="${worker_dir}/.vcache"
+    local vcache="${snap_root}/.shared_vcache"
     local log_file="${worker_dir}/test.log"
     mkdir -p "${vtmp}" "${vcache}"
 
@@ -460,12 +382,12 @@ run_one_mutant() {
             cuda_lib_dir="$(dirname "${cuda_preload}")"
             LD_LIBRARY_PATH="${cuda_lib_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
                 LD_PRELOAD="${cuda_preload}${LD_PRELOAD:+:${LD_PRELOAD}}" \
-                VTMP="${vtmp}" V3CACHE="${vcache}" timeout -k 3 "${TIMEOUT_SEC}" \
-                "${V_BIN}" "${v_flags[@]}" -path "src:@vlib:@vmodules" test -timeout "${TIMEOUT_SEC}" \
+                VTMP="${vtmp}" V3CACHE="${vcache}" timeout -k 2 "${TIMEOUT_SEC}" \
+                "${V_BIN}" "${v_flags[@]}" -path "src:tools:@vlib:@vmodules" test -timeout "${TIMEOUT_SEC}" \
                 "${test_targets[@]}"
         else
-            VTMP="${vtmp}" V3CACHE="${vcache}" timeout -k 3 "${TIMEOUT_SEC}" \
-                "${V_BIN}" "${v_flags[@]}" -path "src:@vlib:@vmodules" test -timeout "${TIMEOUT_SEC}" \
+            VTMP="${vtmp}" V3CACHE="${vcache}" timeout -k 2 "${TIMEOUT_SEC}" \
+                "${V_BIN}" "${v_flags[@]}" -path "src:tools:@vlib:@vmodules" test -timeout "${TIMEOUT_SEC}" \
                 "${test_targets[@]}"
         fi
     ) > "${log_file}" 2>&1 || rc=$?
@@ -584,7 +506,10 @@ fi
 # Validate numeric flags.
 [[ "${MAX_MUTANTS}" =~ ^[0-9]+$ ]] || { echo "FATAL: --max-mutants must be non-negative integer" >&2; exit 2; }
 [[ "${JOBS}" =~ ^[0-9]+$ && "${JOBS}" -ge 1 ]] || { echo "FATAL: --jobs must be positive integer" >&2; exit 2; }
-[[ "${TIMEOUT_SEC}" =~ ^[0-9]+$ && "${TIMEOUT_SEC}" -ge 1 ]] || { echo "FATAL: --timeout must be positive integer" >&2; exit 2; }
+if [[ ! "${TIMEOUT_SEC}" =~ ^[1-9][0-9]?$ ]] || (( 10#${TIMEOUT_SEC} + 2 > 30 )); then
+    echo "FATAL: --timeout ${TIMEOUT_SEC} must be an integer in 1..28 seconds (+2s kill grace <= 30s)" >&2
+    exit 2
+fi
 
 command -v jq >/dev/null 2>&1 || { echo "FATAL: jq is required" >&2; exit 2; }
 command -v awk >/dev/null 2>&1 || { echo "FATAL: awk is required" >&2; exit 2; }
@@ -735,72 +660,118 @@ discover_mutants() {
                 if ((then_v == lhs && else_v == rhs) || (then_v == rhs && else_v == lhs)) return 1
                 return 0
             }
-            function emit(kind, btok, atok) {
+            function trim_ws(s) {
+                sub(/^[ \t]+/, "", s)
+                sub(/[ \t]+$/, "", s)
+                return s
+            }
+            function is_minmax_multiline_equiv(idx, nlines, op,    t, l2, l3, l4, l5, pos, pref, rest, cond, op_pos, lhs, rhs, then_v, else_v) {
+                if (op != " > " && op != " >= " && op != " < " && op != " <= ") return 0
+                if (idx + 4 > nlines) return 0
+                t = trim_ws(clean_lines[idx])
+                if (substr(t, length(t), 1) != "{") return 0
+                pos = index(t, "if ")
+                if (pos == 0) return 0
+                if (pos > 1) {
+                    pref = substr(t, 1, pos - 1)
+                    if (pref != "} else " && pref != "return " && pref !~ /^[A-Za-z_][A-Za-z0-9_]*[ \t]*:=[ \t]*$/) return 0
+                }
+                rest = substr(t, pos + 3)
+                if (index(rest, " && ") > 0 || index(rest, " || ") > 0) return 0
+                cond = trim_ws(substr(rest, 1, length(rest) - 1))
+                op_pos = index(cond, op)
+                if (op_pos == 0 || index(substr(cond, op_pos + length(op)), op) > 0) return 0
+                lhs = trim_ws(substr(cond, 1, op_pos - 1))
+                rhs = trim_ws(substr(cond, op_pos + length(op)))
+                if (lhs == "" || rhs == "") return 0
+                if (index(lhs, "(") > 0 || index(rhs, "(") > 0 || index(lhs, "{") > 0 || index(rhs, "{") > 0) return 0
+                then_v = trim_ws(clean_lines[idx + 1])
+                l3 = trim_ws(clean_lines[idx + 2])
+                else_v = trim_ws(clean_lines[idx + 3])
+                l5 = trim_ws(clean_lines[idx + 4])
+                if (l3 != "} else {" || l5 != "}") return 0
+                if ((then_v == rhs && else_v == lhs) || (then_v == lhs && else_v == rhs)) return 1
+                return 0
+            }
+            function emit_at(fname, lnum, kind, btok, atok) {
                 # Skip anything containing tabs/newlines to preserve TSV framing.
                 if (index(btok, "\t") > 0 || index(atok, "\t") > 0) return
-                printf "%s\t%d\t%s\t%s\t%s\n", FILENAME, FNR, kind, btok, atok
+                printf "%s\t%d\t%s\t%s\t%s\n", fname, lnum, kind, btok, atok
+            }
+            function flush_file(    i, raw, clean, trimmed, tok, sub_if, brace_pos, cond_part, mstr, lastc) {
+                for (i = 1; i <= nlines; i++) {
+                    raw = raw_lines[i]
+                    clean = clean_lines[i]
+                    trimmed = trim_ws(clean)
+                    if (trimmed == "") continue
+
+                    # Skip non-executable declarations and attribute lines.
+                    if (trimmed ~ /^(import |module |const |struct |enum |interface |type |fn |pub fn |@\[|assert )/) continue
+
+                    # 1. Relational flips.
+                    if (index(clean, " == ") > 0) emit_at(cur_file, i, "rel_eq", " == ", " != ")
+                    if (index(clean, " != ") > 0) emit_at(cur_file, i, "rel_ne", " != ", " == ")
+                    if (index(clean, " >= ") > 0 && !is_minmax_ternary_equiv(clean, " >= ") && !is_minmax_multiline_equiv(i, nlines, " >= ")) emit_at(cur_file, i, "rel_ge", " >= ", " > ")
+                    if (index(clean, " <= ") > 0 && !is_minmax_ternary_equiv(clean, " <= ") && !is_minmax_multiline_equiv(i, nlines, " <= ")) emit_at(cur_file, i, "rel_le", " <= ", " < ")
+                    if (index(clean, " > ") > 0 && trimmed !~ /^(for |if .* chan )/ && !is_minmax_ternary_equiv(clean, " > ") && !is_minmax_multiline_equiv(i, nlines, " > ")) emit_at(cur_file, i, "rel_gt", " > ", " >= ")
+                    if (index(clean, " < ") > 0 && trimmed !~ /^(for |if .* chan )/ && !is_minmax_ternary_equiv(clean, " < ") && !is_minmax_multiline_equiv(i, nlines, " < ")) emit_at(cur_file, i, "rel_lt", " < ", " <= ")
+
+                    # 2. Logical flips.
+                    if (index(clean, " && ") > 0) emit_at(cur_file, i, "log_and", " && ", " || ")
+                    if (index(clean, " || ") > 0) emit_at(cur_file, i, "log_or", " || ", " && ")
+
+                    # 3. Guard / NaN drops.
+                    if (match(clean, /math\.is_nan\([^()]*\)[ \t]*\|\|/)) {
+                        tok = substr(raw, RSTART, RLENGTH)
+                        emit_at(cur_file, i, "nan_guard_isnan", tok, "false ||")
+                    }
+                    if (match(clean, /!is_finite_f64\([^()]*\)/)) {
+                        tok = substr(raw, RSTART, RLENGTH)
+                        emit_at(cur_file, i, "nan_guard_isfinite", tok, "false")
+                    }
+
+                    # 4. Silent-failure flips (guard lines with return error()).
+                    if (index(clean, "return error(") > 0) {
+                        if (match(clean, /if[ \t]+[^{;]+[{][ \t]*return error\(/)) {
+                            sub_if = substr(clean, RSTART, RLENGTH)
+                            brace_pos = index(sub_if, "{")
+                            cond_part = substr(raw, RSTART, brace_pos - 1)
+                            emit_at(cur_file, i, "silent_err_drop", cond_part, "if false ")
+                        } else if (trimmed ~ /^return error\(/) {
+                            emit_at(cur_file, i, "silent_err_flip", "return error(", "return // err_mut(")
+                        }
+                    }
+
+                    # 5. Checksum / bounds zero checks.
+                    if (match(clean, /if[ \t]+[a-zA-Z_][a-zA-Z0-9_.]*[ \t]*==[ \t]*0([^0-9]|$)/)) {
+                        mstr = substr(clean, RSTART, RLENGTH)
+                        lastc = substr(mstr, length(mstr), 1)
+                        if (lastc !~ /[0-9]/) {
+                            tok = substr(raw, RSTART, RLENGTH - 1)
+                        } else {
+                            tok = substr(raw, RSTART, RLENGTH)
+                        }
+                        emit_at(cur_file, i, "bounds_zero", tok, "if false")
+                    }
+                }
             }
             FNR == 1 {
+                if (NR > 1) flush_file()
+                cur_file = FILENAME
+                nlines = 0
                 st[1] = 0
+                delete raw_lines
+                delete clean_lines
             }
             {
                 raw = $0
                 sub(/\r$/, "", raw)
-                clean = strip_strings_and_comments(raw, st)
-                trimmed = clean
-                sub(/^[ \t]+/, "", trimmed)
-                sub(/[ \t]+$/, "", trimmed)
-                if (trimmed == "") next
-
-                # Skip non-executable declarations and attribute lines.
-                if (trimmed ~ /^(import |module |const |struct |enum |interface |type |fn |pub fn |@\[|assert )/) next
-
-                # 1. Relational flips.
-                if (index(clean, " == ") > 0) emit("rel_eq", " == ", " != ")
-                if (index(clean, " != ") > 0) emit("rel_ne", " != ", " == ")
-                if (index(clean, " >= ") > 0 && !is_minmax_ternary_equiv(clean, " >= ")) emit("rel_ge", " >= ", " > ")
-                if (index(clean, " <= ") > 0 && !is_minmax_ternary_equiv(clean, " <= ")) emit("rel_le", " <= ", " < ")
-                if (index(clean, " > ") > 0 && trimmed !~ /^(for |if .* chan )/ && !is_minmax_ternary_equiv(clean, " > ")) emit("rel_gt", " > ", " >= ")
-                if (index(clean, " < ") > 0 && trimmed !~ /^(for |if .* chan )/ && !is_minmax_ternary_equiv(clean, " < ")) emit("rel_lt", " < ", " <= ")
-
-                # 2. Logical flips.
-                if (index(clean, " && ") > 0) emit("log_and", " && ", " || ")
-                if (index(clean, " || ") > 0) emit("log_or", " || ", " && ")
-
-                # 3. Guard / NaN drops.
-                if (match(clean, /math\.is_nan\([^()]*\)[ \t]*\|\|/)) {
-                    tok = substr(raw, RSTART, RLENGTH)
-                    emit("nan_guard_isnan", tok, "false ||")
-                }
-                if (match(clean, /!is_finite_f64\([^()]*\)/)) {
-                    tok = substr(raw, RSTART, RLENGTH)
-                    emit("nan_guard_isfinite", tok, "false")
-                }
-
-                # 4. Silent-failure flips (guard lines with return error()).
-                if (index(clean, "return error(") > 0) {
-                    if (match(clean, /if[ \t]+[^{;]+[{][ \t]*return error\(/)) {
-                        sub_if = substr(clean, RSTART, RLENGTH)
-                        brace_pos = index(sub_if, "{")
-                        cond_part = substr(raw, RSTART, brace_pos - 1)
-                        emit("silent_err_drop", cond_part, "if false ")
-                    } else if (trimmed ~ /^return error\(/) {
-                        emit("silent_err_flip", "return error(", "return // err_mut(")
-                    }
-                }
-
-                # 5. Checksum / bounds zero checks.
-                if (match(clean, /if[ \t]+[a-zA-Z_][a-zA-Z0-9_.]*[ \t]*==[ \t]*0([^0-9]|$)/)) {
-                    mstr = substr(clean, RSTART, RLENGTH)
-                    # Trim trailing non-digit boundary char if matched.
-                    lastc = substr(mstr, length(mstr), 1)
-                    if (lastc !~ /[0-9]/) {
-                        tok = substr(raw, RSTART, RLENGTH - 1)
-                    } else {
-                        tok = substr(raw, RSTART, RLENGTH)
-                    }
-                    emit("bounds_zero", tok, "if false")
-                }
+                nlines++
+                raw_lines[nlines] = raw
+                clean_lines[nlines] = strip_strings_and_comments(raw, st)
+            }
+            END {
+                if (nlines > 0) flush_file()
             }
         ' "${files[@]}"
     )
@@ -1030,13 +1001,123 @@ EOF
         echo "SELF-TEST FAIL: expected bounded fallback(1/2), got label=${fb_label} args=${fb_args}" >&2
         exit 1
     fi
+    # Verify symbol-based suite resolution ranks distinct matched symbol count DESC,
+    # breaking ties by byte size ascending (zero hardcoded filenames).
+    printf 'module mut_smoke\n\npub fn unique_sym_probe_fn(x int) int {\n\treturn x + 1\n}\n\npub fn unique_sym_probe_two(x int) int {\n\treturn x * 2\n}\n' > "${st_repo}/src/mut_smoke/helper_mod.v"
+    printf 'module mut_smoke\n\nfn test_one() {\n\tassert unique_sym_probe_fn(1) == 2\n}\n' > "${st_repo}/src/mut_smoke/a_one_sym_test.v"
+    printf 'module mut_smoke\n\nfn test_sym_ref() {\n\tassert unique_sym_probe_fn(1) == 2\n\tassert unique_sym_probe_two(3) == 6\n}\n' > "${st_repo}/src/mut_smoke/z_sym_caller_test.v"
+    local sym_line sym_label sym_args
+    sym_line="$(resolve_test_suite "src/mut_smoke" "src/mut_smoke/helper_mod.v" "src/mut_smoke/a_one_sym_test.v src/mut_smoke/other_test.v src/mut_smoke/z_sym_caller_test.v" 1 "${st_repo}")"
+    IFS=$'\t' read -r sym_label sym_args <<< "${sym_line}"
+    if [[ "${sym_args}" != "src/mut_smoke/z_sym_caller_test.v src/mut_smoke/a_one_sym_test.v" ]]; then
+        echo "SELF-TEST FAIL: expected ranked symbol matches (z_sym_caller_test.v first, then a_one_sym_test.v), got label=${sym_label} args=${sym_args}" >&2
+        exit 1
+    fi
+    # Verify quoted route-literal matches rank ahead of unrelated tests.
+    printf "module mut_smoke\n\npub fn dispatch_route(p string) bool {\n\treturn p == '/v1/probe/alpha' || p == '/v1/probe/beta'\n}\n" > "${st_repo}/src/mut_smoke/route_mod.v"
+    printf "module mut_smoke\n\nfn test_route_hits() {\n\tassert '/v1/probe/alpha' != '/v1/probe/beta'\n}\n" > "${st_repo}/src/mut_smoke/z_route_caller_test.v"
+    local rt_line rt_label rt_args
+    rt_line="$(resolve_test_suite "src/mut_smoke" "src/mut_smoke/route_mod.v" "src/mut_smoke/other_test.v src/mut_smoke/z_route_caller_test.v" 1 "${st_repo}")"
+    IFS=$'\t' read -r rt_label rt_args <<< "${rt_line}"
+    if [[ "${rt_args}" != "src/mut_smoke/z_route_caller_test.v" ]]; then
+        echo "SELF-TEST FAIL: expected route-literal match src/mut_smoke/z_route_caller_test.v, got label=${rt_label} args=${rt_args}" >&2
+        exit 1
+    fi
+    # Verify equal-count byte-size ASC tie-break, src/model sym_cap=1, and grep rc=2 fail-closed.
+    printf 'module mut_smoke\n\nfn test_tie_a() {\n\t// padding comment to make file larger\n\tassert unique_sym_probe_fn(1) == 2\n}\n' > "${st_repo}/src/mut_smoke/a_big_tie_test.v"
+    printf 'module mut_smoke\n\nfn test_tie_b() {\n\tassert unique_sym_probe_fn(1) == 2\n}\n' > "${st_repo}/src/mut_smoke/z_small_tie_test.v"
+    local tie_line tie_label tie_args
+    tie_line="$(resolve_test_suite "src/mut_smoke" "src/mut_smoke/helper_mod.v" "src/mut_smoke/a_big_tie_test.v src/mut_smoke/z_small_tie_test.v" 1 "${st_repo}")"
+    IFS=$'\t' read -r tie_label tie_args <<< "${tie_line}"
+    if [[ "${tie_args}" != "src/mut_smoke/z_small_tie_test.v src/mut_smoke/a_big_tie_test.v" ]]; then
+        echo "SELF-TEST FAIL: expected byte-size ASC tie-break (z_small_tie_test.v first), got args=${tie_args}" >&2
+        exit 1
+    fi
+    mkdir -p "${st_repo}/src/model"
+    printf 'module model\n\npub fn mdl_cap_probe(x int) int {\n\treturn x + 1\n}\n' > "${st_repo}/src/model/cap_mod.v"
+    printf 'module model\n\nfn test_c1() {\n\tassert mdl_cap_probe(1) == 2\n}\n' > "${st_repo}/src/model/c1_test.v"
+    printf 'module model\n\nfn test_c2() {\n\tassert mdl_cap_probe(2) == 3\n}\n' > "${st_repo}/src/model/c2_test.v"
+    local mc_line mc_label mc_args
+    mc_line="$(resolve_test_suite "src/model" "src/model/cap_mod.v" "src/model/c1_test.v src/model/c2_test.v" 2 "${st_repo}")"
+    IFS=$'\t' read -r mc_label mc_args <<< "${mc_line}"
+    if [[ "${mc_args}" != "src/model/c1_test.v" ]]; then
+        echo "SELF-TEST FAIL: expected src/model sym_cap=1 (only c1_test.v), got args=${mc_args}" >&2
+        exit 1
+    fi
+    local mg_dir="${SNAP_ROOT}/mock_grep"
+    mkdir -p "${mg_dir}"
+    printf '#!/usr/bin/env bash\necho "simulated grep error" >&2\nexit 2\n' > "${mg_dir}/grep"
+    chmod +x "${mg_dir}/grep"
+    local gr_rc=0 gr_out=""
+    gr_out="$(PATH="${mg_dir}:${PATH}" resolve_test_suite "src/model" "src/model/cap_mod.v" "src/model/c1_test.v" 1 "${st_repo}" 2>&1)" || gr_rc=$?
+    if [[ "${gr_rc}" -eq 0 ]] || [[ "${gr_out}" != *"grep failed (rc=2)"* ]]; then
+        echo "SELF-TEST FAIL: simulated grep rc=2 did not fail closed (rc=${gr_rc}): ${gr_out}" >&2
+        exit 1
+    fi
+    # Verify strict 5-line min/max equivalence check (positive skip + 3 sabotage emits).
+    cat > "${st_repo}/src/mut_smoke/minmax_probe.v" <<'EOF'
+module mut_smoke
+
+pub fn clamp_equiv(top_n int, vocab int, c int, other int) int {
+	a := if top_n > 20 {
+		20
+	} else if top_n > vocab {
+		vocab
+	} else {
+		top_n
+	}
+	b := if top_n > vocab {
+		vocab + 1
+	} else {
+		top_n
+	}
+	d := if top_n > vocab {
+		vocab
+	} else {
+		other
+	}
+	e := if top_n == vocab {
+		vocab
+	} else {
+		top_n
+	}
+	f := if top_n > vocab && c > 0 {
+		vocab
+	} else {
+		top_n
+	}
+	return a + b + d + e + f
+}
+EOF
+    local mm_tsv="${SNAP_ROOT}/minmax_disc.tsv"
+    discover_mutants "${st_repo}" "src/mut_smoke/minmax_probe.v" > "${mm_tsv}"
+    if grep -qE $'\t6\trel_gt\t' "${mm_tsv}"; then
+        echo "SELF-TEST FAIL: equivalent 5-line clamp at line 6 was not skipped" >&2
+        cat "${mm_tsv}" >&2
+        exit 1
+    fi
+    if ! grep -qE $'\t11\trel_gt\t' "${mm_tsv}"; then
+        echo "SELF-TEST FAIL: sabotage then_v=vocab+1 (line 11) was skipped" >&2
+        cat "${mm_tsv}" >&2
+        exit 1
+    fi
+    if ! grep -qE $'\t16\trel_gt\t' "${mm_tsv}"; then
+        echo "SELF-TEST FAIL: sabotage else_v=other (line 16) was skipped" >&2
+        cat "${mm_tsv}" >&2
+        exit 1
+    fi
+    if ! grep -qE $'\t21\trel_eq\t' "${mm_tsv}" || ! grep -qE $'\t26\tlog_and\t' "${mm_tsv}" || ! grep -qE $'\t26\trel_gt\t' "${mm_tsv}"; then
+        echo "SELF-TEST FAIL: sabotage rel_eq (line 21) or compound log_and/rel_gt (line 26) was skipped" >&2
+        cat "${mm_tsv}" >&2
+        exit 1
+    fi
 
     # 1. Verify clean baseline passes.
     local base_rc=0
     (
         cd "${st_repo}"
         VTMP="${SNAP_ROOT}/.base_vtmp" V3CACHE="${SNAP_ROOT}/.base_vcache" \
-            timeout -k 3 "${TIMEOUT_SEC}" "${V_BIN}" -cc tcc -enable-globals -path "src:@vlib:@vmodules" \
+            timeout -k 2 "${TIMEOUT_SEC}" "${V_BIN}" -cc tcc -enable-globals -path "src:tools:@vlib:@vmodules" \
             test -timeout "${TIMEOUT_SEC}" src/mut_smoke/sample_test.v
     ) > "${SNAP_ROOT}/baseline.log" 2>&1 || base_rc=$?
     if [[ "${base_rc}" -ne 0 ]]; then
@@ -1080,7 +1161,15 @@ EOF
         bash "${SCRIPT_PATH}" --_run-one "${SNAP_ROOT}"
 
     local st_out="${SNAP_ROOT}/self_test_report.jsonl"
-    cat "${SNAP_ROOT}/results/"*.jsonl > "${st_out}"
+    local -a _st_res=()
+    shopt -s nullglob
+    _st_res=("${SNAP_ROOT}/results/"*.jsonl)
+    shopt -u nullglob
+    if [[ "${#_st_res[@]}" -eq 0 ]]; then
+        echo "SELF-TEST FAIL: zero mutant result files produced" >&2
+        exit 1
+    fi
+    cat "${_st_res[@]}" > "${st_out}"
     print_scorecard "${st_out}" "${disc_count}" "${sel_count}"
 
     local killed_cnt
@@ -1132,7 +1221,17 @@ EOF
     GATE_MAX_SURVIVED="${gate_saved_max_surv}"
     GATE_MIN_KILL_PCT="${gate_saved_pct}"
 
-    printf 'SELF-TEST PASS: baseline clean, %s mutant(s) killed, gate positive (killed -> GREEN) + sabotage (survivor/compile_err/timeout/zero-exec -> RED), snapshot will be cleaned up (%s)\n' "${killed_cnt}" "${SNAP_ROOT}"
+    local _to_bad="" _to_rc=0 _to_out=""
+    for _to_bad in 29 31 18446744073709551616; do
+        _to_rc=0
+        _to_out="$(bash "${SCRIPT_PATH}" --timeout "${_to_bad}" 2>&1)" || _to_rc=$?
+        if [[ "${_to_rc}" -ne 2 ]] || ! grep -q "FATAL: --timeout ${_to_bad}" <<< "${_to_out}"; then
+            echo "SELF-TEST FAIL: --timeout ${_to_bad} did not fail closed with rc=2 (rc=${_to_rc}): ${_to_out}" >&2
+            exit 1
+        fi
+    done
+
+    printf 'SELF-TEST PASS: baseline clean, %s mutant(s) killed, gate positive (killed -> GREEN) + sabotage (survivor/compile_err/timeout/zero-exec/timeout-29-31-overflow -> RED), snapshot will be cleaned up (%s)\n' "${killed_cnt}" "${SNAP_ROOT}"
 }
 
 if [[ "${SELF_TEST}" -eq 1 ]]; then
@@ -1145,7 +1244,7 @@ cp -a "${REPO_ROOT}/src" "${SNAP_ROOT}/repo/src"
 if [[ -f "${REPO_ROOT}/v.mod" ]]; then
     cp -a "${REPO_ROOT}/v.mod" "${SNAP_ROOT}/repo/v.mod"
 fi
-for ro_item in build bin kernels third_party; do
+for ro_item in build bin kernels third_party web; do
     if [[ -e "${REPO_ROOT}/${ro_item}" ]]; then
         ln -sfn "${REPO_ROOT}/${ro_item}" "${SNAP_ROOT}/repo/${ro_item}"
     fi
@@ -1234,7 +1333,7 @@ while IFS=$'\t' read -r mid rel_file line_num kind before_tok after_tok; do
     fdir="$(dirname "${rel_file}")"
     all_dir_tests="${DIR_SUITE_ARGS[${fdir}]:-}"
     [[ -n "${all_dir_tests}" ]] || continue
-    suite_line="$(resolve_test_suite "${fdir}" "${rel_file}" "${all_dir_tests}" "${MAX_FALLBACK_TESTS}")"
+    suite_line="$(resolve_test_suite "${fdir}" "${rel_file}" "${all_dir_tests}" "${MAX_FALLBACK_TESTS}" "${SNAP_ROOT}/repo")"
     IFS=$'\t' read -r slabel sargs <<< "${suite_line}"
     [[ -n "${sargs}" ]] || continue
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
@@ -1256,7 +1355,15 @@ cut -f1 "${SEL_TSV}" | xargs -r -P "${JOBS}" -n 1 \
 
 mkdir -p "$(dirname "${OUT_FILE}")"
 OUT_TMP="${OUT_FILE}.tmp.$$"
-cat "${SNAP_ROOT}/results/"*.jsonl > "${OUT_TMP}"
+_res_files=()
+shopt -s nullglob
+_res_files=("${SNAP_ROOT}/results/"*.jsonl)
+shopt -u nullglob
+if [[ "${#_res_files[@]}" -eq 0 ]]; then
+    echo "FAIL [mutation_campaign] zero mutant result files produced (discovered=${DISC_COUNT} selected=${SEL_COUNT} timeout=${TIMEOUT_SEC}s)" >&2
+    exit 1
+fi
+cat "${_res_files[@]}" > "${OUT_TMP}"
 mv -f "${OUT_TMP}" "${OUT_FILE}"
 
 print_scorecard "${OUT_FILE}" "${DISC_COUNT}" "${SEL_COUNT}"

@@ -1,6 +1,6 @@
 // Scope: EXLR8 E4M3 rounding edges and EXL3 safetensors -> .q4bin translation lifecycle.
-// Targets: exlr8_round_e4m3, translate_exl3_to_q4bin, loader.open_q4bin_image,
-//          loader.read_q4bin_tensor_o_direct, loader.q4bin_version.
+// Targets: exlr8_round_e4m3, translate_exl3_to_q4bin, open_q4bin_image,
+//          read_q4bin_tensor_o_direct, q4bin_version.
 // Invariants & Bounds: RNE ties-to-even over the full E4M3 grid, subnormal grid 2^-9, saturation +-448
 //   (including +-Inf saturation to +-448), NaN passthrough, signed zero (Law 33); q4bin 2D BF16 / non-2D F32,
 //   4KiB alignment, CRC32C + SHA-256 manifest, deterministic repeatable fingerprints, atomic overwrite, fail-closed errors.
@@ -8,7 +8,6 @@
 module weight_reader
 
 import encoding.binary
-import loader
 import math
 import os
 
@@ -396,22 +395,22 @@ fn test_translate_exl3_to_q4bin_lifecycle_and_manifest() {
 	}
 	assert os.exists(out1)
 	assert !os.exists('${out1}.tmp')
-	manifest := loader.open_q4bin_image(out1) or {
+	manifest := open_q4bin_image(out1) or {
 		assert false, 'open_q4bin_image failed: ${err}'
 		return
 	}
-	assert manifest.version == loader.q4bin_version
-	assert manifest.alignment == loader.q4bin_align
+	assert manifest.version == q4bin_version
+	assert manifest.alignment == q4bin_align
 	assert manifest.fingerprint_hex.len == 64
 	assert manifest.entries.len == 4
 	assert manifest.entry_order == ['layer.0.mlp.weight', 'plain_1d', 'plain_2d', 'plain_3d']
-	assert manifest.total_bytes % loader.q4bin_align == 0
+	assert manifest.total_bytes % q4bin_align == 0
 
 	// 2D plain + dequantized EXL3 are BF16; non-2D plain tensors stay F32.
 	e_w := manifest.entries['layer.0.mlp.weight']
 	assert e_w.dtype == 'BF16'
 	assert e_w.shape == [i64(n_dim), i64(k_dim)]
-	assert e_w.data_offset % loader.q4bin_align == 0
+	assert e_w.data_offset % q4bin_align == 0
 	e_1d := manifest.entries['plain_1d']
 	assert e_1d.dtype == 'F32'
 	assert e_1d.shape == [i64(3)]
@@ -428,15 +427,15 @@ fn test_translate_exl3_to_q4bin_lifecycle_and_manifest() {
 	}
 
 	// F32 payloads are byte-exact little-endian.
-	raw_1d := loader.read_q4bin_tensor_o_direct(manifest, 'plain_1d') or { panic(err) }
+	raw_1d := read_q4bin_tensor_o_direct(manifest, 'plain_1d') or { panic(err) }
 	assert raw_1d == e4q4_encode_f32_le(plain_1d)
 	assert raw_1d.len == int(e_1d.length)
-	raw_3d := loader.read_q4bin_tensor_o_direct(manifest, 'plain_3d') or { panic(err) }
+	raw_3d := read_q4bin_tensor_o_direct(manifest, 'plain_3d') or { panic(err) }
 	assert raw_3d == e4q4_encode_f32_le(plain_3d)
 	assert raw_3d.len == int(e_3d.length)
 
 	// 2D plain BF16 payload matches independent RNE conversion (including tie cases).
-	raw_2d := loader.read_q4bin_tensor_o_direct(manifest, 'plain_2d') or { panic(err) }
+	raw_2d := read_q4bin_tensor_o_direct(manifest, 'plain_2d') or { panic(err) }
 	assert raw_2d == e4q4_encode_f32_bf16_le(plain_2d)
 	assert raw_2d.len == int(e_2d.length)
 	assert binary.little_endian_u16(raw_2d[0..2]) == u16(0x3f80)
@@ -445,7 +444,7 @@ fn test_translate_exl3_to_q4bin_lifecycle_and_manifest() {
 	assert binary.little_endian_u16(raw_2d[6..8]) == u16(0xbf80)
 
 	// EXL3 dequantized weight payload matches independent BF16 encoding of deep output.
-	raw_w := loader.read_q4bin_tensor_o_direct(manifest, 'layer.0.mlp.weight') or { panic(err) }
+	raw_w := read_q4bin_tensor_o_direct(manifest, 'layer.0.mlp.weight') or { panic(err) }
 	assert raw_w.len == n_dim * k_dim * 2
 	mut w_energy := f64(0.0)
 	for i in 0 .. n_dim * k_dim {
@@ -457,8 +456,8 @@ fn test_translate_exl3_to_q4bin_lifecycle_and_manifest() {
 	assert w_energy > 0.0
 	// CRC32C manifest field matches recomputed value for every tensor.
 	for name, entry in manifest.entries {
-		raw := loader.read_q4bin_tensor_o_direct(manifest, name) or { panic(err) }
-		assert loader.q4bin_crc32c(raw) == entry.crc32c
+		raw := read_q4bin_tensor_o_direct(manifest, name) or { panic(err) }
+		assert q4bin_crc32c(raw) == entry.crc32c
 	}
 
 	// Second consecutive call is deterministic and independent of output path.
@@ -466,13 +465,13 @@ fn test_translate_exl3_to_q4bin_lifecycle_and_manifest() {
 		assert false, 'second translate_exl3_to_q4bin failed: ${err}'
 		return
 	}
-	manifest2 := loader.open_q4bin_image(out2) or { panic(err) }
+	manifest2 := open_q4bin_image(out2) or { panic(err) }
 	assert manifest2.fingerprint_hex == manifest.fingerprint_hex
 	assert manifest2.entry_order == manifest.entry_order
 	assert manifest2.total_bytes == manifest.total_bytes
 	for name in manifest.entry_order {
-		b1 := loader.read_q4bin_tensor_o_direct(manifest, name) or { panic(err) }
-		b2 := loader.read_q4bin_tensor_o_direct(manifest2, name) or { panic(err) }
+		b1 := read_q4bin_tensor_o_direct(manifest, name) or { panic(err) }
+		b2 := read_q4bin_tensor_o_direct(manifest2, name) or { panic(err) }
 		assert b1 == b2
 	}
 
@@ -490,13 +489,13 @@ fn test_translate_exl3_to_q4bin_lifecycle_and_manifest() {
 		assert false, 'overwrite translate failed: ${err}'
 		return
 	}
-	manifest3 := loader.open_q4bin_image(out1) or { panic(err) }
+	manifest3 := open_q4bin_image(out1) or { panic(err) }
 	assert manifest3.entry_order == ['only_1d']
 	assert manifest3.entries.len == 1
 	assert manifest3.fingerprint_hex != manifest.fingerprint_hex
 	assert manifest3.total_bytes < manifest.total_bytes
 	assert 'layer.0.mlp.weight' !in manifest3.entries
-	raw_small := loader.read_q4bin_tensor_o_direct(manifest3, 'only_1d') or { panic(err) }
+	raw_small := read_q4bin_tensor_o_direct(manifest3, 'only_1d') or { panic(err) }
 	assert raw_small == e4q4_encode_f32_le([f32(-7.0), f32(8.0)])
 }
 

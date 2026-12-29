@@ -2,6 +2,8 @@
 // Targets: es_cpu_exact_nucleus_f32, es_cpu_simd16_argmax_f32, es_min_p_filter_f32, es_top_k_p_filter_f32,
 //   es_sample_top_k_p, es_sparse_subvocab_residual_sample_f32, es_spec_leviathan_{accept_f32,verify_f16}.
 // Invariants: max_err bounds and empirical vs exact target distribution equivalence.
+#include "es_kernels/common.h"
+#include "es_kernels/ops.h"
 #include "test_common.cuh"
 
 #include <algorithm>
@@ -294,13 +296,13 @@ static void proof1_composed_leviathan_tvd(
 
         CUDA_CHECK(cudaMemcpyAsync(d_filt, d_base, (size_t)V * sizeof(float), cudaMemcpyDeviceToDevice, stream));
         if (c.min_p > 0.0f) {
-            ES_CHECK(es_min_p_filter_f32(d_filt, V, 1, c.min_p, 1.0f / c.T, stream));
+            ES_CHECK(es_min_p_filter_f32(d_filt, V, 1, c.min_p, 1.0f / c.T, reinterpret_cast<es_stream_t>(stream)));
         }
-        ES_CHECK(es_top_k_p_filter_f32(d_filt, V, 1, c.T, c.top_k, c.top_p, stream));
+        ES_CHECK(es_top_k_p_filter_f32(d_filt, V, 1, c.T, c.top_k, c.top_p, reinterpret_cast<es_stream_t>(stream)));
 
         for (int s = 1; s <= N; ++s) {
             CUDA_CHECK(cudaMemcpyAsync(d_log, d_filt, (size_t)V * sizeof(float), cudaMemcpyDeviceToDevice, stream));
-            if (es_spec_leviathan_accept_f32(d_a, d_log, d_draft, 1, V, c.T, (unsigned long long)s, stream) != 0) {
+            if (es_spec_leviathan_accept_f32(d_a, d_log, d_draft, 1, V, c.T, (unsigned long long)s, reinterpret_cast<es_stream_t>(stream)) != 0) {
                 std::fprintf(stderr, "es_spec_leviathan_accept_f32 failed\n");
                 std::exit(1);
             }
@@ -312,7 +314,7 @@ static void proof1_composed_leviathan_tvd(
                 const uint64_t bseed = (uint64_t)s ^ 0x9E3779B97F4A7C15ULL;
                 ES_CHECK(es_sample_top_k_p(
                     d_log, nullptr, nullptr, d_t, nullptr,
-                    1, V, 0, c.T, 0, 1.0f, 1.0f, 0.0f, 0.0f, bseed, stream));
+                    1, V, 0, c.T, 0, 1.0f, 1.0f, 0.0f, 0.0f, bseed, reinterpret_cast<es_stream_t>(stream)));
                 CUDA_CHECK(cudaMemcpyAsync(&emitted, d_t, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaStreamSynchronize(stream));
             }

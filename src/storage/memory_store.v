@@ -6,17 +6,9 @@ import math
 import os
 import strings
 import sync
+import sys
 import time
 import x.json2
-
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
-fn C.fdatasync(fd int) int
-fn C.read(fd int, buf voidptr, count u64) i64
-fn C.write(fd int, buf voidptr, count u64) i64
-fn C.chmod(pathname &char, mode u32) int
 
 const memory_keywords = [
 	'retrieve_stored_message',
@@ -79,14 +71,14 @@ mut:
 }
 
 fn checked_close(fd int, label string) {
-	if C.close(fd) != 0 {
-		eprintln('[memory_store] close failed for ${label} (fd=${fd}, errno=${C.errno})')
+	if sys.close(fd) != 0 {
+		eprintln('[memory_store] close failed for ${label} (fd=${fd}, errno=${sys.last_errno()})')
 	}
 }
 
 fn checked_chmod(path string, mode u32, label string) {
-	if C.chmod(&char(path.str), mode) != 0 {
-		eprintln('[memory_store] chmod 0o${mode:o} failed for ${label} ${path} (errno=${C.errno})')
+	if sys.chmod(path, mode) != 0 {
+		eprintln('[memory_store] chmod 0o${mode:o} failed for ${label} ${path} (errno=${sys.last_errno()})')
 	}
 }
 
@@ -131,14 +123,15 @@ fn (mut s NativeMemoryStore) open_wal_fd_locked() ! {
 		checked_close(s.wal_fd, 'wal')
 		s.wal_fd = -1
 	}
-	fd := C.open(&char(s.wal_path.str),
-		C.O_RDWR | C.O_CREAT | C.O_APPEND | disk_open_safe_flags, u32(0o600))
+	fd := sys.open_mode(s.wal_path,
+		sys.o_rdwr | sys.o_creat | sys.o_append | disk_open_safe_flags, u32(0o600))
 	if fd < 0 {
-		return error('failed to open memory store WAL ${s.wal_path} (errno=${C.errno})')
+		return error('failed to open memory store WAL ${s.wal_path} (errno=${sys.last_errno()})')
 	}
-	if C.chmod(&char(s.wal_path.str), u32(0o600)) != 0 {
+	if sys.chmod(s.wal_path, u32(0o600)) != 0 {
+		ch_err := sys.last_errno()
 		checked_close(fd, 'wal')
-		return error('failed to enforce 0600 permissions on memory store WAL ${s.wal_path} (errno=${C.errno})')
+		return error('failed to enforce 0600 permissions on memory store WAL ${s.wal_path} (errno=${ch_err})')
 	}
 	s.wal_fd = fd
 }
@@ -200,6 +193,10 @@ pub fn (mut s NativeMemoryStore) store(rec MemoryRecord) !string {
 	}
 	s.mu.unlock()
 	if valve_state == .force_truncate {
+		purged := s.cleanup_expired(false)
+		if purged > 0 {
+			eprintln('[memory_store] purged ${purged} expired record(s) before force compaction')
+		}
 		_ = s.compact() or {
 			s.mu.lock()
 			cur_sz := u64(s.wal_size)
@@ -218,6 +215,10 @@ pub fn (mut s NativeMemoryStore) store(rec MemoryRecord) !string {
 		}
 		s.mu.unlock()
 	} else if valve_state == .pause_writers {
+		purged := s.cleanup_expired(false)
+		if purged > 0 {
+			eprintln('[memory_store] purged ${purged} expired record(s) before compaction')
+		}
 		_ = s.compact() or {
 			eprintln('[memory_store] WARN: baseline-relative WAL compaction failed: ${err}')
 			0
@@ -397,10 +398,10 @@ pub fn (mut s NativeMemoryStore) compact() !int {
 	s.mu.runlock()
 
 	tmp_path := unique_temp_path('${wal_path}.compact')
-	fd := C.open(&char(tmp_path.str), C.O_WRONLY | C.O_CREAT | C.O_EXCL | disk_open_safe_flags,
+	fd := sys.open_mode(tmp_path, sys.o_wronly | sys.o_creat | sys.o_excl | disk_open_safe_flags,
 		u32(0o600))
 	if fd < 0 {
-		return error('failed to open memory store compact tmp ${tmp_path} (errno=${C.errno})')
+		return error('failed to open memory store compact tmp ${tmp_path} (errno=${sys.last_errno()})')
 	}
 	mut sb := strings.new_builder(4096)
 	mut new_offsets := map[string]i64{}
@@ -426,14 +427,16 @@ pub fn (mut s NativeMemoryStore) compact() !int {
 		}
 		advise_dontneed(fd, 0, i64(payload.len), 'memory_store_compact_tmp')
 	}
-	if C.fdatasync(fd) != 0 && C.fsync(fd) != 0 {
+	if sys.fdatasync(fd) != 0 && sys.fsync(fd) != 0 {
+		sync_err := sys.last_errno()
 		checked_close(fd, 'compact_tmp')
 		remove_tmp_checked(tmp_path, 'memory_store_compact_tmp')
-		return error('fsync failed on memory store compact tmp ${tmp_path} (errno=${C.errno})')
+		return error('fsync failed on memory store compact tmp ${tmp_path} (errno=${sync_err})')
 	}
-	if C.close(fd) != 0 {
+	if sys.close(fd) != 0 {
+		cl_err := sys.last_errno()
 		remove_tmp_checked(tmp_path, 'memory_store_compact_tmp')
-		return error('close failed on memory store compact tmp ${tmp_path} (errno=${C.errno})')
+		return error('close failed on memory store compact tmp ${tmp_path} (errno=${cl_err})')
 	}
 	s.mu.lock()
 	defer {
@@ -476,8 +479,6 @@ pub fn (mut s NativeMemoryStore) search(query string, filter MemoryFilter, limit
 	if candidates.len == 0 {
 		return []MemoryRecord{}
 	}
-
-	// Short query fallback: case-insensitive substring match
 	if q_trimmed.len < 3 {
 		q_low := q_trimmed.to_lower()
 		mut matched := []MemoryRecord{}
@@ -493,8 +494,6 @@ pub fn (mut s NativeMemoryStore) search(query string, filter MemoryFilter, limit
 		}
 		return matched
 	}
-
-	// Tokenize query & extract query 3-grams
 	q_tokens := tokenize_ascii(q_trimmed)
 	q_trigrams := extract_trigrams(q_trimmed.to_lower())
 	n_docs := candidates.len
@@ -510,8 +509,6 @@ pub fn (mut s NativeMemoryStore) search(query string, filter MemoryFilter, limit
 		doc_tokens << toks
 	}
 	avgdl := if n_docs > 0 && total_len > 0 { f64(total_len) / f64(n_docs) } else { 1.0 }
-
-	// Document frequency for each unique query token
 	mut unique_q_tokens := []string{}
 	mut q_seen := map[string]bool{}
 	for qt in q_tokens {
@@ -536,9 +533,7 @@ pub fn (mut s NativeMemoryStore) search(query string, filter MemoryFilter, limit
 	b_param := 0.75
 	mut bm25_scores := []f64{len: n_docs}
 	mut tri_scores := []f64{len: n_docs}
-
 	for i in 0 .. n_docs {
-		// BM25
 		if unique_q_tokens.len > 0 {
 			toks := doc_tokens[i]
 			dl := f64(toks.len)
@@ -562,8 +557,6 @@ pub fn (mut s NativeMemoryStore) search(query string, filter MemoryFilter, limit
 			}
 			bm25_scores[i] = score
 		}
-
-		// Character 3-gram overlap
 		if q_trigrams.len > 0 {
 			dt := doc_texts[i]
 			mut hits := 0
@@ -575,8 +568,6 @@ pub fn (mut s NativeMemoryStore) search(query string, filter MemoryFilter, limit
 			tri_scores[i] = f64(hits) / f64(q_trigrams.len)
 		}
 	}
-
-	// Collect matched indices
 	mut matched_indices := []int{}
 	for i in 0 .. n_docs {
 		if bm25_scores[i] > 0.0 || tri_scores[i] > 0.0 {
@@ -586,8 +577,6 @@ pub fn (mut s NativeMemoryStore) search(query string, filter MemoryFilter, limit
 	if matched_indices.len == 0 {
 		return []MemoryRecord{}
 	}
-
-	// Compute 1-based ranks for BM25 and trigram
 	mut bm25_order := matched_indices.clone()
 	bm25_order.sort_with_compare(fn [bm25_scores] (a &int, b &int) int {
 		sa := bm25_scores[*a]
@@ -604,7 +593,6 @@ pub fn (mut s NativeMemoryStore) search(query string, filter MemoryFilter, limit
 	for rank_idx, doc_idx in bm25_order {
 		bm25_rank[doc_idx] = rank_idx + 1
 	}
-
 	mut tri_order := matched_indices.clone()
 	tri_order.sort_with_compare(fn [tri_scores] (a &int, b &int) int {
 		sa := tri_scores[*a]
@@ -621,8 +609,6 @@ pub fn (mut s NativeMemoryStore) search(query string, filter MemoryFilter, limit
 	for rank_idx, doc_idx in tri_order {
 		tri_rank[doc_idx] = rank_idx + 1
 	}
-
-	// RRF fusion with mild recency/access boost
 	mut scored := []ScoredRecord{cap: matched_indices.len}
 	for idx in matched_indices {
 		rec := candidates[idx]
@@ -996,20 +982,21 @@ fn (mut s NativeMemoryStore) append_wal_batch_locked(recs []MemoryRecord) ![]i64
 	payload := sb.str()
 	mut written := 0
 	for written < payload.len {
-		n := C.write(s.wal_fd, unsafe { voidptr(u64(payload.str) + u64(written)) }, u64(payload.len - written))
+		n := sys.write(s.wal_fd, unsafe { voidptr(u64(payload.str) + u64(written)) }, u64(payload.len - written))
 		if n < 0 {
-			if C.errno == C.EINTR {
+			err_no := sys.last_errno()
+			if err_no == sys.eintr {
 				continue
 			}
-			return error('write failed on memory store WAL ${s.wal_path} (errno=${C.errno})')
+			return error('write failed on memory store WAL ${s.wal_path} (errno=${err_no})')
 		}
 		if n == 0 {
 			return error('short write on memory store WAL ${s.wal_path}: ${written}/${payload.len}')
 		}
 		written += int(n)
 	}
-	if C.fdatasync(s.wal_fd) != 0 && C.fsync(s.wal_fd) != 0 {
-		return error('fdatasync/fsync failed on memory store WAL ${s.wal_path} (errno=${C.errno})')
+	if sys.fdatasync(s.wal_fd) != 0 && sys.fsync(s.wal_fd) != 0 {
+		return error('fdatasync/fsync failed on memory store WAL ${s.wal_path} (errno=${sys.last_errno()})')
 	}
 	s.wal_size = cur
 	return offsets
@@ -1024,9 +1011,9 @@ fn read_wal_at_unlocked(wal_path string, persistent_fd int, offset i64) !MemoryR
 	mut fd := persistent_fd
 	mut opened_tmp := false
 	if fd < 0 {
-		fd = C.open(&char(wal_path.str), C.O_RDONLY | disk_open_safe_flags, u32(0))
+		fd = sys.open(wal_path, sys.o_rdonly | disk_open_safe_flags)
 		if fd < 0 {
-			return error('failed to open memory store WAL ${wal_path} (errno=${C.errno})')
+			return error('failed to open memory store WAL ${wal_path} (errno=${sys.last_errno()})')
 		}
 		opened_tmp = true
 	}
@@ -1039,9 +1026,9 @@ fn read_wal_at_unlocked(wal_path string, persistent_fd int, offset i64) !MemoryR
 	mut line_bytes := []u8{}
 	mut cur_off := offset
 	for {
-		n := C.pread(fd, buf.data, u64(buf.len), cur_off)
+		n := sys.pread(fd, buf.data, u64(buf.len), cur_off)
 		if n < 0 {
-			if C.errno == C.EINTR {
+			if sys.last_errno() == sys.eintr {
 				continue
 			}
 			break
@@ -1276,14 +1263,14 @@ fn truncate_utf8_bytes(s string, max_bytes int) string {
 }
 
 fn read_urandom_6() []u8 {
-	fd := C.open(&char('/dev/urandom'.str), C.O_RDONLY | disk_open_safe_flags, u32(0))
+	fd := sys.open('/dev/urandom', sys.o_rdonly | disk_open_safe_flags)
 	if fd < 0 {
 		panic('memory_store: CSPRNG unavailable (crypto.rand and /dev/urandom failed)')
 	}
 	mut fallback := []u8{len: 6}
 	mut got := 0
 	for got < 6 {
-		n := C.read(fd, unsafe { voidptr(u64(fallback.data) + u64(got)) }, u64(6 - got))
+		n := sys.read(fd, unsafe { voidptr(u64(fallback.data) + u64(got)) }, u64(6 - got))
 		if n <= 0 {
 			checked_close(fd, 'urandom')
 			panic('memory_store: short read from /dev/urandom')

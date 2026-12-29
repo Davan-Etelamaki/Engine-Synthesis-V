@@ -64,16 +64,16 @@ int es_memcpy_batch_async(
     const uint64_t* sizes,
     int count,
     int kind,
-    void* stream);
+    es_stream_t stream);
 
 int es_green_ctx_create_pair(
     int decode_sms,
     int prefill_sms,
-    void** out_decode_stream,
-    void** out_prefill_stream,
+    es_stream_t* out_decode_stream,
+    es_stream_t* out_prefill_stream,
     int* out_active);
 
-int es_green_ctx_destroy_pair(void* decode_stream, void* prefill_stream);
+int es_green_ctx_destroy_pair(es_stream_t decode_stream, es_stream_t prefill_stream);
 
 /* LM-Head Fused NVFP4 & Cluster-Major Readout */
 es_status_t es_lmhead_nvfp4_fused_mask_top32(
@@ -161,18 +161,18 @@ es_status_t es_cpu_exact_nucleus_f32(
 
 /* Conditional Graph Switch, Three-Stream Overlap & MemOp DMA */
 es_status_t es_graph_switch_verify_create(
-    void** out_handle,
+    es_graph_switch_handle_t* out_handle,
     int32_t* d_width,
     int32_t* d_packet_tokens,
     float* d_out_scores,
     int32_t* d_executed_width);
 
 es_status_t es_graph_switch_verify_launch(
-    void* handle,
+    es_graph_switch_handle_t handle,
     const es_verify_packet_t* host_pinned_packet,
     es_stream_t stream);
 
-es_status_t es_graph_switch_verify_destroy(void* handle);
+es_status_t es_graph_switch_verify_destroy(es_graph_switch_handle_t handle);
 
 es_status_t es_three_stream_overlap_step(
     float* d_main,
@@ -191,7 +191,7 @@ es_status_t es_stream_write_value32_dma(
     es_stream_t stream);
 
 es_status_t es_graph_cost_probe_us(
-    void* handle,
+    es_graph_switch_handle_t handle,
     const es_verify_packet_t* host_pinned_packet,
     int iters,
     float* out_eager_us,
@@ -210,23 +210,23 @@ es_status_t es_green_ctx_create_trio(
     int32_t transfer_sms,
     int32_t aux_sms,
     int32_t coscheduled_sm_count,
-    void** out_compute_stream,
-    void** out_transfer_stream,
-    void** out_aux_stream,
+    es_stream_t* out_compute_stream,
+    es_stream_t* out_transfer_stream,
+    es_stream_t* out_aux_stream,
     int32_t* out_active,
     int32_t* out_compute_sms,
     int32_t* out_transfer_sms,
     int32_t* out_aux_sms);
 
 es_status_t es_green_ctx_destroy_trio(
-    void* compute_stream,
-    void* transfer_stream,
-    void* aux_stream);
+    es_stream_t compute_stream,
+    es_stream_t transfer_stream,
+    es_stream_t aux_stream);
 
 es_status_t es_graph_add_deps_flushed(
-    void* graph,
-    void* const* from_nodes,
-    void* const* to_nodes,
+    es_graph_t graph,
+    const es_graph_node_t* from_nodes,
+    const es_graph_node_t* to_nodes,
     const int32_t* edge_types,
     int32_t num_deps,
     int32_t* out_flush_count);
@@ -236,8 +236,8 @@ void es_cublas_release_stream(es_stream_t stream);
 
 /* Refcounted per-(device, stream) CUDA Graph pin brackets.
  * Buffer pinned_by_graph flags clear only when active_captured_graphs hits 0. */
-int es_stream_graph_pin_begin(void* stream);
-int es_stream_graph_pin_end(void* stream);
+int es_stream_graph_pin_begin(es_stream_t stream);
+int es_stream_graph_pin_end(es_stream_t stream);
 
 /* Process-local device allocation accounting (deterministic leak oracle):
  * es_cuda_malloc_tracked/es_cuda_free_tracked wrap cudaMalloc/cudaFree and maintain

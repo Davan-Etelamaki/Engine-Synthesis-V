@@ -3,7 +3,7 @@
 // Invariants: live device byte/count totals increase by the exact allocation, NaN poison lands and is
 //             overwritten by a byte-exact H2D/D2H round-trip, sabotage/leak negative controls prove the
 //             accounting oracle rejects a leaked allocation, and free restores the exact baseline.
-#include "es_kernels.h"
+#include "es_kernels/common.h"
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <cstdio>

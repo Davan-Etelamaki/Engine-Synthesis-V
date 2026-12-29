@@ -4,6 +4,7 @@
 // non-const __device__ mutable scratch arrays).
 module main
 
+import corpus
 import os
 
 struct SafetyFinding {
@@ -118,7 +119,7 @@ fn scan_banned_c_funcs(rel string, content string) []SafetyFinding {
 		}
 		start := i
 		i++
-		for i < n && is_ident_char(code[i]) {
+		for i < n && corpus.is_ident_char(code[i]) {
 			i++
 		}
 		tok := code[start..i].bytestr()
@@ -130,7 +131,7 @@ fn scan_banned_c_funcs(rel string, content string) []SafetyFinding {
 			if start < 2 || code[start - 1] != `.` || code[start - 2] != `C` {
 				continue
 			}
-			if start >= 3 && is_ident_char(code[start - 3]) {
+			if start >= 3 && corpus.is_ident_char(code[start - 3]) {
 				continue
 			}
 		} else {
@@ -197,7 +198,7 @@ fn normalize_cuda_ptr_expr(raw string) string {
 			out << b
 			continue
 		}
-		if depth == 0 && (is_ident_char(b) || b == `.` || b == `-` || b == `>`) {
+		if depth == 0 && (corpus.is_ident_char(b) || b == `.` || b == `-` || b == `>`) {
 			out << b
 		}
 	}
@@ -232,7 +233,7 @@ fn extract_cuda_alloc_ptrs_from_line(line string, mut alloc_ptrs map[string]bool
 			if hit < 0 {
 				break
 			}
-			if hit > 0 && is_ident_char(line[hit - 1]) {
+			if hit > 0 && corpus.is_ident_char(line[hit - 1]) {
 				pos = hit + api.len
 				continue
 			}
@@ -312,7 +313,7 @@ fn mark_cuda_async_taint(line string, alloc_ptrs map[string]bool, aliases map[st
 			if hit < 0 {
 				break
 			}
-			if hit > 0 && is_ident_char(line[hit - 1]) {
+			if hit > 0 && corpus.is_ident_char(line[hit - 1]) {
 				pos = hit + api.len
 				continue
 			}
@@ -357,7 +358,7 @@ fn mark_cuda_async_taint(line string, alloc_ptrs map[string]bool, aliases map[st
 		}
 		s := i
 		i++
-		for i < line.len && is_ident_char(line[i]) {
+		for i < line.len && corpus.is_ident_char(line[i]) {
 			i++
 		}
 		cname := line[s..i]
@@ -1088,11 +1089,11 @@ fn run_safety_lint(repo_root string, explicit_files []string) int {
 			}
 		}
 	} else {
-		skip := default_skip_dirs()
+		skip := corpus.default_skip_dirs()
 		for sr in ['src', 'kernels'] {
 			dir := '${clean_root}/${sr}'
 			if os.is_dir(dir) {
-				for f in walk_corpus(dir, skip) {
+				for f in corpus.walk_corpus(dir, skip) {
 					if f.ends_with('.v') || f.ends_with('.cu') || f.ends_with('.cuh')
 						|| f.ends_with('.c') || f.ends_with('.h') {
 						files << f
@@ -1104,11 +1105,11 @@ fn run_safety_lint(repo_root string, explicit_files []string) int {
 	prefix := clean_root + '/'
 	io_ac := new_blocking_io_ac()
 	io_ac_ref := &io_ac
-	worker_hits := parallel_map[[]SafetyFinding](files, fn [prefix, io_ac_ref] (chunk []string) []SafetyFinding {
+	worker_hits := corpus.parallel_map[[]SafetyFinding](files, fn [prefix, io_ac_ref] (chunk []string) []SafetyFinding {
 		mut hits := []SafetyFinding{}
 		for f in chunk {
-			mut mf := open_mapped_file(f) or { continue }
-			if is_binary_buffer(mf.bytes()) {
+			mut mf := corpus.open_mapped_file(f) or { continue }
+			if corpus.is_binary_buffer(mf.bytes()) {
 				mf.close()
 				continue
 			}

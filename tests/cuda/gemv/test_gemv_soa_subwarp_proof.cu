@@ -3,7 +3,7 @@
 // Validates CPU FP64 oracle parity, Law 33 NaN poison + 256B OOB canaries,
 // bsz=1 vs bsz>=2 parity, exhaustive 3-bit/ternary bit patterns, and roofline.
 
-#include "es_kernels/es_gemv_moe_synth.h"
+#include "es_kernels/gemv.h"
 #include "test_common.cuh"
 
 #include <cmath>

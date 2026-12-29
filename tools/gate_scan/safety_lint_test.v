@@ -4,6 +4,8 @@
 // OMISSION_PLACEHOLDER, MUTEX_ACROSS_IO, and CUDA static safety checks.
 module main
 
+import escape
+import corpus
 import os
 
 fn naive_count_newlines(data []u8) int {
@@ -33,10 +35,10 @@ fn test_swar_count_newlines_parity() {
 		for i := 0; i < sz; i++ {
 			buf[i] = if i % 5 == 0 { `\n` } else { `x` }
 		}
-		assert count_newlines_fast(buf) == naive_count_newlines(buf), 'mismatch at size ${sz}'
+		assert corpus.count_newlines_fast(buf) == naive_count_newlines(buf), 'mismatch at size ${sz}'
 		if sz > 0 {
 			buf[sz - 1] = `\n`
-			assert count_newlines_fast(buf) == naive_count_newlines(buf), 'trailing nl mismatch at size ${sz}'
+			assert corpus.count_newlines_fast(buf) == naive_count_newlines(buf), 'trailing nl mismatch at size ${sz}'
 		}
 	}
 }
@@ -54,24 +56,24 @@ fn test_open_mapped_file_rejects_symlink_and_dir_and_fifo() {
 	}
 	reg := os.join_path(dir, 'ok.v')
 	os.write_file(reg, 'line1\nline2\n') or { assert false }
-	mut mf := open_mapped_file(reg) or {
+	mut mf := corpus.open_mapped_file(reg) or {
 		assert false, 'regular file open failed: ${err}'
 		return
 	}
-	assert count_newlines_fast(mf.bytes()) == 2
+	assert corpus.count_newlines_fast(mf.bytes()) == 2
 	mf.close()
 
 	sym := os.join_path(dir, 'link.v')
 	os.symlink(reg, sym) or { assert false }
-	if _ := open_mapped_file(sym) {
+	if _ := corpus.open_mapped_file(sym) {
 		assert false, 'symlink must be rejected by O_NOFOLLOW'
 	}
-	if _ := open_mapped_file(dir) {
+	if _ := corpus.open_mapped_file(dir) {
 		assert false, 'directory must be rejected by S_ISREG'
 	}
 	fifo := os.join_path(dir, 'pipe.v')
 	assert os.exec(['mkfifo', fifo]).exit_code == 0
-	if _ := open_mapped_file(fifo) {
+	if _ := corpus.open_mapped_file(fifo) {
 		assert false, 'FIFO must be rejected by S_ISREG without blocking'
 	}
 }
@@ -496,14 +498,14 @@ fn test_cuda_grow_predicate_not_treated_as_error_branch() {
 }
 
 fn test_rca_t_skip_line_sha256_file_and_atomic_copy_verified() {
-	assert rca_t_skip_line('cur_sha="\$(sha256_file "\${repo}/bin/engine-synthesis")"')
-	assert rca_t_skip_line('sha256_file "\${repo}/bin/engine-synthesis"')
-	assert rca_t_skip_line('atomic_copy_verified "\${src}" "\${repo}/bin/engine-synthesis"')
-	assert rca_t_skip_line('if atomic_copy_verified "\${src}" "\${dst}" "0755" >/dev/null; then')
+	assert escape.rca_t_skip_line('cur_sha="\$(sha256_file "\${repo}/bin/engine-synthesis")"')
+	assert escape.rca_t_skip_line('sha256_file "\${repo}/bin/engine-synthesis"')
+	assert escape.rca_t_skip_line('atomic_copy_verified "\${src}" "\${repo}/bin/engine-synthesis"')
+	assert escape.rca_t_skip_line('if atomic_copy_verified "\${src}" "\${dst}" "0755" >/dev/null; then')
 	// Sabotage: real un-detached launch MUST NOT be skipped.
-	assert !rca_t_skip_line('./bin/engine-synthesis --port 8888 &')
-	assert !rca_t_skip_line('bin/engine-synthesis --serve')
-	assert !rca_t_skip_line('evil="\$(bin/engine-synthesis --serve)"')
+	assert !escape.rca_t_skip_line('./bin/engine-synthesis --port 8888 &')
+	assert !escape.rca_t_skip_line('bin/engine-synthesis --serve')
+	assert !escape.rca_t_skip_line('evil="\$(bin/engine-synthesis --serve)"')
 }
 
 fn test_banned_c_funcs_positive_and_sabotage() {

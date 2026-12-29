@@ -603,8 +603,11 @@ fn collect_behavior_env_sig() string {
 			continue
 		}
 		if k.contains('_TIMINGS') || k.contains('_LOG') || k.contains('_TRACE')
+			|| k.starts_with('ESV_FV_') || k.starts_with('ESV_PCC_')
 			|| k.ends_with('_KEY') || k.ends_with('_SECRET') || k.ends_with('_TOKEN')
 			|| k.ends_with('_URL') || k.ends_with('_JOBS') || k.ends_with('_WAIT_SEC')
+			|| k.ends_with('_PID') || k.ends_with('_TMP') || k.ends_with('_FIFO')
+			|| k.ends_with('_MAX_TOTAL')
 			|| k in ['ESV_NO_PASS_CACHE', 'ESV_V_BIN', 'ESV_DISABLE_NVML', 'CUDA_VISIBLE_DEVICES',
 				'V_CACHE_DIR'] {
 			continue
@@ -674,18 +677,70 @@ mut:
 	idx int
 }
 
+fn dynamic_pool_jobs(base_jobs int, max_jobs int, work_tmp string, lane_pid int) int {
+	if work_tmp == '' || max_jobs <= base_jobs
+		|| !os.is_file(os.join_path(work_tmp, 'lanes_recorded')) {
+		return base_jobs
+	}
+	raw := os.read_file(os.join_path(work_tmp, 'lane_slots')) or { return base_jobs }
+	mut active_other := 0
+	for line in raw.split_into_lines() {
+		trimmed := line.trim_space()
+		if trimmed == '' {
+			continue
+		}
+		parts := trimmed.fields()
+		if parts.len < 2 {
+			continue
+		}
+		lp := parts[0].int()
+		ls := parts[1].int()
+		if lp <= 0 || ls <= 0 || lp == lane_pid {
+			continue
+		}
+		stat := os.read_file('/proc/${lp}/stat') or { '' }
+		if stat.len > 0 && !stat.contains(') Z ') {
+			active_other += ls
+		}
+	}
+	mut avail := max_jobs - active_other
+	if avail < base_jobs {
+		avail = base_jobs
+	}
+	if avail > max_jobs {
+		avail = max_jobs
+	}
+	if avail < 1 {
+		avail = 1
+	}
+	return avail
+}
+
 fn run_compile_pool(tasks []CompileTask, jobs int) ! {
 	if tasks.len == 0 {
 		return
 	}
-	worker_count := if jobs < tasks.len { jobs } else { tasks.len }
+	work_tmp := os.getenv('ESV_FV_WORK_TMP')
+	lane_pid := os.getenv('ESV_FV_LANE_PID').int()
+	max_env := os.getenv('ESV_FV_MAX_TOTAL').int()
+	max_jobs := if max_env > jobs { max_env } else { jobs }
+	worker_count := if max_jobs < tasks.len { max_jobs } else { tasks.len }
 	mut cursor := &WorkCursor{}
 	mut idx_mu := sync.new_mutex()
 	mut results := []TaskResult{len: tasks.len}
 	mut threads := []thread{cap: worker_count}
-	for _ in 0 .. worker_count {
-		threads << spawn fn (tasks []CompileTask, mut cursor &WorkCursor, mut idx_mu &sync.Mutex, mut results []TaskResult) {
+	for w in 0 .. worker_count {
+		threads << spawn fn [w, jobs, max_jobs, work_tmp, lane_pid] (tasks []CompileTask, mut cursor &WorkCursor, mut idx_mu &sync.Mutex, mut results []TaskResult) {
 			for {
+				for w >= dynamic_pool_jobs(jobs, max_jobs, work_tmp, lane_pid) {
+					idx_mu.lock()
+					done := cursor.idx >= tasks.len
+					idx_mu.unlock()
+					if done {
+						return
+					}
+					time.sleep(50 * time.millisecond)
+				}
 				idx_mu.lock()
 				i := cursor.idx
 				cursor.idx = i + 1
@@ -775,6 +830,82 @@ fn run_compile_pool(tasks []CompileTask, jobs int) ! {
 	}
 }
 
+const embed_blob_uchar_prefix = 'static const unsigned char _v_embed_blob_'
+const embed_blob_chunk_prefix = 'static const embed_file__EmbedFileChunk _v_embed_blob_'
+const embed_blob_prelude = '#include <stddef.h>
+#include <stdint.h>
+typedef uint8_t u8;
+typedef int64_t i64;
+typedef struct embed_file__EmbedFileChunk {
+	u8* data;
+	i64 len;
+} embed_file__EmbedFileChunk;
+'
+
+// extract_embed_blobs moves top-level V embed blob definitions out of the
+// declaration header / unit_0 prefix into a standalone external-linkage C unit,
+// leaving single-line extern declarations behind so PCH and unit_0 stay small.
+fn extract_embed_blobs(prefix string) (string, string) {
+	mut clean_sb := strings.new_builder(prefix.len / 2 + 64)
+	mut embeds_sb := strings.new_builder(1024)
+	mut pos := 0
+	n := prefix.len
+	for pos < n {
+		mut nl := prefix.index_after('\n', pos) or { -1 }
+		line_end := if nl >= 0 { nl + 1 } else { n }
+		raw_line := prefix[pos..line_end]
+		eol := if nl >= 0 { '\n' } else { '' }
+		line := if nl >= 0 { prefix[pos..nl] } else { raw_line }
+		is_blob := (line.starts_with(embed_blob_uchar_prefix)
+			|| line.starts_with(embed_blob_chunk_prefix)) && line.contains('[')
+			&& line.contains('= {')
+		if !is_blob {
+			clean_sb.write_string(raw_line)
+			pos = line_end
+			continue
+		}
+		eq_idx := line.index('= {') or {
+			clean_sb.write_string(raw_line)
+			pos = line_end
+			continue
+		}
+		decl := line['static '.len..eq_idx].trim_space()
+		// Single-line initializer block (`... = { ... };`).
+		if line.trim_space().ends_with('};') {
+			clean_sb.write_string('extern ${decl};${eol}')
+			embeds_sb.write_string(raw_line['static '.len..])
+			pos = line_end
+			continue
+		}
+		// Multi-line block: scan through closing `};` line; fail-safe on EOF.
+		mut scan := line_end
+		mut found_end := false
+		mut block_end := line_end
+		for scan < n {
+			snl := prefix.index_after('\n', scan) or { -1 }
+			s_end := if snl >= 0 { snl + 1 } else { n }
+			s_line := if snl >= 0 { prefix[scan..snl] } else { prefix[scan..s_end] }
+			if s_line.trim_space() == '};' {
+				found_end = true
+				block_end = s_end
+				break
+			}
+			scan = s_end
+		}
+		if !found_end {
+			clean_sb.write_string(prefix[pos..n])
+			break
+		}
+		clean_sb.write_string('extern ${decl};${eol}')
+		embeds_sb.write_string(prefix[pos + 'static '.len..block_end])
+		pos = block_end
+	}
+	if embeds_sb.len == 0 {
+		return clean_sb.str(), ''
+	}
+	return clean_sb.str(), embed_blob_prelude + embeds_sb.str()
+}
+
 fn main() {
 	t_total := time.now()
 	cfg := parse_args(os.args) or {
@@ -820,7 +951,8 @@ fn main() {
 	}
 	prefix := gen_c[..vinit_idx + 1]
 	body := gen_c[vinit_idx + 1..]
-	mut header := modulecache.declaration_header(prefix)
+	clean_prefix, embeds_src := extract_embed_blobs(prefix)
+	mut header := modulecache.declaration_header(clean_prefix)
 	header += '\nvoid _vinit(void);\nvoid _vcleanup(void);\n'
 	chunks := split_body_into_chunks(body, cfg.chunks)
 	split_ms := time.since(t_split).milliseconds()
@@ -932,7 +1064,7 @@ fn main() {
 	pid := os.getpid()
 
 	// unit_0 (owner prefix with all globals & static literals)
-	u0_hash := sha256.hexhash('${flags_sig}\x00${pch_deps_sig}\x00${prefix}')
+	u0_hash := sha256.hexhash('${flags_sig}\x00${pch_deps_sig}\x00${clean_prefix}')
 	u0_obj := os.join_path(units_dir, 'u0_${u0_hash}.o')
 	link_objs << u0_obj
 	if os.is_file(u0_obj) {
@@ -940,7 +1072,7 @@ fn main() {
 	} else {
 		unit_misses++
 		u0_src := os.join_path(cfg.cproj_dir, 'unit_0.c')
-		os.write_file(u0_src, prefix) or {
+		os.write_file(u0_src, clean_prefix) or {
 			eprintln('prod-pcc: write ${u0_src}: ${err}')
 			exit(1)
 		}
@@ -959,6 +1091,33 @@ fn main() {
 			args:      args
 			tmp_obj:   u0_tmp
 			final_obj: u0_obj
+		}
+	}
+
+	// Standalone read-only embed blobs extracted out of PCH and unit_0.
+	if embeds_src.len > 0 {
+		emb_hash := sha256.hexhash('${flags_sig}\x00${embeds_src}')
+		emb_obj := os.join_path(units_dir, 'emb_${emb_hash}.o')
+		link_objs << emb_obj
+		if os.is_file(emb_obj) {
+			unit_hits++
+		} else {
+			unit_misses++
+			emb_src := os.join_path(cfg.cproj_dir, 'embeds.c')
+			os.write_file(emb_src, embeds_src) or {
+				eprintln('prod-pcc: write ${emb_src}: ${err}')
+				exit(1)
+			}
+			emb_tmp := '${emb_obj}.tmp.${pid}'
+			mut args := parsed.compile_flags.clone()
+			args << ['-O0', '-c', emb_src, '-o', emb_tmp]
+			tasks << CompileTask{
+				label:     'embeds.c'
+				cmd:       cc_path
+				args:      args
+				tmp_obj:   emb_tmp
+				final_obj: emb_obj
+			}
 		}
 	}
 

@@ -1,6 +1,8 @@
 // Scope: Ops sampler, MTP draft, NaN-poison determinism, uniprefill compact, decode graph, and EXL3 Hadamard dequant proofs.
 // Targets: es_sample_top_k_p*, es_ops_mtp_*, es_uniprefill_*, es_dequant_exl3_had*.
 // Invariants: Exact determinism, NaN poison/readback, OOB canary sabotage, and CUDA-event roofline.
+#include "es_kernels/eg2.h"
+#include "es_kernels/ops.h"
 #include "test_common.cuh"
 #include "exl3_ref.cuh"
 #include <algorithm>

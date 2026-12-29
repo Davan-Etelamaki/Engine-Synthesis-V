@@ -1,5 +1,5 @@
 // Scope: CUDA-side hot-atomic knob synchronization for RuntimeConfig updates under -d cuda.
-// Targets: sync_cuda_atomics through ConfigStore.update_knobs for prefill fp4, ballot verify, nvfp4_4over6,
+// Targets: cuda.sync_atomic_knobs through ConfigStore.update_knobs for prefill fp4, ballot verify, nvfp4_4over6,
 //          MoE LDA, and deterministic mode; failed-update atomicity.
 // Invariants: Each successful hot-knob update makes the live es_get_* C atomics match the new snapshot;
 //             a rejected update leaves both the snapshot and every live CUDA atomic untouched.
@@ -24,6 +24,9 @@ fn test_hot_cuda_atomics_follow_config_updates_and_reject_atomically() {
 	}
 
 	mut store := new_config_store(RuntimeConfig{})
+	store.set_apply_hook(fn (cfg &RuntimeConfig) {
+		cuda.sync_atomic_knobs(cfg.cuda_atomic_knobs())
+	})
 	// Toggle every live atomic away from its default in one transaction.
 	ep1 := store.update_knobs({
 		'prefill_nvfp4_enabled':     'false'

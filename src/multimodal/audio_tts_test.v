@@ -145,10 +145,14 @@ fn test_audio_temp_files_exclusive_fd_verified_and_recursive_cleanup() {
 }
 
 fn test_audio_registry_default_deny_and_unload_clears_stale_backend() {
-	for k in ['ESV_TTS_BACKEND', 'ESV_TTS_MODEL_DIR', 'ESV_TTS_ESPEAK_BIN', 'ESV_ASR_BACKEND',
-		'ESV_ASR_MODEL', 'ESV_ASR_BIN'] {
-		os.unsetenv(k)
+	prev_tts_cfg := current_tts_backend_config()
+	prev_asr_cfg := current_asr_backend_config()
+	defer {
+		set_tts_backend_config(prev_tts_cfg)
+		set_asr_backend_config(prev_asr_cfg)
 	}
+	set_tts_backend_config(TtsBackendConfig{})
+	set_asr_backend_config(AsrBackendConfig{})
 	assert !(configure_tts_backend_from_env()!)
 	assert current_tts_backend().kind == .unloaded
 	assert !(configure_asr_backend_from_env()!)
@@ -164,14 +168,14 @@ fn test_audio_registry_default_deny_and_unload_clears_stale_backend() {
 		assert err.msg().contains('unsupported')
 	}
 
-	// Load espeak when present, then unload via env and ensure stale registry is cleared.
+	// Load espeak when present, then unload via typed config and ensure stale registry is cleared.
 	if os.is_executable('/usr/bin/espeak-ng') && os.is_dir('/usr/lib/x86_64-linux-gnu/espeak-ng-data') {
-		os.setenv('ESV_TTS_BACKEND', 'espeak-ng', true)
-		os.setenv('ESV_TTS_DATA_DIR', '/usr/lib/x86_64-linux-gnu/espeak-ng-data', true)
+		tts_cfg := tts_backend_config_from_vars('espeak-ng', '', '', '',
+			'/usr/lib/x86_64-linux-gnu/espeak-ng-data', '', '')!
+		set_tts_backend_config(tts_cfg)
 		assert configure_tts_backend_from_env()!
 		assert current_tts_backend().kind == .espeak_ng
-		os.unsetenv('ESV_TTS_BACKEND')
-		os.unsetenv('ESV_TTS_DATA_DIR')
+		set_tts_backend_config(TtsBackendConfig{})
 		assert !(configure_tts_backend_from_env()!)
 		assert current_tts_backend().kind == .unloaded
 		if _ := synthesize_tts_lfm3_wav('hello', '', 16000, 1.0) {
@@ -207,10 +211,13 @@ fn test_canonical_asr_resample_sample_rate_and_mel_caps() {
 	os.chmod(script, 0o700)!
 	model := os.join_path(tmp.path, 'model.bin')
 	os.write_file(model, 'fake-model-for-arg-validation')!
-	os.setenv('ESV_ASR_BACKEND', 'whisper-cpp', true)
-	os.setenv('ESV_ASR_MODEL', model, true)
-	os.setenv('ESV_ASR_BIN', script, true)
-	os.setenv('ESV_ASR_FFMPEG_BIN', ffmpeg_bin, true)
+	prev_asr_cfg := current_asr_backend_config()
+	defer {
+		set_asr_backend_config(prev_asr_cfg)
+		clear_asr_backend()
+	}
+	asr_cfg := asr_backend_config_from_vars('whisper-cpp', model, script, '', '', ffmpeg_bin)!
+	set_asr_backend_config(asr_cfg)
 	res := transcribe_audio_wav_with_options(wav, '', true)!
 	assert res.text == 'hello  world'
 	assert res.sample_rate == 22050
@@ -220,10 +227,6 @@ fn test_canonical_asr_resample_sample_rate_and_mel_caps() {
 	res_no_mel := transcribe_audio_wav_with_options(wav, '', false)!
 	assert res_no_mel.mel_frames == 0
 	assert res_no_mel.mel_rms == 0.0
-	os.unsetenv('ESV_ASR_BACKEND')
-	os.unsetenv('ESV_ASR_MODEL')
-	os.unsetenv('ESV_ASR_BIN')
-	os.unsetenv('ESV_ASR_FFMPEG_BIN')
 }
 
 fn test_slaney_mel_bounded_frames_fft_and_timeout() {
@@ -324,4 +327,91 @@ fn test_load_tts_and_asr_backend_entrypoints() {
 	assert asr.model_path == model
 	assert asr.threads == 2
 	assert asr.ffmpeg_exe == ffmpeg
+}
+
+fn test_audio_config_builders_and_video_subprocess_env_allowlist() {
+	// TTS builder inference and defaults.
+	tts_empty := tts_backend_config_from_vars('', '', '', '', '', '', '')!
+	assert tts_empty.kind == .unloaded
+	tts_lfm := tts_backend_config_from_vars('', '/models/lfm3', '', '/bin/runner', '', '', '')!
+	assert tts_lfm.kind == .lfm3_omni
+	assert tts_lfm.model_dir == '/models/lfm3'
+	assert tts_lfm.executable == '/bin/runner'
+	assert tts_lfm.default_voice == 'lfm3'
+	tts_esp := tts_backend_config_from_vars('', '', '/usr/bin/espeak-ng', '', '/data', '', '')!
+	assert tts_esp.kind == .espeak_ng
+	assert tts_esp.executable == '/usr/bin/espeak-ng'
+	assert tts_esp.data_dir == '/data'
+	assert tts_esp.default_voice == 'en-us'
+	if _ := tts_backend_config_from_vars('unknown-tts', '', '', '', '', '', '') {
+		assert false, 'unknown TTS backend name must fail closed'
+	}
+
+	// ASR builder inference and defaults.
+	asr_empty := asr_backend_config_from_vars('', '', '', '', '', '')!
+	assert asr_empty.kind == .unloaded
+	asr_w := asr_backend_config_from_vars('', '/models/whisper.bin', '', 'fr', '', '')!
+	assert asr_w.kind == .whisper_cpp
+	assert asr_w.model_path == '/models/whisper.bin'
+	assert asr_w.default_language == 'fr'
+	assert asr_w.threads == 4
+	asr_w8 := asr_backend_config_from_vars('whisper-cpp', '/models/whisper.bin', '', '', '8', '')!
+	assert asr_w8.threads == 8
+	if _ := asr_backend_config_from_vars('unknown-asr', '', '', '', '', '') {
+		assert false, 'unknown ASR backend name must fail closed'
+	}
+
+	// Video subprocess env allowlist drops secrets, loader vars, NUL, CR/LF, and '=' values.
+	filtered := filter_allowlisted_subprocess_env({
+		'PATH':                 '/usr/bin:/bin'
+		'TMPDIR':               '/tmp'
+		'ESV_API_KEY':          'must-not-leak'
+		'ES_COLD_TIER_KEY_HEX': 'deadbeef'
+		'LD_PRELOAD':           '/tmp/evil.so'
+		'LANG':                 'bad\x00val'
+	})
+	assert filtered['PATH'] == '/usr/bin:/bin'
+	assert filtered['TMPDIR'] == '/tmp'
+	assert filtered['LANG'] == 'C.UTF-8'
+	assert filtered['LC_ALL'] == 'C.UTF-8'
+	assert 'ESV_API_KEY' !in filtered
+	assert 'ES_COLD_TIER_KEY_HEX' !in filtered
+	assert 'LD_PRELOAD' !in filtered
+
+	filtered_inj := filter_allowlisted_subprocess_env({
+		'PATH':   '/usr/bin\r:/bin'
+		'LANG':   'bad\nval'
+		'LC_ALL': 'bad=val'
+		'TMPDIR': '/tmp=evil'
+	})
+	assert filtered_inj['PATH'] == '/usr/local/bin:/usr/bin:/bin'
+	assert filtered_inj['LANG'] == 'C.UTF-8'
+	assert filtered_inj['LC_ALL'] == 'C.UTF-8'
+	assert 'TMPDIR' !in filtered_inj
+
+	// Subprocess receives allowlisted vars only via both setter and explicit env map.
+	set_video_subprocess_env({
+		'TMPDIR':      '/tmp'
+		'ESV_API_KEY': 'must-not-leak'
+	})
+	defer {
+		set_video_subprocess_env(map[string]string{})
+	}
+	rc_inj, out_inj, _ := run_process_posix_spawn_stdout('/bin/sh', [
+		'-c',
+		'printf "%s|%s" "\$TMPDIR" "\$ESV_API_KEY"',
+	], 3000, 4096)!
+	assert rc_inj == 0
+	assert out_inj.bytestr() == '/tmp|'
+	rc, out, _ := run_process_posix_spawn_stdout_with_env('/bin/sh', [
+		'-c',
+		'printf "%s|%s" "\$TMPDIR" "\$ESV_API_KEY"',
+	], 3000, 4096, {
+		'TMPDIR':      '/tmp'
+		'ESV_API_KEY': 'must-not-leak'
+	})!
+	assert rc == 0
+	assert out.bytestr() == '/tmp|'
+	_ = configure_tts_backend(TtsBackendConfig{}) or { panic(err) }
+	_ = configure_asr_backend(AsrBackendConfig{}) or { panic(err) }
 }

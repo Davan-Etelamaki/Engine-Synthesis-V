@@ -4,16 +4,7 @@
 // non-degenerate transform deltas, and non-zero status on invalid arguments.
 module cuda
 
-#flag -I @VMODROOT/kernels/include
-#flag @VMODROOT/kernels/cpu/es_image_ops_cpu.c
-#include <es_image_ops_cpu.h>
-
-fn C.es_img_tone_rgba_u8(src &u8, dst &u8, mask &u8, w i32, h i32, params_24 &f32, lut_rgb_768 &u8) i32
-fn C.es_img_blur_sharpen_rgba_u8(src &u8, dst &u8, mask &u8, w i32, h i32, mode i32, radius f32, amount f32, threshold f32, angle_deg f32) i32
-fn C.es_img_fx_rgba_u8(src &u8, dst &u8, mask &u8, w i32, h i32, mode i32, params_12 &f32, lut_rgb_768 &u8) i32
-fn C.es_img_warp_rgba_u8(src &u8, dst &u8, w i32, h i32, mode i32, inv_h_9 &f32, strokes_7n &f32, num_strokes i32) i32
-fn C.es_img_select_morph_u8(rgba &u8, mask_a &u8, mask_b &u8, dst_mask &u8, w i32, h i32, mode i32, params_8 &f32) i32
-fn C.es_img_retouch_rgba_u8(src &u8, dst &u8, mask &u8, w i32, h i32, mode i32, params_12 &f32, pts_2n &f32, num_pts i32) i32
+import sys.cpu_ops
 
 fn img_device_to_host(dst voidptr, src voidptr, bytes u64, stream Stream) {
 	assert memcpy_async(dst, src, bytes, cuda_memcpy_device_to_host, stream) == 0
@@ -123,7 +114,7 @@ fn test_diff_img_ops_ffi_gpu() {
 		for i in 0 .. cpu_rgba.len {
 			cpu_rgba[i] = 0xA5
 		}
-		assert C.es_img_tone_rgba_u8(&u8(src_host.data), &u8(cpu_rgba.data), &u8(mask_host.data),
+		assert cpu_ops.img_tone_rgba_u8(&u8(src_host.data), &u8(cpu_rgba.data), &u8(mask_host.data),
 			i32(w), i32(h), &f32(p24.data), unsafe { nil }) == 0
 		assert gpu_rgba.len == int(rgba_bytes) && cpu_rgba.len == gpu_rgba.len
 		img_assert_u8_parity('tone', gpu_rgba, cpu_rgba, 1, src_host)
@@ -138,7 +129,7 @@ fn test_diff_img_ops_ffi_gpu() {
 		for i in 0 .. cpu_rgba.len {
 			cpu_rgba[i] = 0xA5
 		}
-		assert C.es_img_blur_sharpen_rgba_u8(&u8(src_host.data), &u8(cpu_rgba.data),
+		assert cpu_ops.img_blur_sharpen_rgba_u8(&u8(src_host.data), &u8(cpu_rgba.data),
 			&u8(mask_host.data), i32(w), i32(h), 0, 1.5, 0.0, 0.0, 0.0) == 0
 		img_assert_u8_parity('blur_gaussian', gpu_rgba, cpu_rgba, 1, src_host)
 
@@ -156,7 +147,7 @@ fn test_diff_img_ops_ffi_gpu() {
 		for i in 0 .. cpu_rgba.len {
 			cpu_rgba[i] = 0xA5
 		}
-		assert C.es_img_fx_rgba_u8(&u8(src_host.data), &u8(cpu_rgba.data), &u8(mask_host.data),
+		assert cpu_ops.img_fx_rgba_u8(&u8(src_host.data), &u8(cpu_rgba.data), &u8(mask_host.data),
 			i32(w), i32(h), 0, &f32(p12.data), unsafe { nil }) == 0
 		img_assert_u8_parity('fx_vignette', gpu_rgba, cpu_rgba, 1, src_host)
 
@@ -171,7 +162,7 @@ fn test_diff_img_ops_ffi_gpu() {
 		for i in 0 .. cpu_rgba.len {
 			cpu_rgba[i] = 0xA5
 		}
-		assert C.es_img_warp_rgba_u8(&u8(src_host.data), &u8(cpu_rgba.data), i32(w), i32(h),
+		assert cpu_ops.img_warp_rgba_u8(&u8(src_host.data), &u8(cpu_rgba.data), i32(w), i32(h),
 			0, &f32(inv_h.data), unsafe { nil }, 0) == 0
 		img_assert_u8_parity('warp_homography', gpu_rgba, cpu_rgba, 1, src_host)
 
@@ -186,7 +177,7 @@ fn test_diff_img_ops_ffi_gpu() {
 		for i in 0 .. cpu_mask.len {
 			cpu_mask[i] = 0xA5
 		}
-		assert C.es_img_select_morph_u8(&u8(src_host.data), &u8(mask_host.data), unsafe { nil },
+		assert cpu_ops.img_select_morph_u8(&u8(src_host.data), &u8(mask_host.data), unsafe { nil },
 			&u8(cpu_mask.data), i32(w), i32(h), 1, &f32(p8.data)) == 0
 		img_assert_u8_parity('select_invert', gpu_mask, cpu_mask, 0, mask_host)
 		// Exact analytical check: invert(m) == 255 - m.
@@ -208,7 +199,7 @@ fn test_diff_img_ops_ffi_gpu() {
 		for i in 0 .. cpu_rgba.len {
 			cpu_rgba[i] = 0xA5
 		}
-		assert C.es_img_retouch_rgba_u8(&u8(src_host.data), &u8(cpu_rgba.data),
+		assert cpu_ops.img_retouch_rgba_u8(&u8(src_host.data), &u8(cpu_rgba.data),
 			&u8(mask_host.data), i32(w), i32(h), 7, &f32(p12.data), unsafe { nil }, 0) == 0
 		img_assert_u8_parity('retouch_solid_fill', gpu_rgba, cpu_rgba, 1, src_host)
 	}

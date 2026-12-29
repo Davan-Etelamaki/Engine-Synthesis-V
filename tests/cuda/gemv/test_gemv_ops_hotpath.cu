@@ -25,6 +25,11 @@
 //    after an intervening prefill pass (rows = 64).
 // 8. Determinism (10 runs): es_gemv_exl3_had and es_moe_topk_with_shared_f32
 //    produce bit-identical outputs across 10 independent NaN-poisoned launches.
+#include "es_kernels/gemv.h"
+#include "es_kernels/gr_mix.h"
+#include "es_kernels/kv_cache.h"
+#include "es_kernels/moe.h"
+#include "es_kernels/ops.h"
 #include "exl3_ref.cuh"
 #include "test_common.cuh"
 #include <cuda_fp8.h>

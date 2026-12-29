@@ -1,6 +1,10 @@
 // Scope: MoE contiguous multi-chunk decode, swap-AB TM8 parity, workstation shape bench, and 48-layer router graph stress.
 // Targets: es_moe_experts_exl3_mixed, es_moe_topk_with_shared_f32, es_set_moe_lda_enabled, es_get_moe_lda_enabled.
 // Invariants: Parity and tail correctness, NaN poison/readback, OOB canary sabotage, CUDA-event roofline.
+#include "es_kernels/gr_mix.h"
+#include "es_kernels/kv_attn.h"
+#include "es_kernels/moe.h"
+#include "es_kernels/ops.h"
 #include "exl3_ref.cuh"
 #include "test_common.cuh"
 #include <algorithm>
@@ -1130,7 +1134,7 @@ void run_wave25_router_48layer_graph_stress(const TestArgs& args, int& fails) {
             d_ids_graph + (size_t)l * stride,
             d_wts_graph + (size_t)l * stride,
             d_sg_graph + (size_t)l,
-            rows, hidden_dim, num_experts, top_k, 1, cap_stream));
+            rows, hidden_dim, num_experts, top_k, 1, reinterpret_cast<es_stream_t>(cap_stream)));
     }
     CUDA_CHECK(cudaStreamEndCapture(cap_stream, &graph));
     CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));

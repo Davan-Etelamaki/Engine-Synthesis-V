@@ -4,7 +4,7 @@
 // Validates CPU FP64/exact oracles, Law 33 NaN poison + 256B OOB canaries,
 // bsz=1 vs bsz>=2 parity, exhaustive bit patterns, and roofline throughput.
 
-#include "es_kernels/es_gemv_moe_gap.h"
+#include "es_kernels/gemv.h"
 #include "test_common.cuh"
 
 #include <cmath>

@@ -4,6 +4,8 @@
 //   NaN poison + 256B OOB canaries, sabotage negative controls, HBM roofline
 //   timing, and non-default stream isolation verification.
 
+#include "es_kernels/diffusion.h"
+#include "es_kernels/diffusion_ops.h"
 #include "nc_proof_common.cuh"
 
 #include <cuda_bf16.h>
@@ -217,7 +219,7 @@ static void test_sampler_and_finite(bool quick, int warmup, int iters, cudaStrea
     const float gscale = 5.5f;
     // CFG combine basic (phi=0).
     dout.poison_and_verify(0x13u);
-    ES_CHECK(es_diff_cfg_combine_f32(du.cptr(), dc.cptr(), dout.ptr(), n, gscale, 0.0f, stream));
+    ES_CHECK(es_diff_cfg_combine_f32(du.cptr(), dc.cptr(), dout.ptr(), n, gscale, 0.0f, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     hout = dout.download();
 
@@ -228,7 +230,7 @@ static void test_sampler_and_finite(bool quick, int warmup, int iters, cudaStrea
     const Err e_cfg0 = compare_f32_vs_f64(hout, ref_cfg);
     const double cfg_bytes = static_cast<double>(n) * 12.0;
     const RooflineMetrics rm_cfg0 = measure_roofline_stream(stream, warmup, iters, cfg_bytes, [&]() {
-        ES_CHECK(es_diff_cfg_combine_f32(du.cptr(), dc.cptr(), dout.ptr(), n, gscale, 0.0f, stream));
+        ES_CHECK(es_diff_cfg_combine_f32(du.cptr(), dc.cptr(), dout.ptr(), n, gscale, 0.0f, reinterpret_cast<es_stream_t>(stream)));
     });
     report_roofline("cfg_combine_phi0_f32", !e_cfg0.has_nan_inf && e_cfg0.max_abs <= 1e-4 && du.verify_canaries("cfg_u"),
                     e_cfg0, 1e-4, 1e-5, rm_cfg0, "bw-bound");
@@ -236,7 +238,7 @@ static void test_sampler_and_finite(bool quick, int warmup, int iters, cudaStrea
     // CFG combine rescaled (phi=0.7).
     const float phi = 0.7f;
     dout.poison_and_verify(0x14u);
-    ES_CHECK(es_diff_cfg_combine_f32(du.cptr(), dc.cptr(), dout.ptr(), n, gscale, phi, stream));
+    ES_CHECK(es_diff_cfg_combine_f32(du.cptr(), dc.cptr(), dout.ptr(), n, gscale, phi, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     hout = dout.download();
 
@@ -262,7 +264,7 @@ static void test_sampler_and_finite(bool quick, int warmup, int iters, cudaStrea
     for (int64_t i = 0; i < n; ++i) ref_cfgr[i] = ref_cfg[i] * factor;
     const Err e_cfgr = compare_f32_vs_f64(hout, ref_cfgr);
     const RooflineMetrics rm_cfgr = measure_roofline_stream(stream, warmup, iters, cfg_bytes * 2.0, [&]() {
-        ES_CHECK(es_diff_cfg_combine_f32(du.cptr(), dc.cptr(), dout.ptr(), n, gscale, phi, stream));
+        ES_CHECK(es_diff_cfg_combine_f32(du.cptr(), dc.cptr(), dout.ptr(), n, gscale, phi, reinterpret_cast<es_stream_t>(stream)));
     });
     report_roofline("cfg_combine_rescale_phi07_f32",
                     !e_cfgr.has_nan_inf && e_cfgr.max_abs <= 1e-4 && dout.verify_canaries("cfg_out"),
@@ -271,21 +273,21 @@ static void test_sampler_and_finite(bool quick, int warmup, int iters, cudaStrea
     // Flow Euler step.
     const float dt = -0.05f;
     dout.poison_and_verify(0x15u);
-    ES_CHECK(es_diff_flow_euler_step_f32(dx.cptr(), dp.cptr(), dout.ptr(), n, dt, stream));
+    ES_CHECK(es_diff_flow_euler_step_f32(dx.cptr(), dp.cptr(), dout.ptr(), n, dt, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     hout = dout.download();
     std::vector<double> ref_eu(n);
     for (int64_t i = 0; i < n; ++i) ref_eu[i] = static_cast<double>(hx[i]) + static_cast<double>(dt) * static_cast<double>(hp[i]);
     const Err e_eu = compare_f32_vs_f64(hout, ref_eu);
     const RooflineMetrics rm_eu = measure_roofline_stream(stream, warmup, iters, cfg_bytes, [&]() {
-        ES_CHECK(es_diff_flow_euler_step_f32(dx.cptr(), dp.cptr(), dout.ptr(), n, dt, stream));
+        ES_CHECK(es_diff_flow_euler_step_f32(dx.cptr(), dp.cptr(), dout.ptr(), n, dt, reinterpret_cast<es_stream_t>(stream)));
     });
     report_roofline("flow_euler_step_f32", !e_eu.has_nan_inf && e_eu.max_abs <= 1e-6, e_eu, 1e-6, 1e-6, rm_eu, "bw-bound");
 
     // Multistep solver (with and without d_prev).
     const float cx = 0.8f, cc = 0.3f, cp = -0.1f;
     dout.poison_and_verify(0x16u);
-    ES_CHECK(es_diff_dpmpp_2m_step_f32(dx.cptr(), dp.cptr(), dprev.cptr(), dout.ptr(), n, cx, cc, cp, stream));
+    ES_CHECK(es_diff_dpmpp_2m_step_f32(dx.cptr(), dp.cptr(), dprev.cptr(), dout.ptr(), n, cx, cc, cp, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     hout = dout.download();
     std::vector<double> ref_dm(n);
@@ -295,7 +297,7 @@ static void test_sampler_and_finite(bool quick, int warmup, int iters, cudaStrea
     const Err e_dm = compare_f32_vs_f64(hout, ref_dm);
     report("dpmpp_2m_step_with_prev_f32", !e_dm.has_nan_inf && e_dm.max_abs <= 1e-6, e_dm, 1e-6, 1e-6);
 
-    ES_CHECK(es_diff_dpmpp_2m_step_f32(dx.cptr(), dp.cptr(), nullptr, dout.ptr(), n, cx, cc, cp, stream));
+    ES_CHECK(es_diff_dpmpp_2m_step_f32(dx.cptr(), dp.cptr(), nullptr, dout.ptr(), n, cx, cc, cp, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     hout = dout.download();
     for (int64_t i = 0; i < n; ++i) ref_dm[i] = static_cast<double>(cx) * hx[i] + static_cast<double>(cc) * hp[i];
@@ -315,7 +317,7 @@ static void test_sampler_and_finite(bool quick, int warmup, int iters, cudaStrea
     CUDA_CHECK(cudaStreamSynchronize(nullptr));
 
     int32_t cnt0 = -1;
-    ES_CHECK(es_diff_check_finite_bf16(dbits.cptr(), n, dcnt.ptr(), stream));
+    ES_CHECK(es_diff_check_finite_bf16(dbits.cptr(), n, dcnt.ptr(), reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     CUDA_CHECK(cudaMemcpy(&cnt0, dcnt.cptr(), sizeof(int32_t), cudaMemcpyDeviceToHost));
 
@@ -325,7 +327,7 @@ static void test_sampler_and_finite(bool quick, int warmup, int iters, cudaStrea
     dbits.upload(hbits);
     CUDA_CHECK(cudaStreamSynchronize(nullptr));
     int32_t cnt3 = -1;
-    ES_CHECK(es_diff_check_finite_bf16(dbits.cptr(), n, dcnt.ptr(), stream));
+    ES_CHECK(es_diff_check_finite_bf16(dbits.cptr(), n, dcnt.ptr(), reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     CUDA_CHECK(cudaMemcpy(&cnt3, dcnt.cptr(), sizeof(int32_t), cudaMemcpyDeviceToHost));
 
@@ -358,7 +360,7 @@ static void test_cast_bf16_f16(bool quick, int warmup, int iters, cudaStream_t s
 
     // dir == 0: BF16 -> F16
     d_out.poison_and_verify(0x61u);
-    ES_CHECK(es_diff_cast_bf16_f16(d_bf.cptr(), d_out.ptr(), n, 0, stream));
+    ES_CHECK(es_diff_cast_bf16_f16(d_bf.cptr(), d_out.ptr(), n, 0, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     h_out_f16 = d_out.download();
     Err e0;
@@ -373,7 +375,7 @@ static void test_cast_bf16_f16(bool quick, int warmup, int iters, cudaStream_t s
     }
     const double cast_bytes = static_cast<double>(n) * 4.0;
     const RooflineMetrics rm0 = measure_roofline_stream(stream, warmup, iters, cast_bytes, [&]() {
-        ES_CHECK(es_diff_cast_bf16_f16(d_bf.cptr(), d_out.ptr(), n, 0, stream));
+        ES_CHECK(es_diff_cast_bf16_f16(d_bf.cptr(), d_out.ptr(), n, 0, reinterpret_cast<es_stream_t>(stream)));
     });
     report_roofline("cast_bf16_to_f16_vec8",
                     e0.max_abs == 0.0 && d_bf.verify_canaries("cast0_src") && d_out.verify_canaries("cast0_dst"),
@@ -381,7 +383,7 @@ static void test_cast_bf16_f16(bool quick, int warmup, int iters, cudaStream_t s
 
     // dir == 1: F16 -> BF16
     d_out.poison_and_verify(0x62u);
-    ES_CHECK(es_diff_cast_bf16_f16(d_f16.cptr(), d_out.ptr(), n, 1, stream));
+    ES_CHECK(es_diff_cast_bf16_f16(d_f16.cptr(), d_out.ptr(), n, 1, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     h_out_bf = d_out.download();
     Err e1;
@@ -395,7 +397,7 @@ static void test_cast_bf16_f16(bool quick, int warmup, int iters, cudaStream_t s
         }
     }
     const RooflineMetrics rm1 = measure_roofline_stream(stream, warmup, iters, cast_bytes, [&]() {
-        ES_CHECK(es_diff_cast_bf16_f16(d_f16.cptr(), d_out.ptr(), n, 1, stream));
+        ES_CHECK(es_diff_cast_bf16_f16(d_f16.cptr(), d_out.ptr(), n, 1, reinterpret_cast<es_stream_t>(stream)));
     });
     report_roofline("cast_f16_to_bf16_vec8",
                     e1.max_abs == 0.0 && d_f16.verify_canaries("cast1_src") && d_out.verify_canaries("cast1_dst"),
@@ -422,8 +424,8 @@ static void test_cast_bf16_f16(bool quick, int warmup, int iters, cudaStream_t s
     d_pr_in.upload(h_pr_in);
     d_pr_f16.poison_and_verify(0x63u);
     d_pr_out.poison_and_verify(0x64u);
-    ES_CHECK(es_diff_bf16_to_f16_row_prescale(d_pr_in.cptr(), d_pr_f16.ptr(), d_pr_exp.ptr(), pr_rows, pr_cols, stream));
-    ES_CHECK(es_diff_f16_to_bf16_row_unscale(d_pr_f16.cptr(), d_pr_out.ptr(), d_pr_exp.cptr(), pr_rows, pr_cols, stream));
+    ES_CHECK(es_diff_bf16_to_f16_row_prescale(d_pr_in.cptr(), d_pr_f16.ptr(), d_pr_exp.ptr(), pr_rows, pr_cols, reinterpret_cast<es_stream_t>(stream)));
+    ES_CHECK(es_diff_f16_to_bf16_row_unscale(d_pr_f16.cptr(), d_pr_out.ptr(), d_pr_exp.cptr(), pr_rows, pr_cols, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const auto h_pr_exp = d_pr_exp.download();
     const auto h_pr_out = d_pr_out.download();
@@ -483,14 +485,14 @@ static void test_preprocessors(bool quick, int warmup, int iters, cudaStream_t s
 
     // 1. Tile copy (r=0) and box blur (r=2).
     dout.poison_and_verify(0x21u);
-    ES_CHECK(es_diff_preproc_tile_u8(din.cptr(), dout.ptr(), h, w, 0, stream));
+    ES_CHECK(es_diff_preproc_tile_u8(din.cptr(), dout.ptr(), h, w, 0, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     hout = dout.download();
     const Err e_t0 = compare_u8(hout, hin);
     report("preproc_tile_r0_exact_copy_u8", e_t0.max_abs == 0.0, e_t0, 0.0, 0.0);
 
     dout.poison_and_verify(0x22u);
-    ES_CHECK(es_diff_preproc_tile_u8(din.cptr(), dout.ptr(), h, w, 2, stream));
+    ES_CHECK(es_diff_preproc_tile_u8(din.cptr(), dout.ptr(), h, w, 2, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     hout = dout.download();
     std::vector<uint8_t> ref_t2(rgb_sz);
@@ -513,7 +515,7 @@ static void test_preprocessors(bool quick, int warmup, int iters, cudaStream_t s
     }
     const Err e_t2 = compare_u8(hout, ref_t2);
     const RooflineMetrics rm_t2 = measure_roofline_stream(stream, warmup, iters, static_cast<double>(rgb_sz) * 2.0, [&]() {
-        ES_CHECK(es_diff_preproc_tile_u8(din.cptr(), dout.ptr(), h, w, 2, stream));
+        ES_CHECK(es_diff_preproc_tile_u8(din.cptr(), dout.ptr(), h, w, 2, reinterpret_cast<es_stream_t>(stream)));
     });
     report_roofline("preproc_tile_r2_box_blur_u8", e_t2.max_abs <= 1.0 && dout.verify_canaries("tile_out"),
                     e_t2, 1.0, 0.01, rm_t2, "stencil");
@@ -522,7 +524,7 @@ static void test_preprocessors(bool quick, int warmup, int iters, cudaStream_t s
     for (int mode = 0; mode <= 1; ++mode) {
         const float gain = mode ? 2.5f : 1.0f;
         dout.poison_and_verify(static_cast<uint8_t>(0x30 + mode));
-        ES_CHECK(es_diff_preproc_softedge_u8(din.cptr(), dout.ptr(), h, w, gain, mode, stream));
+        ES_CHECK(es_diff_preproc_softedge_u8(din.cptr(), dout.ptr(), h, w, gain, mode, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         hout = dout.download();
 
@@ -576,7 +578,7 @@ static void test_preprocessors(bool quick, int warmup, int iters, cudaStream_t s
         const int invert = cfg ? 1 : 0;
         const uint8_t thresh = 80u;
         dout.poison_and_verify(static_cast<uint8_t>(0x40 + cfg));
-        ES_CHECK(es_diff_preproc_scribble_u8(din.cptr(), dout.ptr(), h, w, invert, radius, thresh, stream));
+        ES_CHECK(es_diff_preproc_scribble_u8(din.cptr(), dout.ptr(), h, w, invert, radius, thresh, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         hout = dout.download();
 
@@ -624,7 +626,7 @@ static void test_preprocessors(bool quick, int warmup, int iters, cudaStream_t s
     // 4. Edge-detector (Gaussian -> Sobel -> NMS -> 16-pass hysteresis).
     dout.poison_and_verify(0x50u);
     dscr.poison_and_verify(0x51u);
-    ES_CHECK(es_diff_preproc_canny_u8(din.cptr(), dout.ptr(), dscr.ptr(), h, w, 60.0f / 255.0f, 140.0f / 255.0f, stream));
+    ES_CHECK(es_diff_preproc_canny_u8(din.cptr(), dout.ptr(), dscr.ptr(), h, w, 60.0f / 255.0f, 140.0f / 255.0f, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     hout = dout.download();
 
@@ -643,7 +645,7 @@ static void test_preprocessors(bool quick, int warmup, int iters, cudaStream_t s
                           edge_pixels < static_cast<size_t>(h * w / 2) &&
                           dout.verify_canaries("canny_out") && dscr.verify_canaries("canny_scr");
     const RooflineMetrics rm_cn = measure_roofline_stream(stream, warmup, iters, static_cast<double>(rgb_sz) * 2.0, [&]() {
-        ES_CHECK(es_diff_preproc_canny_u8(din.cptr(), dout.ptr(), dscr.ptr(), h, w, 60.0f / 255.0f, 140.0f / 255.0f, stream));
+        ES_CHECK(es_diff_preproc_canny_u8(din.cptr(), dout.ptr(), dscr.ptr(), h, w, 60.0f / 255.0f, 140.0f / 255.0f, reinterpret_cast<es_stream_t>(stream)));
     });
     Err e_cn;
     e_cn.max_abs = canny_ok ? 0.0 : 1.0;
@@ -697,15 +699,15 @@ static void test_sota_samplers(bool quick, int warmup, int iters, cudaStream_t s
     {
         GuardedBuf<float> f(32), out(32);
         out.poison_and_verify(0x6Du);
-        const es_status_t h1 = es_diff_heun_step_f32(f.cptr(), f.cptr(), nullptr, out.ptr(), 16, -0.1f, stream);
-        const es_status_t u1 = es_diff_unipc_bh2_step_f32(f.cptr(), f.cptr(), nullptr, out.ptr(), 16, 0.0f, 1.0f, 0.5f, 0.5f, 0.1f, 0, stream);
-        const es_status_t u2 = es_diff_unipc_bh2_step_f32(f.cptr(), f.cptr(), nullptr, out.ptr(), 16, 0.8f, 0.6f, 0.9f, 0.4f, 0.1f, 1, stream);
-        const es_status_t u3 = es_diff_unipc_bh2_step_f32(f.cptr(), f.cptr(), f.cptr(), out.ptr(), 16, 0.8f, 0.6f, 0.8f, 0.6f, 0.1f, 0, stream);
-        const es_status_t e1 = es_diff_euler_a_step_f32(f.cptr(), f.cptr(), out.ptr(), 16, 1.0f, 2.0f, 1.0f, 7ull, 0u, stream);
-        const es_status_t e2 = es_diff_euler_a_step_f32(f.cptr(), f.cptr(), out.ptr(), 16, 1.0f, 0.5f, -0.1f, 7ull, 0u, stream);
-        const es_status_t d1 = es_diff_dpmpp_2m_sde_step_f32(f.cptr(), f.cptr(), f.cptr(), out.ptr(), 16, 1.0f, 0.5f, 0.0f, 1.0f, 7ull, 0u, stream);
-        const es_status_t d2 = es_diff_ddim_step_f32(f.cptr(), f.cptr(), out.ptr(), 16, 0.8f, 0.5f, 0.0f, 7ull, 0u, stream);
-        const es_status_t d3 = es_diff_ddim_step_f32(f.cptr(), f.cptr(), out.ptr(), 16, 0.0f, 0.5f, 0.0f, 7ull, 0u, stream);
+        const es_status_t h1 = es_diff_heun_step_f32(f.cptr(), f.cptr(), nullptr, out.ptr(), 16, -0.1f, reinterpret_cast<es_stream_t>(stream));
+        const es_status_t u1 = es_diff_unipc_bh2_step_f32(f.cptr(), f.cptr(), nullptr, out.ptr(), 16, 0.0f, 1.0f, 0.5f, 0.5f, 0.1f, 0, reinterpret_cast<es_stream_t>(stream));
+        const es_status_t u2 = es_diff_unipc_bh2_step_f32(f.cptr(), f.cptr(), nullptr, out.ptr(), 16, 0.8f, 0.6f, 0.9f, 0.4f, 0.1f, 1, reinterpret_cast<es_stream_t>(stream));
+        const es_status_t u3 = es_diff_unipc_bh2_step_f32(f.cptr(), f.cptr(), f.cptr(), out.ptr(), 16, 0.8f, 0.6f, 0.8f, 0.6f, 0.1f, 0, reinterpret_cast<es_stream_t>(stream));
+        const es_status_t e1 = es_diff_euler_a_step_f32(f.cptr(), f.cptr(), out.ptr(), 16, 1.0f, 2.0f, 1.0f, 7ull, 0u, reinterpret_cast<es_stream_t>(stream));
+        const es_status_t e2 = es_diff_euler_a_step_f32(f.cptr(), f.cptr(), out.ptr(), 16, 1.0f, 0.5f, -0.1f, 7ull, 0u, reinterpret_cast<es_stream_t>(stream));
+        const es_status_t d1 = es_diff_dpmpp_2m_sde_step_f32(f.cptr(), f.cptr(), f.cptr(), out.ptr(), 16, 1.0f, 0.5f, 0.0f, 1.0f, 7ull, 0u, reinterpret_cast<es_stream_t>(stream));
+        const es_status_t d2 = es_diff_ddim_step_f32(f.cptr(), f.cptr(), out.ptr(), 16, 0.8f, 0.5f, 0.0f, 7ull, 0u, reinterpret_cast<es_stream_t>(stream));
+        const es_status_t d3 = es_diff_ddim_step_f32(f.cptr(), f.cptr(), out.ptr(), 16, 0.0f, 0.5f, 0.0f, 7ull, 0u, reinterpret_cast<es_stream_t>(stream));
         const bool ok = h1 == ES_ERR_INVALID_ARG && u1 == ES_ERR_INVALID_ARG &&
                         u2 == ES_ERR_INVALID_ARG && u3 == ES_ERR_INVALID_ARG &&
                         e1 == ES_ERR_INVALID_ARG && e2 == ES_ERR_INVALID_ARG &&
@@ -734,7 +736,7 @@ static void test_sota_samplers(bool quick, int warmup, int iters, cudaStream_t s
     {
         const float dt = -0.075f;
         dout.poison_and_verify(0x11u);
-        ES_CHECK(es_diff_heun_step_f32(dx.cptr(), dd1.cptr(), dd2.cptr(), dout.ptr(), n, dt, stream));
+        ES_CHECK(es_diff_heun_step_f32(dx.cptr(), dd1.cptr(), dd2.cptr(), dout.ptr(), n, dt, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         auto ho = dout.download();
         std::vector<double> ref(n);
@@ -744,7 +746,7 @@ static void test_sota_samplers(bool quick, int warmup, int iters, cudaStream_t s
         }
         const Err e = compare_f32_vs_f64(ho, ref);
         const RooflineMetrics rm = measure_roofline_stream(stream, warmup, iters, static_cast<double>(n) * 16.0, [&]() {
-            ES_CHECK(es_diff_heun_step_f32(dx.cptr(), dd1.cptr(), dd2.cptr(), dout.ptr(), n, dt, stream));
+            ES_CHECK(es_diff_heun_step_f32(dx.cptr(), dd1.cptr(), dd2.cptr(), dout.ptr(), n, dt, reinterpret_cast<es_stream_t>(stream)));
         });
         report_roofline("sampler_heun_step_f32", !e.has_nan_inf && e.max_abs <= 1e-6 && dout.verify_canaries("heun"),
                         e, 1e-6, 1e-6, rm, "bw-bound");
@@ -761,7 +763,7 @@ static void test_sota_samplers(bool quick, int warmup, int iters, cudaStream_t s
         const double phi2 = phi1 / hh - 1.0;
 
         // Order-1 predictor.
-        ES_CHECK(es_diff_unipc_bh2_step_f32(dx.cptr(), dd1.cptr(), nullptr, dout.ptr(), n, ap, sp, ac, sc, 0.0f, 0, stream));
+        ES_CHECK(es_diff_unipc_bh2_step_f32(dx.cptr(), dd1.cptr(), nullptr, dout.ptr(), n, ap, sp, ac, sc, 0.0f, 0, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         auto ho1 = dout.download();
         std::vector<double> r1(n);
@@ -772,7 +774,7 @@ static void test_sota_samplers(bool quick, int warmup, int iters, cudaStream_t s
         report("sampler_unipc_bh2_order1_pred", !e1.has_nan_inf && e1.max_abs <= 1e-5, e1, 1e-5, 1e-5);
 
         // Order-2 predictor (non-uniform step ratio hp / h).
-        ES_CHECK(es_diff_unipc_bh2_step_f32(dx.cptr(), dd1.cptr(), dd2.cptr(), dout.ptr(), n, ap, sp, ac, sc, hp, 0, stream));
+        ES_CHECK(es_diff_unipc_bh2_step_f32(dx.cptr(), dd1.cptr(), dd2.cptr(), dout.ptr(), n, ap, sp, ac, sc, hp, 0, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         auto ho2 = dout.download();
         std::vector<double> r2(n);
@@ -785,7 +787,7 @@ static void test_sota_samplers(bool quick, int warmup, int iters, cudaStream_t s
         report("sampler_unipc_bh2_order2_pred", !e2.has_nan_inf && e2.max_abs <= 1e-5, e2, 1e-5, 1e-5);
 
         // Order-2 corrector (dd1 = m_t, dd2 = m_s).
-        ES_CHECK(es_diff_unipc_bh2_step_f32(dx.cptr(), dd1.cptr(), dd2.cptr(), dout.ptr(), n, ap, sp, ac, sc, hp, 1, stream));
+        ES_CHECK(es_diff_unipc_bh2_step_f32(dx.cptr(), dd1.cptr(), dd2.cptr(), dout.ptr(), n, ap, sp, ac, sc, hp, 1, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         auto hoc = dout.download();
         std::vector<double> rc(n);
@@ -798,7 +800,7 @@ static void test_sota_samplers(bool quick, int warmup, int iters, cudaStream_t s
 
         // Tiny h Taylor stability test (|h| ~ 3e-6).
         const float ac_t = 0.7000015f, sc_t = 0.7141413f;
-        ES_CHECK(es_diff_unipc_bh2_step_f32(dx.cptr(), dd1.cptr(), dd2.cptr(), dout.ptr(), 1024, ap, sp, ac_t, sc_t, 1e-5f, 1, stream));
+        ES_CHECK(es_diff_unipc_bh2_step_f32(dx.cptr(), dd1.cptr(), dd2.cptr(), dout.ptr(), 1024, ap, sp, ac_t, sc_t, 1e-5f, 1, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         auto hot = dout.download();
         const double ht = std::log(static_cast<double>(ac_t) / sc_t) - std::log(static_cast<double>(ap) / sp);
@@ -821,7 +823,7 @@ static void test_sota_samplers(bool quick, int warmup, int iters, cudaStream_t s
         gc.upload(hcur);
         gpm.upload(hprev_m);
         gnm.upload(hnext_m);
-        ES_CHECK(es_diff_unipc_bh2_step_f32(gz.cptr(), gc.cptr(), gpm.cptr(), gout.ptr(), 16, ap, sp, ac, sc, 0.35f, 0, stream));
+        ES_CHECK(es_diff_unipc_bh2_step_f32(gz.cptr(), gc.cptr(), gpm.cptr(), gout.ptr(), 16, ap, sp, ac, sc, 0.35f, 0, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         auto hex = gout.download();
         const double exact_val = static_cast<double>(ac) * (h + std::expm1(-h));
@@ -836,18 +838,18 @@ static void test_sota_samplers(bool quick, int warmup, int iters, cudaStream_t s
         const uint64_t seed = 0xCAFEBABE12345678ull;
         const uint32_t step = 5u;
 
-        ES_CHECK(es_diff_euler_a_step_f32(dx.cptr(), dd1.cptr(), dout.ptr(), n, sf, st, eta, seed, step, stream));
+        ES_CHECK(es_diff_euler_a_step_f32(dx.cptr(), dd1.cptr(), dout.ptr(), n, sf, st, eta, seed, step, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         auto ho = dout.download();
 
         // Determinism check: identical call must match bit-for-bit.
-        ES_CHECK(es_diff_euler_a_step_f32(dx.cptr(), dd1.cptr(), dref_buf.ptr(), n, sf, st, eta, seed, step, stream));
+        ES_CHECK(es_diff_euler_a_step_f32(dx.cptr(), dd1.cptr(), dref_buf.ptr(), n, sf, st, eta, seed, step, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         auto ho_rep = dref_buf.download();
         const bool det_ok = (std::memcmp(ho.data(), ho_rep.data(), static_cast<size_t>(n) * sizeof(float)) == 0);
 
         // Step divergence check.
-        ES_CHECK(es_diff_euler_a_step_f32(dx.cptr(), dd1.cptr(), dref_buf.ptr(), n, sf, st, eta, seed, step + 1u, stream));
+        ES_CHECK(es_diff_euler_a_step_f32(dx.cptr(), dd1.cptr(), dref_buf.ptr(), n, sf, st, eta, seed, step + 1u, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         auto ho_div = dref_buf.download();
         const bool div_ok = (std::memcmp(ho.data(), ho_div.data(), static_cast<size_t>(n) * sizeof(float)) != 0);
@@ -867,15 +869,15 @@ static void test_sota_samplers(bool quick, int warmup, int iters, cudaStream_t s
         }
         const Err e = compare_f32_vs_f64(ho, ref);
         const RooflineMetrics rm = measure_roofline_stream(stream, warmup, iters, static_cast<double>(n) * 12.0, [&]() {
-            ES_CHECK(es_diff_euler_a_step_f32(dx.cptr(), dd1.cptr(), dout.ptr(), n, sf, st, eta, seed, step, stream));
+            ES_CHECK(es_diff_euler_a_step_f32(dx.cptr(), dd1.cptr(), dout.ptr(), n, sf, st, eta, seed, step, reinterpret_cast<es_stream_t>(stream)));
         });
         report_roofline("sampler_euler_a_philox_f32",
                         !e.has_nan_inf && e.max_abs <= 1e-4 && det_ok && div_ok && dout.verify_canaries("ea"),
                         e, 1e-4, 1e-4, rm, "philox4x32-10", "det+div+odd_tail");
 
         // eta=0 exact collapse to flow_euler_step_f32.
-        ES_CHECK(es_diff_euler_a_step_f32(dx.cptr(), dd1.cptr(), dout.ptr(), n, sf, st, 0.0f, seed, step, stream));
-        ES_CHECK(es_diff_flow_euler_step_f32(dx.cptr(), dd1.cptr(), dref_buf.ptr(), n, st - sf, stream));
+        ES_CHECK(es_diff_euler_a_step_f32(dx.cptr(), dd1.cptr(), dout.ptr(), n, sf, st, 0.0f, seed, step, reinterpret_cast<es_stream_t>(stream)));
+        ES_CHECK(es_diff_flow_euler_step_f32(dx.cptr(), dd1.cptr(), dref_buf.ptr(), n, st - sf, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         auto ha0 = dout.download();
         auto he0 = dref_buf.download();
@@ -886,7 +888,7 @@ static void test_sota_samplers(bool quick, int warmup, int iters, cudaStream_t s
         report("sampler_euler_a_eta0_matches_euler", e0.max_abs == 0.0, e0, 0.0, 0.0);
 
         // sigma_to=0 final step.
-        ES_CHECK(es_diff_euler_a_step_f32(dx.cptr(), dd1.cptr(), dout.ptr(), n, sf, 0.0f, 1.0f, seed, step, stream));
+        ES_CHECK(es_diff_euler_a_step_f32(dx.cptr(), dd1.cptr(), dout.ptr(), n, sf, 0.0f, 1.0f, seed, step, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         auto hf = dout.download();
         std::vector<double> rf(n);
@@ -906,12 +908,12 @@ static void test_sota_samplers(bool quick, int warmup, int iters, cudaStream_t s
 
         // eta=0 exact collapse vs es_diff_dpmpp_2m_step_f32.
         const double w0 = -std::expm1(-h);
-        ES_CHECK(es_diff_dpmpp_2m_sde_step_f32(dx.cptr(), dd1.cptr(), dd2.cptr(), dout.ptr(), n, sp, sc, hp, 0.0f, seed, step, stream));
+        ES_CHECK(es_diff_dpmpp_2m_sde_step_f32(dx.cptr(), dd1.cptr(), dd2.cptr(), dout.ptr(), n, sp, sc, hp, 0.0f, seed, step, reinterpret_cast<es_stream_t>(stream)));
         ES_CHECK(es_diff_dpmpp_2m_step_f32(
             dx.cptr(), dd1.cptr(), dd2.cptr(), dref_buf.ptr(), n,
             static_cast<float>(static_cast<double>(sc) / sp),
             static_cast<float>(w0 * (1.0 + k)),
-            static_cast<float>(-w0 * k), stream));
+            static_cast<float>(-w0 * k), reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         auto hs0 = dout.download();
         auto hd0 = dref_buf.download();
@@ -927,7 +929,7 @@ static void test_sota_samplers(bool quick, int warmup, int iters, cudaStream_t s
         const double c_prev = -w1 * k;
         const double nstd = static_cast<double>(sc) * std::sqrt(-std::expm1(-2.0 * eta * h));
 
-        ES_CHECK(es_diff_dpmpp_2m_sde_step_f32(dx.cptr(), dd1.cptr(), dd2.cptr(), dout.ptr(), n, sp, sc, hp, eta, seed, step, stream));
+        ES_CHECK(es_diff_dpmpp_2m_sde_step_f32(dx.cptr(), dd1.cptr(), dd2.cptr(), dout.ptr(), n, sp, sc, hp, eta, seed, step, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         auto ho = dout.download();
         std::vector<double> ref(n);
@@ -951,7 +953,7 @@ static void test_sota_samplers(bool quick, int warmup, int iters, cudaStream_t s
                stats_ok ? "gauss_stats=ok" : "gauss_stats=BAD");
 
         // sigma_cur = 0 final step -> exact d_cur.
-        ES_CHECK(es_diff_dpmpp_2m_sde_step_f32(dx.cptr(), dd1.cptr(), dd2.cptr(), dout.ptr(), n, sp, 0.0f, hp, eta, seed, step, stream));
+        ES_CHECK(es_diff_dpmpp_2m_sde_step_f32(dx.cptr(), dd1.cptr(), dd2.cptr(), dout.ptr(), n, sp, 0.0f, hp, eta, seed, step, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         auto hfin = dout.download();
         Err efin;
@@ -966,7 +968,7 @@ static void test_sota_samplers(bool quick, int warmup, int iters, cudaStream_t s
         const uint32_t step = 9u;
 
         // eta=0.
-        ES_CHECK(es_diff_ddim_step_f32(dx.cptr(), dd1.cptr(), dout.ptr(), n, abt, abp, 0.0f, seed, step, stream));
+        ES_CHECK(es_diff_ddim_step_f32(dx.cptr(), dd1.cptr(), dout.ptr(), n, abt, abp, 0.0f, seed, step, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         auto ho0 = dout.download();
         const double cx = std::sqrt(static_cast<double>(abp) / abt);
@@ -981,7 +983,7 @@ static void test_sota_samplers(bool quick, int warmup, int iters, cudaStream_t s
         const double sig = static_cast<double>(eta) *
                            std::sqrt(((1.0 - abp) / (1.0 - abt)) * (1.0 - static_cast<double>(abt) / abp));
         const double ce1 = std::sqrt(std::max(1.0 - abp - sig * sig, 0.0)) - cx * std::sqrt(1.0 - abt);
-        ES_CHECK(es_diff_ddim_step_f32(dx.cptr(), dd1.cptr(), dout.ptr(), n, abt, abp, eta, seed, step, stream));
+        ES_CHECK(es_diff_ddim_step_f32(dx.cptr(), dd1.cptr(), dout.ptr(), n, abt, abp, eta, seed, step, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         auto ho1 = dout.download();
         std::vector<double> r1(n);
@@ -996,7 +998,7 @@ static void test_sota_samplers(bool quick, int warmup, int iters, cudaStream_t s
         report("sampler_ddim_eta1_ddpm_philox_f32", !e1.has_nan_inf && e1.max_abs <= 1e-4, e1, 1e-4, 1e-4);
 
         // alpha_bar_prev = 1.0 -> exact x0 prediction.
-        ES_CHECK(es_diff_ddim_step_f32(dx.cptr(), dd1.cptr(), dout.ptr(), n, abt, 1.0f, 1.0f, seed, step, stream));
+        ES_CHECK(es_diff_ddim_step_f32(dx.cptr(), dd1.cptr(), dout.ptr(), n, abt, 1.0f, 1.0f, seed, step, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         auto hof = dout.download();
         std::vector<double> rf(n);
@@ -1010,7 +1012,7 @@ static void test_sota_samplers(bool quick, int warmup, int iters, cudaStream_t s
     // 7. es_diff_velocity_to_x0_f32 + REV-3 rejection checks (sigma_cur > sigma_prev, h_prev sign mismatch).
     {
         const float sigma = 0.375f;
-        ES_CHECK(es_diff_velocity_to_x0_f32(dx.cptr(), dd1.cptr(), dout.ptr(), n, sigma, stream));
+        ES_CHECK(es_diff_velocity_to_x0_f32(dx.cptr(), dd1.cptr(), dout.ptr(), n, sigma, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         const auto hv = dout.download();
         std::vector<double> rv(n);
@@ -1020,14 +1022,14 @@ static void test_sota_samplers(bool quick, int warmup, int iters, cudaStream_t s
         GuardedBuf<float> dx_a(n);
         dx_a.upload(hx);
         CUDA_CHECK(cudaDeviceSynchronize());
-        ES_CHECK(es_diff_velocity_to_x0_f32(dx_a.cptr(), dd1.cptr(), dx_a.ptr(), n, sigma, stream));
+        ES_CHECK(es_diff_velocity_to_x0_f32(dx_a.cptr(), dd1.cptr(), dx_a.ptr(), n, sigma, reinterpret_cast<es_stream_t>(stream)));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         const Err eva = compare_f32_vs_f64(dx_a.download(), rv);
-        const es_status_t r_bad_sig = es_diff_velocity_to_x0_f32(dx.cptr(), dd1.cptr(), dout.ptr(), n, NAN, stream);
+        const es_status_t r_bad_sig = es_diff_velocity_to_x0_f32(dx.cptr(), dd1.cptr(), dout.ptr(), n, NAN, reinterpret_cast<es_stream_t>(stream));
         const es_status_t r_bad_sde = es_diff_dpmpp_2m_sde_step_f32(
-            dx.cptr(), dd1.cptr(), dd2.cptr(), dout.ptr(), n, 0.5f, 0.8f, 0.2f, 0.5f, 1ull, 0u, stream);
+            dx.cptr(), dd1.cptr(), dd2.cptr(), dout.ptr(), n, 0.5f, 0.8f, 0.2f, 0.5f, 1ull, 0u, reinterpret_cast<es_stream_t>(stream));
         const es_status_t r_bad_uni = es_diff_unipc_bh2_step_f32(
-            dx.cptr(), dd1.cptr(), dd2.cptr(), dout.ptr(), n, 0.7f, 0.7f, 0.9f, 0.4f, -0.3f, 0, stream);
+            dx.cptr(), dd1.cptr(), dd2.cptr(), dout.ptr(), n, 0.7f, 0.7f, 0.9f, 0.4f, -0.3f, 0, reinterpret_cast<es_stream_t>(stream));
         const bool ok = !ev.has_nan_inf && ev.max_abs <= 1e-6 && !eva.has_nan_inf && eva.max_abs <= 1e-6 &&
                         r_bad_sig == ES_ERR_INVALID_ARG && r_bad_sde == ES_ERR_INVALID_ARG &&
                         r_bad_uni == ES_ERR_INVALID_ARG;

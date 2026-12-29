@@ -115,12 +115,13 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Pure-Bash helpers for collection, scanning, matching, and parsing.
-# shellcheck source=lib/full_coverage_helpers.sh
-source "${SCRIPT_DIR}/lib/full_coverage_helpers.sh"
+# shellcheck source=lib/verify_cov/full_coverage_helpers.sh
+source "${SCRIPT_DIR}/lib/verify_cov/full_coverage_helpers.sh"
+source "${SCRIPT_DIR}/lib/gate_helpers/full_coverage_inventory.sh"
 
 init_selftest_fixture() {
     local dir="$1"
-    mkdir -p "${dir}/kernels/cpu" "${dir}/src/diffusion" "${dir}/src/server" "${dir}/scripts"
+    mkdir -p "${dir}/kernels/cpu" "${dir}/src/diffusion/ops" "${dir}/src/server/http" "${dir}/src/server/image_routes" "${dir}/src/server/admin" "${dir}/src/server/infra" "${dir}/src/server/image_agent/critic" "${dir}/src/integration" "${dir}/scripts"
     cat > "${dir}/Makefile" <<'EOF'
 build:
 	@echo ok
@@ -134,7 +135,7 @@ EOF
     cat > "${dir}/kernels/cpu/es_preproc_kernels.c" <<'EOF'
 int es_preproc_noop(void) { return 0; }
 EOF
-    cat > "${dir}/src/diffusion/image_ops_schema.v" <<'EOF'
+    cat > "${dir}/src/diffusion/ops/image_ops_schema.v" <<'EOF'
 module diffusion
 
 pub fn canonical_image_op_schemas() []ImageOpSchemaSpec {
@@ -148,7 +149,7 @@ pub fn canonical_image_op_schemas() []ImageOpSchemaSpec {
 	]
 }
 EOF
-    cat > "${dir}/src/server/image_ops_all_54_test.v" <<'EOF'
+    cat > "${dir}/src/integration/image_ops_all_54_test.v" <<'EOF'
 module server
 
 fn test_all_ops() {
@@ -156,7 +157,7 @@ fn test_all_ops() {
 	assert 'fx.blur'.len > 0
 }
 EOF
-    cat > "${dir}/src/server/image_agent_store.v" <<'EOF'
+    cat > "${dir}/src/server/image_agent/critic/agent_shared_types.v" <<'EOF'
 module server
 
 const image_agent_known_tool_names = [
@@ -164,7 +165,7 @@ const image_agent_known_tool_names = [
 	'inspect_result',
 ]
 EOF
-    cat > "${dir}/src/server/image_agent_all_tools_test.v" <<'EOF'
+    cat > "${dir}/src/integration/image_agent_all_tools_test.v" <<'EOF'
 module server
 
 fn test_all_tools() {
@@ -172,14 +173,14 @@ fn test_all_tools() {
 	assert 'inspect_result'.len > 0
 }
 EOF
-    cat > "${dir}/src/server/dynamic_http_routes_sweep_test.v" <<'EOF'
+    cat > "${dir}/src/integration/dynamic_http_routes_sweep_test.v" <<'EOF'
 module server
 
 fn test_all_routes() {
 	assert '/health'.len > 0
 }
 EOF
-    cat > "${dir}/src/server/router_dispatch.v" <<'EOF'
+    cat > "${dir}/src/server/http/router_dispatch.v" <<'EOF'
 module server
 
 fn (mut h Handler) handle_route(path string) {
@@ -201,10 +202,10 @@ fn (mut h Handler) handle_route(path string) {
 	}
 }
 EOF
-    cat > "${dir}/src/server/image_routes.v" <<'EOF'
+    cat > "${dir}/src/server/image_routes/image_routes.v" <<'EOF'
 module server
 
-fn (mut h Handler) try_handle_image_route(path string) bool {
+pub fn (mut irh ImageRoutesHandler) try_handle_image_route(path string) bool {
 	match path {
 		'/v1/images/generations' {
 			return true
@@ -218,10 +219,10 @@ fn (mut h Handler) try_handle_image_route(path string) bool {
 	return false
 }
 EOF
-    cat > "${dir}/src/server/compat_routes.v" <<'EOF'
+    cat > "${dir}/src/server/admin/compat_routes.v" <<'EOF'
 module server
 
-fn (mut h Handler) try_handle_p3_route(path string) bool {
+pub fn (mut a AdminHandler) try_handle_p3_route(path string) bool {
 	match path {
 		'/v1/completions' {
 			return true
@@ -232,10 +233,10 @@ fn (mut h Handler) try_handle_p3_route(path string) bool {
 	}
 }
 EOF
-    cat > "${dir}/src/server/runtime_integrations.v" <<'EOF'
+    cat > "${dir}/src/server/infra/runtime_integrations.v" <<'EOF'
 module server
 
-fn (mut h Handler) try_handle_runtime_integration_route(path string) bool {
+pub fn (mut infra_st ServerInfraState) try_handle_runtime_integration_route(path string) bool {
 	match path {
 		'/v1/runtime/status' {
 			return true
@@ -274,28 +275,28 @@ if [[ "${list_tests}" -eq 1 ]]; then
     exit 0
 fi
 local -a required_tests=(
-    "src/server/dynamic_http_routes_sweep_test.v"
-    "src/server/image_ops_all_54_test.v"
-    "src/server/image_agent_all_tools_test.v"
+    "src/integration/dynamic_http_routes_sweep_test.v"
+    "src/integration/image_ops_all_54_test.v"
+    "src/integration/image_agent_all_tools_test.v"
 )
 EOF
     cat > "${dir}/coverage_report.txt" <<'EOF'
-LINE_COVERAGE target=kernels/cpu/es_image_ops_cpu.c tests=src/diffusion/image_ops_exec_test.v
+LINE_COVERAGE target=kernels/cpu/es_image_ops_cpu.c tests=src/diffusion/ops/image_ops_exec_test.v
 EXECUTED_LINES: 85
 TOTAL_EXECUTABLE_LINES: 100
 COVERAGE_PCT: 85.00%
-LINE_COVERAGE target=kernels/cpu/es_cpu_kernels.c tests=src/model/cpu_gemv_proof_test.v
+LINE_COVERAGE target=kernels/cpu/es_cpu_kernels.c tests=src/model/cpu/cpu_gemv_proof_test.v
 EXECUTED_LINES: 36
 TOTAL_EXECUTABLE_LINES: 40
 COVERAGE_PCT: 90.00%
-LINE_COVERAGE target=kernels/cpu/es_preproc_kernels.c tests=src/diffusion/preproc_neural_test.v
+LINE_COVERAGE target=kernels/cpu/es_preproc_kernels.c tests=src/diffusion/engine/preproc_neural_test.v
 EXECUTED_LINES: 45
 TOTAL_EXECUTABLE_LINES: 50
 COVERAGE_PCT: 90.00%
 EOF
     cat > "${dir}/scripts/check_line_coverage.sh" <<'EOF'
 #!/usr/bin/env bash
-echo "LINE_COVERAGE target=kernels/cpu/es_image_ops_cpu.c tests=src/diffusion/image_ops_exec_test.v"
+echo "LINE_COVERAGE target=kernels/cpu/es_image_ops_cpu.c tests=src/diffusion/ops/image_ops_exec_test.v"
 echo "EXECUTED_LINES: 42"
 EOF
     chmod +x "${dir}/scripts/check_compliance.sh" "${dir}/scripts/fast_verify.sh" "${dir}/scripts/check_line_coverage.sh"
@@ -423,9 +424,9 @@ EOF
 
     local partial_cov="${sab_c_dir}/coverage_partial.txt"
     cat > "${partial_cov}" <<'EOF'
-LINE_COVERAGE target=kernels/cpu/es_image_ops_cpu.c tests=src/diffusion/image_ops_exec_test.v
+LINE_COVERAGE target=kernels/cpu/es_image_ops_cpu.c tests=src/diffusion/ops/image_ops_exec_test.v
 EXECUTED_LINES: 42
-LINE_COVERAGE target=kernels/cpu/es_cpu_kernels.c tests=src/model/cpu_gemv_proof_test.v
+LINE_COVERAGE target=kernels/cpu/es_cpu_kernels.c tests=src/model/cpu/cpu_gemv_proof_test.v
 EXECUTED_LINES: 18
 EOF
     local s4_rc=0 s4_out=""
@@ -439,7 +440,7 @@ EOF
 
     local zero_cov="${sab_c_dir}/coverage_zero.txt"
     cat > "${zero_cov}" <<'EOF'
-LINE_COVERAGE target=kernels/cpu/es_image_ops_cpu.c tests=src/diffusion/image_ops_exec_test.v
+LINE_COVERAGE target=kernels/cpu/es_image_ops_cpu.c tests=src/diffusion/ops/image_ops_exec_test.v
 EXECUTED_LINES: 0
 TOTAL_EXECUTABLE_LINES: 100
 EOF
@@ -454,13 +455,13 @@ EOF
 
     local zero_tot_cov="${sab_c_dir}/coverage_zero_total.txt"
     cat > "${zero_tot_cov}" <<'EOF'
-LINE_COVERAGE target=kernels/cpu/es_image_ops_cpu.c tests=src/diffusion/image_ops_exec_test.v
+LINE_COVERAGE target=kernels/cpu/es_image_ops_cpu.c tests=src/diffusion/ops/image_ops_exec_test.v
 EXECUTED_LINES: 85
 TOTAL_EXECUTABLE_LINES: 0
-LINE_COVERAGE target=kernels/cpu/es_cpu_kernels.c tests=src/model/cpu_gemv_proof_test.v
+LINE_COVERAGE target=kernels/cpu/es_cpu_kernels.c tests=src/model/cpu/cpu_gemv_proof_test.v
 EXECUTED_LINES: 36
 TOTAL_EXECUTABLE_LINES: 40
-LINE_COVERAGE target=kernels/cpu/es_preproc_kernels.c tests=src/diffusion/preproc_neural_test.v
+LINE_COVERAGE target=kernels/cpu/es_preproc_kernels.c tests=src/diffusion/engine/preproc_neural_test.v
 EXECUTED_LINES: 45
 TOTAL_EXECUTABLE_LINES: 50
 EOF
@@ -475,13 +476,13 @@ EOF
 
     local low_pct_cov="${sab_c_dir}/coverage_low_pct.txt"
     cat > "${low_pct_cov}" <<'EOF'
-LINE_COVERAGE target=kernels/cpu/es_image_ops_cpu.c tests=src/diffusion/image_ops_exec_test.v
+LINE_COVERAGE target=kernels/cpu/es_image_ops_cpu.c tests=src/diffusion/ops/image_ops_exec_test.v
 EXECUTED_LINES: 79
 TOTAL_EXECUTABLE_LINES: 100
-LINE_COVERAGE target=kernels/cpu/es_cpu_kernels.c tests=src/model/cpu_gemv_proof_test.v
+LINE_COVERAGE target=kernels/cpu/es_cpu_kernels.c tests=src/model/cpu/cpu_gemv_proof_test.v
 EXECUTED_LINES: 36
 TOTAL_EXECUTABLE_LINES: 40
-LINE_COVERAGE target=kernels/cpu/es_preproc_kernels.c tests=src/diffusion/preproc_neural_test.v
+LINE_COVERAGE target=kernels/cpu/es_preproc_kernels.c tests=src/diffusion/engine/preproc_neural_test.v
 EXECUTED_LINES: 45
 TOTAL_EXECUTABLE_LINES: 50
 EOF
@@ -519,9 +520,9 @@ _fc_self_hash=""
 FC_CAP_OUT=""
 FC_CAP_DIR=""
 _fc_root_abs="$(cd "${REPO_ROOT}" && pwd)"
-if [[ -f "${_fc_root_abs}/scripts/lib/cpu_budget.sh" ]]; then
-    # shellcheck source=lib/cpu_budget.sh
-    source "${_fc_root_abs}/scripts/lib/cpu_budget.sh"
+if [[ -f "${_fc_root_abs}/scripts/lib/verify_cov/cpu_budget.sh" ]]; then
+    # shellcheck source=lib/verify_cov/cpu_budget.sh
+    source "${_fc_root_abs}/scripts/lib/verify_cov/cpu_budget.sh"
 fi
 _fc_run_lowprio() {
     if declare -F esv_run_lowprio >/dev/null 2>&1; then
@@ -566,9 +567,9 @@ _fc_v_cfg() {
         _fc_cache_base="${TMPDIR}"
     fi
 }
-if [[ "${SELF_TEST}" -eq 0 && -f "${_fc_root_abs}/scripts/lib/gate_cache.sh" ]]; then
-    # shellcheck source=lib/gate_cache.sh
-    source "${_fc_root_abs}/scripts/lib/gate_cache.sh"
+if [[ "${SELF_TEST}" -eq 0 && -f "${_fc_root_abs}/scripts/lib/gate_helpers/gate_cache.sh" ]]; then
+    # shellcheck source=lib/gate_helpers/gate_cache.sh
+    source "${_fc_root_abs}/scripts/lib/gate_helpers/gate_cache.sh"
     if declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
         _fc_v_cfg
         _fc_v_ver="$("${V_BIN}" version 2>/dev/null | head -n 1 || printf 'unknown')"
@@ -578,18 +579,18 @@ if [[ "${SELF_TEST}" -eq 0 && -f "${_fc_root_abs}/scripts/lib/gate_cache.sh" ]];
         [[ -f "${_fc_root_abs}/build/bin/es_test_runner" ]] && _fc_runner_sha="$(sha256sum "${_fc_root_abs}/build/bin/es_test_runner" 2>/dev/null | awk '{print $1}')"
         _fc_trace_files_hash="$(gate_cache_hash_files "${_fc_root_abs}" \
             "scripts/check_full_coverage_gate.sh" \
-            "scripts/lib/full_coverage_helpers.sh" \
-            "scripts/lib/gate_cache.sh")" || _fc_trace_files_hash=""
+            "scripts/lib/verify_cov/full_coverage_helpers.sh" \
+            "scripts/lib/gate_helpers/gate_cache.sh")" || _fc_trace_files_hash=""
         _fc_trace_self_hash=""
         if [[ -n "${_fc_trace_files_hash}" ]]; then
             _fc_trace_self_hash="$(printf '%s|v=%s|%s|runner=%s\n' "${_fc_trace_files_hash}" "${_fc_v_ver}" "${_fc_v_sha:-ABSENT}" "${_fc_runner_sha:-ABSENT}" | sha256sum | awk '{print $1}')" || _fc_trace_self_hash=""
         fi
         _fc_self_hash="$(gate_cache_hash_files "${_fc_root_abs}" \
             "scripts/check_full_coverage_gate.sh" \
-            "scripts/lib/full_coverage_helpers.sh" \
-            "scripts/lib/gate_cache.sh" \
+            "scripts/lib/verify_cov/full_coverage_helpers.sh" \
+            "scripts/lib/gate_helpers/gate_cache.sh" \
             "scripts/check_line_coverage.sh" \
-            "scripts/lib/line_coverage_helpers.sh" \
+            "scripts/lib/verify_cov/line_coverage_helpers.sh" \
             "scripts/fast_verify.sh" \
             "Makefile")" || _fc_self_hash=""
         if [[ -n "${_fc_self_hash}" ]]; then
@@ -604,30 +605,36 @@ if [[ "${SELF_TEST}" -eq 0 && -f "${_fc_root_abs}/scripts/lib/gate_cache.sh" ]];
                     ) | gate_cache_hash_nul_stdin "${_fc_root_abs}" "fc_kernels_v3"
                 )" || _fc_kernels_dig=""
                 _fc_shared_srv_dig="$(
-                    gate_cache_emit_v_pkg_closure_nul "${_fc_root_abs}" "src/server/router_dispatch.v" \
+                    gate_cache_emit_v_pkg_closure_nul "${_fc_root_abs}" "src/server/http/router_dispatch.v" \
                         | gate_cache_hash_nul_stdin "${_fc_root_abs}" "fc_shared_srv_v3"
                 )" || _fc_shared_srv_dig=""
                 if [[ -n "${_fc_kernels_dig}" && -n "${_fc_shared_srv_dig}" ]]; then
                     FC_OPS_HASH="$(_fc_suite_hash_from_shared "fc_ops_v3" "${_fc_shared_srv_dig}" "${_fc_kernels_dig}" \
-                        "src/server/image_ops_all_54_test.v" "src/diffusion/image_ops_schema.v")" || FC_OPS_HASH=""
+                        "src/integration/image_ops_all_54_test.v" "src/diffusion/ops/image_ops_schema.v")" || FC_OPS_HASH=""
                     FC_TOOLS_HASH="$(_fc_suite_hash_from_shared "fc_tools_v3" "${_fc_shared_srv_dig}" "${_fc_kernels_dig}" \
-                        "src/server/image_agent_all_tools_test.v" "src/server/image_agent_store.v")" || FC_TOOLS_HASH=""
+                        "src/integration/image_agent_all_tools_test.v" "src/server/image_agent/critic/agent_shared_types.v")" || FC_TOOLS_HASH=""
                     FC_ROUTES_HASH="$(_fc_suite_hash_from_shared "fc_routes_v3" "${_fc_shared_srv_dig}" "${_fc_kernels_dig}" \
-                        "src/server/dynamic_http_routes_sweep_test.v" \
-                        "src/server/router_dispatch.v" "src/server/image_routes.v" "src/server/compat_routes.v" "src/server/runtime_integrations.v")" || FC_ROUTES_HASH=""
+                        "src/integration/dynamic_http_routes_sweep_test.v" \
+                        "src/server/http/router_dispatch.v" "src/server/image_routes/image_routes.v" "src/server/admin/compat_routes.v" "src/server/infra/runtime_integrations.v")" || FC_ROUTES_HASH=""
                 fi
             fi
             if [[ -n "${_fc_trace_self_hash}" ]]; then
                 FC_TREE_HASH="$(
                     (
-                        cd "${_fc_root_abs}"
+                        set -o pipefail
+                        cd "${_fc_root_abs}" || exit 1
                         [[ -f v.mod ]] && printf 'v.mod\0'
                         [[ -f web/admin.html ]] && printf 'web/admin.html\0'
                         [[ -f web/admin.js ]] && printf 'web/admin.js\0'
-                        [[ -d src ]] && find src -type f \( -name '*.v' -o -name '*.c' -o -name '*.h' \) -print0
-                        [[ -d tools ]] && find tools -type f -name '*.v' -print0
-                        [[ -d kernels ]] && find kernels -type f \( -name '*.c' -o -name '*.h' -o -name '*.cu' -o -name '*.cuh' \) -print0
-                        [[ -d scripts ]] && find scripts -type f -name '*.sh' -print0
+                        for _fc_web_sub in partials css js; do
+                            if [[ -d "web/admin/${_fc_web_sub}" ]]; then
+                                find "web/admin/${_fc_web_sub}" -type f -print0 | LC_ALL=C sort -z || exit 1
+                            fi
+                        done
+                        if [[ -d src ]]; then find src -type f \( -name '*.v' -o -name '*.c' -o -name '*.h' \) -print0 || exit 1; fi
+                        if [[ -d tools ]]; then find tools -type f -name '*.v' -print0 || exit 1; fi
+                        if [[ -d kernels ]]; then find kernels -type f \( -name '*.c' -o -name '*.h' -o -name '*.cu' -o -name '*.cuh' \) -print0 || exit 1; fi
+                        if [[ -d scripts ]]; then find scripts -type f -name '*.sh' -print0 || exit 1; fi
                     ) | gate_cache_hash_nul_stdin "${_fc_root_abs}" "full_coverage_tree_v4:${_fc_self_hash}:trace=${_fc_trace_self_hash}:strict=${STRICT_ALL_C}"
                 )" || FC_TREE_HASH=""
             fi
@@ -799,7 +806,7 @@ _fc_run_trace_test() {
             --timeout 30 \
             --slow-ms 5000
     else
-        ( cd "${REPO_ROOT}" && ES_COV_TRACE_FILE="${trace_file}" _fc_run_lowprio "${V_BIN}" -enable-globals -path "src:@vlib:@vmodules" test -timeout 30 "${test_rel}" )
+        ( cd "${REPO_ROOT}" && ES_COV_TRACE_FILE="${trace_file}" _fc_run_lowprio "${V_BIN}" -enable-globals -path "src:tools:@vlib:@vmodules" test -timeout 30 "${test_rel}" )
     fi
 }
 
@@ -835,15 +842,15 @@ _fc_runner_bin="${_fc_root_abs}/build/bin/es_test_runner"
 _fc_want_ops=0
 _fc_want_tools=0
 _fc_want_routes=0
-if [[ "${OPS_RAN}" -eq 0 && -f "${REPO_ROOT}/src/diffusion/image_ops_schema.v" && -f "${REPO_ROOT}/src/server/image_ops_all_54_test.v" ]] \
+if [[ "${OPS_RAN}" -eq 0 && -f "${REPO_ROOT}/src/diffusion/ops/image_ops_schema.v" && -f "${REPO_ROOT}/src/integration/image_ops_all_54_test.v" ]] \
     && { [[ -x "${V_BIN}" ]] || command -v "${V_BIN}" >/dev/null 2>&1; }; then
     _fc_want_ops=1
 fi
-if [[ "${TOOLS_RAN}" -eq 0 && -f "${REPO_ROOT}/src/server/image_agent_store.v" && -f "${REPO_ROOT}/src/server/image_agent_all_tools_test.v" ]] \
+if [[ "${TOOLS_RAN}" -eq 0 && -f "${REPO_ROOT}/src/server/image_agent/critic/agent_shared_types.v" && -f "${REPO_ROOT}/src/integration/image_agent_all_tools_test.v" ]] \
     && { [[ -x "${V_BIN}" ]] || command -v "${V_BIN}" >/dev/null 2>&1; }; then
     _fc_want_tools=1
 fi
-if [[ "${ROUTES_RAN}" -eq 0 && -f "${REPO_ROOT}/src/server/dynamic_http_routes_sweep_test.v" ]] \
+if [[ "${ROUTES_RAN}" -eq 0 && -f "${REPO_ROOT}/src/integration/dynamic_http_routes_sweep_test.v" ]] \
     && { [[ -x "${V_BIN}" ]] || command -v "${V_BIN}" >/dev/null 2>&1; }; then
     _fc_want_routes=1
 fi
@@ -854,9 +861,9 @@ if [[ -z "${PROVIDED_TRACE_FILE}" && "${SELF_TEST}" -eq 0 && -x "${_fc_runner_bi
     _fc_bundle_log="${BG_DIR}/fc_bundle.log"
     : > "${_fc_missed_list}"
     : > "${_fc_combined_trace}"
-    [[ "${_fc_want_ops}" -eq 1 ]] && printf '%s\n' "src/server/image_ops_all_54_test.v" >> "${_fc_missed_list}"
-    [[ "${_fc_want_tools}" -eq 1 ]] && printf '%s\n' "src/server/image_agent_all_tools_test.v" >> "${_fc_missed_list}"
-    [[ "${_fc_want_routes}" -eq 1 ]] && printf '%s\n' "src/server/dynamic_http_routes_sweep_test.v" >> "${_fc_missed_list}"
+    [[ "${_fc_want_ops}" -eq 1 ]] && printf '%s\n' "src/integration/image_ops_all_54_test.v" >> "${_fc_missed_list}"
+    [[ "${_fc_want_tools}" -eq 1 ]] && printf '%s\n' "src/integration/image_agent_all_tools_test.v" >> "${_fc_missed_list}"
+    [[ "${_fc_want_routes}" -eq 1 ]] && printf '%s\n' "src/integration/dynamic_http_routes_sweep_test.v" >> "${_fc_missed_list}"
 
     _fc_bundle_vcache="${V3CACHE:-${_fc_cache_base}/es_vcache_$(id -u)}/fc_bundle"
     mkdir -p "${_fc_bundle_vcache}" "${BG_DIR}/runner_bundle"
@@ -909,7 +916,7 @@ else
     if [[ "${_fc_max_jobs}" -gt 1 ]]; then
         _fc_bg_active=0
         if [[ "${_fc_want_ops}" -eq 1 ]]; then
-            _fc_run_trace_test "src/server/image_ops_all_54_test.v" "${TRACE_FILE}" "ops" > "${OPS_LOG}" 2>&1 &
+            _fc_run_trace_test "src/integration/image_ops_all_54_test.v" "${TRACE_FILE}" "ops" > "${OPS_LOG}" 2>&1 &
             OPS_PID=$!
             _fc_bg_active=$((_fc_bg_active + 1))
         fi
@@ -918,7 +925,7 @@ else
                 wait -n 2>/dev/null || :
                 _fc_bg_active=$((_fc_bg_active - 1))
             done
-            _fc_run_trace_test "src/server/image_agent_all_tools_test.v" "${TRACE_TOOLS_FILE}" "tools" > "${TOOLS_LOG}" 2>&1 &
+            _fc_run_trace_test "src/integration/image_agent_all_tools_test.v" "${TRACE_TOOLS_FILE}" "tools" > "${TOOLS_LOG}" 2>&1 &
             TOOLS_PID=$!
             _fc_bg_active=$((_fc_bg_active + 1))
         fi
@@ -927,7 +934,7 @@ else
                 wait -n 2>/dev/null || :
                 _fc_bg_active=$((_fc_bg_active - 1))
             done
-            _fc_run_trace_test "src/server/dynamic_http_routes_sweep_test.v" "${TRACE_ROUTES_FILE}" "routes" > "${ROUTES_LOG}" 2>&1 &
+            _fc_run_trace_test "src/integration/dynamic_http_routes_sweep_test.v" "${TRACE_ROUTES_FILE}" "routes" > "${ROUTES_LOG}" 2>&1 &
             ROUTES_PID=$!
             _fc_bg_active=$((_fc_bg_active + 1))
         fi
@@ -943,8 +950,8 @@ else
 fi
 
 # --- Check 3: Execution-trace verification of all canonical image ops ---
-schema_file="${REPO_ROOT}/src/diffusion/image_ops_schema.v"
-ops_test_file="${REPO_ROOT}/src/server/image_ops_all_54_test.v"
+schema_file="${REPO_ROOT}/src/diffusion/ops/image_ops_schema.v"
+ops_test_file="${REPO_ROOT}/src/integration/image_ops_all_54_test.v"
 if [[ ! -f "${schema_file}" ]]; then
     echo "FAIL [check3:all-canonical-ops] missing ${schema_file}" >&2
     FAILURES=$((FAILURES + 1))
@@ -981,7 +988,7 @@ else
         if [[ "${ops_ran}" -eq 0 ]]; then
             : > "${TRACE_FILE}"
             set +e
-            ops_run_out="$(_fc_run_trace_test "src/server/image_ops_all_54_test.v" "${TRACE_FILE}" "ops" 2>&1)"
+            ops_run_out="$(_fc_run_trace_test "src/integration/image_ops_all_54_test.v" "${TRACE_FILE}" "ops" 2>&1)"
             ops_run_rc=$?
             set -e
         fi
@@ -997,14 +1004,14 @@ else
                 fi
             done
             ops_wired=1
-            if ! output_contains_fixed "${fv_req_block}" '"src/server/image_ops_all_54_test.v"'; then
+            if ! output_contains_fixed "${fv_req_block}" '"src/integration/image_ops_all_54_test.v"'; then
                 ops_wired=0
             fi
             if [[ "${#missing_ops[@]}" -gt 0 ]]; then
                 echo "FAIL [check3:all-canonical-ops] missing ${#missing_ops[@]}/${ops_total} OP_COV trace line(s) from image_ops_all_54_test.v: ${missing_ops[*]}" >&2
                 FAILURES=$((FAILURES + 1))
             elif [[ "${ops_wired}" -eq 0 ]]; then
-                echo "FAIL [check3:all-canonical-ops] src/server/image_ops_all_54_test.v is NOT wired into fast_verify.sh required_tests" >&2
+                echo "FAIL [check3:all-canonical-ops] src/integration/image_ops_all_54_test.v is NOT wired into fast_verify.sh required_tests" >&2
                 FAILURES=$((FAILURES + 1))
             else
                 echo "PASS [check3:all-canonical-ops] ${ops_total}/${ops_total} canonical ops emitted exact OP_COV <op> ok trace lines (wired in required_tests)"
@@ -1014,8 +1021,8 @@ else
 fi
 
 # --- Check 4: Execution-trace verification of all agent tools ---
-agent_src_file="${REPO_ROOT}/src/server/image_agent_store.v"
-agent_test_file="${REPO_ROOT}/src/server/image_agent_all_tools_test.v"
+agent_src_file="${REPO_ROOT}/src/server/image_agent/critic/agent_shared_types.v"
+agent_test_file="${REPO_ROOT}/src/integration/image_agent_all_tools_test.v"
 if [[ ! -f "${agent_src_file}" ]]; then
     echo "FAIL [check4:all-agent-tools] missing ${agent_src_file}" >&2
     FAILURES=$((FAILURES + 1))
@@ -1052,7 +1059,7 @@ else
         if [[ "${tools_ran}" -eq 0 ]]; then
             : > "${TRACE_TOOLS_FILE}"
             set +e
-            tools_run_out="$(_fc_run_trace_test "src/server/image_agent_all_tools_test.v" "${TRACE_TOOLS_FILE}" "tools" 2>&1)"
+            tools_run_out="$(_fc_run_trace_test "src/integration/image_agent_all_tools_test.v" "${TRACE_TOOLS_FILE}" "tools" 2>&1)"
             tools_run_rc=$?
             set -e
         fi
@@ -1071,10 +1078,10 @@ else
                 echo "FAIL [check4:all-agent-tools] missing ${#missing_tools[@]}/${tools_total} TOOL_COV trace line(s) from image_agent_all_tools_test.v: ${missing_tools[*]}" >&2
                 FAILURES=$((FAILURES + 1))
             else
-                if output_contains_fixed "${fv_req_block}" '"src/server/image_agent_all_tools_test.v"'; then
+                if output_contains_fixed "${fv_req_block}" '"src/integration/image_agent_all_tools_test.v"'; then
                     echo "PASS [check4:all-agent-tools] ${tools_total}/${tools_total} agent tools emitted exact TOOL_COV <tool> ok trace lines (wired in required_tests)"
                 else
-                    echo "FAIL [check4:all-agent-tools] src/server/image_agent_all_tools_test.v is NOT wired into fast_verify.sh required_tests" >&2
+                    echo "FAIL [check4:all-agent-tools] src/integration/image_agent_all_tools_test.v is NOT wired into fast_verify.sh required_tests" >&2
                     FAILURES=$((FAILURES + 1))
                 fi
             fi
@@ -1128,149 +1135,13 @@ if [[ ! -d "${cpu_dir}" ]]; then
     echo "FAIL [check6:cpu-c-inventory] missing ${cpu_dir}" >&2
     FAILURES=$((FAILURES + 1))
 else
-    _cpu_abs=()
-    list_entries_ordered "${REPO_ROOT}/kernels/cpu" _cpu_abs any
-    cpu_c_files=()
-    for _cf in "${_cpu_abs[@]}"; do
-        _cb="${_cf##*/}"
-        if [[ "${_cb}" == *.c ]]; then
-            cpu_c_files+=("${_cf#"${REPO_ROOT}/"}")
-        fi
-    done
-    if [[ "${#cpu_c_files[@]}" -eq 0 ]]; then
-        echo "FAIL [check6:cpu-c-inventory] found 0 .c files under kernels/cpu (fail-closed)" >&2
-        FAILURES=$((FAILURES + 1))
-    else
-        inv_source=""
-        inv_ok=1
-        if [[ -n "${COVERAGE_REPORT}" ]]; then
-            if [[ ! -f "${COVERAGE_REPORT}" ]]; then
-                echo "FAIL [check6:cpu-c-inventory] missing --coverage-report ${COVERAGE_REPORT}" >&2
-                FAILURES=$((FAILURES + 1))
-                inv_ok=0
-            else
-                inv_source="$(cat "${COVERAGE_REPORT}")"
-            fi
-        elif [[ -f "${lc_script}" ]]; then
-            lc_rc=0
-            if [[ -n "${LC_PID}" ]]; then
-                if wait_bg_pid "${LC_PID}"; then
-                    lc_rc=0
-                else
-                    lc_rc=$?
-                fi
-                LC_PID=""
-                inv_source="$(cat "${LC_LOG}")"
-            else
-                set +e
-                inv_source="$(bash "${lc_script}" --target all 2>&1)"
-                lc_rc=$?
-                set -e
-            fi
-            if [[ "${lc_rc}" -ne 0 ]]; then
-                echo "FAIL [check6:cpu-c-inventory] check_line_coverage.sh --target all exited ${lc_rc}" >&2
-                printf '%s\n' "${inv_source}" | tail -n 20 >&2
-                FAILURES=$((FAILURES + 1))
-                inv_ok=0
-            fi
-        else
-            echo "FAIL [check6:cpu-c-inventory] missing --coverage-report and ${lc_script} (fail-closed)" >&2
-            FAILURES=$((FAILURES + 1))
-            inv_ok=0
-        fi
-        if [[ "${inv_ok}" -eq 1 ]]; then
-            declare -A exec_lines_by_target=()
-            declare -A total_lines_by_target=()
-            _inv_cur=""
-            _inv_cur_exec=""
-            _inv_cur_tot=""
-            while IFS= read -r _inv_line || [[ -n "${_inv_line}" ]]; do
-                if [[ "${_inv_line}" =~ ^LINE_COVERAGE[[:space:]]+target= ]]; then
-                    if [[ -n "${_inv_cur}" ]]; then
-                        exec_lines_by_target["${_inv_cur}"]="${_inv_cur_exec}"
-                        total_lines_by_target["${_inv_cur}"]="${_inv_cur_tot}"
-                    fi
-                    _inv_cur=""
-                    _inv_cur_exec=""
-                    _inv_cur_tot=""
-                    _inv_tmp="${_inv_line##*target=}"
-                    _inv_tmp="${_inv_tmp%%[[:space:]]*}"
-                    _inv_cur="${_inv_tmp}"
-                    continue
-                fi
-                if [[ -n "${_inv_cur}" && "${_inv_line}" =~ ^EXECUTED_LINES:[[:space:]]*[0-9]+ ]]; then
-                    if [[ "${_inv_line}" =~ ^EXECUTED_LINES:[[:space:]]*([0-9]+) ]]; then
-                        _inv_cur_exec="${BASH_REMATCH[1]}"
-                    fi
-                    continue
-                fi
-                if [[ -n "${_inv_cur}" && "${_inv_line}" =~ ^TOTAL_EXECUTABLE_LINES:[[:space:]]*[0-9]+ ]]; then
-                    if [[ "${_inv_line}" =~ ^TOTAL_EXECUTABLE_LINES:[[:space:]]*([0-9]+) ]]; then
-                        _inv_cur_tot="${BASH_REMATCH[1]}"
-                    fi
-                    continue
-                fi
-            done <<< "${inv_source}"
-            if [[ -n "${_inv_cur}" ]]; then
-                exec_lines_by_target["${_inv_cur}"]="${_inv_cur_exec}"
-                total_lines_by_target["${_inv_cur}"]="${_inv_cur_tot}"
-            fi
-            min_cov_pct="80.0"
-            measured_count=0
-            unmeasured_files=()
-            zero_total_files=()
-            below_min_files=()
-            missing_primary=0
-            for rel_c in "${cpu_c_files[@]}"; do
-                base_c="$(basename "${rel_c}")"
-                t_exec="${exec_lines_by_target["${rel_c}"]:-}"
-                t_tot="${total_lines_by_target["${rel_c}"]:-}"
-                if ! [[ "${t_tot}" =~ ^[0-9]+$ ]] || [[ "${t_tot}" -eq 0 ]]; then
-                    echo "  [INVENTORY] INVALID    ${rel_c} (EXECUTED_LINES=${t_exec:-missing}, TOTAL_EXECUTABLE_LINES=${t_tot:-missing})"
-                    zero_total_files+=("${rel_c}")
-                    if [[ "${base_c}" == "es_image_ops_cpu.c" ]]; then
-                        missing_primary=1
-                    fi
-                elif ! [[ "${t_exec}" =~ ^[0-9]+$ ]] || [[ "${t_exec}" -le 0 ]]; then
-                    echo "  [INVENTORY] UNMEASURED ${rel_c} (EXECUTED_LINES=${t_exec:-missing}, TOTAL_EXECUTABLE_LINES=${t_tot})"
-                    unmeasured_files+=("${rel_c}")
-                    if [[ "${base_c}" == "es_image_ops_cpu.c" ]]; then
-                        missing_primary=1
-                    fi
-                else
-                    cov_pct="$(format_pct2_ratio "${t_exec}" "${t_tot}")"
-                    if decimal_lt "${cov_pct}" "${min_cov_pct}"; then
-                        echo "  [INVENTORY] BELOW_MIN  ${rel_c} (EXECUTED_LINES=${t_exec}/${t_tot}, ${cov_pct}% < ${min_cov_pct}%)"
-                        below_min_files+=("${rel_c}:${cov_pct}%")
-                    else
-                        echo "  [INVENTORY] MEASURED   ${rel_c} (EXECUTED_LINES=${t_exec}/${t_tot}, ${cov_pct}%)"
-                    fi
-                    measured_count=$((measured_count + 1))
-                fi
-            done
-            if [[ "${missing_primary}" -ne 0 ]]; then
-                echo "FAIL [check6:cpu-c-inventory] primary target kernels/cpu/es_image_ops_cpu.c is missing, has 0 executed lines, or has TOTAL_EXECUTABLE_LINES == 0 in coverage report" >&2
-                FAILURES=$((FAILURES + 1))
-            elif [[ "${#zero_total_files[@]}" -gt 0 ]]; then
-                echo "FAIL [check6:cpu-c-inventory] TOTAL_EXECUTABLE_LINES == 0 or missing for: ${zero_total_files[*]}" >&2
-                FAILURES=$((FAILURES + 1))
-            elif [[ "${STRICT_ALL_C}" -eq 1 && "${#unmeasured_files[@]}" -gt 0 ]]; then
-                echo "FAIL [check6:cpu-c-inventory] --strict-all-c: ${#unmeasured_files[@]}/${#cpu_c_files[@]} unmeasured: ${unmeasured_files[*]}" >&2
-                FAILURES=$((FAILURES + 1))
-            elif [[ "${#below_min_files[@]}" -gt 0 ]]; then
-                echo "FAIL [check6:cpu-c-inventory] below minimum line coverage ${min_cov_pct}%: ${below_min_files[*]}" >&2
-                FAILURES=$((FAILURES + 1))
-            else
-                echo "PASS [check6:cpu-c-inventory] ${measured_count}/${#cpu_c_files[@]} measured with EXECUTED_LINES > 0, TOTAL_EXECUTABLE_LINES > 0, and >= ${min_cov_pct}% coverage"
-            fi
-        fi
-    fi
+    run_check6_cpu_c_inventory "${lc_script}"
 fi
 
 # --- Check 7: Exact dynamic route-set execution-trace verification ---
 # Route-extraction helpers (emit_route_line, extract_routes_from_file) live in full_coverage_helpers.sh.
 
-routes_test_file="${REPO_ROOT}/src/server/dynamic_http_routes_sweep_test.v"
+routes_test_file="${REPO_ROOT}/src/integration/dynamic_http_routes_sweep_test.v"
 if [[ ! -f "${routes_test_file}" ]]; then
     echo "FAIL [check7:all-http-routes] missing ${routes_test_file}" >&2
     FAILURES=$((FAILURES + 1))
@@ -1279,10 +1150,10 @@ elif [[ ! -x "${V_BIN}" ]] && ! command -v "${V_BIN}" >/dev/null 2>&1; then
     FAILURES=$((FAILURES + 1))
 else
     route_specs=(
-        "src/server/router_dispatch.v|fn (mut h Handler) handle_route("
-        "src/server/image_routes.v|fn (mut h Handler) try_handle_image_route("
-        "src/server/compat_routes.v|fn (mut h Handler) try_handle_p3_route("
-        "src/server/runtime_integrations.v|fn (mut h Handler) try_handle_runtime_integration_route("
+        "src/server/http/router_dispatch.v|fn (mut h Handler) handle_route("
+        "src/server/image_routes/image_routes.v|pub fn (mut irh ImageRoutesHandler) try_handle_image_route("
+        "src/server/admin/compat_routes.v|pub fn (mut a AdminHandler) try_handle_p3_route("
+        "src/server/infra/runtime_integrations.v|pub fn (mut infra_st ServerInfraState) try_handle_runtime_integration_route("
     )
     expected_routes=()
     declare -A seen_routes=()
@@ -1339,7 +1210,7 @@ else
         if [[ "${routes_ran}" -eq 0 ]]; then
             : > "${TRACE_ROUTES_FILE}"
             set +e
-            routes_run_out="$(_fc_run_trace_test "src/server/dynamic_http_routes_sweep_test.v" "${TRACE_ROUTES_FILE}" "routes" 2>&1)"
+            routes_run_out="$(_fc_run_trace_test "src/integration/dynamic_http_routes_sweep_test.v" "${TRACE_ROUTES_FILE}" "routes" 2>&1)"
             routes_run_rc=$?
             set -e
         fi
@@ -1355,14 +1226,14 @@ else
                 fi
             done
             routes_wired=1
-            if ! output_contains_fixed "${fv_req_block}" '"src/server/dynamic_http_routes_sweep_test.v"'; then
+            if ! output_contains_fixed "${fv_req_block}" '"src/integration/dynamic_http_routes_sweep_test.v"'; then
                 routes_wired=0
             fi
             if [[ "${#missing_routes[@]}" -gt 0 ]]; then
                 echo "FAIL [check7:all-http-routes] missing ${#missing_routes[@]}/${routes_total} ROUTE_COV trace line(s) from dynamic_http_routes_sweep_test.v: ${missing_routes[*]}" >&2
                 FAILURES=$((FAILURES + 1))
             elif [[ "${routes_wired}" -eq 0 ]]; then
-                echo "FAIL [check7:all-http-routes] src/server/dynamic_http_routes_sweep_test.v is NOT wired into fast_verify.sh required_tests" >&2
+                echo "FAIL [check7:all-http-routes] src/integration/dynamic_http_routes_sweep_test.v is NOT wired into fast_verify.sh required_tests" >&2
                 FAILURES=$((FAILURES + 1))
             else
                 echo "PASS [check7:all-http-routes] ${routes_total}/${routes_total} HTTP routes emitted exact ROUTE_COV <path> ok trace lines (wired in required_tests)"

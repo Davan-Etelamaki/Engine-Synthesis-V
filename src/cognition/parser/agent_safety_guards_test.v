@@ -1,0 +1,111 @@
+// Scope: White-box unit and adversarial tests for cognition agent safety guards and markdown code-span masking.
+// Targets: ToolLoopDetector, tool_loop_max_keys, CodeFenceTracker, format_error_context_budget, validate_tool_exposure_name, has_unterminated_string, lex_shell_command, redact_outgoing_pii, normalize_post_tool_use_result, mask_markdown_code_spans.
+// Invariants: sorted-key loop detection soft=3/hard=5, bounded eviction at tool_loop_max_keys, code-fence suppression, 256/512 UTF-8 safe error truncation, reserved/banned tool rejection, quote-aware shell lexing, outgoing PII masking, is_error never masked.
+module parser
+
+fn test_tool_loop_detector_sorted_keys_and_thresholds() {
+	mut det := ToolLoopDetector{}
+	r1 := det.observe('edit', '{"b":2,"a":1}')
+	assert r1 == .none
+	r2 := det.observe('edit', '{"a":1,"b":2}')
+	assert r2 == .none
+	r3 := det.observe('edit', '{"a":1, "b":2}')
+	assert r3 == .loop_soft
+	r4 := det.observe('edit', '{"b":2,"a":1}')
+	assert r4 == .loop_soft
+	r5 := det.observe('edit', '{"a":1,"b":2}')
+	assert r5 == .loop_hard
+	// Different arg value resets to separate canonical key.
+	r6 := det.observe('edit', '{"a":1,"b":3}')
+	assert r6 == .none
+	// Same-length distinct malformed JSON strings must not collide.
+	assert canonical_tool_call_key('edit', '{bad_1') != canonical_tool_call_key('edit', '{bad_2')
+	b1 := det.observe('edit', '{bad_1')
+	assert b1 == .none
+	b2 := det.observe('edit', '{bad_2')
+	assert b2 == .none
+	b3 := det.observe('edit', '{bad_1')
+	assert b3 == .none
+
+	// Bound check: exceeding tool_loop_max_keys evicts oldest entries instead of growing unbounded.
+	mut bounded := ToolLoopDetector{}
+	for i in 0 .. tool_loop_max_keys + 76 {
+		_ = bounded.observe('read', '{"i":${i}}')
+	}
+	assert bounded.counts.len == tool_loop_max_keys
+	assert bounded.order.len == tool_loop_max_keys
+	assert canonical_tool_call_key('read', '{"i":0}') !in bounded.counts
+	assert canonical_tool_call_key('read', '{"i":${tool_loop_max_keys + 75}}') in bounded.counts
+}
+
+fn test_code_fence_error_budget_and_unterminated_string() {
+	mut cf := CodeFenceTracker{}
+	assert !cf.in_code_block
+	s1 := cf.step('hello ```python\ncode')
+	assert s1
+	s2 := cf.step('more code')
+	assert s2
+	s3 := cf.step('end ``` done')
+	assert !s3
+
+	// Error budget keeps 256 B head + 512 B tail and truncates middle.
+	big := 'H'.repeat(256) + 'M'.repeat(400) + 'T'.repeat(512)
+	formatted := format_error_context_budget(big)
+	assert formatted.contains('[truncated 400 bytes]')
+	assert formatted.starts_with('H'.repeat(256))
+	assert formatted.ends_with('T'.repeat(512))
+
+	// Escape-aware unterminated string detection.
+	assert !has_unterminated_string('{"k":"v"}')
+	assert !has_unterminated_string('{"k":"escaped \\" quote"}')
+	assert has_unterminated_string('{"k":"unclosed')
+	assert has_unterminated_string('{"k":"trailing \\"')
+}
+
+fn test_tool_exposure_tiers_shell_lexer_pii_and_post_tool_use() {
+	validate_tool_exposure_name('read_file', .workspace) or { panic(err) }
+	mut rejected := false
+	validate_tool_exposure_name('admin', .core) or { rejected = true }
+	assert rejected
+	rejected = false
+	validate_tool_exposure_name('all_tools', .workspace) or { rejected = true }
+	assert rejected
+
+	segs := lex_shell_command('echo "a b|c" | grep \'x y\' && true; ls')
+	assert segs.len == 4
+	assert segs[0].argv == ['echo', 'a b|c'] && segs[0].op == '|'
+	assert segs[1].argv == ['grep', 'x y'] && segs[1].op == '&&'
+	assert segs[2].argv == ['true'] && segs[2].op == ';'
+	assert segs[3].argv == ['ls'] && segs[3].op == ''
+
+	redacted := redact_outgoing_pii('Authorization: Bearer secret_token_12345 key=sk-abcdef123456')
+	assert !redacted.contains('secret_token_12345')
+	assert !redacted.contains('sk-abcdef123456')
+	assert redacted.contains('[REDACTED]')
+
+	// PostToolUse hook can never mask original is_error=true back to false.
+	out := normalize_post_tool_use_result(true, false, 'failed with Bearer my_secret_token_99')
+	assert out.is_error
+	assert !out.payload.contains('my_secret_token_99')
+}
+
+fn test_mask_markdown_code_spans_fence_vs_double_backtick() {
+	// Triple-backtick fence opens a fenced block and masks interior content until closing fence.
+	fenced := 'before\n```\ninside_secret\n```\nafter'
+	masked_fence := mask_markdown_code_spans(fenced)
+	assert masked_fence.contains('before')
+	assert !masked_fence.contains('inside_secret')
+	assert masked_fence.contains('after')
+
+	// Double backticks followed by text must NOT open a fenced block (kills == -> != on fence opening).
+	double_bt := '``x\nkeep_me'
+	masked_double := mask_markdown_code_spans(double_bt)
+	assert masked_double.contains('keep_me')
+	assert masked_double.contains('x')
+
+	// Single-backtick inline span masks only its interior without opening a multiline fence.
+	inline_bt := '`tok`\nkeep_inline'
+	masked_inline := mask_markdown_code_spans(inline_bt)
+	assert !masked_inline.contains('tok')
+	assert masked_inline.contains('keep_inline')
+}

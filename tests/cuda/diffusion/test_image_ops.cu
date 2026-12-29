@@ -4,7 +4,7 @@
 //   256B OOB poison canaries, non-default stream isolation, and 1024x1024 timing.
 // CLI: supports --quick (default fast verify) and --bench (1024x1024 GPU timing).
 
-#include "es_kernels.h"
+#include "es_kernels/diffusion_ops.h"
 
 #include <cuda_runtime.h>
 
@@ -145,27 +145,27 @@ static void test_invalid_args(uint8_t* d_src, uint8_t* d_dst, uint8_t* d_mask, c
     memcpy(p24_nan, p24, sizeof(p24));
     p24_nan[5] = NAN;
 
-    CHECK_TRUE(es_diff_img_tone_rgba_u8(nullptr, d_dst, nullptr, 16, 16, p24, nullptr, s) != 0, "tone null src");
-    CHECK_TRUE(es_diff_img_tone_rgba_u8(d_src, d_dst, nullptr, 0, 16, p24, nullptr, s) != 0, "tone w=0");
-    CHECK_TRUE(es_diff_img_tone_rgba_u8(d_src, d_dst, nullptr, 16, 16, p24_nan, nullptr, s) != 0, "tone NaN param");
+    CHECK_TRUE(es_diff_img_tone_rgba_u8(nullptr, d_dst, nullptr, 16, 16, p24, nullptr, reinterpret_cast<es_stream_t>(s)) != 0, "tone null src");
+    CHECK_TRUE(es_diff_img_tone_rgba_u8(d_src, d_dst, nullptr, 0, 16, p24, nullptr, reinterpret_cast<es_stream_t>(s)) != 0, "tone w=0");
+    CHECK_TRUE(es_diff_img_tone_rgba_u8(d_src, d_dst, nullptr, 16, 16, p24_nan, nullptr, reinterpret_cast<es_stream_t>(s)) != 0, "tone NaN param");
 
-    CHECK_TRUE(es_diff_img_blur_sharpen_rgba_u8(d_src, d_dst, nullptr, 16, 16, 9, 2.0f, 1.0f, 0.0f, 0.0f, s) != 0, "blur bad mode");
-    CHECK_TRUE(es_diff_img_blur_sharpen_rgba_u8(d_src, d_dst, nullptr, 16, 16, 0, -1.0f, 1.0f, 0.0f, 0.0f, s) != 0, "blur neg radius");
-    CHECK_TRUE(es_diff_img_blur_sharpen_rgba_u8(d_src, d_dst, nullptr, 16, 16, 0, INFINITY, 1.0f, 0.0f, 0.0f, s) != 0, "blur Inf radius");
+    CHECK_TRUE(es_diff_img_blur_sharpen_rgba_u8(d_src, d_dst, nullptr, 16, 16, 9, 2.0f, 1.0f, 0.0f, 0.0f, reinterpret_cast<es_stream_t>(s)) != 0, "blur bad mode");
+    CHECK_TRUE(es_diff_img_blur_sharpen_rgba_u8(d_src, d_dst, nullptr, 16, 16, 0, -1.0f, 1.0f, 0.0f, 0.0f, reinterpret_cast<es_stream_t>(s)) != 0, "blur neg radius");
+    CHECK_TRUE(es_diff_img_blur_sharpen_rgba_u8(d_src, d_dst, nullptr, 16, 16, 0, INFINITY, 1.0f, 0.0f, 0.0f, reinterpret_cast<es_stream_t>(s)) != 0, "blur Inf radius");
 
     float p12[12] = {0};
-    CHECK_TRUE(es_diff_img_fx_rgba_u8(d_src, d_dst, nullptr, 16, 16, 7, p12, nullptr, s) != 0, "fx bad mode");
-    CHECK_TRUE(es_diff_img_fx_rgba_u8(d_src, d_dst, nullptr, 16, 16, 3, p12, nullptr, s) != 0, "fx grad_map null lut");
+    CHECK_TRUE(es_diff_img_fx_rgba_u8(d_src, d_dst, nullptr, 16, 16, 7, p12, nullptr, reinterpret_cast<es_stream_t>(s)) != 0, "fx bad mode");
+    CHECK_TRUE(es_diff_img_fx_rgba_u8(d_src, d_dst, nullptr, 16, 16, 3, p12, nullptr, reinterpret_cast<es_stream_t>(s)) != 0, "fx grad_map null lut");
 
-    CHECK_TRUE(es_diff_img_warp_rgba_u8(d_src, d_dst, 16, 16, 0, nullptr, nullptr, 0, s) != 0, "warp null inv_h");
-    CHECK_TRUE(es_diff_img_warp_rgba_u8(d_src, d_dst, 16, 16, 1, nullptr, nullptr, 2, s) != 0, "warp null strokes");
+    CHECK_TRUE(es_diff_img_warp_rgba_u8(d_src, d_dst, 16, 16, 0, nullptr, nullptr, 0, reinterpret_cast<es_stream_t>(s)) != 0, "warp null inv_h");
+    CHECK_TRUE(es_diff_img_warp_rgba_u8(d_src, d_dst, 16, 16, 1, nullptr, nullptr, 2, reinterpret_cast<es_stream_t>(s)) != 0, "warp null strokes");
 
     float p8[8] = {0};
-    CHECK_TRUE(es_diff_img_select_morph_u8(nullptr, d_mask, nullptr, d_mask, 16, 16, 0, p8, s) != 0, "morph color_range null rgba");
-    CHECK_TRUE(es_diff_img_select_morph_u8(nullptr, d_mask, nullptr, d_mask, 16, 16, 6, p8, s) != 0, "morph union null mask_b");
+    CHECK_TRUE(es_diff_img_select_morph_u8(nullptr, d_mask, nullptr, d_mask, 16, 16, 0, p8, reinterpret_cast<es_stream_t>(s)) != 0, "morph color_range null rgba");
+    CHECK_TRUE(es_diff_img_select_morph_u8(nullptr, d_mask, nullptr, d_mask, 16, 16, 6, p8, reinterpret_cast<es_stream_t>(s)) != 0, "morph union null mask_b");
 
-    CHECK_TRUE(es_diff_img_retouch_rgba_u8(d_src, d_dst, nullptr, 16, 16, 8, p12, nullptr, 0, s) != 0, "retouch bad mode");
-    CHECK_TRUE(es_diff_img_retouch_rgba_u8(d_src, d_dst, nullptr, 16, 16, 0, p12, nullptr, -1, s) != 0, "retouch neg pts");
+    CHECK_TRUE(es_diff_img_retouch_rgba_u8(d_src, d_dst, nullptr, 16, 16, 8, p12, nullptr, 0, reinterpret_cast<es_stream_t>(s)) != 0, "retouch bad mode");
+    CHECK_TRUE(es_diff_img_retouch_rgba_u8(d_src, d_dst, nullptr, 16, 16, 0, p12, nullptr, -1, reinterpret_cast<es_stream_t>(s)) != 0, "retouch neg pts");
     printf("  [PASS] invalid_args + NaN/Inf rejection (14/14)\n");
 }
 
@@ -201,14 +201,14 @@ static void run_functional_tests(cudaStream_t s, uint8_t canary_pattern) {
         p[1] = 1.0f;
         p[2] = 1.0f;
         p[4] = 1.0f;
-        CHECK_TRUE(es_diff_img_tone_rgba_u8(d_src, dst_rgba.ptr(), nullptr, W, H, p, nullptr, s) == 0, "tone identity");
+        CHECK_TRUE(es_diff_img_tone_rgba_u8(d_src, dst_rgba.ptr(), nullptr, W, H, p, nullptr, reinterpret_cast<es_stream_t>(s)) == 0, "tone identity");
         std::vector<uint8_t> got;
         dst_rgba.check_canaries_and_download(got, s, "tone_identity");
         assert_near_u8(got, h_src, 0, "tone_identity");
 
         // Invert + mask
         p[22] = 32.0f;
-        CHECK_TRUE(es_diff_img_tone_rgba_u8(d_src, dst_rgba.ptr(), d_mask, W, H, p, nullptr, s) == 0, "tone invert+mask");
+        CHECK_TRUE(es_diff_img_tone_rgba_u8(d_src, dst_rgba.ptr(), d_mask, W, H, p, nullptr, reinterpret_cast<es_stream_t>(s)) == 0, "tone invert+mask");
         dst_rgba.check_canaries_and_download(got, s, "tone_invert_mask");
         std::vector<uint8_t> ref = h_src;
         for (size_t i = 0; i < mask_bytes; ++i) {
@@ -234,7 +234,7 @@ static void run_functional_tests(cudaStream_t s, uint8_t canary_pattern) {
         p[9] = 30.0f;
         p[22] = 1.0f + 8.0f;
         p[23] = 8.0f;
-        CHECK_TRUE(es_diff_img_tone_rgba_u8(d_src, dst_rgba.ptr(), nullptr, W, H, p, lut.data(), s) == 0, "tone full");
+        CHECK_TRUE(es_diff_img_tone_rgba_u8(d_src, dst_rgba.ptr(), nullptr, W, H, p, lut.data(), reinterpret_cast<es_stream_t>(s)) == 0, "tone full");
         dst_rgba.check_canaries_and_download(got, s, "tone_full");
         printf("  [PASS] %-28s canaries OK\n", "tone_lut_wb_hsl_posterize");
     }
@@ -243,7 +243,7 @@ static void run_functional_tests(cudaStream_t s, uint8_t canary_pattern) {
     {
         for (int mode = 0; mode <= 3; ++mode) {
             CHECK_TRUE(es_diff_img_blur_sharpen_rgba_u8(
-                d_src, dst_rgba.ptr(), d_mask, W, H, mode, 2.5f, 1.2f, 0.05f, 45.0f, s) == 0, "blur mode");
+                d_src, dst_rgba.ptr(), d_mask, W, H, mode, 2.5f, 1.2f, 0.05f, 45.0f, reinterpret_cast<es_stream_t>(s)) == 0, "blur mode");
             std::vector<uint8_t> got;
             char tag[48];
             snprintf(tag, sizeof(tag), "blur_sharpen_mode_%d", mode);
@@ -257,7 +257,7 @@ static void run_functional_tests(cudaStream_t s, uint8_t canary_pattern) {
         uint8_t* d_flat = nullptr;
         CHECK_CUDA(cudaMalloc(&d_flat, rgba_bytes));
         CHECK_CUDA(cudaMemcpyAsync(d_flat, flat.data(), rgba_bytes, cudaMemcpyHostToDevice, s));
-        CHECK_TRUE(es_diff_img_blur_sharpen_rgba_u8(d_flat, dst_rgba.ptr(), nullptr, W, H, 0, 3.0f, 0.0f, 0.0f, 0.0f, s) == 0, "gauss flat");
+        CHECK_TRUE(es_diff_img_blur_sharpen_rgba_u8(d_flat, dst_rgba.ptr(), nullptr, W, H, 0, 3.0f, 0.0f, 0.0f, 0.0f, reinterpret_cast<es_stream_t>(s)) == 0, "gauss flat");
         std::vector<uint8_t> got;
         dst_rgba.check_canaries_and_download(got, s, "gauss_flat");
         assert_near_u8(got, flat, 0, "gauss_flat_invariance");
@@ -297,7 +297,7 @@ static void run_functional_tests(cudaStream_t s, uint8_t canary_pattern) {
                 p12[4] = 1.0f;
             }
             CHECK_TRUE(es_diff_img_fx_rgba_u8(
-                d_src, dst_rgba.ptr(), nullptr, W, H, mode, p12, (mode == 3) ? lut.data() : nullptr, s) == 0, "fx mode");
+                d_src, dst_rgba.ptr(), nullptr, W, H, mode, p12, (mode == 3) ? lut.data() : nullptr, reinterpret_cast<es_stream_t>(s)) == 0, "fx mode");
             std::vector<uint8_t> got;
             char tag[48];
             snprintf(tag, sizeof(tag), "fx_mode_%d", mode);
@@ -320,7 +320,7 @@ static void run_functional_tests(cudaStream_t s, uint8_t canary_pattern) {
     // 4. Warp: perspective identity + liquify (all 4 kinds)
     {
         float inv_id[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
-        CHECK_TRUE(es_diff_img_warp_rgba_u8(d_src, dst_rgba.ptr(), W, H, 0, inv_id, nullptr, 0, s) == 0, "warp persp id");
+        CHECK_TRUE(es_diff_img_warp_rgba_u8(d_src, dst_rgba.ptr(), W, H, 0, inv_id, nullptr, 0, reinterpret_cast<es_stream_t>(s)) == 0, "warp persp id");
         std::vector<uint8_t> got;
         dst_rgba.check_canaries_and_download(got, s, "warp_persp_identity");
         assert_near_u8(got, h_src, 0, "warp_persp_identity");
@@ -331,7 +331,7 @@ static void run_functional_tests(cudaStream_t s, uint8_t canary_pattern) {
             2, 44, 24, 0,  0, 10, 0.6f,
             3, 32, 30, 0,  0, 14, 0.7f,
         };
-        CHECK_TRUE(es_diff_img_warp_rgba_u8(d_src, dst_rgba.ptr(), W, H, 1, nullptr, strokes, 4, s) == 0, "warp liquify");
+        CHECK_TRUE(es_diff_img_warp_rgba_u8(d_src, dst_rgba.ptr(), W, H, 1, nullptr, strokes, 4, reinterpret_cast<es_stream_t>(s)) == 0, "warp liquify");
         dst_rgba.check_canaries_and_download(got, s, "warp_liquify_4kinds");
         printf("  [PASS] %-28s canaries OK\n", "warp_liquify_4kinds");
     }
@@ -342,7 +342,7 @@ static void run_functional_tests(cudaStream_t s, uint8_t canary_pattern) {
         for (int mode = 0; mode <= 8; ++mode) {
             if (mode >= 2 && mode <= 5) p8[0] = 2.0f;
             CHECK_TRUE(es_diff_img_select_morph_u8(
-                d_src, d_mask, d_mask_b, dst_mask.ptr(), W, H, mode, p8, s) == 0, "morph mode");
+                d_src, d_mask, d_mask_b, dst_mask.ptr(), W, H, mode, p8, reinterpret_cast<es_stream_t>(s)) == 0, "morph mode");
             std::vector<uint8_t> got;
             char tag[48];
             snprintf(tag, sizeof(tag), "select_morph_mode_%d", mode);
@@ -383,7 +383,7 @@ static void run_functional_tests(cudaStream_t s, uint8_t canary_pattern) {
         float pts[6] = {20.0f, 16.0f, 32.0f, 24.0f, 44.0f, 30.0f};
         for (int mode = 0; mode <= 7; ++mode) {
             CHECK_TRUE(es_diff_img_retouch_rgba_u8(
-                d_src, dst_rgba.ptr(), d_mask, W, H, mode, p12, pts, 3, s) == 0, "retouch mode");
+                d_src, dst_rgba.ptr(), d_mask, W, H, mode, p12, pts, 3, reinterpret_cast<es_stream_t>(s)) == 0, "retouch mode");
             std::vector<uint8_t> got;
             char tag[48];
             snprintf(tag, sizeof(tag), "retouch_mode_%d", mode);
@@ -451,22 +451,22 @@ static void run_bench(cudaStream_t s) {
     p24[7] = 0.2f;
     p24[8] = 0.1f;
     bench_op("tone_rgba_u8", [&]() {
-        CHECK_TRUE(es_diff_img_tone_rgba_u8(d_src, d_dst, d_m1, W, H, p24, nullptr, s) == 0, "bench tone");
+        CHECK_TRUE(es_diff_img_tone_rgba_u8(d_src, d_dst, d_m1, W, H, p24, nullptr, reinterpret_cast<es_stream_t>(s)) == 0, "bench tone");
     });
     bench_op("blur_gaussian_r4", [&]() {
-        CHECK_TRUE(es_diff_img_blur_sharpen_rgba_u8(d_src, d_dst, d_m1, W, H, 0, 4.0f, 0.0f, 0.0f, 0.0f, s) == 0, "bench blur");
+        CHECK_TRUE(es_diff_img_blur_sharpen_rgba_u8(d_src, d_dst, d_m1, W, H, 0, 4.0f, 0.0f, 0.0f, 0.0f, reinterpret_cast<es_stream_t>(s)) == 0, "bench blur");
     });
     float p12[12] = {0.5f, 0.5f, 0.4f, 0, 0, 0, 0.8f, 0, 0, 0, 0, 0};
     bench_op("fx_vignette", [&]() {
-        CHECK_TRUE(es_diff_img_fx_rgba_u8(d_src, d_dst, d_m1, W, H, 0, p12, nullptr, s) == 0, "bench fx");
+        CHECK_TRUE(es_diff_img_fx_rgba_u8(d_src, d_dst, d_m1, W, H, 0, p12, nullptr, reinterpret_cast<es_stream_t>(s)) == 0, "bench fx");
     });
     float inv_id[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     bench_op("warp_perspective", [&]() {
-        CHECK_TRUE(es_diff_img_warp_rgba_u8(d_src, d_dst, W, H, 0, inv_id, nullptr, 0, s) == 0, "bench warp");
+        CHECK_TRUE(es_diff_img_warp_rgba_u8(d_src, d_dst, W, H, 0, inv_id, nullptr, 0, reinterpret_cast<es_stream_t>(s)) == 0, "bench warp");
     });
     float p8[8] = {3.0f, 0, 0, 0, 0, 0, 0, 0};
     bench_op("select_morph_feather_r3", [&]() {
-        CHECK_TRUE(es_diff_img_select_morph_u8(d_src, d_m1, d_m2, d_m2, W, H, 4, p8, s) == 0, "bench morph");
+        CHECK_TRUE(es_diff_img_select_morph_u8(d_src, d_m1, d_m2, d_m2, W, H, 4, p8, reinterpret_cast<es_stream_t>(s)) == 0, "bench morph");
     });
     float pts[4] = {100.0f, 100.0f, 900.0f, 900.0f};
     p12[0] = 255;
@@ -474,7 +474,7 @@ static void run_bench(cudaStream_t s) {
     p12[4] = 32.0f;
     p12[5] = 0.5f;
     bench_op("retouch_brush", [&]() {
-        CHECK_TRUE(es_diff_img_retouch_rgba_u8(d_src, d_dst, d_m1, W, H, 0, p12, pts, 2, s) == 0, "bench retouch");
+        CHECK_TRUE(es_diff_img_retouch_rgba_u8(d_src, d_dst, d_m1, W, H, 0, p12, pts, 2, reinterpret_cast<es_stream_t>(s)) == 0, "bench retouch");
     });
 
     CHECK_CUDA(cudaEventDestroy(t0));

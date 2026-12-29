@@ -27,6 +27,7 @@
 //   - W1/W2 WMMA prefill (rows=512, top_k=2, 8 experts, 3072<->1024): unique expert weights + x/act/out.
 //   - W1/W2 live-dim prefill (rows=1024/4096, top_k=10, 512 experts, 768<->4096): unique expert weights + x/act/out.
 
+#include "es_kernels/nemochonk.h"
 #include "nc_proof_common.cuh"
 #include <cerrno>
 #include <cstdlib>
@@ -636,17 +637,17 @@ static void test_moe_mxfp4_4k_prefill_preserves_decode_graph() {
     CUDA_CHECK(cudaStreamCreateWithFlags(&cap_stream, cudaStreamNonBlocking));
 
     int32_t bad_rc = 0;
-    if (es_nc_moe_mxfp4_prewarm_scratch(kDecRows, kLatentDim, cap_stream) != ES_OK) ++bad_rc;
+    if (es_nc_moe_mxfp4_prewarm_scratch(kDecRows, kLatentDim, reinterpret_cast<es_stream_t>(cap_stream)) != ES_OK) ++bad_rc;
     gact_ref.poison_and_verify();
     gout_ref.poison_and_verify();
     if (es_nc_moe_mxfp4_w1_act_f16(
             gx_dec.cptr(), gids_dec.cptr(), w1.d_w_ptrs, w1.d_sc_ptrs, gact_ref.ptr(),
-            kDecRows, kTopK, kNumExperts, kLatentDim, kMoeInter, kClampScale, cap_stream) != ES_OK) {
+            kDecRows, kTopK, kNumExperts, kLatentDim, kMoeInter, kClampScale, reinterpret_cast<es_stream_t>(cap_stream)) != ES_OK) {
         ++bad_rc;
     }
     if (es_nc_moe_mxfp4_w2_accum_f16(
             gact_ref.cptr(), gids_dec.cptr(), gwt_dec.cptr(), w2.d_w_ptrs, w2.d_sc_ptrs, gout_ref.ptr(),
-            kDecRows, kTopK, kNumExperts, kMoeInter, kLatentDim, cap_stream) != ES_OK) {
+            kDecRows, kTopK, kNumExperts, kMoeInter, kLatentDim, reinterpret_cast<es_stream_t>(cap_stream)) != ES_OK) {
         ++bad_rc;
     }
     CUDA_CHECK(cudaStreamSynchronize(cap_stream));
@@ -663,12 +664,12 @@ static void test_moe_mxfp4_4k_prefill_preserves_decode_graph() {
     CUDA_CHECK(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeGlobal));
     if (es_nc_moe_mxfp4_w1_act_f16(
             gx_dec.cptr(), gids_dec.cptr(), w1.d_w_ptrs, w1.d_sc_ptrs, gact_cap.ptr(),
-            kDecRows, kTopK, kNumExperts, kLatentDim, kMoeInter, kClampScale, cap_stream) != ES_OK) {
+            kDecRows, kTopK, kNumExperts, kLatentDim, kMoeInter, kClampScale, reinterpret_cast<es_stream_t>(cap_stream)) != ES_OK) {
         ++bad_rc;
     }
     if (es_nc_moe_mxfp4_w2_accum_f16(
             gact_cap.cptr(), gids_dec.cptr(), gwt_dec.cptr(), w2.d_w_ptrs, w2.d_sc_ptrs, gout_cap.ptr(),
-            kDecRows, kTopK, kNumExperts, kMoeInter, kLatentDim, cap_stream) != ES_OK) {
+            kDecRows, kTopK, kNumExperts, kMoeInter, kLatentDim, reinterpret_cast<es_stream_t>(cap_stream)) != ES_OK) {
         ++bad_rc;
     }
     CUDA_CHECK(cudaStreamEndCapture(cap_stream, &graph));

@@ -128,7 +128,8 @@ fn lpt_priority(tfile string, mode string, excl_gpu bool) int {
 		}
 		return 2
 	}
-	if tfile.starts_with('src/server/') || os.dir(tfile) == 'src' {
+	if tfile.starts_with('src/server/') || tfile.starts_with('src/integration/')
+		|| os.dir(tfile) == 'src' {
 		return 0
 	}
 	if tfile.starts_with('src/diffusion/') || tfile.starts_with('src/model/')

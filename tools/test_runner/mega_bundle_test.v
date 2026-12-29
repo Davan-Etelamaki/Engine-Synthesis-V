@@ -41,9 +41,10 @@ fn new_mega_test_state(repo string, v_bin string) RunnerState {
 
 fn test_mega_tier_and_conflict_layer_planning() {
 	assert mega_tier_for_pkg('cpu', 'src') == 'root'
+	assert mega_tier_for_pkg('cpu', 'src/integration') == 'integration'
 	assert mega_tier_for_pkg('cpu', 'src/server') == 'server'
-	assert mega_tier_for_pkg('cpu', 'src/substrate') == 'server'
-	assert mega_tier_for_pkg('cpu', 'src/truth') == 'server'
+	assert mega_tier_for_pkg('cpu', 'src/server/admin') == 'server'
+	assert mega_tier_for_pkg('cpu', 'src/integration/truth') == 'server'
 	assert mega_tier_for_pkg('cpu', 'src/model') == 'model'
 	assert mega_tier_for_pkg('cpu', 'src/kv') == 'model'
 	assert mega_tier_for_pkg('cpu', 'src/scheduler') == 'model'
@@ -65,12 +66,13 @@ fn test_mega_tier_and_conflict_layer_planning() {
 	assert mega_tier_for_pkg('gpu', 'src/model') == 'gpu_modeldiff'
 	assert mega_tier_for_pkg('gpu', 'src/diffusion') == 'gpu_modeldiff'
 	assert mega_tier_for_pkg('gpu', 'src/multimodal') == 'gpu_modeldiff'
+	assert mega_tier_for_pkg('gpu', 'src/integration') == 'gpu_modeldiff'
 
 	dir := make_mega_test_repo('plan')
 	defer {
 		os.rmdir_all(dir) or {}
 	}
-	for rel in ['src/tokenizer', 'src/cognition', 'src/storage', 'src/server', 'src/substrate', 'src/cuda'] {
+	for rel in ['src/tokenizer', 'src/cognition', 'src/storage', 'src/server', 'src/server/admin', 'src/cuda'] {
 		os.mkdir_all(os.join_path(dir, rel)) or { assert false }
 	}
 	os.write_file(os.join_path(dir, 'src/tokenizer/a_test.v'), 'module tokenizer\n\nfn dup_h() int { return 1 }\n\nfn test_a() { assert dup_h() == 1 }\n') or { assert false }
@@ -79,7 +81,7 @@ fn test_mega_tier_and_conflict_layer_planning() {
 	os.write_file(os.join_path(dir, 'src/storage/s_test.v'), 'module storage\n\nfn test_s() { assert true }\n') or { assert false }
 	os.write_file(os.join_path(dir, 'src/server/s0_test.v'), 'module server\n\nfn test_s0() { assert true }\n') or { assert false }
 	os.write_file(os.join_path(dir, 'src/server/s1_test.v'), 'module server\n\nfn test_s1() { assert true }\n') or { assert false }
-	os.write_file(os.join_path(dir, 'src/substrate/sub_test.v'), 'module substrate\n\nfn test_sub() { assert true }\n') or { assert false }
+	os.write_file(os.join_path(dir, 'src/server/admin/admin_test.v'), 'module admin\n\nfn test_admin() { assert true }\n') or { assert false }
 	os.write_file(os.join_path(dir, 'src/main_root_test.v'), 'module main\n\nfn test_root() { assert true }\n') or { assert false }
 
 	empty_excl := map[string]bool{}
@@ -91,7 +93,7 @@ fn test_mega_tier_and_conflict_layer_planning() {
 		'src/storage/s_test.v',
 		'src/server/s0_test.v',
 		'src/server/s1_test.v',
-		'src/substrate/sub_test.v',
+		'src/server/admin/admin_test.v',
 		'src/main_root_test.v',
 		'src/tokenizer/_es_vcov_bundle_12345_0_0_test.v',
 		'src/server/_es_bundle_12345_0_0_test.v',
@@ -118,7 +120,7 @@ fn test_mega_tier_and_conflict_layer_planning() {
 		} else if sp.label == 'src/storage/s_test.v' {
 			saw_leaf_io_isolated = true
 		} else if sp.label.starts_with('mega:cpu:server:l0(') {
-			saw_server_with_sub = 'src/substrate/sub_test.v' in sp.all_files
+			saw_server_with_sub = 'src/server/admin/admin_test.v' in sp.all_files
 		}
 	}
 	assert saw_leaf_l0 && saw_leaf_l1 && saw_server_with_sub && saw_leaf_io_isolated
@@ -328,4 +330,230 @@ fn test_rewrite_vmodroot_boundaries_strings_comments_and_flag() {
 	assert lines[6] == "p := os.join_path('/repo/o\\'brien', \"assets\", \"x.json\")"
 	assert lines[7] == 'q := @VMODROOT_FOO'
 	assert lines[8] == "r := '/repo/o\\'brien/t_test.v'"
+}
+
+fn test_has_option_test_prop_narrowed_scope() {
+	// False positives from helper fns, method signatures, strings, comments, and Result tests must be ignored.
+	assert !has_option_test_prop_src('module p\nfn helper() ?int { return inner()? }\nfn test_ok() { assert true }\n')
+	assert !has_option_test_prop_src('module p\nfn helper() ? { return inner()? }\nfn test_ok() { _ := helper() or { return } }\n')
+	assert !has_option_test_prop_src('module p\nfn (r Foo) test_like() ? { return inner()? }\nfn test_ok() { assert true }\n')
+	assert !has_option_test_prop_src("module p\nfn test_str() {\n\ts := 'a)?b'\n\tt := \"c)?d\"\n\tu := r'\${inner()?}'\n\tassert s.len + t.len + u.len > 0\n}\n")
+	assert !has_option_test_prop_src('module p\nfn test_multiline_str() {\n\ts := "\n)?\n"\n\tassert s.len > 0\n}\n')
+	assert !has_option_test_prop_src('module p\nfn test_comments() {\n\t// )?\n\t/* )? /* )? */ )? */\n\tx := 1 // )? }\n\tassert x == 1\n}\n')
+	assert !has_option_test_prop_src("module p\nfn test_result() ! { return error('boom') }\n")
+	assert !has_option_test_prop_src("module p\nfn test_inline_ok() { s := 'a)?b'; assert s.len > 0 }\nfn helper_after() { _ := inner()? }\n")
+	assert !has_option_test_prop_src("module p\nfn test_interp_safe() {\n\ta := 1\n\ts := 'v=\${a})?'\n\tassert s.len > 0\n}\n")
+	assert !has_option_test_prop_src("module p\nfn test_rune_and_raw_escapes_clean() {\n\tc1 := `\\``\n\tc2 := `\\\\`\n\ts := r'foo\\'\n\tt := ')?'\n\tassert c1 != c2 && s.len + t.len > 0\n}\n")
+
+	// True option-returning test declarations and unquoted body option propagation must stay standalone.
+	assert has_option_test_prop_src('module p\nfn test_opt_void() ? { return none }\n')
+	assert has_option_test_prop_src('module p\npub fn test_opt_pub() ? { return none }\n')
+	assert has_option_test_prop_src('module p\nfn test_opt_typed() ?int { return none }\n')
+	assert has_option_test_prop_src('module p\nfn test_opt_comment() /* note */ ? { return none }\n')
+	assert has_option_test_prop_src('module p\nfn test_opt_nested() /* /* nested */ */ ? { return none }\n')
+	assert has_option_test_prop_src('module p\nfn test_body_prop() {\n\tassert inner()? == 1\n}\n')
+	assert has_option_test_prop_src('module p\nfn test_body_prop_spaced() {\n\tassert inner() ? == 1\n}\n')
+	assert has_option_test_prop_src('module p\nfn test_inline_body_prop() { assert inner()? == 1 }\n')
+	assert has_option_test_prop_src("module p\nfn test_interp_body_prop() {\n\t_ := 'v=\${inner()?}'\n}\n")
+	assert has_option_test_prop_src('module p\nfn test_body_prop_after_comment() {\n\tassert inner() /* c */ ? == 1\n}\n')
+	assert has_option_test_prop_src('module p\nfn test_crossline_comment() {\n\tassert inner() /*\n*/ ? == 1\n}\n')
+	assert has_option_test_prop_src('module p\nfn test_crossline_prop() {\n\tassert inner()\n? == 1\n}\n')
+	assert has_option_test_prop_src("module p\nfn test_rune_and_raw_escapes_prop() {\n\tc1 := `\\``\n\tc2 := `\\\\`\n\ts := r'foo\\'\n\tassert c1 != c2 && s.len > 0 && inner()? == 1\n}\n")
+}
+
+fn test_parse_gpu_bundle_unit_import_aliases_and_conflicts() {
+	dir := make_mega_test_repo('imp_alias')
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	os.mkdir_all(os.join_path(dir, 'src/model')) or { assert false }
+
+	f_kv1 := 'src/model/kv_alias_a_test.v'
+	f_kv2 := 'src/model/kv_alias_b_test.v'
+	f_kv_plain := 'src/model/kv_plain_test.v'
+	f_cfg_alias := 'src/model/cfg_alias_test.v'
+	f_cfg_plain := 'src/model/cfg_plain_test.v'
+	f_opt_helper := 'src/model/opt_helper_test.v'
+	f_opt_decl := 'src/model/opt_decl_test.v'
+	f_opt_body := 'src/model/opt_body_test.v'
+
+	os.write_file(os.join_path(dir, f_kv1), 'module model\n\nimport kv as kvmod\n\nfn test_kv1() { assert true }\n') or { assert false }
+	os.write_file(os.join_path(dir, f_kv2), 'module model\n\nimport  kv  as  kvmod // trailing note\n\nfn test_kv2() { assert true }\n') or { assert false }
+	os.write_file(os.join_path(dir, f_kv_plain), 'module model\n\nimport kv as kv\n\nfn test_kv_plain() { assert true }\n') or { assert false }
+	os.write_file(os.join_path(dir, f_cfg_alias), "module model\n\nimport config as cfgmod\n\nfn test_cfg_alias() {\n\tconfig := '{}'\n\tassert config.len == 2\n}\n") or { assert false }
+	os.write_file(os.join_path(dir, f_cfg_plain), 'module model\n\nimport config\n\nfn test_cfg_plain() { assert true }\n') or { assert false }
+	os.write_file(os.join_path(dir, f_opt_helper), 'module model\n\nfn opt_h() ?int { return none }\n\nfn test_uses_opt_h() { _ := opt_h() or { return } }\n') or { assert false }
+	os.write_file(os.join_path(dir, f_opt_decl), 'module model\n\nfn test_opt_decl() ? { return none }\n') or { assert false }
+	os.write_file(os.join_path(dir, f_opt_body), 'module model\n\nfn opt_b() ?int { return 1 }\n\nfn test_opt_body() { assert opt_b()? == 1 }\n') or { assert false }
+
+	u1, _ := parse_gpu_bundle_unit(dir, f_kv1, false, 100, false) or {
+		assert false, 'parse f_kv1 failed: ${err}'
+		return
+	}
+	assert u1.bundleable
+	assert u1.imports == ['import kv as kvmod']
+	assert u1.import_syms == ['kvmod']
+	assert u1.import_path_by_alias['kvmod'] == 'kv'
+	assert u1.import_alias_by_path['kv'] == 'kvmod'
+
+	u2, _ := parse_gpu_bundle_unit(dir, f_kv2, false, 100, false) or {
+		assert false, 'parse f_kv2 failed: ${err}'
+		return
+	}
+	assert u2.bundleable && u2.imports == ['import kv as kvmod']
+
+	u_plain, _ := parse_gpu_bundle_unit(dir, f_kv_plain, false, 100, false) or {
+		assert false, 'parse f_kv_plain failed: ${err}'
+		return
+	}
+	assert u_plain.bundleable && u_plain.imports == ['import kv']
+	assert u_plain.import_alias_by_path['kv'] == 'kv'
+	assert gpu_units_conflict(&u1, &u_plain)
+	assert !gpu_units_conflict(&u1, &u2)
+
+	u_cfg_alias, _ := parse_gpu_bundle_unit(dir, f_cfg_alias, false, 100, false) or {
+		assert false, 'parse f_cfg_alias failed: ${err}'
+		return
+	}
+	u_cfg_plain, _ := parse_gpu_bundle_unit(dir, f_cfg_plain, false, 100, false) or {
+		assert false, 'parse f_cfg_plain failed: ${err}'
+		return
+	}
+	assert u_cfg_alias.bundleable && u_cfg_plain.bundleable
+	assert gpu_units_conflict(&u_cfg_alias, &u_cfg_plain)
+	assert !gpu_units_conflict(&u1, &u_cfg_alias)
+
+	// Invalid, selective, commented, or self-conflicting imports must stay non-bundleable.
+	bad_cases := [
+		'import foo { Bar }',
+		'import foo as',
+		'import foo as a b',
+		'import foo as 1bad',
+		'import foo..bar',
+		'import foo /* comment */',
+		'import kv\nimport kv as kvmod',
+		'import json2\nimport x.json2',
+	]
+	for idx, bad_imp in bad_cases {
+		rel := 'src/model/bad_imp_${idx}_test.v'
+		os.write_file(os.join_path(dir, rel), 'module model\n\n${bad_imp}\n\nfn test_bad() { assert true }\n') or { assert false }
+		ub, _ := parse_gpu_bundle_unit(dir, rel, false, 100, false) or {
+			assert false, 'parse bad case ${idx} failed: ${err}'
+			return
+		}
+		assert !ub.bundleable, 'expected bad import case ${idx} (${bad_imp}) to be non-bundleable'
+	}
+
+	// Verify planning groups matching aliases together, separates conflicting aliases,
+	// bundles helper-only option tests, and keeps genuine option tests standalone.
+	specs := plan_mega_bundles(dir, [
+		f_kv1,
+		f_kv2,
+		f_kv_plain,
+		f_cfg_alias,
+		f_cfg_plain,
+		f_opt_helper,
+		f_opt_decl,
+		f_opt_body,
+	], 'cpu', map[string]bool{}, map[string]TimingRecord{})
+
+	mut found_kv_pair := false
+	mut found_opt_helper_bundled := false
+	mut found_opt_decl_solo := false
+	mut found_opt_body_solo := false
+	for sp in specs {
+		if f_kv1 in sp.all_files || f_kv2 in sp.all_files {
+			assert !(f_kv_plain in sp.all_files), 'kv as kvmod and import kv must never share a bundle'
+		}
+		if f_cfg_alias in sp.all_files {
+			assert !(f_cfg_plain in sp.all_files), 'config as cfgmod and import config must never share a bundle'
+		}
+		if f_kv1 in sp.all_files && f_kv2 in sp.all_files {
+			found_kv_pair = true
+		}
+		if f_opt_helper in sp.all_files && sp.all_files.len > 1 {
+			found_opt_helper_bundled = true
+		}
+		if sp.label == f_opt_decl && sp.pkg_shards.len == 0 && sp.all_files == [f_opt_decl] {
+			found_opt_decl_solo = true
+		}
+		if sp.label == f_opt_body && sp.pkg_shards.len == 0 && sp.all_files == [f_opt_body] {
+			found_opt_body_solo = true
+		}
+	}
+	assert found_kv_pair && found_opt_helper_bundled && found_opt_decl_solo && found_opt_body_solo
+
+	assembled := assemble_mega_pkg_source(dir, GpuBundleSpec{
+		label:    'src/model:cpu:l0(3)'
+		pkg:      'src/model'
+		mod_name: 'model'
+		files:    [f_kv1, f_kv2, f_cfg_alias]
+	}, false) or {
+		assert false, 'assemble_mega_pkg_source failed: ${err}'
+		return
+	}
+	assert assembled.count('import kv as kvmod') == 1, 'duplicate import kv as kvmod in:\n${assembled}'
+	assert assembled.count('import config as cfgmod') == 1, 'duplicate import config as cfgmod in:\n${assembled}'
+}
+
+fn test_mega_entry_aliases_avoid_basename_collisions() {
+	shards := [
+		GpuBundleSpec{
+			label:    'src/kv/core'
+			pkg:      'src/kv/core'
+			mod_name: 'core'
+		},
+		GpuBundleSpec{
+			label:    'src/scheduler/core'
+			pkg:      'src/scheduler/core'
+			mod_name: 'core'
+		},
+		GpuBundleSpec{
+			label:    'src/model/qwen4/infra'
+			pkg:      'src/model/qwen4/infra'
+			mod_name: 'infra'
+		},
+		GpuBundleSpec{
+			label:    'src/scheduler/infra'
+			pkg:      'src/scheduler/infra'
+			mod_name: 'infra'
+		},
+	]
+	entry_src, has_main := build_mega_entry_source(shards)
+	assert !has_main
+	assert entry_src.contains('import kv.core as src_kv_core\n')
+	assert entry_src.contains('import scheduler.core as src_scheduler_core\n')
+	assert entry_src.contains('import model.qwen4.infra as src_model_qwen4_infra\n')
+	assert entry_src.contains('import scheduler.infra as src_scheduler_infra\n')
+	assert entry_src.contains('\tsrc_kv_core.es_mega_run_src_kv_core()\n')
+	assert entry_src.contains('\tsrc_scheduler_core.es_mega_run_src_scheduler_core()\n')
+	assert entry_src.contains('\tsrc_model_qwen4_infra.es_mega_run_src_model_qwen4_infra()\n')
+	assert entry_src.contains('\tsrc_scheduler_infra.es_mega_run_src_scheduler_infra()\n')
+	assert !entry_src.contains('\nimport kv.core\n')
+	assert !entry_src.contains('\nimport scheduler.core\n')
+
+	// Compile & run the generated entry against minimal colliding-basename modules.
+	dir := make_mega_test_repo('entry_alias_coll')
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	for sh in shards {
+		pkg_dir := os.join_path(dir, sh.pkg)
+		os.mkdir_all(pkg_dir) or { assert false }
+		ident := mega_mod_ident(sh.pkg)
+		os.write_file(os.join_path(pkg_dir, '_es_mega_${sh.mod_name}_tests.v'),
+			'module ${sh.mod_name}\npub fn es_mega_run_${ident}() { assert true }\n') or {
+			assert false
+		}
+	}
+	entry_dir := os.join_path(dir, 'src', '_es_mega_entry')
+	os.mkdir_all(entry_dir) or { assert false }
+	entry_file := os.join_path(entry_dir, '_es_mega_entry_test.v')
+	os.write_file(entry_file, entry_src) or { assert false }
+	v_bin := os.find_abs_path_of_executable('v') or {
+		assert false, 'v binary not found on PATH'
+		return
+	}
+	res := os.exec([v_bin, '-cc', 'tcc', '-path', '${os.join_path(dir, "src")}:@vlib:@vmodules', 'test', entry_file])
+	assert res.exit_code == 0, 'colliding-basename mega entry failed to compile/run:\n${res.output}'
 }

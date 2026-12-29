@@ -1,6 +1,11 @@
 // Scope: MoE ballot verify, raw F16 top-k/p sampling, LDA pruning, evict-first decode, NVFP4 prefill r64, and decode determinism.
 // Targets: es_set_moe_ballot_verify_enabled, es_sample_top_k_p_raw_f16, es_set_moe_lda_enabled, es_moe_experts_exl3_mixed.
 // Invariants: Bit-exact decode determinism, NaN poison/readback, OOB canary sabotage, CUDA-event roofline.
+#include "es_kernels/gemv.h"
+#include "es_kernels/gr_mix.h"
+#include "es_kernels/kv_attn.h"
+#include "es_kernels/moe.h"
+#include "es_kernels/ops.h"
 #include "exl3_ref.cuh"
 #include "test_common.cuh"
 #include <algorithm>

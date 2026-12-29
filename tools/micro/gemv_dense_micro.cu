@@ -10,7 +10,7 @@
 //       tools/micro/gemv_dense_micro.cu bin/libes_kernels.so \
 //       -o /tmp/gemv_dense_micro -Wl,-rpath,$PWD/bin
 // Exit 0 = all cases match fp32 CPU reference and no CUDA error.
-#include "es_kernels.h"
+#include "es_kernels/gemv.h"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math.h>

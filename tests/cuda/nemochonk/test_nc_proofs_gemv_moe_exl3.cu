@@ -27,6 +27,7 @@
 // Roofline formula (device-probed memory bandwidth roof):
 //   min_bytes = trellis_r (24 or 28 words/tile * 4) + (x + suh + svh + y) * 2.
 
+#include "es_kernels/nemochonk.h"
 #include "nc_proof_common.cuh"
 
 namespace {
@@ -281,7 +282,7 @@ static void test_multistream_gemv_mul24_isolation() {
         for (int s = 0; s < kStreams; ++s) {
             ES_CHECK(es_nc_gemv_exl3_mul24_decode_f16(
                 gx[s]->cptr(), gt[s]->cptr(), nullptr, nullptr, gy_par[s]->ptr(),
-                k_dim, n_dim, 3, streams[s]));
+                k_dim, n_dim, 3, reinterpret_cast<es_stream_t>(streams[s])));
         }
         for (int s = 0; s < kStreams; ++s) CUDA_CHECK(cudaStreamSynchronize(streams[s]));
         for (int s = 0; s < kStreams; ++s) {

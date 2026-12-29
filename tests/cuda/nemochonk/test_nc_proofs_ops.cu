@@ -30,6 +30,7 @@
 //   wide_res (rows=16, R=3, dim=3072): state R/W + u/out/norm_w bytes.
 //   gemv_int8_w32 (rows in {1,64}, k=3072, n=1024): weight_i8 + scales_f16 + x + y.
 
+#include "es_kernels/nemochonk.h"
 #include "nc_proof_common.cuh"
 
 namespace {
@@ -189,7 +190,7 @@ static void test_router_and_clamped_sq_relu() {
             for (int s = 0; s < kStreams; ++s) {
                 ES_CHECK(es_nc_router_norm_sigmoid_topk_f32(
                     gx[s]->cptr(), gg[s]->cptr(), nullptr, gi_par[s]->ptr(), gw_par[s]->ptr(),
-                    rows, hidden, experts, topk, 1.0f, streams[s]));
+                    rows, hidden, experts, topk, 1.0f, reinterpret_cast<es_stream_t>(streams[s])));
             }
             for (int s = 0; s < kStreams; ++s) CUDA_CHECK(cudaStreamSynchronize(streams[s]));
             for (int s = 0; s < kStreams; ++s) {
@@ -526,7 +527,7 @@ static void test_wide_res_ops() {
             CUDA_CHECK(cudaMemcpyAsync(g_st.ptr(), gr_init.data(), gr_n * sizeof(half),
                                        cudaMemcpyHostToDevice, nb_stream));
             ES_CHECK(es_nc_wide_res_write_f16(
-                g_st.ptr(), g_u.cptr(), g_wl.cptr(), g_rl.cptr(), 0.5f, gr_rows, gr_R, gr_H, nb_stream));
+                g_st.ptr(), g_u.cptr(), g_wl.cptr(), g_rl.cptr(), 0.5f, gr_rows, gr_R, gr_H, reinterpret_cast<es_stream_t>(nb_stream)));
             CUDA_CHECK(cudaStreamSynchronize(nb_stream));
             auto eager = g_st.download();
             bool gr_cok = g_st.verify_canaries("wr_write_graph_eager");
@@ -535,7 +536,7 @@ static void test_wide_res_ops() {
             cudaGraphExec_t ex = nullptr;
             CUDA_CHECK(cudaStreamBeginCapture(nb_stream, cudaStreamCaptureModeGlobal));
             ES_CHECK(es_nc_wide_res_write_f16(
-                g_st.ptr(), g_u.cptr(), g_wl.cptr(), g_rl.cptr(), 0.5f, gr_rows, gr_R, gr_H, nb_stream));
+                g_st.ptr(), g_u.cptr(), g_wl.cptr(), g_rl.cptr(), 0.5f, gr_rows, gr_R, gr_H, reinterpret_cast<es_stream_t>(nb_stream)));
             CUDA_CHECK(cudaStreamEndCapture(nb_stream, &gr));
             CUDA_CHECK(cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0));
 
@@ -964,7 +965,7 @@ static void test_wide_res_write_read_shortcut_rmsnorm() {
         ES_CHECK(es_nc_wide_res_write_read_shortcut_rmsnorm_f16(
             gst.ptr(), gu.cptr(), gwl.cptr(), grl.cptr(), max_forget,
             gscl.cptr(), gnw.cptr(), gsc.ptr(), gnrl.cptr(), gnw.cptr(), gn.ptr(),
-            rows, R, H, eps, nb));
+            rows, R, H, eps, reinterpret_cast<es_stream_t>(nb)));
         CUDA_CHECK(cudaStreamEndCapture(nb, &gr));
         CUDA_CHECK(cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0));
         int32_t drift = 0;
@@ -1037,17 +1038,17 @@ void test_nc_ops_pdl_chain_graph3x() {
     cudaStream_t nb = nullptr;
     CUDA_CHECK(cudaStreamCreateWithFlags(&nb, cudaStreamNonBlocking));
     auto launch_chain = [&](cudaStream_t s) {
-        ES_CHECK(es_nc_wide_res_init_f16(gemb.cptr(), gst.ptr(), rows, R, H, s));
+        ES_CHECK(es_nc_wide_res_init_f16(gemb.cptr(), gst.ptr(), rows, R, H, reinterpret_cast<es_stream_t>(s)));
         ES_CHECK(es_nc_wide_res_write_read_rmsnorm_f16(
             gst.ptr(), gu.cptr(), gwl.cptr(), grl.cptr(), max_forget,
-            gnrl.cptr(), gnw.cptr(), gnorm.ptr(), rows, R, H, eps, s));
+            gnrl.cptr(), gnw.cptr(), gnorm.ptr(), rows, R, H, eps, reinterpret_cast<es_stream_t>(s)));
         ES_CHECK(es_nc_router_norm_sigmoid_topk_f32(
             gnorm.cptr(), ggate.cptr(), gbias.cptr(), gids.ptr(), gweights.ptr(),
-            rows, H, E, top_k, routed_scale, s));
+            rows, H, E, top_k, routed_scale, reinterpret_cast<es_stream_t>(s)));
         ES_CHECK(es_nc_layernorm_bias_f16(
-            gnorm.cptr(), gln_w.cptr(), gln_b.cptr(), gln_out.ptr(), rows, H, eps, s));
+            gnorm.cptr(), gln_w.cptr(), gln_b.cptr(), gln_out.ptr(), rows, H, eps, reinterpret_cast<es_stream_t>(s)));
         ES_CHECK(es_nc_clamped_squared_relu_f16(
-            gln_out.cptr(), gact.ptr(), static_cast<int64_t>(n_rh), clamp_scale, s));
+            gln_out.cptr(), gact.ptr(), static_cast<int64_t>(n_rh), clamp_scale, reinterpret_cast<es_stream_t>(s)));
     };
 
     launch_chain(nb);
@@ -1061,14 +1062,14 @@ void test_nc_ops_pdl_chain_graph3x() {
     hemb_sab[0] = f32_to_h(__half2float(hemb[0]) + 3.0f);
     GuardedBuf<half> gemb_sab(n_rh);
     gemb_sab.upload(hemb_sab);
-    ES_CHECK(es_nc_wide_res_init_f16(gemb_sab.cptr(), gst.ptr(), rows, R, H, nb));
+    ES_CHECK(es_nc_wide_res_init_f16(gemb_sab.cptr(), gst.ptr(), rows, R, H, reinterpret_cast<es_stream_t>(nb)));
     ES_CHECK(es_nc_wide_res_write_read_rmsnorm_f16(
         gst.ptr(), gu.cptr(), gwl.cptr(), grl.cptr(), max_forget,
-        gnrl.cptr(), gnw.cptr(), gnorm.ptr(), rows, R, H, eps, nb));
+        gnrl.cptr(), gnw.cptr(), gnorm.ptr(), rows, R, H, eps, reinterpret_cast<es_stream_t>(nb)));
     ES_CHECK(es_nc_layernorm_bias_f16(
-        gnorm.cptr(), gln_w.cptr(), gln_b.cptr(), gln_out.ptr(), rows, H, eps, nb));
+        gnorm.cptr(), gln_w.cptr(), gln_b.cptr(), gln_out.ptr(), rows, H, eps, reinterpret_cast<es_stream_t>(nb)));
     ES_CHECK(es_nc_clamped_squared_relu_f16(
-        gln_out.cptr(), gact.ptr(), static_cast<int64_t>(n_rh), clamp_scale, nb));
+        gln_out.cptr(), gact.ptr(), static_cast<int64_t>(n_rh), clamp_scale, reinterpret_cast<es_stream_t>(nb)));
     CUDA_CHECK(cudaStreamSynchronize(nb));
     Err e_sab = compare_f16_bits(gact.download(), eager_act);
 

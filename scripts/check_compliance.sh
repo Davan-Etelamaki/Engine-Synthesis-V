@@ -9,12 +9,12 @@ trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]}:${LINENO}: command failed (rc=${rc})
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-source "${SCRIPT_DIR}/lib/process_bench.sh"
-source "${SCRIPT_DIR}/lib/cpu_budget.sh"
-source "${SCRIPT_DIR}/lib/compliance_scorecard_scan.sh"
-if [[ -f "${SCRIPT_DIR}/lib/gate_cache.sh" ]]; then
-    # shellcheck source=lib/gate_cache.sh
-    source "${SCRIPT_DIR}/lib/gate_cache.sh"
+source "${SCRIPT_DIR}/lib/verify_cov/process_bench.sh"
+source "${SCRIPT_DIR}/lib/verify_cov/cpu_budget.sh"
+source "${SCRIPT_DIR}/lib/gate_helpers/compliance_scorecard_scan.sh"
+if [[ -f "${SCRIPT_DIR}/lib/gate_helpers/gate_cache.sh" ]]; then
+    # shellcheck source=lib/gate_helpers/gate_cache.sh
+    source "${SCRIPT_DIR}/lib/gate_helpers/gate_cache.sh"
 fi
 
 REPO_ROOT="${DEFAULT_REPO_ROOT}"
@@ -173,8 +173,8 @@ run_zero_compiler_warnings_gate() {
     fi
     if (( zw_max_jobs > cpu_cap )); then zw_max_jobs="${cpu_cap}"; fi
     if (( zw_max_jobs < 1 )); then zw_max_jobs=1; fi
-    local zw_h_src="" zw_h_tools="" zw_h_c=""
-    local zw_hit_cpu=0 zw_hit_cuda=0 zw_hit_tools=0 zw_hit_c=0
+    local zw_h_src="" zw_h_c=""
+    local zw_hit_cpu=0 zw_hit_cuda=0 zw_hit_c=0
     local zw_cached_n=0
     if [[ "${SELF_TEST:-0}" -eq 0 ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
         zw_fn_dig="$(declare -f run_zero_compiler_warnings_gate | sha256sum | awk '{print $1}')" || zw_fn_dig=""
@@ -192,7 +192,6 @@ run_zero_compiler_warnings_gate() {
                     [[ -f v.mod ]] && printf 'v.mod\0'
                     [[ -d kernels/include ]] && find kernels/include -type f -name '*.h' -print0
                     [[ -d kernels/cpu ]] && find kernels/cpu -maxdepth 1 -type f -name '*.h' -print0
-                    [[ -d kernels/cuda ]] && find kernels/cuda -type f \( -name '*.h' -o -name '*.cuh' \) -print0
                     find src -type f \( \( -name '*.v' ! -name '*_test.v' \) -o -name '*.c' -o -name '*.h' \) -print0
                 ) | gate_cache_hash_nul_stdin "${target_repo}" "zw_src:${zw_fn_dig}:${v_dig}:${v_ver}"
             )" || zw_h_src=""
@@ -202,20 +201,6 @@ run_zero_compiler_warnings_gate() {
             fi
             if [[ -n "${zw_h_src}" ]] && gate_cache_try_hit "${target_repo}" "zw_v_cuda_src" "${zw_h_src}" >/dev/null; then
                 zw_hit_cuda=1
-                zw_cached_n=$((zw_cached_n + 1))
-            fi
-        fi
-        if [[ -d "${target_repo}/tools" ]]; then
-            zw_h_tools="$(
-                (
-                    cd "${target_repo}"
-                    [[ -f v.mod ]] && printf 'v.mod\0'
-                    [[ -d src ]] && find src -type f \( \( -name '*.v' ! -name '*_test.v' \) -o -name '*.c' -o -name '*.h' \) -print0
-                    find tools -type f \( \( -name '*.v' ! -name '*_test.v' \) -o -name '*.c' -o -name '*.h' \) -print0
-                ) | gate_cache_hash_nul_stdin "${target_repo}" "zw_tools:${zw_fn_dig}:${v_dig}:${v_ver}"
-            )" || zw_h_tools=""
-            if [[ -n "${zw_h_tools}" ]] && gate_cache_try_hit "${target_repo}" "zw_tools" "${zw_h_tools}" >/dev/null; then
-                zw_hit_tools=1
                 zw_cached_n=$((zw_cached_n + 1))
             fi
         fi
@@ -241,6 +226,9 @@ run_zero_compiler_warnings_gate() {
     local -a jobs_pids=()
     local -a job_labels=()
     local -a job_groups=()
+    local -a job_cache_keys=()
+    local -a job_cache_hashes=()
+    local _zw_next_ckey="" _zw_next_chash=""
     local idx=0 active_zw=0
 
     _spawn_zw_job() {
@@ -253,6 +241,10 @@ run_zero_compiler_warnings_gate() {
         done
         job_groups+=("${grp}")
         job_labels+=("${lbl}")
+        job_cache_keys+=("${_zw_next_ckey}")
+        job_cache_hashes+=("${_zw_next_chash}")
+        _zw_next_ckey=""
+        _zw_next_chash=""
         local jid="${idx}"
         idx=$((idx + 1))
         (
@@ -266,26 +258,94 @@ run_zero_compiler_warnings_gate() {
 
     if [[ -d "${target_repo}/src" ]]; then
         if [[ "${zw_hit_cpu}" -eq 0 ]]; then
-            _spawn_zw_job "cpu" "v_cpu_check" "${v_bin}" -path "src:@vlib:@vmodules" -check src
+            _spawn_zw_job "cpu" "v_cpu_check" "${v_bin}" -Wimpure-v -path "src:tools:@vlib:@vmodules" -check src
         fi
         if [[ "${zw_hit_cuda}" -eq 0 ]]; then
-            _spawn_zw_job "cuda" "v_cuda_check" "${v_bin}" -d cuda -path "src:@vlib:@vmodules" -check src
+            _spawn_zw_job "cuda" "v_cuda_check" "${v_bin}" -d cuda -Wimpure-v -path "src:tools:@vlib:@vmodules" -check src
         fi
     fi
-    if [[ -d "${target_repo}/tools" && "${zw_hit_tools}" -eq 0 ]]; then
-        local td
+    if [[ -d "${target_repo}/tools" ]]; then
+        local src_mods=""
+        if [[ -d "${target_repo}/src" ]]; then
+            src_mods="$(find "${target_repo}/src" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | LC_ALL=C sort | paste -sd'|' -)"
+        fi
+        local td tkey th imports_src src_salt imp_rc
         for td in "${target_repo}/tools"/*/; do
             [[ -d "${td}" ]] || continue
             local rel_td="tools/$(basename "${td%/}")"
             if compgen -G "${td}*.v" >/dev/null; then
-                _spawn_zw_job "tools" "v_tool:${rel_td}" "${v_bin}" -path "src:@vlib:@vmodules" -check "${rel_td}"
+                tkey="zw_tool_$(printf '%s' "${rel_td}" | tr '/.' '__')"
+                th=""
+                if [[ "${zw_use_cache}" -eq 1 ]]; then
+                    imports_src=0
+                    imp_rc=1
+                    if [[ -n "${src_mods}" ]]; then
+                        set +e
+                        grep -rqE "^[[:space:]]*import[[:space:]]+(${src_mods})(\\.|[[:space:]]|$)" --include='*.v' "${td}" 2>/dev/null
+                        imp_rc=$?
+                        set -e
+                        [[ "${imp_rc}" -eq 0 ]] && imports_src=1
+                    fi
+                    if [[ "${imp_rc}" -lt 2 && ( "${imports_src}" -eq 0 || -n "${zw_h_src}" ) ]]; then
+                        src_salt="none"
+                        [[ "${imports_src}" -eq 1 ]] && src_salt="${zw_h_src}"
+                        th="$(
+                            (
+                                cd "${target_repo}"
+                                [[ -f v.mod ]] && printf 'v.mod\0'
+                                find "${rel_td}" -type f \( \( -name '*.v' ! -name '*_test.v' \) -o -name '*.c' -o -name '*.h' \) -print0
+                            ) | gate_cache_hash_nul_stdin "${target_repo}" "zw_tool:${zw_fn_dig}:${v_dig}:${v_ver}:src=${src_salt}"
+                        )" || th=""
+                    fi
+                    if [[ -n "${th}" ]] && gate_cache_try_hit "${target_repo}" "${tkey}" "${th}" >/dev/null; then
+                        zw_cached_n=$((zw_cached_n + 1))
+                        continue
+                    fi
+                fi
+                _zw_next_ckey="${tkey}"
+                _zw_next_chash="${th}"
+                if [[ "${rel_td}" == "tools/es_cli" ]]; then
+                    _spawn_zw_job "tools" "v_tool:${rel_td}" "${v_bin}" -shared -path "src:${rel_td}:@vlib:@vmodules" -check "${rel_td}"
+                else
+                    _spawn_zw_job "tools" "v_tool:${rel_td}" "${v_bin}" -path "src:${rel_td}:@vlib:@vmodules" -check "${rel_td}"
+                fi
             fi
         done
         local tf
         for tf in "${target_repo}/tools"/*.v; do
             [[ -f "${tf}" ]] || continue
             local rel_tf="tools/$(basename "${tf}")"
-            _spawn_zw_job "tools" "v_tool:${rel_tf}" "${v_bin}" -path "src:@vlib:@vmodules" -check "${rel_tf}"
+            tkey="zw_tool_$(printf '%s' "${rel_tf}" | tr '/.' '__')"
+            th=""
+            if [[ "${zw_use_cache}" -eq 1 ]]; then
+                imports_src=0
+                imp_rc=1
+                if [[ -n "${src_mods}" ]]; then
+                    set +e
+                    grep -qE "^[[:space:]]*import[[:space:]]+(${src_mods})(\\.|[[:space:]]|$)" "${tf}" 2>/dev/null
+                    imp_rc=$?
+                    set -e
+                    [[ "${imp_rc}" -eq 0 ]] && imports_src=1
+                fi
+                if [[ "${imp_rc}" -lt 2 && ( "${imports_src}" -eq 0 || -n "${zw_h_src}" ) ]]; then
+                    src_salt="none"
+                    [[ "${imports_src}" -eq 1 ]] && src_salt="${zw_h_src}"
+                    th="$(
+                        (
+                            cd "${target_repo}"
+                            [[ -f v.mod ]] && printf 'v.mod\0'
+                            printf '%s\0' "${rel_tf}"
+                        ) | gate_cache_hash_nul_stdin "${target_repo}" "zw_tool:${zw_fn_dig}:${v_dig}:${v_ver}:src=${src_salt}"
+                    )" || th=""
+                fi
+                if [[ -n "${th}" ]] && gate_cache_try_hit "${target_repo}" "${tkey}" "${th}" >/dev/null; then
+                    zw_cached_n=$((zw_cached_n + 1))
+                    continue
+                fi
+            fi
+            _zw_next_ckey="${tkey}"
+            _zw_next_chash="${th}"
+            _spawn_zw_job "tools" "v_tool:${rel_tf}" "${v_bin}" -path "src:tools:@vlib:@vmodules" -check "${rel_tf}"
         done
     fi
     if [[ -f "${target_repo}/Makefile" ]] && grep -qE '^check-c:' "${target_repo}/Makefile" && [[ "${zw_hit_c}" -eq 0 ]]; then
@@ -305,15 +365,16 @@ run_zero_compiler_warnings_gate() {
     wait "${jobs_pids[@]}"
     set -e
 
-    local fails=0 i=0 jrc=0 jout=""
-    local cpu_fail=0 cuda_fail=0 tools_fail=0 c_fail=0
-    local cpu_ran=0 cuda_ran=0 tools_ran=0 c_ran=0
+    local fails=0 i=0 jrc=0 jout="" j_ok=0
+    local cpu_fail=0 cuda_fail=0 c_fail=0
+    local cpu_ran=0 cuda_ran=0 c_ran=0
+    local -a job_passed=()
     local warn_re='(^|[^A-Za-z0-9_])(warning|notice):'
     for ((i = 0; i < idx; i++)); do
+        j_ok=1
         case "${job_groups[${i}]}" in
             cpu) cpu_ran=1 ;;
             cuda) cuda_ran=1 ;;
-            tools) tools_ran=1 ;;
             c) c_ran=1 ;;
         esac
         jrc="$(cat "${warn_tmp}/${i}.rc" 2>/dev/null || echo 1)"
@@ -323,23 +384,30 @@ run_zero_compiler_warnings_gate() {
             echo "zero_compiler_warnings_gate: FAIL [${job_labels[${i}]}] exit rc=${jrc}" >&2
             printf '%s\n' "${jout}" | tail -n 20 >&2
             fails=$((fails + 1))
+            j_ok=0
             case "${job_groups[${i}]}" in
-                cpu) cpu_fail=1 ;; cuda) cuda_fail=1 ;; tools) tools_fail=1 ;; c) c_fail=1 ;;
+                cpu) cpu_fail=1 ;; cuda) cuda_fail=1 ;; c) c_fail=1 ;;
             esac
         elif [[ -n "${jout}" ]] && printf '%s\n' "${jout}" | grep -Eiq "${warn_re}"; then
             echo "zero_compiler_warnings_gate: FAIL [${job_labels[${i}]}] warning/notice emitted" >&2
             printf '%s\n' "${jout}" | grep -Ei "${warn_re}" | head -n 20 >&2
             fails=$((fails + 1))
+            j_ok=0
             case "${job_groups[${i}]}" in
-                cpu) cpu_fail=1 ;; cuda) cuda_fail=1 ;; tools) tools_fail=1 ;; c) c_fail=1 ;;
+                cpu) cpu_fail=1 ;; cuda) cuda_fail=1 ;; c) c_fail=1 ;;
             esac
         fi
+        job_passed+=("${j_ok}")
     done
     if [[ "${zw_use_cache}" -eq 1 ]]; then
         printf 'OK\n' > "${warn_tmp}/zw_ok.out"
         [[ "${cpu_ran}" -eq 1 && "${cpu_fail}" -eq 0 && -n "${zw_h_src}" ]] && gate_cache_store "${target_repo}" "zw_v_cpu_src" "${zw_h_src}" "${warn_tmp}/zw_ok.out"
         [[ "${cuda_ran}" -eq 1 && "${cuda_fail}" -eq 0 && -n "${zw_h_src}" ]] && gate_cache_store "${target_repo}" "zw_v_cuda_src" "${zw_h_src}" "${warn_tmp}/zw_ok.out"
-        [[ "${tools_ran}" -eq 1 && "${tools_fail}" -eq 0 && -n "${zw_h_tools}" ]] && gate_cache_store "${target_repo}" "zw_tools" "${zw_h_tools}" "${warn_tmp}/zw_ok.out"
+        for ((i = 0; i < idx; i++)); do
+            if [[ "${job_passed[${i}]}" -eq 1 && -n "${job_cache_keys[${i}]}" && -n "${job_cache_hashes[${i}]}" ]]; then
+                gate_cache_store "${target_repo}" "${job_cache_keys[${i}]}" "${job_cache_hashes[${i}]}" "${warn_tmp}/zw_ok.out"
+            fi
+        done
         [[ "${c_ran}" -eq 1 && "${c_fail}" -eq 0 && -n "${zw_h_c}" ]] && gate_cache_store "${target_repo}" "zw_check_c" "${zw_h_c}" "${warn_tmp}/zw_ok.out"
     fi
     rm -rf "${warn_tmp}"
@@ -463,7 +531,7 @@ run_scorecard() {
     _wait_pids+=("${pid_scan}")
     _sc_pid_w["${pid_scan}"]=1
     active_sc_jobs=$((active_sc_jobs + 1))
-    local pid_zw=""
+    local pid_zw="" pid_impure=""
     if [[ "${allow_sibling_skip}" -eq 0 ]]; then
         local _zw_w=1
         if (( max_total_jobs >= 4 )); then
@@ -487,35 +555,59 @@ run_scorecard() {
         _wait_pids+=("${pid_zw}")
         _sc_pid_w["${pid_zw}"]="${_zw_w}"
         active_sc_jobs=$((active_sc_jobs + _zw_w))
+        _throttle_sc 1
+        (
+            local _imp_rc=0 _imp_t0
+            _imp_t0="$(_pb_now_ms)"
+            if run_impure_ffi_gate "${target_repo}"; then
+                _imp_rc=0
+            else
+                _imp_rc=$?
+            fi
+            printf '%d\n' "$(( $(_pb_now_ms) - _imp_t0 ))" > "${work_dir}/impure.ms"
+            printf '%d\n' "${_imp_rc}" > "${work_dir}/impure.rc"
+        ) > "${work_dir}/impure.out" 2> "${work_dir}/impure.err" &
+        pid_impure=$!
+        _wait_pids+=("${pid_impure}")
+        _sc_pid_w["${pid_impure}"]=1
+        active_sc_jobs=$((active_sc_jobs + 1))
     fi
     # Run the 17 non-receipt-consuming gates first; run the 3 receipt-consuming gates last
     # so concurrent cpu_src has maximal time to publish rbg_pkg_* + rbg_knob_shared_*.
     local sib_specs=(
-        "sib13:mutation_gate:scripts/gates/mutation_gate.sh"
-        "sib10:escape_rca_gate:scripts/gates/escape_rca_gates.sh"
-        "sib12:anti_facade_gate:scripts/gates/anti_facade_gate.sh"
-        "sib11:test_integrity_gate:scripts/gates/test_integrity_gate.sh"
-        "sib2:symbol_coverage_gate:scripts/check_symbol_coverage.sh"
+        "sib13:mutation_gate:scripts/gates/release_integrity/mutation_gate.sh"
+        "sib10:escape_rca_gate:scripts/gates/release_integrity/escape_rca_gates.sh"
+        "sib12:anti_facade_gate:scripts/gates/safety/anti_facade_gate.sh"
+        "sib11:test_integrity_gate:scripts/gates/parity_runtime/test_integrity_gate.sh"
         "sib3:no_monoliths_gate:scripts/check_no_monoliths.sh"
         "sib4:public_hygiene_gate:scripts/check_public_hygiene.sh"
-        "sib5:diffusion_parity_gate:scripts/gates/diffusion_parity_gates.sh"
-        "sib6:lifetime_handles_gate:scripts/gates/check_lifetime_and_handles.sh"
-        "sib7:security_tool_gate:scripts/gates/security_and_tool_gates.sh"
-        "sib8:agentic_safety_gate:scripts/gates/agentic_safety_gates.sh"
-        "sib14:fitq_exlr8_format_gate:scripts/gates/fitq_exlr8_format_gate.sh"
-        "sib17:admin_ui_runtime_gate:scripts/gates/admin_ui_runtime_gate.sh"
-        "sib18:static_tools_gate:scripts/gates/static_tools_gate.sh"
-        "sib19:make_autodep_gate:scripts/gates/make_autodep_gate.sh"
-        "sib20:kernel_include_boundary_gate:scripts/gates/kernel_include_boundary_gate.sh"
-        "sib21:test_manifest_partition_gate:scripts/gates/test_manifest_partition_gate.sh"
-        "sib15:runtime_behavioral_gate:scripts/gates/runtime_behavioral_gate.sh"
+        "sib5:diffusion_parity_gate:scripts/gates/parity_runtime/diffusion_parity_gates.sh"
+        "sib6:lifetime_handles_gate:scripts/gates/cuda/check_lifetime_and_handles.sh"
+        "sib7:security_tool_gate:scripts/gates/safety/security_and_tool_gates.sh"
+        "sib8:agentic_safety_gate:scripts/gates/safety/agentic_safety_gates.sh"
+        "sib14:fitq_exlr8_format_gate:scripts/gates/parity_runtime/fitq_exlr8_format_gate.sh"
+        "sib17:admin_ui_runtime_gate:scripts/gates/parity_runtime/admin_ui_runtime_gate.sh"
+        "sib18:static_tools_gate:scripts/gates/cuda/static_tools_gate.sh"
+        "sib19:make_autodep_gate:scripts/gates/cuda/make_autodep_gate.sh"
+        "sib20:kernel_include_boundary_gate:scripts/gates/cuda/kernel_include_boundary_gate.sh"
+        "sib21:test_manifest_partition_gate:scripts/gates/release_integrity/test_manifest_partition_gate.sh"
+        "sib15:runtime_behavioral_gate:scripts/gates/parity_runtime/runtime_behavioral_gate.sh"
+        "sib2:symbol_coverage_gate:scripts/check_symbol_coverage.sh"
         "sib1:zero_unwired_gate:scripts/check_zero_unwired.sh"
-        "sib16:solution_graph_gate:scripts/gates/solution_graph_gate.sh"
+        "sib16:solution_graph_gate:scripts/gates/release_integrity/solution_graph_gate.sh"
     )
-    local sib_pids=() sib_keys=() sib_labels=() spec key label rel extra_arg _sib_w=1
+    local sib_pids=() sib_keys=() sib_labels=() spec key label rel extra_arg _sib_w=1 _sib15_pid=""
     for spec in "${sib_specs[@]}"; do
         extra_arg=""
         IFS=':' read -r key label rel extra_arg <<< "${spec}"
+        # Wait for runtime_behavioral_gate (sib15) before symbol_coverage_gate (sib2)
+        # so sib2's internal receipt check reuses the warm cache without lock contention.
+        if [[ "${key}" == "sib2" && -n "${_sib15_pid}" ]]; then
+            set +e
+            wait "${_sib15_pid}"
+            set -e
+            _reap_sc
+        fi
         sib_keys+=("${key}")
         sib_labels+=("${label}")
         _sib_w=1
@@ -537,6 +629,7 @@ run_scorecard() {
             printf '%d\n' "${_rc}" > "${work_dir}/${key}.rc"
         ) > "${work_dir}/${key}.out" 2> "${work_dir}/${key}.err" &
         local _spid=$!
+        [[ "${key}" == "sib15" ]] && _sib15_pid="${_spid}"
         sib_pids+=("${_spid}")
         _wait_pids+=("${_spid}")
         _sc_pid_w["${_spid}"]="${_sib_w}"
@@ -571,7 +664,7 @@ run_scorecard() {
     (
         local _rc=0 _t0
         _t0="$(_pb_now_ms)"
-        if run_sibling_gate "${target_repo}" "process_efficiency_gate" "scripts/gates/process_efficiency_gate.sh" "${allow_sibling_skip}" "${_peg_args[@]}"; then
+        if run_sibling_gate "${target_repo}" "process_efficiency_gate" "scripts/gates/release_integrity/process_efficiency_gate.sh" "${allow_sibling_skip}" "${_peg_args[@]}"; then
             _rc=0
         else
             _rc=$?
@@ -632,13 +725,20 @@ run_scorecard() {
         [[ -s "${work_dir}/${j}.out" ]] && cat "${work_dir}/${j}.out"
         [[ -s "${work_dir}/${j}.err" ]] && cat "${work_dir}/${j}.err" >&2
     done
-    local zw_rc=0
+    local zw_rc=0 impure_rc=0
     if [[ -n "${pid_zw}" ]]; then
         [[ -s "${work_dir}/zw.out" ]] && cat "${work_dir}/zw.out"
         [[ -s "${work_dir}/zw.err" ]] && cat "${work_dir}/zw.err" >&2
         zw_rc="$(cat "${work_dir}/zw.rc" 2>/dev/null || echo 1)"
         _ms="$(cat "${work_dir}/zw.ms" 2>/dev/null || echo 0)"
         pb_record_stage_ms "zero_compiler_warnings_gate" "${_ms}" "$([[ "${zw_rc}" -eq 0 ]] && echo ok || echo fail)"
+    fi
+    if [[ -n "${pid_impure}" ]]; then
+        [[ -s "${work_dir}/impure.out" ]] && cat "${work_dir}/impure.out"
+        [[ -s "${work_dir}/impure.err" ]] && cat "${work_dir}/impure.err" >&2
+        impure_rc="$(cat "${work_dir}/impure.rc" 2>/dev/null || echo 1)"
+        _ms="$(cat "${work_dir}/impure.ms" 2>/dev/null || echo 0)"
+        pb_record_stage_ms "impure_ffi_gate" "${_ms}" "$([[ "${impure_rc}" -eq 0 ]] && echo ok || echo fail)"
     fi
     local gate_rc=1 scan_rc=1 sibling_rc=0 _src=1 _ms=0 first_fail="" idx=0
     [[ -f "${work_dir}/gate.rc" ]] && gate_rc="$(<"${work_dir}/gate.rc")"
@@ -668,6 +768,7 @@ run_scorecard() {
     pb_record_stage_ms "scorecard_scan" "${_ms}" "$([[ "${scan_rc}" -eq 0 ]] && echo ok || echo fail)"
     [[ "${scan_rc}" -ne 0 && -z "${first_fail}" ]] && first_fail="scorecard_scan"
     [[ "${zw_rc}" -ne 0 && -z "${first_fail}" ]] && first_fail="zero_compiler_warnings_gate"
+    [[ "${impure_rc}" -ne 0 && -z "${first_fail}" ]] && first_fail="impure_ffi_gate"
     if [[ "${vcov_rc}" -ne 0 ]]; then
         [[ -z "${first_fail}" ]] && first_fail="v_line_coverage"
         echo "FAIL [v_line_coverage] ${vcov_detail}" >&2
@@ -680,14 +781,14 @@ run_scorecard() {
         echo "VERDICT: RED (scorecard crash scan_rc=${scan_rc})" >&2
         return 1
     fi
-    if [[ "${gate_rc}" -ne 0 || "${sibling_rc}" -ne 0 || "${scan_rc}" -ne 0 || "${vcov_rc}" -ne 0 || "${zw_rc}" -ne 0 ]]; then
+    if [[ "${gate_rc}" -ne 0 || "${sibling_rc}" -ne 0 || "${scan_rc}" -ne 0 || "${vcov_rc}" -ne 0 || "${zw_rc}" -ne 0 || "${impure_rc}" -ne 0 ]]; then
         if [[ "${strict_mode}" -eq 1 ]]; then
             pb_finish "RED"
-            echo "VERDICT: RED (gate_rc=${gate_rc}, sibling_rc=${sibling_rc}, strict_rc=${scan_rc}, v_line_coverage_rc=${vcov_rc}, zero_warn_rc=${zw_rc})" >&2
+            echo "VERDICT: RED (gate_rc=${gate_rc}, sibling_rc=${sibling_rc}, strict_rc=${scan_rc}, v_line_coverage_rc=${vcov_rc}, zero_warn_rc=${zw_rc}, impure_ffi_rc=${impure_rc})" >&2
             return 1
         fi
         pb_finish "WARN"
-        echo "VERDICT: WARN (warn-only; gate_rc=${gate_rc}, sibling_rc=${sibling_rc}, strict_rc=${scan_rc}, v_line_coverage_rc=${vcov_rc}, zero_warn_rc=${zw_rc})"
+        echo "VERDICT: WARN (warn-only; gate_rc=${gate_rc}, sibling_rc=${sibling_rc}, strict_rc=${scan_rc}, v_line_coverage_rc=${vcov_rc}, zero_warn_rc=${zw_rc}, impure_ffi_rc=${impure_rc})"
         return 0
     fi
     pb_finish "GREEN"
@@ -940,13 +1041,13 @@ EOF
     # Sabotage 7: failing diffusion_parity_gate sibling
     local sab_diff="${tmp_dir}/sab_diff"
     cp -r "${clean}" "${sab_diff}"
-    mkdir -p "${sab_diff}/scripts/gates"
-    cat > "${sab_diff}/scripts/gates/diffusion_parity_gates.sh" <<'EOF'
+    mkdir -p "${sab_diff}/scripts/gates/parity_runtime"
+    cat > "${sab_diff}/scripts/gates/parity_runtime/diffusion_parity_gates.sh" <<'EOF'
 #!/usr/bin/env bash
 echo "simulated diffusion parity failure" >&2
 exit 1
 EOF
-    chmod +x "${sab_diff}/scripts/gates/diffusion_parity_gates.sh"
+    chmod +x "${sab_diff}/scripts/gates/parity_runtime/diffusion_parity_gates.sh"
     local sab_diff_out
     set +e
     sab_diff_out="$(bash "${self_bin}" --repo "${sab_diff}" 2>&1)"
@@ -1090,65 +1191,65 @@ EOF
     fi
 
     # Rule 28 gate self-tests (live-model matrix gate + plateau scorecard validator)
-    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/verify_live_models_gate.sh" --self-test >/dev/null 2>&1; then
+    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/parity_runtime/verify_live_models_gate.sh" --self-test >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: verify_live_models_gate.sh --self-test failed" >&2
-        set +e; bash "${DEFAULT_REPO_ROOT}/scripts/gates/verify_live_models_gate.sh" --self-test; set -e
+        set +e; bash "${DEFAULT_REPO_ROOT}/scripts/gates/parity_runtime/verify_live_models_gate.sh" --self-test; set -e
         return 1
     fi
-    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/check_plateau_scorecard.sh" --self-test >/dev/null 2>&1; then
+    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/parity_runtime/check_plateau_scorecard.sh" --self-test >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: check_plateau_scorecard.sh --self-test failed" >&2
-        set +e; bash "${DEFAULT_REPO_ROOT}/scripts/gates/check_plateau_scorecard.sh" --self-test; set -e
+        set +e; bash "${DEFAULT_REPO_ROOT}/scripts/gates/parity_runtime/check_plateau_scorecard.sh" --self-test; set -e
         return 1
     fi
-    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/check_lifetime_and_handles.sh" --self-test >/dev/null 2>&1; then
+    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/cuda/check_lifetime_and_handles.sh" --self-test >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: check_lifetime_and_handles.sh --self-test failed" >&2
-        set +e; bash "${DEFAULT_REPO_ROOT}/scripts/gates/check_lifetime_and_handles.sh" --self-test; set -e
+        set +e; bash "${DEFAULT_REPO_ROOT}/scripts/gates/cuda/check_lifetime_and_handles.sh" --self-test; set -e
         return 1
     fi
 
-    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/security_and_tool_gates.sh" --self-test >/dev/null 2>&1; then
+    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/safety/security_and_tool_gates.sh" --self-test >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: security_and_tool_gates.sh --self-test failed" >&2
         return 1
     fi
-    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/agentic_safety_gates.sh" --self-test >/dev/null 2>&1; then
+    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/safety/agentic_safety_gates.sh" --self-test >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: agentic_safety_gates.sh --self-test failed" >&2
         return 1
     fi
-    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/escape_rca_gates.sh" --self-test >/dev/null 2>&1; then
+    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/release_integrity/escape_rca_gates.sh" --self-test >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: escape_rca_gates.sh --self-test failed" >&2; return 1
     fi
-    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/review_receipt_gate.sh" --self-test >/dev/null 2>&1; then
+    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/release_integrity/review_receipt_gate.sh" --self-test >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: review_receipt_gate.sh --self-test failed" >&2; return 1
     fi
-    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/test_integrity_gate.sh" --self-test >/dev/null 2>&1; then
+    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/parity_runtime/test_integrity_gate.sh" --self-test >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: test_integrity_gate.sh --self-test failed" >&2; return 1
     fi
-    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/anti_facade_gate.sh" --self-test >/dev/null 2>&1; then
+    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/safety/anti_facade_gate.sh" --self-test >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: anti_facade_gate.sh --self-test failed" >&2
         return 1
     fi
-    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/mutation_gate.sh" --self-test >/dev/null 2>&1; then
+    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/release_integrity/mutation_gate.sh" --self-test >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: mutation_gate.sh --self-test failed" >&2
         return 1
     fi
-    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/fitq_exlr8_format_gate.sh" --self-test >/dev/null 2>&1; then
+    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/parity_runtime/fitq_exlr8_format_gate.sh" --self-test >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: fitq_exlr8_format_gate.sh --self-test failed" >&2
-        set +e; bash "${DEFAULT_REPO_ROOT}/scripts/gates/fitq_exlr8_format_gate.sh" --self-test; set -e
+        set +e; bash "${DEFAULT_REPO_ROOT}/scripts/gates/parity_runtime/fitq_exlr8_format_gate.sh" --self-test; set -e
         return 1
     fi
-    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/runtime_behavioral_gate.sh" --self-test >/dev/null 2>&1; then
+    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/parity_runtime/runtime_behavioral_gate.sh" --self-test >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: runtime_behavioral_gate.sh --self-test failed" >&2
-        set +e; bash "${DEFAULT_REPO_ROOT}/scripts/gates/runtime_behavioral_gate.sh" --self-test; set -e
+        set +e; bash "${DEFAULT_REPO_ROOT}/scripts/gates/parity_runtime/runtime_behavioral_gate.sh" --self-test; set -e
         return 1
     fi
-    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/solution_graph_gate.sh" --self-test >/dev/null 2>&1; then
+    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/release_integrity/solution_graph_gate.sh" --self-test >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: solution_graph_gate.sh --self-test failed" >&2
-        set +e; bash "${DEFAULT_REPO_ROOT}/scripts/gates/solution_graph_gate.sh" --self-test; set -e
+        set +e; bash "${DEFAULT_REPO_ROOT}/scripts/gates/release_integrity/solution_graph_gate.sh" --self-test; set -e
         return 1
     fi
-    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/admin_ui_runtime_gate.sh" --self-test >/dev/null 2>&1; then
+    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/parity_runtime/admin_ui_runtime_gate.sh" --self-test >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: admin_ui_runtime_gate.sh --self-test failed" >&2
-        set +e; bash "${DEFAULT_REPO_ROOT}/scripts/gates/admin_ui_runtime_gate.sh" --self-test; set -e
+        set +e; bash "${DEFAULT_REPO_ROOT}/scripts/gates/parity_runtime/admin_ui_runtime_gate.sh" --self-test; set -e
         return 1
     fi
     # C4 sabotage: comment-only 5-pillar markers must fail RED
@@ -1158,36 +1259,7 @@ EOF
         echo "SELF-TEST FAIL: comment-only 5-pillar sabotage did not fire RED" >&2; return 1
     fi
     # Sabotage 11 (zero_compiler_warnings_gate): clean passes; warning:/notice: fail closed
-    local zw_fix="${tmp_dir}/zw_fix"
-    mkdir -p "${zw_fix}/src" "${zw_fix}/bin"
-    printf 'module main\n' > "${zw_fix}/src/ok.v"
-    cat > "${zw_fix}/bin/mock_v_ok" <<'EOF'
-#!/usr/bin/env bash
-exit 0
-EOF
-    cat > "${zw_fix}/bin/mock_v_warn" <<'EOF'
-#!/usr/bin/env bash
-echo "src/ok.v:1:1: warning: unused variable 'x'" >&2
-exit 0
-EOF
-    cat > "${zw_fix}/bin/mock_v_notice" <<'EOF'
-#!/usr/bin/env bash
-echo "src/ok.v:1:1: notice: deprecated syntax" >&2
-exit 0
-EOF
-    chmod +x "${zw_fix}/bin/mock_v_ok" "${zw_fix}/bin/mock_v_warn" "${zw_fix}/bin/mock_v_notice"
-    if ! V="${zw_fix}/bin/mock_v_ok" run_zero_compiler_warnings_gate "${zw_fix}" >/dev/null 2>&1; then
-        echo "SELF-TEST FAIL: zero_compiler_warnings_gate positive control failed" >&2
-        return 1
-    fi
-    if V="${zw_fix}/bin/mock_v_warn" run_zero_compiler_warnings_gate "${zw_fix}" >/dev/null 2>&1; then
-        echo "SELF-TEST FAIL: zero_compiler_warnings_gate did not fail RED on warning:" >&2
-        return 1
-    fi
-    if V="${zw_fix}/bin/mock_v_notice" run_zero_compiler_warnings_gate "${zw_fix}" >/dev/null 2>&1; then
-        echo "SELF-TEST FAIL: zero_compiler_warnings_gate did not fail RED on notice:" >&2
-        return 1
-    fi
+    run_zero_compiler_warnings_selftest "${tmp_dir}" || return 1
 
     # Sabotage 12 (FR-1): env var MUST NOT suppress check_line_coverage.sh under --strict
     local sab_vcov="${tmp_dir}/sab_vcov"
@@ -1209,6 +1281,9 @@ EOF
         printf '%s\n' "${sab_vcov_out}" >&2
         return 1
     fi
+
+    # Sabotage 13 (HAL-ABI-01 / LAY-LEAF-01): impure_ffi_gate allows .c.v in src/cuda & src/sys, rejects C./asm in plain src/*.v
+    run_impure_ffi_selftest "${tmp_dir}" || return 1
 
     echo "=== check_compliance.sh --self-test ==="
     echo "  [PASS] Positive control (clean fixture default strict + --strict alias): GREEN, all 14 scorecard keys present"

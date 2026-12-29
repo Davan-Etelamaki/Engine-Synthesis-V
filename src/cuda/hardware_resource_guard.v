@@ -1,652 +1,54 @@
 module cuda
 
+import contracts
 import os
-import runtime
 import strconv
 import sync
+import sys
+import time
 
-#include <sys/statvfs.h>
+// Expand/Contract forwarding shim: Linux OS PSI/cgroup/meminfo/statvfs/GC and
+// host RAM reservation accounting live in L1 `src/sys/hardware_resource_guard.v`.
+// Retained here until unowned callers migrate to `sys` directly (see
+// src/cuda/ffi.v, src/cuda/ffi_kernels.v, src/cuda/hardware_resource_guard_test.v,
+// src/server/*, src/loader/*, src/kv/*, src/scheduler/*, src/main_bootstrap.v,
+// src/substrate/substrate.v, and src/multimodal/vision_cache.v).
+//
+// GpuHealthProbe (migrated from legacy src/substrate/gpu_health.v, DEBT-EDGE-011)
+// lives here so src/cuda/ stays at 22 production files and implements the pure-L0
+// contracts.GpuHealthProbePort interface without any substrate -> cuda edge.
 
-struct C.statvfs {
-mut:
-	f_bsize  u64
-	f_frsize u64
-	f_blocks u64
-	f_bfree  u64
-	f_bavail u64
-}
+pub type HardwareBottleneckKind = sys.HardwareBottleneckKind
+pub type GpuDeviceMemInfo = sys.GpuDeviceMemInfo
+pub type PsiPressure = sys.PsiPressure
+pub type HardwareResourceSnapshot = sys.HardwareResourceSnapshot
 
-fn C.statvfs(path &char, buf &C.statvfs) int
+pub type GpuHealthStatus = contracts.GpuHealthStatus
+pub type WatchdogAction = contracts.WatchdogAction
+pub type FaultLogEntry = contracts.FaultLogEntry
+pub type GpuHealthSnapshot = contracts.GpuHealthSnapshot
 
-@[c_extern]
-fn C.GC_gcollect_and_unmap()
-
-@[c_extern]
-fn C.GC_set_free_space_divisor(u32)
-
-pub enum HardwareBottleneckKind {
-	none
-	host_ram
-	gpu_vram
-	disk_space
-	memory_pressure
-	cpu_pressure
-	io_pressure
-}
-
-pub struct GpuDeviceMemInfo {
-pub:
-	device_id   int
-	free_bytes  u64
-	total_bytes u64
-}
-
-pub struct PsiPressure {
-pub:
-	some_avg10 f64
-	full_avg10 f64
-	available  bool
-}
-
-pub struct HardwareResourceSnapshot {
-pub:
-	// Host RAM (/proc/meminfo)
-	host_ram_total_bytes     u64
-	host_ram_available_bytes u64
-	host_ram_free_bytes      u64
-	host_swap_total_bytes    u64
-	host_swap_free_bytes     u64
-	meminfo_ok               bool
-	// Cgroup (v2 & v1 nested slice resolution)
-	cgroup_limit_bytes     u64
-	cgroup_current_bytes   u64
-	cgroup_available_bytes u64
-	cgroup_active          bool
-	// Guard policy & accounting
-	effective_available_bytes u64
-	reserve_headroom_bytes    u64
-	inflight_reserved_bytes   u64
-	pinned_live_bytes         u64
-	process_rss_bytes         u64
-	allocatable_bytes         u64
-	// GPU VRAM
-	gpu_devices           []GpuDeviceMemInfo
-	gpu_vram_free_bytes   u64
-	gpu_vram_total_bytes  u64
-	gpu_device_live_bytes u64
-	// Disk
-	disk_path        string
-	disk_free_bytes  u64
-	disk_total_bytes u64
-	// CPU & Linux PSI pressure
-	cpu_cores   int
-	load_avg_1m f64
-	psi_memory  PsiPressure
-	psi_cpu     PsiPressure
-	psi_io      PsiPressure
-	// Bottleneck summary
-	bottleneck              HardwareBottleneckKind
-	host_ram_headroom_ratio f64
-	gpu_vram_headroom_ratio f64
-}
-
-struct ProcMemInfo {
-	total_bytes      u64
-	available_bytes  u64
-	free_bytes       u64
-	swap_total_bytes u64
-	swap_free_bytes  u64
-	ok               bool
-}
-
-struct CgroupMemReading {
-	limit_bytes     u64
-	current_bytes   u64
-	available_bytes u64
-	active          bool
-}
-
-const default_host_ram_reserve_bytes = u64(2048) * 1024 * 1024
-const cgroup_v1_unlimited_threshold = u64(1) << 60
-const max_u64_val = u64(0xffffffffffffffff)
-
-@[heap]
-struct HostRamGuardState {
-mut:
-	mu                      &sync.Mutex = sync.new_mutex()
-	reserve_headroom_bytes  u64         = default_host_ram_reserve_bytes
-	configured_limit_bytes  u64
-	inflight_reserved_bytes u64
-	pinned_live_bytes       u64
-	pinned_allocs           map[u64]u64
-	denials_total           u64
-	gc_hygiene_configured   bool
-}
-
-const g_host_ram_guard = &HostRamGuardState{
-	mu:                     sync.new_mutex()
-	reserve_headroom_bytes: default_host_ram_reserve_bytes
-}
-
-@[inline]
-fn saturating_sub_u64(a u64, b u64) u64 {
-	if a > b {
-		return a - b
-	}
-	return 0
-}
-
-@[inline]
-fn saturating_add_u64(a u64, b u64) u64 {
-	sum := a + b
-	if sum < a {
-		return max_u64_val
-	}
-	return sum
-}
-
-@[inline]
-fn checked_kib_to_bytes(kib u64) u64 {
-	if kib > max_u64_val / 1024 {
-		return max_u64_val
-	}
-	return kib * 1024
-}
-
-@[inline]
-fn checked_mib_to_bytes(mib int) u64 {
-	if mib <= 0 {
-		return 0
-	}
-	u := u64(mib)
-	if u > max_u64_val / (1024 * 1024) {
-		return max_u64_val
-	}
-	return u * 1024 * 1024
-}
-
-// parse_proc_meminfo parses Linux /proc/meminfo contents.
-// Fail-closed: ok is true only when both MemTotal and MemAvailable are present and > 0.
-fn parse_proc_meminfo(raw string) ProcMemInfo {
-	mut total_b := u64(0)
-	mut avail_b := u64(0)
-	mut free_b := u64(0)
-	mut swap_total_b := u64(0)
-	mut swap_free_b := u64(0)
-	mut saw_total := false
-	mut saw_avail := false
-	for line in raw.split_into_lines() {
-		trimmed := line.trim_space()
-		if trimmed.len == 0 {
-			continue
-		}
-		fields := trimmed.fields()
-		if fields.len < 2 {
-			continue
-		}
-		key := fields[0]
-		val := strconv.parse_uint(fields[1], 10, 64) or {
-			eprintln('[hardware_resource_guard] WARN: parse_proc_meminfo invalid value for ${key}: ${err}')
-			continue
-		}
-		bytes := checked_kib_to_bytes(val)
-		match key {
-			'MemTotal:' {
-				total_b = bytes
-				saw_total = true
-			}
-			'MemAvailable:' {
-				avail_b = bytes
-				saw_avail = true
-			}
-			'MemFree:' {
-				free_b = bytes
-			}
-			'SwapTotal:' {
-				swap_total_b = bytes
-			}
-			'SwapFree:' {
-				swap_free_b = bytes
-			}
-			else {}
-		}
-	}
-	return ProcMemInfo{
-		total_bytes:      total_b
-		available_bytes:  avail_b
-		free_bytes:       free_b
-		swap_total_bytes: swap_total_b
-		swap_free_bytes:  swap_free_b
-		ok:               saw_total && saw_avail && total_b > 0 && avail_b > 0
-	}
-}
-
-fn sanitize_cgroup_rel_path(raw string) string {
-	s := raw.trim_space().trim_left('/')
-	if s.len == 0 {
-		return ''
-	}
-	mut clean_parts := []string{}
-	for seg in s.split('/') {
-		if seg.len == 0 || seg == '.' {
-			continue
-		}
-		if seg == '..' {
-			return ''
-		}
-		clean_parts << seg
-	}
-	return clean_parts.join('/')
-}
-
-// parse_cgroup_v2_path extracts the unified cgroup v2 relative slice path from /proc/self/cgroup.
-fn parse_cgroup_v2_path(proc_self_cgroup string) string {
-	for line in proc_self_cgroup.split_into_lines() {
-		trimmed := line.trim_space()
-		if trimmed.starts_with('0::') {
-			return sanitize_cgroup_rel_path(trimmed[3..])
-		}
-	}
-	return ''
-}
-
-// parse_cgroup_v1_memory_path extracts the cgroup v1 memory controller relative path from /proc/self/cgroup.
-fn parse_cgroup_v1_memory_path(proc_self_cgroup string) string {
-	for line in proc_self_cgroup.split_into_lines() {
-		trimmed := line.trim_space()
-		if trimmed.len == 0 {
-			continue
-		}
-		parts := trimmed.split_nth(':', 3)
-		if parts.len < 3 {
-			continue
-		}
-		controllers := parts[1].split(',')
-		for c in controllers {
-			if c.trim_space() == 'memory' {
-				return sanitize_cgroup_rel_path(parts[2])
-			}
-		}
-	}
-	return ''
-}
-
-fn parse_cgroup_u64_file(path string) (u64, bool) {
-	raw := os.read_file(path) or { return 0, false }
-	s := raw.trim_space()
-	if s.len == 0 || s == 'max' {
-		return 0, false
-	}
-	v := strconv.parse_uint(s, 10, 64) or { return 0, false }
-	return v, true
-}
-
-// parse_cgroup_stat_u64 extracts an exact decimal u64 value for key from a
-// cgroup memory.stat payload. Fails closed to (0, false) on missing or malformed entries.
-fn parse_cgroup_stat_u64(raw string, key string) (u64, bool) {
-	for line in raw.split_into_lines() {
-		trimmed := line.trim_space()
-		if trimmed.len == 0 {
-			continue
-		}
-		parts := trimmed.fields()
-		if parts.len != 2 || parts[0] != key {
-			continue
-		}
-		v := strconv.parse_uint(parts[1], 10, 64) or { return 0, false }
-		return v, true
-	}
-	return 0, false
-}
-
-fn read_cgroup_inactive_file_bytes(dir string, v1 bool) u64 {
-	stat_path := os.join_path(dir, 'memory.stat')
-	if !os.exists(stat_path) {
-		return 0
-	}
-	raw := os.read_file(stat_path) or {
-		eprintln('[cuda] WARN: failed to read cgroup memory.stat path=${stat_path}: ${err}')
-		return 0
-	}
-	if v1 {
-		v1_val, v1_ok := parse_cgroup_stat_u64(raw, 'total_inactive_file')
-		if v1_ok {
-			return v1_val
-		}
-	}
-	v, ok := parse_cgroup_stat_u64(raw, 'inactive_file')
-	return if ok { v } else { u64(0) }
-}
-
-// read_cgroup_mem_for_root resolves cgroup v2 (walking nested parent slices to find the
-// tightest finite memory.max, crediting reclaimable inactive_file) and falls back to
-// cgroup v1 memory controller limits (crediting total_inactive_file / inactive_file).
-fn read_cgroup_mem_for_root(proc_self_cgroup string, cgroup_root string) CgroupMemReading {
-	v2_rel := parse_cgroup_v2_path(proc_self_cgroup)
-	v2_leaf := if v2_rel.len > 0 { os.join_path(cgroup_root, v2_rel) } else { cgroup_root }
-	if os.is_dir(v2_leaf) {
-		mut tightest_avail := max_u64_val
-		mut tightest_limit := u64(0)
-		mut tightest_cur := u64(0)
-		mut found_limit := false
-		mut cur_rel := v2_rel
-		for {
-			dir := if cur_rel.len > 0 { os.join_path(cgroup_root, cur_rel) } else { cgroup_root }
-			lim, lim_ok := parse_cgroup_u64_file(os.join_path(dir, 'memory.max'))
-			if lim_ok && lim > 0 {
-				cur, cur_ok := parse_cgroup_u64_file(os.join_path(dir, 'memory.current'))
-				eff_cur := if cur_ok { cur } else { u64(0) }
-				reclaimable := read_cgroup_inactive_file_bytes(dir, false)
-				eff_used := saturating_sub_u64(eff_cur, reclaimable)
-				avail := saturating_sub_u64(lim, eff_used)
-				if !found_limit || avail < tightest_avail {
-					tightest_avail = avail
-					tightest_limit = lim
-					tightest_cur = eff_cur
-					found_limit = true
-				}
-			}
-			if cur_rel.len == 0 {
-				break
-			}
-			if idx := cur_rel.last_index('/') {
-				cur_rel = cur_rel[..idx]
-			} else {
-				cur_rel = ''
-			}
-		}
-		if found_limit {
-			return CgroupMemReading{
-				limit_bytes:     tightest_limit
-				current_bytes:   tightest_cur
-				available_bytes: tightest_avail
-				active:          true
-			}
-		}
-	}
-	v1_rel := parse_cgroup_v1_memory_path(proc_self_cgroup)
-	v1_base := os.join_path(cgroup_root, 'memory')
-	v1_leaf := if v1_rel.len > 0 { os.join_path(v1_base, v1_rel) } else { v1_base }
-	if os.is_dir(v1_leaf) {
-		lim, lim_ok := parse_cgroup_u64_file(os.join_path(v1_leaf, 'memory.limit_in_bytes'))
-		if lim_ok && lim > 0 && lim < cgroup_v1_unlimited_threshold {
-			cur, cur_ok := parse_cgroup_u64_file(os.join_path(v1_leaf, 'memory.usage_in_bytes'))
-			eff_cur := if cur_ok { cur } else { u64(0) }
-			reclaimable := read_cgroup_inactive_file_bytes(v1_leaf, true)
-			eff_used := saturating_sub_u64(eff_cur, reclaimable)
-			return CgroupMemReading{
-				limit_bytes:     lim
-				current_bytes:   eff_cur
-				available_bytes: saturating_sub_u64(lim, eff_used)
-				active:          true
-			}
-		}
-	}
-	return CgroupMemReading{}
-}
-
-fn read_live_cgroup_mem() CgroupMemReading {
-	cg_raw := os.read_file('/proc/self/cgroup') or { return CgroupMemReading{} }
-	return read_cgroup_mem_for_root(cg_raw, '/sys/fs/cgroup')
-}
-
-fn parse_psi_line(raw string) PsiPressure {
-	mut some10 := 0.0
-	mut full10 := 0.0
-	mut saw_any := false
-	for line in raw.split_into_lines() {
-		trimmed := line.trim_space()
-		if trimmed.len == 0 {
-			continue
-		}
-		is_some := trimmed.starts_with('some ')
-		is_full := trimmed.starts_with('full ')
-		if !is_some && !is_full {
-			continue
-		}
-		for tok in trimmed.fields() {
-			if tok.starts_with('avg10=') {
-				val := strconv.atof64(tok.all_after('avg10=')) or {
-					eprintln('[hardware_resource_guard] WARN: parse_psi_line invalid avg10 token: ${err}')
-					continue
-				}
-				if is_some {
-					some10 = val
-				} else {
-					full10 = val
-				}
-				saw_any = true
-			}
-		}
-	}
-	return PsiPressure{
-		some_avg10: some10
-		full_avg10: full10
-		available:  saw_any
-	}
-}
-
-fn read_psi_file(path string) PsiPressure {
-	raw := os.read_file(path) or { return PsiPressure{} }
-	return parse_psi_line(raw)
-}
-
-fn parse_loadavg_1m(raw string) f64 {
-	fields := raw.trim_space().fields()
-	if fields.len == 0 {
-		return 0.0
-	}
-	return strconv.atof64(fields[0]) or { 0.0 }
-}
-
-fn parse_vm_rss_bytes(proc_self_status string) u64 {
-	for line in proc_self_status.split_into_lines() {
-		trimmed := line.trim_space()
-		if trimmed.starts_with('VmRSS:') {
-			fields := trimmed.fields()
-			if fields.len >= 2 {
-				kib := strconv.parse_uint(fields[1], 10, 64) or {
-					eprintln('[hardware_resource_guard] WARN: parse_vm_rss_bytes invalid VmRSS: ${err}')
-					return 0
-				}
-				return checked_kib_to_bytes(kib)
-			}
-		}
-	}
-	return 0
-}
-
-fn read_live_vm_rss_bytes() u64 {
-	raw := os.read_file('/proc/self/status') or {
-		eprintln('[hardware_resource_guard] WARN: read /proc/self/status failed: ${err}')
-		return 0
-	}
-	return parse_vm_rss_bytes(raw)
-}
-
-pub fn read_process_rss_bytes() u64 {
-	return read_live_vm_rss_bytes()
-}
-
-pub fn configure_host_gc_hygiene() {
-	mut g := g_host_ram_guard
-	g.mu.lock()
-	already := g.gc_hygiene_configured
-	g.gc_hygiene_configured = true
-	g.mu.unlock()
-	if already {
-		return
-	}
-	$if gcboehm ? {
-		C.GC_set_free_space_divisor(u32(3))
-	}
-}
-
-pub fn trigger_host_gc_unmap() u64 {
-	$if gcboehm ? {
-		C.GC_gcollect_and_unmap()
-	}
-	return read_live_vm_rss_bytes()
-}
-
-fn probe_disk_space(path string) (string, u64, u64) {
-	mut target := path.trim_space()
-	if target.len == 0 {
-		target = '/'
-	}
-	for target.len > 1 && !os.exists(target) {
-		parent := os.dir(target)
-		if parent == target || parent.len == 0 {
-			target = '/'
-			break
-		}
-		target = parent
-	}
-	if !os.exists(target) {
-		target = '/'
-	}
-	mut st := C.statvfs{}
-	rc := C.statvfs(target.str, &st)
-	if rc != 0 {
-		return target, 0, 0
-	}
-	blk := if st.f_frsize > 0 { st.f_frsize } else { st.f_bsize }
-	free_b := if blk > 0 && st.f_bavail > max_u64_val / blk {
-		max_u64_val
-	} else {
-		st.f_bavail * blk
-	}
-	total_b := if blk > 0 && st.f_blocks > max_u64_val / blk {
-		max_u64_val
-	} else {
-		st.f_blocks * blk
-	}
-	return target, free_b, total_b
-}
-
-fn compute_effective_available(mem_avail u64, cg CgroupMemReading, configured_limit u64, rss_bytes u64, pinned_bytes u64) u64 {
-	mut eff := mem_avail
-	if cg.active && cg.available_bytes < eff {
-		eff = cg.available_bytes
-	}
-	if configured_limit > 0 {
-		used := if rss_bytes >= pinned_bytes { rss_bytes } else { pinned_bytes }
-		rem := saturating_sub_u64(configured_limit, used)
-		if rem < eff {
-			eff = rem
-		}
-	}
-	return eff
-}
-
-fn classify_hardware_bottleneck(snap &HardwareResourceSnapshot) HardwareBottleneckKind {
-	if !snap.meminfo_ok || snap.allocatable_bytes == 0
-		|| (snap.host_ram_total_bytes > 0 && snap.host_ram_headroom_ratio < 0.08) {
-		return .host_ram
-	}
-	if snap.psi_memory.available
-		&& (snap.psi_memory.full_avg10 >= 10.0 || snap.psi_memory.some_avg10 >= 25.0) {
-		return .memory_pressure
-	}
-	if snap.gpu_vram_total_bytes > 0 && snap.gpu_vram_headroom_ratio < 0.08 {
-		return .gpu_vram
-	}
-	if snap.disk_total_bytes > 0
-		&& (f64(snap.disk_free_bytes) / f64(snap.disk_total_bytes)) < 0.05 {
-		return .disk_space
-	}
-	if snap.psi_io.available
-		&& (snap.psi_io.full_avg10 >= 15.0 || snap.psi_io.some_avg10 >= 30.0) {
-		return .io_pressure
-	}
-	if (snap.psi_cpu.available && snap.psi_cpu.some_avg10 >= 40.0)
-		|| (snap.cpu_cores > 0 && snap.load_avg_1m >= f64(snap.cpu_cores) * 1.5) {
-		return .cpu_pressure
-	}
-	return .none
-}
+const max_u64_val = sys.max_u64_val
+const g_host_ram_guard = sys.g_host_ram_guard
 
 pub fn configure_host_ram_guard(reserve_mb int, limit_mb int) {
-	res_b := checked_mib_to_bytes(if reserve_mb < 0 { 0 } else { reserve_mb })
-	lim_b := checked_mib_to_bytes(if limit_mb < 0 { 0 } else { limit_mb })
-	mut g := g_host_ram_guard
-	g.mu.lock()
-	defer {
-		g.mu.unlock()
-	}
-	g.reserve_headroom_bytes = res_b
-	g.configured_limit_bytes = lim_b
+	sys.configure_host_ram_guard(reserve_mb, limit_mb)
 }
 
 pub fn host_ram_guard_stats() (u64, u64, u64) {
-	mut g := g_host_ram_guard
-	g.mu.lock()
-	defer {
-		g.mu.unlock()
-	}
-	return g.denials_total, g.inflight_reserved_bytes, g.reserve_headroom_bytes
+	return sys.host_ram_guard_stats()
 }
 
 fn track_pinned_alloc(ptr voidptr, bytes u64) {
-	if ptr == unsafe { nil } || bytes == 0 {
-		return
-	}
-	key := u64(ptr)
-	mut g := g_host_ram_guard
-	g.mu.lock()
-	defer {
-		g.mu.unlock()
-	}
-	if prev := g.pinned_allocs[key] {
-		g.pinned_live_bytes = saturating_sub_u64(g.pinned_live_bytes, prev)
-	}
-	g.pinned_allocs[key] = bytes
-	g.pinned_live_bytes = saturating_add_u64(g.pinned_live_bytes, bytes)
+	sys.track_pinned_alloc(ptr, bytes)
 }
 
 fn track_pinned_free(ptr voidptr) {
-	if ptr == unsafe { nil } {
-		return
-	}
-	key := u64(ptr)
-	mut g := g_host_ram_guard
-	g.mu.lock()
-	defer {
-		g.mu.unlock()
-	}
-	if prev := g.pinned_allocs[key] {
-		g.pinned_live_bytes = saturating_sub_u64(g.pinned_live_bytes, prev)
-		g.pinned_allocs.delete(key)
-	}
+	sys.track_pinned_free(ptr)
 }
 
 pub fn probe_hardware_resources(disk_path string) HardwareResourceSnapshot {
-	mem_raw := os.read_file('/proc/meminfo') or {
-		eprintln('[cuda] WARN: probe_hardware_resources failed reading /proc/meminfo: ${err}')
-		''
-	}
-	mem := parse_proc_meminfo(mem_raw)
-	cg := read_live_cgroup_mem()
-	rss_b := read_live_vm_rss_bytes()
-
-	mut g := g_host_ram_guard
-	g.mu.lock()
-	reserve_b := g.reserve_headroom_bytes
-	limit_b := g.configured_limit_bytes
-	inflight_b := g.inflight_reserved_bytes
-	pinned_b := g.pinned_live_bytes
-	g.mu.unlock()
-
-	eff_avail := if mem.ok {
-		compute_effective_available(mem.available_bytes, cg, limit_b, rss_b, pinned_b)
-	} else {
-		u64(0)
-	}
-	allocatable := saturating_sub_u64(saturating_sub_u64(eff_avail, reserve_b), inflight_b)
-
 	mut gpu_devs := []GpuDeviceMemInfo{}
-	mut gpu_free_b := u64(0)
-	mut gpu_total_b := u64(0)
 	if is_cuda_enabled() && device_count() > 0 {
 		dev_id := current_device() or {
 			eprintln('[cuda] WARN: probe_hardware_resources current_device failed: ${err}')
@@ -658,161 +60,394 @@ pub fn probe_hardware_resources(disk_path string) HardwareResourceSnapshot {
 				free_bytes:  free_b
 				total_bytes: total_b
 			}
-			gpu_free_b = free_b
-			gpu_total_b = total_b
 		}
 	}
-	gpu_live_b := saturating_sub_u64(gpu_total_b, gpu_free_b)
-
-	resolved_disk, disk_free_b, disk_total_b := probe_disk_space(disk_path)
-	load_raw := os.read_file('/proc/loadavg') or {
-		eprintln('[cuda] WARN: probe_hardware_resources failed reading /proc/loadavg: ${err}')
-		''
-	}
-	load_1m := parse_loadavg_1m(load_raw)
-	psi_mem := read_psi_file('/proc/pressure/memory')
-	psi_cpu := read_psi_file('/proc/pressure/cpu')
-	psi_io := read_psi_file('/proc/pressure/io')
-
-	host_ratio := if mem.ok && mem.total_bytes > 0 {
-		f64(allocatable) / f64(mem.total_bytes)
-	} else {
-		0.0
-	}
-	gpu_ratio := if gpu_total_b > 0 {
-		f64(gpu_free_b) / f64(gpu_total_b)
-	} else {
-		0.0
-	}
-
-	mut snap := HardwareResourceSnapshot{
-		host_ram_total_bytes:      mem.total_bytes
-		host_ram_available_bytes:  mem.available_bytes
-		host_ram_free_bytes:       mem.free_bytes
-		host_swap_total_bytes:     mem.swap_total_bytes
-		host_swap_free_bytes:      mem.swap_free_bytes
-		meminfo_ok:                mem.ok
-		cgroup_limit_bytes:        cg.limit_bytes
-		cgroup_current_bytes:      cg.current_bytes
-		cgroup_available_bytes:    cg.available_bytes
-		cgroup_active:             cg.active
-		effective_available_bytes: eff_avail
-		reserve_headroom_bytes:    reserve_b
-		inflight_reserved_bytes:   inflight_b
-		pinned_live_bytes:         pinned_b
-		process_rss_bytes:         rss_b
-		allocatable_bytes:         allocatable
-		gpu_devices:               gpu_devs
-		gpu_vram_free_bytes:       gpu_free_b
-		gpu_vram_total_bytes:      gpu_total_b
-		gpu_device_live_bytes:     gpu_live_b
-		disk_path:                 resolved_disk
-		disk_free_bytes:           disk_free_b
-		disk_total_bytes:          disk_total_b
-		cpu_cores:                 runtime.nr_cpus()
-		load_avg_1m:               load_1m
-		psi_memory:                psi_mem
-		psi_cpu:                   psi_cpu
-		psi_io:                    psi_io
-		host_ram_headroom_ratio:   host_ratio
-		gpu_vram_headroom_ratio:   gpu_ratio
-	}
-	return HardwareResourceSnapshot{
-		...snap
-		bottleneck: classify_hardware_bottleneck(&snap)
-	}
-}
-
-fn check_host_ram_alloc_locked(mut g HostRamGuardState, mem ProcMemInfo, cg CgroupMemReading, rss_b u64, bytes u64, purpose string) !(u64, u64) {
-	if !mem.ok {
-		g.denials_total++
-		return error('host RAM guard denied ${purpose} (requested=${bytes}): /proc/meminfo unreadable or MemAvailable=0')
-	}
-	eff_avail := compute_effective_available(mem.available_bytes, cg, g.configured_limit_bytes,
-		rss_b, g.pinned_live_bytes)
-	allocatable := saturating_sub_u64(saturating_sub_u64(eff_avail, g.reserve_headroom_bytes),
-		g.inflight_reserved_bytes)
-	if bytes > allocatable {
-		g.denials_total++
-		return error('host RAM guard denied ${purpose}: requested=${bytes} > allocatable=${allocatable} (effective_avail=${eff_avail}, reserve_headroom=${g.reserve_headroom_bytes}, inflight_reserved=${g.inflight_reserved_bytes}, cgroup_active=${cg.active})')
-	}
-	return eff_avail, allocatable
+	return sys.probe_hardware_resources_with_gpu(disk_path, gpu_devs)
 }
 
 pub fn guard_host_ram_alloc(bytes u64, purpose string) ! {
-	if bytes == 0 {
-		return
-	}
-	mem_raw := os.read_file('/proc/meminfo') or {
-		eprintln('[cuda] WARN: guard_host_ram_alloc failed reading /proc/meminfo: ${err}')
-		''
-	}
-	mem := parse_proc_meminfo(mem_raw)
-	cg := read_live_cgroup_mem()
-	rss_b := read_live_vm_rss_bytes()
-	mut g := g_host_ram_guard
-	g.mu.lock()
-	defer {
-		g.mu.unlock()
-	}
-	check_host_ram_alloc_locked(mut g, mem, cg, rss_b, bytes, purpose)!
+	sys.guard_host_ram_alloc(bytes, purpose)!
 }
 
 pub fn reserve_host_ram(bytes u64, purpose string) !u64 {
-	if bytes == 0 {
-		return 0
-	}
-	mem_raw := os.read_file('/proc/meminfo') or {
-		eprintln('[cuda] WARN: reserve_host_ram failed reading /proc/meminfo: ${err}')
-		''
-	}
-	mem := parse_proc_meminfo(mem_raw)
-	cg := read_live_cgroup_mem()
-	rss_b := read_live_vm_rss_bytes()
-	mut g := g_host_ram_guard
-	g.mu.lock()
-	defer {
-		g.mu.unlock()
-	}
-	check_host_ram_alloc_locked(mut g, mem, cg, rss_b, bytes, purpose)!
-	g.inflight_reserved_bytes = saturating_add_u64(g.inflight_reserved_bytes, bytes)
-	return bytes
+	return sys.reserve_host_ram(bytes, purpose)
 }
 
 pub fn release_host_ram_reservation(bytes u64) {
-	if bytes == 0 {
-		return
-	}
-	mut g := g_host_ram_guard
-	g.mu.lock()
-	defer {
-		g.mu.unlock()
-	}
-	g.inflight_reserved_bytes = saturating_sub_u64(g.inflight_reserved_bytes, bytes)
+	sys.release_host_ram_reservation(bytes)
 }
 
 pub fn clamp_host_ram_budget_bytes(requested u64, purpose string) !u64 {
-	mem_raw := os.read_file('/proc/meminfo') or {
-		return error('host RAM budget clamp failed for ${purpose}: /proc/meminfo unreadable: ${err}')
+	return sys.clamp_host_ram_budget_bytes(requested, purpose)
+}
+
+// ============================================================================
+// GPU Health Probe & Sticky-Fault Watchdog (DEBT-EDGE-011)
+// ============================================================================
+
+@[heap]
+pub struct GpuHealthProbe {
+mut:
+	mu                  sync.Mutex
+	interval_s          int  = 5
+	stall_timeout_s     int  = 120
+	exit_on_dead        bool = true
+	fault_log_path      string
+	last_probe_ns       i64
+	last_activity_ns    i64
+	active_requests     int
+	status              GpuHealthStatus = .healthy
+	sticky_fault_rc     int
+	sticky_fault_reason string
+	probe_count         u64
+	oom_count           u64
+	stall_count         u64
+	last_free_bytes     u64
+	last_total_bytes    u64
+}
+
+pub fn is_sticky_cuda_error(rc int) bool {
+	return rc in [
+		30, // cudaErrorNoDevice / unavailable
+		46, // cudaErrorDevicesUnavailable
+		100, // cudaErrorNoDevice
+		101, // cudaErrorInvalidDevice
+		400, // cudaErrorInvalidResourceHandle
+		700, // cudaErrorIllegalAddress
+		702, // cudaErrorLaunchTimeout
+		709, // cudaErrorContextIsDestroyed
+		714, // cudaErrorECCUncorrectable
+		715, // cudaErrorIllegalInstruction
+		716, // cudaErrorMisalignedAddress
+		719, // cudaErrorLaunchFailure
+		804, // cudaErrorForwardCompatibility
+		999, // cudaErrorUnknown
+	]
+}
+
+pub fn classify_cuda_rc(rc int) GpuHealthStatus {
+	if rc == 0 {
+		return .healthy
 	}
-	mem := parse_proc_meminfo(mem_raw)
-	if !mem.ok {
-		return error('host RAM budget clamp failed for ${purpose}: /proc/meminfo unreadable or MemAvailable=0')
+	if rc == 2 {
+		// cudaErrorMemoryAllocation is transient OOM, not a poisoned CUDA context.
+		return .oom_transient
 	}
-	cg := read_live_cgroup_mem()
-	rss_b := read_live_vm_rss_bytes()
-	mut g := g_host_ram_guard
-	g.mu.lock()
-	eff_avail := compute_effective_available(mem.available_bytes, cg, g.configured_limit_bytes,
-		rss_b, g.pinned_live_bytes)
-	allocatable := saturating_sub_u64(saturating_sub_u64(eff_avail, g.reserve_headroom_bytes),
-		g.inflight_reserved_bytes)
-	g.mu.unlock()
-	if allocatable == 0 {
-		return error('host RAM budget clamp failed for ${purpose}: allocatable host RAM is 0 (effective_avail=${eff_avail}, cgroup_active=${cg.active})')
+	if is_sticky_cuda_error(rc) {
+		return .sticky_fault
 	}
-	if requested < allocatable {
-		return requested
+	return .unknown
+}
+
+pub fn parse_cuda_rc_from_err(err_msg string) int {
+	if idx := err_msg.index('rc=') {
+		tail := err_msg[idx + 3..]
+		mut end := 0
+		for end < tail.len {
+			c := tail[end]
+			if (c >= `0` && c <= `9`) || (end == 0 && c == `-`) {
+				end++
+			} else {
+				break
+			}
+		}
+		if end > 0 {
+			return strconv.atoi(tail[..end]) or { -1 }
+		}
 	}
-	return allocatable
+	low := err_msg.to_lower()
+	if low.contains('illegal_address') || low.contains('illegal address') {
+		return 700
+	}
+	if low.contains('ecc_uncorrectable') || low.contains('uncorrectable ecc') {
+		return 714
+	}
+	if low.contains('device_lost') || low.contains('device lost') || low.contains('no cuda-capable device') {
+		return 100
+	}
+	if low.contains('out of memory') || low.contains('oom') {
+		return 2
+	}
+	return -1
+}
+
+pub fn append_fault_log(path string, entry FaultLogEntry) ! {
+	if path.len == 0 {
+		return
+	}
+	parent := os.dir(path)
+	if parent.len > 0 && parent != '.' && !os.is_dir(parent) {
+		os.mkdir_all(parent)!
+	}
+	mut f := os.open_append(path)!
+	defer {
+		f.close()
+	}
+	f.writeln(entry.to_json_line())!
+}
+
+pub fn read_fault_log(path string) []string {
+	if path.len == 0 || !os.is_file(path) {
+		return []string{}
+	}
+	content := os.read_file(path) or { return []string{} }
+	mut lines := []string{}
+	for line in content.split_into_lines() {
+		t := line.trim_space()
+		if t.len > 0 {
+			lines << t
+		}
+	}
+	return lines
+}
+
+pub fn new_gpu_health_probe(interval_s int, stall_timeout_s int, exit_on_dead bool, fault_log_path string) &GpuHealthProbe {
+	now := time.now().unix_nano()
+	eff_interval := if interval_s > 0 { interval_s } else { 5 }
+	eff_stall := if stall_timeout_s >= 0 { stall_timeout_s } else { 0 }
+	return &GpuHealthProbe{
+		interval_s:       eff_interval
+		stall_timeout_s:  eff_stall
+		exit_on_dead:     exit_on_dead
+		fault_log_path:   fault_log_path
+		last_probe_ns:    now
+		last_activity_ns: now
+		status:           .healthy
+	}
+}
+
+// update_config atomically updates hot-reloadable probe settings on the live
+// GpuHealthProbe without replacing the pointer or resetting health state.
+pub fn (mut p GpuHealthProbe) update_config(interval_s int, stall_timeout_s int, exit_on_dead bool) {
+	eff_interval := if interval_s > 0 { interval_s } else { 5 }
+	eff_stall := if stall_timeout_s >= 0 { stall_timeout_s } else { 0 }
+	p.mu.@lock()
+	defer {
+		p.mu.unlock()
+	}
+	p.interval_s = eff_interval
+	p.stall_timeout_s = eff_stall
+	p.exit_on_dead = exit_on_dead
+}
+
+pub fn (mut p GpuHealthProbe) record_activity() {
+	p.set_activity_ns(time.now().unix_nano())
+	p.mu.@lock()
+	defer {
+		p.mu.unlock()
+	}
+	if p.status == .stalled {
+		p.status = .healthy
+	}
+}
+
+pub fn (mut p GpuHealthProbe) set_activity_ns(ts_ns i64) {
+	p.mu.@lock()
+	defer {
+		p.mu.unlock()
+	}
+	p.last_activity_ns = ts_ns
+}
+
+pub fn (mut p GpuHealthProbe) set_active_requests(n int) {
+	p.mu.@lock()
+	defer {
+		p.mu.unlock()
+	}
+	next := if n < 0 { 0 } else { n }
+	if p.active_requests == 0 && next > 0 {
+		p.last_activity_ns = time.now().unix_nano()
+	}
+	p.active_requests = next
+}
+
+fn (mut p GpuHealthProbe) log_fault_locked(kind string, rc int, detail string, action string) {
+	if p.fault_log_path.len == 0 {
+		return
+	}
+	entry := FaultLogEntry{
+		ts_unix_ms: time.now().unix_milli()
+		pid:        os.getpid()
+		kind:       kind
+		cuda_rc:    rc
+		detail:     detail
+		action:     action
+	}
+	append_fault_log(p.fault_log_path, entry) or {
+		eprintln('[gpu-health] failed to append fault log ${p.fault_log_path}: ${err}')
+	}
+}
+
+pub fn (mut p GpuHealthProbe) observe_cuda_rc(rc int, context string) GpuHealthStatus {
+	p.mu.@lock()
+	defer {
+		p.mu.unlock()
+	}
+	p.probe_count++
+	p.last_probe_ns = time.now().unix_nano()
+	// Sticky CUDA faults never self-clear within the same process.
+	if p.status == .sticky_fault {
+		return .sticky_fault
+	}
+	cls := classify_cuda_rc(rc)
+	match cls {
+		.healthy {
+			if p.status != .stalled {
+				p.status = .healthy
+			}
+		}
+		.oom_transient {
+			p.oom_count++
+			if p.status != .stalled {
+				p.status = .oom_transient
+			}
+			p.log_fault_locked('cuda_oom', rc, context, 'warn_oom')
+		}
+		.sticky_fault {
+			p.status = .sticky_fault
+			p.sticky_fault_rc = rc
+			p.sticky_fault_reason = if context.len > 0 {
+				context
+			} else {
+				'sticky CUDA fault rc=${rc}'
+			}
+			action := if p.exit_on_dead { 'exit_if_gpu_dead' } else { 'mark_unhealthy' }
+			p.log_fault_locked('cuda_sticky_fault', rc, p.sticky_fault_reason, action)
+		}
+		else {
+			p.log_fault_locked('cuda_unknown_error', rc, context, 'observe')
+		}
+	}
+	return p.status
+}
+
+pub fn (mut p GpuHealthProbe) probe_now() GpuHealthSnapshot {
+	if is_cuda_enabled() {
+		free_b, total_b := mem_info_bytes() or {
+			rc := parse_cuda_rc_from_err(err.msg())
+			_ = p.observe_cuda_rc(if rc > 0 { rc } else { 999 }, err.msg())
+			return p.snapshot()
+		}
+		p.mu.@lock()
+		p.last_free_bytes = free_b
+		p.last_total_bytes = total_b
+		p.mu.unlock()
+		status := p.observe_cuda_rc(0, 'cudaMemGetInfo')
+		mut snap := p.snapshot()
+		if status == .sticky_fault && snap.healthy {
+			snap = GpuHealthSnapshot{
+				...snap
+				status:      status
+				healthy:     false
+				http_status: 500
+			}
+		}
+		return snap
+	}
+	p.mu.@lock()
+	p.probe_count++
+	p.last_probe_ns = time.now().unix_nano()
+	p.mu.unlock()
+	return p.snapshot()
+}
+
+pub fn (mut p GpuHealthProbe) check_stall_at(now_ns i64) bool {
+	p.mu.@lock()
+	defer {
+		p.mu.unlock()
+	}
+	if p.stall_timeout_s <= 0 || p.active_requests <= 0 {
+		return false
+	}
+	if p.status == .sticky_fault {
+		return false
+	}
+	elapsed_ns := now_ns - p.last_activity_ns
+	limit_ns := i64(p.stall_timeout_s) * 1_000_000_000
+	if elapsed_ns >= limit_ns {
+		if p.status != .stalled {
+			p.status = .stalled
+			p.stall_count++
+			elapsed_s := elapsed_ns / 1_000_000_000
+			p.log_fault_locked('gpu_stall', 0, 'engine stalled for ${elapsed_s}s with ${p.active_requests} active request(s)',
+				'warn_stall')
+		}
+		return true
+	}
+	return false
+}
+
+pub fn (mut p GpuHealthProbe) check_stall() bool {
+	return p.check_stall_at(time.now().unix_nano())
+}
+
+pub fn (mut p GpuHealthProbe) tick_if_due(now_ns i64) GpuHealthSnapshot {
+	p.mu.@lock()
+	due := (now_ns - p.last_probe_ns) >= i64(p.interval_s) * 1_000_000_000
+	p.mu.unlock()
+	if due {
+		_ = p.probe_now()
+		_ = p.check_stall_at(now_ns)
+	}
+	return p.snapshot()
+}
+
+pub fn (mut p GpuHealthProbe) snapshot() GpuHealthSnapshot {
+	p.mu.@lock()
+	defer {
+		p.mu.unlock()
+	}
+	is_healthy := p.status == .healthy || p.status == .oom_transient
+	return GpuHealthSnapshot{
+		status:              p.status
+		healthy:             is_healthy
+		http_status:         if is_healthy { 200 } else { 500 }
+		sticky_fault_rc:     p.sticky_fault_rc
+		sticky_fault_reason: p.sticky_fault_reason
+		probe_count:         p.probe_count
+		oom_count:           p.oom_count
+		stall_count:         p.stall_count
+		last_free_bytes:     p.last_free_bytes
+		last_total_bytes:    p.last_total_bytes
+		last_probe_ns:       p.last_probe_ns
+		last_activity_ns:    p.last_activity_ns
+		active_requests:     p.active_requests
+		exit_on_dead:        p.exit_on_dead
+	}
+}
+
+pub fn (mut p GpuHealthProbe) evaluate_watchdog_action() WatchdogAction {
+	snap := p.snapshot()
+	return match snap.status {
+		.sticky_fault {
+			if snap.exit_on_dead { WatchdogAction.exit_gpu_dead } else { WatchdogAction.none }
+		}
+		.stalled {
+			WatchdogAction.warn_stall
+		}
+		.oom_transient {
+			WatchdogAction.warn_oom
+		}
+		else {
+			WatchdogAction.none
+		}
+	}
+}
+
+pub fn (mut p GpuHealthProbe) should_exit_on_dead() bool {
+	return p.evaluate_watchdog_action() == .exit_gpu_dead
+}
+
+pub fn (mut p GpuHealthProbe) exit_if_gpu_dead(exit_code int) bool {
+	if !p.should_exit_on_dead() {
+		return false
+	}
+	snap := p.snapshot()
+	p.mu.@lock()
+	p.log_fault_locked('watchdog_exit', snap.sticky_fault_rc, 'exiting process (code=${exit_code}): ${snap.sticky_fault_reason}',
+		'exit_if_gpu_dead')
+	p.mu.unlock()
+	eprintln('[gpu-health] FATAL sticky CUDA fault rc=${snap.sticky_fault_rc} (${snap.sticky_fault_reason}); exiting with code ${exit_code}')
+	exit(exit_code)
+	return true
 }

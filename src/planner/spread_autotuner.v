@@ -5,11 +5,8 @@ import crypto.sha256
 import json2
 import math
 import os
+import sys
 import time
-
-#include <unistd.h>
-
-fn C.fsync(fd int) int
 
 pub struct AutotuneCandidate {
 pub:
@@ -121,7 +118,7 @@ fn save_autotune_journal_atomic(path string, j AutotuneJournal) ! {
 		return err
 	}
 	f.flush()
-	if C.fsync(f.fd) != 0 {
+	if sys.fsync(f.fd) != 0 {
 		f.close()
 		os.rm(tmp_path) or {}
 		return error('fsync failed for autotune journal tmp file: ${tmp_path}')

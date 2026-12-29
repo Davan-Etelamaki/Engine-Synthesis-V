@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compile admin.ts -> web/admin.js and regenerate src/server/admin_assets.v.
+# Compile admin.ts -> web/admin.js and regenerate src/server/admin/admin_assets.v.
 # Requires node + npx (typescript fetched via npx, pinned). Artifact web/admin.js is checked in.
 set -euo pipefail
 cd "$(dirname "$0")"

@@ -1,7 +1,7 @@
 // Scope: Philox Gumbel-max categorical sampler parity, extreme-value clamping, and exact top-p residual-bin cutoff.
 // Targets: es_philox_gumbel_max_sample_f32, es_top_k_p_filter_f32, es_sample_top_k_p.
 // Invariants: ULP-accurate uniform/log clamping, NaN handling, exact CPU/GPU parity, and top-p kept mass <= top_p + crossing token mass.
-#include "es_kernels.h"
+#include "es_kernels/ops.h"
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -20,7 +20,7 @@ extern "C" int es_philox_gumbel_max_sample_f32(
     int32_t vocab_size,
     float temperature,
     uint64_t seed,
-    void* stream);
+    es_stream_t stream);
 
 namespace {
 

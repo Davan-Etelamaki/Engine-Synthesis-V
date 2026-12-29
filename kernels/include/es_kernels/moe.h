@@ -115,7 +115,7 @@ int es_moe_expdec_smem_f16(
     int rows,
     int in_dim,
     int out_dim,
-    void* stream);
+    es_stream_t stream);
 
 int es_moe_share_redirect_ids(
     int* expert_ids,
@@ -124,7 +124,7 @@ int es_moe_share_redirect_ids(
     int top_k,
     int num_experts,
     float min_ratio,
-    void* stream);
+    es_stream_t stream);
 
 int es_gemm_fp8_rowscaled_f16(
     void* out_f16,
@@ -134,7 +134,7 @@ int es_gemm_fp8_rowscaled_f16(
     int rows,
     int in_dim,
     int out_dim,
-    void* stream);
+    es_stream_t stream);
 
 /* MoE Fused Routing */
 es_status_t es_moe_singleton_share_f32(

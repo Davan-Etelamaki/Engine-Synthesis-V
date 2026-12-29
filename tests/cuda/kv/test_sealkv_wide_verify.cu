@@ -2,6 +2,8 @@
 // (rows in {2, 8, 16, 32, 64, 128}), dense and QSA sparse top-K + local tail window,
 // plus fused sigmoid-gate + suh + FWHT-128 combine.
 
+#include "es_kernels/kv_attn.h"
+#include "es_kernels/kv_cache.h"
 #include "test_common.cuh"
 #include <cuda_fp8.h>
 #include <algorithm>

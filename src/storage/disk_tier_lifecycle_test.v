@@ -4,6 +4,7 @@
 module storage
 
 import os
+import sys
 
 fn test_wal_compaction_valve_baseline_relative_and_overflow_safe() {
 	mut valve := new_wal_compaction_valve(1024, 2, 1)
@@ -100,11 +101,11 @@ fn test_gc_stale_generations_flock_preserves_active_and_skips_when_locked() {
 	lock_path := os.join_path(dir, '.gen_gc.lock')
 	lfd := C.open(&char(lock_path.str), C.O_RDWR | C.O_CREAT | disk_open_safe_flags, u32(0o600))
 	assert lfd >= 0
-	assert C.flock(lfd, disk_lock_ex | disk_lock_nb) == 0
+	assert sys.flock(lfd, disk_lock_ex | disk_lock_nb) == 0
 	skipped := gc_stale_generations(dir, active) or { panic(err) }
 	assert skipped == 0
 	assert os.exists(os.join_path(dir, 'gen_0000000000000001.bin'))
-	assert C.flock(lfd, disk_lock_un) == 0
+	assert sys.flock(lfd, disk_lock_un) == 0
 	assert C.close(lfd) == 0
 
 	// Once lock released, stale gen removed, active gen and non-gen files preserved.

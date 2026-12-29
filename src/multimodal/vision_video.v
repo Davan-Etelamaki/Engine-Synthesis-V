@@ -3,6 +3,8 @@ module multimodal
 import cuda
 import math
 import os
+import sync
+import sys
 import time
 
 // Sniff magic bytes of allowed video containers before invoking ffmpeg.
@@ -179,97 +181,112 @@ pub fn compute_adaptive_video_fps(requested_fps f32, duration_sec f64, max_frame
 }
 
 const ffmpeg_default_timeout_ms = i64(30000)
+const video_subprocess_env_allowlist = ['PATH', 'LANG', 'LC_ALL', 'TMPDIR']
+
+struct VideoSubprocessEnvState {
+mut:
+	mu  sync.Mutex
+	env map[string]string
+}
+
+const video_subprocess_env_state = &VideoSubprocessEnvState{}
+
+fn video_subprocess_env_state_ref() &VideoSubprocessEnvState {
+	return unsafe { video_subprocess_env_state }
+}
+
+fn default_video_subprocess_env() map[string]string {
+	return {
+		'PATH':   '/usr/local/bin:/usr/bin:/bin'
+		'LANG':   'C.UTF-8'
+		'LC_ALL': 'C.UTF-8'
+	}
+}
+
+pub fn filter_allowlisted_subprocess_env(env map[string]string) map[string]string {
+	mut out := default_video_subprocess_env()
+	for key in video_subprocess_env_allowlist {
+		if val := env[key] {
+			if val.len > 0 && !val.contains('\x00') && !val.contains('\n') && !val.contains('\r')
+				&& !val.contains('=') {
+				out[key] = val
+			}
+		}
+	}
+	return out
+}
+
+pub fn set_video_subprocess_env(env map[string]string) {
+	filtered := filter_allowlisted_subprocess_env(env)
+	mut st := video_subprocess_env_state_ref()
+	st.mu.@lock()
+	st.env = filtered
+	st.mu.unlock()
+}
+
+fn current_video_subprocess_env() map[string]string {
+	st := video_subprocess_env_state_ref()
+	st.mu.@lock()
+	mut env_copy := map[string]string{}
+	for k, v in st.env {
+		env_copy[k] = v
+	}
+	st.mu.unlock()
+	if env_copy.len == 0 {
+		return default_video_subprocess_env()
+	}
+	return env_copy
+}
 
 // Launch a child process via posix_spawnp (zero fork() ENOMEM risk under large CUDA arenas),
+// using the configured allowlisted subprocess environment (zero raw os.environ() inheritance),
 // drain BOTH stdout and stderr non-blockingly via poll(), enforce max_stdout_bytes and a
 // wall-clock deadline, and SIGKILL on timeout or stdout overflow.
 pub fn run_process_posix_spawn_stdout(bin string, args []string, timeout_ms i64, max_stdout_bytes int) !(int, []u8, string) {
-	mut out_fds := [2]i32{}
-	if C.pipe(&out_fds[0]) != 0 {
+	return run_process_posix_spawn_stdout_with_env(bin, args, timeout_ms, max_stdout_bytes,
+		current_video_subprocess_env())
+}
+
+pub fn run_process_posix_spawn_stdout_with_env(bin string, args []string, timeout_ms i64, max_stdout_bytes int, env map[string]string) !(int, []u8, string) {
+	out_rc, out_rd, out_wr := sys.pipe()
+	if out_rc != 0 {
 		return error('posix_spawnp stdout pipe() failed')
 	}
-	out_rd := out_fds[0]
-	out_wr := out_fds[1]
-	mut err_fds := [2]i32{}
-	if C.pipe(&err_fds[0]) != 0 {
-		C.close(out_rd)
-		C.close(out_wr)
+	err_rc, err_rd, err_wr := sys.pipe()
+	if err_rc != 0 {
+		sys.close(out_rd)
+		sys.close(out_wr)
 		return error('posix_spawnp stderr pipe() failed')
 	}
-	err_rd := err_fds[0]
-	err_wr := err_fds[1]
 	defer {
-		C.close(out_rd)
-		C.close(err_rd)
+		sys.close(out_rd)
+		sys.close(err_rd)
 	}
-	out_flags := C.fcntl(out_rd, C.F_GETFL, 0)
+	out_flags := sys.fcntl_getfl(out_rd)
 	if out_flags >= 0 {
-		C.fcntl(out_rd, C.F_SETFL, out_flags | C.O_NONBLOCK)
+		sys.fcntl_setfl(out_rd, out_flags | sys.o_nonblock)
 	}
-	err_flags := C.fcntl(err_rd, C.F_GETFL, 0)
+	err_flags := sys.fcntl_getfl(err_rd)
 	if err_flags >= 0 {
-		C.fcntl(err_rd, C.F_SETFL, err_flags | C.O_NONBLOCK)
+		sys.fcntl_setfl(err_rd, err_flags | sys.o_nonblock)
 	}
 
-	mut actions := C.posix_spawn_file_actions_t{}
-	if C.posix_spawn_file_actions_init(&actions) != 0 {
-		C.close(out_wr)
-		C.close(err_wr)
-		return error('posix_spawn_file_actions_init failed')
-	}
-	defer {
-		C.posix_spawn_file_actions_destroy(&actions)
-	}
-	dev_null := '/dev/null'
-	mut fa_rc := C.posix_spawn_file_actions_addopen(&actions, 0, dev_null.str, C.O_RDONLY, u32(0))
-	if fa_rc == 0 {
-		fa_rc = C.posix_spawn_file_actions_adddup2(&actions, out_wr, 1)
-	}
-	if fa_rc == 0 {
-		fa_rc = C.posix_spawn_file_actions_adddup2(&actions, err_wr, 2)
-	}
-	if fa_rc == 0 {
-		fa_rc = C.posix_spawn_file_actions_addclose(&actions, out_rd)
-	}
-	if fa_rc == 0 {
-		fa_rc = C.posix_spawn_file_actions_addclose(&actions, out_wr)
-	}
-	if fa_rc == 0 {
-		fa_rc = C.posix_spawn_file_actions_addclose(&actions, err_rd)
-	}
-	if fa_rc == 0 {
-		fa_rc = C.posix_spawn_file_actions_addclose(&actions, err_wr)
-	}
-	if fa_rc != 0 {
-		C.close(out_wr)
-		C.close(err_wr)
-		return error('posix_spawn_file_actions setup failed (rc=${fa_rc})')
-	}
-
-	mut argv_strs := []string{cap: args.len + 1}
-	argv_strs << bin
-	for a in args {
-		argv_strs << a
-	}
-	mut c_argv := []&char{len: argv_strs.len + 1, init: unsafe { nil }}
-	for i, s in argv_strs {
-		c_argv[i] = &char(s.str)
-	}
-
-	env_map := os.environ()
+	env_map := filter_allowlisted_subprocess_env(env)
 	mut env_strs := []string{cap: env_map.len}
-	for k, v in env_map {
-		env_strs << '${k}=${v}'
-	}
-	mut c_envp := []&char{len: env_strs.len + 1, init: unsafe { nil }}
-	for i, s in env_strs {
-		c_envp[i] = &char(s.str)
+	for key in video_subprocess_env_allowlist {
+		if v := env_map[key] {
+			env_strs << '${key}=${v}'
+		}
 	}
 
-	mut pid := i32(0)
-	spawn_rc := C.posix_spawnp(&pid, &char(bin.str), &actions, unsafe { nil }, c_argv.data, c_envp.data)
-	C.close(out_wr)
-	C.close(err_wr)
+	spawn_rc, pid := sys.posix_spawn_argv(bin, args, env_strs, '/dev/null', out_wr, err_wr, [
+		out_rd,
+		out_wr,
+		err_rd,
+		err_wr,
+	])
+	sys.close(out_wr)
+	sys.close(err_wr)
 	if spawn_rc != 0 || pid <= 0 {
 		return error('posix_spawnp(${bin}) failed (rc=${spawn_rc})')
 	}
@@ -280,21 +297,20 @@ pub fn run_process_posix_spawn_stdout(bin string, args []string, timeout_ms i64,
 	mut out_buf := []u8{}
 	mut err_buf := []u8{}
 	mut tmp := [16384]u8{}
-	mut status := i32(0)
 	mut out_eof := false
 	mut err_eof := false
 
 	for {
 		if !out_eof {
 			for {
-				n := C.read(out_rd, &tmp[0], u64(tmp.len))
+				n := sys.read(out_rd, &tmp[0], u64(tmp.len))
 				if n > 0 {
 					if out_buf.len + int(n) > eff_max_out {
-						kill_rc := C.kill(pid, C.SIGKILL)
+						kill_rc := sys.kill_pid(pid, sys.sigkill)
 						if kill_rc != 0 {
 							eprintln('[multimodal.video] kill(${pid}, SIGKILL) failed on stdout overflow: rc=${kill_rc}')
 						}
-						wait_rc := C.waitpid(pid, &status, 0)
+						wait_rc, _ := sys.waitpid(pid, 0)
 						if wait_rc < 0 {
 							eprintln('[multimodal.video] waitpid(${pid}) failed after SIGKILL on stdout overflow')
 						}
@@ -313,7 +329,7 @@ pub fn run_process_posix_spawn_stdout(bin string, args []string, timeout_ms i64,
 		}
 		if !err_eof {
 			for {
-				n := C.read(err_rd, &tmp[0], u64(tmp.len))
+				n := sys.read(err_rd, &tmp[0], u64(tmp.len))
 				if n > 0 {
 					if err_buf.len < 16384 {
 						take := if err_buf.len + int(n) <= 16384 {
@@ -334,11 +350,11 @@ pub fn run_process_posix_spawn_stdout(bin string, args []string, timeout_ms i64,
 			}
 		}
 
-		w := C.waitpid(pid, &status, C.WNOHANG)
+		w, status := sys.waitpid(pid, sys.wnohang)
 		if w == pid {
 			if !out_eof {
 				for {
-					n := C.read(out_rd, &tmp[0], u64(tmp.len))
+					n := sys.read(out_rd, &tmp[0], u64(tmp.len))
 					if n <= 0 {
 						break
 					}
@@ -352,7 +368,7 @@ pub fn run_process_posix_spawn_stdout(bin string, args []string, timeout_ms i64,
 			}
 			if !err_eof {
 				for {
-					n := C.read(err_rd, &tmp[0], u64(tmp.len))
+					n := sys.read(err_rd, &tmp[0], u64(tmp.len))
 					if n <= 0 {
 						break
 					}
@@ -381,36 +397,37 @@ pub fn run_process_posix_spawn_stdout(bin string, args []string, timeout_ms i64,
 
 		elapsed_ms := time.now().unix_milli() - start_ms
 		if elapsed_ms >= eff_timeout_ms {
-			kill_rc := C.kill(pid, C.SIGKILL)
+			kill_rc := sys.kill_pid(pid, sys.sigkill)
 			if kill_rc != 0 {
 				eprintln('[multimodal.video] kill(${pid}, SIGKILL) failed on timeout: rc=${kill_rc}')
 			}
-			wait_rc := C.waitpid(pid, &status, 0)
+			wait_rc, _ := sys.waitpid(pid, 0)
 			if wait_rc < 0 {
 				eprintln('[multimodal.video] waitpid(${pid}) failed after SIGKILL on timeout')
 			}
 			return error('process ${bin} timed out after ${eff_timeout_ms}ms (killed with SIGKILL)')
 		}
 		rem_ms := eff_timeout_ms - elapsed_ms
-		wait_slice := if rem_ms < 25 { i32(rem_ms) } else { i32(25) }
-		mut pfds := [2]C.pollfd{}
-		pfds[0] = C.pollfd{
-			fd:     if out_eof { i32(-1) } else { out_rd }
-			events: i16(C.POLLIN)
-		}
-		pfds[1] = C.pollfd{
-			fd:     if err_eof { i32(-1) } else { err_rd }
-			events: i16(C.POLLIN)
-		}
-		poll_rc := C.poll(&pfds[0], u64(2), wait_slice)
+		wait_slice := if rem_ms < 25 { int(rem_ms) } else { 25 }
+		mut pfds := [
+			sys.SysPollFd{
+				fd:     if out_eof { -1 } else { out_rd }
+				events: sys.pollin
+			},
+			sys.SysPollFd{
+				fd:     if err_eof { -1 } else { err_rd }
+				events: sys.pollin
+			},
+		]
+		poll_rc := sys.poll(mut pfds, wait_slice)
 		if poll_rc < 0 {
-			errno_val := C.errno
-			if errno_val != C.EINTR {
-				kill_rc := C.kill(pid, C.SIGKILL)
+			errno_val := sys.last_errno()
+			if errno_val != sys.eintr {
+				kill_rc := sys.kill_pid(pid, sys.sigkill)
 				if kill_rc != 0 {
 					eprintln('[multimodal.video] kill(${pid}, SIGKILL) failed after poll error: rc=${kill_rc}')
 				}
-				wait_rc := C.waitpid(pid, &status, 0)
+				wait_rc, _ := sys.waitpid(pid, 0)
 				if wait_rc < 0 {
 					eprintln('[multimodal.video] waitpid(${pid}) failed after poll error')
 				}

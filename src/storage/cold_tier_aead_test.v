@@ -200,14 +200,21 @@ fn test_l13b_aead_downgrade_oversized_and_cross_restart_rollback_rejected() {
 	// Corrupted index.epoch sidecar must block AEAD index load (fail-closed, never default to 0).
 	os.write_file(os.join_path(dir, disk_tier_epoch_file), 'corrupt!') or { panic(err) }
 	key_hex := key.hex()
-	os.setenv('ES_COLD_TIER_KEY_HEX', key_hex, true)
+	set_cold_tier_key_hex(key_hex)
 	defer {
-		os.unsetenv('ES_COLD_TIER_KEY_HEX')
+		set_cold_tier_key_hex('')
 	}
 	dt_bad_ep := new_disk_tier(dir, 16)
 	assert dt_bad_ep.aead_load_blocked, 'corrupted index.epoch must set aead_load_blocked'
 	assert dt_bad_ep.aead.aead_load_blocked, 'corrupted index.epoch must propagate aead_load_blocked into ctx'
 	assert dt_bad_ep.page_index.len == 0, 'corrupted index.epoch must refuse index load'
+	mut dt_bad_cfg := new_disk_tier_with_config(DiskTierConfig{
+		dir:     dir
+		max_mb:  16
+		key_hex: key_hex
+	})
+	assert dt_bad_cfg.aead_load_blocked && dt_bad_cfg.aead.aead_load_blocked
+	dt_bad_cfg.aead.close()
 	mut dt_bad_mut := dt_bad_ep
 	mut blocked_seal_err := false
 	_, _, _ = dt_bad_mut.aead.seal_buffer('disk_tier', 0, 'aad'.bytes(), 'pt'.bytes()) or {
@@ -231,9 +238,9 @@ fn test_disk_tier_restart_advances_generation_and_prevents_nonce_reuse() {
 		os.rmdir_all(dir) or {}
 	}
 	key := []u8{len: 32, init: 0x71}
-	os.setenv('ES_COLD_TIER_KEY_HEX', key.hex(), true)
+	set_cold_tier_key_hex(key.hex())
 	defer {
-		os.unsetenv('ES_COLD_TIER_KEY_HEX')
+		set_cold_tier_key_hex('')
 	}
 
 	mut dt1 := new_disk_tier(dir, 16)
@@ -300,9 +307,9 @@ fn test_b2_cross_gen_seal_open_crash_consistency_and_v1_compat() {
 		os.rmdir_all(dir) or {}
 	}
 	key := []u8{len: 32, init: 0x91}
-	os.setenv('ES_COLD_TIER_KEY_HEX', key.hex(), true)
+	set_cold_tier_key_hex(key.hex())
 	defer {
-		os.unsetenv('ES_COLD_TIER_KEY_HEX')
+		set_cold_tier_key_hex('')
 	}
 
 	// 1. Cross-generation seal/open while generation=2 and read_generation=1.

@@ -2,7 +2,7 @@
 module planner
 
 import json2
-import loader
+import loader.runtime
 import os
 
 pub struct UnquantizedMatrix {
@@ -130,7 +130,7 @@ fn classify_bucket(name string) string {
 }
 
 pub fn analyze_model_weights(model_dir string) !ModelWeightProfile {
-	manifest := loader.load_model_manifest(model_dir)!
+	manifest := runtime.load_model_manifest(model_dir)!
 	cfg := manifest.cfg
 	mut n_gdp, mut n_dsa, mut n_moe, mut n_dense := 0, 0, 0, 0
 	if cfg.layer_specs.len > 0 {

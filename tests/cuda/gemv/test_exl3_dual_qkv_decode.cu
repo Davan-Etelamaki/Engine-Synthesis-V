@@ -1,6 +1,7 @@
 // Scope: EXL3 dense/dual/QKV deinterleave decode, group prerotate, MTP shortlist, and NaN poison determinism.
 // Targets: es_gemv_dense, es_gemv_exl3_had_{dual,qkv_deinterleave}, es_mtp_* shortlist kernels.
 // Invariants: max_abs/rel_l2 vs FP32 reference, NaN poison guards, HBM roofline, and sabotage RED arm.
+#include "es_kernels/gemv.h"
 #include "exl3_ref.cuh"
 #include "test_common.cuh"
 #include <cublasLt.h>
@@ -536,7 +537,7 @@ void test_w26_w27_group_prerotate_dual_qkv(const TestArgs& args, int& fails) {
                 d_x,
                 d_a_tr, d_a_suh, d_a_svh, d_ya, n_a, bpw,
                 d_b_tr, d_b_suh, d_b_svh, d_yb, n_b, bpw,
-                rows, k_dim, 0, gstream));
+                rows, k_dim, 0, reinterpret_cast<es_stream_t>(gstream)));
             CUDA_CHECK(cudaStreamEndCapture(gstream, &graph));
             CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
             for (int rep = 0; rep < 5; ++rep) {
@@ -695,7 +696,7 @@ void test_w26_w27_group_prerotate_dual_qkv(const TestArgs& args, int& fails) {
                 d_q_tr, d_q_suh, d_q_svh, d_q_out, d_g_out, q_n, bpw, head_dim,
                 d_k_tr, d_k_suh, d_k_svh, d_k_out, k_n, bpw,
                 d_v_tr, d_v_suh, d_v_svh, d_v_out, v_n, bpw,
-                rows, k_dim, 0, gstream));
+                rows, k_dim, 0, reinterpret_cast<es_stream_t>(gstream)));
             CUDA_CHECK(cudaStreamEndCapture(gstream, &graph));
             CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
             for (int rep = 0; rep < 5; ++rep) {

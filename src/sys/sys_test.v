@@ -1,0 +1,524 @@
+// Scope: Unit and live-host/loopback tests for L1 sys hardware_resource_guard and http_pinned.
+// Targets: parse_proc_meminfo, read_cgroup_mem_for_root, guard_host_ram_alloc, reserve/release,
+//          clamp_host_ram_budget_bytes, probe_hardware_resources_with_gpu, validate_outbound_url,
+//          validate_outbound_redirect, is_private_or_reserved_ip, http_post_json_pinned_capped.
+// Invariants: Corrupt meminfo fails closed, GPU device stats merge cleanly, and SSRF/size/encoding caps reject unsafe targets.
+module sys
+
+import io
+import net
+import os
+import time
+
+struct SysSliceReader {
+	data []u8
+mut:
+	pos int
+}
+
+fn (mut r SysSliceReader) read(mut buf []u8) !int {
+	if r.pos >= r.data.len {
+		return io.Eof{}
+	}
+	mut n := r.data.len - r.pos
+	if n > buf.len {
+		n = buf.len
+	}
+	for i in 0 .. n {
+		buf[i] = r.data[r.pos + i]
+	}
+	r.pos += n
+	return n
+}
+
+fn test_hardware_resource_guard_parsing_cgroup_and_reservations() {
+	valid := 'MemTotal:       65536000 kB\nMemFree:        12000000 kB\nMemAvailable:   32768000 kB\nSwapTotal:       8192000 kB\nSwapFree:        4096000 kB\n'
+	m := parse_proc_meminfo(valid)
+	assert m.ok
+	assert m.total_bytes == u64(65536000) * 1024
+	assert m.available_bytes == u64(32768000) * 1024
+	assert !parse_proc_meminfo('MemTotal: 65536000 kB\n').ok
+	assert !parse_proc_meminfo('MemTotal: 65536000 kB\nMemAvailable: 0 kB\n').ok
+	assert !parse_proc_meminfo('MemTotal: bad\nMemAvailable: bad\n').ok
+
+	assert parse_cgroup_v2_path('0::/user.slice/app.service\n') == 'user.slice/app.service'
+	assert parse_cgroup_v2_path('0::/../../etc/passwd\n') == ''
+	assert parse_cgroup_v1_memory_path('6:cpu,memory:/kubepods/pod1\n') == 'kubepods/pod1'
+
+	tmp_root := os.join_path(os.temp_dir(), 'esv_sys_cg_${os.getpid()}')
+	os.rmdir_all(tmp_root) or {}
+	leaf_dir := os.join_path(tmp_root, 'user.slice', 'app.service')
+	os.mkdir_all(leaf_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp_root) or {}
+	}
+	parent_dir := os.join_path(tmp_root, 'user.slice')
+	os.write_file(os.join_path(parent_dir, 'memory.max'), '17179869184\n') or { panic(err) }
+	os.write_file(os.join_path(parent_dir, 'memory.current'), '4294967296\n') or { panic(err) }
+	os.write_file(os.join_path(leaf_dir, 'memory.max'), 'max\n') or { panic(err) }
+	cg := read_cgroup_mem_for_root('0::/user.slice/app.service\n', tmp_root)
+	assert cg.active
+	assert cg.limit_bytes == u64(16) * 1024 * 1024 * 1024
+	assert cg.available_bytes == u64(12) * 1024 * 1024 * 1024
+
+	assert classify_hardware_bottleneck(&HardwareResourceSnapshot{
+		meminfo_ok:              true
+		host_ram_total_bytes:    100
+		allocatable_bytes:       50
+		host_ram_headroom_ratio: 0.5
+	}) == .none
+	assert classify_hardware_bottleneck(&HardwareResourceSnapshot{
+		meminfo_ok: false
+	}) == .host_ram
+
+	configure_host_ram_guard(2048, 0)
+	defer {
+		configure_host_ram_guard(2048, 0)
+	}
+	hw := probe_hardware_resources_with_gpu('/', [
+		GpuDeviceMemInfo{
+			device_id:   0
+			free_bytes:  u64(6) * 1024 * 1024 * 1024
+			total_bytes: u64(8) * 1024 * 1024 * 1024
+		},
+	])
+	assert hw.meminfo_ok
+	assert hw.host_ram_total_bytes > 0
+	assert hw.process_rss_bytes > 0
+	assert hw.disk_total_bytes > 0
+	assert hw.gpu_devices.len == 1
+	assert hw.gpu_vram_free_bytes == u64(6) * 1024 * 1024 * 1024
+	assert hw.gpu_vram_total_bytes == u64(8) * 1024 * 1024 * 1024
+	assert hw.gpu_device_live_bytes == u64(2) * 1024 * 1024 * 1024
+
+	guard_host_ram_alloc(4096, 'sys_test.small') or { panic(err) }
+	denials0, _, _ := host_ram_guard_stats()
+	if _ := guard_host_ram_alloc(u64(1) << 50, 'sys_test.impossible') {
+		assert false, '1 PiB allocation must be denied'
+	}
+	denials1, _, _ := host_ram_guard_stats()
+	assert denials1 == denials0 + 1
+	sixty_pct := (hw.allocatable_bytes * 6) / 10
+	assert sixty_pct > 0
+	r1 := reserve_host_ram(sixty_pct, 'sys_test.a') or { panic(err) }
+	if _ := reserve_host_ram(sixty_pct, 'sys_test.b') {
+		release_host_ram_reservation(r1)
+		assert false, 'overlapping 60% reservation must be denied'
+	}
+	denials2, _, _ := host_ram_guard_stats()
+	assert denials2 == denials1 + 1
+	release_host_ram_reservation(r1)
+	_, inflight, _ := host_ram_guard_stats()
+	assert inflight == 0
+	clamped := clamp_host_ram_budget_bytes(u64(1) << 50, 'sys_test.clamp') or { panic(err) }
+	assert clamped > 0 && clamped <= hw.effective_available_bytes
+}
+
+fn test_http_pinned_url_guards_and_loopback_caps() {
+	assert !has_control_or_unsafe_url_bytes_swar('https://example.com/v1/chat')
+	assert has_control_or_unsafe_url_bytes_swar('https://example.com/\r\nbad')
+	red := redact_url_for_log('https://user:pass@example.com/secret?token=123#frag')
+	assert red.starts_with('https://example.com#')
+	assert !red.contains('pass') && !red.contains('secret') && !red.contains('token')
+
+	assert is_private_or_reserved_ip('10.0.0.1')
+	assert is_private_or_reserved_ip('169.254.169.254')
+	assert is_private_or_reserved_ip('127.0.0.1')
+	assert is_private_or_reserved_ip('::1')
+	assert !is_private_or_reserved_ip('93.184.216.34')
+
+	validate_outbound_url('https://example.com/v1/chat') or { panic(err) }
+	validate_outbound_redirect('https://example.com/a', 'https://cdn.example.com/b') or {
+		panic(err)
+	}
+	if _ := validate_outbound_redirect('https://example.com/a', 'http://example.com/b') {
+		assert false, 'HTTPS -> HTTP downgrade must be blocked'
+	}
+	for bad_u in [
+		'http://user:pass@127.0.0.1:8080/v1',
+		'http://[fe80::1%eth0]/v1',
+		'http://127.0.0.1:6379/v1',
+		'http://169.254.169.254/latest/meta-data/',
+		'http://10.0.0.1:8080/v1',
+		'http://127.0.0.1:8080/v1',
+	] {
+		if _ := http_post_json_pinned_capped(bad_u, '{}', OutboundPinnedPostOptions{
+			timeout:        2 * time.second
+			max_resp_bytes: 1024
+			allow_loopback: false
+		}) {
+			assert false, 'must reject outbound POST target: ${bad_u}'
+		}
+	}
+
+	mut listener := net.listen_tcp(.ip, '127.0.0.1:0') or { panic(err) }
+	port := (listener.addr() or { panic(err) }).port() or { panic(err) }
+	srv := spawn fn (mut l net.TcpListener) {
+		for {
+			mut conn := l.accept() or { break }
+			mut buf := []u8{len: 4096}
+			n := conn.read(mut buf) or { 0 }
+			req := if n > 0 { buf[..n].bytestr() } else { '' }
+			resp := if req.starts_with('POST /big ') {
+				body := 'A'.repeat(256)
+				'HTTP/1.1 200 OK\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}'
+			} else if req.starts_with('POST /gzip ') {
+				'HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok'
+			} else if req.starts_with('POST /te ') {
+				'HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nConnection: close\r\n\r\nok'
+			} else {
+				'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{"ok":true}'
+			}
+			conn.write_string(resp) or {}
+			conn.close() or {}
+		}
+	}(mut listener)
+	defer {
+		listener.close() or {}
+		srv.wait()
+	}
+
+	ok := http_post_json_pinned_capped('http://127.0.0.1:${port}/ok', '{"x":1}', OutboundPinnedPostOptions{
+		timeout:        2 * time.second
+		max_resp_bytes: 64
+		allow_loopback: true
+	}) or { panic(err) }
+	assert ok.status_code == 200
+	assert ok.body == '{"ok":true}'
+
+	if _ := http_post_json_pinned_capped('http://127.0.0.1:${port}/big', '{}', OutboundPinnedPostOptions{
+		timeout:        2 * time.second
+		max_resp_bytes: 64
+		allow_loopback: true
+	}) {
+		assert false, 'oversized response must be rejected'
+	}
+	if _ := http_post_json_pinned_capped('http://127.0.0.1:${port}/gzip', '{}', OutboundPinnedPostOptions{
+		timeout:        2 * time.second
+		max_resp_bytes: 64
+		allow_loopback: true
+	}) {
+		assert false, 'unexpected Content-Encoding must be rejected'
+	}
+	if _ := http_post_json_pinned_capped('http://127.0.0.1:${port}/te', '{}', OutboundPinnedPostOptions{
+		timeout:        2 * time.second
+		max_resp_bytes: 64
+		allow_loopback: true
+	}) {
+		assert false, 'unexpected Transfer-Encoding must be rejected'
+	}
+}
+
+fn test_http_pinned_parsing_redirect_and_chunked_helpers() {
+	// Strict port parsing.
+	assert (parse_strict_port('80') or { panic(err) }) == 80
+	assert (parse_strict_port('443') or { panic(err) }) == 443
+	assert (parse_strict_port('65535') or { panic(err) }) == 65535
+	for bad_p in ['', '0', '65536', '80a', '123456'] {
+		if _ := parse_strict_port(bad_p) {
+			assert false, 'invalid port must be rejected: ${bad_p}'
+		}
+	}
+
+	// Obfuscated IP literal detection.
+	assert is_obfuscated_ip_literal('0x7f000001')
+	assert is_obfuscated_ip_literal('2130706433')
+	assert is_obfuscated_ip_literal('0177.0.0.1')
+	assert is_obfuscated_ip_literal('0x7f.0.0.1')
+	assert is_obfuscated_ip_literal('0177.0.0.1.')
+	assert !is_obfuscated_ip_literal('93.184.216.34')
+	assert !is_obfuscated_ip_literal('example.com')
+	assert !is_obfuscated_ip_literal('::1')
+
+	// Unconditionally denied outbound IPs (metadata, unspecified, multicast, link-local, zoneid).
+	meta_ip := ['100', '100', '100', '200'].join('.')
+	for denied in ['0.0.0.0', '169.254.169.254', meta_ip, '224.0.0.1', '::',
+		'::ffff:169.254.169.254', 'fe80::1', 'fec0::1', 'ff02::1', 'fd00:ec2::254', '',
+		'fe80::1%eth0'] {
+		assert is_unconditionally_denied_outbound_ip(denied), 'must deny: ${denied}'
+	}
+	assert !is_unconditionally_denied_outbound_ip('93.184.216.34')
+	assert !is_unconditionally_denied_outbound_ip('127.0.0.1')
+
+	// RFC 3986 redirect URL resolution.
+	assert resolve_redirect_url('https://example.com/a/b/c.png', 'd.png') == 'https://example.com/a/b/d.png'
+	assert resolve_redirect_url('https://example.com/a/b/c.png', '../x.png') == 'https://example.com/a/x.png'
+	assert resolve_redirect_url('https://example.com/a/b/c.png', './e.png?v=2') == 'https://example.com/a/b/e.png?v=2'
+	assert resolve_redirect_url('https://example.com/a/b/c.png', '/root/../img.png') == 'https://example.com/img.png'
+	assert resolve_redirect_url('https://example.com/a/b/c.png', '//cdn.example.com/z.png') == 'https://cdn.example.com/z.png'
+	assert resolve_redirect_url('https://example.com/a/b/c.png', '?next=1') == 'https://example.com/a/b/c.png?next=1'
+	assert resolve_redirect_url('https://example.com/a/b/c.png', 'ftp://evil.example/a') == 'ftp://evil.example/a'
+	assert resolve_redirect_url('https://example.com/a/b/c.png', 'javascript:alert(1)') == 'javascript:alert(1)'
+
+	// Strict HTTP status line parsing.
+	assert (parse_strict_http_status_line('HTTP/1.1 200 OK') or { panic(err) }) == 200
+	assert (parse_strict_http_status_line('HTTP/2 404') or { panic(err) }) == 404
+	for bad_sl in ['FTP/1.1 200 OK', 'HTTP/1.1', 'HTTP/1.1 20', 'HTTP/1.1 2000 OK',
+		'HTTP/1.1 2a0 OK', 'HTTP/1.1 099 Low', 'HTTP/1.1 600 High'] {
+		if _ := parse_strict_http_status_line(bad_sl) {
+			assert false, 'invalid status line must be rejected: ${bad_sl}'
+		}
+	}
+
+	// Strict Content-Length parsing.
+	assert (parse_strict_content_length('0') or { panic(err) }) == 0
+	assert (parse_strict_content_length('  1024  ') or { panic(err) }) == 1024
+	for bad_cl in ['', '-1', '12a', '1234567890123456789', '9999999999999999'] {
+		if _ := parse_strict_content_length(bad_cl) {
+			assert false, 'invalid Content-Length must be rejected: ${bad_cl}'
+		}
+	}
+
+	// Chunked body decoding (valid multi-chunk + extension + trailer, plus rejection paths).
+	deadline := time.sys_mono_now() + i64(5 * time.second)
+	mut r_ok := SysSliceReader{
+		data: '5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Tr: ok\r\n\r\n'.bytes()
+	}
+	decoded := decode_chunked_body_capped(mut r_ok, []u8{}, 64, deadline) or { panic(err) }
+	assert decoded.bytestr() == 'hello world'
+	mut r_init := SysSliceReader{
+		data: 'ld\r\n0\r\n\r\n'.bytes()
+	}
+	decoded_init := decode_chunked_body_capped(mut r_init, '5\r\nwor'.bytes(), 64, deadline) or {
+		panic(err)
+	}
+	assert decoded_init.bytestr() == 'world'
+	for bad_chunk in [
+		'10\r\n0123456789abcdef\r\n0\r\n\r\n',
+		'zz\r\nhi\r\n0\r\n\r\n',
+		'2\r\nhiXX0\r\n\r\n',
+		'2\nhi\r\n0\r\n\r\n',
+	] {
+		mut r_bad := SysSliceReader{
+			data: bad_chunk.bytes()
+		}
+		if _ := decode_chunked_body_capped(mut r_bad, []u8{}, 8, deadline) {
+			assert false, 'invalid chunked body must be rejected: ${bad_chunk}'
+		}
+	}
+}
+
+fn test_sys_posix_io_ipc_shm_atomic_and_config_helpers() {
+	tmp_dir := os.join_path(os.temp_dir(), 'esv_sys_cov_${os.getpid()}')
+	os.rmdir_all(tmp_dir) or {}
+	os.mkdir_all(tmp_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+
+	// File I/O: write_atomic_exclusive, read_all_regular_safe, pread_o_direct_aligned.
+	io_path := os.join_path(tmp_dir, 'aligned.bin')
+	mut payload := []u8{len: 4096}
+	for i := 0; i < payload.len; i++ {
+		payload[i] = u8((i * 37 + 13) & 0xff)
+	}
+	write_atomic_exclusive(io_path, payload, 'sys_test.write') or { panic(err) }
+	read_back := read_all_regular_safe(io_path, 'sys_test.read') or { panic(err) }
+	assert read_back == payload
+	direct_back := pread_o_direct_aligned(io_path, 0, 4096, 4096, 'sys_test.odirect') or {
+		panic(err)
+	}
+	assert direct_back == payload
+	_ = is_fuse_fs(tmp_dir)
+
+	// CRC32C (RFC 3720 test vector) and acquire/release atomics.
+	check_bytes := '123456789'.bytes()
+	hw_crc := crc32c_hw(check_bytes.data, u64(check_bytes.len))
+	$if sse42_crc32c ? || arm64_crc32c ? {
+		assert hw_crc == u32(0xe3069283)
+	} $else {
+		assert hw_crc == u32(0) || hw_crc == u32(0xe3069283)
+	}
+	mut cell := u32(0)
+	atomic_store_release_u32(&cell, u32(0x12345678))
+	assert atomic_load_acquire_u32(&cell) == u32(0x12345678)
+
+	// IP formatting helpers.
+	assert (inet_ntop_v4([u8(127), 0, 0, 1]) or { panic('v4') }) == '127.0.0.1'
+	assert (inet_ntop_v6([u8(0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]) or {
+		panic('v6')
+	}) == '::1'
+
+	// Syscall wrapper (invalid syscall number returns negative errno safely).
+	assert uring_syscall(-1, 0, 0, 0, 0, 0, 0) < 0
+
+	// pipe + writev (small stack path and >64 heap path).
+	p_rc, rfd, wfd := pipe()
+	assert p_rc == 0 && rfd >= 0 && wfd >= 0
+	defer {
+		_ = close(rfd)
+		_ = close(wfd)
+	}
+	a := 'hello '
+	b := 'world'
+	assert writev(wfd, [
+		SysIoVec{ base: a.str, len: u64(a.len) },
+		SysIoVec{ base: b.str, len: u64(b.len) },
+	]) == i64(a.len + b.len)
+	mut many_iovs := []SysIoVec{cap: 65}
+	ch := 'z'
+	for _ in 0 .. 65 {
+		many_iovs << SysIoVec{ base: ch.str, len: 1 }
+	}
+	assert writev(wfd, many_iovs) == 65
+
+	// waitpid with a real spawned /bin/true child.
+	spawn_rc, pid := posix_spawn_argv('/bin/true', [], [], '', -1, -1, [])
+	assert spawn_rc == 0 && pid > 0
+	wpid, wstatus := waitpid(pid, 0)
+	assert wpid == pid && wstatus == 0
+
+	// setsockopt_int + shutdown_fd on a loopback TCP pair.
+	mut listener := net.listen_tcp(.ip, '127.0.0.1:0') or { panic(err) }
+	port := (listener.addr() or { panic(err) }).port() or { panic(err) }
+	mut cli := net.dial_tcp('127.0.0.1:${port}') or { panic(err) }
+	mut srv := listener.accept() or { panic(err) }
+	defer {
+		srv.close() or {}
+		cli.close() or {}
+		listener.close() or {}
+	}
+	assert setsockopt_int(cli.sock.handle, ipproto_tcp, tcp_nodelay, 1) == 0
+	assert shutdown_fd(cli.sock.handle, shut_wr) == 0
+
+	// Unix domain socket helpers: listen, connect, accept, recv timeout, peer UID.
+	sock_path := os.join_path(tmp_dir, 'u.sock')
+	lfd := unix_listen(sock_path)
+	assert lfd >= 0
+	cfd := unix_connect(sock_path)
+	assert cfd >= 0
+	sfd := unix_accept(lfd)
+	assert sfd >= 0
+	defer {
+		_ = close(sfd)
+		_ = close(cfd)
+		_ = close(lfd)
+	}
+	assert set_recv_timeout_ms(sfd, 250) == 0
+	assert check_peer_uid(sfd) == 0
+
+	// Dynamic loader wrappers (libc.so.6 symbol lookup + clean close).
+	h := dlopen('libc.so.6', rtld_lazy_flag | rtld_local_flag)
+	assert h != unsafe { nil }
+	assert dlsym(h, 'malloc') != unsafe { nil }
+	assert dlclose(h) == 0
+
+	// Init-once startup config cells + profiler + NVML gate + SHM telemetry.
+	configure_profiler(ProfilerConfig{ enable_nvtx: false })
+	tr := new_nvtx_tracer_with_config(false, ProfilerConfig{ enable_nvtx: false })
+	assert !tr.enabled
+	configure_nvml_probe(NvmlProbeConfig{ disable_nvml: true })
+	_ = desktop_compositor_present()
+	assert !nvml_allowed()
+	configure_runtime_dir(RuntimeDirConfig{ xdg_runtime_dir: tmp_dir })
+	assert shm_telemetry_dir().ends_with('engine-synthesis-shm')
+	assert shm_telemetry_path(18888).contains('esv_telemetry_18888.shm')
+	wrote_shm := write_shm_telemetry(18888, '{"ok":true}') or { panic(err) }
+	assert wrote_shm.len > 0
+	assert (read_shm_telemetry(18888) or { panic(err) }) == '{"ok":true}'
+}
+
+fn test_sys_remaining_coverage_helpers() {
+	tmp_dir := os.join_path(os.temp_dir(), 'esv_sys_rem_${os.getpid()}')
+	os.rmdir_all(tmp_dir) or {}
+	os.mkdir_all(tmp_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+
+	// statvfs helpers.
+	vfs := statvfs_info('/') or { panic(err) }
+	assert vfs.total_bytes > 0
+	assert (statvfs_free_bytes('/') or { panic(err) }) > 0
+
+	// HTTP header/IP/URL helpers.
+	assert has_header_ctl_byte('bad\r\nval')
+	assert !has_header_ctl_byte('clean-value')
+	assert (inet_pton_v4('127.0.0.1') or { panic('v4') }) == [u8(127), 0, 0, 1]!
+	v6 := inet_pton_v6('::1') or { panic('v6') }
+	assert v6[15] == 1 && v6[0] == 0
+	parts := parse_outbound_url_parts('https://example.com:443/path') or { panic(err) }
+	assert parts.host == 'example.com' && parts.port == 443
+	ips := resolve_host_ips('127.0.0.1') or { panic(err) }
+	assert ips.len > 0
+
+	// C heap & mmap helpers.
+	p1 := c_malloc(64)
+	p2 := c_malloc(64)
+	assert p1 != unsafe { nil } && p2 != unsafe { nil }
+	_ = c_memset(p1, 0x5a, 64)
+	_ = c_memcpy(p2, p1, 64)
+	prefetch_read(p2, 1)
+	volatile_zero(p1, 64)
+	assert unsafe { (&u8(p1))[0] } == 0
+	assert unsafe { (&u8(p2))[0] } == 0x5a
+	c_free(p1)
+	c_free(p2)
+
+	pg := mmap(unsafe { nil }, 4096, prot_read | prot_write, map_private | map_anonymous, -1, 0)
+	assert pg != map_failed
+	assert madvise(pg, 4096, madv_willneed) == 0
+	_ = mlock(pg, 4096)
+	_ = munlock(pg, 4096)
+	_ = msync(pg, 4096, ms_async)
+	assert munmap(pg, 4096) == 0
+
+	// POSIX fs helpers.
+	f1 := os.join_path(tmp_dir, 'f1.bin')
+	f2 := os.join_path(tmp_dir, 'f2.bin')
+	fd := open_mode(f1, o_rdwr | o_creat | o_cloexec, u32(0o600))
+	assert fd >= 0
+	assert ftruncate(fd, 128) == 0
+	assert fdatasync(fd) == 0
+	assert posix_fadvise(fd, 0, 128, 0) == 0
+	st_rc, st := fstat(fd)
+	assert st_rc == 0 && st.is_reg() && st.size == 128
+	sta_rc, sta := fstatat(-100, f1, at_symlink_nofollow)
+	assert sta_rc == 0 && sta.is_reg()
+	fl := fcntl_getfl(fd)
+	assert fl >= 0 && fcntl_setfl(fd, fl) == 0
+	fdesc := fcntl_getfd(fd)
+	assert fdesc >= 0 && fcntl_setfd(fd, fdesc) == 0
+	assert fcntl_set_lock(fd, 6, 1, 0, 0, 0, 0) == 0 // F_SETLK, F_WRLCK, SEEK_SET
+	_ = close(fd)
+	assert renameat2(-100, f1, -100, f2, 0) == 0
+	assert unlinkat(-100, f2, 0) == 0
+	f3 := os.join_path(tmp_dir, 'f3.bin')
+	fd3 := open_mode(f3, o_wronly | o_creat | o_cloexec, u32(0o600))
+	assert fd3 >= 0
+	_ = close(fd3)
+	assert unlink(f3) == 0
+	_ = last_errno()
+
+	// Process, thread, poll, and recv helpers.
+	ignore_sigpipe()
+	assert current_thread_id() != 0
+	assert poll_sleep_ms(0) == 0
+	p_rc, rfd, wfd := pipe()
+	assert p_rc == 0
+	defer {
+		_ = close(rfd)
+		_ = close(wfd)
+	}
+	mut pfds := [SysPollFd{ fd: wfd, events: i16(0x0004) }] // POLLOUT
+	assert poll(mut pfds, 10) >= 0
+	prc, _ := poll_single(wfd, i16(0x0004), 10)
+	assert prc >= 0
+	mut ln := net.listen_tcp(.ip, '127.0.0.1:0') or { panic(err) }
+	port := (ln.addr() or { panic(err) }).port() or { panic(err) }
+	mut cli := net.dial_tcp('127.0.0.1:${port}') or { panic(err) }
+	mut srv := ln.accept() or { panic(err) }
+	defer {
+		srv.close() or {}
+		cli.close() or {}
+		ln.close() or {}
+	}
+	cli.write_string('Z') or { panic(err) }
+	mut rb := [4]u8{}
+	assert recv(srv.sock.handle, &rb[0], 1, 0) == 1 && rb[0] == `Z`
+	sp_rc, child_pid := posix_spawn_argv('/bin/sleep', ['5'], [], '', -1, -1, [])
+	assert sp_rc == 0 && child_pid > 0
+	assert kill_pid(child_pid, sigkill) == 0
+	wpid, _ := waitpid(child_pid, 0)
+	assert wpid == child_pid
+}

@@ -1,5 +1,6 @@
 module main
 
+import corpus
 import crypto.sha256
 import os
 
@@ -210,10 +211,23 @@ fn is_forbidden_dynamic_script(rel string) bool {
 	return false
 }
 
+// is_allowed_admin_js permits only the ES-module shim and modular Admin UI
+// sources embedded by tools/admin-ui/gen_assets.sh, rejecting traversal paths.
+fn is_allowed_admin_js(rel string) bool {
+	if !rel.ends_with('.js') {
+		return false
+	}
+	if rel == 'web/admin.js' {
+		return true
+	}
+	return rel.starts_with('web/admin/js/') && !rel.contains('..') && !rel.contains('\\')
+		&& !rel.contains('//')
+}
+
 fn parse_uint_digits(data []u8, pos int) (int, int) {
 	mut i := pos
 	mut val := 0
-	for i < data.len && is_digit(data[i]) {
+	for i < data.len && corpus.is_digit(data[i]) {
 		val = val * 10 + int(data[i] - `0`)
 		i++
 		if i - pos > 6 {
@@ -248,7 +262,7 @@ fn validate_hygiene_match(data []u8, m AcMatch, skip_ip bool) (bool, bool) {
 		14 {
 			// [a-zA-Z0-9-]+\.ts\.net([^a-zA-Z0-9_]|$)
 			left_ok := s > 0 && is_host_char(data[s - 1])
-			right_ok := e >= n || !is_ident_char(data[e])
+			right_ok := e >= n || !corpus.is_ident_char(data[e])
 			return left_ok && right_ok, false
 		}
 		15, 16, 17, 18, 19, 20, 21, 22 {
@@ -260,7 +274,7 @@ fn validate_hygiene_match(data []u8, m AcMatch, skip_ip bool) (bool, bool) {
 			if skip_ip {
 				return false, true
 			}
-			if s > 0 && is_ident_char(data[s - 1]) {
+			if s > 0 && corpus.is_ident_char(data[s - 1]) {
 				return false, true
 			}
 			o2, d2 := parse_uint_digits(data, e)
@@ -286,7 +300,7 @@ fn validate_hygiene_match(data []u8, m AcMatch, skip_ip bool) (bool, bool) {
 				return false, true
 			}
 			p += d4
-			if p < n && is_ident_char(data[p]) {
+			if p < n && corpus.is_ident_char(data[p]) {
 				return false, true
 			}
 			return true, true
@@ -296,7 +310,7 @@ fn validate_hygiene_match(data []u8, m AcMatch, skip_ip bool) (bool, bool) {
 			if skip_ip {
 				return false, true
 			}
-			if s > 0 && is_ident_char(data[s - 1]) {
+			if s > 0 && corpus.is_ident_char(data[s - 1]) {
 				return false, true
 			}
 			_, d3 := parse_uint_digits(data, e)
@@ -313,7 +327,7 @@ fn validate_hygiene_match(data []u8, m AcMatch, skip_ip bool) (bool, bool) {
 				return false, true
 			}
 			p += d4
-			if p < n && is_ident_char(data[p]) {
+			if p < n && corpus.is_ident_char(data[p]) {
 				return false, true
 			}
 			return true, true
@@ -463,7 +477,7 @@ fn list_hygiene_files(repo_root string, explicit_files []string) []string {
 			return out
 		}
 	}
-	abs_files := walk_corpus(repo_root, default_skip_dirs())
+	abs_files := corpus.walk_corpus(repo_root, corpus.default_skip_dirs())
 	prefix := repo_root.trim_right('/') + '/'
 	mut rels := []string{cap: abs_files.len}
 	for f in abs_files {
@@ -499,8 +513,8 @@ fn run_public_hygiene(repo_root string, explicit_files []string) int {
 			filename_hits++
 			continue
 		}
-		if f.ends_with('.js') && f != 'web/admin.js' {
-			eprintln('FAIL [public-hygiene:js-outside-web] forbidden JS asset outside web/admin.js: ${f}')
+		if f.ends_with('.js') && !is_allowed_admin_js(f) {
+			eprintln('FAIL [public-hygiene:js-outside-web] forbidden JS asset outside web/admin.js or web/admin/js/: ${f}')
 			filename_hits++
 			continue
 		}
@@ -513,13 +527,13 @@ fn run_public_hygiene(repo_root string, explicit_files []string) int {
 	ac := new_hashed_hygiene_matcher()
 	ac_ref := &ac
 
-	worker_outs := parallel_map[HygieneWorkerOut](scan_targets, fn [clean_root, ac_ref] (chunk []string) HygieneWorkerOut {
+	worker_outs := corpus.parallel_map[HygieneWorkerOut](scan_targets, fn [clean_root, ac_ref] (chunk []string) HygieneWorkerOut {
 		mut out := HygieneWorkerOut{}
 		for rel in chunk {
 			full := '${clean_root}/${rel}'
-			mut mf := open_mapped_file(full) or { continue }
+			mut mf := corpus.open_mapped_file(full) or { continue }
 			data := mf.bytes()
-			if data.len > 0 && !is_binary_buffer(data) {
+			if data.len > 0 && !corpus.is_binary_buffer(data) {
 				skip_ip := rel == 'src/multimodal/vision_test.v'
 				matches := ac_ref.find_all(data)
 				if matches.len > 0 {

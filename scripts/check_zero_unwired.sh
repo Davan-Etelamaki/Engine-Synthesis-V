@@ -3,9 +3,9 @@ set -euo pipefail
 trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]}:${LINENO}: command failed (rc=${rc}): ${BASH_COMMAND}" >&2; exit ${rc}' ERR
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-# shellcheck source=lib/cpu_budget.sh
-source "${SCRIPT_DIR}/lib/cpu_budget.sh"
-source "${SCRIPT_DIR}/lib/zero_unwired_cuda_managed_scan.sh"
+# shellcheck source=lib/verify_cov/cpu_budget.sh
+source "${SCRIPT_DIR}/lib/verify_cov/cpu_budget.sh"
+source "${SCRIPT_DIR}/lib/gate_helpers/zero_unwired_cuda_managed_scan.sh"
 REPORT_ONLY=0
 JSON_OUT=0
 SELF_TEST=0
@@ -36,15 +36,15 @@ while [[ $# -gt 0 ]]; do
             cat <<'EOF'
 Usage: check_zero_unwired.sh [--report-only] [--self-test] [--live-coverage <BASE_URL>]
 Checks Engine-Synthesis-V for unwired production symbols and static/live watchdogs:
-  1. Every es_* export in kernels/include/es_kernels.h has a live non-test caller
+  1. Every es_* export in kernels/include/es_kernels/*.h (plus optional es_kernels.h) has a live non-test caller
      in src/ (excluding src/cuda/) or is called by another .cu kernel.
-  2. Every pub fn in src/cuda/ffi*.v has a non-test caller in src/ (excluding src/cuda/).
+  2. Every pub fn in src/cuda/**/ffi*.v has a non-test caller in src/ (excluding src/cuda/).
   3. Every field of RuntimeConfig in src/config/runtime_config.v is read in non-test
      production code outside runtime_config.v / knob_descriptors.v.
-  4. Static watchdogs: zero .py files, zero sleep in scripts/*.sh, no raw C.fork() in src/,
+  4. Static watchdogs: zero .py files, zero sleep in scripts/, no raw C.fork() in src/,
      zero cudaMallocManaged in kernels/, and ISA/CUDA-13.4 guard in es_l2_hint.cuh.
   5. Optional --live-coverage <BASE_URL>: live /debug/kernel-coverage zero-fault watchdog.
-  6. Production-only reachability of model entrypoints in src/model/*.v
+  6. Production-only reachability of model entrypoints in src/model/**/*.v
      (Qwen4ExpModel propose_/append_/capture_/forward_/verify_* and
       DFlashDrafter capture_/append_/forward_/propose_*): every entrypoint
      must have >= 1 non-comment call site in non-test production files.
@@ -61,15 +61,20 @@ EOF
     esac
 done
 HEADER_FILE="${REPO_ROOT}/kernels/include/es_kernels.h"
+HEADER_DIR="${REPO_ROOT}/kernels/include/es_kernels"
 CONFIG_FILE="${REPO_ROOT}/src/config/runtime_config.v"
 CUDA_DIR="${REPO_ROOT}/kernels/cuda"
 SRC_DIR="${REPO_ROOT}/src"
-for req in "${HEADER_FILE}" "${CONFIG_FILE}" "${CUDA_DIR}" "${SRC_DIR}"; do
+for req in "${CONFIG_FILE}" "${CUDA_DIR}" "${SRC_DIR}"; do
     if [[ ! -e "${req}" ]]; then
         echo "FATAL: required path missing: ${req}" >&2
         exit 2
     fi
 done
+if [[ ! -d "${HEADER_DIR}" && ! -f "${HEADER_FILE}" ]]; then
+    echo "FATAL: neither ${HEADER_DIR} nor ${HEADER_FILE} exists" >&2
+    exit 2
+fi
 if ! command -v rg >/dev/null 2>&1; then
     echo "FATAL: rg is required" >&2
     exit 2
@@ -91,8 +96,8 @@ ZW_RE_RECV='^\([^)]*\)[[:blank:]]+'
 ZW_RE_PUBFN='^[[:space:]]*pub fn '
 ZW_RE_M1='[])}]\.[a-zA-Z0-9_]+$'
 ZW_RE_RECVN='^pub fn \([^)]*\)[[:blank:]]+'
-# shellcheck source=scripts/lib/zero_unwired_helpers.sh
-source "${SCRIPT_DIR}/lib/zero_unwired_helpers.sh"
+# shellcheck source=scripts/lib/gate_helpers/zero_unwired_helpers.sh
+source "${SCRIPT_DIR}/lib/gate_helpers/zero_unwired_helpers.sh"
 scan_repo_pub_fn_unwired() {
     local scan_src_dir="$1"
     local out_file="$2"
@@ -134,7 +139,7 @@ scan_repo_pub_fn_unwired() {
         rel="$f"
         if [[ "$rel" == "$scan_src_dir/"* ]]; then rel="${rel#"$scan_src_dir"/}"; fi
         if [[ "$rel" == */* ]]; then
-            mod="${rel%%/*}"
+            mod="${rel%/*}"
         else
             mod="__root__"
         fi
@@ -156,7 +161,7 @@ scan_repo_pub_fn_unwired() {
             _zw_strip "$raw_line"; line="$_zw_strip_out"
             [[ -z "$line" ]] && continue
             if [[ "$line" =~ ^[[:blank:]]*import[[:blank:]]+[A-Za-z0-9_.]+ ]]; then
-                local imp="$line" imp_alias="" imp_base="" cut imp_match
+                local imp="$line" imp_alias="" imp_base="" imp_path="" cut imp_match
                 if [[ "$imp" =~ ^[[:blank:]]*import[[:blank:]]+ ]]; then imp="${imp:${#BASH_REMATCH[0]}}"; fi
                 if [[ "$imp" =~ [[:blank:]]+as[[:blank:]]+[A-Za-z0-9_]+ ]]; then
                     imp_match="${BASH_REMATCH[0]}"
@@ -174,9 +179,18 @@ scan_repo_pub_fn_unwired() {
                 fi
                 while [[ "$imp" == *" " || "$imp" == *$'\t' ]]; do imp="${imp%?}"; done
                 imp_base="${imp##*.}"
-                mod_imports["${cur_mod}${sep}${imp_base}"]=1
+                imp_path="${imp//./\/}"
                 mod_imports["${cur_mod}${sep}${imp}"]=1
-                if [[ -n "$imp_alias" ]]; then import_alias["${cur_mod}${sep}${imp_alias}"]="$imp_base"; fi
+                mod_imports["${cur_mod}${sep}${imp_path}"]=1
+                if [[ "$imp_path" == src/* ]]; then
+                    mod_imports["${cur_mod}${sep}${imp_path#src/}"]=1
+                fi
+                if [[ "$imp" != *.* ]]; then
+                    mod_imports["${cur_mod}${sep}${imp_base}"]=1
+                fi
+                if [[ -n "$imp_alias" ]]; then
+                    import_alias["${cur_mod}${sep}${imp_alias}"]="${imp_path#src/}"
+                fi
             fi
             if (( depth == 0 )) && [[ "$line" =~ $re_iface ]]; then
                 local iface_full="${BASH_REMATCH[0]}" iname ipub=0 cur_if
@@ -315,8 +329,14 @@ scan_repo_pub_fn_unwired() {
                     var_alias["${cur_mod}${sep}${cur_fn}${sep}${lv}"]="$rhs_a"
                 fi
             fi
-            if (( ! is_def_line )) && [[ "$line" == *"("* ]]; then
-                local cscan="$line" cp cname mm tw3
+            local body_line=""
+            if (( ! is_def_line )); then
+                body_line="$line"
+            elif [[ "$line" == *"{"* ]]; then
+                body_line="${line#*"{"}"
+            fi
+            if [[ -n "$body_line" ]] && [[ "$body_line" == *"("* ]]; then
+                local cscan="$body_line" cp cname mm tw3
                 while [[ "$cscan" == *"("* ]]; do
                     cp="${cscan%%"("*}"
                     cscan="${cscan#*"("*}"
@@ -360,8 +380,8 @@ scan_repo_pub_fn_unwired() {
                     fi
                 done
             fi
-            if (( ! is_def_line )); then
-                local refs="$line" tok
+            if [[ -n "$body_line" ]]; then
+                local refs="$body_line" tok
                 refs="${refs//[!a-zA-Z0-9_]/ }"
                 local -a rparts=()
                 IFS=' ' read -r -a rparts <<< "$refs"
@@ -385,6 +405,15 @@ scan_repo_pub_fn_unwired() {
             fi
         done < "$f"
     done
+    _zw_mod_imported() {
+        local caller="$1" target="$2"
+        if [[ -n "${mod_imports["${caller}${sep}${target}"]+x}" ]]; then return 0; fi
+        if [[ "$target" == */* ]]; then
+            local tdot="${target//\//.}"
+            if [[ -n "${mod_imports["${caller}${sep}${tdot}"]+x}" ]]; then return 0; fi
+        fi
+        return 1
+    }
     local i ci ii mi j nm_i sat live dm dr dp fn m_mod m_name m_qual m_qt cm
     for ((ci = 1; ci <= n_fcalls; ci++)); do
         local f_mod="${fc_mod[ci]}" f_name="${fc_fn[ci]}"
@@ -403,7 +432,11 @@ scan_repo_pub_fn_unwired() {
             typed_m_mod_hit["${mm_mod}${sep}${mm_qt}${sep}${mm_name}"]=1
         else
             untyped_m_mod_hit["${mm_mod}${sep}${mm_name}"]=1
-            if [[ -n "$mm_qual" ]]; then untyped_m_qual_hit["${mm_mod}${sep}${mm_qual}${sep}${mm_name}"]=1; fi
+            if [[ -n "$mm_qual" ]]; then
+                local mm_qmod="${import_alias["${mm_mod}${sep}${mm_qual}"]-}"
+                [[ -z "$mm_qmod" ]] && mm_qmod="$mm_qual"
+                untyped_m_qual_hit["${mm_mod}${sep}${mm_qmod}${sep}${mm_name}"]=1
+            fi
             untyped_m_fn_mods["$mm_name"]="${untyped_m_fn_mods["$mm_name"]-} ${mm_mod}"
         fi
     done
@@ -422,7 +455,7 @@ scan_repo_pub_fn_unwired() {
                 IFS=' ' read -r -a mlist <<< "${untyped_m_fn_mods[$fn]}"
                 for cm in "${mlist[@]}"; do
                     [[ -z "$cm" || "$cm" == "$dm" ]] && continue
-                    if [[ -n "${mod_imports["${cm}${sep}${dm}"]+x}" ]]; then
+                    if _zw_mod_imported "$cm" "$dm"; then
                         live=1
                         break
                     fi
@@ -433,7 +466,7 @@ scan_repo_pub_fn_unwired() {
                 for ((ii = 1; ii <= n_ifaces; ii++)); do
                     local ik="${iface_keys[ii]}" im="${iface_mod[${iface_keys[ii]}]}" ip="${iface_pub[${iface_keys[ii]}]}" in_n="${iface_name[${iface_keys[ii]}]}"
                     if [[ -z "${iface_has_m["${ik}${sep}${fn}"]+x}" ]]; then continue; fi
-                    if [[ "$dm" != "$im" ]] && { (( ! ip )) || [[ -z "${mod_imports["${dm}${sep}${im}"]+x}" ]]; }; then
+                    if [[ "$dm" != "$im" ]] && { (( ! ip )) || ! _zw_mod_imported "$dm" "$im"; }; then
                         continue
                     fi
                     local -a im_list=()
@@ -459,7 +492,7 @@ scan_repo_pub_fn_unwired() {
                         local -a mlist=()
                         IFS=' ' read -r -a mlist <<< "${untyped_m_fn_mods[$fn]}"
                         for cm in "${mlist[@]}"; do
-                            if [[ -n "$cm" && -n "${mod_imports["${cm}${sep}${im}"]+x}" ]]; then
+                            if [[ -n "$cm" ]] && _zw_mod_imported "$cm" "$im"; then
                                 live=1
                                 break
                             fi
@@ -470,14 +503,13 @@ scan_repo_pub_fn_unwired() {
             fi
         else
             if [[ -n "${free_mod_hit["${dm}${sep}${fn}"]+x}" ]]; then live=1
-            elif [[ -n "${untyped_m_qual_hit["${dm}${sep}${fn}"]+x}" ]]; then live=1
             elif [[ -n "${mod_refs["${dm}${sep}${fn}"]+x}" ]]; then live=1
             elif (( dp )); then
                 if [[ -n "${free_fn_mods[$fn]+x}" ]]; then
                     local -a mlist=()
                     IFS=' ' read -r -a mlist <<< "${free_fn_mods[$fn]}"
                     for cm in "${mlist[@]}"; do
-                        if [[ -n "$cm" && -n "${mod_imports["${cm}${sep}${dm}"]+x}" ]]; then
+                        if [[ -n "$cm" ]] && _zw_mod_imported "$cm" "$dm"; then
                             live=1
                             break
                         fi
@@ -487,7 +519,7 @@ scan_repo_pub_fn_unwired() {
                     local -a mlist=()
                     IFS=' ' read -r -a mlist <<< "${untyped_m_fn_mods[$fn]}"
                     for cm in "${mlist[@]}"; do
-                        if [[ -n "$cm" ]] && { [[ -n "${mod_imports["${cm}${sep}${dm}"]+x}" ]] || [[ -n "${untyped_m_qual_hit["${cm}${sep}${dm}${sep}${fn}"]+x}" ]]; }; then
+                        if [[ -n "$cm" ]] && { _zw_mod_imported "$cm" "$dm" || [[ -n "${untyped_m_qual_hit["${cm}${sep}${dm}${sep}${fn}"]+x}" ]]; }; then
                             live=1
                             break
                         fi
@@ -510,15 +542,33 @@ scan_repo_pub_fn_unwired() {
 }
 check_module_test_coverage() {
     local scan_src_dir="$1"
-    local mod_dir mod test_count
-    for mod_dir in "${scan_src_dir}"/*/; do
-        [[ -d "${mod_dir}" ]] || continue
-        mod="$(basename "${mod_dir}")"
+    local mod_list="" prod_list="" test_list="" mod_dir rel_mod prod_count test_count _f
+    local -a mod_dirs=()
+    mod_list="$(find "${scan_src_dir}" -mindepth 1 -type d | LC_ALL=C sort)"
+    while IFS= read -r mod_dir; do
+        [[ -n "${mod_dir}" ]] && mod_dirs+=("${mod_dir}")
+    done <<< "${mod_list}"
+    for mod_dir in "${mod_dirs[@]}"; do
+        prod_list="$(zw_find_rec "${mod_dir}" 1 0 "" '*.v')"
+        prod_count=0
+        while IFS= read -r _f; do
+            if [[ -n "${_f}" && "${_f##*/}" != *_test.v ]]; then
+                prod_count=$((prod_count + 1))
+            fi
+        done <<< "${prod_list}"
+        if [[ "${prod_count}" -eq 0 ]]; then
+            continue
+        fi
+        test_list="$(zw_find_rec "${mod_dir}" 1 0 "" '*_test.v')"
         test_count=0
-        local _f
-        while IFS= read -r _f; do [[ -n "$_f" ]] && test_count=$((test_count + 1)); done < <(zw_find_rec "${mod_dir%/}" 2 0 "" '*_test.v')
+        while IFS= read -r _f; do
+            if [[ -n "${_f}" ]]; then
+                test_count=$((test_count + 1))
+            fi
+        done <<< "${test_list}"
         if [[ "${test_count}" -eq 0 ]]; then
-            printf '  [FAIL] module src/%s has 0 *_test.v files\n' "${mod}"
+            rel_mod="${mod_dir#"${scan_src_dir}/"}"
+            printf '  [FAIL] module src/%s has 0 *_test.v files\n' "${rel_mod}"
         fi
     done
 }
@@ -637,6 +687,28 @@ EOF
     ARM6_HITS="$(check_module_test_coverage "${ST_DIR}/arm6/src")"
     if [[ -z "${ARM6_HITS}" ]]; then
         echo "SELF-TEST FAIL: Check 9 (module test coverage watchdog) did not fire RED on 0-test module" >&2
+        exit 1
+    fi
+    # Nested Arm 6b: child subpkg with 0 tests despite parent test; Arm 11b: nested import matching
+    mkdir -p "${ST_DIR}/arm6b/src/parent/child"
+    printf 'module parent\nfn test_p() {}\n' > "${ST_DIR}/arm6b/src/parent/p_test.v"
+    printf 'module child\npub fn orphan() int { return 1 }\n' > "${ST_DIR}/arm6b/src/parent/child/c.v"
+    if [[ "$(check_module_test_coverage "${ST_DIR}/arm6b/src")" != *"src/parent/child"* ]]; then
+        echo "SELF-TEST FAIL: Arm 6b nested 0-test subpkg did not fire RED" >&2
+        exit 1
+    fi
+    mkdir -p "${ST_DIR}/arm11b/src/server/http" "${ST_DIR}/arm11b/src/other/http" "${ST_DIR}/arm11b/src/app"
+    printf 'module http\npub fn live_srv() int { return 1 }\npub fn dead_srv() int { return 2 }\n' > "${ST_DIR}/arm11b/src/server/http/h.v"
+    printf 'module http\npub fn dead_srv() int { return 3 }\n' > "${ST_DIR}/arm11b/src/other/http/o.v"
+    printf 'module app\nimport server.http\npub fn run() int { return http.live_srv() }\n' > "${ST_DIR}/arm11b/src/app/a.v"
+    printf 'module main\nimport other.http\nfn main() { _ = http.dead_srv() }\n' > "${ST_DIR}/arm11b/src/main.v"
+    scan_repo_pub_fn_unwired "${ST_DIR}/arm11b/src" "${TMP_DIR}/arm11b_unwired.txt"
+    if zw_file_line_prefix "${TMP_DIR}/arm11b_unwired.txt" $'server/http\tlive_srv\t'; then
+        echo "SELF-TEST FAIL: Arm 11b nested import server.http falsely flagged live_srv" >&2
+        exit 1
+    fi
+    if ! zw_file_line_prefix "${TMP_DIR}/arm11b_unwired.txt" $'server/http\tdead_srv\t'; then
+        echo "SELF-TEST FAIL: Arm 11b other.http masked dead server/http.dead_srv" >&2
         exit 1
     fi
     # Sabotage Arm 7 (Check 8): dead private fn in module (0 non-test callers)
@@ -789,11 +861,11 @@ EOF
 fi
 
 # Delegate heavy repo scan to mmap-backed build/bin/es_gate_scan (zero-unwired).
-# shellcheck source=lib/ensure_gate_scan.sh
-source "${REPO_ROOT}/scripts/lib/ensure_gate_scan.sh"
-if [[ -f "${REPO_ROOT}/scripts/lib/gate_cache.sh" ]]; then
-    # shellcheck source=lib/gate_cache.sh
-    source "${REPO_ROOT}/scripts/lib/gate_cache.sh"
+# shellcheck source=lib/gate_helpers/ensure_gate_scan.sh
+source "${REPO_ROOT}/scripts/lib/gate_helpers/ensure_gate_scan.sh"
+if [[ -f "${REPO_ROOT}/scripts/lib/gate_helpers/gate_cache.sh" ]]; then
+    # shellcheck source=lib/gate_helpers/gate_cache.sh
+    source "${REPO_ROOT}/scripts/lib/gate_helpers/gate_cache.sh"
 fi
 
 ZW_SCAN_ARGS=()
@@ -805,7 +877,7 @@ if [[ "${JSON_OUT}" -eq 1 ]]; then
 fi
 
 ZW_CACHE_HASH=""
-if [[ -z "${LIVE_COVERAGE_URL}" && -f "${REPO_ROOT}/scripts/lib/gate_cache.sh" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+if [[ -z "${LIVE_COVERAGE_URL}" && -f "${REPO_ROOT}/scripts/lib/gate_helpers/gate_cache.sh" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
     ZW_SELF_HASH="$(
         {
             if declare -F gate_cache_emit_sh_source_closure_nul >/dev/null 2>&1; then
@@ -813,12 +885,12 @@ if [[ -z "${LIVE_COVERAGE_URL}" && -f "${REPO_ROOT}/scripts/lib/gate_cache.sh" ]
             else
                 printf '%s\0' \
                     "scripts/check_zero_unwired.sh" \
-                    "scripts/lib/zero_unwired_cuda_managed_scan.sh" \
-                    "scripts/lib/ensure_gate_scan.sh" \
-                    "scripts/lib/gate_cache.sh" \
-                    "scripts/lib/cpu_budget.sh"
+                    "scripts/lib/gate_helpers/zero_unwired_cuda_managed_scan.sh" \
+                    "scripts/lib/gate_helpers/ensure_gate_scan.sh" \
+                    "scripts/lib/gate_helpers/gate_cache.sh" \
+                    "scripts/lib/verify_cov/cpu_budget.sh"
             fi
-            [[ -f "${REPO_ROOT}/scripts/gates/knob_runtime_manifest.txt" ]] && printf '%s\0' "scripts/gates/knob_runtime_manifest.txt"
+            [[ -f "${REPO_ROOT}/scripts/gates/data/knob_runtime_manifest.txt" ]] && printf '%s\0' "scripts/gates/data/knob_runtime_manifest.txt"
             [[ -f "${ES_GATE_SCAN}" ]] && printf '%s\0' "${ES_GATE_SCAN}"
         } | gate_cache_hash_nul_stdin "${REPO_ROOT}" "zero_unwired_self_v1"
     )" || ZW_SELF_HASH=""
@@ -846,24 +918,24 @@ run_runtime_config_knob_verification() {
         "src/config/runtime_config_test.v" \
         "src/config/runtime_config_perf_knobs_test.v" \
         "src/config/feature_flags_validation_test.v" \
-        "src/server/runtime_knob_wiring_test.v"; do
+        "src/integration/runtime_knob_wiring_test.v"; do
         [[ -f "${repo_root}/${cand}" ]] && suites+=("${cand}")
     done
     if [[ "${#suites[@]}" -eq 0 ]]; then
         echo "FAIL [runtime_config_knobs] no runtime config/knob test suites found" >&2
         return 1
     fi
-    local knob_manifest="${repo_root}/scripts/gates/knob_runtime_manifest.txt"
+    local knob_manifest="${repo_root}/scripts/gates/data/knob_runtime_manifest.txt"
     local knob_hash=""
     if declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
         local meta=""
         meta="$(gate_cache_hash_files "${repo_root}" \
             "scripts/check_zero_unwired.sh" \
-            "scripts/lib/gate_cache.sh" \
-            "scripts/gates/knob_runtime_manifest.txt")" || meta=""
+            "scripts/lib/gate_helpers/gate_cache.sh" \
+            "scripts/gates/data/knob_runtime_manifest.txt")" || meta=""
         if [[ -n "${meta}" ]]; then
             local -a pkg_roots=("src/config")
-            [[ -f "${repo_root}/src/server/runtime_knob_wiring_test.v" ]] && pkg_roots+=("src/server")
+            [[ -f "${repo_root}/src/integration/runtime_knob_wiring_test.v" ]] && pkg_roots+=("src/integration")
             knob_hash="$(gate_cache_emit_v_pkg_closure_nul "${repo_root}" "${pkg_roots[@]}" | \
                 gate_cache_hash_nul_stdin "${repo_root}" "zw_runtime_knobs_v1:${meta}")" || knob_hash=""
             if [[ -n "${knob_hash}" ]] && gate_cache_try_hit "${repo_root}" "zw_runtime_knobs" "${knob_hash}"; then
@@ -902,9 +974,9 @@ run_runtime_config_knob_verification() {
     local suite_cache_root="${repo_root}/.v3cache/gate_receipts"
     local knob_shared_dir="" knob_shared_h="" reused_srv=0
     local -a run_suites=("${suites[@]}")
-    if [[ -f "${repo_root}/src/server/runtime_knob_wiring_test.v" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+    if [[ -f "${repo_root}/src/integration/runtime_knob_wiring_test.v" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
         local ks_base="" v_real_ks="" v_dig_ks="ABSENT" r_dig_ks="ABSENT" ks_meta=""
-        ks_base="$(gate_cache_hash_files "${repo_root}" "scripts/gates/knob_runtime_manifest.txt")" || ks_base=""
+        ks_base="$(gate_cache_hash_files "${repo_root}" "scripts/gates/data/knob_runtime_manifest.txt")" || ks_base=""
         if [[ -n "${ks_base}" ]]; then
             v_real_ks="$(readlink -f "${v_bin}" 2>/dev/null || printf '%s' "${v_bin}")"
             if [[ -f "${v_real_ks}" ]]; then
@@ -922,7 +994,7 @@ run_runtime_config_knob_verification() {
             ks_meta="$(printf '%s:v=%s:runner=%s\n' "${ks_base}" "${v_dig_ks}" "${r_dig_ks}" | sha256sum)" || ks_meta=""
             ks_meta="${ks_meta%% *}"
             if [[ -n "${ks_meta}" ]]; then
-                knob_shared_h="$(gate_cache_emit_v_pkg_closure_nul "${repo_root}" "src/server/runtime_knob_wiring_test.v" \
+                knob_shared_h="$(gate_cache_emit_v_pkg_closure_nul "${repo_root}" "src/integration/runtime_knob_wiring_test.v" \
                     | gate_cache_hash_nul_stdin "${repo_root}" "rbg_knob_shared_v1:${ks_meta}:${cc_mode}" 2>/dev/null || printf '')"
                 [[ -n "${knob_shared_h}" ]] && knob_shared_dir="${suite_cache_root}/rbg_knob_shared_${knob_shared_h}"
             fi
@@ -945,7 +1017,7 @@ run_runtime_config_knob_verification() {
         local -a filtered_suites=()
         local _sf=""
         for _sf in "${suites[@]}"; do
-            if [[ "${_sf}" != "src/server/runtime_knob_wiring_test.v" ]]; then
+            if [[ "${_sf}" != "src/integration/runtime_knob_wiring_test.v" ]]; then
                 filtered_suites+=("${_sf}")
             fi
         done
@@ -971,7 +1043,7 @@ run_runtime_config_knob_verification() {
             set +e
             (cd "${repo_root}" && ESV_BEHAVIORAL_RECEIPT_DIR="${receipt_dir}" \
                 VTMP="${work_tmp}/knob_vtmp" V3CACHE="${vcache}" VJOBS="${knob_jobs}" \
-                "${v_bin}" "${cc_flags[@]}" -enable-globals -path "src:@vlib:@vmodules" test -timeout 30 "${run_suites[@]}") > "${run_out}" 2>&1 8>&-
+                "${v_bin}" "${cc_flags[@]}" -enable-globals -path "src:tools:@vlib:@vmodules" test -timeout 30 "${run_suites[@]}") > "${run_out}" 2>&1 8>&-
             rc=$?
             set -e
         fi

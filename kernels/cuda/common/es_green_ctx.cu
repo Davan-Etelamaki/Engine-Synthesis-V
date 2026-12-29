@@ -125,8 +125,8 @@ extern "C" {
 int es_green_ctx_create_pair(
     int decode_sms,
     int prefill_sms,
-    void** out_decode_stream,
-    void** out_prefill_stream,
+    es_stream_t* out_decode_stream,
+    es_stream_t* out_prefill_stream,
     int* out_active)
 {
     if (!out_decode_stream || !out_prefill_stream) {
@@ -241,8 +241,8 @@ int es_green_ctx_create_pair(
     }
 
     if (green_ok) {
-        *out_decode_stream = reinterpret_cast<void*>(dec_cu_stream);
-        *out_prefill_stream = reinterpret_cast<void*>(pre_cu_stream);
+        *out_decode_stream = reinterpret_cast<es_stream_t>(dec_cu_stream);
+        *out_prefill_stream = reinterpret_cast<es_stream_t>(pre_cu_stream);
         if (out_active) *out_active = 1;
         return ES_OK;
     }
@@ -257,13 +257,13 @@ int es_green_ctx_create_pair(
         cudaStreamDestroy(s_dec);
         return ES_ERR_CUDA;
     }
-    *out_decode_stream = reinterpret_cast<void*>(s_dec);
-    *out_prefill_stream = reinterpret_cast<void*>(s_pre);
+    *out_decode_stream = reinterpret_cast<es_stream_t>(s_dec);
+    *out_prefill_stream = reinterpret_cast<es_stream_t>(s_pre);
     if (out_active) *out_active = 0;
     return ES_OK;
 }
 
-int es_green_ctx_destroy_pair(void* decode_stream, void* prefill_stream) {
+int es_green_ctx_destroy_pair(es_stream_t decode_stream, es_stream_t prefill_stream) {
     if (!decode_stream && !prefill_stream) {
         return ES_OK;
     }
@@ -279,7 +279,8 @@ int es_green_ctx_destroy_pair(void* decode_stream, void* prefill_stream) {
         fn_destroy_gctx = g_api.green_ctx_destroy;
         fn_destroy_stream = g_api.stream_destroy;
         for (auto it = g_pairs.begin(); it != g_pairs.end(); ++it) {
-            if (it->decode_stream == decode_stream && it->prefill_stream == prefill_stream) {
+            if (it->decode_stream == reinterpret_cast<void*>(decode_stream) &&
+                it->prefill_stream == reinterpret_cast<void*>(prefill_stream)) {
                 dec_gctx = it->decode_gctx;
                 pre_gctx = it->prefill_gctx;
                 was_green = true;
@@ -325,9 +326,9 @@ es_status_t es_green_ctx_create_trio(
     int32_t transfer_sms,
     int32_t aux_sms,
     int32_t coscheduled_sm_count,
-    void** out_compute_stream,
-    void** out_transfer_stream,
-    void** out_aux_stream,
+    es_stream_t* out_compute_stream,
+    es_stream_t* out_transfer_stream,
+    es_stream_t* out_aux_stream,
     int32_t* out_active,
     int32_t* out_compute_sms,
     int32_t* out_transfer_sms,
@@ -530,9 +531,9 @@ es_status_t es_green_ctx_create_trio(
     }
 
     if (active_mode > 0) {
-        *out_compute_stream = reinterpret_cast<void*>(comp_stream);
-        *out_transfer_stream = reinterpret_cast<void*>(xfer_stream);
-        *out_aux_stream = reinterpret_cast<void*>(aux_stream);
+        *out_compute_stream = reinterpret_cast<es_stream_t>(comp_stream);
+        *out_transfer_stream = reinterpret_cast<es_stream_t>(xfer_stream);
+        *out_aux_stream = reinterpret_cast<es_stream_t>(aux_stream);
         if (out_active) *out_active = active_mode;
         if (out_compute_sms) *out_compute_sms = got_comp_sms;
         if (out_transfer_sms) *out_transfer_sms = got_xfer_sms;
@@ -554,9 +555,9 @@ es_status_t es_green_ctx_create_trio(
         cudaStreamDestroy(s_comp);
         return ES_ERR_CUDA;
     }
-    *out_compute_stream = reinterpret_cast<void*>(s_comp);
-    *out_transfer_stream = reinterpret_cast<void*>(s_xfer);
-    *out_aux_stream = reinterpret_cast<void*>(s_aux);
+    *out_compute_stream = reinterpret_cast<es_stream_t>(s_comp);
+    *out_transfer_stream = reinterpret_cast<es_stream_t>(s_xfer);
+    *out_aux_stream = reinterpret_cast<es_stream_t>(s_aux);
     if (out_active) *out_active = 0;
     if (out_compute_sms) *out_compute_sms = 0;
     if (out_transfer_sms) *out_transfer_sms = 0;
@@ -565,9 +566,9 @@ es_status_t es_green_ctx_create_trio(
 }
 
 es_status_t es_green_ctx_destroy_trio(
-    void* compute_stream,
-    void* transfer_stream,
-    void* aux_stream)
+    es_stream_t compute_stream,
+    es_stream_t transfer_stream,
+    es_stream_t aux_stream)
 {
     if (!compute_stream && !transfer_stream && !aux_stream) {
         return ES_OK;
@@ -585,9 +586,9 @@ es_status_t es_green_ctx_destroy_trio(
         fn_destroy_gctx = g_api.green_ctx_destroy;
         fn_destroy_stream = g_api.stream_destroy;
         for (auto it = g_trios.begin(); it != g_trios.end(); ++it) {
-            if (it->compute_stream == compute_stream &&
-                it->transfer_stream == transfer_stream &&
-                it->aux_stream == aux_stream) {
+            if (it->compute_stream == reinterpret_cast<void*>(compute_stream) &&
+                it->transfer_stream == reinterpret_cast<void*>(transfer_stream) &&
+                it->aux_stream == reinterpret_cast<void*>(aux_stream)) {
                 comp_gctx = it->compute_gctx;
                 xfer_gctx = it->transfer_gctx;
                 aux_gctx = it->aux_gctx;

@@ -7,9 +7,9 @@
 //   V-skip skips negligible rows, sabotage negative controls caught, roofline reported.
 #include "es_kernels/kv_cache.h"
 #include "es_kernels/moe.h"
-#include "kv/kv_cert_screen_internal.cuh"
-#include "kv/kv_hot_cache_internal.cuh"
-#include "ops/ops_lat8_codec_internal.cuh"
+#include "kv/index_photon/kv_cert_screen_internal.cuh"
+#include "kv/index_photon/kv_hot_cache_internal.cuh"
+#include "ops/core/ops_lat8_codec_internal.cuh"
 #include "test_common.cuh"
 #include <cmath>
 #include <cstdint>
@@ -26,10 +26,10 @@ int main() {
     // 1. es_kv_hot_cache_step_u32 (invalid-arg + pin/admit/promote/writeback DMA round-trip).
     bool ok_hot_inv = (es_kv_hot_cache_step_u32(
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-        nullptr, nullptr, nullptr, 1, 1, 0, 0, 0, 0, 0, 0, stream) == ES_ERR_INVALID_ARG) &&
+        nullptr, nullptr, nullptr, 1, 1, 0, 0, 0, 0, 0, 0, reinterpret_cast<es_stream_t>(stream)) == ES_ERR_INVALID_ARG) &&
                       (es_kv_hot_cache_step_u32(
         reinterpret_cast<uint32_t*>(0x10), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-        nullptr, nullptr, reinterpret_cast<const uint32_t*>(0x10), 1, 1, -1, 0, 0, 0, 0, 0, stream) == ES_ERR_INVALID_ARG);
+        nullptr, nullptr, reinterpret_cast<const uint32_t*>(0x10), 1, 1, -1, 0, 0, 0, 0, 0, reinterpret_cast<es_stream_t>(stream)) == ES_ERR_INVALID_ARG);
     constexpr int32_t kSets = 4;
     constexpr int32_t kPin = 2;
     constexpr int32_t kSlots = kPin + kSets * es_kv_hot::kAssocWays;
@@ -62,7 +62,7 @@ int main() {
         d_tags, d_dirty, d_pbm, d_pcnt, d_pslots, d_pblks,
         reinterpret_cast<const uint32_t*>(d_src), reinterpret_cast<uint32_t*>(d_mapped),
         d_oslots, d_oprom, d_reqs, 2, kSets, kPin, 1, 1, 8, kVec4,
-        es_kv_hot::kAdmitProtectDecode | es_kv_hot::kAdmitWritebackDmaFlag, stream));
+        es_kv_hot::kAdmitProtectDecode | es_kv_hot::kAdmitWritebackDmaFlag, reinterpret_cast<es_stream_t>(stream)));
     int32_t h_oslots[2] = {-1, -1}, h_oprom[2] = {-1, -1}, h_pcnt = -1;
     uint32_t h_dirty = 99u;
     CUDA_CHECK(cudaMemcpyAsync(h_oslots, d_oslots, sizeof(h_oslots), cudaMemcpyDeviceToHost, stream));
@@ -96,12 +96,12 @@ int main() {
     }
     CUDA_CHECK(cudaMemcpyAsync(d_kv_src, h_kv_key.data(), h_kv_key.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(d_kv_dec, h_dec_poison.data(), h_dec_poison.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
-    ES_CHECK(es_kv_nvfp4_pack_row128(d_kv_src, d_pack72, d_kv_dec + kCanaryF32, kRows, 0, stream));
+    ES_CHECK(es_kv_nvfp4_pack_row128(d_kv_src, d_pack72, d_kv_dec + kCanaryF32, kRows, 0, reinterpret_cast<es_stream_t>(stream)));
     std::vector<float> h_dec72(h_dec_poison.size());
     CUDA_CHECK(cudaMemcpyAsync(h_dec72.data(), d_kv_dec, h_dec72.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaMemcpyAsync(d_kv_src, h_kv_quiet.data(), h_kv_quiet.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(d_kv_dec, h_dec_poison.data(), h_dec_poison.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
-    ES_CHECK(es_kv_nvfp4_pack_row128(d_kv_src, d_pack76, d_kv_dec + kCanaryF32, kRows, 1, stream));
+    ES_CHECK(es_kv_nvfp4_pack_row128(d_kv_src, d_pack76, d_kv_dec + kCanaryF32, kRows, 1, reinterpret_cast<es_stream_t>(stream)));
     std::vector<float> h_dec76(h_dec_poison.size());
     CUDA_CHECK(cudaMemcpyAsync(h_dec76.data(), d_kv_dec, h_dec76.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -157,11 +157,11 @@ int main() {
     CUDA_CHECK(cudaMemcpyAsync(d_out_full, h_out_poison.data(), h_out_poison.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(d_out_skip, h_out_poison.data(), h_out_poison.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
     bool ok_sk_inv =
-        (es_kv_spec_splitk_attn_128(d_q, d_k, d_v, d_out_full + kCanaryF32, d_vskip, kBlks, kBtok, 3, 1.0f, 1, stream) == ES_ERR_INVALID_ARG) &&
-        (es_kv_spec_splitk_attn_128(d_q, d_k, d_v, d_out_full + kCanaryF32, d_vskip, kBlks, kBtok, 2048, 1.0f, 1, stream) == ES_ERR_INVALID_ARG) &&
-        (es_kv_spec_splitk_attn_128(d_q, d_k, d_v, d_out_full + kCanaryF32, d_vskip, kBlks, 0, 4, 1.0f, 1, stream) == ES_ERR_INVALID_ARG);
-    ES_CHECK(es_kv_spec_splitk_attn_128(d_q, d_k, d_v, d_out_full + kCanaryF32, nullptr, kBlks, kBtok, 4, 1.0f, 0, stream));
-    ES_CHECK(es_kv_spec_splitk_attn_128(d_q, d_k, d_v, d_out_skip + kCanaryF32, d_vskip, kBlks, kBtok, 4, 1.0f, 1, stream));
+        (es_kv_spec_splitk_attn_128(d_q, d_k, d_v, d_out_full + kCanaryF32, d_vskip, kBlks, kBtok, 3, 1.0f, 1, reinterpret_cast<es_stream_t>(stream)) == ES_ERR_INVALID_ARG) &&
+        (es_kv_spec_splitk_attn_128(d_q, d_k, d_v, d_out_full + kCanaryF32, d_vskip, kBlks, kBtok, 2048, 1.0f, 1, reinterpret_cast<es_stream_t>(stream)) == ES_ERR_INVALID_ARG) &&
+        (es_kv_spec_splitk_attn_128(d_q, d_k, d_v, d_out_full + kCanaryF32, d_vskip, kBlks, 0, 4, 1.0f, 1, reinterpret_cast<es_stream_t>(stream)) == ES_ERR_INVALID_ARG);
+    ES_CHECK(es_kv_spec_splitk_attn_128(d_q, d_k, d_v, d_out_full + kCanaryF32, nullptr, kBlks, kBtok, 4, 1.0f, 0, reinterpret_cast<es_stream_t>(stream)));
+    ES_CHECK(es_kv_spec_splitk_attn_128(d_q, d_k, d_v, d_out_skip + kCanaryF32, d_vskip, kBlks, kBtok, 4, 1.0f, 1, reinterpret_cast<es_stream_t>(stream)));
     std::vector<float> h_full(h_out_poison.size()), h_skip(h_out_poison.size());
     int32_t h_vskip = 0;
     CUDA_CHECK(cudaMemcpyAsync(h_full.data(), d_out_full, h_full.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
@@ -263,7 +263,7 @@ int main() {
     CUDA_CHECK(cudaEventCreate(&ev0));
     CUDA_CHECK(cudaEventCreate(&ev1));
     CUDA_CHECK(cudaEventRecord(ev0, stream));
-    ES_CHECK(es_moe_lat8_dot_225bpw(d_blks, d_lut, static_cast<uint32_t>(h_lut.size()), d_x, d_y + kCanaryF32, kMoeRows, kMoeBlks, stream));
+    ES_CHECK(es_moe_lat8_dot_225bpw(d_blks, d_lut, static_cast<uint32_t>(h_lut.size()), d_x, d_y + kCanaryF32, kMoeRows, kMoeBlks, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaEventRecord(ev1, stream));
     std::vector<float> h_y(h_y_poison.size());
     CUDA_CHECK(cudaMemcpyAsync(h_y.data(), d_y, h_y.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
@@ -288,7 +288,7 @@ int main() {
     std::vector<uint32_t> h_lut_sab = h_lut;
     h_lut_sab[1] ^= 0x000000FFu;
     CUDA_CHECK(cudaMemcpyAsync(d_lut, h_lut_sab.data(), h_lut_sab.size() * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
-    ES_CHECK(es_moe_lat8_dot_225bpw(d_blks, d_lut, static_cast<uint32_t>(h_lut_sab.size()), d_x, d_y + kCanaryF32, kMoeRows, kMoeBlks, stream));
+    ES_CHECK(es_moe_lat8_dot_225bpw(d_blks, d_lut, static_cast<uint32_t>(h_lut_sab.size()), d_x, d_y + kCanaryF32, kMoeRows, kMoeBlks, reinterpret_cast<es_stream_t>(stream)));
     std::vector<float> h_y_sab(h_y_poison.size());
     CUDA_CHECK(cudaMemcpyAsync(h_y_sab.data(), d_y, h_y_sab.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));

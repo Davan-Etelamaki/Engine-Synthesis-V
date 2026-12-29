@@ -4,6 +4,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+static inline void esv_volatile_zero(void *ptr, uint64_t len);
+
+#if !defined(V3CACHE_NATIVE_INTERFACE) || defined(V3CACHE_NATIVE_OWNER)
 static inline void esv_volatile_zero(void *ptr, uint64_t len) {
     if (!ptr || len == 0) return;
     volatile uint8_t *p = (volatile uint8_t *)ptr;
@@ -11,5 +14,6 @@ static inline void esv_volatile_zero(void *ptr, uint64_t len) {
         p[i] = 0;
     }
 }
+#endif /* !defined(V3CACHE_NATIVE_INTERFACE) || defined(V3CACHE_NATIVE_OWNER) */
 
 #endif

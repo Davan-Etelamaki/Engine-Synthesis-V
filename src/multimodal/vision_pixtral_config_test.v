@@ -3,12 +3,46 @@
 module multimodal
 
 import compress.zlib
+import contracts
 import cuda
 import encoding.base64
 import encoding.binary
-import loader
 import math
 import os
+
+struct PixtralTestVisionSource {
+	shards []contracts.VisionShardView
+}
+
+fn (s PixtralTestVisionSource) find_tensor(name string) ?contracts.VisionTensorLoc {
+	for si, sh in s.shards {
+		if meta := sh.tensors[name] {
+			return contracts.VisionTensorLoc{
+				shard_idx:   si
+				shard_path:  sh.path
+				data_offset: sh.data_offset
+				meta:        meta
+			}
+		}
+	}
+	return none
+}
+
+fn (s PixtralTestVisionSource) read_bytes(loc contracts.VisionTensorLoc) ![]u8 {
+	return error('test vision source has no backing shard for ${loc.meta.name}')
+}
+
+fn (s PixtralTestVisionSource) is_fitq() bool {
+	return false
+}
+
+fn (s PixtralTestVisionSource) shards_view() []contracts.VisionShardView {
+	return s.shards
+}
+
+fn (s PixtralTestVisionSource) resolve_quant_tensor(base_name string) ?contracts.VisionQuantTensorDesc {
+	return none
+}
 
 fn decode_image_bytes_for_test(mime string, raw []u8, fallback_w int, fallback_h int) !DecodedImage {
 	return decode_image_bytes_with_stream(mime, raw, fallback_w, fallback_h, cuda.Stream(unsafe { nil }))
@@ -112,24 +146,24 @@ fn test_image_guard_mode_and_guard_image_or_note() {
 	// Minimal valid PNG header: 100x100 (aspect ratio 1:1).
 	mut ok_png := [u8(0x89), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, `I`, `H`, `D`,
 		`R`, 0, 0, 0, 100, 0, 0, 0, 100]
-	ok1, msg1 := guard_image_or_note(ok_png, .reject)
+	ok1, msg1 := guard_image_or_note(ok_png, contracts.ImageGuardMode.reject)
 	assert ok1 && msg1 == ''
 
 	// Extreme aspect ratio PNG header: 500x2 (250:1 > 200:1).
 	mut wide_png := [u8(0x89), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, `I`, `H`,
 		`D`, `R`, 0, 0, 0x01, 0xF4, 0, 0, 0, 2]
-	ok_up, msg_up := guard_image_or_note(wide_png, .upscale)
+	ok_up, msg_up := guard_image_or_note(wide_png, contracts.ImageGuardMode.upscale)
 	assert ok_up && msg_up == ''
-	ok_rep, msg_rep := guard_image_or_note(wide_png, .replace)
+	ok_rep, msg_rep := guard_image_or_note(wide_png, contracts.ImageGuardMode.replace)
 	assert !ok_rep && msg_rep.starts_with('[Image omitted:')
-	ok_rej, msg_rej := guard_image_or_note(wide_png, .reject)
+	ok_rej, msg_rej := guard_image_or_note(wide_png, contracts.ImageGuardMode.reject)
 	assert !ok_rej && msg_rej.starts_with('error:')
 
 	// Invalid header bytes.
 	bad := [u8(1), 2, 3, 4]
-	ok_b_rep, msg_b_rep := guard_image_or_note(bad, .replace)
+	ok_b_rep, msg_b_rep := guard_image_or_note(bad, contracts.ImageGuardMode.replace)
 	assert !ok_b_rep && msg_b_rep.starts_with('[Image omitted:')
-	ok_b_rej, msg_b_rej := guard_image_or_note(bad, .reject)
+	ok_b_rej, msg_b_rej := guard_image_or_note(bad, contracts.ImageGuardMode.reject)
 	assert !ok_b_rej && msg_b_rej.starts_with('error:')
 }
 
@@ -210,52 +244,52 @@ fn test_load_vision_model_config_pixtral_params_json() {
 	assert !cfg2.projector_gelu_tanh
 
 	// Verify build_vision_tensor_index recognizes Pixtral layers.<id>. naming.
-	manifest := loader.ModelManifest{
+	manifest := PixtralTestVisionSource{
 		shards: [
-			loader.SafetensorsFile{
+			contracts.VisionShardView{
 				path:        'consolidated-00003-of-00004.safetensors'
 				data_offset: 0
 				tensors:     {
-					'vision_encoder.patch_conv.weight':                         loader.TensorMeta{
+					'vision_encoder.patch_conv.weight':                         contracts.VisionTensorMeta{
 						name:   'vision_encoder.patch_conv.weight'
 						dtype:  'BF16'
-						shape:  [u64(2048), 3, 14, 14]
+						shape:  [i64(2048), 3, 14, 14]
 						length: 2048 * 3 * 14 * 14 * 2
 					}
-					'vision_encoder.ln_pre.weight':                             loader.TensorMeta{
+					'vision_encoder.ln_pre.weight':                             contracts.VisionTensorMeta{
 						name:   'vision_encoder.ln_pre.weight'
 						dtype:  'BF16'
-						shape:  [u64(2048)]
+						shape:  [i64(2048)]
 						length: 2048 * 2
 					}
-					'vision_encoder.transformer.layers.29.attention.wo.weight': loader.TensorMeta{
+					'vision_encoder.transformer.layers.29.attention.wo.weight': contracts.VisionTensorMeta{
 						name:   'vision_encoder.transformer.layers.29.attention.wo.weight'
 						dtype:  'BF16'
-						shape:  [u64(2048), 2048]
+						shape:  [i64(2048), 2048]
 						length: 2048 * 2048 * 2
 					}
-					'patch_merger.merging_layer.weight':                        loader.TensorMeta{
+					'patch_merger.merging_layer.weight':                        contracts.VisionTensorMeta{
 						name:   'patch_merger.merging_layer.weight'
 						dtype:  'BF16'
-						shape:  [u64(2048), 8192]
+						shape:  [i64(2048), 8192]
 						length: 2048 * 8192 * 2
 					}
-					'vision_language_adapter.w_in.weight':                      loader.TensorMeta{
+					'vision_language_adapter.w_in.weight':                      contracts.VisionTensorMeta{
 						name:   'vision_language_adapter.w_in.weight'
 						dtype:  'BF16'
-						shape:  [u64(3072), 2048]
+						shape:  [i64(3072), 2048]
 						length: 3072 * 2048 * 2
 					}
-					'vision_language_adapter.w_out.weight':                     loader.TensorMeta{
+					'vision_language_adapter.w_out.weight':                     contracts.VisionTensorMeta{
 						name:   'vision_language_adapter.w_out.weight'
 						dtype:  'BF16'
-						shape:  [u64(3072), 3072]
+						shape:  [i64(3072), 3072]
 						length: 3072 * 3072 * 2
 					}
-					'pre_mm_projector_norm.weight':                             loader.TensorMeta{
+					'pre_mm_projector_norm.weight':                             contracts.VisionTensorMeta{
 						name:   'pre_mm_projector_norm.weight'
 						dtype:  'BF16'
-						shape:  [u64(2048)]
+						shape:  [i64(2048)]
 						length: 2048 * 2
 					}
 				}
@@ -318,22 +352,22 @@ fn test_pixtral_promotion_defaults_and_config_json_tokens() {
 	}
 
 	// Build a minimal Pixtral VisionTensorIndex with NO params.json and NO config.json.
-	manifest := loader.ModelManifest{
+	manifest := PixtralTestVisionSource{
 		shards: [
-			loader.SafetensorsFile{
+			contracts.VisionShardView{
 				path:        'consolidated.safetensors'
 				data_offset: 0
 				tensors:     {
-					'vision_encoder.patch_conv.weight': loader.TensorMeta{
+					'vision_encoder.patch_conv.weight': contracts.VisionTensorMeta{
 						name:   'vision_encoder.patch_conv.weight'
 						dtype:  'BF16'
-						shape:  [u64(2048), 3, 14, 14]
+						shape:  [i64(2048), 3, 14, 14]
 						length: 2048 * 3 * 14 * 14 * 2
 					}
-					'pre_mm_projector_norm.weight':     loader.TensorMeta{
+					'pre_mm_projector_norm.weight':     contracts.VisionTensorMeta{
 						name:   'pre_mm_projector_norm.weight'
 						dtype:  'BF16'
-						shape:  [u64(2048)]
+						shape:  [i64(2048)]
 						length: 2048 * 2
 					}
 				}

@@ -1,5 +1,6 @@
 module storage
 
+import contracts
 import math
 
 // Embedding-pruned CSR proximity graph index, LDG block-aligned node relayout,
@@ -9,11 +10,7 @@ import math
 pub const csr_graph_magic = 'CSRGRAPH'
 pub const csr_embedding_null_fourcc = 'NULL'
 
-pub struct CsrGraphNodeSpec {
-pub:
-	id     int
-	levels [][]int
-}
+pub type CsrGraphNodeSpec = contracts.CsrGraphNodeSpec
 
 pub struct CsrProximityGraph {
 pub:
@@ -30,13 +27,7 @@ pub mut:
 	neighbors    []int
 }
 
-pub struct LdgPartitionConfig {
-pub:
-	block_size_bytes  int = 4096
-	node_record_bytes int = 64
-	passes            int = 10
-	balance_penalty   f64 = 1.0
-}
+pub type LdgPartitionConfig = contracts.LdgPartitionConfig
 
 pub struct LdgRelayoutResult {
 pub:
@@ -64,14 +55,7 @@ pub mut:
 
 pub type OnDemandEmbedFn = fn (passage_ids []int, passages [][]u8) ![][]f32
 
-pub struct BeamSearchConfig {
-pub:
-	top_k                 int = 5
-	ef_search             int = 16
-	batch_size            int = 8
-	timeout_fallback_dist f64 = 1e9
-	enforce_l2_norm       bool = true
-}
+pub type BeamSearchConfig = contracts.BeamSearchConfig
 
 pub struct BeamSearchHit {
 pub:

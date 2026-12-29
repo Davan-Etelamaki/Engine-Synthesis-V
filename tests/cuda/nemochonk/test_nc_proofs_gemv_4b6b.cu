@@ -3,6 +3,7 @@
 // Law 33 NaN poison + 256B OOB canaries, device-probed roofline vs cuBLAS FP16,
 // sabotage self-tests, and 4,096-iter dual-stream CUDA-graph replay with capture-safe scratch.
 
+#include "es_kernels/nemochonk.h"
 #include "nc_proof_common.cuh"
 
 #include <cublas_v2.h>
@@ -762,12 +763,12 @@ static void test_pillar5_4k_graph_replay_dual_stream() {
 
     for (int32_t rows : {1, 4, 6}) {
         // Serial eager reference on s0 (pool=0 then pool=1).
-        ES_CHECK(es_nc_gemv_4b6b_fused_f16(gx.cptr(), gdp_de, 4, rows, k_dim, 0, s0));
-        ES_CHECK(es_nc_gemv_4b6b_fused_f16(gx.cptr(), dsa_de, 3, rows, k_dim, 0, s0));
-        ES_CHECK(es_nc_gemv_4b6b_fused_f16(gx.cptr(), moe_de, 2, rows, k_dim, 0, s0));
+        ES_CHECK(es_nc_gemv_4b6b_fused_f16(gx.cptr(), gdp_de, 4, rows, k_dim, 0, reinterpret_cast<es_stream_t>(s0)));
+        ES_CHECK(es_nc_gemv_4b6b_fused_f16(gx.cptr(), dsa_de, 3, rows, k_dim, 0, reinterpret_cast<es_stream_t>(s0)));
+        ES_CHECK(es_nc_gemv_4b6b_fused_f16(gx.cptr(), moe_de, 2, rows, k_dim, 0, reinterpret_cast<es_stream_t>(s0)));
         ES_CHECK(es_nc_gemv_4b6b_f16(
             gx.cptr(), up_de[0].trellis, up_de[0].suh_f16, up_de[0].svh_f16, up_de[0].y_f16,
-            rows, k_dim, up_n, 4, 1, s0));
+            rows, k_dim, up_n, 4, 1, reinterpret_cast<es_stream_t>(s0)));
         CUDA_CHECK(cudaStreamSynchronize(s0));
 
         // Poison graph outputs.
@@ -783,13 +784,13 @@ static void test_pillar5_4k_graph_replay_dual_stream() {
         CUDA_CHECK(cudaEventRecord(ev_fork, s0));
         CUDA_CHECK(cudaStreamWaitEvent(s1, ev_fork, 0));
 
-        ES_CHECK(es_nc_gemv_4b6b_fused_f16(gx.cptr(), gdp_dg, 4, rows, k_dim, 0, s0));
-        ES_CHECK(es_nc_gemv_4b6b_fused_f16(gx.cptr(), dsa_dg, 3, rows, k_dim, 0, s0));
-        ES_CHECK(es_nc_gemv_4b6b_fused_f16(gx.cptr(), moe_dg, 2, rows, k_dim, 0, s0));
+        ES_CHECK(es_nc_gemv_4b6b_fused_f16(gx.cptr(), gdp_dg, 4, rows, k_dim, 0, reinterpret_cast<es_stream_t>(s0)));
+        ES_CHECK(es_nc_gemv_4b6b_fused_f16(gx.cptr(), dsa_dg, 3, rows, k_dim, 0, reinterpret_cast<es_stream_t>(s0)));
+        ES_CHECK(es_nc_gemv_4b6b_fused_f16(gx.cptr(), moe_dg, 2, rows, k_dim, 0, reinterpret_cast<es_stream_t>(s0)));
 
         ES_CHECK(es_nc_gemv_4b6b_f16(
             gx.cptr(), up_dg[0].trellis, up_dg[0].suh_f16, up_dg[0].svh_f16, up_dg[0].y_f16,
-            rows, k_dim, up_n, 4, 1, s1));
+            rows, k_dim, up_n, 4, 1, reinterpret_cast<es_stream_t>(s1)));
 
         CUDA_CHECK(cudaEventRecord(ev_join, s1));
         CUDA_CHECK(cudaStreamWaitEvent(s0, ev_join, 0));
@@ -947,13 +948,13 @@ static void test_dense_pair_5pillars() {
         Err esab = compare_f16_vs_f64(gya.download(), ra);
         report("p4_dense_pair_sabotage_neg_wa_detected", esab.max_abs > d_abs_bound || esab.rel_l2 > d_rel_bound, esab, d_abs_bound, d_rel_bound);
         cudaStream_t s = nullptr; CUDA_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
-        ES_CHECK(es_nc_gemv_dense_pair_f16(gx.cptr(), gwa.cptr(), gya.ptr(), na, gwb.cptr(), gyb.ptr(), nb, rows, k, s));
+        ES_CHECK(es_nc_gemv_dense_pair_f16(gx.cptr(), gwa.cptr(), gya.ptr(), na, gwb.cptr(), gyb.ptr(), nb, rows, k, reinterpret_cast<es_stream_t>(s)));
         CUDA_CHECK(cudaStreamSynchronize(s));
         auto ref_ea = gya.download(), ref_eb = gyb.download();
         gya.poison_and_verify(12); gyb.poison_and_verify(13);
         cudaGraph_t gr = nullptr; cudaGraphExec_t ex = nullptr;
         CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
-        ES_CHECK(es_nc_gemv_dense_pair_f16(gx.cptr(), gwa.cptr(), gya.ptr(), na, gwb.cptr(), gyb.ptr(), nb, rows, k, s));
+        ES_CHECK(es_nc_gemv_dense_pair_f16(gx.cptr(), gwa.cptr(), gya.ptr(), na, gwb.cptr(), gyb.ptr(), nb, rows, k, reinterpret_cast<es_stream_t>(s)));
         CUDA_CHECK(cudaStreamEndCapture(s, &gr)); CUDA_CHECK(cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0));
         const int dp_iters = g_quick_mode ? 64 : 4096;
         auto t0 = std::chrono::steady_clock::now();
@@ -1104,12 +1105,12 @@ static void test_gemm_4b6b_prefill_5pillars() {
         Err esab = compare_f16_vs_f64(gy.download(), ref_m);
         report("p4_gemm_sabotage_neg_svh_detected", esab.max_abs > g_abs_bound || esab.rel_l2 > g_rel_bound, esab, g_abs_bound, g_rel_bound);
         cudaStream_t s = nullptr; CUDA_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
-        ES_CHECK(es_nc_gemm_4b6b_prefill_f16(gx.cptr(), gt4.cptr(), gsuh.cptr(), gsvh.cptr(), gwx.ptr(), gy.ptr(), rows, k, n, 4, s));
+        ES_CHECK(es_nc_gemm_4b6b_prefill_f16(gx.cptr(), gt4.cptr(), gsuh.cptr(), gsvh.cptr(), gwx.ptr(), gy.ptr(), rows, k, n, 4, reinterpret_cast<es_stream_t>(s)));
         CUDA_CHECK(cudaStreamSynchronize(s));
         auto ref_g = gy.download(); gy.poison_and_verify(15);
         cudaGraph_t gr = nullptr; cudaGraphExec_t ex = nullptr;
         CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
-        ES_CHECK(es_nc_gemm_4b6b_prefill_f16(gx.cptr(), gt4.cptr(), gsuh.cptr(), gsvh.cptr(), gwx.ptr(), gy.ptr(), rows, k, n, 4, s));
+        ES_CHECK(es_nc_gemm_4b6b_prefill_f16(gx.cptr(), gt4.cptr(), gsuh.cptr(), gsvh.cptr(), gwx.ptr(), gy.ptr(), rows, k, n, 4, reinterpret_cast<es_stream_t>(s)));
         CUDA_CHECK(cudaStreamEndCapture(s, &gr)); CUDA_CHECK(cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0));
         const int gm_iters = g_quick_mode ? 64 : 4096;
         auto t0 = std::chrono::steady_clock::now();

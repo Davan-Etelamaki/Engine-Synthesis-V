@@ -1,32 +1,44 @@
 module main
 
+import cognition.policy as cog_policy
 import config
 import contracts
 import cuda
-import diffusion
-import draft
+import diffusion.engine
+import draft.control
 import json2
-import kv
-import loader
+import kv.codecs
+import kv.core as kv_core
+import loader.exlr8
+import loader.manifest as loader_manifest
+import loader.runtime
+import math
 import media
-import model
+import es_cli
+import model.adapters
+import model.cpu
+import model.dflash
+import model.embed
+import model.qwen4
+import model.qwen4.infra
+import multimodal
 import net
 import os
-import scheduler
-import server
+import scheduler.core as sched_core
+import scheduler.policy as sched_policy
+import server.admin
+import server.http as srv_http
+import server.image_routes
+import server.infra as srv_infra
+import server.prompt_assist
+import server.security
 import storage
-import substrate
+import strconv
 import sync
+import sys
+import sys.telemetry
 import time
 import tokenizer
-import truth
-
-#include <errno.h>
-#include <fcntl.h>
-#include <signal.h>
-#include <unistd.h>
-
-fn C.signal(int, voidptr) voidptr
 
 // resolve_lean_boot_slot_cap keeps initial boot slot allocation lean
 // (requested warm baseline <= 8 unless explicitly requested higher) instead of
@@ -47,22 +59,22 @@ fn resolve_lean_boot_slot_cap(requested_batch int, resolved_max int) int {
 
 struct RequestAuditExtension {
 mut:
-	logger &substrate.RotatingRequestLogger = unsafe { nil }
+	logger &telemetry.RotatingRequestLogger = unsafe { nil }
 }
 
 fn (_ RequestAuditExtension) name() string {
 	return 'request_audit'
 }
 
-fn (_ RequestAuditExtension) on_request_start(mut ctx substrate.RequestContext) bool {
+fn (_ RequestAuditExtension) on_request_start(mut ctx telemetry.RequestContext) bool {
 	_ = ctx
 	return true
 }
 
-fn (e RequestAuditExtension) on_request_complete(ctx substrate.RequestContext, status int, latency_ms f64) {
+fn (e RequestAuditExtension) on_request_complete(ctx telemetry.RequestContext, status int, latency_ms f64) {
 	mut lg := e.logger
 	if lg != unsafe { nil } && lg.enabled() {
-		lg.log_entry(substrate.RequestLogEntry{
+		lg.log_entry(telemetry.RequestLogEntry{
 			request_id: ctx.request_id
 			method:     'TCP'
 			path:       ctx.path
@@ -111,28 +123,29 @@ fn bootstrap_flag_or_env(flag string, env_key string) string {
 	return os.getenv(env_key).trim_space()
 }
 
-fn finalize_stage_profile(tag string, mut prof substrate.StageProfiler) {
+fn finalize_stage_profile(tag string, mut prof sys.StageProfiler) {
 	summary := prof.summary_json()
 	println('[${tag}] profile=${summary}')
 	out_path := os.getenv('ESV_PROFILE_OUT').trim_space()
 	if out_path.len > 0 {
 		line := '{"mode":"${tag}","profile":${summary}}\n'
-		flags := C.O_WRONLY | C.O_APPEND | C.O_CREAT | C.O_NOFOLLOW | C.O_CLOEXEC
-		fd := unsafe { C.open(&char(out_path.str), flags, 0o600) }
+		flags := sys.o_wronly | sys.o_append | sys.o_creat | sys.o_nofollow | sys.o_cloexec
+		fd := sys.open_mode(out_path, flags, u32(0o600))
 		if fd < 0 {
-			eprintln('[${tag}] warn=profile_open_failed errno=${C.errno}')
+			eprintln('[${tag}] warn=profile_open_failed errno=${sys.last_errno()}')
 			prof.reset()
 			return
 		}
 		raw := line.bytes()
 		mut written := 0
 		for written < raw.len {
-			n := unsafe { C.write(fd, voidptr(&raw[written]), u64(raw.len - written)) }
+			n := sys.write(fd, unsafe { voidptr(&raw[written]) }, u64(raw.len - written))
 			if n < 0 {
-				if C.errno == C.EINTR {
+				err_no := sys.last_errno()
+				if err_no == sys.eintr {
 					continue
 				}
-				eprintln('[${tag}] warn=profile_write_failed errno=${C.errno}')
+				eprintln('[${tag}] warn=profile_write_failed errno=${err_no}')
 				break
 			}
 			if n == 0 {
@@ -141,11 +154,168 @@ fn finalize_stage_profile(tag string, mut prof substrate.StageProfiler) {
 			}
 			written += int(n)
 		}
-		if unsafe { C.close(fd) } != 0 {
-			eprintln('[${tag}] warn=profile_close_failed errno=${C.errno}')
+		if sys.close(fd) != 0 {
+			eprintln('[${tag}] warn=profile_close_failed errno=${sys.last_errno()}')
 		}
 	}
 	prof.reset()
+}
+
+fn configure_sys_runtime_env() {
+	sys.configure_nvml_probe(sys.NvmlProbeConfig{
+		display_env:         os.getenv('DISPLAY')
+		wayland_display_env: os.getenv('WAYLAND_DISPLAY')
+		disable_nvml:        os.getenv('ESV_DISABLE_NVML').trim_space() == '1'
+		enable_nvml:         os.getenv('ESV_ENABLE_NVML').trim_space() == '1'
+	})
+	sys.configure_runtime_dir(sys.RuntimeDirConfig{
+		xdg_runtime_dir: os.getenv('XDG_RUNTIME_DIR')
+	})
+	sys.configure_profiler(sys.ProfilerConfig{
+		enable_nvtx: os.getenv('ESV_NVTX').trim_space() == '1'
+	})
+}
+
+fn parse_main_env_bool(name string, default_v bool) !bool {
+	raw := os.getenv(name)
+	s := raw.trim_space().to_lower()
+	if s.len == 0 {
+		return default_v
+	}
+	if s in ['1', 'true', 'yes', 'on'] {
+		return true
+	}
+	if s in ['0', 'false', 'no', 'off'] {
+		return false
+	}
+	return error('invalid boolean for ${name}: ${raw}')
+}
+
+fn parse_main_env_int_range(name string, default_v int, min_v int, max_v int) !int {
+	raw := os.getenv(name)
+	s := raw.trim_space()
+	if s.len == 0 {
+		return default_v
+	}
+	n := strconv.atoi(s) or { return error('${name} must be an integer, got: ${raw}') }
+	if n < min_v || n > max_v {
+		return error('${name} out of range [${min_v}..${max_v}]: ${s}')
+	}
+	return n
+}
+
+fn parse_main_env_f32_pos(name string, default_v f32) !f32 {
+	raw := os.getenv(name)
+	s := raw.trim_space()
+	if s.len == 0 {
+		return default_v
+	}
+	v64 := strconv.atof64(s) or { return error('${name} must be a finite number, got: ${raw}') }
+	v := f32(v64)
+	if math.is_nan(v) || math.is_inf(v, 0) || v <= 0.0 {
+		return error('${name} requires a positive finite value, got: ${raw}')
+	}
+	return v
+}
+
+fn parse_main_clamped_env(key string, def_val int, lo int, hi int) !int {
+	raw := os.getenv(key).trim_space()
+	if raw == '' {
+		return def_val
+	}
+	v := strconv.atoi(raw) or { return error('invalid integer env ${key}="${raw}": ${err}') }
+	return if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn parse_mtp_hot_blocks_env() int {
+	raw := os.getenv('EXL3_MTP_HOT_BLOCKS').trim_space()
+	if raw.len == 0 {
+		return 0
+	}
+	v := raw.int()
+	return if v > 0 { v } else { 0 }
+}
+
+fn parse_cpu_env_flag(name string) bool {
+	v := os.getenv(name).trim_space().to_lower()
+	return v in ['1', 'true', 'yes', 'on']
+}
+
+fn parse_cpu_env_int(name string, def int) int {
+	raw := os.getenv(name).trim_space()
+	if raw.len == 0 {
+		return def
+	}
+	n := raw.int()
+	return if n > 0 { n } else { def }
+}
+
+fn build_cpu_kv_env_config() cpu.CpuKvEnvConfig {
+	return cpu.CpuKvEnvConfig{
+		kv_codec:         os.getenv('ES_CPU_KV_CODEC')
+		kv_split:         parse_cpu_env_int('ES_CPU_KV_SPLIT', 1)
+		loop_passes:      parse_cpu_env_int('ES_CPU_LOOP_PASSES', 1)
+		sgf:              parse_cpu_env_flag('ES_CPU_SGF')
+		photon:           parse_cpu_env_flag('ES_CPU_PHOTON')
+		tsp:              parse_cpu_env_flag('ES_CPU_TSP')
+		value_index:      parse_cpu_env_flag('ES_CPU_VALUE_INDEX')
+		aqua:             parse_cpu_env_flag('ES_CPU_AQUA')
+		milestones:       parse_cpu_env_flag('ES_CPU_GDN_MILESTONES')
+		profile:          parse_cpu_env_flag('ES_CPU_LAYER_PROFILE')
+		wavefront_budget: parse_cpu_env_flag('ES_CPU_WAVEFRONT_BUDGET')
+		sgf_ctrl_factory: codecs.new_ephemeral_sgf_orbital_controller
+	}
+}
+
+fn build_host_gpu_env_probe() infra.HostGpuEnvProbe {
+	return infra.HostGpuEnvProbe{
+		vk_icd_filenames: os.getenv('VK_ICD_FILENAMES')
+		sycl_home:        os.getenv('SYCL_HOME')
+	}
+}
+
+fn build_qwen4_env_config(profile_stages bool) !infra.Qwen4EnvConfig {
+	prof_env := os.getenv('ESV_PROFILE_STAGES')
+	return infra.Qwen4EnvConfig{
+		mhc_sinkhorn_iters:     parse_main_env_int_range('ESV_MHC_SINKHORN_ITERS', 0, 0, 256)!
+		depth_attnres:          parse_main_env_bool('ESV_DEPTH_ATTNRES', false)!
+		depth_attnres_temp:     parse_main_env_f32_pos('ESV_DEPTH_ATTNRES_TEMP', f32(1.0))!
+		moe_offload:            parse_main_env_bool('ESV_MOE_OFFLOAD', false)!
+		moe_reorder:            parse_main_env_bool('ESV_MOE_REORDER', false)!
+		moe_reorder_hot_prefix: parse_main_env_int_range('ESV_MOE_REORDER_HOT_PREFIX', 8, 0, 1024)!
+		moe_reorder_min_steps:  parse_main_env_int_range('ESV_MOE_REORDER_MIN_STEPS', 1, 1, 1000)!
+		aqua_kv:                parse_main_env_bool('ESV_AQUA_KV', false)!
+		sgf_rerope:             parse_main_env_bool('ESV_SGF_REROPE', false)!
+		aqua_predictor_path:    os.getenv('ESV_AQUA_PREDICTOR_PATH')
+		ple_clock_cache:        parse_main_env_bool('ESV_PLE_CLOCK_CACHE', false)!
+		gdn_milestone_slots:    parse_main_env_int_range('ESV_GDN_MILESTONE_UVA_SLOTS', 0, 0, 4096)!
+		host_embed_uva:         parse_main_env_bool('ESV_HOST_EMBED_UVA', false)!
+		debug_bands:            os.getenv('ESV_DEBUG_BANDS') == '1'
+		mtp_hot_blocks:         parse_mtp_hot_blocks_env()
+		debug_taps_dir:         os.getenv('ES_DEBUG_TAPS')
+		debug_tap_stages:       os.getenv_opt('ES_DEBUG_TAP_STAGES') or { 'all' }
+		profile_stages:         profile_stages || prof_env == '1' || prof_env == 'true'
+	}
+}
+
+fn build_nemochonk_env_config() !infra.NemoChonkEnvConfig {
+	return infra.NemoChonkEnvConfig{
+		mtp_fp8:                os.getenv('ES_NC_MTP_FP8') != '0'
+		mtp_shortlist_disabled: os.getenv('ES_NC_MTP_SHORTLIST') == '0'
+		mtp_subvocab_disabled:  os.getenv('ES_NC_MTP_SUBVOCAB') == '0'
+		mtp_subvocab_cap:       parse_main_clamped_env('ES_NC_MTP_SUBVOCAB_CAP', 3072, 512, 8192)!
+		mtp_ring_enabled:       os.getenv('ES_NC_MTP_SINK_RING') != '0'
+		mtp_coprune_enabled:    os.getenv('ES_NC_MTP_COPRUNE') != '0'
+		mtp_coprune_k_min:      parse_main_clamped_env('ES_NC_MTP_COPRUNE_KMIN', 4, 1, 16)!
+		lmhead_pruned_disabled: os.getenv('ES_NC_LMHEAD_PRUNED') == '0'
+		treewy_enabled:         os.getenv('ES_NC_TREEWY') != '0'
+		unwrite_enabled:        os.getenv('ES_NC_UNWRITE') != '0'
+		prof_enabled:           os.getenv('ESV_NC_STAGE_PROFILE') == '1'
+	}
+}
+
+fn build_qwen4_exp_from_env(cfg config.RuntimeConfig, manifest loader_manifest.ModelManifest, card_gib f64) !&qwen4.Qwen4ExpModel {
+	return qwen4.build_qwen4_exp_with_env(cfg, manifest, card_gib, build_qwen4_env_config(cfg.profile_stages)!, build_nemochonk_env_config()!)
 }
 
 fn run_verify_mtp_mode(snap &config.RuntimeConfig) {
@@ -153,12 +323,12 @@ fn run_verify_mtp_mode(snap &config.RuntimeConfig) {
 		eprintln('[engine-synthesis] --verify-mtp requires --model-dir')
 		exit(1)
 	}
-	manifest := loader.load_model_manifest(snap.model_dir) or {
+	manifest := runtime.load_model_manifest(snap.model_dir) or {
 		eprintln('[engine-synthesis] manifest error: ${err}')
 		exit(1)
 	}
 	vram_gib := probe_vram_gib(snap.model_dir, true)
-	mut qm := model.build_qwen4_exp(*snap, manifest, vram_gib) or {
+	mut qm := build_qwen4_exp_from_env(*snap, manifest, vram_gib) or {
 		eprintln('[engine-synthesis] model build error: ${err}')
 		exit(1)
 	}
@@ -174,7 +344,8 @@ fn run_verify_mtp_mode(snap &config.RuntimeConfig) {
 		exit(1)
 	}
 	println('[engine-synthesis] verify-mtp loaded ${loaded_mtp_tensors} tensor(s)')
-	mut prof := substrate.new_stage_profiler(snap.profile_stages)
+	configure_sys_runtime_env()
+	mut prof := sys.new_stage_profiler(snap.profile_stages)
 	defer {
 		prof.nvtx.close()
 	}
@@ -205,71 +376,6 @@ fn run_verify_mtp_mode(snap &config.RuntimeConfig) {
 	finalize_stage_profile('verify-mtp', mut prof)
 }
 
-fn run_conformance_mode(cfg &config.RuntimeConfig) {
-	vec_dir := os.join_path(os.dir(os.executable()), '..', 'tests', 'conformance')
-	fallback_dir := 'tests/conformance'
-	dir := if os.is_dir(fallback_dir) { fallback_dir } else { vec_dir }
-	results := truth.run_all_conformance(dir) or {
-		eprintln('[engine-synthesis] conformance error: ${err}')
-		exit(1)
-	}
-	mut all_ok := true
-	for i := 0; i < results.len; i++ {
-		r := results[i]
-		status := if r.passed { 'PASS' } else { 'FAIL' }
-		println('[conformance] ${status} ${r.vector_name} (max_err=${r.max_abs_err}, ${r.detail})')
-		if !r.passed {
-			all_ok = false
-		}
-	}
-	if cfg.model_dir.len > 0 {
-		tok_path := os.join_path(cfg.model_dir, 'tokenizer.json')
-		tekken_path := os.join_path(cfg.model_dir, 'tekken.json')
-		if os.is_file(tok_path) || os.is_file(tekken_path) {
-			mut tok := tokenizer.load_bpe_tokenizer(cfg.model_dir) or {
-				eprintln('[engine-synthesis] tokenizer error: ${err}')
-				exit(1)
-			}
-			sample := '<|im_start|>user\nhi<|im_end|>'
-			ids := tok.encode(sample)
-			dec := tok.decode(ids)
-			println('[conformance] PASS tokenizer_bpe (vocab=${tok.vocab.len}, merges=${tok.merges.len}, roundtrip=${dec == sample})')
-			if dec != sample {
-				exit(1)
-			}
-		}
-		if cuda.is_cuda_enabled() && os.is_file(os.join_path(cfg.model_dir, 'model_index.json')) {
-			arch := diffusion.detect_diffusion_arch(cfg.model_dir) or {
-				eprintln('[engine-synthesis] diffusion arch detect error: ${err}')
-				exit(1)
-			}
-			stream := cuda.stream_create_non_blocking()
-			if stream == unsafe { nil } {
-				eprintln('[engine-synthesis] failed to create CUDA stream for diffusion diagnostic')
-				exit(1)
-			}
-			defer {
-				cuda.stream_destroy(stream)
-			}
-			mut eng := diffusion.new_diffusion_engine(diffusion.DiffusionEngineConfig{})
-			loaded := eng.run_gpu_stage_diagnostic(diffusion.GpuStageDiagnosticParams{
-				model_name:      os.base(cfg.model_dir)
-				arch:            arch
-				checkpoint_path: cfg.model_dir
-				run_stage:       false
-				stream:          stream
-			}) or {
-				eprintln('[engine-synthesis] diffusion GPU diagnostic error: ${err}')
-				exit(1)
-			}
-			println('[conformance] PASS diffusion_gpu_weights (arch=${arch.str()}, loaded_bytes=${loaded})')
-		}
-	}
-	if !all_ok {
-		exit(1)
-	}
-}
-
 // kld_ref_path_requested treats an absent or whitespace-only --ref value as no
 // reference path so the KLD driver never opens an empty/blank filename.
 fn kld_ref_path_requested(path string) bool {
@@ -289,22 +395,22 @@ fn run_kld_mode(snap &config.RuntimeConfig, dry_run bool, kld_corpus_path string
 	if snap.deterministic {
 		cuda.set_deterministic_mode(true)
 	}
-	mut acc := truth.KldDetailedAccumulator{}
+	mut acc := contracts.KldDetailedAccumulator{}
 	if snap.model_dir.len == 0 || dry_run || !cuda.is_cuda_enabled() {
 		// Deterministic CPU/dry-run KLD self-check when no live GPU model is active.
 		synth_logits := [f32(2.0), 0.5, -0.5, -1.0]
-		ref_lp := truth.log_softmax_f64(synth_logits)
+		ref_lp := contracts.log_softmax_f64(synth_logits)
 		acc.observe_logits_f32(synth_logits, u32(0), ref_lp)
 		rep := acc.finalize()
 		println('[kld] mode=dry_run tokens=${rep.tokens} nll=${rep.nll:.4f} ppl=${rep.ppl:.4f} delta_ppl=${rep.delta_ppl:.6f} top1=${rep.top1_match:.4f} top5=${rep.top5_match:.4f} kld_mean=${rep.kld_mean:.6f} kld_median=${rep.kld_median:.6f} kld_p95=${rep.kld_p95:.6f} kld_max=${rep.kld_max:.6f} kld_sym=${rep.kld_sym_mean:.6f}')
 		return
 	}
-	manifest := loader.load_model_manifest(snap.model_dir) or {
+	manifest := runtime.load_model_manifest(snap.model_dir) or {
 		eprintln('[engine-synthesis] --kld manifest error: ${err}')
 		exit(1)
 	}
 	vram_gib := probe_vram_gib(snap.model_dir, true)
-	mut qm := model.build_qwen4_exp(*snap, manifest, vram_gib) or {
+	mut qm := build_qwen4_exp_from_env(*snap, manifest, vram_gib) or {
 		eprintln('[engine-synthesis] --kld model build error: ${err}')
 		exit(1)
 	}
@@ -320,7 +426,8 @@ fn run_kld_mode(snap &config.RuntimeConfig, dry_run bool, kld_corpus_path string
 		exit(1)
 	}
 	println('[kld] loaded ${loaded_kld_tensors} tensor(s)')
-	mut kld_prof := substrate.new_stage_profiler(snap.profile_stages)
+	configure_sys_runtime_env()
+	mut kld_prof := sys.new_stage_profiler(snap.profile_stages)
 	defer {
 		kld_prof.nvtx.close()
 	}
@@ -330,7 +437,7 @@ fn run_kld_mode(snap &config.RuntimeConfig, dry_run bool, kld_corpus_path string
 			exit(1)
 		}
 	} else {
-		truth.default_kld_corpus_text()
+		contracts.default_kld_corpus_text()
 	}
 	tok_path := os.join_path(snap.model_dir, 'tokenizer.json')
 	tekken_path := os.join_path(snap.model_dir, 'tekken.json')
@@ -351,7 +458,7 @@ fn run_kld_mode(snap &config.RuntimeConfig, dry_run bool, kld_corpus_path string
 	mut ref_vocab := 0
 	ref_path := kld_ref_path.trim_space()
 	if kld_ref_path_requested(ref_path) {
-		ref_ids, rv, rr := truth.read_kld_ref_bin(ref_path) or {
+		ref_ids, rv, rr := sys.read_kld_ref_bin(ref_path) or {
 			eprintln('[engine-synthesis] --kld cannot read --ref ${ref_path}: ${err}')
 			exit(1)
 		}
@@ -384,7 +491,7 @@ fn run_kld_mode(snap &config.RuntimeConfig, dry_run bool, kld_corpus_path string
 	kld_prof.nvtx.push_range('kld_eval')
 	for pos := 0; pos + 1 < eval_ids.len; pos++ {
 		target := eval_ids[pos + 1]
-		res := qm.forward_step(&model.ForwardBatch{
+		res := qm.forward_step(&infra.ForwardBatch{
 			token_ids:           [eval_ids[pos]]
 			positions:           [i32(pos)]
 			seq_lens:            [i32(pos)]
@@ -406,7 +513,7 @@ fn run_kld_mode(snap &config.RuntimeConfig, dry_run bool, kld_corpus_path string
 			exit(1)
 		}
 		if kld_base_out.len > 0 {
-			base_rows << truth.log_softmax_f64(res.candidate_logits)
+			base_rows << contracts.log_softmax_f64(res.candidate_logits)
 		}
 		ref_lp := if pos < ref_rows.len { ref_rows[pos] } else { []f64{} }
 		acc.observe_logits_f32(res.candidate_logits, target, ref_lp)
@@ -414,7 +521,7 @@ fn run_kld_mode(snap &config.RuntimeConfig, dry_run bool, kld_corpus_path string
 	kld_prof.nvtx.pop_range()
 	kld_prof.record_longctx_sample(eval_ids.len, f64(kld_eval_sw.elapsed().microseconds()), 0.0)
 	if kld_base_out.len > 0 {
-		truth.write_kld_ref_bin(kld_base_out, eval_ids, vocab_sz, base_rows) or {
+		sys.write_kld_ref_bin(kld_base_out, eval_ids, vocab_sz, base_rows) or {
 			eprintln('[engine-synthesis] --kld failed to write --kld-base ${kld_base_out}: ${err}')
 			exit(1)
 		}
@@ -462,7 +569,20 @@ fn clamp_startup_sysmem_budgets(kv_mb int, rec_mb int, mm_mb int, allocatable_by
 	return new_k, new_r, new_m, true
 }
 
-fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, sopt &ServeBootstrapOptions) {
+fn sync_cuda_atomics_from_config(cfg &config.RuntimeConfig) {
+	cuda.sync_atomic_knobs(cfg.cuda_atomic_knobs())
+}
+
+fn validate_cidr_list_port(csv string) ! {
+	_ = security.parse_cidr_list(csv)!
+}
+
+fn env_prefill_fp4_disabled() bool {
+	s := os.getenv('EXL3_PREFILL_FP4').trim_space().to_lower()
+	return s in ['0', 'false', 'no', 'off']
+}
+
+fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions, sopt &ServeBootstrapOptions) {
 	assert_res_env := os.getenv('ESV_ASSERT_RESOURCE_INVARIANCE').trim_space().to_lower()
 	assert_res_on_shutdown := assert_res_env in ['1', 'true', 'yes', 'on']
 	mut boot_res_snap := contracts.ResourceSnapshot{}
@@ -473,10 +593,62 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 	} else {
 		eprintln('[engine-synthesis] warning: boot resource snapshot unavailable: ${err}')
 	}
+	store.set_cidr_validator(validate_cidr_list_port)
+	store.set_apply_hook(sync_cuda_atomics_from_config)
 	mut snap := store.snapshot()
-	if snap.deterministic {
-		cuda.set_deterministic_mode(true)
+	sync_cuda_atomics_from_config(&snap)
+	configure_sys_runtime_env()
+	config.set_runtime_dirs_env(config.RuntimeDirsEnv{
+		xdg_runtime_dir: os.getenv('XDG_RUNTIME_DIR')
+		xdg_cache_home:  os.getenv('XDG_CACHE_HOME')
+		home:            os.getenv('HOME')
+	})
+	tts_cfg := multimodal.tts_backend_config_from_vars(
+		os.getenv('ESV_TTS_BACKEND'),
+		os.getenv('ESV_TTS_MODEL_DIR'),
+		os.getenv('ESV_TTS_ESPEAK_BIN'),
+		os.getenv('ESV_TTS_RUNTIME'),
+		os.getenv('ESV_TTS_DATA_DIR'),
+		os.getenv('ESV_TTS_VOICE'),
+		os.getenv('ESV_TTS_FFMPEG_BIN'),
+	) or {
+		eprintln('[engine-synthesis] TTS config error: ${err}')
+		exit(2)
 	}
+	multimodal.set_tts_backend_config(tts_cfg)
+	asr_cfg := multimodal.asr_backend_config_from_vars(
+		os.getenv('ESV_ASR_BACKEND'),
+		os.getenv('ESV_ASR_MODEL'),
+		os.getenv('ESV_ASR_BIN'),
+		os.getenv('ESV_ASR_LANGUAGE'),
+		os.getenv('ESV_ASR_THREADS'),
+		os.getenv('ESV_ASR_FFMPEG_BIN'),
+	) or {
+		eprintln('[engine-synthesis] ASR config error: ${err}')
+		exit(2)
+	}
+	multimodal.set_asr_backend_config(asr_cfg)
+	multimodal.set_video_subprocess_env(os.environ())
+	sched_policy.set_distributed_auth_config(
+		sched_policy.ClusterAuthConfig{
+			secret:      os.getenv('ESV_CLUSTER_HMAC_SECRET')
+			prev_secret: os.getenv('ESV_CLUSTER_HMAC_PREV_SECRET')
+			key_id:      os.getenv('ESV_CLUSTER_HMAC_KEY_ID')
+		},
+		sched_policy.StageAuthConfig{
+			hmac_secret:      os.getenv('ESV_STAGE_HMAC_SECRET')
+			prev_hmac_secret: os.getenv('ESV_STAGE_HMAC_PREV_SECRET')
+			key_id:           os.getenv('ESV_STAGE_HMAC_KEY_ID')
+		},
+	)
+	runtime.set_gdn_loader_env_options(runtime.GdnLoaderEnvOptions{
+		gdn_state_int8:  snap.gdn_state_int8
+		deltalog_window: snap.gdn_deltalog_window
+	})
+	storage.set_cold_tier_key_hex(os.getenv('ES_COLD_TIER_KEY_HEX'))
+	cjk_raw := os.getenv('HQ_HEAD_BLOCK')
+	cjk_enabled := cog_policy.parse_cjk_head_block_flag(cjk_raw, false)
+	cog_policy.set_cjk_head_block_enabled(cjk_enabled)
 	cuda.configure_host_ram_guard(snap.host_ram_reserve_mb, snap.host_ram_limit_mb)
 	hw := cuda.probe_hardware_resources(snap.disk_tier_path)
 	guard_denials, guard_inflight, guard_reserve := cuda.host_ram_guard_stats()
@@ -508,11 +680,11 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 			println('[engine-synthesis] generation_config.json eos_token_ids=${gen_cfg.eos_token_ids}')
 		}
 	}
-	mut qmodel_opt := ?model.Qwen4ExpModel(none)
+	mut qmodel_ptr := &qwen4.Qwen4ExpModel(unsafe { nil })
 	mut is_embed_only := false
-	mut manifest_opt := ?loader.ModelManifest(none)
+	mut manifest_opt := ?loader_manifest.ModelManifest(none)
 	if snap.model_dir.len > 0 && !sopt.img_only {
-		manifest := loader.load_model_manifest(snap.model_dir) or {
+		manifest := runtime.load_model_manifest(snap.model_dir) or {
 			eprintln('[engine-synthesis] manifest error: ${err}')
 			exit(1)
 		}
@@ -525,14 +697,14 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 	mut loaded_layers := 0
 	mut loaded_gdn := 0
 	mut loaded_qsa := 0
-	server.configure_structured_log(sopt.log_format, sopt.log_level)
+	srv_infra.configure_structured_log(sopt.log_format, sopt.log_level)
 	if manifest := manifest_opt {
 		if is_embed_only {
 			opts.model = unsafe { nil }
 			println('[engine-synthesis] embedding-only model (${manifest.cfg.model_type}); skipping Qwen4/KV GPU arena allocation')
 		} else {
 			vram_gib = probe_vram_gib(snap.model_dir, !opts.dry_run)
-			mut qm := model.build_qwen4_exp(snap, manifest, vram_gib) or {
+			mut qm := build_qwen4_exp_from_env(snap, manifest, vram_gib) or {
 				eprintln('[engine-synthesis] model build error: ${err}')
 				exit(1)
 			}
@@ -559,7 +731,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 				exit(1)
 			}
 			if snap.lora_spec.len > 0 || snap.abl_proj_path.len > 0 {
-				ls := model.load_lora_stack(snap.lora_spec, snap.abl_proj_path, opts.dry_run) or {
+				ls := adapters.load_lora_stack(snap.lora_spec, snap.abl_proj_path, opts.dry_run) or {
 					eprintln('[engine-synthesis] lora/abl_proj load error: ${err}')
 					exit(1)
 				}
@@ -572,17 +744,17 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 				snap.draft_model_dir
 			}
 			if dflash_dir.len > 0 {
-				mut df := model.load_dflash_drafter(dflash_dir, false) or {
+				mut df := dflash.load_dflash_drafter(dflash_dir, false) or {
 					eprintln('[engine-synthesis] dflash drafter load error: ${err}')
 					exit(1)
 				}
-				if loader.fitq_manifest_is_fitq(&df.manifest) {
+				if loader_manifest.fitq_manifest_is_fitq(&df.manifest) {
 					if target_manifest := manifest_opt {
-						if !loader.fitq_manifest_is_fitq(&target_manifest) {
+						if !loader_manifest.fitq_manifest_is_fitq(&target_manifest) {
 							eprintln('[engine-synthesis] FITQ drafter requires a FITQ target model')
 							exit(1)
 						}
-						loader.fitq_validate_drafter_pair(snap.model_dir, dflash_dir) or {
+						runtime.fitq_validate_drafter_pair(snap.model_dir, dflash_dir) or {
 							eprintln('[engine-synthesis] FITQ drafter pairing error: ${err}')
 							exit(1)
 						}
@@ -594,14 +766,14 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 				// EXLR8 releases must pair only with an EXLR8 target; a mixed
 				// flat/EXLR8 pair would stage weights in mismatched coordinate
 				// bases/quantization and fail closed here instead.
-				if loader.exlr8_dir_is_release(dflash_dir) {
+				if exlr8.exlr8_dir_is_release(dflash_dir) {
 					if target_manifest := manifest_opt {
 						_ = target_manifest
-						if !loader.exlr8_dir_is_release(snap.model_dir) {
+						if !exlr8.exlr8_dir_is_release(snap.model_dir) {
 							eprintln('[engine-synthesis] EXLR8 drafter requires an EXLR8 target model')
 							exit(1)
 						}
-						loader.exlr8_validate_drafter_pair(snap.model_dir, dflash_dir) or {
+						exlr8.exlr8_validate_drafter_pair(snap.model_dir, dflash_dir) or {
 							eprintln('[engine-synthesis] EXLR8 drafter pairing error: ${err}')
 							exit(1)
 						}
@@ -609,9 +781,15 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 						eprintln('[engine-synthesis] EXLR8 drafter requires a loaded target model')
 						exit(1)
 					}
-				} else if manifest_opt != none && loader.exlr8_dir_is_release(snap.model_dir) {
+				} else if manifest_opt != none && exlr8.exlr8_dir_is_release(snap.model_dir) {
 					eprintln('[engine-synthesis] EXLR8 target model requires an EXLR8 drafter')
 					exit(1)
+				}
+				if os.getenv('ES_DFLASH_MLP_FP8_E4M3') == '1' {
+					df.cfg = dflash.DFlashConfig{
+						...df.cfg
+						mlp_fp8_e4m3: true
+					}
 				}
 				df.load_gpu_weights(opts.dry_run) or {
 					eprintln('[engine-synthesis] dflash GPU weight load error: ${err}')
@@ -620,8 +798,9 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 				qm.dflash = df
 				println('[engine-synthesis] attached ${df.cfg.kind} drafter (layers=${df.cfg.num_hidden_layers}, block=${df.cfg.block_size}, gpu=${df.gpu_ready})')
 			}
-			if snap.prefix_wait_ms > 0 || snap.cjk_head_block || snap.gdn_state_fp8s_mode > 0 {
-				println('[engine-synthesis] runtime options: prefix_wait_ms=${snap.prefix_wait_ms} cjk_head_block=${snap.cjk_head_block} gdn_fp8s_mode=${snap.gdn_state_fp8s_mode} fp32_mask=0x${snap.gdn_state_fp32_mask:x}')
+			eff_cjk := snap.cjk_head_block || cog_policy.cjk_head_block_enabled()
+			if snap.prefix_wait_ms > 0 || eff_cjk || snap.gdn_state_fp8s_mode > 0 {
+				println('[engine-synthesis] runtime options: prefix_wait_ms=${snap.prefix_wait_ms} cjk_head_block=${eff_cjk} gdn_fp8s_mode=${snap.gdn_state_fp8s_mode} fp32_mask=0x${snap.gdn_state_fp32_mask:x}')
 			}
 			if snap.warmup && !opts.dry_run && cuda.is_cuda_enabled() {
 				warm_shapes := run_boot_warmup(mut qm, &snap) or {
@@ -650,14 +829,12 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 					exit(1)
 				}
 			}
-			qmodel_opt = qm
-			if mut qref := qmodel_opt {
-				opts.model = &qref
-				loaded_tensors = n_loaded
-				loaded_layers = qref.layers.len
-				loaded_gdn = qref.gdn_layers.len
-				loaded_qsa = qref.qsa_layers.len
-			}
+			qmodel_ptr = qm
+			opts.model = qmodel_ptr
+			loaded_tensors = n_loaded
+			loaded_layers = qmodel_ptr.layers.len
+			loaded_gdn = qmodel_ptr.gdn_layers.len
+			loaded_qsa = qmodel_ptr.qsa_layers.len
 		}
 	}
 	num_pages := if is_embed_only {
@@ -667,7 +844,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 	} else {
 		1024
 	}
-	mut pt := kv.new_page_table(num_pages, snap.page_size, !is_embed_only && snap.sealkv_enabled,
+	mut pt := kv_core.new_page_table(num_pages, snap.page_size, !is_embed_only && snap.sealkv_enabled,
 		!is_embed_only && snap.xpool_reclaim)
 	pt.configure_runtime_knobs(snap.kv_codec, snap.dual_stream_dma, snap.kva_split_layer,
 		snap.prefill_head_alias, snap.photon_enabled)
@@ -680,11 +857,11 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 	}
 	defer {
 		pt.close_pools()
-		if mut qref := qmodel_opt {
-			qref.close()
+		if qmodel_ptr != unsafe { nil } {
+			qmodel_ptr.close()
 		}
 	}
-	C.signal(C.SIGPIPE, voidptr(1))
+	sys.ignore_sigpipe()
 	os.signal_opt(.int, on_shutdown_signal) or {
 		eprintln('[engine-synthesis] warning: failed to register SIGINT handler: ${err}')
 	}
@@ -703,7 +880,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 			eprintln('[engine-synthesis] HTTP token file is empty: ${http_tok_file}')
 			exit(2)
 		}
-		loaded_tok_hash := substrate.sha256_hex_str(loaded_tok)
+		loaded_tok_hash := security.sha256_hex_str(loaded_tok)
 		token_store.reload_http_token_from_file(http_tok_file) or {
 			eprintln('[engine-synthesis] failed to reload HTTP token from ${http_tok_file}: ${err}')
 			exit(2)
@@ -716,7 +893,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 		println('[engine-synthesis] loaded HTTP token from file (reloads=${token_store.reload_count})')
 	}
 	if !opts.scoped_auth.is_configured() {
-		opts.scoped_auth = substrate.new_scoped_api_key_store()
+		opts.scoped_auth = security.new_scoped_api_key_store()
 	}
 	pair_pin := os.getenv('ESV_LAN_PAIRING_PIN').trim_space()
 	if pair_pin.len > 0 {
@@ -727,8 +904,8 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 		}
 		pair_service := if snap.served_name.len > 0 { snap.served_name } else { 'engine-synthesis' }
 		pair_port := if snap.port > 0 { snap.port } else { 8888 }
-		pair_server_nonce := substrate.sha256_hex_str('${time.now().unix_nano()}|${os.getpid()}|${pair_service}')
-		pair_session := substrate.Spake2PairingSession{
+		pair_server_nonce := security.sha256_hex_str('${time.now().unix_nano()}|${os.getpid()}|${pair_service}')
+		pair_session := security.Spake2PairingSession{
 			pin_code:     pair_pin
 			client_nonce: pair_client_nonce
 			server_nonce: pair_server_nonce
@@ -749,32 +926,47 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 			println('[engine-synthesis] LAN pairing verified peer commitment')
 		}
 	}
-	mut gpu_health := substrate.new_gpu_health_probe(snap.gpu_health_interval_s,
+	mut gpu_health := cuda.new_gpu_health_probe(snap.gpu_health_interval_s,
 		snap.stall_sentinel_s, snap.exit_if_gpu_dead, snap.fault_log_path)
 	if snap.fault_log_path.len > 0 {
-		prior_faults := substrate.read_fault_log(snap.fault_log_path)
+		prior_faults := cuda.read_fault_log(snap.fault_log_path)
 		if prior_faults.len > 0 {
 			eprintln('[engine-synthesis] warning: ${prior_faults.len} prior GPU fault log entries in ${snap.fault_log_path}')
 		}
 	}
-	mut req_logger := substrate.new_request_logger(snap.request_log_path,
+	mut req_logger := telemetry.new_request_logger(snap.request_log_path,
 		i64(snap.request_log_max_mb) * 1024 * 1024, 5)
 	opts.token_store = token_store
 	opts.cidr_rules = cidr_rules
 	opts.trusted_proxies = trusted_proxies
 	opts.gpu_health = gpu_health
 	opts.req_logger = req_logger
-	mut handler := server.new_handler(mut store, mut pt, opts)
-	if mut qref := qmodel_opt {
-		if qref.active_arch.family == .nemochonk {
-			mut qptr := &qref
+	opts.cjk_head_block_enabled = cjk_enabled
+	opts.cjk_head_block_raw = cjk_raw
+	opts.set_cjk_head_block_vocab_fn = fn (vocab []string, raw string) {
+		dflash.set_cjk_head_block_vocab_cfg(vocab, cog_policy.parse_cjk_head_block_flag(raw, true) || cog_policy.cjk_head_block_enabled())
+	}
+	opts.set_cjk_head_block_prompt_fn = dflash.set_cjk_head_block_prompt
+	opts.load_eg2_fn = fn (model_dir string, pooling_mode string) !contracts.EmbeddingEnginePort {
+		eng := embed.load_embedding_gemma2(model_dir)!
+		eng_ptr := &embed.EmbeddingGemma2Engine{
+			...eng
+			pooling_mode: if pooling_mode == 'last' { 'last' } else { 'mean' }
+		}
+		return eng_ptr
+	}
+	opts.csr_graph_search_fn = run_storage_csr_graph_search
+	mut handler := srv_http.new_handler(mut store, mut pt, opts)
+	if qmodel_ptr != unsafe { nil } {
+		if qmodel_ptr.active_arch.family == .nemochonk {
+			mut qptr := qmodel_ptr
 			warm_base := resolve_lean_boot_slot_cap(snap.max_batch_size, snap.max_batch_size)
 			vram_res := if snap.vram_reserve_gib > 0.0 {
 				u64(snap.vram_reserve_gib * 1024.0 * 1024.0 * 1024.0)
 			} else {
 				u64(2) * 1024 * 1024 * 1024
 			}
-			handler.sched.configure_dynamic_slots(scheduler.DynamicSlotConfig{
+			handler.sched.configure_dynamic_slots(sched_core.DynamicSlotConfig{
 				enabled:             snap.swarm_dynamic_batch_enabled
 				min_slots:           1
 				warm_baseline_slots: warm_base
@@ -783,8 +975,9 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 			})
 			handler.sched.set_slot_resize_hook(fn [mut qptr] (target_slots int) !int {
 				qptr.resize_nemochonk_slots(target_slots)!
-				qptr.cfg.max_batch_size = qptr.nc.max_slots
-				return qptr.nc.max_slots
+				new_max := qptr.nc_engine.max_slots()
+				qptr.cfg.max_batch_size = new_max
+				return new_max
 			}, true)
 			handler.sched.set_slot_release_hook(fn [mut qptr] (sid int) {
 				qptr.release_nemochonk_slot(sid)
@@ -797,9 +990,9 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 				})
 			}
 		}
-		if qref.dflash_ready() || snap.draft_mode == 'dflash' || snap.dflash_model_dir.len > 0 {
-			mut qdf := &qref
-			handler.sched.set_dflash_prime_consumer(fn [mut qdf] (entry draft.DFlashPrimeEntry) ! {
+		if qmodel_ptr.dflash_ready() || snap.draft_mode == 'dflash' || snap.dflash_model_dir.len > 0 {
+			mut qdf := qmodel_ptr
+			handler.sched.set_dflash_prime_consumer(fn [mut qdf] (entry control.DFlashPrimeEntry) ! {
 				qdf.prime_dflash_slot_from_prefix(entry)!
 			})
 		}
@@ -814,9 +1007,9 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 		media.configure_allowed_model_roots(allowed_roots)
 		println('[engine-synthesis] allowed-model-roots configured (${media.allowed_model_roots().len} canonical root(s))')
 	}
-	mut img_eng_opt := ?diffusion.DiffusionEngine(none)
+	mut img_eng_opt := ?engine.DiffusionEngine(none)
 	if sopt.img_enabled {
-		mut ie := diffusion.new_diffusion_engine(diffusion.DiffusionEngineConfig{
+		mut ie := engine.new_diffusion_engine(engine.DiffusionEngineConfig{
 			models_dir:             sopt.img_models_dir
 			text_encoder_dir:       sopt.img_te_dir
 			lora_dir:               sopt.img_lora_dir
@@ -827,24 +1020,24 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 			controlnet_cache_bytes: u64(sopt.img_cn_mb) * 1024 * 1024
 			audio_ready:            sopt.img_audio_ready
 		})
-		mut img_refresh := diffusion.AssetRefreshReport{}
+		mut img_refresh := engine.AssetRefreshReport{}
 		if sopt.img_models_dir.len > 0 || sopt.img_lora_dir.len > 0 || sopt.img_emb_dir.len > 0
 			|| sopt.img_cn_dir.len > 0 {
 			img_refresh = ie.refresh_assets() or {
 				eprintln('[engine-synthesis] image asset discovery warning: ${err}')
-				diffusion.AssetRefreshReport{}
+				engine.AssetRefreshReport{}
 			}
 		}
 		img_eng_opt = ie
 		if mut ieref := img_eng_opt {
-			server.configure_image_engine(mut ieref)
-			server.configure_image_asset_dirs(sopt.img_models_dir, sopt.img_lora_dir,
-				sopt.img_emb_dir, sopt.img_cn_dir)
+			image_routes.configure_image_engine_with_opts(mut handler.image_st.image_state, mut ieref, opts.image_opts)
+			admin.configure_image_asset_dirs_on(mut handler.image_st.image_state, sopt.img_models_dir,
+				sopt.img_lora_dir, sopt.img_emb_dir, sopt.img_cn_dir)
 		}
 		println('[engine-synthesis] image engine enabled (only=${sopt.img_only}, models_dir=${sopt.img_models_dir}, models=${img_refresh.models_count}, loras=${img_refresh.loras_count}, emb=${img_refresh.embeddings_count}, cn=${img_refresh.controlnets_count}, errors=${img_refresh.errors.len}, lora_cache_mb=${sopt.img_lora_mb}, cn_cache_mb=${sopt.img_cn_mb})')
 	}
 	defer {
-		server.clear_image_engine()
+		image_routes.clear_image_engine(mut handler.image_st)
 	}
 	pa_url := if sopt.pa_url.len > 0 {
 		sopt.pa_url
@@ -875,7 +1068,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 	env_allow_priv := os.getenv('ES_PROMPT_ASSIST_ALLOW_PRIVATE').trim_space().to_lower()
 	allow_private := sopt.pa_allow_private || env_allow_priv in ['1', 'true', 'yes', 'on']
 	if allow_private {
-		priv_cidrs := server.build_private_egress_cidrs()
+		priv_cidrs := prompt_assist.build_private_egress_cidrs()
 		pa_allow_nets = if pa_allow_nets.len > 0 {
 			'${pa_allow_nets},${priv_cidrs}'
 		} else {
@@ -883,7 +1076,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 		}
 	}
 	if pa_url.len > 0 || pa_model.len > 0 {
-		server.configure_prompt_assist_with_policy(pa_url, pa_model, pa_key, pa_allow_nets) or {
+		prompt_assist.configure_prompt_assist_with_state(mut handler.image_st.prompt_assist_st, pa_url, pa_model, pa_key, pa_allow_nets) or {
 			eprintln('[engine-synthesis] prompt-assist config error: ${err}')
 			exit(2)
 		}
@@ -894,16 +1087,19 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 	mut disk_tier_summary := 'disk=off'
 	if snap.disk_tier_path.len > 0 && (snap.disk_cache_mb > 0 || snap.disk_tier_limit_gb > 0) {
 		vol_probe := storage.probe_volume(snap.disk_tier_path)
-		handler.disk.set_o_direct(vol_probe.o_direct_supported)
-		lock_ok := handler.disk.try_acquire_process_lock() or {
-			eprintln('[engine-synthesis] DiskTier lock warning: ${err}')
-			false
+		mut lock_ok := false
+		if handler.pt.disk_tier != unsafe { nil } {
+			handler.pt.disk_tier.set_o_direct(vol_probe.o_direct_supported)
+			lock_ok = handler.pt.disk_tier.try_acquire_process_lock() or {
+				eprintln('[engine-synthesis] DiskTier lock warning: ${err}')
+				false
+			}
 		}
 		disk_tier_summary = 'disk=${snap.disk_tier_path}(o_direct=${vol_probe.o_direct_supported},qd=${vol_probe.recommended_queue_depth},lock=${lock_ok},${vol_probe.read_bw_mb_s:.0f}MB/s)'
 	}
 	mut handler_ptr := &handler
 	has_auth := bootstrap_has_configured_auth(snap.api_key, opts.api_key,
-		handler.scoped_auth.is_configured(), token_store.http_token_hash, '')
+		handler.security_st.scoped_auth.is_configured(), token_store.http_token_hash, '')
 	if bootstrap_refuses_insecure_bind(opts.host, has_auth) {
 		eprintln('[engine-synthesis] security error: refusing non-loopback bind (${opts.host}) without auth (configure --api-key/ESV_API_KEY, ESV_HTTP_TOKEN_FILE, or ESV_SCOPED_API_KEYS, or bind to 127.0.0.1/::1/localhost)')
 		exit(2)
@@ -930,22 +1126,22 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 	listener.set_accept_timeout(250 * time.millisecond)
 	conn_sem := chan bool{cap: 512}
 	mut conn_wg := sync.new_waitgroup()
-	mut keep_awake := substrate.KeepAwakeGuard{}
+	mut keep_awake := es_cli.KeepAwakeGuard{}
 	keep_awake.acquire('serving')
 	defer {
 		keep_awake.release()
 	}
-	mut ext_chain := substrate.new_request_extension_chain()
+	mut ext_chain := telemetry.new_request_extension_chain()
 	ext_chain.register(RequestAuditExtension{
 		logger: req_logger
 	})
-	mut lifeline := substrate.new_lifeline_watchdog(snap.lifeline_ppid)
-	ui_manifest := substrate.render_playground_manifest(substrate.UiBundleConfig{
+	mut lifeline := es_cli.new_lifeline_watchdog(snap.lifeline_ppid)
+	ui_manifest := es_cli.render_playground_manifest(es_cli.UiBundleConfig{
 		locale:       snap.ui_locale
 		served_model: snap.served_name
 	})
 	if req_logger.enabled() {
-		req_logger.log_entry(substrate.RequestLogEntry{
+		req_logger.log_entry(telemetry.RequestLogEntry{
 			request_id: 'boot'
 			method:     'LIFECYCLE'
 			path:       '/boot'
@@ -968,27 +1164,27 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 	println('  VRAM     : ${vram_gib:.1f} GiB (cache_mode=${opts.cache_mode}, kv_codec=${snap.kv_codec}, kv_pages=${num_pages})')
 	println('  Capacity : batch=${snap.max_batch_size}, max_seq=${snap.max_seq_len}, total_kv=${total_kv_toks}, profile=${snap.prefill_profile}, demo_tiny=${snap.demo_tiny}')
 	println('  Accel    : draft=${snap.draft_mode}(k=${snap.draft_tokens}), graphs=${snap.graph_buckets.len}, prefix_tiers=[${prefix_tiers_summary}]')
-	mut hub := substrate.new_telemetry_hub(64, [
-		substrate.AlertRule{
+	mut hub := telemetry.new_telemetry_hub(64, [
+		telemetry.AlertRule{
 			name:      'vram_high'
 			metric:    'vram_pct'
 			threshold: 95.0
 			severity:  'warning'
 		},
-		substrate.AlertRule{
+		telemetry.AlertRule{
 			name:      'gpu_temp_high'
 			metric:    'gpu_temp_c'
 			threshold: 88.0
 			severity:  'warning'
 		},
 	])
-	mut nvml_probe := substrate.NvmlProbe{}
+	mut nvml_probe := sys.NvmlProbe{}
 	nvml_ready := nvml_probe.init(0)
 	defer {
 		nvml_probe.close()
 	}
 	boot_sw := time.new_stopwatch()
-	mut deny_limiter := substrate.new_login_rate_limiter(120, 60)
+	mut deny_limiter := security.new_login_rate_limiter(120, 60)
 	mut gh_interval := snap.gpu_health_interval_s
 	mut gh_stall := snap.stall_sentinel_s
 	mut gh_exit := snap.exit_if_gpu_dead
@@ -1027,7 +1223,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 			''
 		}
 		live_cidrs := handler.live_cidr_rules()
-		if live_cidrs.len > 0 && !substrate.cidr_allows_ip(live_cidrs, peer_ip) {
+		if live_cidrs.len > 0 && !security.cidr_allows_ip(live_cidrs, peer_ip) {
 			if !deny_limiter.allow_attempt(peer_ip, time.now().unix()) {
 				eprintln('[engine-synthesis] warning: repeated CIDR-denied attempts from ${peer_ip}')
 			}
@@ -1044,7 +1240,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 			}
 			continue
 		}
-		mut rctx := substrate.RequestContext{
+		mut rctx := telemetry.RequestContext{
 			request_id: '${time.now().unix_nano()}'
 			path:       '/tcp'
 			model:      snap.served_name
@@ -1097,7 +1293,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 		eprintln('[engine-synthesis] warning: listener close failed: ${err}')
 	}
 	println('[engine-synthesis] shutdown: listener closed')
-	server.request_image_gen_interrupt()
+	image_routes.request_image_gen_interrupt(mut handler.image_st)
 	signaled_conns := handler.shutdown_active_conns()
 	println('[engine-synthesis] shutdown: active conns signaled (${signaled_conns})')
 	conn_wg.wait()
@@ -1120,7 +1316,11 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 	if flushed_ram > 0 {
 		println('[engine-synthesis] flushed ${flushed_ram} RAM KV pages to disk tier')
 	}
-	flushed_unload := handler.disk.flush_on_unload()
+	flushed_unload := if handler.pt.disk_tier != unsafe { nil } {
+		handler.pt.disk_tier.flush_on_unload()
+	} else {
+		0
+	}
 	if flushed_unload > 0 {
 		println('[engine-synthesis] flushed ${flushed_unload} disk tier entries on unload')
 	}
@@ -1133,12 +1333,16 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 	}
 	println('[engine-synthesis] shutdown: stage_profiler=${handler.sched.stage_prof.summary_json()}')
 	handler.sched.stage_prof.reset()
-	handler.disk.release_process_lock()
-	handler.disk.close_all()
-	handler.store.close()
+	if handler.pt.disk_tier != unsafe { nil } {
+		handler.pt.disk_tier.release_process_lock()
+		handler.pt.disk_tier.close_all()
+	}
+	if handler.sched.store != unsafe { nil } {
+		handler.sched.store.close()
+	}
 	uptime_s := u64(boot_sw.elapsed().seconds())
 	if req_logger.enabled() {
-		req_logger.log_entry(substrate.RequestLogEntry{
+		req_logger.log_entry(telemetry.RequestLogEntry{
 			request_id: 'shutdown'
 			method:     'LIFECYCLE'
 			path:       '/shutdown'
@@ -1153,7 +1357,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 	run_requests := handler.metrics.requests_total
 	handler.metrics.mu.unlock()
 	gpu_snap := gpu_health.snapshot()
-	nvml_sample := if nvml_ready { nvml_probe.sample() } else { substrate.NvmlSample{} }
+	nvml_sample := if nvml_ready { nvml_probe.sample() } else { sys.NvmlSample{} }
 	vram_pct := if gpu_snap.last_total_bytes > 0 {
 		f64(gpu_snap.last_total_bytes - gpu_snap.last_free_bytes) * 100.0 / f64(gpu_snap.last_total_bytes)
 	} else {
@@ -1165,7 +1369,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 		0.0
 	}
 	shutdown_cfg := store.snapshot()
-	fired_alerts := hub.ingest(substrate.NodeTelemetrySample{
+	fired_alerts := hub.ingest(telemetry.NodeTelemetrySample{
 		node_id:     shutdown_cfg.served_name
 		ts_unix:     time.now().unix()
 		tps:         avg_tps
@@ -1191,33 +1395,33 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 		}
 	}
 	if nvml_sample.available && nvml_sample.power_w > 0.0 && avg_tps > 0.0 {
-		eff := substrate.compute_power_efficiency(substrate.PowerSample{
+		eff := telemetry.compute_power_efficiency(telemetry.PowerSample{
 			nvml_gpu_watts: nvml_sample.power_w
 		}, avg_tps)
 		println('[engine-synthesis] shutdown: power_eff watts=${eff.total_watts:.1f} j_per_tok=${eff.joules_per_tok:.4f} tok_per_w=${eff.tok_per_watt:.2f}')
 	}
 	if shutdown_cfg.usage_json_path.len > 0 {
 		prev_usage := if os.is_file(shutdown_cfg.usage_json_path) {
-			substrate.load_usage_json(shutdown_cfg.usage_json_path) or {
+			telemetry.load_usage_json(shutdown_cfg.usage_json_path) or {
 				eprintln('[engine-synthesis] warning: usage ledger load failed: ${err}')
-				substrate.UsageLedger{}
+				telemetry.UsageLedger{}
 			}
 		} else {
-			substrate.UsageLedger{}
+			telemetry.UsageLedger{}
 		}
-		usage_out := substrate.UsageLedger{
+		usage_out := telemetry.UsageLedger{
 			prompt_tokens:     prev_usage.prompt_tokens + run_prompt_tokens
 			completion_tokens: prev_usage.completion_tokens + run_completion_tokens
 			cached_tokens:     prev_usage.cached_tokens
 			requests:          prev_usage.requests + run_requests
 			uptime_s:          prev_usage.uptime_s + uptime_s
 		}
-		substrate.persist_usage_json(shutdown_cfg.usage_json_path, usage_out) or {
+		telemetry.persist_usage_json(shutdown_cfg.usage_json_path, usage_out) or {
 			eprintln('[engine-synthesis] warning: usage ledger persist failed: ${err}')
 		}
 	}
 	if shutdown_cfg.ledger_path.len > 0 {
-		substrate.append_ledger_jsonl(shutdown_cfg.ledger_path, substrate.LedgerEntry{
+		es_cli.append_ledger_jsonl(shutdown_cfg.ledger_path, es_cli.LedgerEntry{
 			run_id:  'shutdown'
 			commit:  'runtime'
 			regime:  shutdown_cfg.prefill_profile
@@ -1230,7 +1434,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 		}
 	}
 	if shutdown_cfg.drop_cache_on_exit && shutdown_cfg.model_dir.len > 0 {
-		drop_rep := substrate.drop_model_dir_page_cache(shutdown_cfg.model_dir)
+		drop_rep := telemetry.drop_model_dir_page_cache(shutdown_cfg.model_dir)
 		println('[engine-synthesis] dropped OS page cache on exit: files=${drop_rep.files_dropped} bytes=${drop_rep.bytes_dropped} errors=${drop_rep.errors}')
 	}
 	if have_boot_res_snap {
@@ -1256,4 +1460,12 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 		}
 	}
 	println('[engine-synthesis] shutdown: done')
+}
+
+fn validate_backend_cli(req &infra.BackendStartupRequest) {
+	dec := infra.validate_backend_startup_with_env(*req, telemetry.probe_host_ram_gib(), build_host_gpu_env_probe()) or {
+		eprintln('[engine-synthesis] backend configuration error: ${err}')
+		exit(2)
+	}
+	println('[backend] selected=${dec.selected.backend} vendor=${dec.selected.vendor} arch=${dec.selected.arch_tag} detected=${dec.detected.len} vulkan_smem=${dec.vulkan_checked} seismic=${dec.seismic_checked} nvrtc_flags=${dec.nvrtc_flags.len} peer_staged=${dec.peer_plan.requires_host_staging} uma_guard=${dec.uma_checked}')
 }

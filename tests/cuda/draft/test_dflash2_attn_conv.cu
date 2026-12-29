@@ -1,6 +1,7 @@
 // Scope: DFlash2 tap HC-mean, dynamic conv (+fused RMSNorm), KV ring append (+multi-layer), and sliding attention.
 // Targets: es_dflash2_{tap_hc_mean,dynamic_conv,dynamic_conv_res_rmsnorm,kv_ring_append,kv_ring_append_multi,bidir_sliding_attn}_bf16.
 // Invariants: max_abs/rel_l2 vs FP32/FP64 CPU ref, NaN poison/readback, OOB canary sabotage, CUDA-event roofline.
+#include "es_kernels/draft.h"
 #include "test_common.cuh"
 #include "es_kernels/gemv.h"
 #include <algorithm>

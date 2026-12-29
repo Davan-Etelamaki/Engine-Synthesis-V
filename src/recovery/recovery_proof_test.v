@@ -114,18 +114,31 @@ fn test_quarantine_and_rebuild_mmap() {
 	os.write_file(mmap_path, 'corrupt_bytes') or { panic(err) }
 
 	mut rm := new_recovery_manager(backup_dir)
-	q_path, mut store := rm.quarantine_and_rebuild_mmap(mmap_path, 64) or {
+	q_path := rm.quarantine_and_rebuild_mmap(mmap_path, 64, fn (p string, c int) ! {
+		os.write_file(p, 'rebuilt:${c}')!
+	}) or {
 		assert false, 'quarantine_and_rebuild_mmap failed: ${err}'
 		return
 	}
-	defer {
-		store.close()
-	}
 	assert os.exists(q_path)
 	assert os.exists(mmap_path)
+	assert (os.read_file(mmap_path) or { '' }) == 'rebuilt:64'
 	st := rm.stats()
 	assert st.mmap_quarantines == 1
 	assert st.total_faults == 1
+
+	// Reopen failure still records quarantine fault and returns the error.
+	mut failed_rebuild := false
+	_ := rm.quarantine_and_rebuild_mmap(mmap_path, 128, fn (p string, c int) ! {
+		return error('simulated reopen failure for ${p}:${c}')
+	}) or {
+		failed_rebuild = true
+		''
+	}
+	assert failed_rebuild
+	st2 := rm.stats()
+	assert st2.mmap_quarantines == 2
+	assert st2.total_faults == 2
 }
 
 fn test_quarantined_jobs_cap_across_1500_unique_faults() {

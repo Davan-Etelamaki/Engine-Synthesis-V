@@ -1,13 +1,10 @@
 module storage
 
+import contracts
 import crypto.sha256
 import os
 import sync
-
-#include <fcntl.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
+import sys
 
 // ---- D7-11: Live Session NVMe Spill, .q4state Strict-Fingerprint Vault, O_DIRECT 16 MiB Snapshots & Boot Replay ----
 
@@ -80,13 +77,7 @@ pub fn spill_decompress_rle(src []u8, expected_len int) ![]u8 {
 	return out
 }
 
-pub enum SpillFormat {
-	q4state
-	bf16_kv
-	cold_ckpt
-	odirect_ephemeral
-	cdc_archive
-}
+pub type SpillFormat = contracts.SpillFormat
 
 pub struct SessionSpillInput {
 pub:
@@ -98,16 +89,7 @@ pub:
 	has_format        bool
 }
 
-pub struct SessionSpillRecord {
-pub:
-	session_id        string
-	model_fingerprint string
-	token_ids         []u32
-	block_hashes      []u64
-	reconstructed     [][]u8
-	dedup_hits        int
-	format            SpillFormat = .q4state
-}
+pub type SessionSpillRecord = contracts.SessionSpillRecord
 
 pub const spill_vault_default_max_sessions = 1024
 pub const spill_vault_default_max_blocks = 8192
@@ -496,7 +478,7 @@ pub fn (mut v SessionSpillVault) spill_session(inp SessionSpillInput) !SessionSp
 					n_f32 := inp.blocks[0].len / 4
 					mut f32_vals := []f32{len: n_f32}
 					unsafe {
-						C.memcpy(f32_vals.data, inp.blocks[0].data, u64(inp.blocks[0].len))
+						sys.c_memcpy(f32_vals.data, inp.blocks[0].data, u64(inp.blocks[0].len))
 					}
 					bf16_path := os.join_path(v.dir, '${inp.session_id}.bf16kv')
 					write_bf16_kv_spill_atomic(bf16_path, inp.model_fingerprint, inp.session_id,
@@ -510,7 +492,7 @@ pub fn (mut v SessionSpillVault) spill_session(inp SessionSpillInput) !SessionSp
 					n_f32 := inp.blocks[0].len / 4
 					mut f32_vals := []f32{len: n_f32}
 					unsafe {
-						C.memcpy(f32_vals.data, inp.blocks[0].data, u64(inp.blocks[0].len))
+						sys.c_memcpy(f32_vals.data, inp.blocks[0].data, u64(inp.blocks[0].len))
 					}
 					toks := if inp.token_ids.len > 0 && n_f32 % inp.token_ids.len == 0 {
 						inp.token_ids
@@ -771,7 +753,7 @@ pub fn (mut v SessionSpillVault) auto_restore_on_boot(expected_model_fp string) 
 			mut raw_bytes := []u8{len: bf_data.fp32_values.len * 4}
 			if raw_bytes.len > 0 {
 				unsafe {
-					C.memcpy(raw_bytes.data, bf_data.fp32_values.data, u64(raw_bytes.len))
+					sys.c_memcpy(raw_bytes.data, bf_data.fp32_values.data, u64(raw_bytes.len))
 				}
 			}
 			full_sha := sha256_bytes32(raw_bytes)
@@ -830,7 +812,7 @@ pub fn (mut v SessionSpillVault) auto_restore_on_boot(expected_model_fp string) 
 			mut raw_bytes := []u8{len: ckpt.kv_values.len * 4}
 			if raw_bytes.len > 0 {
 				unsafe {
-					C.memcpy(raw_bytes.data, ckpt.kv_values.data, u64(raw_bytes.len))
+					sys.c_memcpy(raw_bytes.data, ckpt.kv_values.data, u64(raw_bytes.len))
 				}
 			}
 			full_sha := sha256_bytes32(raw_bytes)
@@ -1036,31 +1018,32 @@ fn write_q4state_raw(path string, payload_kind u8, model_fp string, tool_fp stri
 		buf << b
 	}
 	tmp_path := unique_temp_path(path)
-	mut fd := C.open(&char(tmp_path.str), C.O_RDWR | C.O_CREAT | C.O_EXCL | disk_open_safe_flags,
+	mut fd := sys.open_mode(tmp_path, sys.o_rdwr | sys.o_creat | sys.o_excl | disk_open_safe_flags,
 		u32(0o600))
 	if fd < 0 {
-		return error('failed to open .q4state tmp file for exclusive write: ${tmp_path} (errno=${C.errno})')
+		return error('failed to open .q4state tmp file for exclusive write: ${tmp_path} (errno=${sys.last_errno()})')
 	}
 	wn := pwrite_all(fd, buf.data, buf.len, 0)
 	if wn != buf.len {
-		if C.close(fd) != 0 {
-			eprintln('[disk_tier_spill] WARN: close failed on ${tmp_path} (errno=${C.errno})')
+		if sys.close(fd) != 0 {
+			eprintln('[disk_tier_spill] WARN: close failed on ${tmp_path} (errno=${sys.last_errno()})')
 		}
 		remove_tmp_checked(tmp_path, 'q4state_tmp')
 		return error('short write on .q4state tmp file ${tmp_path}: ${wn}/${buf.len}')
 	}
 	full_sha := sha256_bytes32(buf)
 	verify_cold_readback_sha256(fd, u64(buf.len), full_sha, false, 'q4state_tmp') or {
-		if C.close(fd) != 0 {
-			eprintln('[disk_tier_spill] WARN: close failed after readback error on ${tmp_path} (errno=${C.errno})')
+		if sys.close(fd) != 0 {
+			eprintln('[disk_tier_spill] WARN: close failed after readback error on ${tmp_path} (errno=${sys.last_errno()})')
 		}
 		remove_tmp_checked(tmp_path, 'q4state_tmp')
 		return error('.q4state cold readback verification failed on ${tmp_path}: ${err}')
 	}
-	cl_rc := C.close(fd)
+	cl_rc := sys.close(fd)
 	if cl_rc != 0 {
+		cl_err := sys.last_errno()
 		remove_tmp_checked(tmp_path, 'q4state_tmp')
-		return error('close failed on .q4state tmp file ${tmp_path} (errno=${C.errno})')
+		return error('close failed on .q4state tmp file ${tmp_path} (errno=${cl_err})')
 	}
 	atomic_install_or_exchange_file(tmp_path, path, 'q4state_tmp') or {
 		if os.exists(tmp_path) {
@@ -1270,15 +1253,15 @@ pub fn write_o_direct_snapshot_checked(path string, payload []u8) !u32 {
 	// Header (52 B): magic(8) + payload_len(8) + crc32c(4) + sha256(32)
 	total_raw := u64(52) + u64(payload.len)
 	aligned_total := align4k(total_raw)
-	mut buf := unsafe { nil }
-	if C.posix_memalign(&buf, u64(4096), aligned_total) != 0 || buf == unsafe { nil } {
+	pm_rc, buf := sys.posix_memalign(u64(4096), aligned_total)
+	if pm_rc != 0 || buf == unsafe { nil } {
 		return error('posix_memalign failed for O_DIRECT snapshot (${aligned_total} B)')
 	}
 	defer {
-		C.free(buf)
+		sys.c_free(buf)
 	}
 	unsafe {
-		C.memset(buf, 0, aligned_total)
+		sys.c_memset(buf, 0, aligned_total)
 	}
 	mut hdr := []u8{cap: 52}
 	hdr << o_direct_snap_magic.bytes()
@@ -1288,31 +1271,33 @@ pub fn write_o_direct_snapshot_checked(path string, payload []u8) !u32 {
 		hdr << b
 	}
 	unsafe {
-		C.memcpy(buf, hdr.data, u64(52))
+		sys.c_memcpy(buf, hdr.data, u64(52))
 		if payload.len > 0 {
-			C.memcpy(voidptr(u64(buf) + u64(52)), payload.data, u64(payload.len))
+			sys.c_memcpy(voidptr(u64(buf) + u64(52)), payload.data, u64(payload.len))
 		}
 	}
 	tmp_path := unique_temp_path(path)
 	mut used_direct := true
-	mut fd := C.open(&char(tmp_path.str),
-		C.O_RDWR | C.O_CREAT | C.O_EXCL | disk_open_safe_flags | disk_o_direct, u32(0o600))
-	if fd < 0 && (C.errno == C.EINVAL || C.errno == C.EOPNOTSUPP) {
+	mut fd := sys.open_mode(tmp_path,
+		sys.o_rdwr | sys.o_creat | sys.o_excl | disk_open_safe_flags | disk_o_direct, u32(0o600))
+	mut open_err := if fd < 0 { sys.last_errno() } else { 0 }
+	if fd < 0 && (open_err == sys.einval || open_err == sys.eopnotsupp) {
 		used_direct = false
-		fd = C.open(&char(tmp_path.str), C.O_RDWR | C.O_CREAT | C.O_EXCL | disk_open_safe_flags,
+		fd = sys.open_mode(tmp_path, sys.o_rdwr | sys.o_creat | sys.o_excl | disk_open_safe_flags,
 			u32(0o600))
+		open_err = if fd < 0 { sys.last_errno() } else { 0 }
 	}
 	if fd < 0 {
-		return error('failed to open snapshot tmp file for exclusive write: ${tmp_path} (errno=${C.errno})')
+		return error('failed to open snapshot tmp file for exclusive write: ${tmp_path} (errno=${open_err})')
 	}
 	mut written := u64(0)
 	for written < aligned_total {
 		rem := aligned_total - written
 		chunk := if rem > o_direct_snapshot_chunk_bytes { o_direct_snapshot_chunk_bytes } else { rem }
-		nw := C.pwrite(fd, voidptr(u64(buf) + written), chunk, i64(written))
+		nw := sys.pwrite(fd, voidptr(u64(buf) + written), chunk, i64(written))
 		if nw <= 0 {
-			if C.close(fd) != 0 {
-				eprintln('[disk_tier_spill] WARN: close failed on ${tmp_path} (errno=${C.errno})')
+			if sys.close(fd) != 0 {
+				eprintln('[disk_tier_spill] WARN: close failed on ${tmp_path} (errno=${sys.last_errno()})')
 			}
 			remove_tmp_checked(tmp_path, 'odirect_snapshot_tmp')
 			return error('pwrite failed on snapshot ${tmp_path} at offset ${written}')
@@ -1320,23 +1305,24 @@ pub fn write_o_direct_snapshot_checked(path string, payload []u8) !u32 {
 		written += u64(nw)
 	}
 	full_sha := sha256_raw_ptr(buf, aligned_total) or {
-		if C.close(fd) != 0 {
-			eprintln('[disk_tier_spill] WARN: close failed after sha256 error on ${tmp_path} (errno=${C.errno})')
+		if sys.close(fd) != 0 {
+			eprintln('[disk_tier_spill] WARN: close failed after sha256 error on ${tmp_path} (errno=${sys.last_errno()})')
 		}
 		remove_tmp_checked(tmp_path, 'odirect_snapshot_tmp')
 		return error('snapshot sha256 computation failed on ${tmp_path}: ${err}')
 	}
 	verify_cold_readback_sha256(fd, aligned_total, full_sha, used_direct, 'odirect_snapshot_tmp') or {
-		if C.close(fd) != 0 {
-			eprintln('[disk_tier_spill] WARN: close failed after readback error on ${tmp_path} (errno=${C.errno})')
+		if sys.close(fd) != 0 {
+			eprintln('[disk_tier_spill] WARN: close failed after readback error on ${tmp_path} (errno=${sys.last_errno()})')
 		}
 		remove_tmp_checked(tmp_path, 'odirect_snapshot_tmp')
 		return error('snapshot cold readback verification failed on ${tmp_path}: ${err}')
 	}
-	cl_rc := C.close(fd)
+	cl_rc := sys.close(fd)
 	if cl_rc != 0 {
+		cl_err := sys.last_errno()
 		remove_tmp_checked(tmp_path, 'odirect_snapshot_tmp')
-		return error('close failed on snapshot ${tmp_path} (errno=${C.errno})')
+		return error('close failed on snapshot ${tmp_path} (errno=${cl_err})')
 	}
 	atomic_install_or_exchange_file(tmp_path, path, 'odirect_snapshot_tmp') or {
 		if os.exists(tmp_path) {
@@ -1353,30 +1339,30 @@ pub fn read_o_direct_snapshot_checked(path string) ![]u8 {
 		return error('O_DIRECT snapshot too small (${fsize} B): ${path}')
 	}
 	aligned_sz := align4k(fsize)
-	mut buf := unsafe { nil }
-	if C.posix_memalign(&buf, u64(4096), aligned_sz) != 0 || buf == unsafe { nil } {
+	pm_rc, buf := sys.posix_memalign(u64(4096), aligned_sz)
+	if pm_rc != 0 || buf == unsafe { nil } {
 		return error('posix_memalign failed for O_DIRECT snapshot read (${aligned_sz} B)')
 	}
 	defer {
-		C.free(buf)
+		sys.c_free(buf)
 	}
-	mut fd := C.open(path.str, C.O_RDONLY | disk_open_safe_flags | disk_o_direct, u32(0))
-	if fd < 0 && (C.errno == C.EINVAL || C.errno == C.EOPNOTSUPP) {
-		fd = C.open(path.str, C.O_RDONLY | disk_open_safe_flags, u32(0))
+	mut fd := sys.open(path, sys.o_rdonly | disk_open_safe_flags | disk_o_direct)
+	if fd < 0 && (sys.last_errno() == sys.einval || sys.last_errno() == sys.eopnotsupp) {
+		fd = sys.open(path, sys.o_rdonly | disk_open_safe_flags)
 	}
 	if fd < 0 {
 		return error('failed to open snapshot file for read: ${path}')
 	}
 	defer {
-		C.close(fd)
+		sys.close(fd)
 	}
 	mut total_read := u64(0)
 	for total_read < aligned_sz {
 		rem := aligned_sz - total_read
 		chunk := if rem > o_direct_snapshot_chunk_bytes { o_direct_snapshot_chunk_bytes } else { rem }
-		nr := C.pread(fd, unsafe { voidptr(u64(buf) + total_read) }, chunk, i64(total_read))
+		nr := sys.pread(fd, unsafe { voidptr(u64(buf) + total_read) }, chunk, i64(total_read))
 		if nr < 0 {
-			if C.errno == C.EINTR {
+			if sys.last_errno() == sys.eintr {
 				continue
 			}
 			break
@@ -1391,7 +1377,7 @@ pub fn read_o_direct_snapshot_checked(path string) ![]u8 {
 	}
 	mut hdr := []u8{len: 52}
 	unsafe {
-		C.memcpy(hdr.data, buf, u64(52))
+		sys.c_memcpy(hdr.data, buf, u64(52))
 	}
 	if hdr[0..8].bytestr() != o_direct_snap_magic {
 		return error('invalid O_DIRECT snapshot magic')
@@ -1408,7 +1394,7 @@ pub fn read_o_direct_snapshot_checked(path string) ![]u8 {
 	mut payload := []u8{len: int(plen)}
 	if plen > 0 {
 		unsafe {
-			C.memcpy(payload.data, voidptr(u64(buf) + u64(52)), plen)
+			sys.c_memcpy(payload.data, voidptr(u64(buf) + u64(52)), plen)
 		}
 	}
 	if crc32c(payload) != exp_crc {
@@ -1467,7 +1453,7 @@ pub fn (mut dt DiskTier) replay_harness_prefixes_on_boot(prefix_hashes []u64) in
 						mut raw_bytes := []u8{len: bf_data.fp32_values.len * 4}
 						if raw_bytes.len > 0 {
 							unsafe {
-								C.memcpy(raw_bytes.data, bf_data.fp32_values.data, u64(raw_bytes.len))
+								sys.c_memcpy(raw_bytes.data, bf_data.fp32_values.data, u64(raw_bytes.len))
 							}
 						}
 						dt.put_page_admitted_with_tokens(ph, raw_bytes, []u32{}, true) or {

@@ -1,6 +1,11 @@
 // Scope: MoE prefill bit-exact determinism, NVFP4 r64/r512 determinism, decode graph survival, ballot det10, and dirty-guard proofs.
 // Targets: es_moe_experts_exl3_mixed, es_get_moe_ballot_verify_enabled, es_set_moe_ballot_verify_enabled.
 // Invariants: Zero-memset pruned dirty guard, bit-exact determinism, NaN poison/readback, OOB canary sabotage, roofline.
+#include "es_kernels/gemv.h"
+#include "es_kernels/gr_mix.h"
+#include "es_kernels/kv_attn.h"
+#include "es_kernels/moe.h"
+#include "es_kernels/ops.h"
 #include "exl3_ref.cuh"
 #include "test_common.cuh"
 #include <algorithm>
@@ -29,7 +34,7 @@ static inline es_status_t es_moe_experts_exl3(
         d_down_trellis, d_down_suh, d_down_svh,
         scratch, out_f16,
         rows, hidden_dim, inter_dim, top_k,
-        bpw, bpw, nullptr, nullptr, nullptr, cb, stream);
+        bpw, bpw, nullptr, nullptr, nullptr, cb, reinterpret_cast<es_stream_t>(stream));
 }
 
 extern "C" {

@@ -1,10 +1,12 @@
 module multimodal
 
 import compress.zlib
+import contracts
 import cuda
 import encoding.binary
 import math
 import stbi
+import sys
 import time
 
 // ---- Header-Only Image Dimension Sniffing (PNG/JPEG/WebP/GIF/BMP) ----
@@ -448,7 +450,7 @@ fn decode_image_bytes_with_stream(mime string, raw []u8, fallback_w int, fallbac
 			need := img.width * img.height * 3
 			rgb = []u8{len: need}
 			unsafe {
-				C.memcpy(rgb.data, img.data, need)
+				sys.c_memcpy(rgb.data, img.data, u64(need))
 			}
 		}
 		decoded := DecodedImage{
@@ -1259,13 +1261,9 @@ pub fn pixtral_position_embedding_grid_2d(grid_t int, grid_h int, grid_w int, he
 
 // ---- Image Aspect-Ratio & Header Guard ----
 
-pub enum ImageGuardMode {
-	upscale
-	replace
-	reject
-}
+pub type ImageGuardMode = contracts.ImageGuardMode
 
-pub fn parse_image_guard_mode(s string) ImageGuardMode {
+pub fn parse_image_guard_mode(s string) contracts.ImageGuardMode {
 	match s.trim_space().to_lower() {
 		'replace' { return .replace }
 		'reject' { return .reject }
@@ -1273,7 +1271,7 @@ pub fn parse_image_guard_mode(s string) ImageGuardMode {
 	}
 }
 
-pub fn guard_image_or_note(bytes []u8, mode ImageGuardMode) (bool, string) {
+pub fn guard_image_or_note(bytes []u8, mode contracts.ImageGuardMode) (bool, string) {
 	info := sniff_image_dimensions(bytes) or {
 		if mode == .replace {
 			return false, '[Image omitted: invalid or unsupported image header]'

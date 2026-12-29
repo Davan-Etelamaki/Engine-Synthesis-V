@@ -2,6 +2,7 @@
 // Targets: es_gdn_proj_keep_capture_v2, es_gdn_proj_replay_v2, es_gdn_step_proj_keep_v2,
 //   es_gdn_step_v2{,_f16state}.
 // Invariants: max_abs and rel_l2 equivalence between captured replay and full step recurrence.
+#include "es_kernels/gdn.h"
 #include "test_common.cuh"
 
 extern "C" {
@@ -320,7 +321,7 @@ void run_suite_for_dtype(const char* dtype_tag, const TestArgs& args, int& fail_
             d_base_conv, d_base_ssm,
             d_slots, 0, keep,
             kh, dk, vh, dv, num_gdn_layers, slots, gf, target_layer,
-            state_is_f16, aux_stream);
+            state_is_f16, reinterpret_cast<es_stream_t>(aux_stream));
         if (rpl_st != (int)ES_OK) {
             std::fprintf(stderr, "es_gdn_proj_replay_v2 (%s, keep=%d) failed: %d\n",
                          dtype_tag, keep, rpl_st);
@@ -344,7 +345,7 @@ void run_suite_for_dtype(const char* dtype_tag, const TestArgs& args, int& fail_
                     d_base_conv, d_base_ssm,
                     d_slots, 0, keep,
                     kh, dk, vh, dv, num_gdn_layers, slots, gf, target_layer,
-                    state_is_f16, aux_stream);
+                    state_is_f16, reinterpret_cast<es_stream_t>(aux_stream));
             }, args.warmup, args.iters, aux_stream);
         }
 
@@ -393,7 +394,7 @@ void run_suite_for_dtype(const char* dtype_tag, const TestArgs& args, int& fail_
             d_base_conv, d_base_ssm,
             d_slots, 0, g_keep,
             kh, dk, vh, dv, num_gdn_layers, slots, gf, target_layer,
-            state_is_f16, aux_stream);
+            state_is_f16, reinterpret_cast<es_stream_t>(aux_stream));
         CUDA_CHECK(cudaStreamEndCapture(aux_stream, &graph));
         CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
         CUDA_CHECK(cudaGraphLaunch(exec, aux_stream));

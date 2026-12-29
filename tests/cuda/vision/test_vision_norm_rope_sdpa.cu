@@ -2,6 +2,7 @@
 // Targets: es_vision_{layernorm,add_bias_residual,gelu_tanh,rope_2d,transpose_merge,sdpa}_f16 & BF16 vision ops.
 // Invariants: FP64 specs with analytical bounds, Law 33 NaN poison + OOB canaries, sabotage controls, 1800 GB/s roofline.
 
+#include "es_kernels/ops.h"
 #include "nc_proof_common.cuh"
 
 #include <cuda_bf16.h>

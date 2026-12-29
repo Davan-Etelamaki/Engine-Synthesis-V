@@ -1,6 +1,7 @@
 // Scope: EXL3 Hadamard MMA GEMV single, dual, and QKV deinterleave parity and WS timing test.
 // Targets: es_gemv_exl3_had, es_gemv_exl3_had_dual, es_gemv_exl3_had_qkv_deinterleave.
 // Invariants: max_abs and rel_l2 against host EXL3 codebook-0 reference dequantization.
+#include "es_kernels/gemv.h"
 #include "exl3_ref.cuh"
 #include <cstdio>
 #include <vector>

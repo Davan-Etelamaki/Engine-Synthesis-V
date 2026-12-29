@@ -4,7 +4,7 @@
 // VQ_INDIRECT Fixed-Max Scale-Shift Softmax, and Nibble-Paired V^T Writer.
 
 #include "test_common.cuh"
-#include "es_kernels/es_kv_synth.h"
+#include "es_kernels/kv_cache.h"
 
 #include <algorithm>
 #include <cmath>
@@ -291,7 +291,7 @@ void test_compaction_and_rope_shift(bool quick) {
         d_k_out.ptr<float>(), d_v_out.ptr<float>(), d_bias.ptr<float>(), d_out_pos.ptr<int32_t>(),
         d_scratch.ptr<void>(), scratch_bytes,
         num_heads, seq_len, target_len, head_dim,
-        rope_theta, bias_alpha, bias_max, sharpen_gamma, stream));
+        rope_theta, bias_alpha, bias_max, sharpen_gamma, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
     d_k_out.check_canaries("compact_k_out");
@@ -335,7 +335,7 @@ void test_compaction_and_rope_shift(bool quick) {
             cpu_apply_rope_neox(&ref_shifted[((size_t)h * target_len + t) * head_dim], head_dim, (float)delta_pos, rope_theta, false);
         }
     }
-    ES_CHECK(es_kv_shift_rope_f32(d_k_out.ptr<float>(), num_heads, target_len, head_dim, delta_pos, rope_theta, stream));
+    ES_CHECK(es_kv_shift_rope_f32(d_k_out.ptr<float>(), num_heads, target_len, head_dim, delta_pos, rope_theta, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     d_k_out.check_canaries("shift_rope_k_out");
     CUDA_CHECK(cudaMemcpy(got_k.data(), d_k_out.ptr<void>(), got_k.size() * sizeof(float), cudaMemcpyDeviceToHost));
@@ -372,8 +372,8 @@ void test_trellis_swar(bool quick) {
 
     cudaStream_t stream;
     CUDA_CHECK(cudaStreamCreate(&stream));
-    ES_CHECK(es_kv_trellis_encode_i8(d_x_in.ptr<float>(), d_codes.ptr<int8_t>(), d_scales.ptr<float>(), num_rows, dim, stream));
-    ES_CHECK(es_kv_trellis_decode_f32(d_codes.ptr<int8_t>(), d_scales.ptr<float>(), d_x_out.ptr<float>(), num_rows, dim, stream));
+    ES_CHECK(es_kv_trellis_encode_i8(d_x_in.ptr<float>(), d_codes.ptr<int8_t>(), d_scales.ptr<float>(), num_rows, dim, reinterpret_cast<es_stream_t>(stream)));
+    ES_CHECK(es_kv_trellis_decode_f32(d_codes.ptr<int8_t>(), d_scales.ptr<float>(), d_x_out.ptr<float>(), num_rows, dim, reinterpret_cast<es_stream_t>(stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
     d_codes.check_canaries("trellis_codes");
@@ -520,13 +520,13 @@ void test_varbal_indirect_and_vt(bool quick) {
         d_k4.ptr<uint8_t>(), d_ks.ptr<float>(), d_kz.ptr<float>(),
         d_v2.ptr<uint8_t>(), d_vs.ptr<float>(), d_vz.ptr<float>(),
         d_cs.ptr<float>(), d_scratch.ptr<void>(), scratch_bytes,
-        num_heads, max_seq_len, head_dim, s0));
+        num_heads, max_seq_len, head_dim, reinterpret_cast<es_stream_t>(s0)));
     ES_CHECK(es_kv_varbal_quant_k4v2(
         d_k.ptr<float>() + kv_per_req, d_v.ptr<float>() + kv_per_req,
         d_k4.ptr<uint8_t>() + k4_per_req, d_ks.ptr<float>() + meta_per_req, d_kz.ptr<float>() + meta_per_req,
         d_v2.ptr<uint8_t>() + v2_per_req, d_vs.ptr<float>() + meta_per_req, d_vz.ptr<float>() + meta_per_req,
         d_cs.ptr<float>() + cs_per_req, d_scratch1.ptr<void>(), scratch_bytes,
-        num_heads, max_seq_len, head_dim, s1));
+        num_heads, max_seq_len, head_dim, reinterpret_cast<es_stream_t>(s1)));
     CUDA_CHECK(cudaStreamSynchronize(s0));
     CUDA_CHECK(cudaStreamSynchronize(s1));
 
@@ -534,7 +534,7 @@ void test_varbal_indirect_and_vt(bool quick) {
         d_q.ptr<float>(), d_k4.ptr<uint8_t>(), d_ks.ptr<float>(), d_kz.ptr<float>(),
         d_v2.ptr<uint8_t>(), d_vs.ptr<float>(), d_vz.ptr<float>(), d_cs.ptr<float>(),
         d_req_row.ptr<int32_t>(), d_seq_len.ptr<int32_t>(), d_out.ptr<float>(),
-        num_queries, num_reqs, num_heads, max_seq_len, head_dim, sm_scale, s0));
+        num_queries, num_reqs, num_heads, max_seq_len, head_dim, sm_scale, reinterpret_cast<es_stream_t>(s0)));
     CUDA_CHECK(cudaStreamSynchronize(s0));
 
     d_k4.check_canaries("varbal_k4");
@@ -638,7 +638,7 @@ void test_varbal_indirect_and_vt(bool quick) {
 
         ES_CHECK(es_kv_write_vt_nibble_paired(
             d_vin.ptr<float>(), d_vsc.ptr<float>(), d_vzp.ptr<float>(), d_vt.ptr<uint8_t>(),
-            num_heads, head_dim, vt_max_seq, sp, nt, s0));
+            num_heads, head_dim, vt_max_seq, sp, nt, reinterpret_cast<es_stream_t>(s0)));
         CUDA_CHECK(cudaStreamSynchronize(s0));
         d_vt.check_canaries("vt_nibble_paired");
 

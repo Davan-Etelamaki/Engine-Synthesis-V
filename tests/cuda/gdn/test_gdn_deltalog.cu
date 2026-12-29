@@ -1,6 +1,7 @@
 // Scope: GDN DeltaLog step, rollback, tree-WY, multi-lane replay, and flush verification suite.
 // Targets: es_gdn_deltalog_{step,flush_all}_{f16state,f32}.
 // Invariants: max_abs/rel_l2 vs sequential ref, rollback exactness, NaN poison+canary, sabotage, and roofline.
+#include "es_kernels/gdn.h"
 #include "test_common.cuh"
 #include <algorithm>
 #include <cmath>

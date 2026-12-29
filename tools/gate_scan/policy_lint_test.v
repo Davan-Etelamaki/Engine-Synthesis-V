@@ -18,8 +18,8 @@ fn test_hook_disposition_mapping_and_json() {
 
 fn test_disallowed_methods_positive_and_sabotage() {
 	// Canonical shim allowed; comments/strings ignored.
-	shim := 'module substrate\nimport os\npub fn run(a []string) { _ = os.exec(a) }\n'
-	assert scan_disallowed_methods('src/substrate/process.v', shim).len == 0
+	shim := 'module telemetry\nimport os\npub fn run(a []string) { _ = os.exec(a) }\n'
+	assert scan_disallowed_methods('src/sys/telemetry/process.v', shim).len == 0
 	clean := 'module demo\n// http.get("https://example.invalid")\nconst msg = "os.exec(x)"\n'
 	assert scan_disallowed_methods('src/demo/a.v', clean).len == 0
 

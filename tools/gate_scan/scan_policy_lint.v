@@ -3,6 +3,7 @@
 // allowlist enforcement, hidden-exit-code pipe scanner, and HookDisposition.
 module main
 
+import corpus
 import os
 
 enum HookDispositionKind {
@@ -75,7 +76,7 @@ fn format_hook_disposition_json(d HookDisposition) string {
 }
 
 fn is_canonical_transport_shim(rel string) bool {
-	return rel.starts_with('src/substrate/') || rel.starts_with('src/server/egress')
+	return rel.starts_with('src/sys/telemetry/') || rel.starts_with('src/server/egress')
 		|| rel.starts_with('src/server/http_client')
 }
 
@@ -103,7 +104,7 @@ fn scan_disallowed_methods(rel string, content string) []SafetyFinding {
 					if idx < 0 {
 						break
 					}
-					left_ok := idx == 0 || !is_ident_char(line[idx - 1])
+					left_ok := idx == 0 || !corpus.is_ident_char(line[idx - 1])
 					mut q := idx + pat.len
 					for q < line.len && is_space(line[q]) {
 						q++
@@ -142,9 +143,9 @@ fn scan_placeholders(rel string, content string) []SafetyFinding {
 				if hit < 0 {
 					break
 				}
-				left_ok := hit == 0 || !is_ident_char(raw_line[hit - 1])
+				left_ok := hit == 0 || !corpus.is_ident_char(raw_line[hit - 1])
 				right_i := hit + m.len
-				right_ok := right_i >= raw_line.len || !is_ident_char(raw_line[right_i])
+				right_ok := right_i >= raw_line.len || !corpus.is_ident_char(raw_line[right_i])
 				if left_ok && right_ok {
 					out << SafetyFinding{
 						code:   'REPLACE_ME'
@@ -371,7 +372,7 @@ fn detect_heredoc_delim(clean_line string) string {
 	mut rest := clean_line[idx + 2..].trim_left('- \t')
 	rest = rest.trim_left('\'"')
 	mut end := 0
-	for end < rest.len && (is_ident_char(rest[end]) || rest[end] == `-`) {
+	for end < rest.len && (corpus.is_ident_char(rest[end]) || rest[end] == `-`) {
 		end++
 	}
 	return if end > 0 { rest[..end] } else { '' }
@@ -458,9 +459,9 @@ fn collect_policy_files(repo_root string, explicit_files []string, exts []string
 		return out
 	}
 	mut files := []string{}
-	mut skip := default_skip_dirs()
+	mut skip := corpus.default_skip_dirs()
 	skip << '.scratch'
-	for f in walk_corpus(clean_root, skip) {
+	for f in corpus.walk_corpus(clean_root, skip) {
 		for ext in exts {
 			if f.ends_with(ext) {
 				files << f
@@ -486,8 +487,8 @@ fn emit_policy_findings(checker_id string, all []SafetyFinding, n_files int) int
 	return disp.exit_code
 }
 
-fn open_policy_file_or_abort(checker_id string, path string) MappedFile {
-	return open_mapped_file(path) or {
+fn open_policy_file_or_abort(checker_id string, path string) corpus.MappedFile {
+	return corpus.open_mapped_file(path) or {
 		eprintln('FATAL [${checker_id}] cannot open ${path}: ${err}')
 		exit(2)
 	}
@@ -501,7 +502,7 @@ fn run_check_placeholders(repo_root string, explicit_files []string) int {
 	mut all := []SafetyFinding{}
 	for f in files {
 		mut mf := open_policy_file_or_abort('check-placeholders', f)
-		if !is_binary_buffer(mf.bytes()) {
+		if !corpus.is_binary_buffer(mf.bytes()) {
 			rel := if f.starts_with(prefix) { f[prefix.len..] } else { f }
 			all << scan_placeholders(rel, mf.bytes().bytestr())
 		}
@@ -518,7 +519,7 @@ fn run_check_egress_allowlist(repo_root string, explicit_files []string) int {
 	mut all := []SafetyFinding{}
 	for f in files {
 		mut mf := open_policy_file_or_abort('check-egress-allowlist', f)
-		if !is_binary_buffer(mf.bytes()) {
+		if !corpus.is_binary_buffer(mf.bytes()) {
 			rel := if f.starts_with(prefix) { f[prefix.len..] } else { f }
 			all << scan_egress_allowlist(rel, mf.bytes().bytestr())
 		}
@@ -534,7 +535,7 @@ fn run_check_pipes(repo_root string, explicit_files []string) int {
 	mut all := []SafetyFinding{}
 	for f in files {
 		mut mf := open_policy_file_or_abort('check-pipes', f)
-		if !is_binary_buffer(mf.bytes()) {
+		if !corpus.is_binary_buffer(mf.bytes()) {
 			rel := if f.starts_with(prefix) { f[prefix.len..] } else { f }
 			all << scan_sh_hidden_pipe_exit(rel, mf.bytes().bytestr())
 		}

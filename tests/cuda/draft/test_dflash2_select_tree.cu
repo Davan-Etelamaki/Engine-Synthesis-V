@@ -1,6 +1,7 @@
 // Scope: DFlash2 chain and deep-spine tree candidate selection proofs (BF16 and F16-mapped paths).
 // Targets: es_dflash2_{select_chain_bf16,select_chain_f16,select_chain_f16_mapped,select_tree_bf16,select_tree_f16_mapped}.
 // Invariants: Exact token/parent parity and score bounds vs CPU ref, NaN poison, OOB canary sabotage, roofline.
+#include "es_kernels/draft.h"
 #include "test_common.cuh"
 #include "es_kernels/gemv.h"
 #include <algorithm>

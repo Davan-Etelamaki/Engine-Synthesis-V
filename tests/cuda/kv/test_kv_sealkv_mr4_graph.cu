@@ -1,6 +1,9 @@
 // Scope: Fused QK-norm/RoPE/KV-append, SealKV MR4 shared-KV decode, boundary sweep, async shift, and graphs.
 // Targets: es_qk_norm_rope_kv_append_v3, es_nvfp4_paged_attn_decode_mr*, es_async_attn_shift_prefill_f16.
 // Invariants: MR4 NaN poison sweep, bounded splits, cross-phase graph replay, roofline, and sabotage RED arm.
+#include "es_kernels/kv_attn.h"
+#include "es_kernels/kv_cache.h"
+#include "es_kernels/ops.h"
 #include "test_common.cuh"
 #include <cuda_fp8.h>
 #include <algorithm>
@@ -785,9 +788,9 @@ static void run_sealkv_bounded_splits_async_overlap(const TestArgs& args, int& f
     float us = timer.measure_us([&]() {
         ES_CHECK(es_nvfp4_paged_attn_decode(
             d_q, d_knv, d_ksc, d_kmean, d_vnv, d_vsc, d_fp16, d_pslot, &desc, d_out,
-            num_q_heads, num_kv_heads, head_dim, page_size, sm_scale, nullptr, 0, s_dec));
+            num_q_heads, num_kv_heads, head_dim, page_size, sm_scale, nullptr, 0, reinterpret_cast<es_stream_t>(s_dec)));
         ES_CHECK(es_photon_chunk_compress_f16(
-            d_kf, d_vf, d_kc, d_vc, ph_chunks, ph_chunk_sz, num_kv_heads, head_dim, s_ph));
+            d_kf, d_vf, d_kc, d_vc, ph_chunks, ph_chunk_sz, num_kv_heads, head_dim, reinterpret_cast<es_stream_t>(s_ph)));
         CUDA_CHECK(cudaStreamSynchronize(s_dec));
         CUDA_CHECK(cudaStreamSynchronize(s_ph));
     }, args.warmup, args.iters);

@@ -1,6 +1,8 @@
 // Scope: First-principles math proofs for GDN recurrence, WY equivalence, DeltaLog folding, and unwrite inversion.
 // Targets: es_gdn_{chunk32_bf16_splitk_wy,deferred_replay_flush,deltalog_*,per_key_channel_decay_pdl}_f32, es_gdn_{step_v2*,unwrite_*}.
 // Invariants: zero-write pure decay, unit-key associative recall, WY equivalence, unwrite inversion, Law 33, sabotage, roofline.
+#include "es_kernels/gdn.h"
+#include "es_kernels/ops.h"
 #include "test_common.cuh"
 #include "exl3_ref.cuh"
 #include <algorithm>
