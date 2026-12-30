@@ -3,6 +3,8 @@
 // and delayed indirect arithmetic/variable-sink taint checks.
 module parser
 
+import strings
+
 const causal_max_shell_depth = 4
 const causal_max_shell_input_bytes = 65536
 
@@ -51,8 +53,30 @@ fn (q &ShellQuoteState) is_unquoted() bool {
 	return !q.in_single && !q.in_ansi_single && !q.in_double && !q.escaped
 }
 
+fn preceded_by_odd_unescaped_dollars(cmd string, i int) bool {
+	mut dollars := 0
+	mut j := i - 1
+	for j >= 0 && cmd[j] == `$` {
+		dollars++
+		j--
+	}
+	if dollars == 0 {
+		return false
+	}
+	mut bs := 0
+	for j >= 0 && cmd[j] == `\\` {
+		bs++
+		j--
+	}
+	if (bs & 1) == 1 {
+		dollars--
+	}
+	return (dollars & 1) == 1
+}
+
 // advance steps one quote-aware transition across POSIX single quotes,
-// ANSI-C $'...' (honoring \' and \\), double quotes, and backslash escapes.
+// ANSI-C $'...' (honoring \' and \\, without treating $$'...' as ANSI-C),
+// double quotes, and backslash escapes.
 fn (mut q ShellQuoteState) advance(cmd string, i int) (QuoteStepKind, int) {
 	ch := cmd[i]
 	if q.escaped {
@@ -92,7 +116,8 @@ fn (mut q ShellQuoteState) advance(cmd string, i int) (QuoteStepKind, int) {
 		q.escaped = true
 		return .escaped_char, i + 1
 	}
-	if ch == `$` && i + 1 < cmd.len && cmd[i + 1] == `'` {
+	if ch == `$` && i + 1 < cmd.len && cmd[i + 1] == `'`
+		&& !preceded_by_odd_unescaped_dollars(cmd, i) {
 		q.in_ansi_single = true
 		return .quote_delim, i + 2
 	}
@@ -183,46 +208,115 @@ fn extract_expandable_heredoc_tokens(ln string) string {
 	return kept.join(' ')
 }
 
+fn has_trailing_unescaped_backslash(s string) bool {
+	mut bs := 0
+	for i := s.len - 1; i >= 0 && s[i] == `\\`; i-- {
+		bs++
+	}
+	return (bs & 1) == 1
+}
+
 // mask_unquoted_heredoc_bodies replaces non-interpreter unquoted heredoc body lines with
-// only their expandable tokens (preserving line breaks), using the caller's work budget.
+// only their expandable tokens (preserving line breaks and terminating each closed heredoc
+// with `;`), handling backslash-continued delimiter lines and Dash non-joining termination
+// with a bounded line buffer and O(N) strings.Builder accumulation.
 fn mask_unquoted_heredoc_bodies(cmd string, mut budget ShellScanBudget) (string, bool) {
 	if !cmd.contains('<<') {
 		return cmd, true
 	}
 	lines := cmd.split('\n')
 	mut out := []string{cap: lines.len}
+	mut hdr_lines := []string{}
+	mut hdr_cont := false
 	mut pending := []HeredocMarker{}
 	mut mask_body := false
+	mut cont_active := false
+	mut cont_buf := strings.new_builder(0)
 	for ln in lines {
 		no_cr := ln.trim_right('\r')
+		if no_cr.len > causal_max_shell_input_bytes {
+			return out.join('\n'), false
+		}
 		if pending.len > 0 {
 			cur := pending[0]
 			cmp := if cur.strip_tabs { no_cr.trim_left('\t') } else { no_cr }
 			if cmp == cur.tag {
-				out << ln
+				if cont_active {
+					if flushed := non_empty_heredoc_tokens(cont_buf.str()) {
+						out << flushed
+					}
+					cont_active = false
+					cont_buf = strings.new_builder(0)
+				}
+				out << no_cr + ';'
 				pending.delete(0)
 				if pending.len == 0 {
 					mask_body = false
 				}
 			} else if !mask_body || cur.quoted {
+				cont_active = false
+				cont_buf = strings.new_builder(0)
 				out << ln
+			} else if has_trailing_unescaped_backslash(cmp) {
+				part := cmp[..cmp.len - 1]
+				if cont_buf.len + part.len > causal_max_shell_input_bytes || !budget.charge(part.len) {
+					return out.join('\n'), false
+				}
+				cont_buf.write_string(part)
+				cont_active = true
+				out << ''
 			} else {
-				out << extract_expandable_heredoc_tokens(no_cr)
+				joined := if cont_active { cont_buf.str() + cmp } else { cmp }
+				cont_active = false
+				cont_buf = strings.new_builder(0)
+				if joined == cur.tag {
+					out << no_cr + ';'
+					pending.delete(0)
+					if pending.len == 0 {
+						mask_body = false
+					}
+				} else {
+					out << extract_expandable_heredoc_tokens(joined)
+				}
 			}
 			continue
 		}
 		out << ln
+		if hdr_cont || has_trailing_unescaped_backslash(no_cr) {
+			hdr_lines << no_cr
+			if has_trailing_unescaped_backslash(no_cr) {
+				hdr_cont = true
+				continue
+			}
+			logical_hdr := hdr_lines.join('\n')
+			hdr_lines.clear()
+			hdr_cont = false
+			markers := extract_heredoc_markers(logical_hdr)
+			if markers.len > 0 {
+				pending = markers.clone()
+				mask_body = !line_targets_interpreter_depth(logical_hdr, 0, mut budget)
+					&& !markers.all(it.quoted)
+			}
+			continue
+		}
 		markers := extract_heredoc_markers(no_cr)
 		if markers.len > 0 {
 			pending = markers.clone()
-			if !budget.charge(no_cr.len) {
-				return out.join('\n'), false
-			}
 			mask_body = !line_targets_interpreter_depth(no_cr, 0, mut budget)
 				&& !markers.all(it.quoted)
 		}
 	}
+	if cont_active {
+		if flushed := non_empty_heredoc_tokens(cont_buf.str()) {
+			out << flushed
+		}
+	}
 	return out.join('\n'), true
+}
+
+fn non_empty_heredoc_tokens(s string) ?string {
+	toks := extract_expandable_heredoc_tokens(s)
+	return if toks.len > 0 { toks } else { none }
 }
 
 // split_unquoted_newlines replaces unquoted LF/CRLF line breaks with `;` so
@@ -260,15 +354,211 @@ fn mask_unquoted_heredoc_default(cmd string) string {
 	return if ok { masked } else { cmd }
 }
 
-// scan_shell_dialect_hazards_raw detects continuation-split operators, unquoted Dash `&>`
-// redirects, and Zsh `${~...}` globsubst expansions on already-heredoc-masked input.
+fn skip_delimited_zsh_flag_arg(s string, start int, mut budget ShellScanBudget) (int, u8, bool) {
+	if start >= s.len {
+		return start, 0, true
+	}
+	delim := s[start]
+	close_delim := match delim {
+		`(` { u8(`)`) }
+		`[` { u8(`]`) }
+		`{` { u8(`}`) }
+		`<` { u8(`>`) }
+		else { delim }
+	}
+	mut pos := start + 1
+	for pos < s.len {
+		if !budget.charge(1) {
+			return pos, delim, false
+		}
+		if s[pos] == close_delim {
+			return pos + 1, delim, true
+		}
+		pos++
+	}
+	return pos, delim, true
+}
+
+// find_matching_rbracket returns the index immediately after the matching unquoted `]`
+// for `s[open_idx] == '['`, honoring single/double/ANSI-C quotes and backslash escapes.
+fn find_matching_rbracket(s string, open_idx int, mut budget ShellScanBudget) (int, bool) {
+	mut depth := 1
+	mut qs := ShellQuoteState{}
+	mut pos := open_idx + 1
+	for pos < s.len && depth > 0 {
+		if !budget.charge(1) {
+			return -1, false
+		}
+		ch := s[pos]
+		step, next_pos := qs.advance(s, pos)
+		if step == .unquoted {
+			if ch == `[` {
+				depth++
+			} else if ch == `]` {
+				depth--
+			}
+		}
+		pos = next_pos
+	}
+	return if depth == 0 { pos } else { -1 }, true
+}
+
+fn is_zsh_delimited_flag(c u8) bool {
+	return c in [u8(`s`), `j`, `I`, `g`, `l`, `r`, `Z`]
+}
+
+fn skip_zsh_flag_group(s string, start int, mut budget ShellScanBudget) (int, bool, bool, bool) {
+	mut pos := start + 1
+	mut has_eval := false
+	mut has_indirect := false
+	for pos < s.len {
+		if !budget.charge(1) {
+			return pos, false, false, false
+		}
+		c := s[pos]
+		if c == `)` {
+			return pos + 1, has_eval, has_indirect, true
+		}
+		if c == `e` {
+			has_eval = true
+			pos++
+			continue
+		}
+		if c == `P` {
+			has_indirect = true
+			pos++
+			continue
+		}
+		if is_zsh_delimited_flag(c) && pos + 1 < s.len {
+			next_pos, delim, ok := skip_delimited_zsh_flag_arg(s, pos + 1, mut budget)
+			if !ok {
+				return pos, false, false, false
+			}
+			pos = next_pos
+			if c in [u8(`l`), `r`] {
+				for _ in 0 .. 2 {
+					if pos >= s.len || s[pos] != delim {
+						break
+					}
+					np, _, ok2 := skip_delimited_zsh_flag_arg(s, pos, mut budget)
+					if !ok2 {
+						return pos, false, false, false
+					}
+					pos = np
+				}
+			}
+			continue
+		}
+		pos++
+	}
+	return pos, has_eval, has_indirect, true
+}
+
+// scan_zsh_param_flags_at inspects the prefix right after `${` for Zsh `(e)`
+// evaluation flags and `~` globsubst modifiers (incl. flag-prefixed `${(f)~x}`).
+fn scan_zsh_param_flags_at(s string, start int, mut budget ShellScanBudget) (bool, bool, bool) {
+	mut pos := start
+	mut has_eval := false
+	if pos < s.len && s[pos] == `(` {
+		np, ev, _, ok := skip_zsh_flag_group(s, pos, mut budget)
+		if !ok {
+			return false, false, false
+		}
+		has_eval = ev
+		pos = np
+	}
+	for pos < s.len && s[pos] in [u8(`~`), `=`, `^`, `+`, `#`] {
+		if !budget.charge(1) {
+			return false, false, false
+		}
+		if s[pos] == `~` {
+			return has_eval, true, true
+		}
+		pos++
+	}
+	return has_eval, false, true
+}
+
+// has_bash_param_transform_eval_at matches Bash `${name@E}` / `${name@P}`
+// (incl. `${arr[@]@P}`, `${arr["]"]@P}`, and `${!name@E}`) escape/prompt evaluation.
+fn has_bash_param_transform_eval_at(s string, start int, mut budget ShellScanBudget) (bool, bool) {
+	mut pos := start
+	if pos < s.len && s[pos] == `!` {
+		pos++
+	}
+	if pos >= s.len {
+		return false, true
+	}
+	ch := s[pos]
+	if (ch >= `a` && ch <= `z`) || (ch >= `A` && ch <= `Z`) || ch == `_` {
+		pos++
+		for pos < s.len {
+			c := s[pos]
+			if !((c >= `a` && c <= `z`) || (c >= `A` && c <= `Z`) || (c >= `0` && c <= `9`)
+				|| c == `_`) {
+				break
+			}
+			pos++
+		}
+	} else if ch in [u8(`@`), `*`, `?`, `#`, `$`, `-`, `!`] || (ch >= `0` && ch <= `9`) {
+		pos++
+	} else {
+		return false, true
+	}
+	if pos < s.len && s[pos] == `[` {
+		rb, ok := find_matching_rbracket(s, pos, mut budget)
+		if !ok {
+			return false, false
+		}
+		if rb < 0 {
+			return false, true
+		}
+		pos = rb
+	}
+	if pos + 2 < s.len && s[pos] == `@` && (s[pos + 1] == `E` || s[pos + 1] == `P`)
+		&& s[pos + 2] == `}` {
+		return true, true
+	}
+	return false, true
+}
+
+fn read_shell_keyword_at(s string, i int) string {
+	ch := s[i]
+	if ch < `a` || ch > `z` {
+		return ''
+	}
+	if i > 0 && s[i - 1] !in [u8(` `), `\t`, `\n`, `\r`, `;`, `&`, `|`, `(`, `{`] {
+		return ''
+	}
+	mut end := i + 1
+	for end < s.len && s[end] >= `a` && s[end] <= `z` {
+		end++
+	}
+	if end < s.len && s[end] !in [u8(` `), `\t`, `\n`, `\r`, `;`, `&`, `|`, `(`, `)`, `{`, `}`] {
+		return ''
+	}
+	return s[i..end]
+}
+
+// scan_shell_dialect_hazards_raw detects continuation-split operators, Dash `&>` / `$'...'`
+// divergence, POSIX `((...))` dual-subshell ambiguity, Zsh `${(f)~...}` / `${(e)...}` flags,
+// and Bash `${name@E}` / `${name@P}` expansions on already-heredoc-masked input.
 fn scan_shell_dialect_hazards_raw(scan_cmd string) ?CausalDecision {
 	mut qs := ShellQuoteState{}
+	mut quote_stack := []ShellQuoteState{}
 	mut prev_op := u8(0)
+	// Paren stack tags: 0=subshell, 1=outer $(( (saved qs), 2=inner $((, 3=arith (), 4=$( (saved qs).
+	mut paren_stack := []u8{}
+	// Case stacks track `case` (0) -> `in` (1, pattern) -> `)` (2, body) -> `;;`/`;&` (1) -> `esac`.
+	mut case_depths := []int{}
+	mut case_states := []u8{}
+	mut at_cmd_pos := true
+	mut param_budget := new_shell_scan_budget(scan_cmd.len)
 	mut i := 0
 	for i < scan_cmd.len {
 		ch := scan_cmd[i]
-		if qs.is_unquoted() && ch == `\\` {
+		was_unquoted := qs.is_unquoted()
+		if was_unquoted && ch == `\\` {
 			cont_end := skip_line_continuations(scan_cmd, i)
 			if cont_end > i {
 				if prev_op != 0 && cont_end < scan_cmd.len
@@ -283,17 +573,152 @@ fn scan_shell_dialect_hazards_raw(scan_cmd string) ?CausalDecision {
 				continue
 			}
 		}
-		step, next_i := qs.advance(scan_cmd, i)
-		if step == .in_double || step == .unquoted {
-			if ch == `$` && i + 2 < scan_cmd.len && scan_cmd[i + 1] == `{` && scan_cmd[i + 2] == `~` {
-				return CausalDecision{
-					kind:    .deny
-					rule_id: 'deny_shell_dialect_ambiguity'
-					reason:  'immutable_deny_zsh_globsubst'
+		if was_unquoted && ch == `$` && i + 1 < scan_cmd.len && scan_cmd[i + 1] == `'`
+			&& !preceded_by_odd_unescaped_dollars(scan_cmd, i) {
+			return CausalDecision{
+				kind:    .deny
+				rule_id: 'deny_shell_dialect_ambiguity'
+				reason:  'immutable_deny_posix_ansi_c_quote'
+			}
+		}
+		if (was_unquoted || qs.in_double) && !qs.escaped && ch == `$` && i + 1 < scan_cmd.len {
+			if scan_cmd[i + 1] == `(` {
+				quote_stack << qs
+				qs = ShellQuoteState{}
+				prev_op = 0
+				at_cmd_pos = true
+				if i + 2 < scan_cmd.len && scan_cmd[i + 2] == `(` {
+					paren_stack << u8(1)
+					paren_stack << u8(2)
+					i += 3
+					continue
+				}
+				paren_stack << u8(4)
+				i += 2
+				continue
+			}
+			if scan_cmd[i + 1] == `{` {
+				has_eval, has_globsubst, ok_z := scan_zsh_param_flags_at(scan_cmd, i + 2, mut param_budget)
+				if !ok_z {
+					return CausalDecision{
+						kind:    .deny
+						rule_id: 'deny_shell_budget_exceeded'
+						reason:  'immutable_deny_work_budget_exceeded'
+					}
+				}
+				if has_eval {
+					return CausalDecision{
+						kind:    .deny
+						rule_id: 'deny_shell_dialect_ambiguity'
+						reason:  'immutable_deny_zsh_eval_flag'
+					}
+				}
+				if has_globsubst {
+					return CausalDecision{
+						kind:    .deny
+						rule_id: 'deny_shell_dialect_ambiguity'
+						reason:  'immutable_deny_zsh_globsubst'
+					}
+				}
+				has_tr, ok_b := has_bash_param_transform_eval_at(scan_cmd, i + 2, mut param_budget)
+				if !ok_b {
+					return CausalDecision{
+						kind:    .deny
+						rule_id: 'deny_shell_budget_exceeded'
+						reason:  'immutable_deny_work_budget_exceeded'
+					}
+				}
+				if has_tr {
+					return CausalDecision{
+						kind:    .deny
+						rule_id: 'deny_shell_dialect_ambiguity'
+						reason:  'immutable_deny_bash_prompt_eval'
+					}
 				}
 			}
 		}
+		if was_unquoted && ch >= `a` && ch <= `z` {
+			in_case_pat_kw := case_states.len > 0 && case_depths.last() == paren_stack.len
+				&& case_states.last() == 1
+			kw := read_shell_keyword_at(scan_cmd, i)
+			if kw == 'case' && at_cmd_pos && !in_case_pat_kw {
+				case_depths << paren_stack.len
+				case_states << u8(0)
+				at_cmd_pos = false
+			} else if kw == 'in' && case_states.len > 0 && case_depths.last() == paren_stack.len
+				&& case_states.last() == 0 {
+				case_states[case_states.len - 1] = u8(1)
+				at_cmd_pos = false
+			} else if kw == 'esac' && at_cmd_pos && case_states.len > 0
+				&& case_depths.last() == paren_stack.len {
+				case_depths.pop()
+				case_states.pop()
+				at_cmd_pos = false
+			} else if kw in ['then', 'do', 'else', 'elif'] && at_cmd_pos {
+				at_cmd_pos = true
+			} else if kw.len > 0 {
+				at_cmd_pos = false
+			}
+		}
+		step, next_i := qs.advance(scan_cmd, i)
 		if step == .unquoted {
+			in_case_pat := case_states.len > 0 && case_depths.last() == paren_stack.len
+				&& case_states.last() == 1
+			in_case_body := case_states.len > 0 && case_depths.last() == paren_stack.len
+				&& case_states.last() == 2
+			if ch == `(` {
+				if i + 1 < scan_cmd.len && scan_cmd[i + 1] == `(`
+					&& (paren_stack.len == 0 || paren_stack.last() in [u8(0), 4]) {
+					return CausalDecision{
+						kind:    .deny
+						rule_id: 'deny_shell_dialect_ambiguity'
+						reason:  'immutable_deny_posix_dual_subshell'
+					}
+				}
+				if !in_case_pat {
+					paren_stack << if paren_stack.len > 0 && paren_stack.last() in [
+						u8(2),
+						3,
+					] {
+						u8(3)
+					} else {
+						u8(0)
+					}
+					at_cmd_pos = true
+				}
+			} else if ch == `)` {
+				if in_case_pat {
+					case_states[case_states.len - 1] = u8(2)
+					at_cmd_pos = true
+				} else if paren_stack.len > 0 {
+					tag := paren_stack.pop()
+					if tag in [u8(1), 4] && quote_stack.len > 0 {
+						qs = quote_stack.pop()
+					}
+					at_cmd_pos = false
+				}
+			} else if ch == `;` {
+				if paren_stack.len > 0 && paren_stack.last() == 2 {
+					return CausalDecision{
+						kind:    .deny
+						rule_id: 'deny_shell_dialect_ambiguity'
+						reason:  'immutable_deny_posix_dual_subshell'
+					}
+				}
+				if in_case_body && i + 1 < scan_cmd.len && scan_cmd[i + 1] in [
+					u8(`;`),
+					`&`,
+				] {
+					case_states[case_states.len - 1] = u8(1)
+					at_cmd_pos = false
+				} else {
+					at_cmd_pos = true
+				}
+			} else if ch in [u8(`\n`), `\r`, `|`, `&`, `{`] {
+				at_cmd_pos = true
+			} else if ch != ` ` && ch != `\t` {
+				at_cmd_pos = false
+			}
 			if ch == `&` && i + 1 < scan_cmd.len && scan_cmd[i + 1] == `>` {
 				return CausalDecision{
 					kind:    .deny
@@ -500,12 +925,117 @@ fn extract_param_slice_exprs(body string) []string {
 	return out
 }
 
-fn extract_arith_expressions_depth(cmd string, depth int) ([]string, bool) {
+// Zsh treats these special hashes/strings/hook arrays as dynamic-eval or readonly
+// shell control state; benign scripts should use distinct names (e.g. my_options).
+fn is_zsh_dynamic_eval_param(name string) bool {
+	return name in ['READNULLCMD', 'NULLCMD', 'functions', 'aliases', 'galiases', 'saliases',
+		'dis_functions', 'dis_aliases', 'dis_galiases', 'dis_saliases', 'options', 'commands',
+		'precmd_functions', 'preexec_functions', 'chpwd_functions', 'periodic_functions',
+		'zshexit_functions', 'zshaddhistory_functions']
+}
+
+fn skip_zsh_param_prefix(body string, mut budget ShellScanBudget) (int, bool, bool) {
+	mut pos := 0
+	mut has_indirect := false
+	for pos < body.len {
+		if !budget.charge(1) {
+			return pos, false, false
+		}
+		c := body[pos]
+		if c == `!` {
+			has_indirect = true
+			pos++
+		} else if c in [u8(`+`), `#`, `=`, `^`, `~`] {
+			pos++
+		} else if c == `(` {
+			np, _, ind, ok := skip_zsh_flag_group(body, pos, mut budget)
+			if !ok {
+				return pos, false, false
+			}
+			if ind {
+				has_indirect = true
+			}
+			pos = np
+		} else {
+			break
+		}
+	}
+	return pos, has_indirect, true
+}
+
+fn is_zsh_dynamic_eval_param_expansion(body string, mut budget ShellScanBudget) (bool, bool) {
+	pos0, _, ok := skip_zsh_param_prefix(body, mut budget)
+	if !ok {
+		return false, false
+	}
+	mut pos := pos0
+	for pos < body.len {
+		if !budget.charge(1) {
+			return false, false
+		}
+		c := body[pos]
+		if !((c >= `a` && c <= `z`) || (c >= `A` && c <= `Z`) || (c >= `0` && c <= `9`)
+			|| c == `_`) {
+			break
+		}
+		pos++
+	}
+	if pos <= pos0 || pos >= body.len {
+		return false, true
+	}
+	return is_zsh_dynamic_eval_param(body[pos0..pos]) && body[pos] in [u8(`[`), `=`, `:`], true
+}
+
+fn extract_indirect_param_target(body string, mut budget ShellScanBudget) (string, bool) {
+	start, has_indirect, ok := skip_zsh_param_prefix(body, mut budget)
+	if !ok {
+		return '', false
+	}
+	if !has_indirect || start >= body.len {
+		return '', true
+	}
+	rest := body[start..]
+	c0 := rest[0]
+	if !((c0 >= `a` && c0 <= `z`) || (c0 >= `A` && c0 <= `Z`) || c0 == `_`) {
+		return '', true
+	}
+	mut end := 1
+	for end < rest.len {
+		c := rest[end]
+		if !((c >= `a` && c <= `z`) || (c >= `A` && c <= `Z`) || (c >= `0` && c <= `9`)
+			|| c == `_`) {
+			break
+		}
+		end++
+	}
+	if end < rest.len {
+		if (rest[end] == `*` || rest[end] == `@`) && end + 1 == rest.len {
+			return '', true
+		}
+		if rest[end] == `[` {
+			rb, ok_rb := find_matching_rbracket(rest, end, mut budget)
+			if !ok_rb {
+				return '', false
+			}
+			if rb > end + 1 {
+				inner := rest[end + 1..rb - 1]
+				if inner == '@' || inner == '*' {
+					return '', true
+				}
+				return rest[..rb], true
+			}
+		}
+	}
+	return rest[..end], true
+}
+
+fn extract_arith_expressions_depth(cmd string, depth int) ([]string, string) {
 	if depth > causal_max_shell_depth * 2 {
-		return []string{}, false
+		return []string{}, 'depth'
 	}
 	mut exprs := []string{}
 	mut qs := ShellQuoteState{}
+	mut budget := new_shell_scan_budget(cmd.len)
 	mut i := 0
 	for i < cmd.len {
 		ch := cmd[i]
@@ -529,18 +1059,29 @@ fn extract_arith_expressions_depth(cmd string, depth int) ([]string, bool) {
 		if ch == `$` && i + 1 < cmd.len && cmd[i + 1] == `{` && (qs.is_unquoted() || qs.in_double) {
 			body, next_i := scan_balanced_arith(cmd, i + 2, `{`, `}`, 1)
 			if body.len > 0 {
+				is_zsh_sp, ok_sp := is_zsh_dynamic_eval_param_expansion(body, mut budget)
+				if !ok_sp {
+					return exprs, 'budget'
+				}
+				if is_zsh_sp {
+					return exprs, 'zsh_special'
+				}
+				indirect_target, ok_ind := extract_indirect_param_target(body, mut budget)
+				if !ok_ind {
+					return exprs, 'budget'
+				}
+				if indirect_target.len > 0 {
+					exprs << indirect_target
+				}
 				slices := extract_param_slice_exprs(body)
 				if slices.len > 0 {
 					exprs << slices
-				} else {
-					colon := body.index_u8(`:`)
-					sub_idx := if colon >= 0 && colon + 1 < body.len { colon + 1 } else { 0 }
-					sub_exprs, sub_ok := extract_arith_expressions_depth(body[sub_idx..], depth + 1)
-					if !sub_ok {
-						return exprs, false
-					}
-					exprs << sub_exprs
 				}
+				sub_exprs, sub_err := extract_arith_expressions_depth(body, depth + 1)
+				if sub_err.len > 0 {
+					return exprs, sub_err
+				}
+				exprs << sub_exprs
 			}
 			i = next_i
 			continue
@@ -556,31 +1097,36 @@ fn extract_arith_expressions_depth(cmd string, depth int) ([]string, bool) {
 		}
 		_, i = qs.advance(cmd, i)
 	}
-	return exprs, true
+	return exprs, ''
 }
 
 fn has_dynamic_subscript_assign_raw(cmd string, tainted map[string]bool) bool {
 	mut qs := ShellQuoteState{}
+	mut budget := new_shell_scan_budget(cmd.len)
 	mut i := 0
 	for i < cmd.len {
 		ch := cmd[i]
 		step, next_i := qs.advance(cmd, i)
 		if step == .unquoted && ch == `[` && i > 0 {
-			mut depth := 1
-			mut j := i + 1
-			for j < cmd.len && depth > 0 {
-				depth += if cmd[j] == `[` {
-					1
-				} else if cmd[j] == `]` {
-					-1
-				} else {
-					0
-				}
-				j++
+			rb, ok_rb := find_matching_rbracket(cmd, i, mut budget)
+			if !ok_rb {
+				return true
 			}
-			if depth == 0 && j < cmd.len
-				&& (cmd[j] == `=` || (j + 1 < cmd.len && cmd[j] == `+` && cmd[j + 1] == `=`)) {
-				inner := cmd[i + 1..j - 1]
+			if rb > i && rb < cmd.len
+				&& (cmd[rb] == `=` || (rb + 1 < cmd.len && cmd[rb] == `+` && cmd[rb + 1] == `=`)) {
+				mut bstart := i
+				for bstart > 0 {
+					bc := cmd[bstart - 1]
+					if !((bc >= `a` && bc <= `z`) || (bc >= `A` && bc <= `Z`)
+						|| (bc >= `0` && bc <= `9`) || bc == `_`) {
+						break
+					}
+					bstart--
+				}
+				if bstart < i && is_zsh_dynamic_eval_param(cmd[bstart..i]) {
+					return true
+				}
+				inner := cmd[i + 1..rb - 1]
 				if expr_has_subscript_or_cmd_eval(inner) || inner.contains('\$')
 					|| inner.contains('`') || expr_uses_tainted_var(inner, tainted) {
 					return true
@@ -617,6 +1163,10 @@ fn check_indirect_shell_taint(cleaned string, segs []ShellSegment) bool {
 		mut is_int_decl := false
 		for ai < seg.argv.len {
 			tok := seg.argv[ai]
+			if tok == '!' {
+				ai++
+				continue
+			}
 			wbase := cmd_basename(tok)
 			if wbase in ['export', 'local', 'declare', 'typeset', 'readonly', 'builtin', 'command',
 				'env', 'sudo'] {
@@ -655,11 +1205,17 @@ fn check_indirect_shell_taint(cleaned string, segs []ShellSegment) bool {
 			rhs := tok[eq + 1..]
 			lb := lhs.index_u8(`[`)
 			if lb > 0 && lhs.ends_with(']') {
+				if is_zsh_dynamic_eval_param(lhs[..lb]) {
+					return true
+				}
 				idx_expr := lhs[lb + 1..lhs.len - 1]
 				if expr_has_subscript_or_cmd_eval(idx_expr) || expr_uses_tainted_var(idx_expr, tainted) {
 					return true
 				}
 			} else if is_shell_ident_name(lhs) {
+				if is_zsh_dynamic_eval_param(lhs) {
+					return true
+				}
 				if lhs == 'PS4' && (rhs.contains('\$') || rhs.contains('`')
 					|| expr_uses_tainted_var(rhs, tainted)) {
 					return true
@@ -702,7 +1258,7 @@ fn check_indirect_shell_taint(cleaned string, segs []ShellSegment) bool {
 					return true
 				}
 			}
-		} else if base == '[[' {
+		} else if base in ['[[', '[', 'test'] {
 			for ti := 1; ti < argv.len; ti++ {
 				if argv[ti] in ['-eq', '-ne', '-lt', '-le', '-gt', '-ge'] {
 					if ti > 1 && (expr_has_subscript_or_cmd_eval(argv[ti - 1])
@@ -711,6 +1267,19 @@ fn check_indirect_shell_taint(cleaned string, segs []ShellSegment) bool {
 					}
 					if ti + 1 < argv.len && (expr_has_subscript_or_cmd_eval(argv[ti + 1])
 						|| expr_uses_tainted_var(argv[ti + 1], tainted)) {
+						return true
+					}
+				} else if argv[ti] == '-t' && ti + 1 < argv.len {
+					next := argv[ti + 1]
+					if next.contains('[') || expr_has_subscript_or_cmd_eval(next)
+						|| expr_uses_tainted_var(next, tainted) {
+						return true
+					}
+				} else if argv[ti] in ['-v', '-R'] && ti + 1 < argv.len {
+					next := argv[ti + 1]
+					if expr_has_subscript_or_cmd_eval(next)
+						|| ((next.contains('[') || next.contains('\$'))
+							&& expr_uses_tainted_var(next, tainted)) {
 						return true
 					}
 				}
@@ -731,7 +1300,7 @@ fn check_indirect_shell_taint(cleaned string, segs []ShellSegment) bool {
 					continue
 				}
 				if target.contains('[') || target.contains('\$') || target.contains('`')
-					|| target == 'PS4' {
+					|| target == 'PS4' || is_zsh_dynamic_eval_param(target.all_before('[')) {
 					return true
 				}
 				rest := if pi + 1 < argv.len { argv[pi + 1..].join(' ') } else { '' }
@@ -745,8 +1314,8 @@ fn check_indirect_shell_taint(cleaned string, segs []ShellSegment) bool {
 	if has_dynamic_subscript_assign_raw(cleaned, tainted) {
 		return true
 	}
-	arith_exprs, arith_ok := extract_arith_expressions_depth(cleaned, 0)
-	if !arith_ok {
+	arith_exprs, arith_err := extract_arith_expressions_depth(cleaned, 0)
+	if arith_err.len > 0 {
 		return true
 	}
 	return arith_exprs.any(expr_has_subscript_or_cmd_eval(it)

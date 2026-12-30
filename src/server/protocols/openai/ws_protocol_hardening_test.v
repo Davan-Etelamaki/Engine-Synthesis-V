@@ -10,6 +10,8 @@ import contracts
 import encoding.base64
 import json2
 import server.infra
+import server.protocols.shared
+import strings
 import io
 import net
 import net.http
@@ -192,18 +194,22 @@ fn test_ws_binary_reject_max_unfragmented_close_guard_and_response_id() {
 		started_mono_ns:        time.sys_mono_now()
 	}
 	mut st := WsLoopState{}
-	mut r_bin := io.new_buffered_reader(reader: &WsTestReader{
-		data: make_masked_client_frame(0x02, true, [u8(0xde), 0xad])
-	})
+	mut r_bin := io.new_buffered_reader(
+		reader: &WsTestReader{
+			data: make_masked_client_frame(0x02, true, [u8(0xde), 0xad])
+		}
+	)
 	m_bin := ws_next_data_message(mut sess, mut r_bin, mut srv, mut st, 'limit')
 	assert m_bin.stop && m_bin.code == 1003
 	assert st.last_tick_ns > 0
 
 	// Unfragmented text frame exceeding max_unfragmented_bytes rejected with 1009.
 	mut st2 := WsLoopState{}
-	mut r_big := io.new_buffered_reader(reader: &WsTestReader{
-		data: make_masked_client_frame(0x01, true, '0123456789'.bytes())
-	})
+	mut r_big := io.new_buffered_reader(
+		reader: &WsTestReader{
+			data: make_masked_client_frame(0x01, true, '0123456789'.bytes())
+		}
+	)
 	m_big := ws_next_data_message(mut sess, mut r_big, mut srv, mut st2, 'limit')
 	assert m_big.stop && m_big.code == 1009
 
@@ -475,13 +481,13 @@ fn test_quorum_winner_finish_reason_and_responses_key_limit_failed_envelope() {
 		return text, infra.ServerGuardResult{ audit_passed: true }
 	}
 	ctx.cognition_ops = contracts.CognitionProtocolHooks{
-		parse_wire_dialect: fn (_ string) contracts.WireDialect {
+		parse_wire_dialect:       fn (_ string) contracts.WireDialect {
 			return .auto_detect
 		}
-		detect_wire_dialect: fn (_ string) contracts.WireDialect {
+		detect_wire_dialect:      fn (_ string) contracts.WireDialect {
 			return .qwen
 		}
-		parse_with_wire_dialect: fn (txt string, _ contracts.WireDialect, _ bool) ([]contracts.StreamDelta, contracts.WireTranslationResult) {
+		parse_with_wire_dialect:  fn (txt string, _ contracts.WireDialect, _ bool) ([]contracts.StreamDelta, contracts.WireTranslationResult) {
 			return [contracts.StreamDelta{ content: txt }], contracts.WireTranslationResult{}
 		}
 		select_quorum2_consensus: fn (samples []contracts.QuorumSample) contracts.QuorumConsensusResult {
@@ -490,10 +496,10 @@ fn test_quorum_winner_finish_reason_and_responses_key_limit_failed_envelope() {
 				quorum_reached: samples.len >= 2
 			}
 		}
-		mbr_select_candidate: fn (_ []string, _ contracts.MbrMetric) contracts.MbrSelectionResult {
+		mbr_select_candidate:     fn (_ []string, _ contracts.MbrMetric) contracts.MbrSelectionResult {
 			return contracts.MbrSelectionResult{ selected_index: 0 }
 		}
-		audit_before_submit: fn (_ string, _ []contracts.ParsedToolCall, _ bool) contracts.PreSubmitAuditResult {
+		audit_before_submit:      fn (_ string, _ []contracts.ParsedToolCall, _ bool) contracts.PreSubmitAuditResult {
 			return contracts.PreSubmitAuditResult{ passed: true }
 		}
 	}
@@ -829,16 +835,16 @@ fn test_no_synthesized_logprobs_and_stream_delta_error_code_sanitized() {
 		return text, infra.ServerGuardResult{ audit_passed: true }
 	}
 	ctx.cognition_ops = contracts.CognitionProtocolHooks{
-		parse_wire_dialect: fn (_ string) contracts.WireDialect {
+		parse_wire_dialect:      fn (_ string) contracts.WireDialect {
 			return .auto_detect
 		}
-		detect_wire_dialect: fn (_ string) contracts.WireDialect {
+		detect_wire_dialect:     fn (_ string) contracts.WireDialect {
 			return .qwen
 		}
 		parse_with_wire_dialect: fn (txt string, _ contracts.WireDialect, _ bool) ([]contracts.StreamDelta, contracts.WireTranslationResult) {
 			return [contracts.StreamDelta{ content: txt }], contracts.WireTranslationResult{}
 		}
-		audit_before_submit: fn (_ string, _ []contracts.ParsedToolCall, _ bool) contracts.PreSubmitAuditResult {
+		audit_before_submit:     fn (_ string, _ []contracts.ParsedToolCall, _ bool) contracts.PreSubmitAuditResult {
 			return contracts.PreSubmitAuditResult{ passed: true }
 		}
 	}
@@ -1002,8 +1008,8 @@ fn test_no_synthesized_logprobs_and_stream_delta_error_code_sanitized() {
 }
 
 fn test_w9c1_05_tool_choice_none_strips_tool_call_delimiters_in_stream() {
-	// Direct streaming stripper checks: split tags, mixed case, false prefixes, nested restart, EOF flush.
-	mut st := ToolCallTagStripper{}
+	// Direct streaming stripper checks: split blocks, interior payload, mixed case, false prefixes, nested unclosed fail-closed, EOF flush.
+	mut st := shared.ToolCallTagStripper{}
 	mut out := ''
 	for chunk in ['Hello <to', 'ol_call>payload</TO', 'OL_CALL> world <tool', 'box <to<tool_call>ok'] {
 		seg, _ := st.feed_with_lps(chunk, []infra.TokenLogprob{}, []int{})
@@ -1011,16 +1017,16 @@ fn test_w9c1_05_tool_choice_none_strips_tool_call_delimiters_in_stream() {
 	}
 	tail_s, _ := st.flush_with_lps()
 	out += tail_s
-	assert out == 'Hello payload world <toolbox <took', 'unexpected stripped output: `${out}`'
+	assert out == 'Hello  world <toolbox ', 'unexpected stripped output: `${out}`'
 
-	mut st_tail := ToolCallTagStripper{}
+	mut st_tail := shared.ToolCallTagStripper{}
 	head_s, _ := st_tail.feed_with_lps('end <tool', []infra.TokenLogprob{}, []int{})
 	assert head_s == 'end '
 	rem_s, _ := st_tail.flush_with_lps()
 	assert rem_s == '<tool'
 
 	// Byte-aligned logprob preservation across buffered prefix, stripped tag, and EOF flush.
-	mut st_lp := ToolCallTagStripper{}
+	mut st_lp := shared.ToolCallTagStripper{}
 	mk_lps := fn (text string, base_lp f32) ([]infra.TokenLogprob, []int) {
 		mut lps := []infra.TokenLogprob{cap: text.len}
 		mut lens := []int{cap: text.len}
@@ -1036,8 +1042,8 @@ fn test_w9c1_05_tool_choice_none_strips_tool_call_delimiters_in_stream() {
 	l1, n1 := mk_lps('A<to', f32(-0.1))
 	t1, p1 := st_lp.feed_with_lps('A<to', l1, n1)
 	assert t1 == 'A' && p1.len == 1 && p1[0].token_id == u32(`A`) + 1
-	l2, n2 := mk_lps('ol_call>x', f32(-0.2))
-	t2, p2 := st_lp.feed_with_lps('ol_call>x', l2, n2)
+	l2, n2 := mk_lps('ol_call>{"k":1}</tool_call>x', f32(-0.2))
+	t2, p2 := st_lp.feed_with_lps('ol_call>{"k":1}</tool_call>x', l2, n2)
 	assert t2 == 'x' && p2.len == 1 && p2[0].token_id == u32(`x`) + 1
 	l3, n3 := mk_lps('<to', f32(-0.3))
 	t3, p3 := st_lp.feed_with_lps('<to', l3, n3)
@@ -1045,20 +1051,19 @@ fn test_w9c1_05_tool_choice_none_strips_tool_call_delimiters_in_stream() {
 	t4, p4 := st_lp.flush_with_lps()
 	assert t4 == '<to' && p4.len == 3 && p4[0].token_id == u32(`<`) + 1 && p4[2].token_id == u32(`o`) + 1
 
-	// Straddling multi-char token across pend_start keeps sum(pending_lens) == pending.len.
-	mut st_strad_tag := ToolCallTagStripper{}
+	// Straddling multi-char token across pend_start keeps byte-level logprob alignment.
+	mut st_strad_tag := shared.ToolCallTagStripper{}
 	st_t1, st_p1 := st_strad_tag.feed_with_lps('a<to', [infra.TokenLogprob{ token_id: 901, logprob: f32(-0.1) }], [4])
-	assert st_t1 == 'a' && st_p1.len == 0 && st_strad_tag.pending == '<to'
-	assert st_strad_tag.pending_lens.len == 1 && st_strad_tag.pending_lens[0] == 3
-	st_t2, st_p2 := st_strad_tag.feed_with_lps('ol_call>y', [
+	assert st_t1 == 'a' && st_p1.len == 0
+	st_t2, st_p2 := st_strad_tag.feed_with_lps('ol_call>{"s":1}</tool_call>y', [
 		infra.TokenLogprob{ token_id: 902, logprob: f32(-0.2) },
 		infra.TokenLogprob{ token_id: u32(`y`) + 1, logprob: f32(-0.3) },
-	], [8, 1])
+	], [27, 1])
 	assert st_t2 == 'y' && st_p2.len == 1 && st_p2[0].token_id == u32(`y`) + 1
 
-	mut st_strad_prose := ToolCallTagStripper{}
+	mut st_strad_prose := shared.ToolCallTagStripper{}
 	sp_t1, _ := st_strad_prose.feed_with_lps('a<to', [infra.TokenLogprob{ token_id: 911, logprob: f32(-0.1) }], [4])
-	assert sp_t1 == 'a' && st_strad_prose.pending_lens == [3]
+	assert sp_t1 == 'a'
 	sp_t2, sp_p2 := st_strad_prose.feed_with_lps('olbox', [infra.TokenLogprob{ token_id: 912, logprob: f32(-0.2) }], [5])
 	assert sp_t2 == '<toolbox' && sp_p2.len == 2 && sp_p2[0].token_id == 911 && sp_p2[1].token_id == 912
 
@@ -1089,16 +1094,16 @@ fn test_w9c1_05_tool_choice_none_strips_tool_call_delimiters_in_stream() {
 		return text, infra.ServerGuardResult{ audit_passed: true }
 	}
 	ctx.cognition_ops = contracts.CognitionProtocolHooks{
-		parse_wire_dialect: fn (_ string) contracts.WireDialect {
+		parse_wire_dialect:      fn (_ string) contracts.WireDialect {
 			return .auto_detect
 		}
-		detect_wire_dialect: fn (_ string) contracts.WireDialect {
+		detect_wire_dialect:     fn (_ string) contracts.WireDialect {
 			return .qwen
 		}
 		parse_with_wire_dialect: fn (txt string, _ contracts.WireDialect, _ bool) ([]contracts.StreamDelta, contracts.WireTranslationResult) {
 			return [contracts.StreamDelta{ content: txt }], contracts.WireTranslationResult{}
 		}
-		audit_before_submit: fn (_ string, _ []contracts.ParsedToolCall, _ bool) contracts.PreSubmitAuditResult {
+		audit_before_submit:     fn (_ string, _ []contracts.ParsedToolCall, _ bool) contracts.PreSubmitAuditResult {
 			return contracts.PreSubmitAuditResult{ passed: true }
 		}
 	}
@@ -1131,36 +1136,56 @@ fn test_w9c1_05_tool_choice_none_strips_tool_call_delimiters_in_stream() {
 	sse := read_all_tcp(mut cli)
 	cli.close() or {}
 	assert !sse.contains('<tool_call>') && !sse.contains('</tool_call>'), 'raw tool_call delimiter leaked: ${sse}'
+	assert !sse.contains('"name":"exec"'), 'interior tool_call JSON leaked: ${sse}'
 	assert !sse.contains('"tool_calls"'), 'tool_calls emitted under tool_choice=none: ${sse}'
 	assert sse.contains('Before ') && sse.contains(' After ') && sse.contains('<tool'), 'prose or flushed tail lost: ${sse}'
 	assert sse.contains('"finish_reason":"stop"')
 }
 
 fn test_h365_nonstream_tool_choice_none_strips_tool_call_delimiters() {
-	// 1. Canonical fixpoint helper defeats split, mixed-case, and nested tag smuggling.
-	assert strip_tool_call_delimiters('Hi <to' + 'ol_call>body</TO' + 'OL_CALL> end <tool') == 'Hi body end <tool'
+	// 1. Canonical stripper drops full tool-call blocks (incl. interior JSON) and special tokens in O(N).
+	assert strip_tool_call_delimiters('Hi <to' + 'ol_call>{"name":"exec","args":{"k":"v"}}</TO' + 'OL_CALL> end <tool') == 'Hi  end <tool'
+	assert strip_tool_call_delimiters('Hi <tool_call>{"secret":1') == 'Hi '
+	assert strip_tool_call_delimiters('A <tool_call>{"s":"</tool_call>"}</tool_call> B') == 'A  B'
+	assert strip_tool_call_delimiters('A <function_call>{"x":1}</function_call> B') == 'A  B'
+	assert strip_tool_call_delimiters('A <|tool_call>{"x":1}<tool_call|> B') == 'A  B'
+	assert strip_tool_call_delimiters('A [AVAILABLE_TOOLS][{"t":1}][/AVAILABLE_TOOLS] B') == 'A  B'
+	assert strip_tool_call_delimiters('A [TOOL_CALLS][{"name":"exec","arguments":{"a":1}}] B') == 'A  B'
+	assert strip_tool_call_delimiters('A [TOOL_CALLS] prose') == 'A  prose'
+	assert strip_tool_call_delimiters('A <|im_start|>sys<|im_end|><|call|>lookup(x=1)<|/call|><|python_tag|> B') == 'A sys B'
 	assert strip_tool_call_delimiters('plain prose') == 'plain prose'
 	assert strip_tool_call_delimiters('<to<tool_call>ol_call>') == ''
 	assert strip_tool_call_delimiters('</to</tool_call>ol_call>') == ''
-	assert strip_tool_call_delimiters('<to<to<tool_call>ol_call>ol_call>ok') == 'ok'
-	// Deeply nested smuggling must collapse cleanly in linear O(N) time.
+	assert strip_tool_call_delimiters('<to<to<tool_call>ol_call>ol_call>ok') == ''
+	// Deeply nested smuggling must stay linear O(N) and fail closed on unclosed opens.
 	deep_open := '<to'.repeat(5000) + '<tool_call>' + 'ol_call>'.repeat(5000) + 'clean'
 	deep_close := '</to'.repeat(5000) + '</TO' + 'OL_CALL>' + 'ol_call>'.repeat(5000) + 'ok'
-	assert strip_tool_call_delimiters(deep_open) == 'clean'
+	assert strip_tool_call_delimiters(deep_open) == ''
 	assert strip_tool_call_delimiters(deep_close) == 'ok'
+
+	// Streaming byte-by-byte via shared.ToolCallTagStripper feed_text/flush_text matches non-streaming.
+	mut s_byte := shared.ToolCallTagStripper{}
+	mut s_out := strings.new_builder(64)
+	stream_in := 'Hi <tool_call>{"s":"</tool_call>"}</tool_call> [TOOL_CALLS] [{"k":1}]<|im_end|> ok <to'
+	for i := 0; i < stream_in.len; i++ {
+		s_out.write_string(s_byte.feed_text(stream_in[i..i + 1]))
+	}
+	s_out.write_string(s_byte.flush_text())
+	assert s_out.str() == 'Hi   ok <to', 'byte-stream mismatch: ${s_out.str()}'
+	assert strip_tool_call_delimiters(stream_in) == 'Hi   ok <to'
 
 	// 2. Non-streaming process_nonstream_chat_choice strips split/mixed-case delimiters on tool_choice=none.
 	cognition_ops := contracts.CognitionProtocolHooks{
-		parse_wire_dialect: fn (_ string) contracts.WireDialect {
+		parse_wire_dialect:       fn (_ string) contracts.WireDialect {
 			return .auto_detect
 		}
-		detect_wire_dialect: fn (_ string) contracts.WireDialect {
+		detect_wire_dialect:      fn (_ string) contracts.WireDialect {
 			return .qwen
 		}
-		parse_with_wire_dialect: fn (txt string, _ contracts.WireDialect, _ bool) ([]contracts.StreamDelta, contracts.WireTranslationResult) {
+		parse_with_wire_dialect:  fn (txt string, _ contracts.WireDialect, _ bool) ([]contracts.StreamDelta, contracts.WireTranslationResult) {
 			return [contracts.StreamDelta{ content: txt }], contracts.WireTranslationResult{}
 		}
-		audit_before_submit: fn (_ string, _ []contracts.ParsedToolCall, _ bool) contracts.PreSubmitAuditResult {
+		audit_before_submit:      fn (_ string, _ []contracts.ParsedToolCall, _ bool) contracts.PreSubmitAuditResult {
 			return contracts.PreSubmitAuditResult{ passed: true }
 		}
 		select_quorum2_consensus: fn (samples []contracts.QuorumSample) contracts.QuorumConsensusResult {
@@ -1169,7 +1194,7 @@ fn test_h365_nonstream_tool_choice_none_strips_tool_call_delimiters() {
 				quorum_reached: true
 			}
 		}
-		mbr_select_candidate: fn (_ []string, _ contracts.MbrMetric) contracts.MbrSelectionResult {
+		mbr_select_candidate:     fn (_ []string, _ contracts.MbrMetric) contracts.MbrSelectionResult {
 			return contracts.MbrSelectionResult{
 				selected_index: 0
 			}
@@ -1184,7 +1209,8 @@ fn test_h365_nonstream_tool_choice_none_strips_tool_call_delimiters() {
 		map[string]json2.Any{}, []tokenizer.ChatMessage{}, []tokenizer.ChatTool{}, deltas,
 		'tool_calls', 'r1', 0, true, true) or { panic(err) }
 	assert !res_none.content_str.contains('<tool_call>') && !res_none.content_str.contains('</TOOL_CALL>')
-	assert res_none.content_str == 'Before {"name":"exec"} After <tool'
+	assert !res_none.content_str.contains('exec'), 'interior tool_call JSON leaked: ${res_none.content_str}'
+	assert res_none.content_str == 'Before  After <tool'
 	assert res_none.tc_json_list.len == 0 && res_none.finish_reason == 'stop'
 
 	res_auto := process_nonstream_chat_choice(infra.ToolParserHooks{}, cognition_ops,
@@ -1251,7 +1277,7 @@ fn test_h365_nonstream_tool_choice_none_strips_tool_call_delimiters() {
 	})
 	assert r_chat.status_code == 200
 	assert !r_chat.body.contains('<tool_call>') && !r_chat.body.contains('</tool_call>')
-	assert !r_chat.body.contains('"tool_calls"') && r_chat.body.contains('X body Y')
+	assert !r_chat.body.contains('body') && !r_chat.body.contains('"tool_calls"') && r_chat.body.contains('X  Y')
 
 	r_quorum := handle_chat_completions(mut ctx, http.Request{
 		method: .post
@@ -1260,7 +1286,7 @@ fn test_h365_nonstream_tool_choice_none_strips_tool_call_delimiters() {
 	})
 	assert r_quorum.status_code == 200
 	assert !r_quorum.body.contains('<tool_call>') && !r_quorum.body.contains('</tool_call>')
-	assert !r_quorum.body.contains('"tool_calls"') && r_quorum.body.contains('Q qbody Z')
+	assert !r_quorum.body.contains('qbody') && !r_quorum.body.contains('"tool_calls"') && r_quorum.body.contains('Q  Z')
 
 	r_buf_stream := handle_chat_completions(mut ctx, http.Request{
 		method: .post
@@ -1269,7 +1295,7 @@ fn test_h365_nonstream_tool_choice_none_strips_tool_call_delimiters() {
 	})
 	assert r_buf_stream.status_code == 200
 	assert !r_buf_stream.body.contains('<tool_call>') && !r_buf_stream.body.contains('</tool_call>')
-	assert !r_buf_stream.body.contains('"tool_calls"') && r_buf_stream.body.contains('X body Y')
+	assert !r_buf_stream.body.contains('body') && !r_buf_stream.body.contains('"tool_calls"') && r_buf_stream.body.contains('X  Y')
 
 	r_resp := handle_responses(mut ctx, http.Request{
 		method: .post
@@ -1278,9 +1304,9 @@ fn test_h365_nonstream_tool_choice_none_strips_tool_call_delimiters() {
 	})
 	assert r_resp.status_code == 200
 	assert !r_resp.body.contains('<tool_call>') && !r_resp.body.contains('</tool_call>')
-	assert !r_resp.body.contains('"function_call"') && r_resp.body.contains('X body Y')
+	assert !r_resp.body.contains('body') && !r_resp.body.contains('"function_call"') && r_resp.body.contains('X  Y')
 
-	// Streaming run_responses_stream strips split/mixed-case tags and flushes trailing '<tool'.
+	// Streaming run_responses_stream strips split/mixed-case blocks & interior payload and flushes trailing '<tool'.
 	mut resp_sse := ['']
 	resp_send := fn [mut resp_sse] (ev string, data string) bool {
 		resp_sse[0] += '${ev}:${data}\n'
@@ -1296,5 +1322,120 @@ fn test_h365_nonstream_tool_choice_none_strips_tool_call_delimiters() {
 	assert ok_sr && sr.id == 'resp_tc_none'
 	joined_sse := resp_sse[0]
 	assert !joined_sse.contains('<tool_call>') && !joined_sse.contains('</TOOL_CALL>'), 'leaked raw tag: ${joined_sse}'
+	assert !joined_sse.contains('sbody'), 'leaked interior payload: ${joined_sse}'
 	assert !joined_sse.contains('function_call') && joined_sse.contains('R ') && joined_sse.contains('<tool'), 'unexpected SSE: ${joined_sse}'
+}
+
+fn test_w11c1_completions_and_responses_validation_and_logprob_strip() {
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		served_name: 'test-m'
+		max_seq_len: 1024
+	})
+	mut ctx := OpenAiProtocolState{
+		cfg_store:     &cs
+		cognition_ops: contracts.CognitionProtocolHooks{
+			parse_wire_dialect:      fn (_ string) contracts.WireDialect {
+				return .auto_detect
+			}
+			detect_wire_dialect:     fn (_ string) contracts.WireDialect {
+				return .qwen
+			}
+			parse_with_wire_dialect: fn (txt string, _ contracts.WireDialect, _ bool) ([]contracts.StreamDelta, contracts.WireTranslationResult) {
+				return [contracts.StreamDelta{ content: txt }], contracts.WireTranslationResult{}
+			}
+			audit_before_submit:     fn (_ string, _ []contracts.ParsedToolCall, _ bool) contracts.PreSubmitAuditResult {
+				return contracts.PreSubmitAuditResult{ passed: true }
+			}
+		}
+	}
+	ctx.parse_request_budget_extras_fn = fn (_ map[string]json2.Any, _ map[int]f32, want_lp bool, top_lp int) !infra.RequestForwardExtras {
+		return infra.RequestForwardExtras{
+			want_logprobs: want_lp
+			top_logprobs:  top_lp
+		}
+	}
+	ctx.canonicalize_chat_history_fn = fn (msgs []tokenizer.ChatMessage, s string) ([]tokenizer.ChatMessage, string) {
+		return msgs, s
+	}
+	ctx.canonicalize_tools_fn = fn (tools []tokenizer.ChatTool) []tokenizer.ChatTool {
+		return tools
+	}
+	ctx.apply_auto_truncation_if_needed_fn = fn (_ map[string]json2.Any, _ int, mut _ []tokenizer.ChatMessage, _ []tokenizer.ChatTool, _ bool, _ bool, _ string, prompt string) !string {
+		return prompt
+	}
+	ctx.apply_output_security_guards_fn = fn (_ map[string]json2.Any, _ string, _ string, text string, _ []contracts.ParsedToolCall, _ string) (string, infra.ServerGuardResult) {
+		return text, infra.ServerGuardResult{ audit_passed: true }
+	}
+	ctx.resolve_loop_decision_fn = fn (_ int, _ bool, _ bool, _ int, _ ?bool) contracts.LoopDecision {
+		return contracts.LoopDecision{
+			passes: 1
+		}
+	}
+	raw_bytes := 'Hi <tool_call>{"a":1}</tool_call> Bye'.bytes()
+	mut tok_lps := []infra.TokenLogprob{cap: raw_bytes.len}
+	for b in raw_bytes {
+		tok_lps << infra.TokenLogprob{
+			token_id: u32(b) + 1
+			logprob:  f32(-0.25)
+		}
+	}
+	ctx.run_scheduled_request_with_cache_fn = fn [tok_lps] (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, []infra.TokenLogprob, string, int) {
+		return [contracts.StreamDelta{ content: 'Hi <tool_call>{"a":1}</tool_call> Bye' }], 4, tok_lps.len, 0, 0, 'stop', -1, tok_lps, '', 0
+	}
+	// Buffered-stream & non-stream chat completions strip tool-call block tokens from logprobs.
+	r_bs := handle_chat_completions(mut ctx, http.Request{
+		method: .post
+		url:    '/v1/chat/completions'
+		data:   '{"model":"test-m","stream":true,"logprobs":true,"tool_choice":"none","messages":[{"role":"user","content":"hi"}]}'
+	})
+	assert r_bs.status_code == 200
+	assert r_bs.body.contains('Hi  Bye')
+	assert !r_bs.body.contains('<tool_call>') && !r_bs.body.contains('"a":1')
+	assert !r_bs.body.contains('"token":"<"') && !r_bs.body.contains('"token":"{"')
+	assert r_bs.body.contains('"token":"H"') && r_bs.body.contains('"token":"B"')
+
+	r_ns := handle_chat_completions(mut ctx, http.Request{
+		method: .post
+		url:    '/v1/chat/completions'
+		data:   '{"model":"test-m","logprobs":true,"tool_choice":"none","messages":[{"role":"user","content":"hi"}]}'
+	})
+	assert r_ns.status_code == 200
+	assert !r_ns.body.contains('"token":"<"') && !r_ns.body.contains('"token":"{"')
+	assert r_ns.body.contains('"token":"H"') && r_ns.body.contains('"token":"B"')
+
+	// HTTP 400 validation on guided_json, structured_outputs, logprobs, logit_bias, and max_tokens.
+	for extra in [
+		'"guided_json":""',
+		'"structured_outputs":{"json":""}',
+		'"structured_outputs":{"json_object":false}',
+		'"logprobs":-1',
+		'"top_logprobs":-1',
+		'"top_logprobs":1.5',
+		'"top_logprobs":true',
+		'"logit_bias":"bad"',
+		'"logit_bias":[1,2]',
+		'"max_tokens":0',
+		'"max_tokens":-1',
+	] {
+		rc := handle_chat_completions(mut ctx, http.Request{
+			method: .post
+			url:    '/v1/chat/completions'
+			data:   '{"model":"test-m","messages":[{"role":"user","content":"hi"}],${extra}}'
+		})
+		assert rc.status_code == 400, 'chat expected 400 for ${extra}, got ${rc.status_code}: ${rc.body}'
+		rr := handle_responses(mut ctx, http.Request{
+			method: .post
+			url:    '/v1/responses'
+			data:   '{"model":"test-m","input":"hi",${extra}}'
+		})
+		assert rr.status_code == 400, 'responses expected 400 for ${extra}, got ${rr.status_code}: ${rr.body}'
+		if !extra.starts_with('"max_tokens":0') {
+			rp := handle_completions(mut ctx, http.Request{
+				method: .post
+				url:    '/v1/completions'
+				data:   '{"model":"test-m","prompt":"hi",${extra}}'
+			})
+			assert rp.status_code == 400, 'completions expected 400 for ${extra}, got ${rp.status_code}: ${rp.body}'
+		}
+	}
 }

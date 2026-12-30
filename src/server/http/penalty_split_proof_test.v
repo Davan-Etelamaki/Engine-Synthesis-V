@@ -820,3 +820,118 @@ fn test_w8c2_03_parse_scoped_api_keys_env_colons_dedup_and_cap() {
 		assert false, 'parse_scoped_api_keys_env must reject key #1025'
 	}
 }
+
+fn test_r2_soft_trim_decoupling_override_guard_and_draft_mode_cache_invalidation() {
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		served_name:       'r2-proof'
+		max_seq_len:       4096
+		chunk_size:        4096
+		page_size:         256
+		draft_mode:        'hybrid'
+		host_ram_limit_mb: 1024
+	})
+	mut pt := kv_core.new_page_table(16, 256, true, true)
+	mut h := new_handler(mut cs, mut pt, ServerOptions{
+		dry_run: true
+		api_key: 'r2-secret'
+	})
+	defer {
+		h.close_resources()
+	}
+
+	// 1. Minimal unauthenticated /health omits draft_mode; authenticated /health and /v1/status reflect live updates.
+	unauth := h.handle(nhttp.Request{
+		method: .get
+		url:    '/health'
+	})
+	assert unauth.status_code == 200 && unauth.body == '{"status":"ok"}'
+	assert !unauth.body.contains('draft_mode')
+	h1 := h.cached_health_full_resp()
+	s1 := h.cached_props_status_resp(nhttp.Request{
+		method: .get
+		url:    '/v1/status'
+	})
+	assert h1.status_code == 200 && h1.body.contains('"draft_mode":"hybrid"')
+	assert s1.status_code == 200 && s1.body.contains('"draft_mode":"hybrid"')
+	cs.set_knob('draft_mode', 'off') or { panic(err) }
+	h2 := h.cached_health_full_resp()
+	s2 := h.cached_props_status_resp(nhttp.Request{
+		method: .get
+		url:    '/v1/status'
+	})
+	assert h2.status_code == 200 && h2.body.contains('"draft_mode":"off"')
+	assert s2.status_code == 200 && s2.body.contains('"draft_mode":"off"')
+	// Also confirm direct draft_mode change at identical epoch invalidates poll cache key via poll_mix_str.
+	mut raw_cfg := cs.snapshot()
+	raw_cfg.draft_mode = 'mtp'
+	cs_mtp := config.new_config_store(raw_cfg)
+	h.cfg_store = cs_mtp
+	h.openai_st.cfg_store = cs_mtp
+	h3 := h.cached_health_full_resp()
+	s3 := h.cached_props_status_resp(nhttp.Request{
+		method: .get
+		url:    '/v1/status'
+	})
+	assert h3.status_code == 200 && h3.body.contains('"draft_mode":"mtp"')
+	assert s3.status_code == 200 && s3.body.contains('"draft_mode":"mtp"')
+	h.cfg_store = cs
+	h.openai_st.cfg_store = cs
+
+	// 2. Sample RSS after handler/section-1 allocations for dual-sided margins, then verify
+	//    below-threshold rss_override > 0 never triggers soft-trim or mutates timestamps.
+	fresh_rss := admin.read_process_rss_plus_swap_bytes()
+	fresh_mem := sys.read_host_memory_breakdown()
+	assert fresh_rss > 0 && fresh_mem.rss_anon_bytes > 0
+	min_lim := int((fresh_rss * 4) / (3 * 1024 * 1024)) + 64
+	max_wm_lim := int((fresh_mem.rss_anon_bytes * 32) / (9 * 1024 * 1024))
+	soft_limit_mb := if max_wm_lim > min_lim {
+		min_lim + (max_wm_lim - min_lim) / 2
+	} else {
+		min_lim
+	}
+	mut soft_cfg := cs.snapshot()
+	soft_cfg.host_ram_limit_mb = soft_limit_mb
+	cs_soft := config.new_config_store(soft_cfg)
+	h.cfg_store = cs_soft
+	h.openai_st.cfg_store = cs_soft
+	defer {
+		h.cfg_store = cs
+		h.openai_st.cfg_store = cs
+	}
+	h.last_rss_gc_ms = 55_555
+	h.last_rss_soft_trim_ms = 0
+	h.last_rss_soft_gc_heap = 0
+	threshold := host_rss_high_water_bytes(soft_limit_mb)
+	wm := admin.host_rss_soft_trim_watermark_bytes(threshold)
+	assert !h.check_host_rss_watchdog_at(100_000, wm)
+	assert h.last_rss_soft_trim_ms == 0
+	assert h.last_rss_soft_gc_heap == 0
+	assert h.last_rss_gc_ms == 55_555
+
+	// 3. Stopping flag leaves last_rss_watchdog_ms unchanged; real soft-trim (rss_override=0) decouples timestamps.
+	h.rss_watchdog_stopping = 1
+	assert !h.check_host_rss_watchdog_at(120_000, 0)
+	assert h.last_rss_watchdog_ms == 100_000
+	h.rss_watchdog_stopping = 0
+	if fresh_mem.rss_anon_bytes >= wm {
+		assert fresh_rss <= threshold
+		assert h.check_host_rss_watchdog_at(200_000, 0)
+		assert h.last_rss_soft_trim_ms == 200_000
+		$if gcboehm ? {
+			assert h.last_rss_soft_gc_heap > 0
+		} $else {
+			assert h.last_rss_soft_gc_heap == 0
+		}
+		assert h.last_rss_gc_ms == 55_555
+		// Immediate repeat inside 60s cooldown is suppressed without touching last_rss_gc_ms.
+		assert !h.check_host_rss_watchdog_at(220_000, 0)
+		assert h.last_rss_soft_trim_ms == 200_000
+		assert h.last_rss_gc_ms == 55_555
+	} else {
+		// File-backed-heavy host where fresh_rss_anon < watermark: must stay fail-closed with zero soft-trim.
+		assert fresh_rss <= threshold
+		assert !h.check_host_rss_watchdog_at(200_000, 0)
+		assert h.last_rss_soft_trim_ms == 0
+		assert h.last_rss_gc_ms == 55_555
+	}
+}

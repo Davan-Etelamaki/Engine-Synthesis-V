@@ -39,11 +39,11 @@ pub:
 	response_format_json        string
 	prompt                      string
 	loop_dec                    contracts.LoopDecision
-	metadata_json                string = '{}'
-	truncation             string = 'disabled'
-	service_tier           string = 'default'
-	safety_identifier      string
-	prompt_cache_retention string
+	metadata_json               string = '{}'
+	truncation                  string = 'disabled'
+	service_tier                string = 'default'
+	safety_identifier           string
+	prompt_cache_retention      string
 pub mut:
 	fwd_extras infra.RequestForwardExtras
 }
@@ -90,8 +90,16 @@ fn apply_responses_parity_headers(mut ctx OpenAiProtocolState, mut resp http.Res
 }
 
 fn resp_reasoning_item_json_enc(rs_id string, status string, text string, enc_content string) string {
-	enc_part := if enc_content.len > 0 { ',"encrypted_content":${wire.jstr(enc_content)}' } else { '' }
-	sum_part := if text.len > 0 { '[{"type":"summary_text","text":${wire.jstr(text)}}]' } else { '[]' }
+	enc_part := if enc_content.len > 0 {
+		',"encrypted_content":${wire.jstr(enc_content)}'
+	} else {
+		''
+	}
+	sum_part := if text.len > 0 {
+		'[{"type":"summary_text","text":${wire.jstr(text)}}]'
+	} else {
+		'[]'
+	}
 	return '{"type":"reasoning","id":${wire.jstr(rs_id)},"status":${wire.jstr(status)},"summary":${sum_part},"content":[{"type":"reasoning_text","text":${wire.jstr(text)}}]${enc_part}}'
 }
 
@@ -185,7 +193,6 @@ pub fn resp_object_json_with_meta_code(id string, created i64, srv_model string,
 	return sb.str()
 }
 
-
 fn run_responses_stream(mut ctx OpenAiProtocolState, prep &PreparedResponsesRequest, resp_id string, created i64, send_event fn (string, string) bool) (infra.StoredResponse, string, int, int, int, bool) {
 	comp_secret := ctx.effective_compaction_secret_bytes()
 	if prep.include_encrypted_reasoning && comp_secret.len < 32 {
@@ -217,7 +224,7 @@ fn run_responses_stream(mut ctx OpenAiProtocolState, prep &PreparedResponsesRequ
 	}
 
 	mut srv_buf := &infra.StreamServerToolBuf{}
-	mut tc_tag_strip := &ToolCallTagStripper{}
+	mut tc_tag_strip := &shared.ToolCallTagStripper{}
 	emit_resp_content := fn [mut st, mut ctx_ptr, send_event] (chunk string) bool {
 		if chunk.len == 0 || (st.active_type != 'message' && chunk.trim_space().len == 0) {
 			return true
@@ -361,7 +368,11 @@ fn run_responses_stream(mut ctx OpenAiProtocolState, prep &PreparedResponsesRequ
 					}
 				} else {
 					is_new_key := td.arg_key != st.tc_arg_st.cur_key && td.arg_key !in st.tc_arg_st.seen_keys
-					active_key := if st.tc_arg_st.cur_key.len > 0 && !st.tc_arg_st.ignore_cur && st.tc_arg_st.cur_key !in st.tc_arg_st.seen_keys { 1 } else { 0 }
+					active_key := if st.tc_arg_st.cur_key.len > 0 && !st.tc_arg_st.ignore_cur && st.tc_arg_st.cur_key !in st.tc_arg_st.seen_keys {
+						1
+					} else {
+						0
+					}
 					limit_hit := is_new_key && (st.tc_arg_st.seen_keys.len + active_key >= 512)
 					if !limit_hit {
 						frag := infra.advance_streamed_tool_arg_with_hooks(ctx_ptr.tool_parser_hooks, mut st.tc_arg_st, &td, st.tc_cur_schema)
@@ -962,7 +973,8 @@ pub fn handle_responses(mut ctx OpenAiProtocolState, req http.Request) http.Resp
 		}
 	}
 	mut reasoning_txt := reason_sb.str()
-	mut text := text_sb.str()
+	raw_text_before_strip := text_sb.str()
+	mut text := raw_text_before_strip
 	if !prep.tool_choice_none && prep.tools.len > 0 {
 		repaired_tcs, repaired_text, any_rep := infra.finalize_tool_calls_with_repair_with_hooks(ctx.tool_parser_hooks, parsed_tcs, text,
 			finish_reason, prep.tools, []string{})
@@ -1086,9 +1098,14 @@ pub fn handle_responses(mut ctx OpenAiProtocolState, req http.Request) http.Resp
 		msg_id := next_hex_id(mut ctx, 'msg') or {
 			return wire.err_resp(.internal_server_error, 'ID generation failed', 'server_error')
 		}
+		eff_resp_lps := if prep.tool_choice_none && prep.fwd_extras.want_logprobs && resp_lps.len > 0 {
+			strip_logprobs_for_tool_choice_none(mut ctx, raw_text_before_strip, resp_lps)
+		} else {
+			resp_lps
+		}
 		lp_json := if prep.fwd_extras.want_logprobs {
-			if resp_lps.len > 0 {
-				format_responses_logprobs_array_json(mut ctx, resp_lps, prep.fwd_extras.top_logprobs)
+			if eff_resp_lps.len > 0 {
+				format_responses_logprobs_array_json(mut ctx, eff_resp_lps, prep.fwd_extras.top_logprobs)
 			} else {
 				'[]'
 			}
@@ -1186,7 +1203,9 @@ pub fn stream_responses_map(mut ctx OpenAiProtocolState, m map[string]json2.Any,
 		infra.finalize_sse_stream(mut conn, mut emit)
 	}
 	req_id_state := ctx.req_id_state
-	prep.fwd_extras.is_disconnected = fn [conn_ptr] () bool { return infra.is_tcp_peer_closed(conn_ptr) }
+	prep.fwd_extras.is_disconnected = fn [conn_ptr] () bool {
+		return infra.is_tcp_peer_closed(conn_ptr)
+	}
 	prep.fwd_extras.on_keepalive = fn [req_id_state, mut emit, mut conn_ptr] () bool {
 		if !emit.headers_sent {
 			infra.write_sse_headers(req_id_state, mut conn_ptr) or {

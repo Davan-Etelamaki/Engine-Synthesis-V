@@ -4,6 +4,7 @@ import contracts
 import cuda
 import kv.codecs
 import math
+import os
 import sys
 
 pub const host_kv_slab_bytes = u64(2 * 1024 * 1024)
@@ -43,11 +44,12 @@ pub mut:
 	evictions    u64
 	resident_map map[u64]int
 mut:
-	nodes     []HotSlotLruNode
-	free_head int = -1
-	lru_head  int = -1
-	lru_tail  int = -1
-	count     int
+	hot_shards &PaddedLruShardTracker = unsafe { nil }
+	nodes      []HotSlotLruNode
+	free_head  int = -1
+	lru_head   int = -1
+	lru_tail   int = -1
+	count      int
 }
 
 pub fn new_hot_slot_tracker(resident_budget_pages int) HotSlotTracker {
@@ -59,9 +61,12 @@ pub fn new_hot_slot_tracker(resident_budget_pages int) HotSlotTracker {
 			next: if i + 1 < budget { i + 1 } else { -1 }
 		}
 	}
+	// Allocate hot_shards lazily on first touch() so budget-0 pools and reset cycles
+	// never allocate unused 4 KiB C-heap buffers.
 	return HotSlotTracker{
 		resident_budget_pages: budget
 		resident_map:          map[u64]int{}
+		hot_shards:            unsafe { nil }
 		nodes:                 nodes
 		free_head:             if budget > 0 { 0 } else { -1 }
 		lru_head:              -1
@@ -110,6 +115,10 @@ fn (mut t HotSlotTracker) move_to_front(idx int) {
 
 pub fn (mut t HotSlotTracker) touch(page_key u64) (bool, ?u64) {
 	t.tick++
+	if t.hot_shards == unsafe { nil } {
+		t.hot_shards = new_padded_lru_shard_tracker(hot_lru_default_shards)
+	}
+	_ = t.hot_shards.touch_key_shard(page_key)
 	if page_key in t.resident_map {
 		idx := t.resident_map[page_key]
 		t.move_to_front(idx)
@@ -162,6 +171,9 @@ pub fn (mut t HotSlotTracker) remove(page_key u64) bool {
 		t.nodes[idx].next = t.free_head
 		t.free_head = idx
 		t.count--
+		if t.count == 0 {
+			t.release_hot_shards()
+		}
 		return true
 	}
 	return false
@@ -169,6 +181,13 @@ pub fn (mut t HotSlotTracker) remove(page_key u64) bool {
 
 pub fn (t &HotSlotTracker) resident_count() int {
 	return t.count
+}
+
+fn (mut t HotSlotTracker) release_hot_shards() {
+	if t.hot_shards != unsafe { nil } {
+		t.hot_shards.close()
+		t.hot_shards = unsafe { nil }
+	}
 }
 
 pub struct HostSlab {
@@ -183,11 +202,13 @@ pub mut:
 
 pub struct HostPageEntry {
 pub:
-	seq_id   u64
-	page_idx int
-	slab_idx int
-	offset   u64
-	length   int
+	seq_id     u64
+	page_idx   int
+	slab_idx   int
+	offset     u64
+	length     int
+	compressed bool
+	raw_length int
 pub mut:
 	phash        u64
 	last_access  u64
@@ -207,45 +228,53 @@ pub type HostKvPoolStats = contracts.HostKvPoolStats
 // HostKvStreamPool manages active-sequence KV pages beyond --kv-resident VRAM budget
 // inside 2 MiB HugePage-advised host slabs, with hot-slot VRAM tracking and
 // selected-row prefill staging (hisparse-prefill-rows).
+// Swap compression (`swap_compression_enabled`) is opt-in and defaults to false
+// so existing raw zero-copy H2D callers keep unchanged DMA semantics.
 pub struct HostKvStreamPool {
 pub:
 	resident_budget_pages int
 	max_host_bytes        u64
 	slab_bytes            u64 = host_kv_slab_bytes
 pub mut:
-	slabs              []HostSlab
-	pages              map[u64]HostPageEntry
-	free_slots         []HostKvSlabEntry
-	extent_alloc       ExtentAllocator = new_extent_allocator()
-	hot_tracker        HotSlotTracker
-	staged_prefill     map[u64][]int
-	used_host_bytes    u64
-	alloc_slabs_count  int
-	hugepage_advisable int
-	puts               u64
-	hits               u64
-	misses             u64
-	restores           u64
-	h2d_bytes_copied   u64
-	access_tick        u64
-	gdsf_clock         f64
-	gdsf_evictions     u64
-	spill_threshold    f64 = codecs.host_spill_threshold(7.0, 64.0)
+	slabs                    []HostSlab
+	pages                    map[u64]HostPageEntry
+	free_slots               []HostKvSlabEntry
+	extent_alloc             ExtentAllocator = new_extent_allocator()
+	hot_tracker              HotSlotTracker
+	staged_prefill           map[u64][]int
+	used_host_bytes          u64
+	alloc_slabs_count        int
+	hugepage_advisable       int
+	puts                     u64
+	hits                     u64
+	misses                   u64
+	restores                 u64
+	h2d_bytes_copied         u64
+	access_tick              u64
+	gdsf_clock               f64
+	gdsf_evictions           u64
+	spill_threshold          f64 = codecs.host_spill_threshold(7.0, 64.0)
+	swap_compression_enabled bool
+	swap_codec               &codecs.ZstdSwapCodec = unsafe { nil }
+	swap_compressed_puts     u64
+	swap_bypass_puts         u64
+	swap_stored_bytes        u64
 }
 
 pub fn new_host_kv_stream_pool(resident_budget_pages int, max_host_mb int) HostKvStreamPool {
 	max_bytes := if max_host_mb > 0 { u64(max_host_mb) * 1024 * 1024 } else { u64(0) }
 	return HostKvStreamPool{
-		resident_budget_pages: resident_budget_pages
-		max_host_bytes:        max_bytes
-		slab_bytes:            host_kv_slab_bytes
-		slabs:                 []HostSlab{}
-		pages:                 map[u64]HostPageEntry{}
-		free_slots:            []HostKvSlabEntry{}
-		extent_alloc:          new_extent_allocator()
-		hot_tracker:           new_hot_slot_tracker(resident_budget_pages)
-		staged_prefill:        map[u64][]int{}
-		spill_threshold:       codecs.host_spill_threshold(7.0, 64.0)
+		resident_budget_pages:    resident_budget_pages
+		max_host_bytes:           max_bytes
+		slab_bytes:               host_kv_slab_bytes
+		slabs:                    []HostSlab{}
+		pages:                    map[u64]HostPageEntry{}
+		free_slots:               []HostKvSlabEntry{}
+		extent_alloc:             new_extent_allocator()
+		hot_tracker:              new_hot_slot_tracker(resident_budget_pages)
+		staged_prefill:           map[u64][]int{}
+		spill_threshold:          codecs.host_spill_threshold(7.0, 64.0)
+		swap_compression_enabled: os.getenv('ES_HOST_KV_SWAP_COMPRESS') == '1'
 	}
 }
 
@@ -367,38 +396,120 @@ fn (mut p HostKvStreamPool) sync_free_slots_from_extent_alloc() {
 	p.free_slots = slots
 }
 
+fn (mut p HostKvStreamPool) record_swap_put(stored_len u64, is_compressed bool, is_bypass bool) {
+	if !is_compressed && !is_bypass {
+		return
+	}
+	if is_bypass {
+		p.swap_bypass_puts++
+	} else {
+		p.swap_compressed_puts++
+		p.swap_stored_bytes += stored_len
+	}
+}
+
+fn (mut p HostKvStreamPool) retire_replaced_extent(old_slab int, old_off u64, old_len int, old_compressed bool) {
+	_ = p.extent_alloc.free_extent(old_slab, old_off, u64(old_len)) or { ExtentSpan{} }
+	p.sync_free_slots_from_extent_alloc()
+	if p.used_host_bytes >= u64(old_len) {
+		p.used_host_bytes -= u64(old_len)
+	} else {
+		p.used_host_bytes = 0
+	}
+	if old_compressed {
+		if p.swap_stored_bytes >= u64(old_len) {
+			p.swap_stored_bytes -= u64(old_len)
+		} else {
+			p.swap_stored_bytes = 0
+		}
+	}
+}
+
 pub fn (mut p HostKvStreamPool) put_page(seq_id u64, page_idx int, data []u8) ! {
 	if data.len <= 0 {
 		return error('cannot store empty host KV page')
 	}
 	key := host_kv_page_key(seq_id, page_idx)
-	need := u64(data.len)
+	mut compressed_buf := []u8{}
+	mut is_compressed := false
+	mut is_bypass := false
+	mut codec_charged := false
+	mut codec_frame_len := u64(0)
+	defer {
+		if codec_charged && p.swap_codec != unsafe { nil } {
+			p.swap_codec.rollback_stats(u64(data.len), codec_frame_len, is_compressed)
+		}
+	}
+	if p.swap_compression_enabled {
+		if p.swap_codec == unsafe { nil } {
+			p.swap_codec = codecs.new_zstd_swap_codec(codecs.zstd_swap_default_level)!
+		}
+		compressed_buf = p.swap_codec.compress_page(data)!
+		codec_charged = true
+		codec_frame_len = u64(compressed_buf.len)
+		if compressed_buf.len > 4 && compressed_buf[4] == codecs.zstd_swap_flag_raw {
+			// Incompressible bypass: store unframed raw data with zero header overhead.
+			compressed_buf = []u8{}
+			is_bypass = true
+		} else {
+			is_compressed = true
+		}
+	}
+	stored_len := if is_compressed { compressed_buf.len } else { data.len }
+	stored_ptr := if is_compressed { voidptr(compressed_buf.data) } else { voidptr(data.data) }
+	need := u64(stored_len)
 	if !p.can_ever_fit(need) {
 		return error('HostKvStreamPool host RAM budget exceeded for size ${need} (effective_max=${p.effective_max_host_bytes()})')
 	}
 	p.access_tick++
+	mut has_existing := false
+	mut old_slab := -1
+	mut old_off := u64(0)
+	mut old_len := 0
+	mut old_compressed := false
 	mut prev_freq := u32(0)
 	if existing := p.pages[key] {
-		if existing.length == data.len {
+		if existing.length == stored_len {
 			dst := unsafe { voidptr(u64(p.slabs[existing.slab_idx].base) + u64(existing.offset)) }
-			unsafe { sys.c_memcpy(dst, data.data, need) }
-			p.pages[key].last_access = p.access_tick
-			p.pages[key].access_count++
-			p.pages[key].gdsf_base_l = p.gdsf_clock
+			unsafe { sys.c_memcpy(dst, stored_ptr, need) }
+			if existing.compressed {
+				if p.swap_stored_bytes >= u64(existing.length) {
+					p.swap_stored_bytes -= u64(existing.length)
+				} else {
+					p.swap_stored_bytes = 0
+				}
+			}
+			if existing.compressed != is_compressed || existing.raw_length != data.len {
+				p.pages[key] = HostPageEntry{
+					seq_id:       seq_id
+					page_idx:     page_idx
+					slab_idx:     existing.slab_idx
+					offset:       existing.offset
+					length:       stored_len
+					compressed:   is_compressed
+					raw_length:   data.len
+					phash:        existing.phash
+					last_access:  p.access_tick
+					access_count: existing.access_count + 1
+					gdsf_base_l:  p.gdsf_clock
+				}
+			} else {
+				p.pages[key].last_access = p.access_tick
+				p.pages[key].access_count++
+				p.pages[key].gdsf_base_l = p.gdsf_clock
+			}
 			p.puts++
+			p.record_swap_put(need, is_compressed, is_bypass)
+			codec_charged = false
 			return
 		}
+		// Transactional overwrite: retain existing entry intact until new storage commits.
+		has_existing = true
+		old_slab = existing.slab_idx
+		old_off = existing.offset
+		old_len = existing.length
+		old_compressed = existing.compressed
 		prev_freq = existing.access_count
-		_ = p.extent_alloc.free_extent(existing.slab_idx, existing.offset, u64(existing.length)) or {
-			ExtentSpan{}
-		}
-		p.sync_free_slots_from_extent_alloc()
-		if p.used_host_bytes >= u64(existing.length) {
-			p.used_host_bytes -= u64(existing.length)
-		} else {
-			p.used_host_bytes = 0
-		}
-		p.pages.delete(key)
 	}
 	ext_st := p.extent_alloc.stats()
 	if ext_st.free_extents > 0 && ext_st.free_bytes >= need {
@@ -407,20 +518,27 @@ pub fn (mut p HostKvStreamPool) put_page(seq_id u64, page_idx int, data []u8) ! 
 			if span.slab_idx >= 0 && span.slab_idx < p.slabs.len
 				&& p.slabs[span.slab_idx].base != unsafe { nil } {
 				dst := unsafe { voidptr(u64(p.slabs[span.slab_idx].base) + u64(span.offset)) }
-				unsafe { sys.c_memcpy(dst, data.data, need) }
+				unsafe { sys.c_memcpy(dst, stored_ptr, need) }
 				p.extent_alloc.commit_reservation(mut res) or {
 					p.extent_alloc.latch_write_error()
 					return err
 				}
 				p.sync_free_slots_from_extent_alloc()
+				if has_existing {
+					p.retire_replaced_extent(old_slab, old_off, old_len, old_compressed)
+				}
 				p.used_host_bytes += need
 				p.puts++
+				p.record_swap_put(need, is_compressed, is_bypass)
+				codec_charged = false
 				p.pages[key] = HostPageEntry{
 					seq_id:       seq_id
 					page_idx:     page_idx
 					slab_idx:     span.slab_idx
 					offset:       span.offset
-					length:       data.len
+					length:       stored_len
+					compressed:   is_compressed
+					raw_length:   data.len
 					last_access:  p.access_tick
 					access_count: prev_freq + 1
 					gdsf_base_l:  p.gdsf_clock
@@ -444,16 +562,23 @@ pub fn (mut p HostKvStreamPool) put_page(seq_id u64, page_idx int, data []u8) ! 
 	}
 	off := p.slabs[target_slab].used
 	dst := unsafe { voidptr(u64(p.slabs[target_slab].base) + u64(off)) }
-	unsafe { sys.c_memcpy(dst, data.data, need) }
+	unsafe { sys.c_memcpy(dst, stored_ptr, need) }
 	p.slabs[target_slab].used += need
-	p.used_host_bytes += u64(need)
+	if has_existing {
+		p.retire_replaced_extent(old_slab, old_off, old_len, old_compressed)
+	}
+	p.used_host_bytes += need
 	p.puts++
+	p.record_swap_put(need, is_compressed, is_bypass)
+	codec_charged = false
 	p.pages[key] = HostPageEntry{
 		seq_id:       seq_id
 		page_idx:     page_idx
 		slab_idx:     target_slab
 		offset:       off
-		length:       data.len
+		length:       stored_len
+		compressed:   is_compressed
+		raw_length:   data.len
 		last_access:  p.access_tick
 		access_count: prev_freq + 1
 		gdsf_base_l:  p.gdsf_clock
@@ -468,6 +593,17 @@ pub fn (p &HostKvStreamPool) get_page(seq_id u64, page_idx int) ![]u8 {
 	mut out := []u8{len: entry.length}
 	src := unsafe { voidptr(u64(p.slabs[entry.slab_idx].base) + u64(entry.offset)) }
 	unsafe { sys.c_memcpy(out.data, src, u64(entry.length)) }
+	if entry.compressed {
+		if p.swap_codec == unsafe { nil } {
+			return error('host KV page seq=${seq_id} page=${page_idx} is compressed but swap_codec is nil')
+		}
+		mut dec := p.swap_codec
+		decoded := dec.decompress_page(out)!
+		if entry.raw_length > 0 && decoded.len != entry.raw_length {
+			return error('host KV page seq=${seq_id} page=${page_idx} decoded length mismatch: ${decoded.len} != ${entry.raw_length}')
+		}
+		return decoded
+	}
 	return out
 }
 
@@ -557,6 +693,61 @@ pub fn (mut p HostKvStreamPool) get_page_h2d_async(seq_id u64, page_idx int, dst
 		p.misses++
 		return error('host KV page not found for seq=${seq_id} page=${page_idx}')
 	}
+	if entry.compressed {
+		if p.swap_codec == unsafe { nil } {
+			p.misses++
+			return error('host KV page seq=${seq_id} page=${page_idx} is compressed but swap_codec is nil')
+		}
+		if cuda.is_cuda_enabled() && cuda.stream_is_capturing(stream) {
+			p.misses++
+			return error('compressed get_page_h2d_async unsupported during CUDA-graph capture')
+		}
+		mut frame := []u8{len: entry.length}
+		src_raw := unsafe { voidptr(u64(p.slabs[entry.slab_idx].base) + u64(entry.offset)) }
+		unsafe { sys.c_memcpy(frame.data, src_raw, u64(entry.length)) }
+		decoded := p.swap_codec.decompress_page(frame) or {
+			p.misses++
+			return err
+		}
+		if entry.raw_length > 0 && decoded.len != entry.raw_length {
+			p.misses++
+			return error('compressed host KV page seq=${seq_id} page=${page_idx} decoded length mismatch: ${decoded.len} != ${entry.raw_length}')
+		}
+		if cuda.is_cuda_enabled() && dst_dev != unsafe { nil } {
+			// Stage through pinned host memory and sync before releasing so DMA never
+			// touches pageable or freed memory.
+			pinned := cuda.malloc_host_pinned(u64(decoded.len)) or {
+				p.misses++
+				return err
+			}
+			unsafe { sys.c_memcpy(pinned, decoded.data, u64(decoded.len)) }
+			mut dma_in_flight := false
+			defer {
+				if !dma_in_flight {
+					cuda.free_host_pinned(pinned)
+				}
+			}
+			rc := cuda.memcpy_async(dst_dev, pinned, u64(decoded.len), 1, stream)
+			if rc != 0 {
+				p.misses++
+				return error('cudaMemcpyAsync H2D failed for compressed seq=${seq_id} page=${page_idx} (rc=${rc})')
+			}
+			dma_in_flight = true
+			sync_rc := cuda.stream_synchronize(stream)
+			if sync_rc != 0 {
+				// Quarantine pinned staging buffer on sync failure to prevent DMA UAF.
+				eprintln('[host_kv_stream] ERROR: stream_synchronize failed after compressed H2D seq=${seq_id} page=${page_idx} (rc=${sync_rc}); retaining pinned staging buffer')
+				p.misses++
+				return error('stream_synchronize failed after compressed H2D seq=${seq_id} page=${page_idx} (rc=${sync_rc})')
+			}
+			dma_in_flight = false
+			p.h2d_bytes_copied += u64(decoded.len)
+		}
+		_ = p.promote_page_gdsf(seq_id, page_idx)
+		p.hits++
+		p.restores++
+		return decoded.len
+	}
 	src := unsafe { voidptr(u64(p.slabs[entry.slab_idx].base) + u64(entry.offset)) }
 	if cuda.is_cuda_enabled() && dst_dev != unsafe { nil } {
 		// kind=1 is cudaMemcpyHostToDevice
@@ -584,6 +775,13 @@ pub fn (mut p HostKvStreamPool) remove_page(seq_id u64, page_idx int) bool {
 		} else {
 			p.used_host_bytes = 0
 		}
+		if entry.compressed {
+			if p.swap_stored_bytes >= u64(entry.length) {
+				p.swap_stored_bytes -= u64(entry.length)
+			} else {
+				p.swap_stored_bytes = 0
+			}
+		}
 		p.pages.delete(key)
 		if p.hot_tracker.is_resident(key) {
 			_ = p.hot_tracker.remove(key)
@@ -610,6 +808,13 @@ pub fn (p &HostKvStreamPool) stats() HostKvPoolStats {
 
 pub fn (p &HostKvStreamPool) has_page(seq_id u64, page_idx int) bool {
 	return host_kv_page_key(seq_id, page_idx) in p.pages
+}
+
+// is_page_compressed reports whether a stored host page is zstd-compressed
+// (meaning get_page_h2d_async already synchronizes before releasing pinned staging).
+pub fn (p &HostKvStreamPool) is_page_compressed(seq_id u64, page_idx int) bool {
+	entry := p.pages[host_kv_page_key(seq_id, page_idx)] or { return false }
+	return entry.compressed
 }
 
 // should_spill_to_disk reports whether host RAM usage plus extra_bytes crosses
@@ -699,6 +904,8 @@ pub fn (mut p HostKvStreamPool) reclaim_empty_slabs() (int, u64) {
 			slab_idx:     new_idx
 			offset:       entry.offset
 			length:       entry.length
+			compressed:   entry.compressed
+			raw_length:   entry.raw_length
 			phash:        entry.phash
 			last_access:  entry.last_access
 			access_count: entry.access_count
@@ -759,6 +966,12 @@ pub fn (mut p HostKvStreamPool) evict_for_pressure_with_hook(target_free_bytes u
 	} else {
 		reclaimed_page_bytes
 	}
+	if evicted_pages > 0 && p.hot_tracker.hot_shards != unsafe { nil } {
+		max_hot_ts := p.hot_tracker.hot_shards.max_stamp()
+		if max_hot_ts > 0 {
+			eprintln('[host_kv_stream] pressure evicted=${evicted_pages} reclaimed_bytes=${reclaimed_bytes} max_hot_shard_ts=${max_hot_ts}')
+		}
+	}
 	return evicted_pages, reclaimed_bytes
 }
 
@@ -781,9 +994,17 @@ pub fn (mut p HostKvStreamPool) free_all() {
 	p.pages = map[u64]HostPageEntry{}
 	p.free_slots = []HostKvSlabEntry{}
 	p.extent_alloc.reset()
+	p.hot_tracker.release_hot_shards()
 	p.hot_tracker = new_hot_slot_tracker(p.resident_budget_pages)
 	p.staged_prefill = map[u64][]int{}
 	p.used_host_bytes = 0
+	if p.swap_codec != unsafe { nil } {
+		p.swap_codec.close()
+		p.swap_codec = unsafe { nil }
+	}
+	p.swap_compressed_puts = 0
+	p.swap_bypass_puts = 0
+	p.swap_stored_bytes = 0
 }
 
 // HostChatsPool stores per-chat (gdn_state_bytes, indexer_bytes) keyed by chat_id

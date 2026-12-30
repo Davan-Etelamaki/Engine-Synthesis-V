@@ -562,6 +562,8 @@ pub mut:
 	valid         bool
 }
 
+pub const gdn_slab_mmap_threshold_bytes = u64(1) << 20
+
 @[heap]
 pub struct GdnMilestoneSlab {
 pub mut:
@@ -569,14 +571,43 @@ pub mut:
 	seq_len           int
 	gdn_ptr           voidptr = unsafe { nil }
 	gdn_bytes         u64
+	gdn_is_mmap       bool
 	ple_ptr           voidptr = unsafe { nil }
 	ple_bytes         u64
+	ple_is_mmap       bool
 	slot_id_hist      []i64
 	photon_coarse_len int
 	in_use            bool
 	pin_count         int
 	access_tick       u64
 	chained_hash      u64
+}
+
+fn alloc_slab_buf(bytes u64) (voidptr, bool) {
+	if bytes >= gdn_slab_mmap_threshold_bytes {
+		p := sys.mmap(unsafe { nil }, bytes, sys.prot_read | sys.prot_write,
+			sys.map_private | sys.map_anonymous, -1, 0)
+		if p == unsafe { nil } || p == sys.map_failed {
+			return unsafe { nil }, false
+		}
+		return p, true
+	}
+	p := unsafe { sys.c_malloc(bytes) }
+	if p != unsafe { nil } {
+		unsafe { sys.c_memset(p, 0, bytes) }
+	}
+	return p, false
+}
+
+fn free_slab_buf(ptr voidptr, bytes u64, is_mmap bool) {
+	if ptr == unsafe { nil } {
+		return
+	}
+	if is_mmap {
+		_ = sys.munmap(ptr, bytes)
+	} else {
+		unsafe { sys.c_free(ptr) }
+	}
 }
 
 pub struct GdnMilestoneCache {
@@ -794,22 +825,12 @@ pub fn (c &GdnMilestoneCache) has_disk_hash(chained_hash u64) bool {
 
 pub fn (mut c GdnMilestoneCache) free_slabs() {
 	for mut s in c.slabs {
-		if s.gdn_ptr != unsafe { nil } {
-			unsafe { sys.c_free(s.gdn_ptr) }
-			s.gdn_ptr = unsafe { nil }
-		}
-		if s.ple_ptr != unsafe { nil } {
-			unsafe { sys.c_free(s.ple_ptr) }
-			s.ple_ptr = unsafe { nil }
-		}
-		s.in_use = false
-		s.pin_count = 0
-		s.id = -1
-		s.chained_hash = 0
+		free_slab_buf(s.gdn_ptr, s.gdn_bytes, s.gdn_is_mmap)
+		free_slab_buf(s.ple_ptr, s.ple_bytes, s.ple_is_mmap)
+		s.gdn_ptr, s.gdn_is_mmap, s.ple_ptr, s.ple_is_mmap = unsafe { nil }, false, unsafe { nil }, false
+		s.in_use, s.pin_count, s.id, s.chained_hash = false, 0, -1, 0
 	}
-	c.slabs = []&GdnMilestoneSlab{}
-	c.slab_id_to_idx = map[int]int{}
-	c.last_evicted_ckpts = []int{}
+	c.slabs, c.slab_id_to_idx, c.last_evicted_ckpts = []&GdnMilestoneSlab{}, map[int]int{}, []int{}
 }
 
 // Returns 0 on success, 1 when denied by host RAM guard, -1 on mismatch/overflow/malloc failure.
@@ -841,33 +862,28 @@ fn ensure_slab_backing_status(mut s GdnMilestoneSlab, gdn_bytes u64, ple_bytes u
 		}
 		return 1
 	}
-	mut gp := s.gdn_ptr
-	mut allocated_gp := false
+	mut gp, mut gp_mmap, mut allocated_gp := s.gdn_ptr, s.gdn_is_mmap, false
 	if need_gdn {
-		gp = unsafe { sys.c_malloc(gdn_bytes) }
+		gp, gp_mmap = alloc_slab_buf(gdn_bytes)
 		if gp == unsafe { nil } {
-			eprintln('[gdn_state] WARN: sys.c_malloc failed for gdn_bytes=${gdn_bytes}')
+			eprintln('[gdn_state] WARN: slab alloc failed for gdn_bytes=${gdn_bytes}')
 			return -1
 		}
-		unsafe { sys.c_memset(gp, 0, gdn_bytes) }
 		allocated_gp = true
 	}
-	mut pp := s.ple_ptr
+	mut pp, mut pp_mmap := s.ple_ptr, s.ple_is_mmap
 	if need_ple {
-		pp = unsafe { sys.c_malloc(ple_bytes) }
+		pp, pp_mmap = alloc_slab_buf(ple_bytes)
 		if pp == unsafe { nil } {
-			eprintln('[gdn_state] WARN: sys.c_malloc failed for ple_bytes=${ple_bytes}')
+			eprintln('[gdn_state] WARN: slab alloc failed for ple_bytes=${ple_bytes}')
 			if allocated_gp {
-				unsafe { sys.c_free(gp) }
+				free_slab_buf(gp, gdn_bytes, gp_mmap)
 			}
 			return -1
 		}
-		unsafe { sys.c_memset(pp, 0, ple_bytes) }
 	}
-	s.gdn_ptr = gp
-	s.gdn_bytes = gdn_bytes
-	s.ple_ptr = pp
-	s.ple_bytes = ple_bytes
+	s.gdn_ptr, s.gdn_bytes, s.gdn_is_mmap = gp, gdn_bytes, gp_mmap
+	s.ple_ptr, s.ple_bytes, s.ple_is_mmap = pp, ple_bytes, pp_mmap
 	return 0
 }
 
@@ -889,14 +905,9 @@ fn (mut c GdnMilestoneCache) reclaim_one_idle_slab_backing(exclude_idx int) bool
 		return false
 	}
 	mut vs := c.slabs[victim_idx]
-	if vs.gdn_ptr != unsafe { nil } {
-		unsafe { sys.c_free(vs.gdn_ptr) }
-		vs.gdn_ptr = unsafe { nil }
-	}
-	if vs.ple_ptr != unsafe { nil } {
-		unsafe { sys.c_free(vs.ple_ptr) }
-		vs.ple_ptr = unsafe { nil }
-	}
+	free_slab_buf(vs.gdn_ptr, vs.gdn_bytes, vs.gdn_is_mmap)
+	free_slab_buf(vs.ple_ptr, vs.ple_bytes, vs.ple_is_mmap)
+	vs.gdn_ptr, vs.gdn_is_mmap, vs.ple_ptr, vs.ple_is_mmap = unsafe { nil }, false, unsafe { nil }, false
 	if vs.id >= 0 {
 		c.slab_id_to_idx.delete(vs.id)
 		c.last_evicted_ckpts << vs.id
@@ -963,13 +974,13 @@ pub fn (mut c GdnMilestoneCache) evict_unpinned_slabs_for_pressure() (int, u64, 
 		}
 		mut slot_freed := u64(0)
 		if s.gdn_ptr != unsafe { nil } {
-			unsafe { sys.c_free(s.gdn_ptr) }
-			s.gdn_ptr = unsafe { nil }
+			free_slab_buf(s.gdn_ptr, s.gdn_bytes, s.gdn_is_mmap)
+			s.gdn_ptr, s.gdn_is_mmap = unsafe { nil }, false
 			slot_freed += s.gdn_bytes
 		}
 		if s.ple_ptr != unsafe { nil } {
-			unsafe { sys.c_free(s.ple_ptr) }
-			s.ple_ptr = unsafe { nil }
+			free_slab_buf(s.ple_ptr, s.ple_bytes, s.ple_is_mmap)
+			s.ple_ptr, s.ple_is_mmap = unsafe { nil }, false
 			slot_freed += s.ple_bytes
 		}
 		s.id = -1

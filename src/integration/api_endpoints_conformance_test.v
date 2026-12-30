@@ -8,6 +8,7 @@ import crypto.rand
 import io
 import json2
 import math
+import net
 import net.http
 import os
 import strings
@@ -1155,10 +1156,10 @@ fn test_http_helpers_complete_surface() {
 	assert sp.max_tokens == 64 && sp.stop.len == 2
 	lb := srv_http.parse_logit_bias(pm)
 	assert lb[0] == f32(-5.0) && lb[42] == f32(1.5) && lb.len == 2
-	want_lp, top_lp := infra.parse_logprobs_opts(pm)
+	want_lp, top_lp := infra.parse_logprobs_opts(pm) or { panic('${err}') }
 	assert want_lp && top_lp == 20 // clamped to 20
 	// Also test logprobs integer alone (no top_logprobs) -> regression check for i64 in json2
-	want_lp2, top_lp2 := infra.parse_logprobs_opts(infra.decode_json_object('{"logprobs":3}') or { panic('${err}') })
+	want_lp2, top_lp2 := infra.parse_logprobs_opts(infra.decode_json_object('{"logprobs":3}') or { panic('${err}') }) or { panic('${err}') }
 	assert want_lp2 && top_lp2 == 3, 'integer logprobs:3 must enable logprobs with top_n=3, got (${want_lp2}, ${top_lp2})'
 
 	extras := srv_http.parse_request_budget_extras_with_draft_confidence(pm, lb, want_lp, top_lp, '') or { panic(err) }
@@ -1198,10 +1199,10 @@ fn test_http_helpers_complete_surface() {
 	}, 0, 'call_1', '')
 	assert tc_json.contains('"name":"calc"') && tc_json.contains('\\"a\\":true,\\"b\\":2')
 
-	// extract_template_json, with_budget_headers, with_step_header, next_req_id
-	tj, rfj := infra.extract_template_json(infra.decode_json_object('{"tools":[{"type":"function"}],"response_format":{"type":"json_object"},"response_templates":{"t":1}}') or {
+	// extract_template_json_validated, with_budget_headers, with_step_header, next_req_id
+	tj, rfj := infra.extract_template_json_validated(infra.decode_json_object('{"tools":[{"type":"function"}],"response_format":{"type":"json_object"},"response_templates":{"t":1}}') or {
 		panic('${err}')
-	})
+	}) or { panic('${err}') }
 	assert tj.len > 0 && rfj.contains('response_format') && rfj.contains('response_templates')
 	b_req := h.compute_budget_for_request(10, &sp, false, &extras)
 	b_resp := wire.with_step_header(infra.with_budget_headers(infra.json_resp(.ok, '{}'), infra.InfraRequestBudget{
@@ -1250,4 +1251,216 @@ fn test_effective_compaction_secret_honors_ephemeral_env_after_load() {
 
 	os.unsetenv('ESV_EPHEMERAL_COMPACTION_SECRET')
 	assert openai.effective_compaction_secret(mut pck, ephem_b, false, tmp_home) == persisted
+}
+
+fn test_w11c1_w12c1_anthropic_and_http_request_parse_guards() {
+	_, mut h := cov_new_handler(fn (_ []u32, _ policy.SamplerParams, _ policy.LoopDecision) srv_http.InferenceResult {
+		return srv_http.InferenceResult{
+			chunks:            ['Start <tool_call>{"name":"exec","arguments":{"cmd":"secret"}}</tool_call> [TOOL_CALLS][{"k":1}]<|im_end|> End']
+			completion_tokens: 4
+		}
+	})
+	// 1. Anthropic /v1/messages validates max_tokens, guided_json, and structured_outputs.
+	for bad_body in [
+		'{"model":"test-model","max_tokens":0,"messages":[{"role":"user","content":"hi"}]}',
+		'{"model":"test-model","max_tokens":-5,"messages":[{"role":"user","content":"hi"}]}',
+		'{"model":"test-model","max_tokens":"bad","messages":[{"role":"user","content":"hi"}]}',
+		'{"model":"test-model","guided_json":"","messages":[{"role":"user","content":"hi"}]}',
+		'{"model":"test-model","structured_outputs":{"json":""},"messages":[{"role":"user","content":"hi"}]}',
+		'{"model":"test-model","structured_outputs":{"json_object":false},"messages":[{"role":"user","content":"hi"}]}',
+	] {
+		ra := h.handle_anthropic_messages(cov_post('/v1/messages', bad_body))
+		assert ra.status_code == 400, 'anthropic expected 400 for ${bad_body}, got ${ra.status_code}: ${ra.body}'
+	}
+
+	// 2. Anthropic /v1/messages non-stream and buffered stream strip full tool-call blocks & special tokens.
+	ra_ns := h.handle_anthropic_messages(cov_post('/v1/messages', '{"model":"test-model","max_tokens":64,"thinking":{"type":"disabled"},"tool_choice":{"type":"none"},"tools":[{"name":"exec","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]}'))
+	assert ra_ns.status_code == 200
+	assert ra_ns.body.contains('Start ') && ra_ns.body.contains(' End'), 'ra_ns missing prose: ${ra_ns.body}'
+	assert !ra_ns.body.contains('<tool_call>') && !ra_ns.body.contains('secret'), 'ra_ns leaked: ${ra_ns.body}'
+	assert !ra_ns.body.contains('[TOOL_CALLS]') && !ra_ns.body.contains('<|im_end|>'), 'ra_ns leaked token: ${ra_ns.body}'
+	assert !ra_ns.body.contains('"type":"tool_use"'), 'ra_ns leaked tool_use: ${ra_ns.body}'
+
+	ra_st := h.handle_anthropic_messages(cov_post('/v1/messages', '{"model":"test-model","max_tokens":64,"stream":true,"thinking":{"type":"disabled"},"tool_choice":{"type":"none"},"tools":[{"name":"exec","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]}'))
+	assert ra_st.status_code == 200
+	assert ra_st.body.contains('Start ') && ra_st.body.contains(' End'), 'ra_st missing prose: ${ra_st.body}'
+	assert !ra_st.body.contains('<tool_call>') && !ra_st.body.contains('secret'), 'ra_st leaked: ${ra_st.body}'
+	assert !ra_st.body.contains('[TOOL_CALLS]') && !ra_st.body.contains('<|im_end|>'), 'ra_st leaked token: ${ra_st.body}'
+	assert !ra_st.body.contains('"type":"tool_use"'), 'ra_st leaked tool_use: ${ra_st.body}'
+
+	// 3. parse_request_budget_extras_with_draft_confidence rejects non-object logit_bias (HTTP 400).
+	for bad_lb in ['{"logit_bias":"bad"}', '{"logit_bias":[1,2]}', '{"logit_bias":9}'] {
+		bm := infra.decode_json_object(bad_lb) or { panic(err) }
+		if _ := srv_http.parse_request_budget_extras_with_draft_confidence(bm, map[int]f32{}, false, 0, '') {
+			assert false, 'expected parse_request_budget_extras to reject ${bad_lb}'
+		}
+		assert h.parse_logit_bias_with_text(bm).len == 0
+	}
+	// 4. parse_logit_bias_with_text exercises resolve_text_logit_bias, drops NaN/Inf/overflow, and clamps to [-100, 100].
+	h.vocab_strs = ['<pad>', 'hi', 'bad']
+	lb_clamped := h.parse_logit_bias_with_text({
+		'logit_bias': json2.Any({
+			'0':   json2.Any(250.0)
+			'1':   json2.Any(-250.0)
+			'2':   json2.Any(math.nan())
+			'3':   json2.Any(math.inf(1))
+			'4':   json2.Any(f64(1e300))
+			'5':   json2.Any('1e300')
+			'bad': json2.Any(500.0)
+		})
+	})
+	assert lb_clamped[0] == f32(100.0) && lb_clamped[1] == f32(-100.0)
+	assert lb_clamped[2] == f32(100.0), 'text key "bad" must resolve to id 2 clamped to 100.0, got ${lb_clamped}'
+	assert 3 !in lb_clamped && 4 !in lb_clamped && 5 !in lb_clamped
+
+	// 5. Responses /v1/responses rejects invalid max_tokens & accepts explicit null.
+	rr_bad := h.handle_responses(cov_post('/v1/responses', '{"model":"test-model","input":"hi","max_tokens":0}'))
+	assert rr_bad.status_code == 400
+	rr_null := h.handle_responses(cov_post('/v1/responses', '{"model":"test-model","input":"hi","max_tokens":null}'))
+	assert rr_null.status_code == 200
+
+	// 6. parse_completions_zero_max_tokens checks max_new_tokens even when max_tokens is null.
+	zmt_bad_m := infra.decode_json_object('{"max_tokens":null,"max_new_tokens":-5}') or { panic(err) }
+	if _ := openai.parse_completions_zero_max_tokens(zmt_bad_m) {
+		assert false, 'expected parse_completions_zero_max_tokens to reject max_new_tokens:-5 with max_tokens:null'
+	}
+	zmt_ok_m := infra.decode_json_object('{"max_tokens":null,"max_new_tokens":0}') or { panic(err) }
+	assert (openai.parse_completions_zero_max_tokens(zmt_ok_m) or { panic(err) }) == true
+
+	// 7. Live streaming handlers: stream_anthropic_messages_map (thinking->text, flush_text, schema_capture,
+	//    anth_tc_none) and HTTP 400 guards on stream_chat_completions_map/stream_completions_map/stream_responses_map.
+	mut listener := net.listen_tcp(.ip, '127.0.0.1:0') or { panic(err) }
+	addr := listener.addr() or { panic(err) }
+	defer {
+		listener.close() or {}
+	}
+	mut cs_s := config.new_config_store(config.RuntimeConfig{
+		served_name: 'test-model'
+		max_seq_len: 1024
+	})
+	mut actx := anthropic.AnthropicCtx{
+		cfg_store:                              &cs_s
+		cognition_ops:                          contracts.CognitionProtocolHooks{
+			parse_wire_dialect:      fn (_ string) contracts.WireDialect {
+				return .auto_detect
+			}
+			detect_wire_dialect:     fn (_ string) contracts.WireDialect {
+				return .qwen
+			}
+			parse_with_wire_dialect: fn (txt string, _ contracts.WireDialect, _ bool) ([]contracts.StreamDelta, contracts.WireTranslationResult) {
+				return [contracts.StreamDelta{ content: txt }], contracts.WireTranslationResult{}
+			}
+		}
+		canonicalize_tools_fn:                  fn (tools []tokenizer.ChatTool) []tokenizer.ChatTool {
+			return tools
+		}
+		resolve_loop_decision_fn:               fn (_ int, _ bool, _ bool, _ int, _ ?bool) contracts.LoopDecision {
+			return contracts.LoopDecision{
+				passes: 1
+			}
+		}
+		parse_request_budget_extras_fn:         fn (_ map[string]json2.Any, _ map[int]f32, _ bool, _ int) !infra.RequestForwardExtras {
+			return infra.RequestForwardExtras{}
+		}
+		next_hex_id_fn:                         fn (pfx string) !string {
+			return '${pfx}_s1'
+		}
+		validate_json_schema_output_fn:         fn (_ string, txt string, _ []string) bool {
+			return txt.trim_space() == '{"ok":true}'
+		}
+		stream_scheduled_request_with_cache_fn: fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras, on_start fn (int) bool, on_delta fn (contracts.StreamDelta) bool) (int, int, int, int, string, int, string, int) {
+			_ = on_start(4)
+			_ = on_delta(contracts.StreamDelta{ reasoning: 'plan' })
+			_ = on_delta(contracts.StreamDelta{ content: '{"ok":<to' })
+			_ = on_delta(contracts.StreamDelta{ content: 'ol_call>{"secret":1}</tool_call>true}' })
+			return 4, 5, 0, 0, 'stop', -1, '', 0
+		}
+	}
+	mut cli_a := net.dial_tcp(addr.str()) or { panic(err) }
+	mut srv_a := listener.accept() or { panic(err) }
+	amap := (infra.decode_json_object('{"model":"test-model","max_tokens":32,"stream":true,"tool_choice":{"type":"none"},"response_format":{"type":"json_schema","json_schema":{"name":"s","schema":{"type":"object"}}},"messages":[{"role":"user","content":"hi"}]}') or {
+		panic(err)
+	})
+	anthropic.stream_anthropic_messages_map(mut actx, amap, mut srv_a)
+	srv_a.close() or {}
+	mut anth_sse := []u8{}
+	mut abuf := []u8{len: 4096}
+	for {
+		n := cli_a.read(mut abuf) or { break }
+		if n <= 0 {
+			break
+		}
+		anth_sse << abuf[..n]
+	}
+	cli_a.close() or {}
+	anth_wire := anth_sse.bytestr()
+	assert anth_wire.contains('"type":"thinking_delta"') && anth_wire.contains('"type":"signature_delta"')
+	assert anth_wire.contains('"type":"text_delta"') && !anth_wire.contains('secret') && !anth_wire.contains('<tool_call>')
+	assert !anth_wire.contains('"type":"error"'), 'schema_capture should see stripped JSON: ${anth_wire}'
+
+	mut octx := openai.OpenAiProtocolState{
+		cfg_store:                          &cs_s
+		cognition_ops:                      actx.cognition_ops
+		canonicalize_chat_history_fn:       fn (msgs []tokenizer.ChatMessage, s string) ([]tokenizer.ChatMessage, string) {
+			return msgs, s
+		}
+		canonicalize_tools_fn:              actx.canonicalize_tools_fn
+		apply_auto_truncation_if_needed_fn: fn (_ map[string]json2.Any, _ int, mut _ []tokenizer.ChatMessage, _ []tokenizer.ChatTool, _ bool, _ bool, _ string, prompt string) !string {
+			return prompt
+		}
+		apply_output_security_guards_fn:    fn (_ map[string]json2.Any, _ string, _ string, text string, _ []contracts.ParsedToolCall, _ string) (string, infra.ServerGuardResult) {
+			return text, infra.ServerGuardResult{ audit_passed: true }
+		}
+		resolve_loop_decision_fn:           actx.resolve_loop_decision_fn
+		parse_request_budget_extras_fn:     fn (_ map[string]json2.Any, _ map[int]f32, want_lp bool, top_lp int) !infra.RequestForwardExtras {
+			return infra.RequestForwardExtras{
+				want_logprobs: want_lp
+				top_logprobs:  top_lp
+			}
+		}
+	}
+	// Non-stream /v1/responses strips resp_lps under tool_choice:"none".
+	raw_r := 'Hi <tool_call>{"a":1}</tool_call> Bye'.bytes()
+	mut resp_lps := []infra.TokenLogprob{cap: raw_r.len}
+	for b in raw_r {
+		resp_lps << infra.TokenLogprob{
+			token_id: u32(b) + 1
+			logprob:  f32(-0.2)
+		}
+	}
+	octx.run_scheduled_request_with_cache_fn = fn [resp_lps] (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, []infra.TokenLogprob, string, int) {
+		return [contracts.StreamDelta{ content: 'Hi <tool_call>{"a":1}</tool_call> Bye' }], 4, resp_lps.len, 0, 0, 'stop', -1, resp_lps, '', 0
+	}
+	rr_lp := openai.handle_responses(mut octx, cov_post('/v1/responses', '{"model":"test-model","input":"hi","logprobs":true,"tool_choice":"none"}'))
+	assert rr_lp.status_code == 200, 'rr_lp status=${rr_lp.status_code}: ${rr_lp.body}'
+	assert !rr_lp.body.contains('"token":"<"') && !rr_lp.body.contains('"token":"{"'), 'rr_lp leaked: ${rr_lp.body}'
+	assert rr_lp.body.contains('"token":"H"') && rr_lp.body.contains('"token":"B"'), 'rr_lp missing prose lps: ${rr_lp.body}'
+
+	// Streaming endpoints reject string logprobs and empty guided_json with HTTP 400.
+	for bad_json in [
+		'{"model":"test-model","stream":true,"prompt":"hi","messages":[{"role":"user","content":"hi"}],"input":"hi","logprobs":"3"}',
+		'{"model":"test-model","stream":true,"prompt":"hi","messages":[{"role":"user","content":"hi"}],"input":"hi","guided_json":""}',
+	] {
+		bad_oai_map := infra.decode_json_object(bad_json) or { panic(err) }
+		for kind in ['chat', 'cmpl', 'resp'] {
+			mut cli_e := net.dial_tcp(addr.str()) or { panic(err) }
+			mut srv_e := listener.accept() or { panic(err) }
+			match kind {
+				'chat' { openai.stream_chat_completions_map(mut octx, bad_oai_map, mut srv_e) }
+				'cmpl' { openai.stream_completions_map(mut octx, bad_oai_map, mut srv_e) }
+				else { openai.stream_responses_map(mut octx, bad_oai_map, mut srv_e) }
+			}
+			srv_e.close() or {}
+			mut ebytes := []u8{}
+			for {
+				n := cli_e.read(mut abuf) or { break }
+				if n <= 0 {
+					break
+				}
+				ebytes << abuf[..n]
+			}
+			cli_e.close() or {}
+			assert ebytes.bytestr().contains('400'), '${kind} stream expected 400 for ${bad_json}, got: ${ebytes.bytestr()}'
+		}
+	}
 }

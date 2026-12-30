@@ -7,6 +7,7 @@ import sync
 import time
 
 #include <sys/statvfs.h>
+#insert "@VMODROOT/src/sys/malloc_trim_helper.h"
 
 struct C.statvfs {
 mut:
@@ -40,6 +41,9 @@ fn C.GC_set_force_unmap_on_gcollect(int)
 @[c_extern]
 fn C.GC_get_heap_usage_safe(pheap_size &uint, pfree_bytes &uint, punmapped_bytes &uint, pbytes_since_gc &uint, ptotal_bytes &uint)
 
+fn C.esv_malloc_trim(pad uint) int
+fn C.esv_configure_glibc_allocator() int
+
 pub struct HostGcUsage {
 pub:
 	heap_bytes     u64
@@ -47,6 +51,16 @@ pub:
 	unmapped_bytes u64
 	bytes_since_gc u64
 	total_bytes    u64
+}
+
+pub struct HostMemoryBreakdown {
+pub:
+	rss_bytes             u64
+	rss_anon_bytes        u64
+	gc_heap_bytes         u64
+	gc_free_bytes         u64
+	gc_unmapped_bytes     u64
+	rss_non_gc_anon_bytes u64
 }
 
 pub enum HardwareBottleneckKind {
@@ -162,6 +176,8 @@ pub mut:
 	pinned_allocs           map[u64]u64
 	denials_total           u64
 	gc_hygiene_configured   bool
+	glibc_alloc_configured  bool
+	glibc_alloc_ok          bool
 	cached_hw_snap          HardwareResourceSnapshot
 	cached_hw_disk_path     string
 	cached_hw_mono_ns       i64
@@ -674,6 +690,77 @@ fn read_live_vm_rss_bytes() u64 {
 		return 0
 	}
 	return parse_vm_rss_bytes(raw)
+}
+
+pub fn parse_rss_anon_bytes(proc_self_status string) u64 {
+	for line in proc_self_status.split_into_lines() {
+		trimmed := line.trim_space()
+		if trimmed.starts_with('RssAnon:') {
+			fields := trimmed.fields()
+			if fields.len < 3 || fields[2] != 'kB' {
+				eprintln('[hardware_resource_guard] WARN: parse_rss_anon_bytes missing or non-kB unit')
+				return 0
+			}
+			kib := strconv.parse_uint(fields[1], 10, 64) or {
+				eprintln('[hardware_resource_guard] WARN: parse_rss_anon_bytes invalid RssAnon: ${err}')
+				return 0
+			}
+			return checked_kib_to_bytes(kib)
+		}
+	}
+	return 0
+}
+
+@[inline]
+pub fn compute_rss_non_gc_anon_bytes(rss_anon_bytes u64, gc_heap_bytes u64) u64 {
+	return saturating_sub_u64(rss_anon_bytes, gc_heap_bytes)
+}
+
+pub fn read_host_memory_breakdown() HostMemoryBreakdown {
+	raw := os.read_file('/proc/self/status') or {
+		eprintln('[hardware_resource_guard] WARN: read /proc/self/status failed: ${err}')
+		''
+	}
+	rss_b := if raw.len > 0 { parse_vm_rss_bytes(raw) } else { u64(0) }
+	rss_anon_b := if raw.len > 0 { parse_rss_anon_bytes(raw) } else { u64(0) }
+	gc := read_host_gc_usage()
+	return HostMemoryBreakdown{
+		rss_bytes:             rss_b
+		rss_anon_bytes:        rss_anon_b
+		gc_heap_bytes:         gc.heap_bytes
+		gc_free_bytes:         gc.free_bytes
+		gc_unmapped_bytes:     gc.unmapped_bytes
+		rss_non_gc_anon_bytes: compute_rss_non_gc_anon_bytes(rss_anon_b, gc.heap_bytes)
+	}
+}
+
+pub fn trigger_host_malloc_trim() bool {
+	return C.esv_malloc_trim(uint(0)) != 0
+}
+
+pub fn configure_host_glibc_allocator() bool {
+	mut g := g_host_ram_guard
+	g.mu.lock()
+	defer {
+		g.mu.unlock()
+	}
+	if g.glibc_alloc_configured {
+		return g.glibc_alloc_ok
+	}
+	ok := C.esv_configure_glibc_allocator() != 0
+	g.glibc_alloc_configured = true
+	g.glibc_alloc_ok = ok
+	eprintln('[hardware_resource_guard] INFO configure_host_glibc_allocator: ok=${ok} mmap_threshold=131072 arena_max=4')
+	return ok
+}
+
+pub fn trigger_host_gc_and_malloc_trim() (HostMemoryBreakdown, bool) {
+	configure_host_gc_hygiene()
+	$if gcboehm ? {
+		C.GC_gcollect()
+	}
+	trimmed := trigger_host_malloc_trim()
+	return read_host_memory_breakdown(), trimmed
 }
 
 pub fn read_process_rss_bytes() u64 {

@@ -3,6 +3,7 @@
 module ple
 
 import os
+import sys
 
 #include <sys/mman.h>
 
@@ -161,4 +162,46 @@ fn test_ple_hot_row_cache_seqlock_concurrent_zero_tear() {
 	}
 	w.wait()
 	assert ok_reads > 0
+}
+
+fn test_ple_checked_madvise_and_trim_mmap_rss() {
+	tmp_path := '/tmp/es_ple_madvise_test_${os.getpid()}.bin'
+	defer {
+		os.rm(tmp_path) or {}
+	}
+	file_len := 8192
+	os.write_file_array(tmp_path, []u8{len: file_len, init: u8(0x5a)}) or {
+		panic('write failed: ${err}')
+	}
+	mut f := os.open(tmp_path) or { panic('open failed: ${err}') }
+	defer {
+		f.close()
+	}
+	ptr := unsafe { C.mmap(nil, u64(file_len), C.PROT_READ, C.MAP_PRIVATE, f.fd, 0) }
+	assert ptr != unsafe { nil } && ptr != unsafe { voidptr(~u64(0)) }
+	defer {
+		unsafe { C.munmap(ptr, u64(file_len)) }
+	}
+	// Success paths: page-aligned mmap region with MADV_WILLNEED and MADV_DONTNEED.
+	assert ple_checked_madvise(ptr, u64(file_len), sys.madv_willneed, 'test_ok_willneed') == 0
+	assert ple_checked_madvise(ptr, u64(file_len), sys.madv_dontneed, 'test_ok_dontneed') == 0
+	// trim_mmap_rss_1gib dispatches through ple_checked_madvise and reports slice count.
+	assert trim_mmap_rss_1gib(unsafe { nil }, u64(file_len)) == 0
+	assert trim_mmap_rss_1gib(ptr, 0) == 0
+	assert trim_mmap_rss_1gib(ptr, u64(file_len)) == 1
+	// Error paths: unaligned address and invalid advice return non-zero (-1 / EINVAL).
+	assert ple_checked_madvise(unsafe { voidptr(u64(ptr) + u64(1)) }, u64(4096), sys.madv_willneed,
+		'test_unaligned') != 0
+	assert ple_checked_madvise(ptr, u64(file_len), -9999, 'test_bad_advice') != 0
+	// prefetch_mmap_pages_dedup exercises ple_checked_madvise error path cleanly on unaligned base
+	// and ignores out-of-range offsets.
+	assert prefetch_mmap_pages_dedup(unsafe { voidptr(u64(ptr) + u64(1)) }, u64(file_len),
+		[u64(0)], u64(64)) == 1
+	assert prefetch_mmap_pages_dedup(ptr, u64(file_len), [u64(file_len)], u64(64)) == 0
+	// Boundary checks: exact page-aligned span (rem == 0), p_end + pad == map_len,
+	// and unaligned map_len tail clamping (map_len - p_end < pad).
+	assert prefetch_mmap_pages_dedup(ptr, u64(file_len), [u64(0)], u64(4096)) == 1
+	assert prefetch_mmap_pages_dedup(ptr, u64(file_len), [u64(4096)], u64(1)) == 1
+	assert prefetch_mmap_pages_dedup(ptr, u64(5000), [u64(4096)], u64(100)) == 1
+	assert prefetch_mmap_pages_dedup(ptr, u64(5000), [u64(4900)], u64(500)) == 1
 }

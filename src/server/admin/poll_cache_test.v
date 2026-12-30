@@ -1,5 +1,5 @@
 // Scope: Unit tests for admin poll cache keys, health/metrics/expert-heat builders, cached poll responses, and staged host RSS watchdog eviction.
-// Targets: poll_mix_bool, compute_expert_heat_cache_key, compute_poll_cache_key, health_hardware_json, owner_loop_metrics_prometheus, expert_heatmap_metrics_json, build_expert_heat_json_body, build_health_full_body_json, serve_cached_poll_resp, run_host_rss_watchdog_eviction.
+// Targets: poll_mix_bool, poll_mix_str, compute_expert_heat_cache_key, compute_poll_cache_key, health_hardware_json, owner_loop_metrics_prometheus, expert_heatmap_metrics_json, build_expert_heat_json_body, build_health_full_body_json, serve_cached_poll_resp, run_host_rss_watchdog_eviction, host_rss_soft_trim_watermark_bytes, should_run_host_rss_soft_trim_with_gc, is_image_subsystem_idle, run_host_rss_soft_trim.
 // Invariants: nil-safe fail-closed behavior, key sensitivity across all PollKeyRefs/options, A-B-A post-render cache skip, Content-Type parity, idle/stopping guards, and Stage 1/2/3 eviction.
 // Roofline: host CPU unit tests; health/owner checks read local /proc and probe_hardware_resources_cached with zero model loads, network, or CUDA kernel launches.
 module admin
@@ -414,6 +414,7 @@ fn test_build_health_full_body_json() {
 	cfg := config.RuntimeConfig{
 		served_name: 'unit-test-model'
 		epoch:       17
+		draft_mode:  'hybrid'
 	}
 	tel_eager := infra.TelemetrySnapshot{
 		eager_fallback:        true
@@ -436,6 +437,7 @@ fn test_build_health_full_body_json() {
 	assert body_no_img.contains('"eager_fallback":true')
 	doc1 := (json2.decode[json2.Any](body_no_img) or { panic(err) }).as_map()
 	assert (doc1['status'] or { panic('missing status') }).str() == 'ok'
+	assert (doc1['draft_mode'] or { panic('missing draft_mode') }).str() == 'hybrid'
 	assert (doc1['sched_owner'] or { panic('missing sched_owner') }).str() == 'continuous'
 	assert (doc1['active_jobs'] or { panic('missing active_jobs') }).int() == 3
 	assert (doc1['wiring_alarms_total'] or { panic('missing wiring_alarms_total') }).int() == 1
@@ -466,10 +468,16 @@ fn test_build_health_full_body_json() {
 	tel_norm := infra.TelemetrySnapshot{
 		eager_fallback: false
 	}
-	body_minimal := build_health_full_body_json(&cfg, 0, .serial, owner, &tel_norm, []WiringAlarm{},
+	cfg_off := config.RuntimeConfig{
+		served_name: 'unit-test-model'
+		epoch:       18
+		draft_mode:  'off'
+	}
+	body_minimal := build_health_full_body_json(&cfg_off, 0, .serial, owner, &tel_norm, []WiringAlarm{},
 		img_st, false, false)
 	doc2 := (json2.decode[json2.Any](body_minimal) or { panic(err) }).as_map()
 	assert (doc2['status'] or { panic('missing status') }).str() == 'ok'
+	assert (doc2['draft_mode'] or { panic('missing draft_mode') }).str() == 'off'
 	assert (doc2['sched_owner'] or { panic('missing sched_owner') }).str() == 'serial'
 	assert (doc2['owner_loop_proc_identity_valid'] or { panic('missing owner valid') }).bool() == owner_pid.valid
 	assert (doc2['owner_loop_proc_start_ticks'] or { panic('missing owner start_ticks') }).u64() == owner_pid.start_ticks
@@ -842,4 +850,152 @@ fn test_slo_burn_rates_histograms_and_poll_cache_burst_under_10_mib() {
 		assert warm.body.len > 0 && delta_pure == 0 && delta_hdr == 0
 		eprintln('[poll_cache_unit] non-Boehm build: functional burst assertions passed (GC_get_heap_usage_safe unavailable)')
 	}
+}
+
+fn test_host_rss_soft_trim_watermark_cooldown_and_zero_thrash() {
+	gib := u64(1024 * 1024 * 1024)
+	mib := u64(1024 * 1024)
+	// Overflow-safe 3/8 watermark math (strictly below hard cap for threshold > 0).
+	assert host_rss_soft_trim_watermark_bytes(0) == 0
+	assert host_rss_soft_trim_watermark_bytes(8 * gib) == 3 * gib
+	assert host_rss_soft_trim_watermark_bytes(768 * mib) == 288 * mib
+	max_u := ~u64(0)
+	wm_max := host_rss_soft_trim_watermark_bytes(max_u)
+	assert wm_max < max_u && wm_max > max_u / 3
+
+	// Watermark boundary (< vs >=) and hard-cap upper bound (> threshold handled by hard eviction).
+	threshold := u64(8) * gib
+	wm := host_rss_soft_trim_watermark_bytes(threshold)
+	assert !should_run_host_rss_soft_trim_with_gc(wm - 1, threshold, 0, 0, 100_000, 0,
+		host_rss_soft_trim_cooldown_ms)
+	assert should_run_host_rss_soft_trim_with_gc(wm, threshold, 0, 0, 100_000, 0,
+		host_rss_soft_trim_cooldown_ms)
+	assert should_run_host_rss_soft_trim_with_gc(u64(4270) * mib, threshold, 0, 0, 100_000, 0,
+		host_rss_soft_trim_cooldown_ms)
+	assert should_run_host_rss_soft_trim_with_gc(threshold, threshold, 0, 0, 100_000, 0,
+		host_rss_soft_trim_cooldown_ms)
+	assert !should_run_host_rss_soft_trim_with_gc(threshold + 1, threshold, 0, 0, 100_000, 0,
+		host_rss_soft_trim_cooldown_ms)
+	assert !should_run_host_rss_soft_trim_with_gc(wm, 0, 0, 0, 100_000, 0,
+		host_rss_soft_trim_cooldown_ms)
+
+	// Cooldown gating, GC-heap delta below watermark (e.g. 3.99 GiB < 4.5 GiB on 12 GiB cap), and backward-clock guard.
+	assert !should_run_host_rss_soft_trim_with_gc(wm, threshold, 0, 0,
+		100_000 + host_rss_soft_trim_cooldown_ms - 1, 100_000, host_rss_soft_trim_cooldown_ms)
+	assert should_run_host_rss_soft_trim_with_gc(wm, threshold, 0, 0,
+		100_000 + host_rss_soft_trim_cooldown_ms, 100_000, host_rss_soft_trim_cooldown_ms)
+	assert !should_run_host_rss_soft_trim_with_gc(wm, threshold, 0, 0, 99_999, 100_000,
+		host_rss_soft_trim_cooldown_ms)
+	cap_12g := u64(12) * gib
+	rss_below_12g_wm := u64(4085) * mib // 3.99 GiB < 4.5 GiB (3/8 * 12 GiB)
+	assert rss_below_12g_wm < host_rss_soft_trim_watermark_bytes(cap_12g)
+	base_gc := u64(256) * mib
+	assert !should_run_host_rss_soft_trim_with_gc(rss_below_12g_wm, cap_12g, base_gc, 0,
+		100_000, 0, host_rss_soft_trim_cooldown_ms)
+	assert !should_run_host_rss_soft_trim_with_gc(rss_below_12g_wm, cap_12g,
+		base_gc + host_rss_soft_trim_gc_delta_bytes - 1, base_gc, 100_000, 0,
+		host_rss_soft_trim_cooldown_ms)
+	assert should_run_host_rss_soft_trim_with_gc(rss_below_12g_wm, cap_12g,
+		base_gc + host_rss_soft_trim_gc_delta_bytes, base_gc, 100_000, 0,
+		host_rss_soft_trim_cooldown_ms)
+	assert !should_run_host_rss_soft_trim_with_gc(rss_below_12g_wm, cap_12g,
+		base_gc + host_rss_soft_trim_gc_delta_bytes, base_gc,
+		100_000 + host_rss_soft_trim_cooldown_ms - 1, 100_000, host_rss_soft_trim_cooldown_ms)
+	assert !should_run_host_rss_soft_trim_with_gc(cap_12g + 1, cap_12g,
+		base_gc + host_rss_soft_trim_gc_delta_bytes, base_gc, 200_000, 0,
+		host_rss_soft_trim_cooldown_ms)
+
+	// is_image_subsystem_idle checks active progress flag and non-blocking preproc_mu -> mu.
+	assert is_image_subsystem_idle(unsafe { nil })
+	mut img_idle := image_routes.ImageRoutesHandler{
+		image_state: image_routes.new_image_server_state()
+		image_ext:   &image_routes.ImageExtState{}
+	}
+	assert is_image_subsystem_idle(&img_idle)
+	image_routes.set_image_gen_progress(mut img_idle, true, 1, 10, 5.0)
+	assert !is_image_subsystem_idle(&img_idle)
+	image_routes.set_image_gen_progress(mut img_idle, false, 0, 0, 0.0)
+	assert is_image_subsystem_idle(&img_idle)
+	img_idle.image_state.preproc_mu.@lock()
+	assert !is_image_subsystem_idle(&img_idle)
+	img_idle.image_state.preproc_mu.unlock()
+	img_idle.image_state.mu.@lock()
+	assert !is_image_subsystem_idle(&img_idle)
+	img_idle.image_state.mu.unlock()
+	assert is_image_subsystem_idle(&img_idle)
+
+	// run_host_rss_soft_trim guards: nil (incl. with_lock_fn), stopping, non-idle, inner recheck busy.
+	true_fn := fn () bool {
+		return true
+	}
+	false_fn := fn () bool {
+		return false
+	}
+	noop_lock := fn (work fn ()) {
+		work()
+	}
+	before_live := sys.read_host_memory_breakdown()
+	assert before_live.rss_bytes > 0 && before_live.rss_anon_bytes > 0
+	assert run_host_rss_soft_trim(HostRssWatchdogDeps{}, before_live, wm, threshold, 0, 100_000, 0,
+		host_rss_soft_trim_cooldown_ms).rollback_ms
+	assert run_host_rss_soft_trim(HostRssWatchdogDeps{
+		is_stopping_fn: false_fn
+		is_idle_fn:     true_fn
+	}, before_live, wm, threshold, 0, 100_000, 0, host_rss_soft_trim_cooldown_ms).rollback_ms
+	assert run_host_rss_soft_trim(HostRssWatchdogDeps{
+		is_stopping_fn: true_fn
+		is_idle_fn:     true_fn
+		with_lock_fn:   noop_lock
+	}, before_live, wm, threshold, 0, 100_000, 0, host_rss_soft_trim_cooldown_ms).rollback_ms
+	assert run_host_rss_soft_trim(HostRssWatchdogDeps{
+		is_stopping_fn: false_fn
+		is_idle_fn:     false_fn
+		with_lock_fn:   noop_lock
+	}, before_live, wm, threshold, 0, 100_000, 0, host_rss_soft_trim_cooldown_ms).rollback_ms
+	mut idle_calls := [0]
+	res_busy := run_host_rss_soft_trim(HostRssWatchdogDeps{
+		is_stopping_fn: false_fn
+		is_idle_fn:     fn [mut idle_calls] () bool {
+			idle_calls[0]++
+			return idle_calls[0] == 1
+		}
+		with_lock_fn:   noop_lock
+	}, before_live, wm, threshold, 0, 100_000, 0, host_rss_soft_trim_cooldown_ms)
+	assert res_busy.rollback_ms && !res_busy.did_trim
+
+	// Below watermark does not acquire barrier or trim.
+	mut locks := [0]
+	deps_ok := HostRssWatchdogDeps{
+		is_stopping_fn: false_fn
+		is_idle_fn:     true_fn
+		with_lock_fn:   fn [mut locks] (work fn ()) {
+			locks[0]++
+			work()
+		}
+	}
+	res_low := run_host_rss_soft_trim(deps_ok, before_live, wm - 1, threshold, 0, 100_000, 0,
+		host_rss_soft_trim_cooldown_ms)
+	assert !res_low.did_trim && !res_low.rollback_ms && res_low.watermark_bytes == wm && locks[0] == 0
+
+	// At watermark triggers trim once under barrier; repeated calls within cooldown are suppressed.
+	res_trim := run_host_rss_soft_trim(deps_ok, before_live, wm, threshold, 0, 100_000, 0,
+		host_rss_soft_trim_cooldown_ms)
+	assert res_trim.did_trim && !res_trim.rollback_ms && res_trim.watermark_bytes == wm && locks[0] == 1
+	assert res_trim.after.rss_bytes > 0 && res_trim.after.rss_anon_bytes > 0
+	res_cool := run_host_rss_soft_trim(deps_ok, before_live, wm, threshold, 0,
+		100_000 + host_rss_soft_trim_cooldown_ms - 1, 100_000, host_rss_soft_trim_cooldown_ms)
+	assert !res_cool.did_trim && !res_cool.rollback_ms && locks[0] == 1
+	res_again := run_host_rss_soft_trim(deps_ok, before_live, wm, threshold, 0,
+		100_000 + host_rss_soft_trim_cooldown_ms, 100_000, host_rss_soft_trim_cooldown_ms)
+	assert res_again.did_trim && !res_again.rollback_ms && locks[0] == 2
+	// GC-delta trigger fires below watermark once growth >= 128 MiB past baseline.
+	before_gc_jump := sys.HostMemoryBreakdown{
+		rss_bytes:      before_live.rss_bytes
+		rss_anon_bytes: wm - 1
+		gc_heap_bytes:  base_gc + host_rss_soft_trim_gc_delta_bytes
+	}
+	res_gc_delta := run_host_rss_soft_trim(deps_ok, before_gc_jump, wm - 1, threshold, base_gc,
+		100_000 + 2 * host_rss_soft_trim_cooldown_ms, 100_000 + host_rss_soft_trim_cooldown_ms,
+		host_rss_soft_trim_cooldown_ms)
+	assert res_gc_delta.did_trim && locks[0] == 3
 }

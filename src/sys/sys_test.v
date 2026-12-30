@@ -989,8 +989,8 @@ fn test_safe_file_io_read_regular_nofollow_and_bounded() {
 	}
 
 	// Traversal, slash, backslash, empty, dot, and NUL rejection.
-	for bad_rel in ['', '.', '..', '../ok.txt', 'sub/../empty.txt', 'sub/./empty.txt',
-		'sub//dir/ok.txt', '/empty.txt', 'sub/', 'sub\\dir\\ok.txt', 'empty.txt\x00x'] {
+	for bad_rel in ['', '.', '..', '../ok.txt', 'sub/../empty.txt', 'sub/./empty.txt', 'sub//dir/ok.txt',
+		'/empty.txt', 'sub/', 'sub\\dir\\ok.txt', 'empty.txt\x00x'] {
 		if _ := read_regular_relative_nofollow(base, bad_rel, 64, 't_rel') {
 			assert false, 'relative read must reject bad rel_path: ${bad_rel}'
 		}
@@ -1000,5 +1000,68 @@ fn test_safe_file_io_read_regular_nofollow_and_bounded() {
 	}
 	if _ := read_regular_relative_nofollow(base, 'does_not_exist.txt', 64, 't_rel') {
 		assert false, 'relative read must fail on missing file'
+	}
+}
+
+fn test_hw_timestamp_and_zstd_ffi_wrappers() {
+	t0 := hw_rdtscp_raw()
+	cpu_relax_pause()
+	t1 := hw_rdtscp_raw()
+	assert t1 >= t0
+
+	if zstd_available() {
+		cctx := zstd_create_cctx()
+		dctx := zstd_create_dctx()
+		assert cctx != unsafe { nil } && dctx != unsafe { nil }
+		defer {
+			assert !zstd_is_error(zstd_free_cctx(cctx))
+			assert !zstd_is_error(zstd_free_dctx(dctx))
+		}
+		raw := []u8{len: 1024, init: 0x41}
+		bound := zstd_compress_bound(u64(raw.len))
+		assert bound > 0 && !zstd_is_error(bound)
+		mut comp := []u8{len: int(bound)}
+		clen := zstd_compress_cctx(cctx, comp.data, bound, raw.data, u64(raw.len), 1)
+		assert !zstd_is_error(clen) && clen > 0 && clen < u64(raw.len)
+		csz := zstd_frame_content_size(comp.data, clen)
+		assert csz == u64(raw.len)
+		mut dec := []u8{len: raw.len}
+		dlen := zstd_decompress_dctx(dctx, dec.data, u64(dec.len), comp.data, clen)
+		assert !zstd_is_error(dlen) && dlen == u64(raw.len) && dec == raw
+		bad := [u8(0xff)]
+		assert zstd_frame_content_size(bad.data, u64(bad.len)) == zstd_contentsize_error
+		bad_rc := zstd_decompress_dctx(dctx, dec.data, u64(dec.len), bad.data, u64(bad.len))
+		assert zstd_is_error(bad_rc)
+		assert zstd_error_name(bad_rc).len > 0
+
+		// Nil / zero-size fail-closed guards and sentinel contract with libzstd.
+		assert zstd_is_error(zstd_contentsize_error)
+		assert zstd_is_error(zstd_compress_cctx(unsafe { nil }, comp.data, bound, raw.data,
+			u64(raw.len), 1))
+		assert zstd_is_error(zstd_compress_cctx(cctx, unsafe { nil }, bound, raw.data,
+			u64(raw.len), 1))
+		assert zstd_is_error(zstd_compress_cctx(cctx, comp.data, 0, raw.data, u64(raw.len), 1))
+		assert zstd_is_error(zstd_compress_cctx(cctx, comp.data, bound, unsafe { nil }, 1, 1))
+		assert zstd_frame_content_size(unsafe { nil }, 8) == zstd_contentsize_error
+		assert zstd_frame_content_size(comp.data, 0) == zstd_contentsize_error
+		assert zstd_is_error(zstd_decompress_dctx(unsafe { nil }, dec.data, u64(dec.len),
+			comp.data, clen))
+		assert zstd_is_error(zstd_decompress_dctx(dctx, unsafe { nil }, u64(dec.len), comp.data,
+			clen))
+		assert zstd_is_error(zstd_decompress_dctx(dctx, dec.data, u64(dec.len), unsafe { nil },
+			1))
+		assert zstd_is_error(zstd_decompress_dctx(dctx, dec.data, u64(dec.len), comp.data, 0))
+	} else {
+		assert zstd_create_cctx() == unsafe { nil }
+		assert zstd_create_dctx() == unsafe { nil }
+		assert zstd_free_cctx(unsafe { nil }) == 0
+		assert zstd_free_dctx(unsafe { nil }) == 0
+		assert zstd_compress_bound(64) == 0
+		assert zstd_is_error(zstd_compress_cctx(unsafe { nil }, unsafe { nil }, 0, unsafe { nil },
+			0, 1))
+		assert zstd_frame_content_size(unsafe { nil }, 0) == zstd_contentsize_error
+		assert zstd_is_error(zstd_decompress_dctx(unsafe { nil }, unsafe { nil }, 0,
+			unsafe { nil }, 0))
+		assert zstd_error_name(1).contains('zstd unavailable')
 	}
 }

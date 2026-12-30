@@ -298,6 +298,7 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &infra.ForwardBatch, bsz i
 					mut off := 0
 					mut rejected := false
 					mut final_bonus_ready := false
+					mut lev_f16_bonus_ready := false
 					mut final_bonus_row := 0
 					for off < total_draft {
 						c_dlen := if total_draft - off < max_lev {
@@ -374,13 +375,21 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &infra.ForwardBatch, bsz i
 						}
 						draft_src := unsafe { voidptr(&batch.verify_draft_tokens[off]) }
 						m.arenas.stage_aux_h2d_async(voidptr(m.arenas.ptrs.d_lev_draft), draft_src, u64(c_dlen) * 4)!
-						rc_lv := if m.cfg.kv_codec == 'lev_f16' && m.act.logits_f16 != unsafe { nil } && m.arenas.ptrs.d_lev_probs != unsafe { nil } && m.arenas.ptrs.d_lev_bonus != unsafe { nil } && batch.top_k <= 0 && batch.top_p >= 1.0 && batch.min_p <= 0.0 && batch.token_bitmask.len == 0 && batch.logit_bias.len == 0 {
+						// Require off == 0 and include_bonus so d_lev_probs stays aligned and row c_dlen is in bounds.
+						lev_f16_ok := m.cfg.kv_codec == 'lev_f16' && off == 0 && include_bonus
+							&& m.act.logits_f16 != unsafe { nil }
+							&& m.arenas.ptrs.d_lev_probs != unsafe { nil }
+							&& m.arenas.ptrs.d_lev_bonus != unsafe { nil }
+							&& batch.top_k <= 0 && batch.top_p >= 1.0 && batch.min_p <= 0.0
+							&& batch.token_bitmask.len == 0 && batch.logit_bias.len == 0
+						rc_lv := if lev_f16_ok {
 							cuda.spec_leviathan_verify_f16(m.arenas.ptrs.d_lev_acc, m.arenas.ptrs.d_lev_bonus, m.act.logits_f16, m.arenas.ptrs.d_lev_draft, m.arenas.ptrs.d_lev_probs, c_dlen, vocab_size, batch.temperature, batch.top_p, batch.top_k, eff_seed_mc ^ u64(off), m.streams.compute)
 						} else {
 							cuda.spec_leviathan_accept_f32(m.arenas.ptrs.d_lev_acc, m.act.logits, m.arenas.ptrs.d_lev_draft, i32(c_dlen), i32(vocab_size), batch.temperature, eff_seed_mc ^ u64(off), m.streams.compute)
 						}
 						if rc_lv != 0 {
-							return error('spec_leviathan_accept_f32 (chunked) failed: rc=${rc_lv}')
+							op_lv := if lev_f16_ok { 'spec_leviathan_verify_f16' } else { 'spec_leviathan_accept_f32' }
+							return error('${op_lv} (chunked) failed: rc=${rc_lv}')
 						}
 						if m.arenas.ptrs.lev_acc_pinned == unsafe { nil } {
 							m.arenas.ptrs.lev_acc_pinned = cuda.malloc_host_pinned(16)!
@@ -408,28 +417,43 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &infra.ForwardBatch, bsz i
 						}
 						total_acc += acc_n
 						if acc_n < c_dlen {
-							bonus_logits := unsafe { &f32(u64(m.act.logits) + u64(acc_n) * u64(vocab_size) * 4) }
-							bonus_seed := eff_seed_mc ^ u64(0x9E3779B97F4A7C15)
-							rc_bs := cuda.sample_top_k_p(bonus_logits, unsafe { nil }, unsafe { nil }, m.act.d_out_tokens, m.act.d_out_logprob, 1, i32(vocab_size), 0, batch.temperature, 0, f32(1.0), f32(1.0), f32(0.0), f32(0.0), bonus_seed, m.streams.compute)
-							if rc_bs != 0 {
-								return error('sample_top_k_p(chunked_lev_bonus) failed: rc=${rc_bs}')
+							if lev_f16_ok {
+								rc_bc := cuda.memcpy_async(m.act.d_out_tokens, voidptr(m.arenas.ptrs.d_lev_bonus), 4, cuda.cuda_memcpy_device_to_device, m.streams.compute)
+								if rc_bc != 0 {
+									return error('memcpy_async(chunked_lev_bonus) failed: rc=${rc_bc}')
+								}
+							} else {
+								bonus_logits := unsafe { &f32(u64(m.act.logits) + u64(acc_n) * u64(vocab_size) * 4) }
+								bonus_seed := eff_seed_mc ^ u64(0x9E3779B97F4A7C15)
+								rc_bs := cuda.sample_top_k_p(bonus_logits, unsafe { nil }, unsafe { nil }, m.act.d_out_tokens, m.act.d_out_logprob, 1, i32(vocab_size), 0, batch.temperature, 0, f32(1.0), f32(1.0), f32(0.0), f32(0.0), bonus_seed, m.streams.compute)
+								if rc_bs != 0 {
+									return error('sample_top_k_p(chunked_lev_bonus) failed: rc=${rc_bs}')
+								}
 							}
 							rejected = true
 							break
 						}
 						if include_bonus {
 							final_bonus_ready = true
+							lev_f16_bonus_ready = lev_f16_ok
 							final_bonus_row = c_dlen
 						}
 						off += c_dlen
 					}
 					if !rejected {
 						if final_bonus_ready {
-							bonus_logits := unsafe { &f32(u64(m.act.logits) + u64(final_bonus_row) * u64(vocab_size) * 4) }
-							bonus_seed := eff_seed_mc ^ u64(0x9E3779B97F4A7C15)
-							rc_bs := cuda.sample_top_k_p(bonus_logits, unsafe { nil }, unsafe { nil }, m.act.d_out_tokens, m.act.d_out_logprob, 1, i32(vocab_size), 0, batch.temperature, 0, f32(1.0), f32(1.0), f32(0.0), f32(0.0), bonus_seed, m.streams.compute)
-							if rc_bs != 0 {
-								return error('sample_top_k_p(chunked_lev_final_bonus) failed: rc=${rc_bs}')
+							if lev_f16_bonus_ready {
+								rc_bc := cuda.memcpy_async(m.act.d_out_tokens, voidptr(m.arenas.ptrs.d_lev_bonus), 4, cuda.cuda_memcpy_device_to_device, m.streams.compute)
+								if rc_bc != 0 {
+									return error('memcpy_async(chunked_lev_final_bonus) failed: rc=${rc_bc}')
+								}
+							} else {
+								bonus_logits := unsafe { &f32(u64(m.act.logits) + u64(final_bonus_row) * u64(vocab_size) * 4) }
+								bonus_seed := eff_seed_mc ^ u64(0x9E3779B97F4A7C15)
+								rc_bs := cuda.sample_top_k_p(bonus_logits, unsafe { nil }, unsafe { nil }, m.act.d_out_tokens, m.act.d_out_logprob, 1, i32(vocab_size), 0, batch.temperature, 0, f32(1.0), f32(1.0), f32(0.0), f32(0.0), bonus_seed, m.streams.compute)
+								if rc_bs != 0 {
+									return error('sample_top_k_p(chunked_lev_final_bonus) failed: rc=${rc_bs}')
+								}
 							}
 						} else {
 							b_head_in := unsafe { voidptr(u64(head_in) + u64(total_draft) * u64(hidden_dim) * 2) }

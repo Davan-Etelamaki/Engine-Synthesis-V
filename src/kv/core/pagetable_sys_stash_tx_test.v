@@ -5,6 +5,8 @@
 module core
 
 import kv.alloc
+import kv.codecs
+import math
 
 fn test_stash_pinned_sys_transactional_same_key_replacement() {
 	mut pt := new_page_table(16, 4, false, false)
@@ -379,4 +381,30 @@ fn test_fractional_ledger_invalid_shift_and_append_tx_rollback() {
 	assert pt2.seq_lens[1] == 12
 	assert pt2.vram_free_count() == free2_before
 	assert pt2.provenance.shares.is_conserved()
+}
+
+fn test_mixed_precision_page_bytes_unit_boundary() {
+	// Verify per_page == 1.0 boundary and full IEEE-754 truth table for finite_page_bytes.
+	pt := PageTable{
+		page_size:         1
+		mixed_prec_policy: codecs.MixedPrecisionKvPolicy{
+			num_layers:      1
+			default_codec:   .polar_quant
+			layer_overrides: {
+				0: .polar_quant
+			}
+		}
+		vmm_num_kv_layers: 1
+		vmm_num_kv_heads:  1
+		vmm_head_dim:      1
+	}
+	assert pt.mixed_precision_page_bytes() == u64(1)
+	assert finite_page_bytes(math.nan()) == u64(0)
+	assert finite_page_bytes(math.inf(1)) == u64(0)
+	assert finite_page_bytes(math.inf(-1)) == u64(0)
+	assert finite_page_bytes(-1.0) == u64(0)
+	assert finite_page_bytes(0.0) == u64(0)
+	assert finite_page_bytes(0.5) == u64(0)
+	assert finite_page_bytes(1.0) == u64(1)
+	assert finite_page_bytes(2.9) == u64(2)
 }

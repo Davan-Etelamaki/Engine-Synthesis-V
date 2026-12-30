@@ -15,12 +15,6 @@ constexpr int RAW_COLLECT_GRID_X = 128;
 constexpr int RAW_HIST_BINS = 256;
 constexpr int RAW_TOPK_MAX_CANDS = 4096;
 
-__device__ __forceinline__ int sample_clz_u32(uint32_t x) {
-    uint32_t r = 0u;
-    asm("clz.b32 %0, %1;" : "=r"(r) : "r"(x));
-    return static_cast<int>(r);
-}
-
 struct RawTopkScratch {
     float val[RAW_TOPK_GRID_X * 32];
     int32_t idx[RAW_TOPK_GRID_X * 32];

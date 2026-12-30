@@ -46,8 +46,9 @@ fn (mut h Handler) cached_health_full_resp() nhttp.Response {
 	}
 	mut h_self := unsafe { &h }
 	key_fn := fn [mut h_self, kopts, has_vision, has_llm] () u64 {
-		mut key := h_self.poll_cache_key(admin.poll_slot_health_auth,
-			h_self.cfg_store.snapshot().epoch, kopts)
+		cfg := h_self.cfg_store.snapshot()
+		mut key := h_self.poll_cache_key(admin.poll_slot_health_auth, cfg.epoch, kopts)
+		key = admin.poll_mix_str(key, cfg.draft_mode)
 		key = admin.poll_mix_bool(key, has_vision)
 		return admin.poll_mix_bool(key, has_llm)
 	}
@@ -123,8 +124,9 @@ fn (mut h Handler) cached_props_status_resp(req nhttp.Request) nhttp.Response {
 	mut h_self := unsafe { &h }
 	return admin.serve_cached_poll_resp(h.poll_cache, admin.poll_slot_props_status, true,
 		fn [mut h_self, kopts] () u64 {
-			return h_self.poll_cache_key(admin.poll_slot_props_status,
-				h_self.cfg_store.snapshot().epoch, kopts)
+			cfg := h_self.cfg_store.snapshot()
+			key := h_self.poll_cache_key(admin.poll_slot_props_status, cfg.epoch, kopts)
+			return admin.poll_mix_str(key, cfg.draft_mode)
 		}, fn [mut h_self, req] () nhttp.Response {
 			return openai.handle_props_status(mut h_self.openai_st, req)
 		})
@@ -213,7 +215,7 @@ fn (h &Handler) is_rss_watchdog_idle() bool {
 	metrics_ref.mu.@lock()
 	active := metrics_ref.active_jobs
 	metrics_ref.mu.unlock()
-	return active == 0
+	return active == 0 && admin.is_image_subsystem_idle(h.image_st)
 }
 
 fn (mut h Handler) with_rss_pool_lock(work fn ()) {
@@ -259,18 +261,16 @@ pub fn (mut h Handler) check_host_rss_watchdog_at(now_ms u64, rss_override u64) 
 	psi_trigger := rss_override == 0 && hw.psi_memory.available
 		&& (hw.psi_memory.some_avg10 >= 10.0 || hw.psi_memory.full_avg10 >= 1.0)
 		&& rss >= threshold / 2
-	if rss <= threshold && !psi_trigger {
-		return false
-	}
-	last_post_gc := stdatomic.load_u64(&h.last_rss_post_gc_bytes)
-	last_gc_ms := stdatomic.load_u64(&h.last_rss_gc_ms)
-	grew_enough := last_post_gc == 0
-		|| (rss >= last_post_gc && rss - last_post_gc >= host_rss_gc_growth_step_bytes)
-	interval_elapsed := now_ms >= last_gc_ms && now_ms - last_gc_ms >= host_rss_gc_recheck_interval_ms
-	if !grew_enough && !interval_elapsed && !psi_trigger {
-		return false
-	}
 	mut h_self := unsafe { &h }
+	is_stopping_cb := fn [mut h_self] () bool {
+		return stdatomic.load_u64(&h_self.rss_watchdog_stopping) != 0
+	}
+	is_idle_cb := fn [h_self] () bool {
+		return h_self.is_rss_watchdog_idle()
+	}
+	with_lock_cb := fn [mut h_self] (work fn ()) {
+		h_self.with_rss_pool_lock(work)
+	}
 	deps := admin.HostRssWatchdogDeps{
 		admin_st:            h.admin_st
 		infra_st:            h.infra_st
@@ -279,15 +279,9 @@ pub fn (mut h Handler) check_host_rss_watchdog_at(now_ms u64, rss_override u64) 
 		model:               h.opts.model
 		draft_windows:       h.draft_windows
 		branch_memo:         h.branch_memo
-		is_stopping_fn:      fn [mut h_self] () bool {
-			return stdatomic.load_u64(&h_self.rss_watchdog_stopping) != 0
-		}
-		is_idle_fn:          fn [h_self] () bool {
-			return h_self.is_rss_watchdog_idle()
-		}
-		with_lock_fn:        fn [mut h_self] (work fn ()) {
-			h_self.with_rss_pool_lock(work)
-		}
+		is_stopping_fn:      is_stopping_cb
+		is_idle_fn:          is_idle_cb
+		with_lock_fn:        with_lock_cb
 		evict_web_caches_fn: fn [mut h_self] () (int, int) {
 			mut http_ev := 0
 			mut search_ev := 0
@@ -303,6 +297,41 @@ pub fn (mut h Handler) check_host_rss_watchdog_at(now_ms u64, rss_override u64) 
 			h_self.tool_ctx_mu.unlock()
 			return http_ev, search_ev
 		}
+	}
+	if rss <= threshold && !psi_trigger {
+		if rss_override > 0 {
+			return false
+		}
+		before := sys.read_host_memory_breakdown()
+		mut last_gc_heap := stdatomic.load_u64(&h.last_rss_soft_gc_heap)
+		if last_gc_heap == 0 && before.gc_heap_bytes > 0 {
+			if stdatomic.compare_and_swap_u64(&h.last_rss_soft_gc_heap, 0, before.gc_heap_bytes) {
+				last_gc_heap = before.gc_heap_bytes
+			} else {
+				last_gc_heap = stdatomic.load_u64(&h.last_rss_soft_gc_heap)
+			}
+		}
+		last_trim_ms := stdatomic.load_u64(&h.last_rss_soft_trim_ms)
+		soft_res := admin.run_host_rss_soft_trim(deps, before, before.rss_anon_bytes, threshold,
+			last_gc_heap, now_ms, last_trim_ms, admin.host_rss_soft_trim_cooldown_ms)
+		if soft_res.rollback_ms {
+			_ = stdatomic.compare_and_swap_u64(&h.last_rss_watchdog_ms, now_ms, prev_ms)
+			return false
+		}
+		if soft_res.did_trim {
+			stdatomic.store_u64(&h.last_rss_soft_trim_ms, now_ms)
+			stdatomic.store_u64(&h.last_rss_soft_gc_heap, soft_res.after.gc_heap_bytes)
+			return true
+		}
+		return false
+	}
+	last_gc_ms := stdatomic.load_u64(&h.last_rss_gc_ms)
+	last_post_gc := stdatomic.load_u64(&h.last_rss_post_gc_bytes)
+	grew_enough := last_post_gc == 0
+		|| (rss >= last_post_gc && rss - last_post_gc >= host_rss_gc_growth_step_bytes)
+	interval_elapsed := now_ms >= last_gc_ms && now_ms - last_gc_ms >= host_rss_gc_recheck_interval_ms
+	if !grew_enough && !interval_elapsed && !psi_trigger {
+		return false
 	}
 	res := admin.run_host_rss_watchdog_eviction(deps, rss, threshold, psi_trigger, last_post_gc,
 		interval_elapsed)

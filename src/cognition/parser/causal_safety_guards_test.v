@@ -359,10 +359,22 @@ fn test_shell_budget_indirect_taint_and_dialect_ambiguity_guards() {
 	clamped_b := new_shell_scan_budget(1_000_000_000)
 	assert clamped_b.remaining == causal_max_shell_input_bytes * causal_max_shell_depth
 
-	// ANSI-C $'...' quote tracking (honoring \' and \\) across scanners.
+	// ANSI-C $'...' triggers Dash/POSIX dialect ambiguity fail-closed in the shell
+	// scanner (NFA catches `rm -rf /` first via evaluate_and_record); $$'...' stays
+	// PID + plain POSIX single-quote so escaped \' cannot swallow trailing commands.
 	assert g.evaluate_and_record('lex-ansi', 'run_command', "\$'\\'' ; rm -rf /").rule_id == 'deny_rm_root'
-	assert g.evaluate_and_record('lex-ansi', 'run_command', "\$'\\'' ; echo hi &> /tmp/out").rule_id == 'deny_shell_dialect_ambiguity'
-	assert g.evaluate_and_record('lex-ansi', 'run_command', "\$'\\'' ; a[\$(id)]=1").rule_id == 'deny_indirect_shell_eval'
+	ansi_rm := check_immutable_shell_deny("\$'\\'' ; rm -rf /", []string{}, 0) or {
+		panic('expected dialect deny for ANSI-C rm')
+	}
+	assert ansi_rm.rule_id == 'deny_shell_dialect_ambiguity'
+		&& ansi_rm.reason == 'immutable_deny_posix_ansi_c_quote'
+	for cmd in ["\$'\\'' ; echo hi &> /tmp/out", "\$'\\'' ; a[\$(id)]=1"] {
+		dec := g.evaluate_and_record('lex-ansi', 'run_command', cmd)
+		assert dec.kind == .deny && dec.rule_id == 'deny_shell_dialect_ambiguity', 'expected dialect deny for: ${cmd} (got ${dec})'
+	}
+	assert g.evaluate_and_record('lex-ansi', 'run_command', "\$\$'a\\' ; rm -rf /").rule_id == 'deny_rm_root'
+	assert g.evaluate_and_record('lex-ansi', 'run_command', "\$\$'a\\' ; echo hi &> /tmp/out").rule_id == 'deny_shell_dialect_ambiguity'
+	assert g.evaluate_and_record('lex-ansi', 'run_command', "\$\$'a\\' ; a[\$(id)]=1").rule_id == 'deny_indirect_shell_eval'
 
 	// Unquoted heredoc apostrophe must not blind dialect or indirect-taint scanners after EOF,
 	// and expandable tokens (${~...}) inside unquoted heredoc bodies must still be caught.
@@ -383,8 +395,6 @@ fn test_shell_budget_indirect_taint_and_dialect_ambiguity_guards() {
 	indirect_attacks := [
 		"x='a[\$(cmd)]'; \$((x))",
 		"x='a[\$(id)]'; echo \$((x + 1))",
-		"x='a[\$(id)]'; ((x))",
-		'x=\'a[\$(id)]\'; (( 0 * ")" + x ))',
 		"x='a[\$(id)]'; echo \$[x + 1]",
 		"x='a[\$(id)]'; echo \${str:x:1}",
 		'x=\'a[\$(id)]\'; echo "\${str:-\$((x))}"',
@@ -488,4 +498,305 @@ fn test_shell_budget_indirect_taint_and_dialect_ambiguity_guards() {
 		dec := g.evaluate_and_record('lex-safe', 'run_command', cmd)
 		assert dec.kind == .allow, 'unexpected deny (${dec.rule_id}/${dec.reason}) on safe cmd: ${cmd}'
 	}
+}
+
+fn test_w11c2_dialect_bypasses_and_heredoc_continuation() {
+	mut g := new_causal_safety_guard()
+
+	// (a) Zsh flag-prefixed globsubst & evaluation flags (incl. nested).
+	for pair in [
+		['echo \${(f)~name}', 'immutable_deny_zsh_globsubst'],
+		['echo "\${(s.:.)~name}"', 'immutable_deny_zsh_globsubst'],
+		['echo \${(f)=~name}', 'immutable_deny_zsh_globsubst'],
+		['echo \${=~name}', 'immutable_deny_zsh_globsubst'],
+		['echo \${(e)name}', 'immutable_deny_zsh_eval_flag'],
+		['echo "\${(fe)name}"', 'immutable_deny_zsh_eval_flag'],
+		['echo \${(s.:.e)name}', 'immutable_deny_zsh_eval_flag'],
+		['echo \${(l:5:e)name}', 'immutable_deny_zsh_eval_flag'],
+		['echo \${(s:e:)~name}', 'immutable_deny_zsh_globsubst'],
+		['echo "\${outer:-\${(e)inner}}"', 'immutable_deny_zsh_eval_flag'],
+	] {
+		dec := g.evaluate_and_record('w11-a', 'run_command', pair[0])
+		assert dec.kind == .deny && dec.rule_id == 'deny_shell_dialect_ambiguity'
+			&& dec.reason == pair[1], 'expected ${pair[1]} for ${pair[0]}, got ${dec}'
+	}
+
+	// (b) Bash [[ -v / -R ]] and Zsh [[ -t fd ]].
+	for cmd in [
+		"[[ -v 'a[\$(id)]' ]]",
+		"[[ -R 'a[\$(id)]' ]]",
+		"[[ -v 'a[`id`]' ]]",
+		'x=\'a[\$(id)]\'; [[ -v "\$x" ]]',
+		"x='a[\$(id)]'; [[ -v 'a[x]' ]]",
+		"[[ -t 'a[\$(id)]' ]]",
+		"x='a[\$(id)]'; [[ -t x ]]",
+		"command [[ -v 'a[\$(id)]' ]]",
+	] {
+		dec := g.evaluate_and_record('w11-b', 'run_command', cmd)
+		assert dec.kind == .deny && dec.rule_id == 'deny_indirect_shell_eval', 'expected [[ deny for: ${cmd} (got ${dec})'
+	}
+
+	// (c) ${!name} indirect expansion variable sink.
+	for cmd in [
+		'ref=\'a[\$(id)]\'; echo "\${!ref}"',
+		'ref=\'a[\$(id)]\'; echo "\${!ref:-fallback}"',
+		'ref=\'a[\$(id)]\'; echo "\${!ref:0:1}"',
+		'ref=\'a[\$(id)]\'; echo "\${!ref@Q}"',
+		'echo "\${!arr[\$(id)]}"',
+		'x=\'a[\$(id)]\'; echo "\${!x}"',
+		'ref=\'a[\$(id)]\'; echo "\${outer:-\${!ref}}"',
+	] {
+		dec := g.evaluate_and_record('w11-c', 'run_command', cmd)
+		assert dec.kind == .deny && dec.rule_id == 'deny_indirect_shell_eval', 'expected indirect param deny for: ${cmd} (got ${dec})'
+	}
+
+	// (d) Zsh dynamic-eval special parameters with [, =, :.
+	for cmd in [
+		'READNULLCMD=sh',
+		'export NULLCMD=cat',
+		'env READNULLCMD=sh ls',
+		"functions[ls]='id'",
+		"aliases[ls]='id'",
+		"galiases[G]='| sh'",
+		'saliases[txt]=sh',
+		'options[globsubst]=on',
+		'commands[ls]=/tmp/evil',
+		"printf -v 'aliases[ls]' id",
+		'printf -v READNULLCMD sh',
+		'echo "\${functions[ls]}"',
+		'echo "\${aliases[ls]}"',
+		'echo "\${options[globsubst]}"',
+		'echo "\${commands[ls]}"',
+		'echo "\${READNULLCMD:=sh}"',
+		'echo "\${NULLCMD=sh}"',
+		'echo "\${functions:foo}"',
+	] {
+		dec := g.evaluate_and_record('w11-d', 'run_command', cmd)
+		assert dec.kind == .deny && dec.rule_id == 'deny_indirect_shell_eval', 'expected zsh special param deny for: ${cmd} (got ${dec})'
+	}
+
+	// (e) Bash ${name@E} and ${name@P} prompt/escape evaluation.
+	for cmd in [
+		'echo \${name@E}',
+		'echo "\${name@P}"',
+		'echo \${arr[@]@P}',
+		'echo \${arr[0]@E}',
+		'echo \${!name@P}',
+		'echo "\${outer:-\${inner@P}}"',
+	] {
+		dec := g.evaluate_and_record('w11-e', 'run_command', cmd)
+		assert dec.kind == .deny && dec.rule_id == 'deny_shell_dialect_ambiguity'
+			&& dec.reason == 'immutable_deny_bash_prompt_eval', 'expected @E/@P deny for: ${cmd} (got ${dec})'
+	}
+
+	// (f) Dash/POSIX $'...' divergence (incl. $$$'...', \$$'..') and ((...)) dual-subshell ambiguity.
+	for pair in [
+		["echo \$'hello'", 'immutable_deny_posix_ansi_c_quote'],
+		["echo \$'\\x72m' -rf /", 'immutable_deny_posix_ansi_c_quote'],
+		["echo \$\$\$'a\\''", 'immutable_deny_posix_ansi_c_quote'],
+		["echo \\\$\$'a\\''", 'immutable_deny_posix_ansi_c_quote'],
+		['((x))', 'immutable_deny_posix_dual_subshell'],
+		["x='a[\$(id)]'; ((x))", 'immutable_deny_posix_dual_subshell'],
+		['x=\'a[\$(id)]\'; (( 0 * ")" + x ))', 'immutable_deny_posix_dual_subshell'],
+		['echo \$((1+2)); ((echo ok))', 'immutable_deny_posix_dual_subshell'],
+		['echo \$((echo a; echo b))', 'immutable_deny_posix_dual_subshell'],
+	] {
+		dec := g.evaluate_and_record('w11-f', 'run_command', pair[0])
+		assert dec.kind == .deny && dec.rule_id == 'deny_shell_dialect_ambiguity'
+			&& dec.reason == pair[1], 'expected ${pair[1]} for ${pair[0]}, got ${dec}'
+	}
+	assert g.evaluate_and_record('w11-f', 'run_command', 'echo \$((1+2)); ((rm -rf /))').rule_id == 'deny_rm_root'
+	dual_rm := check_immutable_shell_deny('echo \$((1+2)); ((rm -rf /))', []string{}, 0) or {
+		panic('expected dialect deny for dual subshell rm')
+	}
+	assert dual_rm.rule_id == 'deny_shell_dialect_ambiguity'
+		&& dual_rm.reason == 'immutable_deny_posix_dual_subshell'
+	// Defense-in-depth: check_indirect_shell_taint still catches ((x)) directly.
+	direct_arith := "x='a[\$(id)]'; ((x))"
+	assert check_indirect_shell_taint(direct_arith, lex_shell_command_raw(direct_arith))
+	// Direct ShellQuoteState unit check: $'\'' escapes quote; $$'...' stays POSIX single quote.
+	mut q1 := ShellQuoteState{}
+	s1, n1 := q1.advance("\$'\\''x", 0)
+	assert s1 == .quote_delim && n1 == 2 && q1.in_ansi_single
+	mut q2 := ShellQuoteState{}
+	s2, n2 := q2.advance("\$\$'a\\'x", 1)
+	assert s2 == .unquoted && n2 == 2 && !q2.in_ansi_single
+
+	// W11C2-02: Heredoc delimiter backslash continuation & bounded line buffer.
+	assert g.evaluate_and_record('w11-hd', 'run_command', 'cat <<EOF\nEO\\\nF\n; rm -rf /\nEOF').rule_id == 'deny_rm_root'
+	assert g.evaluate_and_record('w11-hd', 'run_command', 'cat <<EOF\nE\\\nO\\\nF\n; rm -rf /\nEOF').rule_id == 'deny_rm_root'
+	assert g.evaluate_and_record('w11-hd', 'run_command', 'cat <<EOF\n\$\\\n(rm -rf /)\nEOF').rule_id == 'deny_rm_root'
+	assert g.evaluate_and_record('w11-hd', 'run_command', 'cat <<EOF\n\$(rm -rf /)\\\nEOF').rule_id == 'deny_rm_root'
+	for hd_case in [
+		['cat <<EOF\nEO\\\nF\nrm -rf /\nEOF', 'rm -rf /'],
+		['cat <<EOF\nE\\\nO\\\nF\nrm -rf /\nEOF', 'rm -rf /'],
+		['cat <<EOF\nfoo\\\nEOF\nrm -rf /', 'rm -rf /'],
+		['cat <<EOF\n\$\\\n(rm -rf /)\nEOF', '\$(rm -rf /)'],
+		['cat <<EOF\n\$(rm -rf /)\\\nEOF', '\$(rm -rf /)'],
+	] {
+		mut hbc := new_shell_scan_budget(1024)
+		m, ok := mask_unquoted_heredoc_bodies(hd_case[0], mut hbc)
+		assert ok && m.contains(hd_case[1]), 'expected ${hd_case[1]} kept for ${hd_case[0]}, got: ${m}'
+	}
+	mut hb := new_shell_scan_budget(65536)
+	_, ok_long := mask_unquoted_heredoc_bodies('cat <<EOF\n' + 'a'.repeat(causal_max_shell_input_bytes + 1) + '\nEOF', mut hb)
+	assert !ok_long
+	// Double backslash is literal (not continuation) so EO\\ + F does not close heredoc early.
+	mut hb2 := new_shell_scan_budget(1024)
+	masked_even, ok_even := mask_unquoted_heredoc_bodies('cat <<EOF\nEO\\\\\nF\nplain text\nEOF', mut hb2)
+	assert ok_even && !masked_even.contains('plain text')
+
+	// Benign non-matching controls (zero false positives).
+	for safe in [
+		'echo \${(f)name}',
+		'echo \${(q)name}',
+		'echo \${(s.e.)name}',
+		'echo \${(Z:e:)name}',
+		'echo \${(l:5::0:)name}',
+		'echo "\${name@Q}"',
+		'echo "\${name@U}"',
+		'echo "\${email:-user@Example}"',
+		'echo "\${!HOME_*}"',
+		'echo "\${!arr[@]}"',
+		'ref=HOME; echo "\${!ref}"',
+		'ref=HOME; echo "\${(P)ref}"',
+		'ref=\'a[\$(id)]\'; echo "\${(s.P.)ref}"',
+		'echo "\${outer:-\${!ref}}"',
+		'[[ -v foo ]]',
+		"[[ -v 'map[mykey]' ]]",
+		"msg='[info] ready'; [[ -v msg ]]",
+		'[[ -t 0 ]]',
+		'[ -t 0 ]',
+		'test -v foo',
+		'echo "\${my_options:-default}"',
+		'ls functions/ aliases/ options/ commands/',
+		'echo "functions[ls]=x"',
+		'echo "\$\$literal"',
+		"echo \$\$'ok'",
+		"echo '\$(a)'",
+		"echo '\${(e)name}'",
+		"echo '\${name@P}'",
+		"echo '\$foo'",
+		'echo \$(( (1 + 2) ))',
+		'echo "\$((1 + 2))"',
+		'echo \$( (true) )',
+		'echo \$( (echo ok) )',
+		'echo "a ((b))"',
+		'cat <<EOF\nline1\\\nline2\nEOF',
+		"cat <<'EOF'\nEO\\\nF\nrm -rf /\nEOF",
+		'echo "\\\${(e)name}"',
+	] {
+		dec := g.evaluate_and_record('w11-safe', 'run_command', safe)
+		assert dec.kind == .allow, 'unexpected deny (${dec.rule_id}/${dec.reason}) on safe cmd: ${safe}'
+	}
+
+	// Pro-review regression pack: findings 1-8.
+	for cmd in [
+		'cat <<EOF\n# \$(rm -rf /)\nEOF',
+		'cat <<EOF\nfoo\\\nEOF\nrm -rf /',
+		'cat <<EOF\nEO\\\nF\nrm -rf /\nEOF',
+		'cat <<EOF\nE\\\nO\\\nF\nrm -rf /\nEOF',
+	] {
+		dec := g.evaluate_and_record('w11-r1', 'run_command', cmd)
+		assert dec.kind == .deny && dec.rule_id == 'deny_rm_root', 'expected deny_rm_root for: ${cmd} (got ${dec})'
+	}
+	for cmd in [
+		'echo "\${outer:- \${READNULLCMD:=sh}}"',
+		'echo "\${outer: \${READNULLCMD:=sh}}"',
+		'echo "\${outer:- \${NULLCMD=sh}}"',
+		'x=\'a[\$(id)]\'; echo "\${!arr[\']\'+x]}"',
+		"functions[']']=id",
+		"a[']'+\$(id)]=1",
+		'ref=\'a[\$(id)]\'; echo "\${(P)ref}"',
+		'ref=\'a[\$(id)]\'; echo "\${(s:):P)ref}"',
+		'echo "\${(s:):)functions[ls]}"',
+		'echo "\${(s:):)READNULLCMD:=sh}"',
+		'echo "\${+functions[ls]}"',
+		'echo "\${#aliases[ls]}"',
+		'x=\'a[\$(id)]\'; ! [[ -v "\$x" ]]',
+		"x='a[\$(id)]'; ! let x",
+		"! printf -v 'a[\$(id)]' ok",
+		"test -v 'a[\$(id)]'",
+		"[ -v 'a[\$(id)]' ]",
+		"[ -R 'a[\$(id)]' ]",
+		"test -t 'a[\$(id)]'",
+		'precmd_functions[1]=evil',
+		'dis_aliases[ls]=evil',
+		'[[ -t 1+a[0] ]]',
+	] {
+		dec := g.evaluate_and_record('w11-r2', 'run_command', cmd)
+		assert dec.kind == .deny && dec.rule_id == 'deny_indirect_shell_eval', 'expected indirect deny for: ${cmd} (got ${dec})'
+	}
+	for pair in [
+		['echo \${arr["]"]@P}', 'immutable_deny_bash_prompt_eval'],
+		['echo "\${arr[\']\']@E}"', 'immutable_deny_bash_prompt_eval'],
+		['echo "\${(Z:):e)name}"', 'immutable_deny_zsh_eval_flag'],
+		['echo "\$(( 1 + \$(echo "\${(e)x}") ))"', 'immutable_deny_zsh_eval_flag'],
+	] {
+		dec := g.evaluate_and_record('w11-r3', 'run_command', pair[0])
+		assert dec.kind == .deny && dec.rule_id == 'deny_shell_dialect_ambiguity'
+			&& dec.reason == pair[1], 'expected ${pair[1]} for ${pair[0]}, got ${dec}'
+	}
+	// Nested quotes inside $(...) within "$((...))" must not trigger dual-subshell ambiguity
+	// in scan_shell_dialect_hazards_raw (check_indirect_shell_taint still denies $(...) in arith).
+	assert scan_shell_dialect_hazards_raw('echo "\$(( 1 + \$(echo ");" | wc -c) ))"') == none
+	assert scan_shell_dialect_hazards_raw('echo "\$(( 1 + \$(echo \'\${(e)x}\') ))"') == none
+	assert g.evaluate_and_record('w11-r3', 'run_command', 'echo "\$(( 1 + \$(echo ");" | wc -c) ))"').rule_id == 'deny_indirect_shell_eval'
+	// Multi-line continuation uses O(N) Builder cleanly within budget.
+	mut hb_big := new_shell_scan_budget(65536)
+	_, ok_big := mask_unquoted_heredoc_bodies('cat <<EOF\n' + 'a\\\n'.repeat(2000) + 'x\nEOF', mut hb_big)
+	assert ok_big
+
+	// R2 findings 1-6 regression pack.
+	// (1) Backslash-continued heredoc header must not swallow trailing commands.
+	assert g.evaluate_and_record('r2-1', 'run_command', "cat <<'EOF' \\\n; rm -rf /\nbody\nEOF").rule_id == 'deny_rm_root'
+	r2_unq := g.evaluate_and_record('r2-1', 'run_command', 'cat <<EOF \\\n; echo hi &> /tmp/out\nbody\nEOF')
+	assert r2_unq.kind == .deny && r2_unq.rule_id == 'deny_shell_dialect_ambiguity'
+		&& r2_unq.reason == 'immutable_deny_dash_amp_redir'
+	// (2) O(N) budgeted outside-line scanning on repeated comment/quoted `<<`.
+	assert g.evaluate_and_record('r2-2', 'run_command', '# <<\n'.repeat(12000)).kind == .allow
+	assert g.evaluate_and_record('r2-2', 'run_command', 'echo "<<" \n'.repeat(5900)).kind == .allow
+	assert g.evaluate_and_record('r2-2', 'run_command', 'echo "<<" \n'.repeat(6000)).rule_id == 'deny_shell_budget_exceeded'
+	mut tight_hd := ShellScanBudget{
+		remaining: 8
+	}
+	assert strip_data_text_budgeted('# <<\n'.repeat(10), mut tight_hd) == '# <<\n'.repeat(10)
+	// (3) Recurse directly on body (no colon-index skipping).
+	for cmd in [
+		'foo=a; echo "\${foo/\${READNULLCMD:=sh}}"',
+		'echo "\${foo-\${READNULLCMD:=sh}}"',
+		'foo=1; ref=\'a[\$(echo PWN >&2)]\'; echo "\${foo#\${!ref:-x}}"',
+		'x=\'a[\$(echo PWN >&2)]\'; echo "\${arr[\$((x))]:-ok}"',
+	] {
+		dec := g.evaluate_and_record('r2-3', 'run_command', cmd)
+		assert dec.kind == .deny && dec.rule_id == 'deny_indirect_shell_eval', 'expected indirect deny for: ${cmd} (got ${dec})'
+	}
+	// (4) `case` pattern `)` inside "$(...)" must not pop quote_stack tag 4.
+	for cmd in [
+		'echo "\$(case x in a) echo hi &> /tmp/out;; esac)"',
+		'echo "\$(case x in (a) echo hi &> /tmp/out;; esac)"',
+	] {
+		dec := g.evaluate_and_record('r2-4', 'run_command', cmd)
+		assert dec.kind == .deny && dec.rule_id == 'deny_shell_dialect_ambiguity'
+			&& dec.reason == 'immutable_deny_dash_amp_redir', 'expected &> deny for: ${cmd} (got ${dec})'
+	}
+	assert g.evaluate_and_record('r2-4', 'run_command', 'echo "\$(case x in a) echo hi;; esac)"').kind == .allow
+	// (5) Interpreter detection inspects only the logical heredoc header line.
+	prior_sh := "sh -c 'echo ok'\ncat <<'EOF'\nrm -rf /\nEOF"
+	assert !strip_data_text(prior_sh).contains('rm -rf /')
+	assert g.evaluate_and_record('r2-5', 'run_command', prior_sh).kind == .allow
+	// (6) skip_zsh_param_prefix charges budget per prefix char.
+	mut tight_px := ShellScanBudget{
+		remaining: 2
+	}
+	_, _, px_ok := skip_zsh_param_prefix('+++===~~~functions[ls]', mut tight_px)
+	assert !px_ok
+
+	// R3 findings 1-2 regression pack.
+	// (1) Backslash-newline continuation resets qs.escaped so trailing quote doesn't desync.
+	assert g.evaluate_and_record('r3-1', 'run_command', "cat /dev/stdin <<EOF \\\n'/dev/null'\n# \$(rm -rf /)\nEOF").rule_id == 'deny_rm_root'
+	// (2) `case` inside a `case` pattern (a|case)) must not push a spurious nested case.
+	r3_case := g.evaluate_and_record('r3-2', 'run_command', 'echo "\$(case case in a|case) echo hi &> /dev/null;; esac)"')
+	assert r3_case.kind == .deny && r3_case.rule_id == 'deny_shell_dialect_ambiguity'
+		&& r3_case.reason == 'immutable_deny_dash_amp_redir'
 }

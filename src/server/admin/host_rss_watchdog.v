@@ -4,6 +4,7 @@ module admin
 
 import contracts
 import scheduler
+import server.image_routes
 import server.infra
 import sys
 
@@ -22,11 +23,141 @@ pub mut:
 	evict_web_caches_fn fn () (int, int)              = unsafe { nil }
 }
 
+pub const host_rss_soft_trim_cooldown_ms = u64(60_000)
+pub const host_rss_soft_trim_ratio_num = u64(3)
+pub const host_rss_soft_trim_ratio_den = u64(8)
+pub const host_rss_soft_trim_gc_delta_bytes = u64(128) * 1024 * 1024
+
 pub struct HostRssWatchdogResult {
 pub:
 	did_gc        bool
 	post_gc_bytes u64
 	rollback_ms   bool
+}
+
+pub struct HostRssSoftTrimResult {
+pub:
+	did_trim        bool
+	malloc_trimmed  bool
+	rollback_ms     bool
+	before          sys.HostMemoryBreakdown
+	after           sys.HostMemoryBreakdown
+	watermark_bytes u64
+}
+
+// host_rss_soft_trim_watermark_bytes returns the overflow-safe soft-trim watermark
+// (3/8 of the hard high-water threshold, e.g., 3 GiB for the 8 GiB default cap).
+pub fn host_rss_soft_trim_watermark_bytes(threshold u64) u64 {
+	if threshold == 0 {
+		return 0
+	}
+	q := threshold / host_rss_soft_trim_ratio_den
+	r := threshold % host_rss_soft_trim_ratio_den
+	return q * host_rss_soft_trim_ratio_num + (r * host_rss_soft_trim_ratio_num) / host_rss_soft_trim_ratio_den
+}
+
+// should_run_host_rss_soft_trim_with_gc enforces monotonic cooldown gating and
+// triggers when anonymous RSS is in [watermark, threshold] OR when Boehm
+// gc_heap_bytes grew >= 128 MiB since the last recorded baseline (while <= threshold).
+pub fn should_run_host_rss_soft_trim_with_gc(rss_anon u64, threshold u64, gc_heap_bytes u64, last_gc_heap_bytes u64, now_ms u64, last_trim_ms u64, cooldown_ms u64) bool {
+	if last_trim_ms > 0 && (now_ms < last_trim_ms || now_ms - last_trim_ms < cooldown_ms) {
+		return false
+	}
+	wm := host_rss_soft_trim_watermark_bytes(threshold)
+	wm_hit := threshold > 0 && wm > 0 && rss_anon >= wm && rss_anon <= threshold
+	gc_delta_hit := last_gc_heap_bytes > 0 && gc_heap_bytes > last_gc_heap_bytes
+		&& (gc_heap_bytes - last_gc_heap_bytes) >= host_rss_soft_trim_gc_delta_bytes
+		&& (threshold == 0 || rss_anon <= threshold)
+	return wm_hit || gc_delta_hit
+}
+
+// is_image_subsystem_idle performs non-blocking checks across active image
+// progress and preprocessing/generation locks (preserving preproc_mu -> mu order).
+pub fn is_image_subsystem_idle(img_st &image_routes.ImageRoutesHandler) bool {
+	if img_st == unsafe { nil } {
+		return true
+	}
+	mut img_ref := unsafe { img_st }
+	if img_ref.image_ext != unsafe { nil }
+		&& image_routes.get_image_gen_progress(mut img_ref).active {
+		return false
+	}
+	if img_ref.image_state != unsafe { nil } {
+		mut st := img_ref.image_state
+		if !st.preproc_mu.try_lock() {
+			return false
+		}
+		defer {
+			st.preproc_mu.unlock()
+		}
+		if !st.mu.try_lock() {
+			return false
+		}
+		st.mu.unlock()
+	}
+	return true
+}
+
+// run_host_rss_soft_trim runs Boehm GC collection plus Linux malloc_trim(0)
+// inside deps.with_lock_fn when idle anonymous RSS reaches the soft-trim watermark
+// outside its dedicated cooldown window.
+pub fn run_host_rss_soft_trim(deps HostRssWatchdogDeps, before sys.HostMemoryBreakdown, rss_anon u64, threshold u64, last_gc_heap_bytes u64, now_ms u64, last_trim_ms u64, cooldown_ms u64) HostRssSoftTrimResult {
+	if deps.is_stopping_fn == unsafe { nil } || deps.is_idle_fn == unsafe { nil }
+		|| deps.with_lock_fn == unsafe { nil } {
+		return HostRssSoftTrimResult{
+			rollback_ms: true
+			before:      before
+		}
+	}
+	if deps.is_stopping_fn() || !deps.is_idle_fn() {
+		return HostRssSoftTrimResult{
+			rollback_ms: true
+			before:      before
+		}
+	}
+	wm := host_rss_soft_trim_watermark_bytes(threshold)
+	if !should_run_host_rss_soft_trim_with_gc(rss_anon, threshold, before.gc_heap_bytes,
+		last_gc_heap_bytes, now_ms, last_trim_ms, cooldown_ms) {
+		return HostRssSoftTrimResult{
+			before:          before
+			watermark_bytes: wm
+		}
+	}
+	mut did_trim := false
+	mut malloc_trimmed := false
+	mut after := sys.HostMemoryBreakdown{}
+	mut did_box := &did_trim
+	mut mtrim_box := &malloc_trimmed
+	mut after_box := &after
+	is_stopping_fn := deps.is_stopping_fn
+	is_idle_fn := deps.is_idle_fn
+	deps.with_lock_fn(fn [is_stopping_fn, is_idle_fn, mut did_box, mut mtrim_box, mut after_box] () {
+		if is_stopping_fn() || !is_idle_fn() {
+			return
+		}
+		a_mem, m_trim := sys.trigger_host_gc_and_malloc_trim()
+		unsafe {
+			*after_box = a_mem
+			*mtrim_box = m_trim
+			*did_box = true
+		}
+	})
+	if !did_trim {
+		return HostRssSoftTrimResult{
+			rollback_ms:     true
+			before:          before
+			watermark_bytes: wm
+		}
+	}
+	mib := 1024.0 * 1024.0
+	eprintln('[engine-synthesis] INFO host_rss_watchdog soft_trim: rss_anon_mb=${f64(before.rss_anon_bytes) / mib:.1f} gc_heap_mb=${f64(before.gc_heap_bytes) / mib:.1f} non_gc_mb=${f64(before.rss_non_gc_anon_bytes) / mib:.1f} rss_anon_after_mb=${f64(after.rss_anon_bytes) / mib:.1f} gc_heap_after_mb=${f64(after.gc_heap_bytes) / mib:.1f} non_gc_after_mb=${f64(after.rss_non_gc_anon_bytes) / mib:.1f} watermark_mb=${f64(wm) / mib:.1f} threshold_mb=${f64(threshold) / mib:.1f} trimmed=${malloc_trimmed}')
+	return HostRssSoftTrimResult{
+		did_trim:        true
+		malloc_trimmed:  malloc_trimmed
+		before:          before
+		after:           after
+		watermark_bytes: wm
+	}
 }
 
 // run_host_rss_watchdog_eviction performs staged idle eviction + Boehm GC unmap
@@ -115,9 +246,12 @@ pub fn run_host_rss_watchdog_eviction(deps HostRssWatchdogDeps, rss u64, thresho
 	stage1_evicted := http_evicted + search_evicted + resp_evicted + p3_evicted + bm_evicted + pt_rc_evicted
 	mut rss_after := rss
 	mut did_gc := false
+	mut malloc_trimmed := false
+	mut mem_after := sys.HostMemoryBreakdown{}
 	// Avoid redundant STW GC pauses when Stage 1 freed nothing since the prior GC tick.
 	if stage1_evicted > 0 && !is_stopping_fn() && is_idle_fn() {
-		rss_after = sys.trigger_host_gc_unmap()
+		mem_after, malloc_trimmed = sys.trigger_host_gc_and_malloc_trim()
+		rss_after = mem_after.rss_bytes
 		did_gc = true
 	}
 	mut vision_evicted := 0
@@ -261,14 +395,14 @@ pub fn run_host_rss_watchdog_eviction(deps HostRssWatchdogDeps, rss u64, thresho
 	// At most one final STW GC pass if Stage 2+3 freed memory or no prior GC tick ran.
 	if (stage23_evicted > 0 || (!did_gc && (last_post_gc == 0 || interval_elapsed)))
 		&& !is_stopping_fn() && is_idle_fn() {
-		rss_after = sys.trigger_host_gc_unmap()
+		mem_after, malloc_trimmed = sys.trigger_host_gc_and_malloc_trim()
+		rss_after = mem_after.rss_bytes
 		did_gc = true
 	}
 	if !did_gc {
 		return HostRssWatchdogResult{}
 	}
-	gc := sys.read_host_gc_usage()
-	eprintln('[engine-synthesis] WARN host_rss_watchdog: rss_before_bytes=${rss} rss_after_bytes=${rss_after} threshold_bytes=${threshold} gc_heap_bytes=${gc.heap_bytes} gc_free_bytes=${gc.free_bytes} gc_unmapped_bytes=${gc.unmapped_bytes} evicted_http=${http_evicted} evicted_search=${search_evicted} evicted_resp=${resp_evicted} evicted_p3=${p3_evicted} evicted_branch_memo=${bm_evicted} evicted_pt_rc=${pt_rc_evicted} evicted_vision=${vision_evicted} evicted_pt_chats=${pt_chats_evicted} evicted_sched_chats=${sched_chats_evicted} evicted_suffix=${suffix_evicted} evicted_sess_pat=${sess_pat_evicted} evicted_draft_win=${dw_evicted} evicted_host_kv=${host_kv_evicted} evicted_gdn=${gdn_evicted} evicted_scratch=${scratch_evicted} evicted_dsa=${dsa_evicted} invalidated_dsa_nodes=${dsa_invalidated_nodes} ple_trimmed_slices=${ple_trimmed}')
+	eprintln('[engine-synthesis] WARN host_rss_watchdog: rss_before_bytes=${rss} rss_after_bytes=${rss_after} rss_anon_bytes=${mem_after.rss_anon_bytes} rss_non_gc_anon_bytes=${mem_after.rss_non_gc_anon_bytes} threshold_bytes=${threshold} gc_heap_bytes=${mem_after.gc_heap_bytes} gc_free_bytes=${mem_after.gc_free_bytes} gc_unmapped_bytes=${mem_after.gc_unmapped_bytes} trimmed=${malloc_trimmed} evicted_http=${http_evicted} evicted_search=${search_evicted} evicted_resp=${resp_evicted} evicted_p3=${p3_evicted} evicted_branch_memo=${bm_evicted} evicted_pt_rc=${pt_rc_evicted} evicted_vision=${vision_evicted} evicted_pt_chats=${pt_chats_evicted} evicted_sched_chats=${sched_chats_evicted} evicted_suffix=${suffix_evicted} evicted_sess_pat=${sess_pat_evicted} evicted_draft_win=${dw_evicted} evicted_host_kv=${host_kv_evicted} evicted_gdn=${gdn_evicted} evicted_scratch=${scratch_evicted} evicted_dsa=${dsa_evicted} invalidated_dsa_nodes=${dsa_invalidated_nodes} ple_trimmed_slices=${ple_trimmed}')
 	return HostRssWatchdogResult{
 		did_gc:        true
 		post_gc_bytes: if rss_after > 0 { rss_after } else { rss }

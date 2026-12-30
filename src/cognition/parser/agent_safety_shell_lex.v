@@ -211,44 +211,129 @@ fn extract_heredoc_markers(line string) []HeredocMarker {
 	return markers
 }
 
+fn scan_outside_line_state(no_cr string, init_qs ShellQuoteState) (ShellQuoteState, bool, bool) {
+	mut qs := init_qs
+	mut prev_boundary := true
+	mut saw_unquoted_hd := false
+	mut active_end := no_cr.len
+	mut i := 0
+	for i < no_cr.len {
+		ch := no_cr[i]
+		if qs.is_unquoted() && ch == `#` && prev_boundary {
+			active_end = i
+			break
+		}
+		if qs.is_unquoted() && ch == `<` && i + 1 < no_cr.len && no_cr[i + 1] == `<` {
+			saw_unquoted_hd = true
+		}
+		step, next_i := qs.advance(no_cr, i)
+		prev_boundary = if step == .unquoted { is_shell_comment_boundary(ch) } else { false }
+		i = next_i
+	}
+	if qs.escaped && active_end == no_cr.len && has_trailing_unescaped_backslash(no_cr) {
+		qs.escaped = false
+	}
+	ends_cont := qs.is_unquoted() && has_trailing_unescaped_backslash(no_cr[..active_end])
+	return qs, ends_cont, saw_unquoted_hd
+}
+
 fn strip_data_text_budgeted(raw string, mut budget ShellScanBudget) string {
-	no_comments := strip_shell_comments(raw)
-	lines := no_comments.split('\n')
+	if !raw.contains('<<') {
+		return strip_shell_comments(raw)
+	}
+	lines := raw.split('\n')
 	mut out := []string{cap: lines.len}
+	mut header_lines := []string{}
+	mut header_bytes := 0
+	mut header_has_hd := false
+	mut qs := ShellQuoteState{}
 	mut pending := []HeredocMarker{}
 	mut strip_active_line := false
+	mut cont_active := false
+	mut cont_buf := strings.new_builder(0)
 	for ln in lines {
 		no_cr := ln.trim_right('\r')
 		if pending.len > 0 {
 			cur := pending[0]
 			cmp := if cur.strip_tabs { no_cr.trim_left('\t') } else { no_cr }
 			if cmp == cur.tag {
+				cont_active = false
+				cont_buf = strings.new_builder(0)
 				out << ln
 				pending.delete(0)
 				if pending.len == 0 {
 					strip_active_line = false
 				}
-			} else if !cur.quoted || !strip_active_line {
+			} else if !cur.quoted {
+				// Preserve unquoted heredoc bodies verbatim (never strip `#` comments
+				// or join `EO\\\nF` / `foo\\\nEOF` before mask_unquoted_heredoc_bodies).
+				if has_trailing_unescaped_backslash(cmp) {
+					part := cmp[..cmp.len - 1]
+					if cont_buf.len + part.len > causal_max_shell_input_bytes
+						|| !budget.charge(part.len) {
+						return raw
+					}
+					cont_buf.write_string(part)
+					cont_active = true
+				} else {
+					joined := if cont_active { cont_buf.str() + cmp } else { cmp }
+					cont_active = false
+					cont_buf = strings.new_builder(0)
+					if joined == cur.tag {
+						pending.delete(0)
+						if pending.len == 0 {
+							strip_active_line = false
+						}
+					}
+				}
+				out << ln
+			} else if !strip_active_line {
 				out << ln
 			}
 			continue
 		}
-		out << ln
-		markers := extract_heredoc_markers(no_cr)
-		if markers.len > 0 {
-			is_exec := line_targets_interpreter_depth(no_cr, 0, mut budget)
-			all_quoted := markers.all(it.quoted)
-			pending = markers.clone()
-			strip_active_line = !is_exec && all_quoted
+		line_cost := if no_cr.len > 0 { no_cr.len } else { 1 }
+		if !budget.charge(line_cost) || header_bytes + no_cr.len + 1 > causal_max_shell_input_bytes {
+			return raw
 		}
+		next_qs, ends_cont, saw_hd := scan_outside_line_state(no_cr, qs)
+		qs = next_qs
+		header_lines << ln
+		header_bytes += no_cr.len + 1
+		if saw_hd || (header_lines.len > 1 && no_cr.contains('<<')) {
+			header_has_hd = true
+		}
+		if !qs.is_unquoted() || ends_cont {
+			continue
+		}
+		logical_raw := if header_lines.len == 1 { ln } else { header_lines.join('\n') }
+		clean_hdr := strip_shell_comments(logical_raw)
+		out << clean_hdr
+		if header_has_hd {
+			markers := extract_heredoc_markers(clean_hdr)
+			if markers.len > 0 {
+				is_exec := line_targets_interpreter_depth(clean_hdr, 0, mut budget)
+				all_quoted := markers.all(it.quoted)
+				pending = markers.clone()
+				strip_active_line = !is_exec && all_quoted
+			}
+		}
+		header_lines.clear()
+		header_bytes = 0
+		header_has_hd = false
+	}
+	if header_lines.len > 0 {
+		out << strip_shell_comments(header_lines.join('\n'))
 	}
 	return out.join('\n')
 }
 
 // strip_data_text removes unquoted shell comments and inert quoted heredoc
 // bodies (CRLF-safe, supporting multiple heredocs per line and \EOF/<<-) ONLY
-// when the command line does not target a shell/interpreter/eval. Markdown
-// fences are intentionally NOT stripped from shell payloads.
+// when the command line does not target a shell/interpreter/eval. Unquoted
+// heredoc bodies stay verbatim so `# $(...)` and delimiter continuations reach
+// mask_unquoted_heredoc_bodies intact. Markdown fences are intentionally NOT
+// stripped from shell payloads.
 pub fn strip_data_text(raw string) string {
 	if raw.len > causal_max_shell_input_bytes {
 		return raw
@@ -260,7 +345,7 @@ pub fn strip_data_text(raw string) string {
 // lex_shell_command splits a command string into quote-aware segments for
 // safe telemetry classification without executing a shell.
 pub fn lex_shell_command(cmd string) []ShellSegment {
-	return lex_shell_command_raw(mask_unquoted_heredoc_default(strip_shell_comments(cmd)))
+	return lex_shell_command_raw(mask_unquoted_heredoc_default(strip_data_text(cmd)))
 }
 
 fn lex_shell_command_raw(cleaned string) []ShellSegment {
@@ -428,7 +513,7 @@ fn consume_wrapper_flags(argv []string, start int, value_flags []string, consume
 fn strip_shell_wrappers(argv []string) []string {
 	mut idx := 0
 	for idx < argv.len {
-		if is_env_assignment(argv[idx]) {
+		if argv[idx] == '!' || is_env_assignment(argv[idx]) {
 			idx++
 			continue
 		}
@@ -695,9 +780,6 @@ fn extract_interpreter_heredoc_bodies(cmd string, mut budget ShellScanBudget) ([
 		markers := extract_heredoc_markers(no_cr)
 		if markers.len > 0 {
 			pending = markers.clone()
-			if !budget.charge(no_cr.len) {
-				return bodies, false
-			}
 			capture_body = line_targets_interpreter_depth(no_cr, 0, mut budget)
 			cur_body.clear()
 		}

@@ -806,3 +806,75 @@ fn test_loop_swa_pool_pass1_in_place_ring_steady_state() {
 	pool.append_kv(0, 7, [f32(7.0), 1.0, 2.0, 3.0], [f32(-7.0), 0.5, 1.5, 2.5]) or { panic(err) }
 	assert pool.pass1_count == 1 && pool.pass1_global_positions == [7]
 }
+
+fn test_gdn_milestone_slab_mmap_backing_and_reset() {
+	big_bytes := u64(2) * 1024 * 1024
+	small_bytes := u64(4096)
+	mut mc := new_gdn_milestone_cache(2)
+	mc.configure_slabs(2, big_bytes, small_bytes)
+	mut s0 := mc.slabs[0]
+	assert ensure_slab_backing_status(mut s0, big_bytes, small_bytes, true) == 0
+	assert s0.gdn_ptr != unsafe { nil } && s0.gdn_is_mmap
+	assert s0.ple_ptr != unsafe { nil } && !s0.ple_is_mmap
+	// Anonymous mmap is zero-initialized on first touch; write sentinel and verify readback.
+	unsafe {
+		gp := &u8(s0.gdn_ptr)
+		pp := &u8(s0.ple_ptr)
+		assert gp[0] == 0 && gp[int(big_bytes - 1)] == 0
+		assert pp[0] == 0 && pp[int(small_bytes - 1)] == 0
+		gp[0] = 0x42
+		gp[int(big_bytes - 1)] = 0x7e
+		pp[0] = 0xa5
+		assert gp[0] == 0x42 && gp[int(big_bytes - 1)] == 0x7e && pp[0] == 0xa5
+	}
+	s0.id = 11
+	s0.in_use = false
+	s0.pin_count = 0
+	freed_slots, freed_bytes, evicted_ids := mc.evict_unpinned_slabs_for_pressure()
+	assert freed_slots == 1 && freed_bytes == big_bytes + small_bytes && evicted_ids == [11]
+	assert s0.gdn_ptr == unsafe { nil } && !s0.gdn_is_mmap
+	assert s0.ple_ptr == unsafe { nil } && !s0.ple_is_mmap
+	// Re-allocate cleanly after munmap/free and release via free_slabs().
+	assert ensure_slab_backing_status(mut s0, big_bytes, small_bytes, true) == 0
+	assert s0.gdn_ptr != unsafe { nil } && s0.gdn_is_mmap
+	unsafe {
+		assert (&u8(s0.gdn_ptr))[0] == 0
+	}
+	mc.free_slabs()
+	assert mc.slabs.len == 0
+
+	// Exact 1 MiB vs (1 MiB - 1) boundary + reclaim_one_idle_slab_backing coverage.
+	exact_1m := gdn_slab_mmap_threshold_bytes
+	below_1m := gdn_slab_mmap_threshold_bytes - 1
+	mut mc_b := new_gdn_milestone_cache(3)
+	mc_b.configure_slabs(3, exact_1m, below_1m)
+	mut b0 := mc_b.slabs[0]
+	mut b1 := mc_b.slabs[1]
+	mut b2 := mc_b.slabs[2]
+	assert ensure_slab_backing_status(mut b0, exact_1m, below_1m, true) == 0
+	assert b0.gdn_is_mmap && !b0.ple_is_mmap
+	assert ensure_slab_backing_status(mut b1, exact_1m, below_1m, true) == 0
+	assert ensure_slab_backing_status(mut b2, exact_1m, below_1m, true) == 0
+	b0.id = 21
+	b0.in_use = true
+	b0.access_tick = 1
+	b1.id = 22
+	b1.in_use = false
+	b1.pin_count = 1
+	b1.access_tick = 2
+	b2.id = 23
+	b2.in_use = false
+	b2.pin_count = 0
+	b2.access_tick = 10
+	mc_b.slab_id_to_idx[21] = 0
+	mc_b.slab_id_to_idx[22] = 1
+	mc_b.slab_id_to_idx[23] = 2
+	assert mc_b.reclaim_one_idle_slab_backing(-1)
+	assert b0.gdn_ptr != unsafe { nil } && b0.in_use
+	assert b1.gdn_ptr != unsafe { nil } && b1.pin_count == 1
+	assert b2.gdn_ptr == unsafe { nil } && !b2.gdn_is_mmap
+	assert b2.ple_ptr == unsafe { nil } && !b2.ple_is_mmap
+	assert 23 !in mc_b.slab_id_to_idx && 23 in mc_b.last_evicted_ckpts
+	assert !mc_b.reclaim_one_idle_slab_backing(-1)
+	mc_b.free_slabs()
+}

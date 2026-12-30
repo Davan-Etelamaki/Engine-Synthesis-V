@@ -1187,28 +1187,30 @@ pub enum DraftPipelineMode {
 
 pub struct SamplingTreePlanConfig {
 pub:
-	logits           []f32
-	probs            []f32
-	temperature      f32
-	top_p            f32 = 0.95
-	block_id         u32
-	pos              u32
-	stream_tag       u32
-	seed             u64
-	draft_tok        int
-	seq_pos          int
-	obs_drafter      ArbDrafterKind
-	obs_tok_per_ms   f64
-	trigger_shadow   bool
-	tree_builder     SpecTreeBuilder
-	rank_probs       []f64
-	node_experts     [][]int
-	max_expert_ratio f64 = 2.0
-	suffix_ingest    []u32
-	suffix_context   []u32
-	suffix_max_len   int = 8
-	verdict          StepVerdict
-	has_verdict      bool
+	logits                []f32
+	probs                 []f32
+	temperature           f32
+	top_p                 f32 = 0.95
+	block_id              u32
+	pos                   u32
+	stream_tag            u32
+	seed                  u64
+	draft_tok             int
+	seq_pos               int
+	obs_drafter           ArbDrafterKind
+	obs_tok_per_ms        f64
+	trigger_shadow        bool
+	tree_builder          SpecTreeBuilder
+	rank_probs            []f64
+	node_experts          [][]int
+	max_expert_ratio      f64 = 2.0
+	suffix_ingest         []u32
+	suffix_context        []u32
+	suffix_max_len        int = 8
+	verdict               StepVerdict
+	has_verdict           bool
+	has_reasoning_advance bool
+	reasoning_advance     ReasoningAdvanceInput
 }
 
 pub struct SamplingTreePlanOutcome {
@@ -1227,6 +1229,7 @@ pub:
 	suffix_draft      []u32
 	cached_verdict    ?StepVerdict
 	verdict_applied   bool
+	reasoning_advance ?ReasoningAdvanceResult
 }
 
 pub struct MetaPlanOutcome {
@@ -1453,6 +1456,11 @@ pub fn (mut sc SpeculationController) execute_pipeline_mode(req DraftPipelineReq
 				cached = cv
 				applied = ok
 			}
+			trimmed_res := if cfg.has_reasoning_advance {
+				?ReasoningAdvanceResult(trim_reasoning_for_advance(cfg.reasoning_advance))
+			} else {
+				?ReasoningAdvanceResult(none)
+			}
 			return DraftPipelineOutcome{
 				mode:          .sampling_tree_plan
 				executed:      true
@@ -1471,6 +1479,7 @@ pub fn (mut sc SpeculationController) execute_pipeline_mode(req DraftPipelineReq
 					suffix_draft:      suf
 					cached_verdict:    cached
 					verdict_applied:   applied
+					reasoning_advance: trimmed_res
 				}
 			}
 		}

@@ -18,16 +18,62 @@ import time
 import tokenizer
 
 const responses_known_fields = [
-	'model', 'input', 'instructions', 'stream', 'stream_options', 'temperature', 'top_p',
-	'max_output_tokens', 'max_tokens', 'min_tokens', 'n', 'best_of', 'reasoning_effort',
-	'reasoning', 'thinking', 'stop', 'store', 'previous_response_id', 'tools', 'background',
-	'text', 'enable_thinking', 'preserve_thinking', 'chat_template', 'chat_template_kwargs',
-	'seed', 'top_k', 'min_p', 'repetition_penalty', 'presence_penalty', 'frequency_penalty',
-	'response_format', 'response_templates', 'generate', 'stream_id', 'type', 'tool_choice',
-	'metadata', 'truncation', 'parallel_tool_calls', 'include', 'user', 'prompt_cache_key',
-	'prompt_cache_options', 'service_tier', 'max_tool_calls', 'safety_identifier', 'logprobs',
-	'top_logprobs', 'logit_bias', 'decode_mode', 'context_management', 'loopcd_omega',
-	'loopcd_ref', 'return_progress', 'timings_per_token',
+	'model',
+	'input',
+	'instructions',
+	'stream',
+	'stream_options',
+	'temperature',
+	'top_p',
+	'max_output_tokens',
+	'max_tokens',
+	'min_tokens',
+	'n',
+	'best_of',
+	'reasoning_effort',
+	'reasoning',
+	'thinking',
+	'stop',
+	'store',
+	'previous_response_id',
+	'tools',
+	'background',
+	'text',
+	'enable_thinking',
+	'preserve_thinking',
+	'chat_template',
+	'chat_template_kwargs',
+	'seed',
+	'top_k',
+	'min_p',
+	'repetition_penalty',
+	'presence_penalty',
+	'frequency_penalty',
+	'response_format',
+	'response_templates',
+	'generate',
+	'stream_id',
+	'type',
+	'tool_choice',
+	'metadata',
+	'truncation',
+	'parallel_tool_calls',
+	'include',
+	'user',
+	'prompt_cache_key',
+	'prompt_cache_options',
+	'service_tier',
+	'max_tool_calls',
+	'safety_identifier',
+	'logprobs',
+	'top_logprobs',
+	'logit_bias',
+	'decode_mode',
+	'context_management',
+	'loopcd_omega',
+	'loopcd_ref',
+	'return_progress',
+	'timings_per_token',
 ]
 
 pub fn effective_compaction_secret(mut st security.PersistentCompactionKey, ephemeral []u8, force_ephemeral bool, home_dir string) []u8 {
@@ -756,6 +802,9 @@ pub fn prepare_responses_prompt_for_req(mut ctx OpenAiProtocolState, req http.Re
 	mut m := m_in.clone()
 	m = infra.unpack_extra_body(m)
 	ctx.prepare_server_tools_and_guards(mut m, 'responses', '/v1/responses')
+	_ = infra.validate_max_tokens_fields(m) or {
+		return error('max_tokens|invalid_input|${err.msg()}')
+	}
 	m.delete('max_tokens')
 	m.delete('max_completion_tokens')
 	m.delete('messages')
@@ -974,8 +1023,13 @@ pub fn prepare_responses_prompt_for_req(mut ctx OpenAiProtocolState, req http.Re
 		}
 	}
 
+	infra.validate_logit_bias_field(m) or {
+		return error('logit_bias|invalid_input|${err.msg()}')
+	}
 	logit_bias := ctx.parse_logit_bias_with_text(m)
-	want_lp, top_lp := infra.parse_logprobs_opts(m)
+	want_lp, top_lp := infra.parse_logprobs_opts(m) or {
+		return error('logprobs|invalid_input|${err.msg()}')
+	}
 	mut fwd_extras := ctx.parse_request_budget_extras(m, logit_bias, want_lp, top_lp) or {
 		return error('request|invalid_input|${err.msg()}')
 	}
@@ -1021,7 +1075,9 @@ pub fn prepare_responses_prompt_for_req(mut ctx OpenAiProtocolState, req http.Re
 	} else {
 		''
 	})
-	ext_tools_json, ext_rf_json := infra.extract_template_json(m)
+	ext_tools_json, ext_rf_json := infra.extract_template_json_validated(m) or {
+		return error('structured_outputs|invalid_input|${err.msg()}')
+	}
 	tools_json := if tool_choice_none {
 		''
 	} else if parsed_tools_json.len > 0 {

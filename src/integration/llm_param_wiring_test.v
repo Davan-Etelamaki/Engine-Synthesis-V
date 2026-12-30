@@ -427,7 +427,8 @@ fn test_embeddings_base64_and_invalid_encoding_format() {
 	assert r_bad.status_code == 400
 
 	// /v1/rerank return_documents: true includes document text & title; false omits it
-	res := [openai.RerankResult{ index: 1, relevance_score: 0.9 }, openai.RerankResult{ index: 0, relevance_score: 0.2 }]
+	res := [openai.RerankResult{ index: 1, relevance_score: 0.9 },
+		openai.RerankResult{ index: 0, relevance_score: 0.2 }]
 	docs := ['alpha doc', 'beta doc']
 	titles := ['', 'Beta Title']
 	with_docs := openai.format_rerank_results_json(res, docs, titles, 2, true)
@@ -488,8 +489,10 @@ fn test_h422_max_tokens_validation_and_structured_outputs_type_guard() {
 		listener.close() or {}
 	}
 	addr := listener.addr() or { panic(err) }
-	for s_bad in ['{"model":"test-model","stream":true,"max_tokens":"abc","messages":[{"role":"user","content":"hi"}]}',
-		'{"model":"test-model","stream":true,"max_completion_tokens":0,"messages":[{"role":"user","content":"hi"}]}'] {
+	for s_bad in [
+		'{"model":"test-model","stream":true,"max_tokens":"abc","messages":[{"role":"user","content":"hi"}]}',
+		'{"model":"test-model","stream":true,"max_completion_tokens":0,"messages":[{"role":"user","content":"hi"}]}',
+	] {
 		mut cli := net.dial_tcp(addr.str()) or { panic(err) }
 		mut srv := listener.accept() or { panic(err) }
 		sm_req := infra.decode_json_object(s_bad) or { panic(err) }
@@ -510,14 +513,15 @@ fn test_h422_max_tokens_validation_and_structured_outputs_type_guard() {
 	r_null := h.handle_chat_completions(wiring_post('/v1/chat/completions', '{"model":"test-model","messages":[{"role":"user","content":"hi"}],"max_tokens":null}'))
 	assert r_null.status_code == 200
 
-	// 3. extract_template_json type-guards non-object structured_outputs without panicking.
+	// 3. extract_template_json_validated fails closed on non-object structured_outputs without panicking.
 	for bad_so in ['"bad"', '[1,2]', '42', 'true', 'null'] {
 		sm := infra.decode_json_object('{"structured_outputs":${bad_so}}') or { panic(err) }
-		_, rf := infra.extract_template_json(sm)
-		assert rf == '', 'expected empty response_format for structured_outputs=${bad_so}, got ${rf}'
+		if _, _ := infra.extract_template_json_validated(sm) {
+			assert false, 'expected extract_template_json_validated to reject structured_outputs=${bad_so}'
+		}
 	}
 	good_so := infra.decode_json_object('{"structured_outputs":{"json":{"type":"object"}}}') or { panic(err) }
-	_, good_rf := infra.extract_template_json(good_so)
+	_, good_rf := infra.extract_template_json_validated(good_so) or { panic(err) }
 	assert good_rf.contains('"json_schema"') && good_rf.contains('"type":"object"')
 	lpw_emit_param_receipt('llm.h422_max_tokens_and_so_guard', 'test_h422_max_tokens_validation_and_structured_outputs_type_guard')
 }

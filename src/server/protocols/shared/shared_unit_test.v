@@ -266,3 +266,72 @@ fn test_apply_nonstream_wire_dialect_and_resolve_thinking_template_flags() {
 	assert utf8_ceil_boundary(utf8_s, 2) == 5
 	assert utf8_ceil_boundary(utf8_s, 99) == utf8_s.len
 }
+
+fn test_r2_tool_call_tag_stripper_dialects_tekken_security_and_lps() {
+	// 1. All repo-supported wire-dialect blocks drop full payload including JSON/XML.
+	assert strip_tool_call_delimiters('A <|tool_call|>{"k":"v"}<|/tool_call|> B') == 'A  B'
+	assert strip_tool_call_delimiters('A <|call|>lookup(city="NYC")<|/call|> B') == 'A  B'
+	assert strip_tool_call_delimiters('A <toolcall>{"secret":1}</toolcall> B') == 'A  B'
+	assert strip_tool_call_delimiters('A <｜DSML｜function_calls><｜DSML｜invoke name="x">secret</｜DSML｜invoke></｜DSML｜function_calls> B') == 'A  B'
+	assert strip_tool_call_delimiters('A <｜DSML｜invoke name="exec">secret</｜DSML｜invoke> B') == 'A  B'
+	assert strip_tool_call_delimiters('A <｜DSML｜invoke>secret</｜DSML｜invoke> B') == 'A  B'
+
+	// 2. Tekken v15 `[TOOL_CALLS]<name>[CALL_ID]<id>[ARGS]{...}` and compact `[TOOL_CALLS]<name>{...}`.
+	assert strip_tool_call_delimiters('A [TOOL_CALLS]get_weather[CALL_ID]call_1[ARGS]{"city":"NYC"} B') == 'A  B'
+	assert strip_tool_call_delimiters('A [TOOL_CALLS] get_weather [CALL_ID] call_1 [ARGS] {"city":"NYC"} B') == 'A  B'
+	assert strip_tool_call_delimiters('A [TOOL_CALLS]get_weather{"city":"NYC"} B') == 'A  B'
+	assert strip_tool_call_delimiters('A [TOOL_CALLS] get_weather {"city":"NYC"} B') == 'A  B'
+	assert strip_tool_call_delimiters('A [TOOL_CALLS]get_weather') == 'A '
+	assert strip_tool_call_delimiters('A [TOOL_CALLS] prose') == 'A  prose'
+
+	// 3. 1-byte nested smuggling (`<` and `[`).
+	assert strip_tool_call_delimiters('<<tool_call>tool_call>{"secret":1}</tool_call></tool_call>') == ''
+	assert strip_tool_call_delimiters('[[available_tools]available_tools]{"secret":1}[/available_tools][/available_tools]') == ''
+	assert strip_tool_call_delimiters('<to<to<tool_call>ol_call>ol_call>ok') == ''
+	assert strip_tool_call_delimiters('<to<tool_c<tool_call>all></tool_call>SECRET') == ''
+	mut s_smug := ToolCallTagStripper{}
+	mut smug_out := ''
+	for chunk in ['<to', '<tool_c', '<tool_call>', 'all></tool_call>SECRET'] {
+		smug_out += s_smug.feed_text(chunk)
+	}
+	smug_out += s_smug.flush_text()
+	assert smug_out == '', 'multi-chunk smuggled open leaked: `${smug_out}`'
+
+	// 4. Consecutive JSON objects inside one <tool_call> block keep string-quote tracking active.
+	assert strip_tool_call_delimiters('X <tool_call>{"a":1} {"b":"</tool_call>"}</tool_call> Y') == 'X  Y'
+
+	// 5. Tight special-pipe allowlist preserves legitimate prose `<|...|>` tokens.
+	assert strip_tool_call_delimiters('math <|psi|> and <|user|> and <|k:v|> and <|"name"|>') == 'math <|psi|> and <|user|> and <|k:v|> and <|"name"|>'
+	assert strip_tool_call_delimiters('A <|im_start|>sys<|im_end|><|python_tag|> B') == 'A sys B'
+
+	// 6. Depth overflow (>128) latches fail-closed so trailing SECRET never leaks.
+	deep_nested := '<tool_call>'.repeat(129) + '</tool_call>'.repeat(128) + 'SECRET'
+	assert strip_tool_call_delimiters(deep_nested) == ''
+
+	// 7. Unbounded whitespace after [TOOL_CALLS] stays O(1) memory & drops JSON payload.
+	huge_ws := 'A [TOOL_CALLS]' + ' '.repeat(100_000) + '{"secret":1} B'
+	assert strip_tool_call_delimiters(huge_ws) == 'A  B'
+
+	// 8. Desynced token lengths fail closed after/during stripping (no leaked unstripped lps) and never O(N^2) accumulate.
+	mut s_desync := ToolCallTagStripper{}
+	bad_lps := [infra.TokenLogprob{
+		token_id: 99
+		logprob:  f32(-0.5)
+	}]
+	txt_d, out_d := s_desync.feed_with_lps('<tool_call>{"s":1}</tool_call>hi', bad_lps, [2])
+	assert txt_d == 'hi' && out_d.len == 0
+	_, out_d2 := s_desync.feed_with_lps('more', bad_lps, [2])
+	assert out_d2.len == 0
+	_, out_df := s_desync.flush_with_lps()
+	assert out_df.len == 0
+
+	// 9. Byte-by-byte streaming matches non-streaming across new dialects + Tekken v15.
+	sample := 'P <|tool_call|>{"k":1}<|/tool_call|> [TOOL_CALLS]fn_a[CALL_ID]id1[ARGS]{"x":2} <|psi|> Q'
+	mut s_bb := ToolCallTagStripper{}
+	mut acc := ''
+	for i := 0; i < sample.len; i++ {
+		acc += s_bb.feed_text(sample[i..i + 1])
+	}
+	acc += s_bb.flush_text()
+	assert acc == 'P   <|psi|> Q' && strip_tool_call_delimiters(sample) == acc
+}

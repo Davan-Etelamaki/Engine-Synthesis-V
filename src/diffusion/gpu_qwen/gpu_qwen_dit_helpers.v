@@ -25,9 +25,10 @@ fn qwen_dit_sdpa_dispatch(q voidptr, k voidptr, v voidptr, out voidptr, q_len in
 				return
 			}
 			.fa3_fp8 {
-				uh := if use_hadamard { i32(1) } else { i32(0) }
+				// H266: enforce USE_FWHT=true on Qwen-Image FP8 attention to smooth outliers before E4M3 quant.
+				_ = use_hadamard
 				qwen_dit_checked_ok(cuda.diff_fa3_fp8(out, q, k, v, 1, i32(q_len), i32(kv_len),
-					i32(num_heads), i32(num_heads), i32(head_dim), sm_scale, ic, uh, 0, stream),
+					i32(num_heads), i32(num_heads), i32(head_dim), sm_scale, ic, i32(1), 0, stream),
 					'fa3_fp8')!
 				return
 			}
@@ -61,9 +62,10 @@ fn qwen_dit_sdpa_dispatch_batched(q voidptr, k_b2 voidptr, v_b2 voidptr, out voi
 				return
 			}
 			.fa3_fp8 {
-				uh := if use_hadamard { i32(1) } else { i32(0) }
+				// H266: enforce USE_FWHT=true on Qwen-Image FP8 attention to smooth outliers before E4M3 quant.
+				_ = use_hadamard
 				qwen_dit_checked_ok(cuda.diff_fa3_fp8(out, q, k_b2, v_b2, i32(batch), i32(q_len),
-					i32(kv_len), i32(num_heads), i32(num_heads), i32(head_dim), sm_scale, ic, uh,
+					i32(kv_len), i32(num_heads), i32(num_heads), i32(head_dim), sm_scale, ic, i32(1),
 					0, stream), 'fa3_fp8_b${batch}')!
 				return
 			}

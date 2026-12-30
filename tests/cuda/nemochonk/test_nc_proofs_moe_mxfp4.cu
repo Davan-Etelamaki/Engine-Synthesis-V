@@ -860,7 +860,7 @@ static void test_moe_mxfp4_m64_m128_and_partial_tiles() {
         fp4tc_cc_major = major;
     }
     const char* fp4tc_env = std::getenv("ES_NC_MOE_FP4TC");
-    const bool is_fp4tc = !(fp4tc_env != nullptr && fp4tc_env[0] == '0' && fp4tc_env[1] == '\0') &&
+    const bool is_fp4tc = (fp4tc_env != nullptr && fp4tc_env[0] == '1' && fp4tc_env[1] == '\0') &&
                           fp4tc_cc_major >= 12;
     // M=64 regime (rows=64, k=8, E=8 -> total_rk=512 >= 384 and < 768) + partial tiles & tail dims
     run_case(is_fp4tc ? "moe_mxfp4_m64_fp4tc_partial_tiles" : "moe_mxfp4_m64_wmma_partial_tiles",
@@ -1153,6 +1153,91 @@ static void test_moe_mxfp4_deterministic_w2_bitwise() {
         run_odd_or_unaligned("moe_mxfp4_det_w2_unaligned_splitk4", 32, 4, 256, true);
         CUDA_CHECK(cudaFree(dpw));
         CUDA_CHECK(cudaFree(dps));
+
+        // H418 Phase 2 det_tree8: mixed_scale (VEC_W=4), cancel_stress K=10 (VEC_W=4), VEC_W=2 K=10 split_k=4.
+        for (int mode = 0; mode < 3; ++mode) {
+            const bool is_cancel = (mode >= 1);
+            const bool is_vec2 = (mode == 2);
+            const int32_t r_n = is_vec2 ? 16 : 64;
+            const int32_t k_n = is_cancel ? 10 : kTopK2;
+            const int32_t d_n = is_vec2 ? 258 : kLat2;  // 258%4==2 -> VEC_W=2, r=16/K=10 -> split_k=4
+            const size_t rk_n = static_cast<size_t>(r_n) * k_n;
+            std::vector<half> ha(rk_n * kInt2);
+            for (size_t i = 0; i < ha.size(); ++i) ha[i] = f32_to_h(is_cancel ? 0.5f : rng.uniform(-0.35f, 0.35f));
+            std::vector<int32_t> hi(rk_n);
+            std::vector<float> hw(rk_n);
+            const float cw[10] = {16.0f, -16.0f, 16.0f, -16.0f, 8.0f, -8.0f, 4.0f, -4.0f, 0.0625f, 0.03125f};
+            for (int32_t r = 0; r < r_n; ++r) {
+                for (int32_t k = 0; k < k_n; ++k) {
+                    const size_t idx = static_cast<size_t>(r) * k_n + k;
+                    hi[idx] = k;
+                    hw[idx] = is_cancel ? cw[k] : (k == 0 ? 16.0f : (k == 5 ? 0.01f : (0.1f + 0.05f * k)));
+                }
+            }
+            Mxfp4WeightSet w2s(k_n, kInt2, d_n);
+            for (int32_t e = 0; e < k_n; ++e) {
+                w2s.h_w[e].resize(static_cast<size_t>(d_n) * (kInt2 / 2));
+                w2s.h_sc[e].resize(static_cast<size_t>(d_n) * (kInt2 / 32));
+                for (size_t i = 0; i < w2s.h_w[e].size(); ++i) {
+                    w2s.h_w[e][i] = is_cancel ? w2b.h_w[0][i] : static_cast<uint8_t>(rng.next_u32() & 0xFFu);
+                }
+                const uint8_t sc_v = is_cancel ? static_cast<uint8_t>(120 + (e >> 1)) : (e == 0 ? 122u : (e == 5 ? 116u : 119u));
+                std::fill(w2s.h_sc[e].begin(), w2s.h_sc[e].end(), sc_v);
+            }
+            w2s.alloc_and_upload();
+            GuardedBuf<half> ga(ha.size()), go1(static_cast<size_t>(r_n) * d_n), go2(static_cast<size_t>(r_n) * d_n);
+            GuardedBuf<int32_t> gi(rk_n);
+            GuardedBuf<float> gw(rk_n);
+            ga.upload(ha);
+            gi.upload(hi);
+            gw.upload(hw);
+            ES_CHECK(es_nc_moe_mxfp4_prewarm_scratch(r_n, d_n, nullptr));
+            go1.poison_and_verify();
+            ES_CHECK(es_nc_moe_mxfp4_w2_accum_f16(
+                ga.cptr(), gi.cptr(), gw.cptr(), w2s.d_w_ptrs, w2s.d_sc_ptrs, go1.ptr(),
+                r_n, k_n, k_n, kInt2, d_n, nullptr));
+            CUDA_CHECK(cudaDeviceSynchronize());
+            auto out_ref = go1.download();
+            bool cok = go1.verify_canaries("det_tree8_ref");
+            double bit_diff = 0.0;
+            for (int rep = 0; rep < 4; ++rep) {
+                go2.poison_and_verify();
+                ES_CHECK(es_nc_moe_mxfp4_w2_accum_f16(
+                    ga.cptr(), gi.cptr(), gw.cptr(), w2s.d_w_ptrs, w2s.d_sc_ptrs, go2.ptr(),
+                    r_n, k_n, k_n, kInt2, d_n, nullptr));
+                CUDA_CHECK(cudaDeviceSynchronize());
+                cok = cok && go2.verify_canaries("det_tree8_rep");
+                Err eb = compare_f16_bits(out_ref, go2.download());
+                bit_diff = std::max(bit_diff, eb.has_nan_inf ? 1.0 : eb.max_abs);
+            }
+            auto sab = out_ref;
+            __half_raw sraw = sab[0];
+            sraw.x ^= 1u;
+            sab[0] = sraw;
+            const bool sab_ok = compare_f16_bits(out_ref, sab).max_abs > 0.0;
+            std::vector<half> gsub(static_cast<size_t>(d_n) * 2);
+            std::vector<double> rsub(static_cast<size_t>(d_n) * 2, 0.0);
+            const int32_t chk[2] = {0, r_n - 1};
+            for (int si = 0; si < 2; ++si) {
+                const int32_t r = chk[si];
+                for (int32_t n = 0; n < d_n; ++n) {
+                    double acc = 0.0;
+                    for (int32_t k = 0; k < k_n; ++k) {
+                        const size_t rk = static_cast<size_t>(r) * k_n + k;
+                        acc += static_cast<double>(hw[rk]) * w2s.dot_row_f64(ha.data() + rk * kInt2, hi[rk], n);
+                    }
+                    gsub[static_cast<size_t>(si) * d_n + n] = out_ref[static_cast<size_t>(r) * d_n + n];
+                    rsub[static_cast<size_t>(si) * d_n + n] = acc;
+                }
+            }
+            Err ep = compare_f16_vs_f64(gsub, rsub);
+            const double lim_abs = is_cancel ? 2e-2 : 2e-2;
+            const double lim_rel = is_cancel ? 5e-3 : 2e-3;
+            const char* lbl = is_vec2 ? "moe_mxfp4_det_tree8_vec2_k10_splitk4"
+                : (is_cancel ? "moe_mxfp4_det_tree8_f4_cancel_k10" : "moe_mxfp4_det_tree8_f4_mixed_scale");
+            report(lbl, cok && sab_ok && bit_diff == 0.0 && !ep.has_nan_inf && ep.max_abs <= lim_abs && ep.rel_l2 <= lim_rel,
+                   ep, lim_abs, lim_rel, is_vec2 ? "[K=10 D=258 r=16 VEC_W=2]" : (is_cancel ? "[K=10 D=2688 r=64 varied]" : "[K=6 D=2688 r=64 16x/0.01x]"));
+        }
     }
 }
 
@@ -1347,13 +1432,13 @@ static void test_moe_mxfp4_live_dim_prefill_roofline() {
 }  // namespace
 
 static int run_fp4tc_opt_in_child() {
-    // Fork before any CUDA runtime call so the opt-out path (ES_NC_MOE_FP4TC=0)
-    // initializes the cached static dispatcher flag independently of the default-on
-    // FP4-TC parent.
+    // Fork before any CUDA runtime call so the opt-in path (ES_NC_MOE_FP4TC=1)
+    // initializes the cached static dispatcher flag independently of the default-off
+    // WMMA parent.
     const pid_t pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) {
-        setenv("ES_NC_MOE_FP4TC", "0", 1);
+        setenv("ES_NC_MOE_FP4TC", "1", 1);
         test_moe_mxfp4_m64_m128_and_partial_tiles();
         const int rc = print_suite_summary("test_nc_proofs_moe_mxfp4_fp4tc_opt_in");
         _exit(rc);
@@ -1369,18 +1454,18 @@ static int run_fp4tc_opt_in_child() {
 int main(int argc, char** argv) {
     nc_proof::parse_quick_arg(argc, argv);
     const char* env_fp4 = std::getenv("ES_NC_MOE_FP4TC");
-    const bool parent_is_opt_out = (env_fp4 != nullptr && env_fp4[0] == '0' && env_fp4[1] == '\0');
+    const bool parent_is_opt_in = (env_fp4 != nullptr && env_fp4[0] == '1' && env_fp4[1] == '\0');
     int fp4tc_rc = 0;
-    if (!parent_is_opt_out) {
+    if (!parent_is_opt_in) {
         fp4tc_rc = run_fp4tc_opt_in_child();
     }
     print_vram_header("test_nc_proofs_moe_mxfp4");
     run_canary_self_test();
-    if (!parent_is_opt_out) {
+    if (!parent_is_opt_in) {
         Err e;
         e.max_abs = (fp4tc_rc == 0) ? 0.0 : 1.0;
         report("moe_mxfp4_fp4tc_opt_in_env_child", fp4tc_rc == 0, e, 0.0, 0.0,
-               "[ES_NC_MOE_FP4TC=0 opt-out child exit]");
+               "[ES_NC_MOE_FP4TC=1 opt-in child exit]");
     }
     test_moe_mxfp4_halfwarp_and_guards();
     test_moe_mxfp4_8exp_3072_1024_3072();

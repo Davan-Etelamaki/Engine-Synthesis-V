@@ -521,18 +521,25 @@ pub fn parse_sampler_params(req_map map[string]json2.Any) contracts.SamplerParam
 		model_hint, false, contracts.SamplerParams{})
 }
 
-pub fn extract_template_json(req_map map[string]json2.Any) (string, string) {
-	mut tools_json := ''
+fn extract_tools_json(req_map map[string]json2.Any) string {
 	if ta := req_map['tools'] {
 		match ta {
 			[]json2.Any {
 				if ta.len > 0 {
-					tools_json = ta.json_str()
+					return ta.json_str()
 				}
 			}
 			else {}
 		}
 	}
+	return ''
+}
+
+// extract_template_json_validated extracts tools and response_format JSON while
+// failing closed on empty/malformed guided_json and delegating structured_outputs
+// validation to wire.parse_structured_outputs_spec (rejecting empty json and json_object:false).
+pub fn extract_template_json_validated(req_map map[string]json2.Any) !(string, string) {
+	tools_json := extract_tools_json(req_map)
 	mut response_format_json := ''
 	if rf := req_map['response_format'] {
 		match rf {
@@ -556,24 +563,44 @@ pub fn extract_template_json(req_map map[string]json2.Any) (string, string) {
 			}
 		}
 	}
-	if response_format_json.len == 0 {
-		if gj := req_map['guided_json'] {
-			gj_str := match gj {
-				string { gj }
-				else { gj.json_str() }
+	if gj := req_map['guided_json'] {
+		match gj {
+			json2.Null {}
+			string {
+				s := gj.trim_space()
+				if s.len == 0 {
+					return error('guided_json must not be empty')
+				}
+				_, _ := wire.parse_structured_outputs_spec(json2.Any({
+					'json': json2.Any(s)
+				})) or { return error(err.msg().replace('structured_outputs.json', 'guided_json')) }
+				if response_format_json.len == 0 {
+					response_format_json = '{"type":"json_schema","json_schema":{"name":"guided","schema":${s}}}'
+				}
 			}
-			if gj_str.trim_space().len > 0 {
-				response_format_json = '{"type":"json_schema","json_schema":{"name":"guided","schema":${gj_str}}}'
+			map[string]json2.Any {
+				if gj.len == 0 {
+					return error('guided_json must not be empty')
+				}
+				if response_format_json.len == 0 {
+					response_format_json = '{"type":"json_schema","json_schema":{"name":"guided","schema":${gj.json_str()}}}'
+				}
 			}
-		} else if so := req_map['structured_outputs'] {
+			else {
+				return error('guided_json must be an object or JSON string')
+			}
+		}
+	}
+	if so := req_map['structured_outputs'] {
+		_, _ := wire.parse_structured_outputs_spec(so)!
+		if response_format_json.len == 0 {
 			if so is map[string]json2.Any {
-				sm := so as map[string]json2.Any
-				if sj := sm['json'] {
+				if sj := so['json'] {
 					sj_str := match sj {
-						string { sj }
+						string { sj.trim_space() }
 						else { sj.json_str() }
 					}
-					if sj_str.trim_space().len > 0 {
+					if sj_str.len > 0 {
 						response_format_json = '{"type":"json_schema","json_schema":{"name":"structured","schema":${sj_str}}}'
 					}
 				}
@@ -583,18 +610,49 @@ pub fn extract_template_json(req_map map[string]json2.Any) (string, string) {
 	return tools_json, response_format_json
 }
 
+pub fn validate_logit_bias_field(req_map map[string]json2.Any) ! {
+	lb := req_map['logit_bias'] or { return }
+	if lb is json2.Null || lb is map[string]json2.Any {
+		return
+	}
+	return error('logit_bias must be an object')
+}
+
+// parse_logit_bias_value validates a single logit_bias entry as finite and clamps
+// it to [-100, 100], matching resolve_text_logit_bias.
+pub fn parse_logit_bias_value(v json2.Any) ?f32 {
+	bv := parse_finite_f32_any(v) or { return none }
+	if bv > f32(100.0) {
+		return f32(100.0)
+	}
+	if bv < f32(-100.0) {
+		return f32(-100.0)
+	}
+	return bv
+}
+
 pub fn parse_logit_bias(req_map map[string]json2.Any) map[int]f32 {
 	mut out := map[int]f32{}
 	if lb := req_map['logit_bias'] {
-		lb_map := lb.as_map()
-		for k, v in lb_map {
-			ks := k.trim_space()
-			if ks.len == 0 {
-				continue
-			}
-			tid := ks.int()
-			if tid > 0 || ks == '0' {
-				out[tid] = v.f32()
+		if lb is map[string]json2.Any {
+			for k, v in lb {
+				ks := k.trim_space()
+				if ks.len == 0 {
+					continue
+				}
+				mut all_digits := true
+				for ch in ks.bytes() {
+					if ch < `0` || ch > `9` {
+						all_digits = false
+						break
+					}
+				}
+				if all_digits {
+					tid := parse_strict_int_any(json2.Any(ks)) or { continue }
+					if bv := parse_logit_bias_value(v) {
+						out[tid] = bv
+					}
+				}
 			}
 		}
 	}
@@ -611,34 +669,48 @@ pub fn parse_logit_bias(req_map map[string]json2.Any) map[int]f32 {
 	return out
 }
 
-pub fn parse_logprobs_opts(req_map map[string]json2.Any) (bool, int) {
+pub fn parse_logprobs_opts(req_map map[string]json2.Any) !(bool, int) {
 	mut want := false
 	mut top_n := 0
 	if lp := req_map['logprobs'] {
 		match lp {
+			json2.Null {}
 			bool {
 				want = lp
 			}
-			int {
-				if lp > 0 {
+			int, i64, f64, f32 {
+				n := parse_strict_int_any(lp) or {
+					return error('logprobs must be a boolean or non-negative integer')
+				}
+				if n < 0 {
+					return error('logprobs must be >= 0')
+				}
+				if n > 0 {
 					want = true
-					top_n = lp
+					top_n = n
 				}
 			}
-			f64 {
-				if lp > 0 {
-					want = true
-					top_n = int(lp)
-				}
+			else {
+				return error('logprobs must be a boolean or non-negative integer')
 			}
-			else {}
 		}
 	}
 	if tlp := req_map['top_logprobs'] {
-		n := tlp.int()
-		if n > 0 {
-			want = true
-			top_n = n
+		match tlp {
+			json2.Null {}
+			int, i64, f64, f32 {
+				n := parse_strict_int_any(tlp) or { return error('top_logprobs must be an integer') }
+				if n < 0 {
+					return error('top_logprobs must be >= 0')
+				}
+				if n > 0 {
+					want = true
+					top_n = n
+				}
+			}
+			else {
+				return error('top_logprobs must be an integer')
+			}
 		}
 	}
 	if top_n > 20 {

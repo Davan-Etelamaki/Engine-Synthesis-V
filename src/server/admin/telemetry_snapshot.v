@@ -220,6 +220,30 @@ pub fn read_process_rss_plus_swap_bytes() u64 {
 	return if total_kib > (~u64(0)) / 1024 { ~u64(0) } else { total_kib * 1024 }
 }
 
+pub fn render_host_memory_prometheus(mem sys.HostMemoryBreakdown) string {
+	mut sb := strings.new_builder(512)
+	sb.write_string('# HELP es_gc_heap_bytes Current Boehm GC heap size in bytes (0 on non-Boehm)\n')
+	sb.write_string('# TYPE es_gc_heap_bytes gauge\n')
+	sb.write_string('es_gc_heap_bytes ${mem.gc_heap_bytes}\n')
+	sb.write_string('# HELP es_gc_free_bytes Current Boehm GC free bytes inside heap (0 on non-Boehm)\n')
+	sb.write_string('# TYPE es_gc_free_bytes gauge\n')
+	sb.write_string('es_gc_free_bytes ${mem.gc_free_bytes}\n')
+	sb.write_string('# HELP es_gc_unmapped_bytes Current Boehm GC unmapped bytes returned to OS (0 on non-Boehm)\n')
+	sb.write_string('# TYPE es_gc_unmapped_bytes gauge\n')
+	sb.write_string('es_gc_unmapped_bytes ${mem.gc_unmapped_bytes}\n')
+	sb.write_string('# HELP es_rss_anon_bytes Process anonymous resident memory bytes from /proc/self/status RssAnon\n')
+	sb.write_string('# TYPE es_rss_anon_bytes gauge\n')
+	sb.write_string('es_rss_anon_bytes ${mem.rss_anon_bytes}\n')
+	sb.write_string('# HELP es_rss_non_gc_anon_bytes Saturating non-GC anonymous RSS bytes: max(0, rss_anon_bytes - gc_heap_bytes)\n')
+	sb.write_string('# TYPE es_rss_non_gc_anon_bytes gauge\n')
+	sb.write_string('es_rss_non_gc_anon_bytes ${mem.rss_non_gc_anon_bytes}\n')
+	return sb.str()
+}
+
+pub fn host_memory_json(mem sys.HostMemoryBreakdown) string {
+	return '{"process_rss_bytes":${mem.rss_bytes},"rss_anon_bytes":${mem.rss_anon_bytes},"rss_non_gc_anon_bytes":${mem.rss_non_gc_anon_bytes},"gc_heap_bytes":${mem.gc_heap_bytes},"gc_free_bytes":${mem.gc_free_bytes},"gc_unmapped_bytes":${mem.gc_unmapped_bytes}}'
+}
+
 pub fn release_prefix_ring_entry(mut pt_ref scheduler.PageTable, mut sched_ref scheduler.Scheduler, cid int) {
 	if cid < 0 || sched_ref == unsafe { nil } {
 		return

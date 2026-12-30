@@ -249,9 +249,15 @@ __device__ __forceinline__ float ordered_u32_to_float(uint32_t o) {
     return __uint_as_float(o ^ mask);
 }
 
+__device__ __forceinline__ int sample_clz_u32(uint32_t x) {
+    uint32_t r = 0u;
+    asm("clz.b32 %0, %1;" : "=r"(r) : "r"(x));
+    return static_cast<int>(r);
+}
+
 __device__ __forceinline__ uint32_t calc_hist_shift(uint32_t diff) {
     if (diff < (uint32_t)SAMPLE_HIST_BINS) return 0u;
-    return (uint32_t)(24 - __clz(diff));
+    return 24u - static_cast<uint32_t>(sample_clz_u32(diff));
 }
 
 __device__ __forceinline__ float sample_block_min(float val, float* sh_warps, int num_warps) {

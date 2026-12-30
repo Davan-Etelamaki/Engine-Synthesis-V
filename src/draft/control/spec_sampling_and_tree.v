@@ -542,11 +542,11 @@ pub enum ArbDrafterKind {
 // 6-step shadow probes, 3% hysteresis, and a 24-step switch cooldown.
 pub struct HybridDrafterArbitrator {
 pub mut:
-	window_edge_pos    int = arb_default_window_edge_pos
-	decay              f64 = arb_ewma_decay
-	hysteresis         f64 = arb_hysteresis_margin
-	cooldown_steps     int = arb_cooldown_steps
-	probe_len          int = arb_shadow_probe_steps
+	window_edge_pos    int            = arb_default_window_edge_pos
+	decay              f64            = arb_ewma_decay
+	hysteresis         f64            = arb_hysteresis_margin
+	cooldown_steps     int            = arb_cooldown_steps
+	probe_len          int            = arb_shadow_probe_steps
 	active             ArbDrafterKind = .cheap
 	cheap_tps_ewma     f64
 	mtp_tps_ewma       f64
@@ -1045,4 +1045,329 @@ pub fn (mut d StepVerdictDedup) commit_once(v StepVerdict) (StepVerdict, bool) {
 	d.head = (d.head + 1) % d.cap
 	d.inserts++
 	return v, true
+}
+
+// ---- H263 (W10C1-16): trim_reasoning_for_advance ----
+
+// ReasoningDialect tracks which reasoning delimiter pair is currently open so
+// cross-dialect closing tags (e.g. [/THINK] inside <think>) never close early.
+pub enum ReasoningDialect {
+	none
+	xml_think
+	bracket_think
+}
+
+// ReasoningAdvanceInput describes the speculative verification step state for
+// trimming reasoning tokens prior to advancing structured-output grammar state.
+pub struct ReasoningAdvanceInput {
+pub:
+	all_token_ids             []u32
+	token_pieces              []string
+	delta_text                string
+	reasoning_end_token_index int = -1
+	in_reasoning              bool
+	dialect                   ReasoningDialect = .none
+	reasoning_ended           bool
+	should_fill_bitmask       bool
+	apply_bitmask             bool
+	is_diffusion_llm          bool
+}
+
+// ReasoningAdvanceResult reports trimmed tokens, updated reasoning flags, and
+// whether the bonus token must apply the structured-output bitmask.
+pub struct ReasoningAdvanceResult {
+pub:
+	trimmed_token_ids    []u32
+	dropped_count        int
+	reasoning_ended      bool
+	in_reasoning         bool
+	active_dialect       ReasoningDialect = .none
+	bonus_apply_bitmask  bool
+	end_token_index      int = -1
+	used_full_delta_fb   bool
+	has_partial_open_tag bool
+}
+
+fn find_earliest_open_marker(buf string) (int, int, ReasoningDialect) {
+	xml_idx := buf.index('<think>') or { -1 }
+	br_idx := buf.index('[THINK]') or { -1 }
+	if xml_idx >= 0 && (br_idx < 0 || xml_idx < br_idx) {
+		return xml_idx, 7, .xml_think
+	}
+	if br_idx >= 0 {
+		return br_idx, 7, .bracket_think
+	}
+	return -1, 0, .none
+}
+
+fn find_earliest_close_marker(buf string, dialect ReasoningDialect) (int, int) {
+	match dialect {
+		.xml_think {
+			idx := buf.index('</think>') or { return -1, 0 }
+			return idx, 8
+		}
+		.bracket_think {
+			idx := buf.index('[/THINK]') or { return -1, 0 }
+			return idx, 8
+		}
+		.none {
+			xml_idx := buf.index('</think>') or { -1 }
+			br_idx := buf.index('[/THINK]') or { -1 }
+			if xml_idx >= 0 && (br_idx < 0 || xml_idx < br_idx) {
+				return xml_idx, 8
+			}
+			if br_idx >= 0 {
+				return br_idx, 8
+			}
+			return -1, 0
+		}
+	}
+}
+
+fn close_markers_for_dialect(dialect ReasoningDialect) []string {
+	return match dialect {
+		.xml_think { ['</think>'] }
+		.bracket_think { ['[/THINK]'] }
+		.none { ['</think>', '[/THINK]'] }
+	}
+}
+
+fn has_partial_marker_prefix(buf string, markers []string) bool {
+	if buf.len == 0 {
+		return false
+	}
+	max_start := if buf.len > 7 { buf.len - 7 } else { 0 }
+	for start := max_start; start < buf.len; start++ {
+		tail := buf[start..]
+		for m in markers {
+			if tail.len < m.len && m.starts_with(tail) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// valid_utf8_prefix_len skips any incomplete trailing multi-byte UTF-8 sequence
+// so tail-window trimming never slices inside a multi-byte character.
+fn valid_utf8_prefix_len(s string) int {
+	n := s.len
+	if n == 0 {
+		return 0
+	}
+	mut i := n - 1
+	mut cont := 0
+	for i >= 0 && cont < 4 && (s[i] & 0xc0) == 0x80 {
+		cont++
+		i--
+	}
+	if i < 0 {
+		return n
+	}
+	b := s[i]
+	if b < 0x80 {
+		return n
+	}
+	expected := if (b & 0xe0) == 0xc0 {
+		2
+	} else if (b & 0xf0) == 0xe0 {
+		3
+	} else if (b & 0xf8) == 0xf0 {
+		4
+	} else {
+		return n
+	}
+	if cont + 1 < expected {
+		return i
+	}
+	return n
+}
+
+// trim_reasoning_for_advance implements the H263 / W10C1-16 contract:
+//   - Drops reasoning tokens through reasoning_end_token_index (inclusive),
+//     falling back to len(all_token_ids) - 1 when a multi-token close marker
+//     only triggers on delta_text.
+//   - Enforces matching reasoning delimiter dialects (<think>/</think> vs
+//     [THINK]/[/THINK]) and carries piece-scan end state into delta_text fallback.
+//   - Computes bonus_apply_bitmask = should_fill_bitmask || apply_bitmask so
+//     the bonus token stays constrained before reasoning_ended persists.
+//   - Always skips bonus bitmask when is_diffusion_llm is true.
+pub fn trim_reasoning_for_advance(inp ReasoningAdvanceInput) ReasoningAdvanceResult {
+	open_markers := ['<think>', '[THINK]']
+	bonus_apply := if inp.is_diffusion_llm {
+		false
+	} else {
+		inp.should_fill_bitmask || inp.apply_bitmask
+	}
+	if inp.all_token_ids.len == 0 && inp.token_pieces.len == 0 && inp.delta_text.len == 0 {
+		return ReasoningAdvanceResult{
+			trimmed_token_ids:   []u32{}
+			reasoning_ended:     inp.reasoning_ended
+			in_reasoning:        inp.in_reasoning
+			active_dialect:      inp.dialect
+			bonus_apply_bitmask: bonus_apply
+		}
+	}
+	if inp.reasoning_ended {
+		return ReasoningAdvanceResult{
+			trimmed_token_ids:   inp.all_token_ids.clone()
+			reasoning_ended:     true
+			in_reasoning:        false
+			active_dialect:      .none
+			bonus_apply_bitmask: bonus_apply
+		}
+	}
+	if inp.reasoning_end_token_index >= 0 {
+		if inp.all_token_ids.len == 0 {
+			return ReasoningAdvanceResult{
+				trimmed_token_ids:   []u32{}
+				reasoning_ended:     true
+				in_reasoning:        false
+				active_dialect:      .none
+				bonus_apply_bitmask: bonus_apply
+			}
+		}
+		end_idx := if inp.reasoning_end_token_index >= inp.all_token_ids.len {
+			inp.all_token_ids.len - 1
+		} else {
+			inp.reasoning_end_token_index
+		}
+		return ReasoningAdvanceResult{
+			trimmed_token_ids:   inp.all_token_ids[end_idx + 1..].clone()
+			dropped_count:       end_idx + 1
+			reasoning_ended:     true
+			in_reasoning:        false
+			active_dialect:      .none
+			bonus_apply_bitmask: bonus_apply
+			end_token_index:     end_idx
+		}
+	}
+	mut in_think := inp.in_reasoning
+	mut active_dialect := inp.dialect
+	mut rolling := ''
+	mut end_idx := -1
+	if inp.token_pieces.len > 0 {
+		limit := if inp.all_token_ids.len > 0 && inp.token_pieces.len > inp.all_token_ids.len {
+			inp.all_token_ids.len
+		} else {
+			inp.token_pieces.len
+		}
+		for i := 0; i < limit; i++ {
+			rolling += inp.token_pieces[i]
+			for {
+				if in_think {
+					c_idx, c_len := find_earliest_close_marker(rolling, active_dialect)
+					if c_idx >= 0 {
+						in_think = false
+						active_dialect = .none
+						end_idx = i
+						rolling = rolling[c_idx + c_len..]
+						break
+					}
+					// Keep only enough UTF-8-aligned tail bytes to match a split close marker.
+					if rolling.len > 7 {
+						cut := valid_utf8_prefix_len(rolling[..rolling.len - 7])
+						rolling = rolling[cut..]
+					}
+					break
+				}
+				o_idx, o_len, o_dial := find_earliest_open_marker(rolling)
+				if o_idx >= 0 {
+					in_think = true
+					active_dialect = o_dial
+					rolling = rolling[o_idx + o_len..]
+					continue
+				}
+				if rolling.len > 6 {
+					cut := valid_utf8_prefix_len(rolling[..rolling.len - 6])
+					rolling = rolling[cut..]
+				}
+				break
+			}
+			if end_idx >= 0 {
+				break
+			}
+		}
+	}
+	if end_idx >= 0 {
+		drop_n := if inp.all_token_ids.len == 0 {
+			0
+		} else if end_idx >= inp.all_token_ids.len {
+			inp.all_token_ids.len
+		} else {
+			end_idx + 1
+		}
+		trimmed := if drop_n >= inp.all_token_ids.len {
+			[]u32{}
+		} else {
+			inp.all_token_ids[drop_n..].clone()
+		}
+		return ReasoningAdvanceResult{
+			trimmed_token_ids:   trimmed
+			dropped_count:       drop_n
+			reasoning_ended:     true
+			in_reasoning:        false
+			active_dialect:      .none
+			bonus_apply_bitmask: bonus_apply
+			end_token_index:     if inp.all_token_ids.len > 0 { drop_n - 1 } else { end_idx }
+		}
+	}
+	// Multi-token fallback: initialize from end state of token_pieces scan, not stale input.
+	mut used_fb := false
+	mut scan_in_think := in_think
+	mut scan_dialect := active_dialect
+	if inp.delta_text.len > 0 {
+		mut cursor := inp.delta_text
+		for {
+			if scan_in_think {
+				c_idx, _ := find_earliest_close_marker(cursor, scan_dialect)
+				if c_idx >= 0 {
+					used_fb = true
+					scan_in_think = false
+					scan_dialect = .none
+					break
+				}
+				break
+			}
+			o_idx, o_len, o_dial := find_earliest_open_marker(cursor)
+			if o_idx >= 0 {
+				scan_in_think = true
+				scan_dialect = o_dial
+				cursor = cursor[o_idx + o_len..]
+				continue
+			}
+			break
+		}
+		if used_fb {
+			fb_idx := if inp.all_token_ids.len > 0 { inp.all_token_ids.len - 1 } else { -1 }
+			return ReasoningAdvanceResult{
+				trimmed_token_ids:   []u32{}
+				dropped_count:       inp.all_token_ids.len
+				reasoning_ended:     true
+				in_reasoning:        false
+				active_dialect:      .none
+				bonus_apply_bitmask: bonus_apply
+				end_token_index:     fb_idx
+				used_full_delta_fb:  true
+			}
+		}
+		in_think = scan_in_think
+		active_dialect = scan_dialect
+	}
+	tail_src := if inp.token_pieces.len > 0 { rolling } else { inp.delta_text }
+	partial := if in_think {
+		has_partial_marker_prefix(tail_src, close_markers_for_dialect(active_dialect))
+	} else {
+		has_partial_marker_prefix(tail_src, open_markers)
+	}
+	return ReasoningAdvanceResult{
+		trimmed_token_ids:    inp.all_token_ids.clone()
+		dropped_count:        0
+		reasoning_ended:      false
+		in_reasoning:         in_think
+		active_dialect:       active_dialect
+		bonus_apply_bitmask:  bonus_apply
+		end_token_index:      -1
+		has_partial_open_tag: partial
+	}
 }

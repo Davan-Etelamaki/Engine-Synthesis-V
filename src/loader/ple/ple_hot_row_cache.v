@@ -226,21 +226,16 @@ pub fn prefetch_mmap_pages_dedup(base voidptr, map_len u64, offsets []u64, item_
 		end_unclamped := if item_bytes > map_len - off { map_len } else { off + item_bytes }
 		p_start := off & ple_page_mask
 		mut p_end := end_unclamped
-		if (p_end & u64(4095)) != 0 {
-			if p_end > (~u64(0)) - u64(4095) {
-				p_end = map_len
-			} else {
-				p_end = (p_end + u64(4095)) & ple_page_mask
-			}
+		rem := p_end & u64(4095)
+		if rem != 0 {
+			pad := ple_page_size - rem
+			avail := map_len - p_end
+			p_end += if avail < pad { avail } else { pad }
 		}
-		if p_end > map_len {
-			p_end = map_len
-		}
-		if p_end > p_start {
-			spans << PageSpan{
-				start: p_start
-				end:   p_end
-			}
+		// Invariant: item_bytes > 0 && off < map_len => p_end >= off + 1 > p_start.
+		spans << PageSpan{
+			start: p_start
+			end:   p_end
 		}
 	}
 	if spans.len == 0 {
@@ -271,14 +266,16 @@ pub fn prefetch_mmap_pages_dedup(base voidptr, map_len u64, offsets []u64, item_
 			}
 		} else {
 			span_len := cur_end - cur_start
-			_ = sys.madvise(unsafe { voidptr(u64(base) + cur_start) }, span_len, sys.madv_willneed)
+			_ = ple_checked_madvise(unsafe { voidptr(u64(base) + cur_start) }, span_len,
+				sys.madv_willneed, 'prefetch_mmap_pages_dedup')
 			unique_pages += int((span_len + u64(4095)) / ple_page_size)
 			cur_start = spans[i].start
 			cur_end = spans[i].end
 		}
 	}
 	tail_len := cur_end - cur_start
-	_ = sys.madvise(unsafe { voidptr(u64(base) + cur_start) }, tail_len, sys.madv_willneed)
+	_ = ple_checked_madvise(unsafe { voidptr(u64(base) + cur_start) }, tail_len,
+		sys.madv_willneed, 'prefetch_mmap_pages_dedup_tail')
 	unique_pages += int((tail_len + u64(4095)) / ple_page_size)
 	return unique_pages
 }

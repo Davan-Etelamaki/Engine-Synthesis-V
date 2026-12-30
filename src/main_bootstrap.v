@@ -762,6 +762,8 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 	cjk_enabled := cog_policy.parse_cjk_head_block_flag(cjk_raw, false)
 	cog_policy.set_cjk_head_block_enabled(cjk_enabled)
 	cuda.configure_host_ram_guard(snap.host_ram_reserve_mb, snap.host_ram_limit_mb)
+	glibc_ok := sys.configure_host_glibc_allocator()
+	println('[engine-synthesis] allocator_init: glibc_mallopt_ok=${glibc_ok}')
 	hw := cuda.probe_hardware_resources(snap.disk_tier_path)
 	guard_denials, guard_inflight, guard_reserve := cuda.host_ram_guard_stats()
 	println('[engine-synthesis] hardware_resources: host_ram_avail_mib=${hw.host_ram_available_bytes / (1024 * 1024)} effective_avail_mib=${hw.effective_available_bytes / (1024 * 1024)} allocatable_mib=${hw.allocatable_bytes / (1024 * 1024)} reserve_mib=${guard_reserve / (1024 * 1024)} cgroup_active=${hw.cgroup_active} cgroup_limit_mib=${hw.cgroup_limit_bytes / (1024 * 1024)} gpu_vram_free_mib=${hw.gpu_vram_free_bytes / (1024 * 1024)} bottleneck=${hw.bottleneck} guard_denials=${guard_denials} guard_inflight=${guard_inflight}')
@@ -1037,8 +1039,9 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 	opts.set_cjk_head_block_prompt_fn = dflash.set_cjk_head_block_prompt
 	opts.load_eg2_fn = fn (model_dir string, pooling_mode string) !contracts.EmbeddingEnginePort {
 		eng := embed.load_embedding_gemma2(model_dir)!
-		rss_after := sys.trigger_host_gc_unmap()
-		eprintln('[embedding_gemma2] load complete tensors=${eng.loaded_tensor_count} gpu_ready=${eng.gpu_ready} cpu_weights_released=${eng.cpu_weights_released} rss_bytes=${rss_after}')
+		mem_after, trimmed := sys.trigger_host_gc_and_malloc_trim()
+		mib := 1024.0 * 1024.0
+		eprintln('[embedding_gemma2] load complete tensors=${eng.loaded_tensor_count} gpu_ready=${eng.gpu_ready} cpu_weights_released=${eng.cpu_weights_released} rss_bytes=${mem_after.rss_bytes} gc_heap_after_mb=${f64(mem_after.gc_heap_bytes) / mib:.1f} rss_anon_after_mb=${f64(mem_after.rss_anon_bytes) / mib:.1f} trimmed=${trimmed}')
 		eng_ptr := &embed.EmbeddingGemma2Engine{
 			...eng
 			pooling_mode: if pooling_mode == 'last' { 'last' } else { 'mean' }

@@ -469,6 +469,8 @@ pub mut:
 	last_rss_watchdog_ms   u64
 	last_rss_post_gc_bytes u64
 	last_rss_gc_ms         u64
+	last_rss_soft_trim_ms  u64
+	last_rss_soft_gc_heap  u64
 	rss_watchdog_inflight  u64
 	rss_watchdog_stopping  u64
 	rss_wake_ch            chan bool = chan bool{cap: 1}

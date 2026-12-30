@@ -56,17 +56,23 @@ fn parse_completions_suffix(req_map map[string]json2.Any) !string {
 }
 
 pub fn parse_completions_zero_max_tokens(req_map map[string]json2.Any) !bool {
-	mt := req_map['max_tokens'] or {
-		req_map['max_new_tokens'] or { return false }
+	mut found := false
+	mut is_zero := false
+	for mk in ['max_tokens', 'max_new_tokens'] {
+		mt := req_map[mk] or { continue }
+		if mt is json2.Null {
+			continue
+		}
+		v := infra.parse_strict_int_any(mt) or { return error('max_tokens must be an integer') }
+		if v < 0 {
+			return error('max_tokens must be >= 0')
+		}
+		if !found {
+			is_zero = v == 0
+			found = true
+		}
 	}
-	if mt is json2.Null {
-		return false
-	}
-	v := infra.parse_strict_int_any(mt) or { return error('max_tokens must be an integer') }
-	if v < 0 {
-		return error('max_tokens must be >= 0')
-	}
-	return v == 0
+	return is_zero
 }
 
 pub fn handle_completions(mut ctx OpenAiProtocolState, req http.Request) http.Response {
@@ -107,8 +113,13 @@ pub fn handle_completions(mut ctx OpenAiProtocolState, req http.Request) http.Re
 	} else {
 		false
 	}
+	infra.validate_logit_bias_field(req_map) or {
+		return wire.err_resp(.bad_request, err.msg(), 'invalid_logit_bias')
+	}
 	logit_bias := ctx.parse_logit_bias_with_text(req_map)
-	want_logprobs, top_logprobs := infra.parse_logprobs_opts(req_map)
+	want_logprobs, top_logprobs := infra.parse_logprobs_opts(req_map) or {
+		return wire.err_resp(.bad_request, err.msg(), 'invalid_logprobs')
+	}
 	if logit_bias.len > 0 {
 		stop_ids_check := ctx.cached_stop_ids(false)
 		for sid in stop_ids_check {
@@ -161,7 +172,9 @@ pub fn handle_completions(mut ctx OpenAiProtocolState, req http.Request) http.Re
 	comp_prompt_toks := if prompts.len > 0 { ctx.encode_prompt(prompts[0]).len } else { 0 }
 	ctx.apply_request_guest_and_sys_policy(mut comp_extras, req, comp_prompt_toks, 0, false)
 	params := infra.parse_sampler_params(req_map)
-	tools_json, response_format_json := infra.extract_template_json(req_map)
+	tools_json, response_format_json := infra.extract_template_json_validated(req_map) or {
+		return wire.err_resp(.bad_request, err.msg(), 'invalid_structured_outputs')
+	}
 	if ctx.resolve_loop_decision_fn == unsafe { nil } {
 		return wire.err_resp(.service_unavailable, 'resolve_loop_decision_fn callback is not wired', 'callback_unwired')
 	}
@@ -455,8 +468,15 @@ pub fn stream_chat_completions_map(mut ctx OpenAiProtocolState, raw_map map[stri
 	} else {
 		false
 	}
+	infra.validate_logit_bias_field(req_map) or {
+		infra.write_http_response_logged(mut conn, wire.err_resp(.bad_request, err.msg(), 'invalid_logit_bias'), false, '/v1/chat/completions')
+		return
+	}
 	logit_bias := ctx.parse_logit_bias_with_text(req_map)
-	want_logprobs, top_logprobs := infra.parse_logprobs_opts(req_map)
+	want_logprobs, top_logprobs := infra.parse_logprobs_opts(req_map) or {
+		infra.write_http_response_logged(mut conn, wire.err_resp(.bad_request, err.msg(), 'invalid_logprobs'), false, '/v1/chat/completions')
+		return
+	}
 	if logit_bias.len > 0 {
 		stop_ids_check := ctx.cached_stop_ids(false)
 		for sid in stop_ids_check {
@@ -568,7 +588,10 @@ pub fn stream_chat_completions_map(mut ctx OpenAiProtocolState, raw_map map[stri
 		return
 	}
 	params := infra.parse_sampler_params(req_map)
-	mut tools_json, response_format_json := infra.extract_template_json(req_map)
+	mut tools_json, response_format_json := infra.extract_template_json_validated(req_map) or {
+		infra.write_http_response_logged(mut conn, wire.err_resp(.bad_request, err.msg(), 'invalid_structured_outputs'), false, '/v1/chat/completions')
+		return
+	}
 	if tools.len == 0 {
 		tools_json = ''
 	} else {
@@ -688,7 +711,7 @@ pub fn stream_chat_completions_map(mut ctx OpenAiProtocolState, raw_map map[stri
 			return true
 		}
 		mut tc_st := &ChatStreamToolState{}
-		mut tc_tag_strip := &ToolCallTagStripper{}
+		mut tc_tag_strip := &shared.ToolCallTagStripper{}
 		mut stream_content := &infra.StreamFallbackCapture{}
 		mut srv_buf := &infra.StreamServerToolBuf{}
 		srv_tools_on := cfg.server_tools_enabled
@@ -906,127 +929,6 @@ fn emit_chat_content_sse(req_id_state &infra.RequestIdStateBox, mut emit infra.S
 	return true
 }
 
-const tool_call_open_tag = '<tool_call>'
-const tool_call_close_tag = '</tool_call>'
-
-struct ToolCallTagStripper {
-mut:
-	pending      string
-	pending_lps  []infra.TokenLogprob
-	pending_lens []int
-}
-
-fn eq_ascii_ci(s string, pos int, tag string, n int) bool {
-	if n <= 0 || pos + n > s.len || n > tag.len {
-		return false
-	}
-	for i := 0; i < n; i++ {
-		mut c := s[pos + i]
-		if c >= `A` && c <= `Z` {
-			c += 32
-		}
-		if c != tag[i] {
-			return false
-		}
-	}
-	return true
-}
-
-fn (mut s ToolCallTagStripper) feed_with_lps(chunk string, new_lps []infra.TokenLogprob, new_lens []int) (string, []infra.TokenLogprob) {
-	if chunk.len == 0 {
-		return '', []infra.TokenLogprob{}
-	}
-	combined := if s.pending.len > 0 { s.pending + chunk } else { chunk }
-	has_lps := s.pending_lps.len > 0 || new_lps.len > 0
-	mut all_lps := s.pending_lps.clone()
-	mut all_lens := s.pending_lens.clone()
-	if has_lps {
-		all_lps << new_lps
-		all_lens << new_lens
-	}
-	s.pending = ''
-	s.pending_lps.clear()
-	s.pending_lens.clear()
-	mut kept := if has_lps { []bool{len: combined.len} } else { []bool{} }
-	mut out := strings.new_builder(combined.len)
-	mut pend_start := combined.len
-	mut i := 0
-	for i < combined.len {
-		if combined[i] == `<` {
-			if eq_ascii_ci(combined, i, tool_call_open_tag, tool_call_open_tag.len) {
-				i += tool_call_open_tag.len
-				continue
-			}
-			if eq_ascii_ci(combined, i, tool_call_close_tag, tool_call_close_tag.len) {
-				i += tool_call_close_tag.len
-				continue
-			}
-			rem_len := combined.len - i
-			if (rem_len < tool_call_open_tag.len && eq_ascii_ci(combined, i, tool_call_open_tag, rem_len))
-				|| (rem_len < tool_call_close_tag.len && eq_ascii_ci(combined, i, tool_call_close_tag, rem_len)) {
-				s.pending = combined[i..]
-				pend_start = i
-				break
-			}
-		}
-		if has_lps {
-			kept[i] = true
-		}
-		out.write_u8(combined[i])
-		i++
-	}
-	emit_txt := out.str()
-	if !has_lps {
-		return emit_txt, []infra.TokenLogprob{}
-	}
-	mut total_len := 0
-	for tl in all_lens {
-		total_len += tl
-	}
-	if total_len != combined.len {
-		if pend_start < combined.len {
-			s.pending_lps = all_lps
-			s.pending_lens = all_lens
-			return emit_txt, []infra.TokenLogprob{}
-		}
-		return emit_txt, if emit_txt.len > 0 { all_lps } else { []infra.TokenLogprob{} }
-	}
-	mut emit_lps := []infra.TokenLogprob{cap: all_lps.len}
-	mut pos := 0
-	for idx, lp in all_lps {
-		tl := all_lens[idx]
-		end_pos := pos + tl
-		if pend_start < combined.len && end_pos > pend_start {
-			keep_len := end_pos - (if pos > pend_start { pos } else { pend_start })
-			s.pending_lps << lp
-			s.pending_lens << keep_len
-			pos = end_pos
-			continue
-		}
-		mut keep_tok := tl == 0
-		for b := pos; b < end_pos && b < pend_start; b++ {
-			if kept[b] {
-				keep_tok = true
-				break
-			}
-		}
-		if keep_tok {
-			emit_lps << lp
-		}
-		pos = end_pos
-	}
-	return emit_txt, emit_lps
-}
-
-fn (mut s ToolCallTagStripper) flush_with_lps() (string, []infra.TokenLogprob) {
-	rem := s.pending
-	lps := s.pending_lps.clone()
-	s.pending = ''
-	s.pending_lps.clear()
-	s.pending_lens.clear()
-	return rem, lps
-}
-
 pub struct ChatStreamToolState {
 pub mut:
 	live            bool
@@ -1205,8 +1107,15 @@ pub fn stream_completions_map(mut ctx OpenAiProtocolState, raw_map map[string]js
 	} else {
 		false
 	}
+	infra.validate_logit_bias_field(req_map) or {
+		infra.write_http_response_logged(mut conn, wire.err_resp(.bad_request, err.msg(), 'invalid_logit_bias'), false, '/v1/completions')
+		return
+	}
 	logit_bias := ctx.parse_logit_bias_with_text(req_map)
-	want_logprobs, top_logprobs := infra.parse_logprobs_opts(req_map)
+	want_logprobs, top_logprobs := infra.parse_logprobs_opts(req_map) or {
+		infra.write_http_response_logged(mut conn, wire.err_resp(.bad_request, err.msg(), 'invalid_logprobs'), false, '/v1/completions')
+		return
+	}
 	if logit_bias.len > 0 {
 		stop_ids_check := ctx.cached_stop_ids(false)
 		for sid in stop_ids_check {
@@ -1250,7 +1159,10 @@ pub fn stream_completions_map(mut ctx OpenAiProtocolState, raw_map map[string]js
 		}
 	}
 	params := infra.parse_sampler_params(req_map)
-	tools_json, response_format_json := infra.extract_template_json(req_map)
+	tools_json, response_format_json := infra.extract_template_json_validated(req_map) or {
+		infra.write_http_response_logged(mut conn, wire.err_resp(.bad_request, err.msg(), 'invalid_structured_outputs'), false, '/v1/completions')
+		return
+	}
 	if ctx.resolve_loop_decision_fn == unsafe { nil } {
 		infra.write_http_response_logged(mut conn, wire.err_resp(.service_unavailable, 'resolve_loop_decision_fn callback is not wired', 'callback_unwired'), false, '/v1/completions')
 		return

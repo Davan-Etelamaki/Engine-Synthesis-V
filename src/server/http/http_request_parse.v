@@ -218,26 +218,30 @@ fn parse_logit_bias_with_text_for_vocab(vocab_strs []string, req_map map[string]
 		return out
 	}
 	if lb := req_map['logit_bias'] {
-		mut text_bias := map[string]f32{}
-		for k, v in lb.as_map() {
-			ks := k.trim_space()
-			if ks.len == 0 {
-				continue
-			}
-			mut all_digits := true
-			for ch in ks.bytes() {
-				if ch < `0` || ch > `9` {
-					all_digits = false
-					break
+		if lb is map[string]json2.Any {
+			mut text_bias := map[string]f32{}
+			for k, v in lb {
+				ks := k.trim_space()
+				if ks.len == 0 {
+					continue
+				}
+				mut all_digits := true
+				for ch in ks.bytes() {
+					if ch < `0` || ch > `9` {
+						all_digits = false
+						break
+					}
+				}
+				if !all_digits {
+					if bv := infra.parse_logit_bias_value(v) {
+						text_bias[ks] = bv
+					}
 				}
 			}
-			if !all_digits {
-				text_bias[ks] = v.f32()
-			}
-		}
-		if text_bias.len > 0 {
-			for rb in scheduler.resolve_text_logit_bias(text_bias, vocab_strs, f32(100.0)) {
-				out[rb.token_id] = rb.bias
+			if text_bias.len > 0 {
+				for rb in scheduler.resolve_text_logit_bias(text_bias, vocab_strs, f32(100.0)) {
+					out[rb.token_id] = rb.bias
+				}
 			}
 		}
 	}
@@ -312,6 +316,7 @@ pub fn parse_decode_mode_opt(req_map map[string]json2.Any) !string {
 }
 
 pub fn parse_request_budget_extras_with_draft_confidence(req_map map[string]json2.Any, logit_bias map[int]f32, want_logprobs bool, top_logprobs int, draft_confidence string) !infra.RequestForwardExtras {
+	infra.validate_logit_bias_field(req_map)!
 	decode_mode := parse_decode_mode_opt(req_map)!
 	mut min_toks := 0
 	if mv := req_map['min_tokens'] {

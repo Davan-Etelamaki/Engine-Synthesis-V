@@ -218,11 +218,11 @@ pub:
 	page_size int = 256
 pub mut:
 	kv_codec              codecs.KvCodec = .nvfp4
-	vmm_num_kv_layers     int     = 12
-	vmm_num_kv_heads      int     = 4
-	vmm_head_dim          int     = 256
-	dual_stream_dma       bool    = true
-	kva_split_layer       int     = -1
+	vmm_num_kv_layers     int            = 12
+	vmm_num_kv_heads      int            = 4
+	vmm_head_dim          int            = 256
+	dual_stream_dma       bool           = true
+	kva_split_layer       int            = -1
 	prefill_head_alias    bool
 	duo_attn              DuoAttnConfig
 	snap_kv               SnapKvConfig
@@ -853,7 +853,6 @@ pub fn (mut pt PageTable) clear_ram_and_host_kv() int {
 	pt.pending_ram_demotions = []u64{}
 	pt.host_kv_owners = map[u64]HostKvOwnerLoc{}
 	pt.host_kv_pool.free_all()
-	pt.host_kv_pool.hot_tracker = alloc.new_hot_slot_tracker(pt.host_kv_pool.resident_budget_pages)
 	pt.host_kv_pool.alloc_slabs_count = 0
 	return ram_cnt
 }
@@ -913,6 +912,15 @@ pub fn (pt &PageTable) layer_kv_precision_for(layer_idx int) codecs.KvCodec {
 	return pt.mixed_prec_policy.default_codec
 }
 
+fn finite_page_bytes(per_page f64) u64 {
+	// IEEE-754: NaN >= 1.0 is false, so checking >= 1.0 && !is_inf handles NaN/Inf/<=0.
+	return if per_page >= 1.0 && !math.is_inf(per_page, 0) {
+		u64(per_page)
+	} else {
+		u64(0)
+	}
+}
+
 // mixed_precision_page_bytes computes the physical byte size of one logical
 // PageTable page summed across all layers under layer_kv_precision_for.
 pub fn (pt &PageTable) mixed_precision_page_bytes() u64 {
@@ -932,11 +940,7 @@ pub fn (pt &PageTable) mixed_precision_page_bytes() u64 {
 		total_bpt += codecs.kv_codec_bytes_per_token(codec, 1, heads, dim)
 	}
 	per_page := math.ceil(total_bpt * f64(ps))
-	return if per_page > 0.0 && !math.is_nan(per_page) && !math.is_inf(per_page, 0) {
-		u64(per_page)
-	} else {
-		u64(0)
-	}
+	return finite_page_bytes(per_page)
 }
 
 pub fn (pt &PageTable) aligned_evict_pages(raw_pages int) int {

@@ -1,8 +1,11 @@
 // Scope: Deterministic T>0 Philox Gumbel-Max, top-p pre-filter, point-mass rejection,
-// OLS economics gate, dual-drafter arbitration, greedy tree + MoE pruning, suffix table, and dedup.
+// OLS economics gate, dual-drafter arbitration, greedy tree + MoE pruning, suffix table, dedup,
+// and H263 trim_reasoning_for_advance contract + controller wiring.
 // Targets: philox4x32_10, exact_log1p_f32, gumbel_max_sample_f32, top_p_lower_bound_filter_f32,
-// SpecEconGate, HybridDrafterArbitrator, SpecTreeBuilder, SuffixDraftTable, prune_moe_tree_leaves, StepVerdictDedup.
-// Invariants: bit-exact RNG/log1p, lossless sampling, exact OLS/state transitions, valid pruned trees, exactly-once verdicts.
+// SpecEconGate, HybridDrafterArbitrator, SpecTreeBuilder, SuffixDraftTable, prune_moe_tree_leaves,
+// StepVerdictDedup, trim_reasoning_for_advance.
+// Invariants: bit-exact RNG/log1p, lossless sampling, exact OLS/state transitions, valid pruned trees,
+// exactly-once verdicts, dialect-matched reasoning trimming, and diffusion bonus-bitmask bypass.
 module control
 
 import draft.replay
@@ -235,12 +238,12 @@ fn test_spec_tree_builder_suffix_table_moe_prune_and_dedup() {
 	// 2. Lossless MoE leaf pruning keeps unique experts <= 2.0x best chain and preserves best chain.
 	// Build a small 6-node tree: root(0), chain 0->1->2 (experts {0,1}), off-chain leaves 3,4,5 (experts {2,3},{4,5},{6,7}).
 	moe_nodes := [
-		SpecTreeNode{parent: -1, depth: 0, rank: 0, survival: 1.0},
-		SpecTreeNode{parent: 0, depth: 1, rank: 0, survival: 0.8},
-		SpecTreeNode{parent: 1, depth: 2, rank: 0, survival: 0.64},
-		SpecTreeNode{parent: 0, depth: 1, rank: 1, survival: 0.15},
-		SpecTreeNode{parent: 0, depth: 1, rank: 2, survival: 0.05},
-		SpecTreeNode{parent: 1, depth: 2, rank: 1, survival: 0.10},
+		SpecTreeNode{ parent: -1, depth: 0, rank: 0, survival: 1.0 },
+		SpecTreeNode{ parent: 0, depth: 1, rank: 0, survival: 0.8 },
+		SpecTreeNode{ parent: 1, depth: 2, rank: 0, survival: 0.64 },
+		SpecTreeNode{ parent: 0, depth: 1, rank: 1, survival: 0.15 },
+		SpecTreeNode{ parent: 0, depth: 1, rank: 2, survival: 0.05 },
+		SpecTreeNode{ parent: 1, depth: 2, rank: 1, survival: 0.10 },
 	]
 	node_experts := [
 		[0],
@@ -276,11 +279,11 @@ fn test_spec_tree_builder_suffix_table_moe_prune_and_dedup() {
 
 	// 4. Exactly-once step_id StepVerdictDedup cache with bounded eviction.
 	mut dedup := new_step_verdict_dedup(3)
-	v1 := StepVerdict{step_id: 101, accepted_count: 3, bonus_token: 42, drafter_tag: rng_stream_mtp}
+	v1 := StepVerdict{ step_id: 101, accepted_count: 3, bonus_token: 42, drafter_tag: rng_stream_mtp }
 	got1, applied1 := dedup.commit_once(v1)
 	assert applied1 && got1.bonus_token == 42
 	// Duplicate step_id with different payload must NOT overwrite and must return applied=false.
-	v1_dup := StepVerdict{step_id: 101, accepted_count: 9, bonus_token: 99, drafter_tag: rng_stream_cheap}
+	v1_dup := StepVerdict{ step_id: 101, accepted_count: 9, bonus_token: 99, drafter_tag: rng_stream_cheap }
 	got2, applied2 := dedup.commit_once(v1_dup)
 	assert !applied2 && got2.bonus_token == 42 && got2.accepted_count == 3
 	if lk := dedup.lookup(101) {
@@ -289,10 +292,194 @@ fn test_spec_tree_builder_suffix_table_moe_prune_and_dedup() {
 		assert false, 'expected cached step_id 101'
 	}
 	// Evict step_id 101 after 3 newer commits.
-	_, _ = dedup.commit_once(StepVerdict{step_id: 102, accepted_count: 1, bonus_token: 1})
-	_, _ = dedup.commit_once(StepVerdict{step_id: 103, accepted_count: 1, bonus_token: 2})
-	_, _ = dedup.commit_once(StepVerdict{step_id: 104, accepted_count: 1, bonus_token: 3})
+	_, _ = dedup.commit_once(StepVerdict{ step_id: 102, accepted_count: 1, bonus_token: 1 })
+	_, _ = dedup.commit_once(StepVerdict{ step_id: 103, accepted_count: 1, bonus_token: 2 })
+	_, _ = dedup.commit_once(StepVerdict{ step_id: 104, accepted_count: 1, bonus_token: 3 })
 	assert dedup.lookup(101) == none
+}
+
+fn test_trim_reasoning_for_advance_h263_oracle_parity() {
+	// 1. Empty input stays empty and computes bonus_apply truthfully.
+	e0 := trim_reasoning_for_advance(ReasoningAdvanceInput{
+		should_fill_bitmask: false
+		apply_bitmask:       true
+	})
+	assert e0.trimmed_token_ids.len == 0
+	assert e0.dropped_count == 0
+	assert e0.end_token_index == -1
+	assert !e0.reasoning_ended && !e0.in_reasoning
+	assert e0.bonus_apply_bitmask
+
+	// 2. Explicit reasoning_end_token_index drops [0..idx] inclusive and clamps OOB.
+	exp := trim_reasoning_for_advance(ReasoningAdvanceInput{
+		all_token_ids:             [u32(10), 11, 12, 13, 14]
+		reasoning_end_token_index: 2
+		in_reasoning:              true
+		should_fill_bitmask:       true
+	})
+	assert exp.trimmed_token_ids == [u32(13), 14]
+	assert exp.dropped_count == 3
+	assert exp.end_token_index == 2
+	assert exp.reasoning_ended && !exp.in_reasoning
+	assert exp.bonus_apply_bitmask
+
+	exp_clamp := trim_reasoning_for_advance(ReasoningAdvanceInput{
+		all_token_ids:             [u32(1), 2]
+		reasoning_end_token_index: 99
+		is_diffusion_llm:          true
+		should_fill_bitmask:       true
+		apply_bitmask:             true
+	})
+	assert exp_clamp.trimmed_token_ids.len == 0
+	assert exp_clamp.dropped_count == 2
+	assert exp_clamp.end_token_index == 1
+	assert !exp_clamp.bonus_apply_bitmask // Diffusion LLM always skips bonus bitmask.
+
+	// 3. Split <think>...</think> and [THINK]...[/THINK] blocks across tokens.
+	split_xml := trim_reasoning_for_advance(ReasoningAdvanceInput{
+		all_token_ids:       [u32(1), 2, 3, 4, 5, 6]
+		token_pieces:        ['<th', 'ink>', 'plan', '</th', 'ink>', 'answer']
+		should_fill_bitmask: true
+	})
+	assert split_xml.reasoning_ended && !split_xml.in_reasoning
+	assert split_xml.end_token_index == 4
+	assert split_xml.dropped_count == 5
+	assert split_xml.trimmed_token_ids == [u32(6)]
+	assert !split_xml.used_full_delta_fb
+
+	split_br := trim_reasoning_for_advance(ReasoningAdvanceInput{
+		all_token_ids: [u32(7), 8, 9, 10]
+		token_pieces:  ['[THINK]', 'x', '[/THINK]', 'ok']
+		apply_bitmask: true
+	})
+	assert split_br.reasoning_ended && split_br.end_token_index == 2
+	assert split_br.trimmed_token_ids == [u32(10)]
+	assert split_br.bonus_apply_bitmask
+
+	// 4. Open <think> without close keeps tokens untouched with in_reasoning=true.
+	open_blk := trim_reasoning_for_advance(ReasoningAdvanceInput{
+		all_token_ids:       [u32(20), 21, 22]
+		token_pieces:        ['<think>', 'still', ' thinking']
+		should_fill_bitmask: true
+	})
+	assert !open_blk.reasoning_ended && open_blk.in_reasoning
+	assert open_blk.dropped_count == 0
+	assert open_blk.trimmed_token_ids == [u32(20), 21, 22]
+	assert open_blk.bonus_apply_bitmask
+
+	// 5. Multi-token marker only visible on full delta falls back to len(all_token_ids) - 1.
+	fb := trim_reasoning_for_advance(ReasoningAdvanceInput{
+		all_token_ids:       [u32(30), 31, 32]
+		delta_text:          '<think>done</think>'
+		should_fill_bitmask: true
+	})
+	assert fb.reasoning_ended && fb.used_full_delta_fb
+	assert fb.end_token_index == 2
+	assert fb.dropped_count == 3
+	assert fb.trimmed_token_ids.len == 0
+
+	// 6. Malformed/partial tags and stray closer outside reasoning.
+	part_open := trim_reasoning_for_advance(ReasoningAdvanceInput{
+		all_token_ids: [u32(40)]
+		token_pieces:  ['<thi']
+	})
+	assert !part_open.in_reasoning && !part_open.reasoning_ended && part_open.has_partial_open_tag
+	part_close := trim_reasoning_for_advance(ReasoningAdvanceInput{
+		all_token_ids: [u32(41), 42]
+		token_pieces:  ['abc', '</thi']
+		in_reasoning:  true
+	})
+	assert part_close.in_reasoning && !part_close.reasoning_ended && part_close.has_partial_open_tag
+	assert part_close.dropped_count == 0
+	stray_close := trim_reasoning_for_advance(ReasoningAdvanceInput{
+		all_token_ids: [u32(43), 44]
+		token_pieces:  ['hello', '</think>']
+		in_reasoning:  false
+	})
+	assert !stray_close.reasoning_ended && stray_close.dropped_count == 0
+	assert stray_close.trimmed_token_ids == [u32(43), 44]
+
+	// 7. Nested <think> inside reasoning closes cleanly on </think>.
+	nested := trim_reasoning_for_advance(ReasoningAdvanceInput{
+		all_token_ids: [u32(50), 51, 52, 53, 54]
+		token_pieces:  ['<think>', 'a', '<think>', 'b</think>', 'final']
+	})
+	assert nested.reasoning_ended && nested.end_token_index == 3
+	assert nested.trimmed_token_ids == [u32(54)]
+
+	// 7b. Cross-dialect mismatch: [/THINK] must NOT close <think>, and </think> must NOT close [THINK].
+	cross_xml := trim_reasoning_for_advance(ReasoningAdvanceInput{
+		all_token_ids: [u32(70), 71, 72, 73, 74]
+		token_pieces:  ['<think>', 'a', '[/THINK]', 'b</think>', 'out']
+	})
+	assert cross_xml.reasoning_ended && cross_xml.end_token_index == 3
+	assert cross_xml.trimmed_token_ids == [u32(74)]
+
+	cross_br := trim_reasoning_for_advance(ReasoningAdvanceInput{
+		all_token_ids: [u32(80), 81, 82, 83, 84]
+		token_pieces:  ['[THINK]', 'a', '</think>', 'b[/THINK]', 'out']
+	})
+	assert cross_br.reasoning_ended && cross_br.end_token_index == 3
+	assert cross_br.trimmed_token_ids == [u32(84)]
+
+	// 7c. Split-token open with delta_text close carries active_dialect end state into fallback.
+	split_open_fb := trim_reasoning_for_advance(ReasoningAdvanceInput{
+		all_token_ids: [u32(90), 91, 92]
+		token_pieces:  ['<th', 'ink>', 'wait']
+		delta_text:    '</think>'
+	})
+	assert split_open_fb.reasoning_ended && split_open_fb.used_full_delta_fb
+	assert split_open_fb.end_token_index == 2
+	assert split_open_fb.dropped_count == 3
+
+	split_open_wrong_dial := trim_reasoning_for_advance(ReasoningAdvanceInput{
+		all_token_ids: [u32(93), 94, 95]
+		token_pieces:  ['<th', 'ink>', 'wait']
+		delta_text:    '[/THINK]'
+	})
+	assert !split_open_wrong_dial.reasoning_ended
+	assert split_open_wrong_dial.in_reasoning
+	assert split_open_wrong_dial.active_dialect == .xml_think
+	assert split_open_wrong_dial.dropped_count == 0
+
+	// 8. UTF-8 multi-byte boundaries (CJK, split 4-byte emoji, lone invalid lead byte).
+	half_a := [u8(0xf0), 0x9f].bytestr()
+	half_b := [u8(0xa7), 0xa0].bytestr()
+	utf8_ok := trim_reasoning_for_advance(ReasoningAdvanceInput{
+		all_token_ids: [u32(60), 61, 62, 63, 64]
+		token_pieces:  ['<think>日本語', half_a, half_b, '</think>', '🧠ok']
+	})
+	assert utf8_ok.reasoning_ended && utf8_ok.end_token_index == 3
+	assert utf8_ok.trimmed_token_ids == [u32(64)]
+
+	lone_lead := [u8(0x3c), 0x74, 0xf0].bytestr() // '<t' + incomplete 4-byte lead
+	utf8_part := trim_reasoning_for_advance(ReasoningAdvanceInput{
+		all_token_ids: [u32(65)]
+		token_pieces:  [lone_lead]
+	})
+	assert !utf8_part.reasoning_ended && !utf8_part.has_partial_open_tag
+
+	// 9. End-to-end production caller wiring through SpeculationController.execute_pipeline_mode.
+	mut sc := new_spec_controller(4, false, false)
+	mut sam := replay.new_replay_sam(64)
+	out := sc.execute_pipeline_mode(DraftPipelineRequest{
+		mode:          .sampling_tree_plan
+		sampling_tree: SamplingTreePlanConfig{
+			logits:                [f32(1.0), 2.0, 0.5]
+			probs:                 [f32(0.2), 0.7, 0.1]
+			temperature:           0.0
+			draft_tok:             1
+			has_reasoning_advance: true
+			reasoning_advance:     ReasoningAdvanceInput{
+				all_token_ids:       [u32(100), 101, 102]
+				token_pieces:        ['<think>x', '</think>', 'yes']
+				should_fill_bitmask: true
+			}
+		}
+	}, mut sam) or { panic(err) }
+	assert out.executed
+	ra := out.sampling_tree.reasoning_advance or { panic('expected reasoning_advance outcome') }
+	assert ra.reasoning_ended && ra.dropped_count == 2 && ra.trimmed_token_ids == [u32(102)]
 }
 
 fn test_controller_sampling_tree_pipeline_wired() {
@@ -316,14 +503,14 @@ fn test_controller_sampling_tree_pipeline_wired() {
 			obs_drafter:      .cheap
 			obs_tok_per_ms:   1.5
 			trigger_shadow:   true
-			tree_builder:     SpecTreeBuilder{max_nodes: 5, max_depth: 3, branch_factor: 2}
+			tree_builder:     SpecTreeBuilder{ max_nodes: 5, max_depth: 3, branch_factor: 2 }
 			rank_probs:       [0.7, 0.2]
 			node_experts:     [[0], [0, 1], [1], [2, 3], [4, 5]]
 			max_expert_ratio: 2.0
 			suffix_ingest:    [u32(1), 2, 3, 4, 5]
 			suffix_context:   [u32(1), 2, 3]
 			suffix_max_len:   2
-			verdict:          StepVerdict{step_id: 55, accepted_count: 2, bonus_token: 9}
+			verdict:          StepVerdict{ step_id: 55, accepted_count: 2, bonus_token: 9 }
 			has_verdict:      true
 		}
 	}
@@ -364,7 +551,13 @@ fn test_filter_top_p_nucleus_f32_lossless_parity_with_full_sort() {
 			if pa < pb {
 				return 1
 			}
-			return if *a < *b { -1 } else if *a > *b { 1 } else { 0 }
+			return if *a < *b {
+				-1
+			} else if *a > *b {
+				1
+			} else {
+				0
+			}
 		})
 		mut total := f32(0.0)
 		for p in probs {

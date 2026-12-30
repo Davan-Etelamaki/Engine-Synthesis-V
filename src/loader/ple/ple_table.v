@@ -11,7 +11,8 @@ import sys
 fn ple_checked_madvise(addr voidptr, len u64, advice int, label string) int {
 	rc := sys.madvise(addr, len, advice)
 	if rc != 0 {
-		eprintln('[ple_table] WARNING: madvise(${label}, advice=${advice}, len=${len}) returned ${rc}')
+		err_no := sys.last_errno()
+		eprintln('[ple_table] WARNING: madvise(${label}, advice=${advice}, len=${len}) returned ${rc} (errno=${err_no})')
 	}
 	return rc
 }
@@ -631,7 +632,11 @@ pub fn (mut p PleTable) load_ple_metadata(m &manifest.ModelManifest, ngram_size 
 		p.bf16_hot_tags = []i64{len: cap, init: i64(-1)}
 		p.bf16_hot_data = []u8{len: cap * copy_bytes}
 		p.bf16_hot_next = []u8{len: sets}
-		mut init_hot_limit := if p.num_heads > 0 && 16 * p.num_heads > 1024 { 16 * p.num_heads } else { 1024 }
+		mut init_hot_limit := if p.num_heads > 0 && 16 * p.num_heads > 1024 {
+			16 * p.num_heads
+		} else {
+			1024
+		}
 		if copy_bytes > 0 {
 			kb64_rows := (64 * 1024) / copy_bytes
 			if kb64_rows > init_hot_limit {
@@ -929,7 +934,13 @@ pub fn (p &PleTable) dequant_shard_row_into(global_row i64, head_idx int, dst_f1
 	if use_fp32_cache && p.fp32_hot_cache_try_hit(global_row, head_idx, dst_f16, dst_f32, mut cached_f32) {
 		return
 	}
-	eff_f32 := if dst_f32 != unsafe { nil } { dst_f32 } else if use_fp32_cache { unsafe { &f32(cached_f32.data) } } else { unsafe { &f32(nil) } }
+	eff_f32 := if dst_f32 != unsafe { nil } {
+		dst_f32
+	} else if use_fp32_cache {
+		unsafe { &f32(cached_f32.data) }
+	} else {
+		unsafe { &f32(nil) }
+	}
 	row_ptr := p.shard_row_ptr(global_row, raw_buf.data, raw_buf.len) or {
 		unsafe {
 			if dst_f16 != nil {
@@ -1373,7 +1384,9 @@ pub fn (mut pt PleTable) ple_stage_raw_bf16_range(all_row_ids []i64, dst_bf16 &u
 							srcs[idx] = p
 							$if !tinyc {
 								sys.prefetch_read(p, 0)
-								if copy_bytes > 64 { sys.prefetch_read(unsafe { voidptr(u64(p) + 64) }, 0) }
+								if copy_bytes > 64 {
+									sys.prefetch_read(unsafe { voidptr(u64(p) + 64) }, 0)
+								}
 							}
 						}
 					}

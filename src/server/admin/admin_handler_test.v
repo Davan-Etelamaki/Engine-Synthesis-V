@@ -1,11 +1,12 @@
 // Scope: Unit tests for AdminHandler, admin routes/KV callbacks, runtime probes, telemetry snapshot/bus helpers, and DSA/prefix-ring eviction invalidation.
-// Targets: new_admin_handler, record_expert_heat_by_layer, close, run_runtime_cognition_probe, run_runtime_parser_splade_probe, sched_metrics_to_infra, publish_telemetry_snapshot, collect_telemetry_snapshot_from_refs, collect_telemetry_snapshot_from_refs_ex, refresh_telemetry_bus_from_refs, refresh_telemetry_bus_from_refs_ex, read_process_rss_plus_swap_bytes, release_prefix_ring_entry, invalidate_evicted_dsa_pages, advance_alarm_hysteresis, evaluate_health_phase_state, evaluate_health_phase_state_with_readiness, handle_health_live, handle_health_startup, handle_health_ready, try_handle_health_probe, observe_latency_histograms, observe_vllm_latency, render_vllm_prometheus_histograms, asap_smooth_sma, handle_telemetry.
+// Targets: new_admin_handler, record_expert_heat_by_layer, close, run_runtime_cognition_probe, run_runtime_parser_splade_probe, sched_metrics_to_infra, publish_telemetry_snapshot, collect_telemetry_snapshot_from_refs, collect_telemetry_snapshot_from_refs_ex, refresh_telemetry_bus_from_refs, refresh_telemetry_bus_from_refs_ex, read_process_rss_plus_swap_bytes, render_host_memory_prometheus, host_memory_json, poll_mix_str, release_prefix_ring_entry, invalidate_evicted_dsa_pages, advance_alarm_hysteresis, evaluate_health_phase_state, evaluate_health_phase_state_with_readiness, handle_health_live, handle_health_startup, handle_health_ready, try_handle_health_probe, observe_latency_histograms, observe_vllm_latency, render_vllm_prometheus_histograms, asap_smooth_sma, handle_telemetry, handle_metrics.
 // Invariants: safe no-op on nil trackers, real probe execution, bus state updates, digest-checked ring release, and stale portfolio cleanup on DSA eviction.
 module admin
 
 import config
 import contracts
 import draft.store as draft_store
+import json2
 import kv.codecs as kv_codecs
 import kv.core as kv_core
 import math
@@ -16,6 +17,7 @@ import server.infra
 import strconv
 import sync
 import sync.stdatomic
+import sys
 import sys.telemetry
 
 fn test_admin_handler_per_layer_expert_heat() {
@@ -818,4 +820,118 @@ fn test_h165_asap_smooth_sma_and_telemetry_cache() {
 		ts_unix:    200
 	}
 	assert ah.api_monitor.to_json().contains('"id":"req-reset"')
+}
+
+fn test_theorem_xliii_host_memory_telemetry_and_json_injection() {
+	// 1. /proc/self/status RssAnon parsing (valid kB, absent, unit mismatch, negative, invalid, overflow).
+	assert sys.parse_rss_anon_bytes('VmRSS:\t 2048 kB\nRssAnon:\t 512 kB\n') == u64(512) * 1024
+	assert sys.parse_rss_anon_bytes('VmRSS:\t 2048 kB\n') == 0
+	assert sys.parse_rss_anon_bytes('RssAnon:\t 512\n') == 0
+	assert sys.parse_rss_anon_bytes('RssAnon:\t 512 MB\n') == 0
+	assert sys.parse_rss_anon_bytes('RssAnon:\t 512 kb\n') == 0
+	assert sys.parse_rss_anon_bytes('RssAnon:\t -512 kB\n') == 0
+	assert sys.parse_rss_anon_bytes('RssAnon:\t notanumber kB\n') == 0
+	assert sys.parse_rss_anon_bytes('RssAnon:\t 18446744073709551615 kB\n') == sys.max_u64_val
+
+	// 2. Non-underflow saturating subtraction for rss_non_gc_anon_bytes.
+	assert sys.compute_rss_non_gc_anon_bytes(1024, 256) == 768
+	assert sys.compute_rss_non_gc_anon_bytes(512, 512) == 0
+	assert sys.compute_rss_non_gc_anon_bytes(256, 1024) == 0
+	assert sys.compute_rss_non_gc_anon_bytes(0, 4096) == 0
+
+	// 3. Exact Prometheus gauge formatting and JSON serialization.
+	sample := sys.HostMemoryBreakdown{
+		rss_bytes:             4096
+		rss_anon_bytes:        3072
+		gc_heap_bytes:         1024
+		gc_free_bytes:         256
+		gc_unmapped_bytes:     512
+		rss_non_gc_anon_bytes: sys.compute_rss_non_gc_anon_bytes(3072, 1024)
+	}
+	want_prom := '# HELP es_gc_heap_bytes Current Boehm GC heap size in bytes (0 on non-Boehm)\n' +
+		'# TYPE es_gc_heap_bytes gauge\n' +
+		'es_gc_heap_bytes 1024\n' +
+		'# HELP es_gc_free_bytes Current Boehm GC free bytes inside heap (0 on non-Boehm)\n' +
+		'# TYPE es_gc_free_bytes gauge\n' +
+		'es_gc_free_bytes 256\n' +
+		'# HELP es_gc_unmapped_bytes Current Boehm GC unmapped bytes returned to OS (0 on non-Boehm)\n' +
+		'# TYPE es_gc_unmapped_bytes gauge\n' +
+		'es_gc_unmapped_bytes 512\n' +
+		'# HELP es_rss_anon_bytes Process anonymous resident memory bytes from /proc/self/status RssAnon\n' +
+		'# TYPE es_rss_anon_bytes gauge\n' +
+		'es_rss_anon_bytes 3072\n' +
+		'# HELP es_rss_non_gc_anon_bytes Saturating non-GC anonymous RSS bytes: max(0, rss_anon_bytes - gc_heap_bytes)\n' +
+		'# TYPE es_rss_non_gc_anon_bytes gauge\n' +
+		'es_rss_non_gc_anon_bytes 2048\n'
+	assert render_host_memory_prometheus(sample) == want_prom
+	assert host_memory_json(sample) == '{"process_rss_bytes":4096,"rss_anon_bytes":3072,"rss_non_gc_anon_bytes":2048,"gc_heap_bytes":1024,"gc_free_bytes":256,"gc_unmapped_bytes":512}'
+
+	// 4. Live read_host_memory_breakdown + /metrics + /v1/telemetry canonical schema validation.
+	live := sys.read_host_memory_breakdown()
+	assert live.rss_bytes > 0 && live.rss_anon_bytes > 0
+	assert live.rss_non_gc_anon_bytes <= live.rss_anon_bytes
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		served_name: 'xliii-test'
+		draft_mode:  'hybrid'
+	})
+	mut ah := new_admin_handler(unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
+		unsafe { nil })
+	ah.cfg_store = cs
+	ah.buf_pool = infra.new_server_buffer_pool()
+	m_prom := ah.handle_metrics(http.Request{ method: .get }, map[string]string{})
+	assert m_prom.status_code == 200
+	assert m_prom.body.contains('# TYPE es_gc_heap_bytes gauge\nes_gc_heap_bytes ')
+	assert m_prom.body.contains('# TYPE es_gc_free_bytes gauge\nes_gc_free_bytes ')
+	assert m_prom.body.contains('# TYPE es_gc_unmapped_bytes gauge\nes_gc_unmapped_bytes ')
+	assert m_prom.body.contains('# TYPE es_rss_anon_bytes gauge\nes_rss_anon_bytes ')
+	assert m_prom.body.contains('# TYPE es_rss_non_gc_anon_bytes gauge\nes_rss_non_gc_anon_bytes ')
+	m_json := ah.handle_metrics(http.Request{ method: .get }, {
+		'format': 'json'
+	})
+	assert m_json.status_code == 200
+	m_doc := (json2.decode[json2.Any](m_json.body) or { panic(err) }).as_map()
+	for k in ['gc_heap_bytes', 'gc_free_bytes', 'gc_unmapped_bytes', 'rss_anon_bytes',
+		'rss_non_gc_anon_bytes'] {
+		assert k in m_doc, 'missing ${k} in /metrics?format=json'
+	}
+	tel_r := ah.handle_telemetry(http.Request{ method: .get })
+	assert tel_r.status_code == 200
+	contracts.validate_canonical_telemetry_json(tel_r.body) or {
+		panic('live /v1/telemetry failed canonical schema: ${err}')
+	}
+	tel_doc := (json2.decode[json2.Any](tel_r.body) or { panic(err) }).as_map()
+	hw_doc := (tel_doc['hardware'] or { panic('missing hardware object in /v1/telemetry') }).as_map()
+	assert (hw_doc['process_rss_bytes'] or { panic('missing process_rss_bytes') }).u64() > 0
+	assert (hw_doc['rss_anon_bytes'] or { panic('missing rss_anon_bytes') }).u64() > 0
+
+	// 5. Shared poll_mix_str helper + deterministic glibc/non-glibc allocator & malloc_trim(0) check.
+	assert poll_mix_str(1, 'hybrid') != poll_mix_str(1, 'off')
+	glibc_ok := sys.configure_host_glibc_allocator()
+	assert sys.configure_host_glibc_allocator() == glibc_ok
+	$if !linux {
+		assert !glibc_ok
+	}
+	mut ptrs := []voidptr{cap: 64}
+	for _ in 0 .. 64 {
+		p := sys.c_malloc(32 * 1024)
+		assert p != unsafe { nil }
+		sys.c_memset(p, 0x5a, 32 * 1024)
+		ptrs << p
+	}
+	mem_live := sys.read_host_memory_breakdown()
+	assert mem_live.rss_bytes > 0 && mem_live.rss_anon_bytes > 0
+	for p in ptrs {
+		sys.c_free(p)
+	}
+	trimmed := sys.trigger_host_malloc_trim()
+	if !glibc_ok {
+		assert !trimmed
+	}
+	mem_after_trim := sys.read_host_memory_breakdown()
+	assert mem_after_trim.rss_bytes > 0 && mem_after_trim.rss_anon_bytes > 0
+	if trimmed {
+		assert mem_after_trim.rss_anon_bytes <= mem_live.rss_anon_bytes
+	}
+	after_trim, _ := sys.trigger_host_gc_and_malloc_trim()
+	assert after_trim.rss_bytes > 0 && after_trim.rss_anon_bytes > 0
 }

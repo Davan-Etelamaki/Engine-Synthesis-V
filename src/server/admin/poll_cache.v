@@ -15,7 +15,7 @@ import sys
 import sys.telemetry
 import time
 
-pub const admin_poll_cache_ttl_ns = u64(250_000_000)
+pub const admin_poll_cache_ttl_ns = u64(1_500_000_000)
 
 pub const poll_slot_health_auth = 0
 pub const poll_slot_metrics_prom = 1
@@ -126,7 +126,7 @@ fn poll_mix_f64(acc u64, v f64) u64 {
 	return poll_mix_u64(acc, math.f64_bits(v))
 }
 
-fn poll_mix_str(acc u64, s string) u64 {
+pub fn poll_mix_str(acc u64, s string) u64 {
 	mut h := poll_mix_u64(acc, u64(s.len))
 	for b in s {
 		h = (h ^ u64(b)) * poll_fnv_prime
@@ -441,7 +441,7 @@ pub fn build_health_full_body_json(cfg &config.RuntimeConfig, active int, owner_
 	hw_json := health_hardware_json(h_tel.cuda_vram_used_bytes, h_tel.cuda_vram_total_bytes)
 	alarms_json := wiring_alarms_json(h_alarms)
 	mut sb := strings.new_builder(512 + hw_json.len + alarms_json.len + img_health_json.len)
-	sb.write_string('{"status":"ok","served_name":${infra.jstr(cfg.served_name)},"epoch":${cfg.epoch},"active_jobs":${active},"sched_owner":"${owner_mode.mode_str()}","owner_loop_proc_identity_valid":${ol_valid},"owner_loop_proc_start_ticks":${ol_start_ticks},"eager_fallback":${h_tel.eager_fallback},"wiring_alarms_total":${h_alarms.len},"wiring_alarms":')
+	sb.write_string('{"status":"ok","served_name":${infra.jstr(cfg.served_name)},"epoch":${cfg.epoch},"draft_mode":${infra.jstr(cfg.draft_mode)},"active_jobs":${active},"sched_owner":"${owner_mode.mode_str()}","owner_loop_proc_identity_valid":${ol_valid},"owner_loop_proc_start_ticks":${ol_start_ticks},"eager_fallback":${h_tel.eager_fallback},"wiring_alarms_total":${h_alarms.len},"wiring_alarms":')
 	sb.write_string(alarms_json)
 	sb.write_string(',"image_engine":')
 	sb.write_string(img_health_json)

@@ -240,15 +240,30 @@ pub fn serve_prefill_websocket(mut ctx OpenAiProtocolState, req http.Request, mu
 				}
 				continue
 			}
+			_ = infra.validate_max_tokens_fields(req_map) or {
+				sess.send_error_checked(mut conn, 400, 'invalid_max_tokens', err.msg(), '')
+				continue
+			}
 			params := infra.parse_sampler_params(req_map)
-			enable_think := if et := req_map['enable_thinking'] { !(et is json2.Null) && et.bool() } else { false }
+			enable_think := if et := req_map['enable_thinking'] {
+				!(et is json2.Null) && et.bool()
+			} else {
+				false
+			}
 			cfg := ctx.cfg_store.snapshot()
 			if ctx.resolve_loop_decision_fn == unsafe { nil } {
 				sess.send_error_checked(mut conn, 503, 'callback_unwired', 'Loop router callback is not wired.', '')
 				continue
 			}
 			loop_dec := ctx.resolve_loop_decision_fn(cfg.loop_passes, cfg.loop_passes > 1, enable_think, 0, ?bool(none))
-			tools_json, response_format_json := infra.extract_template_json(req_map)
+			tools_json, response_format_json := infra.extract_template_json_validated(req_map) or {
+				sess.send_error_checked(mut conn, 400, 'invalid_structured_outputs', err.msg(), '')
+				continue
+			}
+			infra.validate_logit_bias_field(req_map) or {
+				sess.send_error_checked(mut conn, 400, 'invalid_logit_bias', err.msg(), '')
+				continue
+			}
 			mut fwd_extras := ctx.parse_request_budget_extras(req_map, infra.parse_logit_bias(req_map), false, 0) or {
 				sess.send_error_checked(mut conn, 400, 'invalid_request_error', err.msg(), '')
 				continue

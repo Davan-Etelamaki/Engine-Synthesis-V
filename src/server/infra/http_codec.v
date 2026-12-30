@@ -181,12 +181,20 @@ pub fn is_strict_float_str(s string) bool {
 	return i == s.len
 }
 
+fn finite_f64_to_f32(v f64) ?f32 {
+	if math.is_nan(v) || math.is_inf(v, 0) || math.abs(v) > f64(math.max_f32) {
+		return none
+	}
+	f := f32(v)
+	return if math.is_nan(f64(f)) || math.is_inf(f64(f), 0) { none } else { f }
+}
+
 pub fn parse_finite_f32_any(v json2.Any) ?f32 {
 	match v {
 		int { return f32(v) }
 		i64 { return f32(v) }
 		f32 { return if math.is_nan(f64(v)) || math.is_inf(f64(v), 0) { none } else { v } }
-		f64 { return if math.is_nan(v) || math.is_inf(v, 0) { none } else { f32(v) } }
+		f64 { return finite_f64_to_f32(v) }
 		string {
 			s := v.trim_space()
 			low := s.to_lower()
@@ -198,31 +206,27 @@ pub fn parse_finite_f32_any(v json2.Any) ?f32 {
 				eprintln('[server] err=strict_float_parse_failed len=${s.len}')
 				return none
 			}
-			return if math.is_nan(parsed) || math.is_inf(parsed, 0) { none } else { f32(parsed) }
+			return finite_f64_to_f32(parsed)
 		}
 		else { return none }
 	}
+}
+
+fn strict_f64_to_i64(v f64) ?i64 {
+	// 2^63 is exact in IEEE 754 f64; i64 max (2^63 - 1) rounds up to 2^63, so reject >= 2^63.
+	limit := f64(u64(1) << 63)
+	if math.is_nan(v) || math.is_inf(v, 0) || math.floor(v) != v || v < -limit || v >= limit {
+		return none
+	}
+	return i64(v)
 }
 
 pub fn parse_strict_i64_any(v json2.Any) ?i64 {
 	match v {
 		int { return i64(v) }
 		i64 { return v }
-		f64 {
-			return if math.is_nan(v) || math.is_inf(v, 0) || math.floor(v) != v {
-				none
-			} else {
-				i64(v)
-			}
-		}
-		f32 {
-			vf := f64(v)
-			return if math.is_nan(vf) || math.is_inf(vf, 0) || math.floor(vf) != vf {
-				none
-			} else {
-				i64(vf)
-			}
-		}
+		f64 { return strict_f64_to_i64(v) }
+		f32 { return strict_f64_to_i64(f64(v)) }
 		string {
 			s := v.trim_space()
 			if s.len == 0 {

@@ -54,6 +54,19 @@ pub fn canonical_telemetry_schema() TelemetrySchema {
 			TelemetrySchemaField{ key: 'last_prefill_tps', typ: .t_float, required: true, min_f64: 0.0, max_f64: 10_000_000.0, has_bounds: true },
 			TelemetrySchemaField{ key: 'last_ttft_ms', typ: .t_float, required: true, min_f64: 0.0, max_f64: 86_400_000.0, has_bounds: true },
 			TelemetrySchemaField{
+				key:      'hardware'
+				typ:      .t_object
+				required: false
+				children: [
+					TelemetrySchemaField{ key: 'process_rss_bytes', typ: .t_int, required: true, min_f64: 0.0, max_f64: 9007199254740991.0, has_bounds: true },
+					TelemetrySchemaField{ key: 'rss_anon_bytes', typ: .t_int, required: true, min_f64: 0.0, max_f64: 9007199254740991.0, has_bounds: true },
+					TelemetrySchemaField{ key: 'rss_non_gc_anon_bytes', typ: .t_int, required: true, min_f64: 0.0, max_f64: 9007199254740991.0, has_bounds: true },
+					TelemetrySchemaField{ key: 'gc_heap_bytes', typ: .t_int, required: true, min_f64: 0.0, max_f64: 9007199254740991.0, has_bounds: true },
+					TelemetrySchemaField{ key: 'gc_free_bytes', typ: .t_int, required: true, min_f64: 0.0, max_f64: 9007199254740991.0, has_bounds: true },
+					TelemetrySchemaField{ key: 'gc_unmapped_bytes', typ: .t_int, required: true, min_f64: 0.0, max_f64: 9007199254740991.0, has_bounds: true },
+				]
+			},
+			TelemetrySchemaField{
 				key:      'kv_tiers'
 				typ:      .t_object
 				required: true
@@ -132,6 +145,7 @@ pub fn canonical_telemetry_schema() TelemetrySchema {
 					TelemetrySchemaField{ key: 'top_k_count', typ: .t_int, required: true, min_f64: 0.0, max_f64: 4096.0, has_bounds: true },
 					TelemetrySchemaField{ key: 'layer0_entropy', typ: .t_float, required: true, min_f64: 0.0, max_f64: 64.0, has_bounds: true },
 					TelemetrySchemaField{ key: 'sampling_mode', typ: .t_string, required: true, enum_values: ['per_layer_d2h', 'layer0_eager_fallback', 'graph_replay_no_d2h', 'unavailable'] },
+					TelemetrySchemaField{ key: 'qmc_mode', typ: .t_string, required: false },
 				]
 			},
 			TelemetrySchemaField{ key: 'nvtx_folded', typ: .t_object, required: false },
@@ -171,6 +185,9 @@ pub fn canonical_telemetry_schema() TelemetrySchema {
 			},
 			TelemetrySchemaField{ key: 'shm_path', typ: .t_string, required: false },
 			TelemetrySchemaField{ key: 'shm_ok', typ: .t_bool, required: false },
+			TelemetrySchemaField{ key: 'recent_latency_max_ms', typ: .t_float, required: false, min_f64: 0.0, max_f64: 86_400_000.0, has_bounds: true },
+			TelemetrySchemaField{ key: 'recent_latency_asap_window', typ: .t_int, required: false, min_f64: 0.0, max_f64: 65536.0, has_bounds: true },
+			TelemetrySchemaField{ key: 'recent_latency_asap', typ: .t_array, required: false },
 			TelemetrySchemaField{ key: 'recent_requests', typ: .t_array, required: false },
 		]
 	}

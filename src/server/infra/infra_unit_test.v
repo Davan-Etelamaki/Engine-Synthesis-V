@@ -1159,3 +1159,129 @@ fn test_live_trace_lockfree_chunks_and_span_ring_stress() {
 	])
 	assert ww == 500 && wa == 500 && wu == 0
 }
+
+fn test_w11c1_w12c1_parse_strict_i64_template_logprobs_and_logit_bias() {
+	// 1. parse_strict_i64_any rejects NaN, Inf, non-integer, and out-of-range f64/f32 without UB.
+	limit_f64 := f64(u64(1) << 63)
+	assert parse_strict_i64_any(json2.Any(math.nan())) == none
+	assert parse_strict_i64_any(json2.Any(math.inf(1))) == none
+	assert parse_strict_i64_any(json2.Any(math.inf(-1))) == none
+	assert parse_strict_i64_any(json2.Any(1.5)) == none
+	assert parse_strict_i64_any(json2.Any(limit_f64)) == none
+	assert parse_strict_i64_any(json2.Any(f64(9223372036854775807.0))) == none
+	assert parse_strict_i64_any(json2.Any(-limit_f64 - 2048.0)) == none
+	assert (parse_strict_i64_any(json2.Any(-limit_f64)) or { 0 }) == i64(-9223372036854775807 - 1)
+	assert (parse_strict_i64_any(json2.Any(f64(9223372036854774784.0))) or { 0 }) == i64(9223372036854774784)
+	assert parse_strict_i64_any(json2.Any(f32(math.nan()))) == none
+	assert parse_strict_i64_any(json2.Any(f32(math.inf(1)))) == none
+	assert parse_strict_i64_any(json2.Any(f32(1e30))) == none
+	assert (parse_strict_i64_any(json2.Any(f32(42.0))) or { -1 }) == 42
+
+	// 2. extract_template_json_validated rejects empty guided_json, empty structured_outputs.json, and json_object:false.
+	for bad_tpl in [
+		'{"guided_json":""}',
+		'{"guided_json":"   "}',
+		'{"guided_json":{}}',
+		'{"guided_json":"not-json"}',
+		'{"guided_json":42}',
+		'{"guided_json":"{\\"a\\":1,\\"a\\":2}"}',
+		'{"guided_json":"{\\"bad\\":\\"\\\\q\\"}"}',
+		'{"guided_json":"' + '{\\"a\\":'.repeat(65) + '1' + '}'.repeat(65) + '"}',
+		'{"guided_json":[]}',
+		'{"structured_outputs":{"json":""}}',
+		'{"structured_outputs":{"json":{}}}',
+		'{"structured_outputs":{"json_object":false}}',
+		'{"structured_outputs":{"json_object":true}}',
+		'{"structured_outputs":"bad"}',
+		'{"structured_outputs":{}}',
+		'{"structured_outputs":null}',
+		'{"response_format":{"type":"json_object"},"structured_outputs":{"json_object":false}}',
+	] {
+		bm := decode_json_object(bad_tpl) or { panic('bad test json ${bad_tpl}: ${err}') }
+		if _, _ := extract_template_json_validated(bm) {
+			assert false, 'expected extract_template_json_validated to reject ${bad_tpl}'
+		}
+	}
+	_, ok_gj := extract_template_json_validated(decode_json_object('{"guided_json":{"type":"object"}}') or { panic(err) }) or { panic(err) }
+	assert ok_gj.contains('"guided"') && ok_gj.contains('"type":"object"')
+	_, ok_gjs := extract_template_json_validated(decode_json_object('{"guided_json":"{\\"type\\":\\"object\\"}"}') or { panic(err) }) or { panic(err) }
+	assert ok_gjs.contains('"guided"')
+	_, ok_gjn := extract_template_json_validated(decode_json_object('{"guided_json":null}') or { panic(err) }) or { panic(err) }
+	assert ok_gjn == ''
+	_, ok_so := extract_template_json_validated(decode_json_object('{"structured_outputs":{"json":{"type":"object"}}}') or { panic(err) }) or { panic(err) }
+	assert ok_so.contains('"structured"')
+	_, ok_sog := extract_template_json_validated(decode_json_object('{"structured_outputs":{"grammar":"root ::= \\"ok\\""}}') or { panic(err) }) or { panic(err) }
+	assert ok_sog == ''
+
+	// 3. parse_logprobs_opts preserves null as absent and rejects negative/non-int values.
+	for ok_lp in ['{}', '{"logprobs":null}', '{"top_logprobs":null}', '{"logprobs":false}',
+		'{"logprobs":0}', '{"top_logprobs":0}'] {
+		w, n := parse_logprobs_opts(decode_json_object(ok_lp) or { panic(err) }) or { panic('${ok_lp}: ${err}') }
+		assert !w && n == 0, 'unexpected (${w}, ${n}) for ${ok_lp}'
+	}
+	w_t, n_t := parse_logprobs_opts(decode_json_object('{"logprobs":true}') or { panic(err) }) or { panic(err) }
+	assert w_t && n_t == 0
+	w_3, n_3 := parse_logprobs_opts(decode_json_object('{"logprobs":3}') or { panic(err) }) or { panic(err) }
+	assert w_3 && n_3 == 3
+	w_c, n_c := parse_logprobs_opts(decode_json_object('{"top_logprobs":99}') or { panic(err) }) or { panic(err) }
+	assert w_c && n_c == 20
+	for bad_lp in [
+		'{"logprobs":-1}',
+		'{"logprobs":1.5}',
+		'{"logprobs":"3"}',
+		'{"logprobs":"abc"}',
+		'{"logprobs":[]}',
+		'{"logprobs":{}}',
+		'{"top_logprobs":-1}',
+		'{"top_logprobs":1.5}',
+		'{"top_logprobs":"5"}',
+		'{"top_logprobs":true}',
+		'{"top_logprobs":"abc"}',
+		'{"top_logprobs":{}}',
+	] {
+		bm := decode_json_object(bad_lp) or { panic(err) }
+		if _, _ := parse_logprobs_opts(bm) {
+			assert false, 'expected parse_logprobs_opts to reject ${bad_lp}'
+		}
+	}
+
+	// 4. validate_logit_bias_field / parse_logit_bias_value / parse_logit_bias (W12C1-02).
+	for ok_lb in ['{}', '{"logit_bias":null}', '{"logit_bias":{"0":1.5}}'] {
+		validate_logit_bias_field(decode_json_object(ok_lb) or { panic(err) }) or {
+			assert false, 'unexpected validate_logit_bias_field error for ${ok_lb}: ${err}'
+		}
+	}
+	for bad_lb in ['{"logit_bias":"bad"}', '{"logit_bias":[1,2]}', '{"logit_bias":42}',
+		'{"logit_bias":true}'] {
+		bm := decode_json_object(bad_lb) or { panic(err) }
+		if _ := validate_logit_bias_field(bm) {
+			assert false, 'expected validate_logit_bias_field to reject ${bad_lb}'
+		}
+		assert parse_logit_bias(bm).len == 0
+	}
+	assert parse_finite_f32_any(json2.Any(f64(1e300))) == none
+	assert parse_finite_f32_any(json2.Any(f64(-1e300))) == none
+	assert parse_finite_f32_any(json2.Any('1e300')) == none
+	assert parse_logit_bias_value(json2.Any(f64(1e300))) == none
+	assert parse_logit_bias_value(json2.Any('1e300')) == none
+	assert parse_logit_bias_value(json2.Any(math.nan())) == none
+	assert parse_logit_bias_value(json2.Any(math.inf(1))) == none
+	assert parse_logit_bias_value(json2.Any(math.inf(-1))) == none
+	assert parse_logit_bias_value(json2.Any('nan')) == none
+	assert parse_logit_bias_value(json2.Any('inf')) == none
+	assert parse_logit_bias_value(json2.Any('bad')) == none
+	assert parse_logit_bias_value(json2.Any(true)) == none
+	assert (parse_logit_bias_value(json2.Any(250.0)) or { 0.0 }) == f32(100.0)
+	assert (parse_logit_bias_value(json2.Any(-250.0)) or { 0.0 }) == f32(-100.0)
+	lb_map := parse_logit_bias({
+		'logit_bias': json2.Any({
+			'0':                       json2.Any(-250.0)
+			'42':                      json2.Any(250.0)
+			'7':                       json2.Any(math.nan())
+			'8':                       json2.Any(math.inf(1))
+			'42abc':                   json2.Any(5.0)
+			'99999999999999999999999': json2.Any(5.0)
+		})
+	})
+	assert lb_map.len == 2 && lb_map[0] == f32(-100.0) && lb_map[42] == f32(100.0)
+}

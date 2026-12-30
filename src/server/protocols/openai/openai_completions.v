@@ -410,10 +410,42 @@ pub:
 	finish_reason string
 }
 
-// strip_tool_call_delimiters delegates to the canonical fixpoint stripper in
+// strip_tool_call_delimiters delegates to the canonical stripper in
 // server.protocols.shared so OpenAI, Responses, and Anthropic share one rule.
 fn strip_tool_call_delimiters(text string) string {
 	return shared.strip_tool_call_delimiters(text)
+}
+
+fn concat_delta_content(ds []contracts.StreamDelta) string {
+	mut sb := strings.new_builder(128)
+	for d in ds {
+		if d.content.len > 0 {
+			sb.write_string(d.content)
+		}
+	}
+	return sb.str()
+}
+
+fn strip_logprobs_for_tool_choice_none(mut ctx OpenAiProtocolState, raw_text string, lps []infra.TokenLogprob) []infra.TokenLogprob {
+	if lps.len == 0 {
+		return lps
+	}
+	if raw_text.len == 0 {
+		return []infra.TokenLogprob{}
+	}
+	mut tok_lens := []int{cap: lps.len}
+	for lp in lps {
+		tok_lens << decode_logprob_token(mut ctx, lp.token_id).len
+	}
+	mut stripper := shared.ToolCallTagStripper{}
+	_, kept_lps := stripper.feed_with_lps(raw_text, lps, tok_lens)
+	_, tail_lps := stripper.flush_with_lps()
+	if tail_lps.len == 0 {
+		return kept_lps
+	}
+	mut out := kept_lps.clone()
+	out << tail_lps
+	return out
 }
 
 pub fn process_nonstream_chat_choice(hooks infra.ToolParserHooks, cognition_ops contracts.CognitionProtocolHooks, req_map map[string]json2.Any, msgs []tokenizer.ChatMessage, tools []tokenizer.ChatTool, deltas []contracts.StreamDelta, raw_finish string, req_id string, ci int, tool_choice_none bool, parallel_tool_calls bool) !NonstreamChatChoiceResult {
@@ -540,8 +572,13 @@ pub fn handle_chat_completions(mut ctx OpenAiProtocolState, req http.Request) ht
 	} else {
 		false
 	}
+	infra.validate_logit_bias_field(req_map) or {
+		return wire.err_resp(.bad_request, err.msg(), 'invalid_logit_bias')
+	}
 	logit_bias := ctx.parse_logit_bias_with_text(req_map)
-	want_logprobs, top_logprobs := infra.parse_logprobs_opts(req_map)
+	want_logprobs, top_logprobs := infra.parse_logprobs_opts(req_map) or {
+		return wire.err_resp(.bad_request, err.msg(), 'invalid_logprobs')
+	}
 	// Accept banned_strings, banned_tokens, logit_bias (OpenAI-compatible extensions)
 	if logit_bias.len > 0 {
 		stop_ids_check := ctx.cached_stop_ids(false)
@@ -648,7 +685,9 @@ pub fn handle_chat_completions(mut ctx OpenAiProtocolState, req http.Request) ht
 		}
 	}
 	params := parse_sampler_params_effective(req_map)
-	mut tools_json, response_format_json := infra.extract_template_json(req_map)
+	mut tools_json, response_format_json := infra.extract_template_json_validated(req_map) or {
+		return wire.err_resp(.bad_request, err.msg(), 'invalid_structured_outputs')
+	}
 	if tools.len == 0 {
 		tools_json = ''
 	} else {
@@ -777,6 +816,9 @@ pub fn handle_chat_completions(mut ctx OpenAiProtocolState, req http.Request) ht
 				stream_content_sb.str()
 			}
 			if tool_choice_none {
+				if want_logprobs && c_lps.len > 0 {
+					c_lps = strip_logprobs_for_tool_choice_none(mut ctx, raw_stream_text, c_lps)
+				}
 				stripped_stream_text := strip_tool_call_delimiters(raw_stream_text)
 				if stripped_stream_text != raw_stream_text {
 					any_rep = true
@@ -990,14 +1032,18 @@ pub fn handle_chat_completions(mut ctx OpenAiProtocolState, req http.Request) ht
 					q_text = q_tr_c.str()
 				}
 			}
+			mut q_eff_fin := qfin
 			if tool_choice_none {
 				q_text = strip_tool_call_delimiters(q_text)
+				if q_eff_fin == 'tool_calls' {
+					q_eff_fin = 'stop'
+				}
 			}
 			qsamples << contracts.QuorumSample{
 				index:         qi
 				text:          q_text
 				tool_calls:    qtcs
-				finish_reason: qfin
+				finish_reason: q_eff_fin
 				logprob_sum:   -f64(qi) * 0.01
 			}
 		}
@@ -1074,8 +1120,13 @@ pub fn handle_chat_completions(mut ctx OpenAiProtocolState, req http.Request) ht
 	mut total_comp_toks := comp_toks
 	mut total_acc_pred := acc_pred
 	mut total_rej_pred := rej_pred
+	lp0_lps := if tool_choice_none && want_logprobs && lps.len > 0 {
+		strip_logprobs_for_tool_choice_none(mut ctx, concat_delta_content(deltas), lps)
+	} else {
+		lps
+	}
 	lp0_field := if want_logprobs {
-		',"logprobs":${format_chat_logprobs_json(mut ctx, lps, top_logprobs)}'
+		',"logprobs":${format_chat_logprobs_json(mut ctx, lp0_lps, top_logprobs)}'
 	} else {
 		''
 	}
@@ -1124,8 +1175,13 @@ pub fn handle_chat_completions(mut ctx OpenAiProtocolState, req http.Request) ht
 			c_msg.write_string(',"tool_calls":[${c_tcs.join(',')}]')
 		}
 		c_msg.write_string('}')
+		c_lps_eff := if tool_choice_none && want_logprobs && c_lps.len > 0 {
+			strip_logprobs_for_tool_choice_none(mut ctx, concat_delta_content(c_deltas), c_lps)
+		} else {
+			c_lps
+		}
 		lpc_field := if want_logprobs {
-			',"logprobs":${format_chat_logprobs_json(mut ctx, c_lps, top_logprobs)}'
+			',"logprobs":${format_chat_logprobs_json(mut ctx, c_lps_eff, top_logprobs)}'
 		} else {
 			''
 		}
