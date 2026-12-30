@@ -806,11 +806,25 @@ es_status_t es_gdn_state_lossless_decode_f32(
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     int32_t* d_any_err = nullptr;
     if (verify_crc_sync != 0) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(cu_stream, &cap_st) != cudaSuccess ||
+            cap_st != cudaStreamCaptureStatusNone) {
+            (void)cudaGetLastError();
+            return ES_ERR_CUDA;
+        }
         if (cudaMalloc(&d_any_err, sizeof(int32_t)) != cudaSuccess) {
+            (void)cudaGetLastError();
             return ES_ERR_CUDA;
         }
         if (cudaMemsetAsync(d_any_err, 0, sizeof(int32_t), cu_stream) != cudaSuccess) {
-            cudaFree(d_any_err);
+            (void)cudaGetLastError();
+            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(cu_stream, &cap_st) == cudaSuccess &&
+                cap_st == cudaStreamCaptureStatusNone &&
+                cudaStreamSynchronize(cu_stream) == cudaSuccess) {
+                (void)cudaFree(d_any_err);
+            }
+            (void)cudaGetLastError();
             return ES_ERR_CUDA;
         }
     }

@@ -14,6 +14,8 @@ const uring_setup_coop_taskrun = u32(1 << 8)
 const uring_off_sq_ring = i64(0x0)
 const uring_off_cq_ring = i64(0x8000000)
 const uring_off_sqes = i64(0x10000000)
+const uring_max_quarantined_bufs = 256
+const uring_max_quarantined_rings = 4
 
 struct IoUringSqOffsets {
 mut:
@@ -85,11 +87,25 @@ pub:
 	dst    voidptr
 }
 
+struct QuarantinedIoUring {
+	fd          int = -1
+	sq_ptr      voidptr
+	cq_ptr      voidptr
+	sqes_ptr    voidptr
+	sq_map_sz   u64
+	cq_ring_sz  u64
+	sqes_sz     u64
+	single_mmap bool
+}
+
 pub struct IoUringReadResult {
 pub:
 	bytes_read      []int
 	used_io_uring   bool
 	fallback_reason string
+	dma_unsafe      bool
+	unreaped        []bool
+	q_ring          QuarantinedIoUring
 }
 
 fn next_pow2_u32(v int) u32 {
@@ -130,20 +146,30 @@ fn fallback_pread_batch(reqs []IoUringReadReq, reason string) IoUringReadResult 
 
 struct PersistentIoUring {
 mut:
-	mu          &sync.Mutex = sync.new_mutex()
-	fd          int         = -1
-	sq_ptr      voidptr
-	cq_ptr      voidptr
-	sqes_ptr    voidptr
-	sq_map_sz   u64
-	cq_ring_sz  u64
-	sqes_sz     u64
-	single_mmap bool
-	params      IoUringParams
-	flags_used  u32
+	mu                 &sync.Mutex = sync.new_mutex()
+	q_mu               &sync.Mutex = sync.new_mutex()
+	fd                 int         = -1
+	sq_ptr             voidptr
+	cq_ptr             voidptr
+	sqes_ptr           voidptr
+	sq_map_sz          u64
+	cq_ring_sz         u64
+	sqes_sz            u64
+	single_mmap        bool
+	params             IoUringParams
+	flags_used         u32
+	quarantined        bool
+	reserved_q         int
+	quarantined_abufs  []voidptr
+	quarantined_slices [][]u8
+	quarantined_rings  []QuarantinedIoUring
 }
 
 fn (mut r PersistentIoUring) close_locked() {
+	if r.quarantined {
+		eprintln('[disk_tier_uring] WARN: ring quarantined with un-reaped async I/O; keeping ring fd=${r.fd} mapped to prevent DMA UAF')
+		return
+	}
 	if r.sqes_ptr != unsafe { nil } {
 		sys.munmap(r.sqes_ptr, r.sqes_sz)
 		r.sqes_ptr = unsafe { nil }
@@ -170,6 +196,10 @@ fn (mut r PersistentIoUring) close() {
 }
 
 fn (mut r PersistentIoUring) ensure_open_locked(entries u32, allow_opt_flags bool) string {
+	r.q_mu.@lock()
+	is_q := r.quarantined
+	r.q_mu.unlock()
+	if is_q { return 'io_uring_quarantined' }
 	if r.fd >= 0 { return '' }
 	mut params := IoUringParams{}
 	mut ring_fd := -1
@@ -214,16 +244,46 @@ fn (mut r PersistentIoUring) ensure_open_locked(entries u32, allow_opt_flags boo
 	return ''
 }
 
-fn (mut r PersistentIoUring) read_batch(reqs []IoUringReadReq, entries u32) IoUringReadResult {
-	if reqs.len == 0 { return IoUringReadResult{ bytes_read: []int{}, used_io_uring: false } }
-	$if !linux { return fallback_pread_batch(reqs, 'non_linux') }
-	r.mu.@lock()
-	defer { r.mu.unlock() }
+fn reap_ready_cqes(reqs []IoUringReadReq, fds []int, cq_head_ptr &u32, cq_tail_ptr &u32, cq_mask u32, cqes &IoUringCqe, mut out []int, mut unreaped []bool) int {
+	mut reaped := 0
+	mut head := unsafe { sys.atomic_load_acquire_u32(cq_head_ptr) }
+	cq_tail := unsafe { sys.atomic_load_acquire_u32(cq_tail_ptr) }
+	for head != cq_tail {
+		cqe := unsafe { cqes[head & cq_mask] }
+		req_idx := int(cqe.user_data)
+		if req_idx >= 0 && req_idx < reqs.len {
+			unreaped[req_idx] = false
+			if cqe.res > 0 {
+				got := int(cqe.res)
+				if got < reqs[req_idx].length && fds[req_idx] >= 0 {
+					rem := pread_all(fds[req_idx], unsafe { voidptr(u64(reqs[req_idx].dst) + u64(got)) }, reqs[req_idx].length - got, reqs[req_idx].offset + u64(got))
+					out[req_idx] = got + rem
+				} else { out[req_idx] = got }
+			} else { out[req_idx] = 0 }
+		}
+		head++
+		reaped++
+	}
+	if reaped > 0 {
+		unsafe { sys.atomic_store_release_u32(cq_head_ptr, head) }
+	}
+	return reaped
+}
+
+// read_batch_locked executes io_uring submission/reap while caller holds r.mu.
+// Returns non-empty fallback reason when caller should invoke fallback_pread_batch after unlocking r.mu.
+fn (mut r PersistentIoUring) read_batch_locked(reqs []IoUringReadReq, entries u32) (IoUringReadResult, string) {
+	if reqs.len == 0 { return IoUringReadResult{ bytes_read: []int{}, used_io_uring: false }, '' }
+	$if !linux { return IoUringReadResult{}, 'non_linux' }
 	for attempt := 0; attempt < 2; attempt++ {
 		err := r.ensure_open_locked(entries, attempt == 0)
-		if err.len > 0 { return fallback_pread_batch(reqs, err) }
+		if err.len > 0 {
+			return IoUringReadResult{}, err
+		}
 		mut fds := []int{len: reqs.len, init: -1}
 		mut opened_tmp := []bool{len: reqs.len, init: false}
+		mut unreaped := []bool{len: reqs.len, init: false}
+		sq_head_ptr := unsafe { &u32(u64(r.sq_ptr) + u64(r.params.sq_off.head)) }
 		sq_tail_ptr := unsafe { &u32(u64(r.sq_ptr) + u64(r.params.sq_off.tail)) }
 		sq_mask := unsafe { *(&u32(u64(r.sq_ptr) + u64(r.params.sq_off.ring_mask))) }
 		sq_array := unsafe { &u32(u64(r.sq_ptr) + u64(r.params.sq_off.array)) }
@@ -233,12 +293,17 @@ fn (mut r PersistentIoUring) read_batch(reqs []IoUringReadReq, entries u32) IoUr
 		cq_mask := unsafe { *(&u32(u64(r.cq_ptr) + u64(r.params.cq_off.ring_mask))) }
 		cqes := unsafe { &IoUringCqe(u64(r.cq_ptr) + u64(r.params.cq_off.cqes)) }
 		mut out := []int{len: reqs.len, init: 0}
-		max_batch := int(r.params.sq_entries)
+		mut max_batch := int(r.params.sq_entries)
+		if max_batch > uring_max_quarantined_bufs {
+			max_batch = uring_max_quarantined_bufs
+		}
 		mut cursor := 0
 		mut retry_no_flags := false
 		mut enter_err := ''
+		mut dma_unsafe := false
 		for cursor < reqs.len && !retry_no_flags && enter_err.len == 0 {
 			mut batch_submitted := 0
+			sq_head_start := unsafe { sys.atomic_load_acquire_u32(sq_head_ptr) }
 			mut tail := unsafe { sys.atomic_load_acquire_u32(sq_tail_ptr) }
 			for cursor < reqs.len && batch_submitted < max_batch {
 				idx := cursor
@@ -252,6 +317,7 @@ fn (mut r PersistentIoUring) read_batch(reqs []IoUringReadReq, entries u32) IoUr
 					opened_tmp[idx] = true
 				}
 				fds[idx] = fd
+				unreaped[idx] = true
 				slot := tail & sq_mask
 				unsafe {
 					mut sqe := &sqes[slot]
@@ -266,15 +332,37 @@ fn (mut r PersistentIoUring) read_batch(reqs []IoUringReadReq, entries u32) IoUr
 			if batch_submitted == 0 { continue }
 			unsafe { sys.atomic_store_release_u32(sq_tail_ptr, tail) }
 			mut reaped := 0
-			mut to_submit := u32(batch_submitted)
 			for reaped < batch_submitted {
+				consumed_u := unsafe { sys.atomic_load_acquire_u32(sq_head_ptr) } - sq_head_start
+				to_submit := if consumed_u < u32(batch_submitted) { u32(batch_submitted) - consumed_u } else { u32(0) }
 				need := u32(batch_submitted - reaped)
 				erc := sys.uring_syscall(uring_nr_enter, u64(r.fd), u64(to_submit), u64(need), u64(uring_enter_getevents), 0, 0)
-				to_submit = 0
+				err_no := if erc < 0 { sys.last_errno() } else { 0 }
+				reaped += reap_ready_cqes(reqs, fds, cq_head_ptr, cq_tail_ptr, cq_mask, cqes, mut out, mut unreaped)
 				if erc < 0 {
-					err_no := sys.last_errno()
 					if err_no == sys.eintr { continue }
-					if err_no == sys.eexist && r.flags_used != 0 && attempt == 0 {
+					// Kernel may already have accepted SQEs targeting req.dst; drain remaining CQEs before closing.
+					mut consumed := int(unsafe { sys.atomic_load_acquire_u32(sq_head_ptr) } - sq_head_start)
+					for drain_try := 0; drain_try < 64 && reaped < consumed; drain_try++ {
+						rem_need := u32(consumed - reaped)
+						drc := sys.uring_syscall(uring_nr_enter, u64(r.fd), 0, u64(rem_need), u64(uring_enter_getevents), 0, 0)
+						d_err := if drc < 0 { sys.last_errno() } else { 0 }
+						reaped += reap_ready_cqes(reqs, fds, cq_head_ptr, cq_tail_ptr, cq_mask, cqes, mut out, mut unreaped)
+						consumed = int(unsafe { sys.atomic_load_acquire_u32(sq_head_ptr) } - sq_head_start)
+						if drc < 0 && d_err != sys.eintr {
+							break
+						}
+					}
+					if reaped < consumed {
+						r.q_mu.@lock()
+						r.quarantined = true
+						r.q_mu.unlock()
+						dma_unsafe = true
+						enter_err = 'io_uring_enter_errno_${err_no}_unreaped_${consumed - reaped}'
+						eprintln('[disk_tier_uring] ERROR: quarantining ring fd=${r.fd} after ${enter_err}')
+						break
+					}
+					if err_no == sys.eexist && r.flags_used != 0 && attempt == 0 && consumed == 0 {
 						r.close_locked()
 						retry_no_flags = true
 						break
@@ -283,38 +371,60 @@ fn (mut r PersistentIoUring) read_batch(reqs []IoUringReadReq, entries u32) IoUr
 					enter_err = 'io_uring_enter_errno_${err_no}'
 					break
 				}
-				mut head := unsafe { sys.atomic_load_acquire_u32(cq_head_ptr) }
-				cq_tail := unsafe { sys.atomic_load_acquire_u32(cq_tail_ptr) }
-				for head != cq_tail {
-					cqe := unsafe { cqes[head & cq_mask] }
-					req_idx := int(cqe.user_data)
-					if req_idx >= 0 && req_idx < reqs.len {
-						if cqe.res > 0 {
-							got := int(cqe.res)
-							if got < reqs[req_idx].length && fds[req_idx] >= 0 {
-								rem := pread_all(fds[req_idx], unsafe { voidptr(u64(reqs[req_idx].dst) + u64(got)) }, reqs[req_idx].length - got, reqs[req_idx].offset + u64(got))
-								out[req_idx] = got + rem
-							} else { out[req_idx] = got }
-						} else { out[req_idx] = 0 }
-					}
-					head++
-					reaped++
-				}
-				unsafe { sys.atomic_store_release_u32(cq_head_ptr, head) }
 			}
 		}
 		for i := 0; i < fds.len; i++ { if opened_tmp[i] && fds[i] >= 0 { sys.close(fds[i]) } }
 		if retry_no_flags { continue }
-		if enter_err.len > 0 { return fallback_pread_batch(reqs, enter_err) }
-		return IoUringReadResult{ bytes_read: out, used_io_uring: true }
+		if dma_unsafe {
+			return IoUringReadResult{
+				bytes_read:      out
+				used_io_uring:   false
+				fallback_reason: enter_err
+				dma_unsafe:      true
+				unreaped:        unreaped
+			}, ''
+		}
+		if enter_err.len > 0 {
+			return IoUringReadResult{}, enter_err
+		}
+		return IoUringReadResult{ bytes_read: out, used_io_uring: true }, ''
 	}
-	return fallback_pread_batch(reqs, 'io_uring_retry_exhausted')
+	return IoUringReadResult{}, 'io_uring_retry_exhausted'
+}
+
+fn (mut r PersistentIoUring) read_batch(reqs []IoUringReadReq, entries u32) IoUringReadResult {
+	if reqs.len == 0 { return IoUringReadResult{ bytes_read: []int{}, used_io_uring: false } }
+	$if !linux { return fallback_pread_batch(reqs, 'non_linux') }
+	r.mu.@lock()
+	res, fb_reason := r.read_batch_locked(reqs, entries)
+	r.mu.unlock()
+	if fb_reason.len > 0 {
+		return fallback_pread_batch(reqs, fb_reason)
+	}
+	return res
 }
 
 pub fn io_uring_read_batch(reqs []IoUringReadReq) IoUringReadResult {
 	mut ring := PersistentIoUring{}
-	defer { ring.close() }
-	return ring.read_batch(reqs, next_pow2_u32(reqs.len))
+	res := ring.read_batch(reqs, next_pow2_u32(reqs.len))
+	if !ring.quarantined {
+		ring.close()
+		return res
+	}
+	eprintln('[disk_tier_uring] ERROR: standalone ring fd=${ring.fd} quarantined (${res.fallback_reason})')
+	return IoUringReadResult{
+		...res
+		q_ring: QuarantinedIoUring{
+			fd:          ring.fd
+			sq_ptr:      ring.sq_ptr
+			cq_ptr:      ring.cq_ptr
+			sqes_ptr:    ring.sqes_ptr
+			sq_map_sz:   ring.sq_map_sz
+			cq_ring_sz:  ring.cq_ring_sz
+			sqes_sz:     ring.sqes_sz
+			single_mmap: ring.single_mmap
+		}
+	}
 }
 
 // read_pages_batch_uring reads a batch of persisted pages via direct io_uring
@@ -376,11 +486,55 @@ pub fn (mut dt DiskTier) read_pages_batch_uring(hashes []u64) ([][]u8, bool) {
 		}
 	}
 	if reqs.len == 0 { return out, false }
-	res := if reqs.len <= 256 { dt.uring.read_batch(reqs, u32(256)) } else { io_uring_read_batch(reqs) }
+	batch_peak := if reqs.len < uring_max_quarantined_bufs { reqs.len } else { uring_max_quarantined_bufs }
+	dt.uring.q_mu.@lock()
+	used_q := dt.uring.quarantined_abufs.len + dt.uring.quarantined_slices.len
+	can_submit := !dt.uring.quarantined && dt.uring.quarantined_rings.len < uring_max_quarantined_rings && used_q + dt.uring.reserved_q + batch_peak <= uring_max_quarantined_bufs
+	if can_submit {
+		dt.uring.reserved_q += batch_peak
+	}
+	dt.uring.q_mu.unlock()
+	res := if !can_submit {
+		fallback_pread_batch(reqs, 'io_uring_quarantined')
+	} else if dt.uring.mu.try_lock() {
+		if dt.uring.fd < 0 && reqs.len > uring_max_quarantined_bufs {
+			dt.uring.mu.unlock()
+			// Uninitialized persistent ring with oversized batch: run single-shot ring and track any quarantine on dt.uring.
+			shot_res := io_uring_read_batch(reqs)
+			if shot_res.q_ring.fd >= 0 {
+				dt.uring.q_mu.@lock()
+				dt.uring.quarantined_rings << shot_res.q_ring
+				dt.uring.q_mu.unlock()
+			}
+			shot_res
+		} else {
+			r_out, fb_reason := dt.uring.read_batch_locked(reqs, u32(uring_max_quarantined_bufs))
+			dt.uring.mu.unlock()
+			if fb_reason.len > 0 {
+				fallback_pread_batch(reqs, fb_reason)
+			} else {
+				r_out
+			}
+		}
+	} else {
+		fallback_pread_batch(reqs, 'io_uring_busy')
+	}
 	mut hits_add := u64(0)
 	mut misses_add := u64(0)
 	for j, orig_i in req_orig_idx {
 		loc := req_locs[j]
+		if res.dma_unsafe && j < res.unreaped.len && res.unreaped[j] {
+			dt.uring.q_mu.@lock()
+			if req_abufs[j] != unsafe { nil } {
+				dt.uring.quarantined_abufs << req_abufs[j]
+			} else {
+				dt.uring.quarantined_slices << out[orig_i]
+			}
+			dt.uring.q_mu.unlock()
+			out[orig_i] = []u8{}
+			misses_add++
+			continue
+		}
 		mut got := if j < res.bytes_read.len { res.bytes_read[j] } else { 0 }
 		if req_abufs[j] != unsafe { nil } {
 			if got >= loc.length {
@@ -388,7 +542,7 @@ pub fn (mut dt DiskTier) read_pages_batch_uring(hashes []u64) ([][]u8, bool) {
 			}
 			dt.release_aligned_buf(req_abufs[j], req_acaps[j])
 		}
-		if dt.use_o_direct && got < loc.length {
+		if (dt.use_o_direct || res.dma_unsafe) && got < loc.length {
 			bfd := sys.open(reqs[j].path, sys.o_rdonly)
 			if bfd >= 0 {
 				got = pread_all(bfd, out[orig_i].data, loc.length, loc.offset)
@@ -403,6 +557,14 @@ pub fn (mut dt DiskTier) read_pages_batch_uring(hashes []u64) ([][]u8, bool) {
 			continue
 		}
 		hits_add++
+	}
+	if can_submit {
+		dt.uring.q_mu.@lock()
+		dt.uring.reserved_q -= batch_peak
+		if dt.uring.reserved_q < 0 {
+			dt.uring.reserved_q = 0
+		}
+		dt.uring.q_mu.unlock()
 	}
 	dt.mu.@lock()
 	dt.hits += hits_add

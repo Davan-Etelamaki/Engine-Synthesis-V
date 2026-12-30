@@ -150,7 +150,11 @@ pub:
 	duration_us f64
 }
 
+const stage_profiler_max_stages = 256
+
 pub struct StageProfiler {
+mut:
+	mu &sync.Mutex = sync.new_mutex()
 pub mut:
 	enabled          bool = true
 	stages           map[string]StageTimingStat
@@ -161,6 +165,7 @@ pub mut:
 
 pub fn new_stage_profiler_with_config(enable_nvtx bool, cfg ProfilerConfig) StageProfiler {
 	return StageProfiler{
+		mu:               sync.new_mutex()
 		enabled:          true
 		stages:           map[string]StageTimingStat{}
 		longctx_samples:  []LongCtxSample{}
@@ -173,8 +178,11 @@ pub fn new_stage_profiler(enable_nvtx bool) StageProfiler {
 	return new_stage_profiler_with_config(enable_nvtx, current_profiler_config())
 }
 
-pub fn (mut p StageProfiler) record_stage(stage string, duration_us f64, tokens int) {
+fn (mut p StageProfiler) record_stage_locked(stage string, duration_us f64, tokens int) {
 	if !p.enabled || stage.len == 0 {
+		return
+	}
+	if stage !in p.stages && p.stages.len >= stage_profiler_max_stages {
 		return
 	}
 	dur := if duration_us > 0.0 { duration_us } else { 0.0 }
@@ -189,7 +197,19 @@ pub fn (mut p StageProfiler) record_stage(stage string, duration_us f64, tokens 
 	p.stages[stage] = st
 }
 
+pub fn (mut p StageProfiler) record_stage(stage string, duration_us f64, tokens int) {
+	mut mu := p.mu
+	mu.@lock()
+	p.record_stage_locked(stage, duration_us, tokens)
+	mu.unlock()
+}
+
 pub fn (mut p StageProfiler) record_longctx_sample(seq_len int, prefill_us f64, decode_us f64) {
+	mut mu := p.mu
+	mu.@lock()
+	defer {
+		mu.unlock()
+	}
 	if !p.enabled {
 		return
 	}
@@ -204,6 +224,11 @@ pub fn (mut p StageProfiler) record_longctx_sample(seq_len int, prefill_us f64, 
 }
 
 pub fn (mut p StageProfiler) record_tokenize_sample(input_bytes int, token_count int, duration_us f64) {
+	mut mu := p.mu
+	mu.@lock()
+	defer {
+		mu.unlock()
+	}
 	if !p.enabled {
 		return
 	}
@@ -215,16 +240,31 @@ pub fn (mut p StageProfiler) record_tokenize_sample(input_bytes int, token_count
 		token_count: if token_count > 0 { token_count } else { 0 }
 		duration_us: if duration_us > 0.0 { duration_us } else { 0.0 }
 	}
-	p.record_stage('tokenize', duration_us, token_count)
+	p.record_stage_locked('tokenize', duration_us, token_count)
 }
 
 pub fn (mut p StageProfiler) reset() {
+	mut mu := p.mu
+	mu.@lock()
 	p.stages.clear()
 	p.longctx_samples.clear()
 	p.tokenize_samples.clear()
+	mu.unlock()
+}
+
+pub fn (mut p StageProfiler) close() {
+	mut mu := p.mu
+	mu.@lock()
+	p.nvtx.close()
+	mu.unlock()
 }
 
 pub fn (p &StageProfiler) summary_json() string {
+	mut mu := p.mu
+	mu.@lock()
+	defer {
+		mu.unlock()
+	}
 	mut keys := p.stages.keys()
 	keys.sort()
 	mut sb := strings.new_builder(512)

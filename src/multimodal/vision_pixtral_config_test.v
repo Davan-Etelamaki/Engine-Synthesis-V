@@ -589,7 +589,17 @@ fn test_video_sequence_cache_hit_and_temporal_patch_size_one() {
 		temporal_patch_size: 2
 		video_token_id:      248057
 	}
-	seq_hash_tp2 := video_sequence_hash([video_pair_hash(h0, h1)], f32(2.0))
+	mut ve2 := VisionEncoder{
+		vcfg:  vcfg_tp2
+		cache: new_multimodal_cache(ImagePatchConfig{
+			enabled:         true
+			sysmem_cache_mb: 16
+		})
+	}
+	id2 := vision_cache_identity_digest(ve2.model_dir, '', vcfg_tp2)
+	pair_hash_tp2 := mix_vision_identity_u64(video_pair_hash(h0, h1), u64(0x5649445041495231), id2)
+	seq_hash_tp2 := mix_vision_identity_u64(video_sequence_hash([pair_hash_tp2], f32(2.0)),
+		u64(0x5649445345513131), id2)
 	expected_vid := EncodedVideoTokens{
 		frames:         [
 			EncodedImageTokens{
@@ -599,20 +609,13 @@ fn test_video_sequence_cache_hit_and_temporal_patch_size_one() {
 				grid_t:      1
 				grid_h:      2
 				grid_w:      2
-				img_hash:    video_pair_hash(h0, h1)
+				img_hash:    pair_hash_tp2
 			},
 		]
 		timestamps_sec: [f32(0.0)]
 		total_tokens:   1
 		video_token_id: 248057
 		timestamp_tags: ['<0.0 s>']
-	}
-	mut ve2 := VisionEncoder{
-		vcfg:  vcfg_tp2
-		cache: new_multimodal_cache(ImagePatchConfig{
-			enabled:         true
-			sysmem_cache_mb: 16
-		})
 	}
 	ve2.cache.insert_video_embeds(seq_hash_tp2, expected_vid)
 	got_vid := ve2.encode_video_frames_gpu([url0, url1], 2.0) or {
@@ -642,7 +645,11 @@ fn test_video_sequence_cache_hit_and_temporal_patch_size_one() {
 			sysmem_cache_mb: 16
 		})
 	}
-	for i, h in [h0, h1, h2] {
+	id1 := vision_cache_identity_digest(ve1.model_dir, '', vcfg_tp1)
+	key0 := mix_vision_identity_u64(h0, u64(0x5649445041495231), id1)
+	key1 := mix_vision_identity_u64(h1, u64(0x5649445041495231), id1)
+	key2 := mix_vision_identity_u64(h2, u64(0x5649445041495231), id1)
+	for i, h in [key0, key1, key2] {
 		ve1.cache.insert_embeds(h, EncodedImageTokens{
 			embeds_f16:  [u16(0x3C00 + i)]
 			num_tokens:  1
@@ -660,10 +667,25 @@ fn test_video_sequence_cache_hit_and_temporal_patch_size_one() {
 	assert vid1.frames.len == 3
 	assert vid1.total_tokens == 3
 	assert vid1.timestamp_tags == ['<0.0 s>', '<0.5 s>', '<1.0 s>']
-	assert vid1.frames[0].img_hash == h0
-	assert vid1.frames[1].img_hash == h1
-	assert vid1.frames[2].img_hash == h2
-	assert vid1.frames[0].img_hash != video_pair_hash(h0, h0)
+	assert vid1.frames[0].img_hash == key0
+	assert vid1.frames[1].img_hash == key1
+	assert vid1.frames[2].img_hash == key2
+	assert vid1.frames[0].img_hash != mix_vision_identity_u64(video_pair_hash(h0, h0),
+		u64(0x5649445041495231), id1)
+	// mix_vision_identity_u64 must avalanche strongly on single-bit flips and never return 0.
+	m_a := mix_vision_identity_u64(u64(0x1000), u64(0x5649445041495231), 'id_a')
+	m_b := mix_vision_identity_u64(u64(0x1001), u64(0x5649445041495231), 'id_a')
+	m_c := mix_vision_identity_u64(u64(0x1000), u64(0x5649445041495232), 'id_a')
+	m_d := mix_vision_identity_u64(u64(0x1000), u64(0x5649445041495231), 'id_b')
+	assert m_a != 0 && m_b != 0 && m_c != 0 && m_d != 0
+	assert m_a != m_b && m_a != m_c && m_a != m_d
+	mut diff_bits := 0
+	mut x := m_a ^ m_b
+	for x != 0 {
+		diff_bits += int(x & 1)
+		x >>= 1
+	}
+	assert diff_bits >= 16, 'expected strong splitmix64 avalanche, got ${diff_bits} differing bits'
 
 	// 3. preprocess_qwen3_vl_frame_pair_strict with tp=1 emits grid_t=2 for distinct frames (never drops img_b).
 	img_w := DecodedImage{

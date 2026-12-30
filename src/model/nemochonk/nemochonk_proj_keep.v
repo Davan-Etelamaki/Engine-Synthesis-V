@@ -41,19 +41,30 @@ fn nc_build_outer_layer_table(inner []&voidptr) !&voidptr {
 }
 
 fn (mut m NemoChonkEngine) invalidate_nc_graphs_before_free(reason string) ! {
-	if m.nc.graphs.decode_graph_captured.len > 0 || m.nc.graphs.verify_graph_captured.len > 0 {
+	mut sync_err := ''
+	if m.nc.graphs.decode_graph_captured.len > 0 || m.nc.graphs.verify_graph_captured.len > 0
+		|| m.nc.graphs.mtp_graph_captured.len > 0 || m.graph_runner != unsafe { nil } {
 		if cuda.is_cuda_enabled() && m.streams.compute != unsafe { nil } {
 			nc_check(cuda.stream_synchronize(m.streams.compute),
-				'stream_synchronize(${reason})')!
+				'stream_synchronize(${reason})') or {
+				sync_err = err.msg()
+			}
 		}
-		if m.nc.graphs.decode_graph_captured.len > 0 {
-			m.nc.graphs.decode_graph.invalidate_captured()
-			m.nc.graphs.decode_graph_captured.clear()
-		}
-		if m.nc.graphs.verify_graph_captured.len > 0 {
-			m.nc.graphs.verify_graph.invalidate_captured()
-			m.nc.graphs.verify_graph_captured.clear()
-		}
+	}
+	if m.nc.graphs.decode_graph_captured.len > 0 {
+		m.nc.graphs.decode_graph.invalidate_captured()
+		m.nc.graphs.decode_graph_captured.clear()
+	}
+	if m.nc.graphs.verify_graph_captured.len > 0 {
+		m.nc.graphs.verify_graph.invalidate_captured()
+		m.nc.graphs.verify_graph_captured.clear()
+	}
+	m.invalidate_nc_mtp_graph()
+	if m.graph_runner != unsafe { nil } {
+		m.graph_runner.invalidate_captured()
+	}
+	if sync_err.len > 0 {
+		return error(sync_err)
 	}
 }
 

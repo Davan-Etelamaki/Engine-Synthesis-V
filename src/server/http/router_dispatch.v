@@ -164,20 +164,145 @@ pub fn (mut h Handler) handle(req nhttp.Request) nhttp.Response {
 	return h.handle_with_peer_admitted(req, '127.0.0.1', false)
 }
 
+fn (h &Handler) resolve_req_cors_origin(req nhttp.Request) string {
+	if !req.header.contains(.origin) {
+		return ''
+	}
+	if h.infra_st != unsafe { nil } && h.infra_st.transport_cfg.cors_origin.len > 0 {
+		return wire.resolve_cors_origin_with_allowlist(req, h.infra_st.transport_cfg.cors_origin)
+	}
+	return wire.resolve_cors_origin(req)
+}
+
+fn (h &Handler) apply_cors(resp nhttp.Response, req nhttp.Request, path string) nhttp.Response {
+	if is_sensitive_cors_path(path) {
+		mut r := resp
+		r.header.delete(.access_control_allow_origin)
+		return r
+	}
+	orig := h.resolve_req_cors_origin(req)
+	mut r := resp
+	if orig.len == 0 {
+		r.header.delete(.access_control_allow_origin)
+	} else {
+		r.header.set(.access_control_allow_origin, orig)
+		r.header.set(.vary, 'Origin')
+	}
+	return r
+}
+
+fn (h &Handler) cors_preflight_resp(req nhttp.Request, path string) nhttp.Response {
+	if req.header.contains(.origin) && (h.infra_st == unsafe { nil }
+		|| h.infra_st.transport_cfg.cors_origin.len == 0) {
+		return cors_preflight_resp_for_req(req, path)
+	}
+	mut hdr := nhttp.new_header()
+	sensitive := is_sensitive_cors_path(path)
+	if !sensitive {
+		orig := h.resolve_req_cors_origin(req)
+		if orig.len > 0 {
+			hdr.add(.access_control_allow_origin, orig)
+			if orig != '*' {
+				hdr.add(.vary, 'Origin')
+			}
+		}
+	}
+	hdr.add(.access_control_allow_methods, 'GET, POST, PUT, PATCH, DELETE, OPTIONS')
+	mut allow_hdrs := if sensitive {
+		'Authorization, Content-Type, X-API-Key, Idempotency-Key'
+	} else {
+		'Authorization, Content-Type, X-API-Key, Idempotency-Key, *'
+	}
+	if !sensitive {
+		if req_hdrs := req.header.get_custom('Access-Control-Request-Headers') {
+			clean := req_hdrs.replace('\r', '').replace('\n', '').trim_space()
+			if clean.len > 0 && clean.len <= 1024 {
+				allow_hdrs = clean
+			}
+		} else if req_hdrs2 := req.header.get(.access_control_request_headers) {
+			clean := req_hdrs2.replace('\r', '').replace('\n', '').trim_space()
+			if clean.len > 0 && clean.len <= 1024 {
+				allow_hdrs = clean
+			}
+		}
+	}
+	hdr.add(.access_control_allow_headers, allow_hdrs)
+	wire.header_set_custom_logged(mut hdr, 'Access-Control-Expose-Headers', s1_expose_headers)
+	return nhttp.new_response(
+		status: .no_content
+		header: hdr
+	)
+}
+
+fn canonical_trace_route_template(path string) string {
+	match path {
+		'/ping', '/ready', '/health/ready', '/v1/consensus/select', '/health', '/',
+		'/api/version', '/api/status', '/api/tags', '/api/ps', '/api/show', '/v1/model',
+		'/v1/models', '/v1/chat/completions', '/v1/completions', '/v1/responses',
+		'/v1/responses/input_tokens', '/v1/responses/compact', '/v1/messages', '/v1/messages/',
+		'/v1/v1/messages', '/v1/v1/messages/', '/v1/messages/count_tokens',
+		'/v1/messages/count_tokens/', '/v1/v1/messages/count_tokens',
+		'/v1/v1/messages/count_tokens/', '/v1/embeddings', '/v1/rerank', '/v1/systemone',
+		'/evaluate', '/api/system-one/config', '/v1/decisions', '/tokenize', '/v1/tokenize',
+		'/detokenize', '/v1/detokenize', '/apply-template', '/v1/apply-template', '/props',
+		'/v1/status', '/v1/snapshots', '/v1/kv/export', '/v1/kv/import', '/v1/kv/pivot',
+		'/v1/telemetry', '/v1/prewarm', '/api/expert-heat', '/debug/kernel-coverage', '/mcp',
+		'/v1/ws/prefill', '/slots', '/sleep', '/wake', '/compact', '/v1/compact',
+		'/v1/cache/peek', '/v1/cache/release', '/v1/cache/clear', '/v1/answer_now',
+		'/v1/admin/hibernate', '/v1/admin/trace/activity', '/v1/admin/trace/treemap',
+		'/v1/admin/trace/account', '/v1/admin/trace/export', '/v1/admin/trace/toggle',
+		'/v1/cache/memory', '/v1/replica/identity', '/admin/knobs', '/knobs', '/v1/knobs',
+		'/admin/reallocate', '/admin/loop_count', '/loop_count', '/admin/benchmark', '/metrics',
+		'/favicon.ico', '/admin', '/admin/app.js', '/admin/config-schema', '/admin/session',
+		'/admin/remote-ctl/plan', '/api/events', '/admin/hosts' {
+			return path
+		}
+		else {
+			if path.starts_with('/admin/assets/') {
+				return '/admin/assets/*'
+			}
+			if path.starts_with('/v1/models/') {
+				return '/v1/models/:id'
+			}
+			if path.starts_with('/v1/cache/run/') {
+				return '/v1/cache/run/:id'
+			}
+			if path.starts_with('/slots/') {
+				return '/slots/:id'
+			}
+			if path.starts_with('/v1/responses/') {
+				return '/v1/responses/:id'
+			}
+			if path.starts_with('/v1/image/') {
+				return '/v1/image/*'
+			}
+			if path.starts_with('/v1/images/') {
+				return '/v1/images/*'
+			}
+			if path.starts_with('/sdapi/') {
+				return '/sdapi/*'
+			}
+			return '/unmatched'
+		}
+	}
+}
+
 fn (mut h Handler) handle_with_peer_admitted(req nhttp.Request, peer_ip string, already_admitted bool) nhttp.Response {
 	h.ensure_callbacks_bound()
 	raw_path := req.url.all_before('?')
-	validate_request_path(raw_path) or {
-		return infra.err_resp(.bad_request, err.msg(), 'invalid_request_path')
+	if !already_admitted {
+		validate_request_path(raw_path) or {
+			return infra.err_resp(.bad_request, err.msg(), 'invalid_request_path')
+		}
 	}
 	path := if raw_path.len > 1 { raw_path.trim_right('/') } else { raw_path }
 	if req.method == .options {
-		return cors_preflight_resp_for_req(req, path)
+		return h.cors_preflight_resp(req, path)
 	}
-	query := parse_query_params(req.url)
+	query := if req.url.contains('?') { parse_query_params(req.url) } else { map[string]string{} }
 	if !already_admitted {
 		if !h.check_loopback_dns_rebinding(req, path) {
-			return apply_cors_for_req(infra.err_resp(.forbidden, 'Forbidden: non-loopback Host/Origin on loopback-bound endpoint', 'dns_rebinding_blocked'), req, path)
+			return h.apply_cors(infra.err_resp(.forbidden, 'Forbidden: non-loopback Host/Origin on loopback-bound endpoint', 'dns_rebinding_blocked'), req, path)
 		}
 		auth_ok, auth_status, auth_code := h.check_scoped_auth(req, path)
 		if !auth_ok {
@@ -186,7 +311,7 @@ fn (mut h Handler) handle_with_peer_admitted(req nhttp.Request, peer_ip string, 
 			} else {
 				'Unauthorized'
 			}
-			return apply_cors_for_req(infra.err_resp(auth_status, auth_msg, auth_code), req, path)
+			return h.apply_cors(infra.err_resp(auth_status, auth_msg, auth_code), req, path)
 		}
 		if path != '/health' && h.security_st.rate_limiter != unsafe { nil }
 			&& !rate_limit_allow_client_with_state(mut h.security_st.rate_limiter, request_client_key_trusted(req, peer_ip, h.security_st.trusted_proxies), h.security_st.rate_limit_rps) {
@@ -194,20 +319,20 @@ fn (mut h Handler) handle_with_peer_admitted(req nhttp.Request, peer_ip string, 
 			rl_resp.header.set(.retry_after, '1')
 			infra.header_add_custom_logged(mut rl_resp.header, 'X-RateLimit-Window', '1')
 			infra.header_add_custom_logged(mut rl_resp.header, 'X-RateLimit-Remaining', '0')
-			return apply_cors_for_req(rl_resp, req, path)
+			return h.apply_cors(rl_resp, req, path)
 		}
 	}
 	if req.method in [.post, .put, .patch, .delete] && h.has_valid_session_cookie(req)
 		&& !h.has_valid_scoped_or_master_key(req, path) {
 		write_hdr := infra.header_get_custom_opt(req.header, 'X-ESV-Write').trim_space()
 		if write_hdr != '1' {
-			return apply_cors_for_req(infra.err_resp(.forbidden, 'Forbidden: X-ESV-Write: 1 header required for cookie-authenticated writes', 'csrf_header_required'), req, path)
+			return h.apply_cors(infra.err_resp(.forbidden, 'Forbidden: X-ESV-Write: 1 header required for cookie-authenticated writes', 'csrf_header_required'), req, path)
 		}
 	}
 	if req.method in [.post, .put, .patch, .delete] {
 		req_nonce := infra.header_get_custom_opt(req.header, 'X-ESV-Nonce').trim_space()
 		if req_nonce.len > 0 && !check_http_nonce_replay_with_state(mut h.security_st.nonce_replay, req_nonce) {
-			return apply_cors_for_req(infra.err_resp(.conflict, 'Duplicate X-ESV-Nonce detected', 'replay_detected'), req, path)
+			return h.apply_cors(infra.err_resp(.conflict, 'Duplicate X-ESV-Nonce detected', 'replay_detected'), req, path)
 		}
 	}
 	mut acquired_tenant_key := ''
@@ -215,11 +340,11 @@ fn (mut h Handler) handle_with_peer_admitted(req nhttp.Request, peer_ip string, 
 		&& path != '/ready' && path != '/health/ready' && path != '/favicon.ico' {
 		presented := extract_presented_api_key(req)
 		if presented.len == 0 {
-			return apply_cors_for_req(infra.err_resp(.unauthorized, 'Tenant API key required', 'missing_api_key'), req, path)
+			return h.apply_cors(infra.err_resp(.unauthorized, 'Tenant API key required', 'missing_api_key'), req, path)
 		}
 		dec := h.security_st.tenant_quotas.authenticate_and_acquire_at(presented, '', i64(time.sys_mono_now()))
 		if !dec.allowed {
-			return apply_cors_for_req(infra.err_resp(dec.status, 'Tenant quota or authentication rejected', dec.error_code), req, path)
+			return h.apply_cors(infra.err_resp(dec.status, 'Tenant quota or authentication rejected', dec.error_code), req, path)
 		}
 		acquired_tenant_key = presented
 	}
@@ -237,7 +362,7 @@ fn (mut h Handler) handle_with_peer_admitted(req nhttp.Request, peer_ip string, 
 		if res := h.infra_st.lane_admission.admit('inference', 1) {
 			lane_res = res
 			if lane_res.outcome == .shed_enforced {
-				return apply_cors_for_req(infra.err_resp(.too_many_requests, 'Inference lane overloaded', 'lane_admission_shed'), req, path)
+				return h.apply_cors(infra.err_resp(.too_many_requests, 'Inference lane overloaded', 'lane_admission_shed'), req, path)
 			}
 		}
 	}
@@ -250,13 +375,13 @@ fn (mut h Handler) handle_with_peer_admitted(req nhttp.Request, peer_ip string, 
 		&& path in ['/v1/chat/completions', '/v1/completions', '/v1/responses', '/v1/messages',
 			'/v1/v1/messages', '/v1/embeddings', '/v1/rerank', '/v1/decisions'] {
 		if h.guest_guard_active_fn() {
-			return apply_cors_for_req(infra.err_resp(.service_unavailable, 'Server is sleeping; call POST /wake to resume inference', 'server_sleeping'), req, path)
+			return h.apply_cors(infra.err_resp(.service_unavailable, 'Server is sleeping; call POST /wake to resume inference', 'server_sleeping'), req, path)
 		}
 	}
 	mut p3_st := admin.p3_compat_state(mut h.admin_st)
 	if sup_resp := p3_st.check_supervisor_inference_gate(path) {
 		p3_st.record_live_request(req.method.str(), path, sup_resp.status_code, 0.0)
-		return apply_cors_for_req(sup_resp, req, path)
+		return h.apply_cors(sup_resp, req, path)
 	}
 	t0 := time.sys_mono_now()
 	req_id := infra.resolve_request_id(h.infra_st.req_id_state, req)
@@ -266,11 +391,12 @@ fn (mut h Handler) handle_with_peer_admitted(req nhttp.Request, peer_ip string, 
 		infra.header_add_custom_logged(mut routed_req.header, 'X-Request-Id', req_id)
 	}
 	span_tid := sys.current_thread_id()
+	route_tmpl := canonical_trace_route_template(path)
 	span_id, span_start_ns := infra.live_trace_span_enter(mut h.infra_st, 'route',
-		'${req.method.str()} ${path}', span_tid)
+		'${req.method.str()} ${route_tmpl}', span_tid)
 	raw_route_resp := h.handle_route(routed_req, path, query)
 	infra.live_trace_span_exit(mut h.infra_st, span_id, span_tid, span_start_ns)
-	resp := infra.apply_request_id_header(apply_cors_for_req(raw_route_resp, req, path), req_id)
+	resp := infra.apply_request_id_header(h.apply_cors(raw_route_resp, req, path), req_id)
 	elapsed_ms := f64(time.sys_mono_now() - t0) / 1_000_000.0
 	p3_st.record_live_request(req.method.str(), path, resp.status_code, elapsed_ms)
 	h.infra_st.record_api_monitor(telemetry.ApiMonitorRecord{
@@ -407,11 +533,19 @@ fn (h &Handler) has_llm_backend() bool {
 	return h.opts.model != unsafe { nil } && h.opts.model.active_arch.family != .embedding_gemma2
 }
 
-fn health_hardware_json() string {
+fn health_hardware_json(tel_vram_used u64, tel_vram_total u64) string {
 	hw := sys.probe_hardware_resources_cached('/', 2000)
+	vram_total := if hw.gpu_vram_total_bytes > 0 { hw.gpu_vram_total_bytes } else { tel_vram_total }
+	vram_free := if hw.gpu_vram_total_bytes > 0 {
+		hw.gpu_vram_free_bytes
+	} else if tel_vram_total >= tel_vram_used {
+		tel_vram_total - tel_vram_used
+	} else {
+		u64(0)
+	}
 	gc := sys.read_host_gc_usage()
 	denials, _, _ := sys.host_ram_guard_stats()
-	return '{"host_ram_total_bytes":${hw.host_ram_total_bytes},"host_ram_available_bytes":${hw.host_ram_available_bytes},"effective_available_bytes":${hw.effective_available_bytes},"allocatable_bytes":${hw.allocatable_bytes},"reserve_headroom_bytes":${hw.reserve_headroom_bytes},"inflight_reserved_bytes":${hw.inflight_reserved_bytes},"pinned_live_bytes":${hw.pinned_live_bytes},"process_rss_bytes":${hw.process_rss_bytes},"gc_heap_bytes":${gc.heap_bytes},"gc_free_bytes":${gc.free_bytes},"gc_unmapped_bytes":${gc.unmapped_bytes},"cgroup_active":${hw.cgroup_active},"cgroup_limit_bytes":${hw.cgroup_limit_bytes},"cgroup_high_bytes":${hw.cgroup_high_bytes},"cgroup_max_bytes":${hw.cgroup_max_bytes},"gpu_vram_free_bytes":${hw.gpu_vram_free_bytes},"gpu_vram_total_bytes":${hw.gpu_vram_total_bytes},"disk_free_bytes":${hw.disk_free_bytes},"bottleneck":${infra.jstr(hw.bottleneck.str())},"host_ram_guard_denials_total":${denials}}'
+	return '{"host_ram_total_bytes":${hw.host_ram_total_bytes},"host_ram_available_bytes":${hw.host_ram_available_bytes},"effective_available_bytes":${hw.effective_available_bytes},"allocatable_bytes":${hw.allocatable_bytes},"reserve_headroom_bytes":${hw.reserve_headroom_bytes},"inflight_reserved_bytes":${hw.inflight_reserved_bytes},"pinned_live_bytes":${hw.pinned_live_bytes},"process_rss_bytes":${hw.process_rss_bytes},"gc_heap_bytes":${gc.heap_bytes},"gc_free_bytes":${gc.free_bytes},"gc_unmapped_bytes":${gc.unmapped_bytes},"cgroup_active":${hw.cgroup_active},"cgroup_limit_bytes":${hw.cgroup_limit_bytes},"cgroup_high_bytes":${hw.cgroup_high_bytes},"cgroup_max_bytes":${hw.cgroup_max_bytes},"gpu_vram_free_bytes":${vram_free},"gpu_vram_total_bytes":${vram_total},"disk_free_bytes":${hw.disk_free_bytes},"bottleneck":${infra.jstr(hw.bottleneck.str())},"host_ram_guard_denials_total":${denials}}'
 }
 
 pub fn (mut h Handler) handle_route(req nhttp.Request, path string, query map[string]string) nhttp.Response {
@@ -419,7 +553,8 @@ pub fn (mut h Handler) handle_route(req nhttp.Request, path string, query map[st
 	if req.method == .trace || req.method == .connect {
 		return infra.err_resp(.method_not_allowed, 'Method ${req.method.str()} is not allowed', 'method_not_allowed')
 	}
-	infra.live_trace_record_hit(mut h.infra_st, 'route', '${req.method.str()} ${path}')
+	infra.live_trace_record_hit(mut h.infra_st, 'route',
+		'${req.method.str()} ${canonical_trace_route_template(path)}')
 	match path {
 		'/ping' {
 			return h.handle_ping(req)
@@ -485,7 +620,7 @@ pub fn (mut h Handler) handle_route(req nhttp.Request, path string, query map[st
 				ol_valid = pid.valid
 				ol_start_ticks = pid.start_ticks
 			}
-			return infra.json_resp(.ok, '{"status":"ok","served_name":${infra.jstr(cfg.served_name)},"epoch":${cfg.epoch},"active_jobs":${active},"sched_owner":"${h.owner_mode.mode_str()}","owner_loop_proc_identity_valid":${ol_valid},"owner_loop_proc_start_ticks":${ol_start_ticks},"eager_fallback":${h_tel.eager_fallback},"wiring_alarms_total":${h_alarms.len},"wiring_alarms":${admin.wiring_alarms_json(h_alarms)},"image_engine":${image_routes.image_engine_health_json(mut h.image_st)},"hardware":${health_hardware_json()},"capabilities":[${caps.join(',')}]}')
+			return infra.json_resp(.ok, '{"status":"ok","served_name":${infra.jstr(cfg.served_name)},"epoch":${cfg.epoch},"active_jobs":${active},"sched_owner":"${h.owner_mode.mode_str()}","owner_loop_proc_identity_valid":${ol_valid},"owner_loop_proc_start_ticks":${ol_start_ticks},"eager_fallback":${h_tel.eager_fallback},"wiring_alarms_total":${h_alarms.len},"wiring_alarms":${admin.wiring_alarms_json(h_alarms)},"image_engine":${image_routes.image_engine_health_json(mut h.image_st)},"hardware":${health_hardware_json(h_tel.cuda_vram_used_bytes, h_tel.cuda_vram_total_bytes)},"capabilities":[${caps.join(',')}]}')
 		}
 		'/' {
 			return h.handle_ollama_root(req)
@@ -920,7 +1055,7 @@ pub fn (mut h Handler) handle_route(req nhttp.Request, path string, query map[st
 			b_df_ctx := h.metrics.dflash_ctx_kv_appends_total
 			h.metrics.mu.unlock()
 			b_tel := h.get_telemetry_snapshot()
-			sched_m := if h.sched != unsafe { nil } { h.sched.metrics() } else { scheduler.SchedulerMetrics{} }
+			sched_m := infra_to_sched_metrics(&b_tel.sched_m)
 			sb := b_tel.stage_breakdown
 			stage_profiling_enabled := if h.opts.model != unsafe { nil } {
 				sb.enabled

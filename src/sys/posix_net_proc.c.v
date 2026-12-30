@@ -31,6 +31,9 @@ mut:
 @[typedef]
 struct C.posix_spawn_file_actions_t {}
 
+@[typedef]
+struct C.posix_spawnattr_t {}
+
 fn C.poll(fds &C.pollfd, nfds u64, timeout int) int
 @[nonnull: 'iov']
 @[noescape: 'iov']
@@ -40,6 +43,10 @@ fn C.posix_spawn_file_actions_destroy(file_actions &C.posix_spawn_file_actions_t
 fn C.posix_spawn_file_actions_addopen(file_actions &C.posix_spawn_file_actions_t, fd i32, path &char, oflag i32, mode u32) i32
 fn C.posix_spawn_file_actions_adddup2(file_actions &C.posix_spawn_file_actions_t, fd i32, newfd i32) i32
 fn C.posix_spawn_file_actions_addclose(file_actions &C.posix_spawn_file_actions_t, fd i32) i32
+fn C.posix_spawnattr_init(attr &C.posix_spawnattr_t) i32
+fn C.posix_spawnattr_destroy(attr &C.posix_spawnattr_t) i32
+fn C.posix_spawnattr_setflags(attr &C.posix_spawnattr_t, flags i16) i32
+fn C.posix_spawnattr_setpgroup(attr &C.posix_spawnattr_t, pgroup i32) i32
 fn C.sched_yield() int
 
 fn os_pollrdhup() i16 {
@@ -185,9 +192,7 @@ pub fn fcntl_setfd(fd int, flags int) int {
 	return int(C.fcntl(i32(fd), i32(C.F_SETFD), flags))
 }
 
-// posix_spawn_argv spawns `bin` via posix_spawnp with optional stdin redirection,
-// stdout/stderr dup2 targets, and child-side close_fds. Returns (spawn_rc, pid).
-pub fn posix_spawn_argv(bin string, args []string, env_pairs []string, stdin_path string, stdout_fd int, stderr_fd int, close_fds []int) (int, int) {
+fn posix_spawn_argv_ex(bin string, args []string, env_pairs []string, stdin_path string, stdout_fd int, stderr_fd int, close_fds []int, new_pgroup bool) (int, int) {
 	mut actions := C.posix_spawn_file_actions_t{}
 	init_rc := int(C.posix_spawn_file_actions_init(&actions))
 	if init_rc != 0 {
@@ -232,9 +237,44 @@ pub fn posix_spawn_argv(bin string, args []string, env_pairs []string, stdin_pat
 		c_envp[i] = &char(s.str)
 	}
 	mut pid := int(0)
+	if new_pgroup {
+		mut attr := C.posix_spawnattr_t{}
+		attr_rc := int(C.posix_spawnattr_init(&attr))
+		if attr_rc != 0 {
+			return attr_rc, -1
+		}
+		defer {
+			_ = C.posix_spawnattr_destroy(&attr)
+		}
+		flag_rc := int(C.posix_spawnattr_setflags(&attr, i16(C.POSIX_SPAWN_SETPGROUP)))
+		if flag_rc != 0 {
+			return flag_rc, -1
+		}
+		pg_rc := int(C.posix_spawnattr_setpgroup(&attr, i32(0)))
+		if pg_rc != 0 {
+			return pg_rc, -1
+		}
+		spawn_rc := int(C.posix_spawnp(&pid, &char(bin.str), &actions, &attr,
+			c_argv.data, c_envp.data))
+		return spawn_rc, pid
+	}
 	spawn_rc := int(C.posix_spawnp(&pid, &char(bin.str), &actions, unsafe { nil },
 		c_argv.data, c_envp.data))
 	return spawn_rc, pid
+}
+
+// posix_spawn_argv spawns `bin` via posix_spawnp with optional stdin redirection,
+// stdout/stderr dup2 targets, and child-side close_fds. Returns (spawn_rc, pid).
+pub fn posix_spawn_argv(bin string, args []string, env_pairs []string, stdin_path string, stdout_fd int, stderr_fd int, close_fds []int) (int, int) {
+	return posix_spawn_argv_ex(bin, args, env_pairs, stdin_path, stdout_fd, stderr_fd,
+		close_fds, false)
+}
+
+// posix_spawn_argv_pgroup spawns `bin` in its own new process group (pgroup = 0)
+// so kill(-pid, SIGKILL) terminates the entire subprocess tree.
+pub fn posix_spawn_argv_pgroup(bin string, args []string, env_pairs []string, stdin_path string, stdout_fd int, stderr_fd int, close_fds []int) (int, int) {
+	return posix_spawn_argv_ex(bin, args, env_pairs, stdin_path, stdout_fd, stderr_fd,
+		close_fds, true)
 }
 
 pub fn waitpid(pid int, options int) (int, int) {

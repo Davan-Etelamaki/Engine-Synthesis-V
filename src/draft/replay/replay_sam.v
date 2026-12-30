@@ -10,6 +10,8 @@ pub const suffix_long_k = 8
 pub const suffix_min_match = 6
 pub const suffix_max_match = 128
 pub const suffix_policy_buckets = 5
+pub const suffix_index_max_keys = 65536
+pub const suffix_index_gen_max_keys = suffix_index_max_keys / 2
 
 pub struct ReplayConfig {
 pub:
@@ -74,6 +76,9 @@ pub:
 pub mut:
 	short_table map[u64]SuffixRingBucket
 	long_table  map[u64]SuffixRingBucket
+	prev_short  map[u64]SuffixRingBucket
+	prev_long   map[u64]SuffixRingBucket
+	epoch       u64
 	indexed     int
 }
 
@@ -266,10 +271,21 @@ fn hash_slice(tokens []u32, end_idx int, k int) u64 {
 	return h
 }
 
+fn (mut si SuffixIndex) rotate_epoch() {
+	si.prev_short = si.short_table
+	si.prev_long = si.long_table
+	si.short_table = map[u64]SuffixRingBucket{}
+	si.long_table = map[u64]SuffixRingBucket{}
+	si.epoch++
+}
+
 pub fn (mut si SuffixIndex) update(tokens []u32) {
 	if tokens.len < si.indexed {
 		si.short_table = map[u64]SuffixRingBucket{}
 		si.long_table = map[u64]SuffixRingBucket{}
+		si.prev_short = map[u64]SuffixRingBucket{}
+		si.prev_long = map[u64]SuffixRingBucket{}
+		si.epoch = 0
 		si.indexed = 0
 	}
 	if tokens.len <= suffix_short_k {
@@ -278,11 +294,23 @@ pub fn (mut si SuffixIndex) update(tokens []u32) {
 	start := if si.indexed > suffix_short_k - 1 { si.indexed } else { suffix_short_k - 1 }
 	for end_idx := start; end_idx < tokens.len - 1; end_idx++ {
 		h3 := hash_slice(tokens, end_idx, suffix_short_k)
+		is_new_h3 := h3 !in si.short_table
+		mut need_rotate := is_new_h3 && si.short_table.len >= suffix_index_gen_max_keys
+		mut h8 := u64(0)
+		has_h8 := end_idx >= suffix_long_k - 1
+		if has_h8 {
+			h8 = hash_slice(tokens, end_idx, suffix_long_k)
+			if h8 !in si.long_table && si.long_table.len >= suffix_index_gen_max_keys {
+				need_rotate = true
+			}
+		}
+		if need_rotate {
+			si.rotate_epoch()
+		}
 		mut b3 := si.short_table[h3]
 		b3.push(end_idx)
 		si.short_table[h3] = b3
-		if end_idx >= suffix_long_k - 1 {
-			h8 := hash_slice(tokens, end_idx, suffix_long_k)
+		if has_h8 {
 			mut b8 := si.long_table[h8]
 			b8.push(end_idx)
 			si.long_table[h8] = b8
@@ -333,11 +361,21 @@ pub fn (mut si SuffixIndex) match_fast(tokens []u32, want int) SuffixMatch {
 		if rb8 := si.long_table[h8] {
 			best_m, best_end = scan_ring_bucket(tokens, rb8, min_m, max_m, best_m, best_end)
 		}
+		if best_m < max_m {
+			if rb8p := si.prev_long[h8] {
+				best_m, best_end = scan_ring_bucket(tokens, rb8p, min_m, max_m, best_m, best_end)
+			}
+		}
 	}
 	if best_m < suffix_long_k && n >= suffix_short_k {
 		h3 := hash_slice(tokens, n - 1, suffix_short_k)
 		if rb3 := si.short_table[h3] {
 			best_m, best_end = scan_ring_bucket(tokens, rb3, min_m, max_m, best_m, best_end)
+		}
+		if best_m < suffix_long_k {
+			if rb3p := si.prev_short[h3] {
+				best_m, best_end = scan_ring_bucket(tokens, rb3p, min_m, max_m, best_m, best_end)
+			}
 		}
 	}
 	if best_end < 0 {

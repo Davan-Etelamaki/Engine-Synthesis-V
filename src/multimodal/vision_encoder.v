@@ -19,6 +19,7 @@ pub mut:
 	device_ptrs   map[string]voidptr // non-owned pointers into the model 'weights' arena; never freed by close()
 	cache         MultimodalCache
 	encoder_cache VisionEncoderCache = new_vision_encoder_cache(64, 512 * 1024 * 1024)
+	pos_embed_sha &PosEmbedShaCache  = new_pos_embed_sha_cache()
 	gpu_mu        &sync.Mutex        = sync.new_mutex()
 }
 
@@ -81,6 +82,16 @@ pub fn (mut v VisionEncoder) evict_caches_for_pressure() int {
 }
 
 pub fn (mut ve VisionEncoder) close() {
+	ve.gpu_mu.lock()
+	defer {
+		ve.gpu_mu.unlock()
+	}
+	if ve.gpu_stream != unsafe { nil } && cuda.is_cuda_enabled() {
+		rc := cuda.stream_synchronize(ve.gpu_stream)
+		if rc != 0 {
+			eprintln('[vision] WARN: stream_synchronize in close() failed: rc=${rc}')
+		}
+	}
 	ve.gpu_arena.free_all(ve.gpu_stream)
 	if ve.gpu_stream != unsafe { nil } {
 		cuda.stream_destroy(ve.gpu_stream)
@@ -547,6 +558,7 @@ fn (mut ve VisionEncoder) cache_raw_image(raw []u8, result EncodedImageTokens, v
 	mut present := false
 	if prev_tokens := ve.cache.get_image_tokens(raw_key) {
 		if _ := ve.cache.get_image_ptr(raw_key) {
+			ve.cache.release_image_ptr(raw_key)
 			if prev_tokens != result.num_tokens {
 				return error('multimodal raw image cache token mismatch for key ${raw_key}: cached=${prev_tokens} encoded=${result.num_tokens}')
 			}
@@ -556,8 +568,10 @@ fn (mut ve VisionEncoder) cache_raw_image(raw []u8, result EncodedImageTokens, v
 	if !present {
 		if !ve.cache.insert_owned_image(raw_key, result.num_tokens, raw) {
 			eprintln('[vision] WARN: multimodal raw image cache rejected key=${raw_key} bytes=${raw.len}')
+			return
 		}
 	}
+	ve.cache.register_raw_key_hash(raw_key, result.img_hash)
 }
 
 fn vision_embed_cache_key_for_vcfg(raw []u8, vcfg VisionModelConfig, default_max_pixels int) (u64, bool) {

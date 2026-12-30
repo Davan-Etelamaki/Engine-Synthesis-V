@@ -346,6 +346,24 @@ fn test_graph_bucket_key_all_new_fields_discriminate() {
 		},
 		cuda.GraphBucketKey{
 			...base
+			moe_budget_tokens: 128
+			moe_budget_rows:   6
+		},
+		cuda.GraphBucketKey{
+			...base
+			moe_budget_tokens: 128
+			moe_budget_rows:   6
+			moe_budget_top_k:  8
+		},
+		cuda.GraphBucketKey{
+			...base
+			moe_budget_tokens:      128
+			moe_budget_rows:        6
+			moe_budget_top_k:       8
+			moe_budget_root_stride: 3
+		},
+		cuda.GraphBucketKey{
+			...base
 			aqua_active: true
 		},
 		cuda.GraphBucketKey{

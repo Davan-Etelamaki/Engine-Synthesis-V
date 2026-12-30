@@ -37,7 +37,7 @@ struct C.stat {
 	st_ctim C.timespec
 }
 
-fn C.lstat(pathname &char, buf &C.stat) int
+fn C.fstatat(dirfd i32, pathname &char, buf &C.stat, flags i32) int
 fn C.flock(fd i32, operation i32) i32
 fn C.fsync(fd i32) i32
 fn C.write(fd i32, buf voidptr, count u64) i64
@@ -148,6 +148,7 @@ struct CompileTask {
 	label     string
 	cmd       string
 	args      []string
+	work_dir  string
 	tmp_obj   string
 	final_obj string
 	dep_tmp   string
@@ -403,45 +404,6 @@ fn extract_fn_bucket_key(item string) string {
 	return ''
 }
 
-fn split_body_into_chunks(body string, num_chunks int) []string {
-	mut buckets := []strings.Builder{len: num_chunks, init: strings.new_builder(body.len / num_chunks + 4096)}
-	mut item_start := 0
-	mut line_start := 0
-	mut pp_depth := 0
-	for line_start < body.len {
-		line_end := body.index_after('\n', line_start) or { body.len }
-		line := body[line_start..line_end]
-		if line.starts_with('#if') {
-			pp_depth++
-		} else if line.starts_with('#endif') && pp_depth > 0 {
-			pp_depth--
-		}
-		next_pos := if line_end < body.len { line_end + 1 } else { body.len }
-		if line == '}' && pp_depth == 0 {
-			item := body[item_start..next_pos]
-			key := extract_fn_bucket_key(item)
-			idx := int(fnv1a_64(key) % u64(num_chunks))
-			buckets[idx].write_string(item)
-			item_start = next_pos
-		}
-		line_start = next_pos
-	}
-	if item_start < body.len {
-		tail := body[item_start..]
-		if tail.trim_space().len > 0 {
-			buckets[0].write_string(tail)
-		}
-	}
-	mut chunks := []string{cap: num_chunks}
-	for mut b in buckets {
-		s := b.str()
-		if s.len > 0 {
-			chunks << s
-		}
-	}
-	return chunks
-}
-
 fn parse_depfile_paths(dep_text string) []string {
 	cleaned := dep_text.replace('\\\r\n', ' ').replace('\\\n', ' ')
 	colon := cleaned.index(': ') or {
@@ -477,7 +439,9 @@ fn parse_depfile_paths(dep_text string) []string {
 
 fn pcc_settled_stat_sig_2s(path string, now_ns i64) string {
 	mut st := C.stat{}
-	if C.lstat(&char(path.str), &st) != 0 {
+	// Follow symlinks via fstatat(AT_FDCWD, path, &st, 0) so edits to symlink
+	// targets always invalidate cached SHA-256 digests.
+	if C.fstatat(C.AT_FDCWD, &char(path.str), &st, 0) != 0 {
 		return ''
 	}
 	mt_ns := i64(st.st_mtim.tv_sec) * 1_000_000_000 + i64(st.st_mtim.tv_nsec)
@@ -486,26 +450,6 @@ fn pcc_settled_stat_sig_2s(path string, now_ns i64) string {
 		return ''
 	}
 	return '${st.st_dev}:${st.st_ino}:${st.st_size}:${mt_ns}:${ct_ns}'
-}
-
-fn compute_deps_sig(dep_path string) !string {
-	dep_text := os.read_file(dep_path) or { return error('missing depfile ${dep_path}') }
-	paths := parse_depfile_paths(dep_text)
-	if paths.len == 0 {
-		return error('empty depfile ${dep_path}')
-	}
-	now_ns := time.now().unix_nano()
-	mut sb := strings.new_builder(paths.len * 96)
-	for p in paths {
-		sig := pcc_settled_stat_sig_2s(p, now_ns)
-		if sig.len > 0 {
-			sb.writeln('R\t${p}\t${sig}')
-			continue
-		}
-		data := os.read_bytes(p) or { return error('missing dep ${p}') }
-		sb.writeln('H\t${p}\t${sha256.sum(data).hex()}')
-	}
-	return sha256.hexhash(sb.str())
 }
 
 fn fsync_dir_pcc(dir string) ! {
@@ -622,34 +566,54 @@ fn collect_behavior_env_sig() string {
 	return sha256.hexhash(sb.str())
 }
 
-fn component_compiler_signature(cc_path string) string {
-	mut sb := strings.new_builder(256)
-	sb.writeln('cc:${compiler_signature(cc_path)}')
-	for prog in ['cc1', 'cc1plus', 'as', 'ld', 'ld.lld'] {
-		rc, out := run_exec(cc_path, ['-print-prog-name=${prog}'])
-		if rc == 0 {
-			p := out.trim_space()
-			if p.len > 0 && p != prog && os.is_file(p) {
-				sb.writeln('${prog}:${compiler_signature(os.real_path(p))}')
-			}
-		}
-	}
-	rc_crt, out_crt := run_exec(cc_path, ['-print-file-name=crt1.o'])
-	if rc_crt == 0 {
-		p := out_crt.trim_space()
-		if p.len > 0 && p != 'crt1.o' && os.is_file(p) {
-			sb.writeln('crt1:${compiler_signature(os.real_path(p))}')
-		}
-	}
-	return sha256.hexhash(sb.str())
-}
-
 fn run_exec(cmd string, args []string) (int, string) {
 	mut argv := []string{cap: args.len + 1}
 	argv << cmd
 	argv << args
 	res := os.exec(argv)
 	return res.exit_code, res.output
+}
+
+fn run_exec_in_dir(cmd string, args []string, work_dir string) (int, string) {
+	if work_dir == '' {
+		return run_exec(cmd, args)
+	}
+	// Use `env -C <work_dir>` via `os.exec` (single merged stdout+stderr pipe)
+	// to avoid any two-pipe stdout/stderr deadlock on large compiler diagnostics.
+	mut argv := []string{cap: args.len + 4}
+	argv << 'env'
+	argv << '-C'
+	argv << work_dir
+	argv << cmd
+	argv << args
+	res := os.exec(argv)
+	return res.exit_code, res.output
+}
+
+fn all_include_flags_abs(flags []string) bool {
+	two_tok := ['-I', '-isystem', '-include', '-iquote', '-idirafter', '-imacros', '-B', '--sysroot']
+	glued := ['-I', '-isystem', '-include', '-iquote', '-idirafter', '-imacros', '-B', '--sysroot=']
+	mut i := 0
+	for i < flags.len {
+		tok := flags[i]
+		if tok in two_tok {
+			if i + 1 < flags.len && !flags[i + 1].starts_with('/') {
+				return false
+			}
+			i += 2
+			continue
+		}
+		for pfx in glued {
+			if tok.starts_with(pfx) && tok.len > pfx.len {
+				if !tok[pfx.len..].starts_with('/') {
+					return false
+				}
+				break
+			}
+		}
+		i++
+	}
+	return true
 }
 
 fn resolve_compiler_path(cc string) string {
@@ -660,16 +624,6 @@ fn resolve_compiler_path(cc string) string {
 		return os.real_path(found)
 	}
 	return cc
-}
-
-fn compiler_signature(cc_path string) string {
-	now_ns := time.now().unix_nano()
-	sig := pcc_settled_stat_sig_2s(cc_path, now_ns)
-	if sig.len > 0 {
-		return '${cc_path}:R:${sig}'
-	}
-	data := os.read_bytes(cc_path) or { return cc_path }
-	return '${cc_path}:H:${sha256.sum(data).hex()}'
 }
 
 struct WorkCursor {
@@ -716,23 +670,34 @@ fn dynamic_pool_jobs(base_jobs int, max_jobs int, work_tmp string, lane_pid int)
 	return avail
 }
 
-fn run_compile_pool(tasks []CompileTask, jobs int) ! {
+fn run_compile_pool_cached(tasks []CompileTask, jobs int, mut shc StatHashCache) ! {
 	if tasks.len == 0 {
 		return
 	}
 	work_tmp := os.getenv('ESV_FV_WORK_TMP')
 	lane_pid := os.getenv('ESV_FV_LANE_PID').int()
 	max_env := os.getenv('ESV_FV_MAX_TOTAL').int()
-	max_jobs := if max_env > jobs { max_env } else { jobs }
+	// Enforce hard < 50% CPU cap unconditionally on both base_jobs and max_jobs.
+	nr := runtime.nr_cpus()
+	hard_cap := if nr > 2 { (nr - 1) / 2 } else { 1 }
+	mut base_jobs := if jobs > hard_cap { hard_cap } else { jobs }
+	if base_jobs < 1 {
+		base_jobs = 1
+	}
+	mut max_jobs := if max_env > base_jobs { max_env } else { base_jobs }
+	if max_jobs > hard_cap {
+		max_jobs = hard_cap
+	}
 	worker_count := if max_jobs < tasks.len { max_jobs } else { tasks.len }
 	mut cursor := &WorkCursor{}
 	mut idx_mu := sync.new_mutex()
 	mut results := []TaskResult{len: tasks.len}
+	shc_void := voidptr(&shc)
 	mut threads := []thread{cap: worker_count}
 	for w in 0 .. worker_count {
-		threads << spawn fn [w, jobs, max_jobs, work_tmp, lane_pid] (tasks []CompileTask, mut cursor &WorkCursor, mut idx_mu &sync.Mutex, mut results []TaskResult) {
+		threads << spawn fn [w, base_jobs, max_jobs, work_tmp, lane_pid, shc_void] (tasks []CompileTask, mut cursor &WorkCursor, mut idx_mu &sync.Mutex, mut results []TaskResult) {
 			for {
-				for w >= dynamic_pool_jobs(jobs, max_jobs, work_tmp, lane_pid) {
+				for w >= dynamic_pool_jobs(base_jobs, max_jobs, work_tmp, lane_pid) {
 					idx_mu.lock()
 					done := cursor.idx >= tasks.len
 					idx_mu.unlock()
@@ -751,7 +716,8 @@ fn run_compile_pool(tasks []CompileTask, jobs int) ! {
 				t := tasks[i]
 				mut ok := true
 				mut err_out := ''
-				with_pcc_lock('${t.final_obj}.lock', fn [t] () ! {
+				with_pcc_lock('${t.final_obj}.lock', fn [t, shc_void] () ! {
+					mut local_shc := unsafe { &StatHashCache(shc_void) }
 					// Re-check cache after acquiring single-flight lock so concurrent
 					// builds/workers never duplicate compilation of the same object.
 					if os.is_file(t.final_obj) && os.file_size(t.final_obj) > 0 {
@@ -760,13 +726,13 @@ fn run_compile_pool(tasks []CompileTask, jobs int) ! {
 						}
 						if os.is_file(t.dep_final) && os.is_file(t.sig_path) {
 							saved := (os.read_file(t.sig_path) or { '' }).trim_space()
-							cur := compute_deps_sig(t.dep_final) or { '' }
+							cur := compute_deps_sig_cached(t.dep_final, mut local_shc, '') or { '' }
 							if saved != '' && saved == cur {
 								return
 							}
 						}
 					}
-					rc, out := run_exec(t.cmd, t.args)
+					rc, out := run_exec_in_dir(t.cmd, t.args, t.work_dir)
 					if rc != 0 || !os.is_file(t.tmp_obj) || os.file_size(t.tmp_obj) <= 0 {
 						if os.is_file(t.tmp_obj) {
 							os.rm(t.tmp_obj) or { eprintln('WARN [prod-pcc] rm ${t.tmp_obj}: ${err}') }
@@ -790,7 +756,7 @@ fn run_compile_pool(tasks []CompileTask, jobs int) ! {
 							eprintln('WARN [prod-pcc] fsync ${t.dep_final}: ${err}')
 						}
 						if t.sig_path != '' {
-							sig := compute_deps_sig(t.dep_final) or {
+							sig := compute_deps_sig_cached(t.dep_final, mut local_shc, '') or {
 								return error('compute_deps_sig failed for ${t.dep_final}: ${err}')
 							}
 							atomic_write_file(t.sig_path, sig) or {
@@ -912,20 +878,38 @@ fn main() {
 		eprintln(err.msg())
 		exit(2)
 	}
-	parsed := parse_build_command(cfg.cproj_dir) or {
+	abs_cproj := os.real_path(cfg.cproj_dir)
+	abs_cache_dir := os.abs_path(cfg.cache_dir)
+	abs_out_path := os.abs_path(cfg.out_path)
+	os.mkdir_all(abs_cache_dir) or {
+		eprintln('prod-pcc: mkdir ${abs_cache_dir}: ${err}')
+		exit(1)
+	}
+	mut shc := load_stat_hash_cache(abs_cache_dir)
+	defer {
+		shc.save()
+	}
+	parsed := parse_build_command(abs_cproj) or {
 		eprintln('prod-pcc: ${err}')
 		exit(1)
 	}
 	cc_path := resolve_compiler_path(parsed.cc)
-	cc_sig := component_compiler_signature(cc_path)
+	cc_sig := component_compiler_signature_cached(cc_path, mut shc)
 	env_sig := collect_behavior_env_sig()
 	is_clang := os.base(parsed.cc).starts_with('clang')
 	ccache_path := if cfg.ccache != '' { resolve_compiler_path(cfg.ccache) } else { '' }
+	if ccache_path != '' {
+		os.setenv('CCACHE_NOHASHDIR', '1', true)
+		os.setenv('CCACHE_BASEDIR', abs_cproj, true)
+	}
 	flags_sig := sha256.hexhash('${cc_sig}\x00${env_sig}\x00${parsed.compile_flags.join('\x00')}')
+	can_rel_cproj := all_include_flags_abs(parsed.compile_flags)
+	mut cproj_compile_flags := parsed.compile_flags.clone()
+	cproj_compile_flags << '-ffile-prefix-map=${abs_cproj}=.'
 
-	pch_dir := os.join_path(cfg.cache_dir, 'pch')
-	units_dir := os.join_path(cfg.cache_dir, 'units')
-	support_dir := os.join_path(cfg.cache_dir, 'support')
+	pch_dir := os.join_path(abs_cache_dir, 'pch')
+	units_dir := os.join_path(abs_cache_dir, 'units')
+	support_dir := os.join_path(abs_cache_dir, 'support')
 	os.mkdir_all(pch_dir) or {
 		eprintln('prod-pcc: mkdir ${pch_dir}: ${err}')
 		exit(1)
@@ -939,7 +923,8 @@ fn main() {
 		exit(1)
 	}
 
-	// Stage 1: Split generated C into prefix (unit_0), declaration header, and hashed function buckets.
+	// Stage 1: Split generated C into prefix (unit_0), normalized declaration header,
+	// and module-grouped function chunks with content-addressed `_SL` string literals.
 	t_split := time.now()
 	gen_c := os.read_file(parsed.gen_c_path) or {
 		eprintln('prod-pcc: read ${parsed.gen_c_path}: ${err}')
@@ -951,13 +936,50 @@ fn main() {
 	}
 	prefix := gen_c[..vinit_idx + 1]
 	body := gen_c[vinit_idx + 1..]
-	clean_prefix, embeds_src := extract_embed_blobs(prefix)
-	mut header := modulecache.declaration_header(clean_prefix)
-	header += '\nvoid _vinit(void);\nvoid _vcleanup(void);\n'
-	chunks := split_body_into_chunks(body, cfg.chunks)
+	clean_prefix_raw, embeds_src := extract_embed_blobs(prefix)
+	mut clean_prefix_no_sl, sl_insert_pos, mut sl_tbl := extract_string_literals(clean_prefix_raw)
+	preserved_colliding_sl := exclude_colliding_sl_names([clean_prefix_no_sl, body], mut sl_tbl)
+	if preserved_colliding_sl.len > 0 {
+		clean_prefix_no_sl = '${clean_prefix_no_sl[..sl_insert_pos]}${preserved_colliding_sl}${clean_prefix_no_sl[sl_insert_pos..]}'
+	}
+	raw_header := modulecache.declaration_header(clean_prefix_no_sl) +
+		'\nvoid _vinit(void);\nvoid _vcleanup(void);\n'
+	hdr_rw, hdr_used_sl := rewrite_sl_refs(raw_header, &sl_tbl)
+	mut hdr_sl_set := map[string]bool{}
+	for sid in hdr_used_sl {
+		hdr_sl_set[sid] = true
+	}
+	header := if hdr_used_sl.len > 0 {
+		insert_sl_block_in_header(hdr_rw, format_sl_block(hdr_used_sl, &sl_tbl))
+	} else {
+		hdr_rw
+	}
+	u0_before_rw, u0_sl_before := rewrite_sl_refs(clean_prefix_no_sl[..sl_insert_pos], &sl_tbl)
+	u0_after_rw, u0_sl_after := rewrite_sl_refs(clean_prefix_no_sl[sl_insert_pos..], &sl_tbl)
+	mut u0_used_map := map[string]bool{}
+	for sid in u0_sl_before {
+		u0_used_map[sid] = true
+	}
+	for sid in u0_sl_after {
+		u0_used_map[sid] = true
+	}
+	mut u0_used_sl := u0_used_map.keys()
+	u0_used_sl.sort()
+	u0_src_text := if u0_used_sl.len > 0 {
+		'${u0_before_rw}${format_sl_block(u0_used_sl, &sl_tbl)}${u0_after_rw}'
+	} else {
+		'${u0_before_rw}${u0_after_rw}'
+	}
+	raw_chunks := split_body_into_chunks_grouped(body, cfg.chunks)
 	split_ms := time.since(t_split).milliseconds()
 
-	// Stage 2: Write declaration header and build/reuse PCH (on clang).
+	// Stage 1b: Build sound declaration dependency index for per-chunk cache keys.
+	t_decls := time.now()
+	decl_idx := build_header_decl_index(header)
+	decls_ms := time.since(t_decls).milliseconds()
+
+	// Stage 2: Write declaration header and build/reuse PCH (on clang) under a
+	// single-flight flock so concurrent builds never mix `.h.pch` and `.ext.sig`.
 	t_pch := time.now()
 	hdr_hash := sha256.hexhash(header)
 	hdr_path := os.join_path(pch_dir, '${hdr_hash}.h')
@@ -970,90 +992,122 @@ fn main() {
 	pch_base := sha256.hexhash('${hdr_hash}\x00${flags_sig}')
 	pch_path := os.join_path(pch_dir, '${pch_base}.h.pch')
 	pch_dep := os.join_path(pch_dir, '${pch_base}.h.d')
-	pch_sig_file := os.join_path(pch_dir, '${pch_base}.sig')
-	mut pch_deps_sig := ''
+	pch_sig_file := os.join_path(pch_dir, '${pch_base}.ext.sig')
+	mut ext_deps_sig := ''
 	mut pch_hit := false
+	// Fast path check before acquiring PCH flock.
 	if is_clang {
 		if os.is_file(pch_path) && os.is_file(pch_dep) && os.is_file(pch_sig_file) {
 			saved := (os.read_file(pch_sig_file) or { '' }).trim_space()
-			cur := compute_deps_sig(pch_dep) or { '' }
+			cur := compute_deps_sig_cached(pch_dep, mut shc, hdr_path) or { '' }
 			if saved != '' && saved == cur {
-				pch_deps_sig = cur
+				ext_deps_sig = cur
 				pch_hit = true
-			}
-		}
-		if !pch_hit {
-			pch_tmp := '${pch_path}.tmp.${os.getpid()}'
-			dep_tmp := '${pch_dep}.tmp.${os.getpid()}'
-			mut pch_args := parsed.compile_flags.clone()
-			pch_args << ['-MD', '-MF', dep_tmp, '-x', 'c-header', hdr_path, '-o', pch_tmp]
-			rc, out := run_exec(cc_path, pch_args)
-			if rc != 0 {
-				os.rm(pch_tmp) or {
-					eprintln('[prod_pcc] WARN: rm ${pch_tmp} failed: ${err}')
-				}
-				os.rm(dep_tmp) or {
-					eprintln('[prod_pcc] WARN: rm ${dep_tmp} failed: ${err}')
-				}
-				eprintln('FAIL [prod-pcc] PCH build:\n${out}')
-				exit(1)
-			}
-			os.mv(dep_tmp, pch_dep) or {
-				eprintln('[prod_pcc] WARN: mv ${dep_tmp} -> ${pch_dep} failed: ${err}')
-				os.rm(dep_tmp) or {
-					eprintln('[prod_pcc] WARN: rm ${dep_tmp} failed: ${err}')
-				}
-				os.rm(pch_tmp) or {
-					eprintln('[prod_pcc] WARN: rm ${pch_tmp} failed: ${err}')
-				}
-				exit(1)
-			}
-			os.mv(pch_tmp, pch_path) or {
-				os.rm(pch_tmp) or {
-					eprintln('[prod_pcc] WARN: rm ${pch_tmp} failed: ${err}')
-				}
-				eprintln('prod-pcc: mv pch: ${err}')
-				exit(1)
-			}
-			pch_deps_sig = compute_deps_sig(pch_dep) or { hdr_hash }
-			atomic_write_file(pch_sig_file, pch_deps_sig) or {
-				eprintln('WARN [prod-pcc] write ${pch_sig_file}: ${err}')
 			}
 		}
 	} else {
 		if os.is_file(pch_dep) && os.is_file(pch_sig_file) {
 			saved := (os.read_file(pch_sig_file) or { '' }).trim_space()
-			cur := compute_deps_sig(pch_dep) or { '' }
+			cur := compute_deps_sig_cached(pch_dep, mut shc, hdr_path) or { '' }
 			if saved != '' && saved == cur {
-				pch_deps_sig = cur
+				ext_deps_sig = cur
 				pch_hit = true
 			}
 		}
-		if !pch_hit {
-			dep_tmp := '${pch_dep}.tmp.${os.getpid()}'
-			mut dep_args := parsed.compile_flags.clone()
-			dep_args << ['-M', '-MF', dep_tmp, '-x', 'c-header', hdr_path]
-			rc, _ := run_exec(cc_path, dep_args)
-			if rc == 0 && os.is_file(dep_tmp) {
-				os.mv(dep_tmp, pch_dep) or {
-					eprintln('WARN [prod-pcc] mv ${dep_tmp} -> ${pch_dep}: ${err}')
-				}
-				pch_deps_sig = compute_deps_sig(pch_dep) or { hdr_hash }
-				atomic_write_file(pch_sig_file, pch_deps_sig) or {
-					eprintln('WARN [prod-pcc] write ${pch_sig_file}: ${err}')
-				}
-			} else {
-				if os.is_file(dep_tmp) {
-					os.rm(dep_tmp) or { eprintln('WARN [prod-pcc] rm ${dep_tmp}: ${err}') }
-				}
-				pch_deps_sig = hdr_hash
-			}
-		}
 	}
-	pch_key := sha256.hexhash('${pch_base}\x00${pch_deps_sig}')
+	if !pch_hit {
+		shc_void_pch := voidptr(shc)
+		mut pch_err := ''
+		with_pcc_lock('${pch_path}.lock', fn [is_clang, pch_path, pch_dep, pch_sig_file, hdr_path, hdr_hash, cc_path, parsed, pch_dir, shc_void_pch] () ! {
+			mut local_shc := unsafe { &StatHashCache(shc_void_pch) }
+			if is_clang {
+				if os.is_file(pch_path) && os.is_file(pch_dep) && os.is_file(pch_sig_file) {
+					saved := (os.read_file(pch_sig_file) or { '' }).trim_space()
+					cur := compute_deps_sig_cached(pch_dep, mut local_shc, hdr_path) or { '' }
+					if saved != '' && saved == cur {
+						return
+					}
+				}
+				pch_tmp := '${pch_path}.tmp.${os.getpid()}'
+				dep_tmp := '${pch_dep}.tmp.${os.getpid()}'
+				mut pch_args := parsed.compile_flags.clone()
+				pch_args << ['-MD', '-MF', dep_tmp, '-x', 'c-header', hdr_path, '-o', pch_tmp]
+				rc, out := run_exec(cc_path, pch_args)
+				if rc != 0 {
+					if os.is_file(pch_tmp) {
+						os.rm(pch_tmp) or { eprintln('WARN [prod-pcc] rm ${pch_tmp}: ${err}') }
+					}
+					if os.is_file(dep_tmp) {
+						os.rm(dep_tmp) or { eprintln('WARN [prod-pcc] rm ${dep_tmp}: ${err}') }
+					}
+					return error('PCH build:\n${out}')
+				}
+				fsync_file_pcc(dep_tmp) or {
+					os.rm(dep_tmp) or { eprintln('WARN [prod-pcc] rm ${dep_tmp}: ${err}') }
+					os.rm(pch_tmp) or { eprintln('WARN [prod-pcc] rm ${pch_tmp}: ${err}') }
+					return error('fsync ${dep_tmp}: ${err}')
+				}
+				os.mv(dep_tmp, pch_dep) or {
+					os.rm(dep_tmp) or { eprintln('WARN [prod-pcc] rm ${dep_tmp}: ${err}') }
+					os.rm(pch_tmp) or { eprintln('WARN [prod-pcc] rm ${pch_tmp}: ${err}') }
+					return error('mv ${dep_tmp} -> ${pch_dep}: ${err}')
+				}
+				fsync_file_pcc(pch_tmp) or {
+					os.rm(pch_tmp) or { eprintln('WARN [prod-pcc] rm ${pch_tmp}: ${err}') }
+					return error('fsync ${pch_tmp}: ${err}')
+				}
+				os.mv(pch_tmp, pch_path) or {
+					os.rm(pch_tmp) or { eprintln('WARN [prod-pcc] rm ${pch_tmp}: ${err}') }
+					return error('mv pch: ${err}')
+				}
+				fsync_dir_pcc(pch_dir) or {
+					eprintln('WARN [prod-pcc] dir fsync ${pch_dir}: ${err}')
+				}
+				sig := compute_deps_sig_cached(pch_dep, mut local_shc, hdr_path) or { hdr_hash }
+				atomic_write_file(pch_sig_file, sig)!
+			} else {
+				if os.is_file(pch_dep) && os.is_file(pch_sig_file) {
+					saved := (os.read_file(pch_sig_file) or { '' }).trim_space()
+					cur := compute_deps_sig_cached(pch_dep, mut local_shc, hdr_path) or { '' }
+					if saved != '' && saved == cur {
+						return
+					}
+				}
+				dep_tmp := '${pch_dep}.tmp.${os.getpid()}'
+				mut dep_args := parsed.compile_flags.clone()
+				dep_args << ['-M', '-MF', dep_tmp, '-x', 'c-header', hdr_path]
+				rc, _ := run_exec(cc_path, dep_args)
+				if rc == 0 && os.is_file(dep_tmp) {
+					fsync_file_pcc(dep_tmp) or {
+						os.rm(dep_tmp) or { eprintln('WARN [prod-pcc] rm ${dep_tmp}: ${err}') }
+						return error('fsync ${dep_tmp}: ${err}')
+					}
+					os.mv(dep_tmp, pch_dep) or {
+						os.rm(dep_tmp) or { eprintln('WARN [prod-pcc] rm ${dep_tmp}: ${err}') }
+						return error('mv ${dep_tmp} -> ${pch_dep}: ${err}')
+					}
+					fsync_dir_pcc(pch_dir) or {
+						eprintln('WARN [prod-pcc] dir fsync ${pch_dir}: ${err}')
+					}
+					sig := compute_deps_sig_cached(pch_dep, mut local_shc, hdr_path) or { hdr_hash }
+					atomic_write_file(pch_sig_file, sig)!
+				} else {
+					if os.is_file(dep_tmp) {
+						os.rm(dep_tmp) or { eprintln('WARN [prod-pcc] rm ${dep_tmp}: ${err}') }
+					}
+					atomic_write_file(pch_sig_file, hdr_hash)!
+				}
+			}
+		}) or { pch_err = '${err}' }
+		if pch_err.len > 0 {
+			eprintln('FAIL [prod-pcc] ${pch_err}')
+			exit(1)
+		}
+		ext_deps_sig = (os.read_file(pch_sig_file) or { hdr_hash }).trim_space()
+	}
 	pch_ms := time.since(t_pch).milliseconds()
 
-	// Stage 3: Prepare compile tasks for unit_0, hashed chunks, and support C files.
+	// Stage 3: Prepare compile tasks for unit_0, embeds, grouped chunks, and support C files.
 	t_cc := time.now()
 	mut tasks := []CompileTask{}
 	mut link_objs := []string{}
@@ -1063,16 +1117,16 @@ fn main() {
 	mut support_misses := 0
 	pid := os.getpid()
 
-	// unit_0 (owner prefix with all globals & static literals)
-	u0_hash := sha256.hexhash('${flags_sig}\x00${pch_deps_sig}\x00${clean_prefix}')
+	// unit_0 (owner prefix with all globals & interface dispatchers; minimal `_SL`)
+	u0_hash := sha256.hexhash('${flags_sig}\x00${ext_deps_sig}\x00${u0_src_text}')
 	u0_obj := os.join_path(units_dir, 'u0_${u0_hash}.o')
 	link_objs << u0_obj
 	if os.is_file(u0_obj) {
 		unit_hits++
 	} else {
 		unit_misses++
-		u0_src := os.join_path(cfg.cproj_dir, 'unit_0.c')
-		os.write_file(u0_src, clean_prefix) or {
+		u0_src := os.join_path(abs_cproj, 'unit_0.c')
+		os.write_file(u0_src, u0_src_text) or {
 			eprintln('prod-pcc: write ${u0_src}: ${err}')
 			exit(1)
 		}
@@ -1083,12 +1137,21 @@ fn main() {
 			cmd = ccache_path
 			args << cc_path
 		}
-		args << parsed.compile_flags
-		args << ['-c', u0_src, '-o', u0_tmp]
+		// When running in work_dir=abs_cproj with relative `unit_0.c`, omit the
+		// cproj-specific `-ffile-prefix-map` so ccache command lines stay 100%
+		// path-independent across random `cproj.XXXXXX` directories.
+		if can_rel_cproj {
+			args << parsed.compile_flags
+			args << ['-c', 'unit_0.c', '-o', u0_tmp]
+		} else {
+			args << cproj_compile_flags
+			args << ['-c', u0_src, '-o', u0_tmp]
+		}
 		tasks << CompileTask{
 			label:     'unit_0.c'
 			cmd:       cmd
 			args:      args
+			work_dir:  if can_rel_cproj { abs_cproj } else { '' }
 			tmp_obj:   u0_tmp
 			final_obj: u0_obj
 		}
@@ -1096,54 +1159,79 @@ fn main() {
 
 	// Standalone read-only embed blobs extracted out of PCH and unit_0.
 	if embeds_src.len > 0 {
-		emb_hash := sha256.hexhash('${flags_sig}\x00${embeds_src}')
+		emb_hash := sha256.hexhash('${flags_sig}\x00${ext_deps_sig}\x00${embeds_src}')
 		emb_obj := os.join_path(units_dir, 'emb_${emb_hash}.o')
 		link_objs << emb_obj
 		if os.is_file(emb_obj) {
 			unit_hits++
 		} else {
 			unit_misses++
-			emb_src := os.join_path(cfg.cproj_dir, 'embeds.c')
+			emb_src := os.join_path(abs_cproj, 'embeds.c')
 			os.write_file(emb_src, embeds_src) or {
 				eprintln('prod-pcc: write ${emb_src}: ${err}')
 				exit(1)
 			}
 			emb_tmp := '${emb_obj}.tmp.${pid}'
-			mut args := parsed.compile_flags.clone()
-			args << ['-O0', '-c', emb_src, '-o', emb_tmp]
+			mut args := []string{}
+			mut cmd := cc_path
+			if ccache_path != '' {
+				cmd = ccache_path
+				args << cc_path
+			}
+			if can_rel_cproj {
+				args << parsed.compile_flags
+				args << ['-O0', '-c', 'embeds.c', '-o', emb_tmp]
+			} else {
+				args << cproj_compile_flags
+				args << ['-O0', '-c', emb_src, '-o', emb_tmp]
+			}
 			tasks << CompileTask{
 				label:     'embeds.c'
-				cmd:       cc_path
+				cmd:       cmd
 				args:      args
+				work_dir:  if can_rel_cproj { abs_cproj } else { '' }
 				tmp_obj:   emb_tmp
 				final_obj: emb_obj
 			}
 		}
 	}
 
-	// Hashed function chunks (parallelized hash + write when chunks >= 4)
-	cproj_dir := cfg.cproj_dir
-	mut chunk_keys := []string{len: chunks.len}
-	mut chunk_miss := []bool{len: chunks.len}
-	if chunks.len >= 4 && cfg.jobs > 1 {
-		pw := if cfg.jobs < chunks.len { cfg.jobs } else { chunks.len }
-		span := (chunks.len + pw - 1) / pw
+	// Module-grouped function chunks with per-chunk `_SL` normalization and
+	// transitive declaration dependency hashing (parallelized when chunks >= 4).
+	chunk_base_key := '${flags_sig}\x00${ext_deps_sig}\x00${decl_idx.base_sig}'
+	mut chunk_keys := []string{len: raw_chunks.len}
+	mut chunk_miss := []bool{len: raw_chunks.len}
+	if raw_chunks.len >= 4 && cfg.jobs > 1 {
+		sl_tbl_ref := &sl_tbl
+		decl_idx_ref := &decl_idx
+		pw := if cfg.jobs < raw_chunks.len { cfg.jobs } else { raw_chunks.len }
+		span := (raw_chunks.len + pw - 1) / pw
 		mut pthreads := []thread !{}
 		for wt := 0; wt < pw; wt++ {
 			lo := wt * span
-			if lo >= chunks.len {
+			if lo >= raw_chunks.len {
 				break
 			}
-			hi := if lo + span < chunks.len { lo + span } else { chunks.len }
-			pthreads << spawn fn [chunks, pch_key, units_dir, cproj_dir, lo, hi] (mut chunk_keys []string, mut chunk_miss []bool) ! {
+			hi := if lo + span < raw_chunks.len { lo + span } else { raw_chunks.len }
+			pthreads << spawn fn [raw_chunks, sl_tbl_ref, hdr_sl_set, decl_idx_ref, chunk_base_key, units_dir, abs_cproj, lo, hi] (mut chunk_keys []string, mut chunk_miss []bool) ! {
 				for k := lo; k < hi; k++ {
-					ckey := sha256.hexhash('${pch_key}\x00${chunks[k]}')
+					gc := raw_chunks[k]
+					uname := 'unit_b${gc.bucket_id}.c'
+					rw_body, raw_used_sl := rewrite_sl_refs(gc.body, sl_tbl_ref)
+					used_sl := filter_out_sl_ids(raw_used_sl, hdr_sl_set)
+					chunk_src := if used_sl.len > 0 {
+						'${format_sl_block(used_sl, sl_tbl_ref)}\n${rw_body}'
+					} else {
+						rw_body
+					}
+					decls_sig := chunk_decls_signature(rw_body, decl_idx_ref)
+					ckey := sha256.hexhash('${chunk_base_key}\x00${uname}\x00${decls_sig}\x00${chunk_src}')
 					cobj := os.join_path(units_dir, 'c_${ckey}.o')
 					chunk_keys[k] = ckey
 					if !os.is_file(cobj) {
 						chunk_miss[k] = true
-						csrc := os.join_path(cproj_dir, 'unit_${k + 1}.c')
-						os.write_file(csrc, chunks[k])!
+						csrc := os.join_path(abs_cproj, uname)
+						os.write_file(csrc, chunk_src)!
 					}
 				}
 			}(mut chunk_keys, mut chunk_miss)
@@ -1155,14 +1243,23 @@ fn main() {
 			}
 		}
 	} else {
-		for k, chunk in chunks {
-			ckey := sha256.hexhash('${pch_key}\x00${chunk}')
+		for k, gc in raw_chunks {
+			uname := 'unit_b${gc.bucket_id}.c'
+			rw_body, raw_used_sl := rewrite_sl_refs(gc.body, &sl_tbl)
+			used_sl := filter_out_sl_ids(raw_used_sl, hdr_sl_set)
+			chunk_src := if used_sl.len > 0 {
+				'${format_sl_block(used_sl, &sl_tbl)}\n${rw_body}'
+			} else {
+				rw_body
+			}
+			decls_sig := chunk_decls_signature(rw_body, &decl_idx)
+			ckey := sha256.hexhash('${chunk_base_key}\x00${uname}\x00${decls_sig}\x00${chunk_src}')
 			cobj := os.join_path(units_dir, 'c_${ckey}.o')
 			chunk_keys[k] = ckey
 			if !os.is_file(cobj) {
 				chunk_miss[k] = true
-				csrc := os.join_path(cfg.cproj_dir, 'unit_${k + 1}.c')
-				os.write_file(csrc, chunk) or {
+				csrc := os.join_path(abs_cproj, uname)
+				os.write_file(csrc, chunk_src) or {
 					eprintln('prod-pcc: write ${csrc}: ${err}')
 					exit(1)
 				}
@@ -1177,16 +1274,17 @@ fn main() {
 			continue
 		}
 		unit_misses++
-		csrc := os.join_path(cfg.cproj_dir, 'unit_${k + 1}.c')
+		uname := 'unit_b${raw_chunks[k].bucket_id}.c'
+		csrc := os.join_path(abs_cproj, uname)
 		ctmp := '${cobj}.tmp.${pid}_${k}'
-		mut args := parsed.compile_flags.clone()
+		mut args := cproj_compile_flags.clone()
 		if is_clang {
 			args << ['-include-pch', pch_path, '-c', csrc, '-o', ctmp]
 		} else {
 			args << ['-include', hdr_path, '-c', csrc, '-o', ctmp]
 		}
 		tasks << CompileTask{
-			label:     'unit_${k + 1}.c'
+			label:     uname
 			cmd:       cc_path
 			args:      args
 			tmp_obj:   ctmp
@@ -1203,7 +1301,7 @@ fn main() {
 		link_objs << sobj
 		if os.is_file(sobj) && os.is_file(sdep) && os.is_file(ssig) {
 			saved := (os.read_file(ssig) or { '' }).trim_space()
-			cur := compute_deps_sig(sdep) or { '' }
+			cur := compute_deps_sig_cached(sdep, mut shc, '') or { '' }
 			if saved != '' && saved == cur {
 				support_hits++
 				continue
@@ -1232,9 +1330,9 @@ fn main() {
 		}
 	}
 
-	run_compile_pool(tasks, cfg.jobs) or { exit(1) }
+	run_compile_pool_cached(tasks, cfg.jobs, mut shc) or { exit(1) }
 	// TOCTOU double-fingerprint guard: reject build if compiler/toolchain mutated mid-compile.
-	cc_sig_after := component_compiler_signature(cc_path)
+	cc_sig_after := component_compiler_signature_cached(cc_path, mut shc)
 	if cc_sig_after != cc_sig {
 		eprintln('FAIL [prod-pcc] compiler toolchain changed during build (TOCTOU guard)')
 		exit(1)
@@ -1243,19 +1341,19 @@ fn main() {
 
 	// Stage 4: Link atomically using response file.
 	t_link := time.now()
-	rsp_path := os.join_path(cfg.cproj_dir, 'link_objs.rsp')
+	rsp_path := os.join_path(abs_cproj, 'link_objs.rsp')
 	os.write_file(rsp_path, link_objs.join('\n') + '\n') or {
 		eprintln('prod-pcc: write ${rsp_path}: ${err}')
 		exit(1)
 	}
-	out_dir := os.dir(cfg.out_path)
+	out_dir := os.dir(abs_out_path)
 	if out_dir != '' {
 		os.mkdir_all(out_dir) or {
 			eprintln('prod-pcc: mkdir ${out_dir}: ${err}')
 			exit(1)
 		}
 	}
-	out_tmp := '${cfg.out_path}.tmp.${pid}'
+	out_tmp := '${abs_out_path}.tmp.${pid}'
 	mut link_args := ['-o', out_tmp, '@${rsp_path}']
 	mut using_lld := false
 	for lf in parsed.link_flags {
@@ -1281,9 +1379,9 @@ fn main() {
 		eprintln('prod-pcc: fsync ${out_tmp}: ${err}')
 		exit(1)
 	}
-	os.mv(out_tmp, cfg.out_path) or {
+	os.mv(out_tmp, abs_out_path) or {
 		os.rm(out_tmp) or { eprintln('WARN [prod-pcc] rm ${out_tmp}: ${err}') }
-		eprintln('prod-pcc: mv ${out_tmp} -> ${cfg.out_path}: ${err}')
+		eprintln('prod-pcc: mv ${out_tmp} -> ${abs_out_path}: ${err}')
 		exit(1)
 	}
 	fsync_dir_pcc(out_dir) or {
@@ -1293,6 +1391,6 @@ fn main() {
 	link_ms := time.since(t_link).milliseconds()
 	total_ms := time.since(t_total).milliseconds()
 	if cfg.timings {
-		println('[prod-pcc] split=${split_ms}ms pch=${pch_ms}ms(hit=${pch_hit}) cc=${cc_ms}ms(units=${unit_hits}hit/${unit_misses}miss support=${support_hits}hit/${support_misses}miss) link=${link_ms}ms total=${total_ms}ms')
+		println('[prod-pcc] split=${split_ms}ms decls=${decls_ms}ms pch=${pch_ms}ms(hit=${pch_hit}) cc=${cc_ms}ms(units=${unit_hits}hit/${unit_misses}miss support=${support_hits}hit/${support_misses}miss) link=${link_ms}ms total=${total_ms}ms')
 	}
 }

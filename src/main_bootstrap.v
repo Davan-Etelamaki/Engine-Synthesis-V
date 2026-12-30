@@ -35,6 +35,7 @@ import server.security
 import storage
 import strconv
 import sync
+import sync.stdatomic
 import sys
 import sys.telemetry
 import time
@@ -55,6 +56,97 @@ fn resolve_lean_boot_slot_cap(requested_batch int, resolved_max int) int {
 		base = 8
 	}
 	return if base < resolved_max { base } else { resolved_max }
+}
+
+fn try_send_bool(ch chan bool) bool {
+	select {
+		ch <- true {
+			return true
+		}
+		else {
+			return false
+		}
+	}
+	return false
+}
+
+fn release_slot(ch chan bool) {
+	select {
+		_ := <-ch {}
+		else {}
+	}
+}
+
+fn make_alert_rule(name string, metric string, threshold f64) telemetry.AlertRule {
+	return telemetry.AlertRule{ name: name, metric: metric, threshold: threshold, severity: 'warning' }
+}
+
+fn listen_tcp_with_fallback(host string, port int) !net.TcpListener {
+	if host == '0.0.0.0' || host == '::' || host == '' {
+		return net.listen_tcp(.ip6, '[::]:${port}', dualstack: true) or {
+			net.listen_tcp(.ip, '0.0.0.0:${port}')!
+		}
+	}
+	if host.contains(':') {
+		return net.listen_tcp(.ip6, '[${host}]:${port}', dualstack: true)!
+	}
+	return net.listen_tcp(.ip, '${host}:${port}')!
+}
+
+fn reject_busy_conn(mut conn net.TcpConn, ext_chain &telemetry.RequestExtensionChain, rctx telemetry.RequestContext) {
+	write_accept_reject(mut conn, '503 Service Unavailable', '{"error":"server connection limit reached"}', '503')
+	ext_chain.run_complete(rctx, 503, 0.0)
+}
+
+fn abort_shutdown_live_subsystem(msg string) {
+	eprintln('[engine-synthesis] warning: ${msg}; skipping unsafe teardown of live resources')
+	exit(1)
+}
+
+fn await_done(ch chan bool, timeout time.Duration, ok_msg string, warn_msg string) bool {
+	select {
+		_ := <-ch {
+			if ok_msg.len > 0 {
+				println(ok_msg)
+			}
+			return true
+		}
+		timeout {
+			eprintln(warn_msg)
+			return false
+		}
+	}
+	return false
+}
+
+fn opt_or_env(val string, flag string, env_key string) string {
+	if val.len > 0 {
+		return val
+	}
+	return bootstrap_flag_or_env(flag, env_key)
+}
+
+fn log_lifecycle(mut lg telemetry.RotatingRequestLogger, id string, path string) {
+	if lg.enabled() {
+		lg.log_entry(telemetry.RequestLogEntry{
+			request_id: id
+			method:     'LIFECYCLE'
+			path:       path
+			status:     200
+		}) or { eprintln('[engine-synthesis] warning: ${id} request log failed: ${err}') }
+	}
+}
+
+fn write_accept_reject(mut conn net.TcpConn, status_line string, body string, tag string) {
+	conn.set_write_timeout(2 * time.second)
+	n := conn.write_string('HTTP/1.1 ${status_line}\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}') or {
+		eprintln('[engine-synthesis] warning: ${tag} write failed: ${err}')
+		0
+	}
+	if n <= 0 {
+		eprintln('[engine-synthesis] warning: ${tag} wrote ${n} bytes')
+	}
+	conn.close() or { eprintln('[engine-synthesis] warning: ${tag} close failed: ${err}') }
 }
 
 struct RequestAuditExtension {
@@ -178,17 +270,10 @@ fn configure_sys_runtime_env() {
 
 fn parse_main_env_bool(name string, default_v bool) !bool {
 	raw := os.getenv(name)
-	s := raw.trim_space().to_lower()
-	if s.len == 0 {
+	if raw.trim_space().len == 0 {
 		return default_v
 	}
-	if s in ['1', 'true', 'yes', 'on'] {
-		return true
-	}
-	if s in ['0', 'false', 'no', 'off'] {
-		return false
-	}
-	return error('invalid boolean for ${name}: ${raw}')
+	return parse_env_bool_checked(raw) or { return error('invalid boolean for ${name}: ${raw}') }
 }
 
 fn parse_main_env_int_range(name string, default_v int, min_v int, max_v int) !int {
@@ -228,12 +313,7 @@ fn parse_main_clamped_env(key string, def_val int, lo int, hi int) !int {
 }
 
 fn parse_mtp_hot_blocks_env() int {
-	raw := os.getenv('EXL3_MTP_HOT_BLOCKS').trim_space()
-	if raw.len == 0 {
-		return 0
-	}
-	v := raw.int()
-	return if v > 0 { v } else { 0 }
+	return parse_cpu_env_int('EXL3_MTP_HOT_BLOCKS', 0)
 }
 
 fn parse_cpu_env_flag(name string) bool {
@@ -347,7 +427,7 @@ fn run_verify_mtp_mode(snap &config.RuntimeConfig) {
 	configure_sys_runtime_env()
 	mut prof := sys.new_stage_profiler(snap.profile_stages)
 	defer {
-		prof.nvtx.close()
+		prof.close()
 	}
 	tok_path := os.join_path(snap.model_dir, 'tokenizer.json')
 	tekken_path := os.join_path(snap.model_dir, 'tekken.json')
@@ -429,7 +509,7 @@ fn run_kld_mode(snap &config.RuntimeConfig, dry_run bool, kld_corpus_path string
 	configure_sys_runtime_env()
 	mut kld_prof := sys.new_stage_profiler(snap.profile_stages)
 	defer {
-		kld_prof.nvtx.close()
+		kld_prof.close()
 	}
 	corpus_text := if kld_corpus_path.len > 0 {
 		os.read_file(kld_corpus_path) or {
@@ -1028,41 +1108,20 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 	defer {
 		image_routes.clear_image_engine(mut handler.image_st)
 	}
-	pa_url := if sopt.pa_url.len > 0 {
-		sopt.pa_url
-	} else {
-		bootstrap_flag_or_env('--prompt-assist-url', 'ES_PROMPT_ASSIST_URL')
-	}
-	pa_model := if sopt.pa_model.len > 0 {
-		sopt.pa_model
-	} else {
-		bootstrap_flag_or_env('--prompt-assist-model', 'ES_PROMPT_ASSIST_MODEL')
-	}
-	pa_key := if sopt.pa_key.len > 0 {
-		sopt.pa_key
-	} else {
-		bootstrap_flag_or_env('--prompt-assist-api-key', 'ES_PROMPT_ASSIST_API_KEY')
-	}
+	pa_url := opt_or_env(sopt.pa_url, '--prompt-assist-url', 'ES_PROMPT_ASSIST_URL')
+	pa_model := opt_or_env(sopt.pa_model, '--prompt-assist-model', 'ES_PROMPT_ASSIST_MODEL')
+	pa_key := opt_or_env(sopt.pa_key, '--prompt-assist-api-key', 'ES_PROMPT_ASSIST_API_KEY')
 	if sopt.pa_key.len > 0 {
-		eprintln('[engine-synthesis] warning: --prompt-assist-api-key passed via argv is visible in /proc; prefer ES_PROMPT_ASSIST_API_KEY env var')
+		eprintln('[engine-synthesis] warning: --prompt-assist-api-key in argv is visible in /proc; prefer ES_PROMPT_ASSIST_API_KEY')
 	}
 	if pa_key.len > 0 && pa_url.len == 0 {
-		eprintln('[engine-synthesis] warning: prompt-assist API key is set without --prompt-assist-url; prompt assist remains disabled')
+		eprintln('[engine-synthesis] warning: prompt-assist key set without --prompt-assist-url; disabled')
 	}
-	mut pa_allow_nets := if sopt.pa_allow_net.len > 0 {
-		sopt.pa_allow_net
-	} else {
-		bootstrap_flag_or_env('--prompt-assist-allow-net', 'ES_PROMPT_ASSIST_ALLOW_NET')
-	}
-	env_allow_priv := os.getenv('ES_PROMPT_ASSIST_ALLOW_PRIVATE').trim_space().to_lower()
-	allow_private := sopt.pa_allow_private || env_allow_priv in ['1', 'true', 'yes', 'on']
+	mut pa_allow_nets := opt_or_env(sopt.pa_allow_net, '--prompt-assist-allow-net', 'ES_PROMPT_ASSIST_ALLOW_NET')
+	allow_private := sopt.pa_allow_private || parse_cpu_env_flag('ES_PROMPT_ASSIST_ALLOW_PRIVATE')
 	if allow_private {
 		priv_cidrs := prompt_assist.build_private_egress_cidrs()
-		pa_allow_nets = if pa_allow_nets.len > 0 {
-			'${pa_allow_nets},${priv_cidrs}'
-		} else {
-			priv_cidrs
-		}
+		pa_allow_nets = if pa_allow_nets.len > 0 { '${pa_allow_nets},${priv_cidrs}' } else { priv_cidrs }
 	}
 	if pa_url.len > 0 || pa_model.len > 0 {
 		prompt_assist.configure_prompt_assist_with_state(mut handler.image_st.prompt_assist_st, pa_url, pa_model, pa_key, pa_allow_nets) or {
@@ -1095,51 +1154,41 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 		exit(2)
 	}
 	bind_addr := '${opts.host}:${snap.port}'
-	mut listener := if opts.host == '0.0.0.0' || opts.host == '::' || opts.host == '' {
-		net.listen_tcp(.ip6, '[::]:${snap.port}', dualstack: true) or {
-			net.listen_tcp(.ip, '0.0.0.0:${snap.port}') or {
-				eprintln('[engine-synthesis] server listen error: ${err}')
-				exit(1)
-			}
-		}
-	} else if opts.host.contains(':') {
-		net.listen_tcp(.ip6, '[${opts.host}]:${snap.port}', dualstack: true) or {
-			eprintln('[engine-synthesis] server listen error: ${err}')
-			exit(1)
-		}
-	} else {
-		net.listen_tcp(.ip, bind_addr) or {
-			eprintln('[engine-synthesis] server listen error: ${err}')
-			exit(1)
-		}
+	mut listener := listen_tcp_with_fallback(opts.host, snap.port) or {
+		eprintln('[engine-synthesis] server listen error: ${err}')
+		exit(1)
 	}
 	listener.set_accept_timeout(250 * time.millisecond)
-	conn_sem := chan bool{cap: 512}
+	tcp_pool_max := resolve_tcp_worker_pool_size()
+	conn_sem := chan bool{cap: tcp_pool_max}
+	conn_jobs := chan &TcpConnJob{cap: tcp_pool_max}
+	fast_sem := chan bool{cap: tcp_fast_lane_pool_size}
+	fast_jobs := chan &TcpConnJob{cap: tcp_fast_lane_pool_size}
 	mut conn_wg := sync.new_waitgroup()
+	mut main_spawned := u64(if tcp_pool_max < 32 { tcp_pool_max } else { 32 })
+	mut fast_spawned := u64(4)
 	mut keep_awake := es_cli.KeepAwakeGuard{}
 	keep_awake.acquire('serving')
 	defer {
 		keep_awake.release()
 	}
-	mut ext_chain := telemetry.new_request_extension_chain()
-	ext_chain.register(RequestAuditExtension{
-		logger: req_logger
-	})
+	base_ext := telemetry.new_request_extension_chain()
+	mut ext_chain := &telemetry.RequestExtensionChain{
+		extensions: base_ext.extensions.clone()
+	}
+	ext_chain.register(RequestAuditExtension{ logger: req_logger })
+	for _ in 0 .. int(main_spawned) {
+		spawn run_tcp_conn_worker(mut handler_ptr, conn_jobs, conn_sem, mut conn_wg)
+	}
+	for _ in 0 .. int(fast_spawned) {
+		spawn run_tcp_conn_worker(mut handler_ptr, fast_jobs, fast_sem, mut conn_wg)
+	}
 	mut lifeline := es_cli.new_lifeline_watchdog(snap.lifeline_ppid)
 	ui_manifest := es_cli.render_playground_manifest(es_cli.UiBundleConfig{
 		locale:       snap.ui_locale
 		served_model: snap.served_name
 	})
-	if req_logger.enabled() {
-		req_logger.log_entry(telemetry.RequestLogEntry{
-			request_id: 'boot'
-			method:     'LIFECYCLE'
-			path:       '/boot'
-			status:     200
-		}) or {
-			eprintln('[engine-synthesis] warning: boot request log failed: ${err}')
-		}
-	}
+	log_lifecycle(mut req_logger, 'boot', '/boot')
 	model_summary := if loaded_tensors > 0 {
 		'${loaded_tensors} tensors (${loaded_layers} layers, gdn=${loaded_gdn}, qsa=${loaded_qsa})'
 	} else if is_embed_only {
@@ -1160,31 +1209,15 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 	} else {
 		'false'
 	}
-	println('[engine-synthesis] Ready')
-	println('  Listen   : http://${bind_addr} (served=${snap.served_name}, auth=${has_auth}, metrics_auth=${metrics_auth}, cidrs=${cidr_rules.len}, otlp=${snap.otlp_endpoint.len > 0}, chunked_sse=true, ui_manifest=${ui_manifest.len}B, log=${sopt.log_format}/${sopt.log_level})')
-	println('  Model    : ${model_summary}')
+	println('[engine-synthesis] Ready\n  Listen   : http://${bind_addr} (served=${snap.served_name}, auth=${has_auth}, metrics_auth=${metrics_auth}, cidrs=${cidr_rules.len}, otlp=${snap.otlp_endpoint.len > 0}, chunked_sse=true, ui_manifest=${ui_manifest.len}B, log=${sopt.log_format}/${sopt.log_level})\n  Model    : ${model_summary}')
 	if is_embed_only {
-		println('  VRAM     : ${vram_gib:.1f} GiB (embedding-only)')
-		println('  Capacity : pooling=${snap.pooling_mode}, kv_cache=off, demo_tiny=${snap.demo_tiny}')
-		println('  Accel    : draft=off, graphs=0, prefix_tiers=[${prefix_tiers_summary}]')
+		println('  VRAM     : ${vram_gib:.1f} GiB (embedding-only)\n  Capacity : pooling=${snap.pooling_mode}, kv_cache=off, demo_tiny=${snap.demo_tiny}\n  Accel    : draft=off, graphs=0, prefix_tiers=[${prefix_tiers_summary}]')
 	} else {
-		println('  VRAM     : ${vram_gib:.1f} GiB (cache_mode=${opts.cache_mode}, kv_codec=${snap.kv_codec}, kv_pages=${num_pages})')
-		println('  Capacity : batch=${snap.max_batch_size}, max_seq=${snap.max_seq_len}, total_kv=${total_kv_toks}, profile=${snap.prefill_profile}, demo_tiny=${snap.demo_tiny}')
-		println('  Accel    : draft=${snap.draft_mode}(k=${snap.draft_tokens}), graphs=${snap.graph_buckets.len}, prefix_tiers=[${prefix_tiers_summary}]')
+		println('  VRAM     : ${vram_gib:.1f} GiB (cache_mode=${opts.cache_mode}, kv_codec=${snap.kv_codec}, kv_pages=${num_pages})\n  Capacity : batch=${snap.max_batch_size}, max_seq=${snap.max_seq_len}, total_kv=${total_kv_toks}, profile=${snap.prefill_profile}, demo_tiny=${snap.demo_tiny}\n  Accel    : draft=${snap.draft_mode}(k=${snap.draft_tokens}), graphs=${snap.graph_buckets.len}, prefix_tiers=[${prefix_tiers_summary}]')
 	}
 	mut hub := telemetry.new_telemetry_hub(64, [
-		telemetry.AlertRule{
-			name:      'vram_high'
-			metric:    'vram_pct'
-			threshold: 95.0
-			severity:  'warning'
-		},
-		telemetry.AlertRule{
-			name:      'gpu_temp_high'
-			metric:    'gpu_temp_c'
-			threshold: 88.0
-			severity:  'warning'
-		},
+		make_alert_rule('vram_high', 'vram_pct', 95.0),
+		make_alert_rule('gpu_temp_high', 'gpu_temp_c', 88.0),
 	])
 	mut nvml_probe := sys.NvmlProbe{}
 	nvml_ready := nvml_probe.init(0)
@@ -1241,17 +1274,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 			if !deny_limiter.allow_attempt(peer_ip, time.now().unix()) {
 				eprintln('[engine-synthesis] warning: repeated CIDR-denied attempts from ${peer_ip}')
 			}
-			deny_body := '{"error":"client IP not allowed"}'
-			deny_written := conn.write_string('HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: ${deny_body.len}\r\nConnection: close\r\n\r\n${deny_body}') or {
-				eprintln('[engine-synthesis] warning: 403 write failed: ${err}')
-				0
-			}
-			if deny_written <= 0 {
-				eprintln('[engine-synthesis] warning: 403 response wrote ${deny_written} bytes')
-			}
-			conn.close() or {
-				eprintln('[engine-synthesis] warning: denied conn close failed: ${err}')
-			}
+			write_accept_reject(mut conn, '403 Forbidden', '{"error":"client IP not allowed"}', '403')
 			continue
 		}
 		mut rctx := telemetry.RequestContext{
@@ -1260,89 +1283,89 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 			model:      snap.served_name
 		}
 		if !ext_chain.run_start(mut rctx) {
-			rej_body := '{"error":${json2.encode(rctx.reject_reason)}}'
-			rej_written := conn.write_string('HTTP/1.1 ${rctx.reject_status} Forbidden\r\nContent-Type: application/json\r\nContent-Length: ${rej_body.len}\r\nConnection: close\r\n\r\n${rej_body}') or {
-				eprintln('[engine-synthesis] warning: reject write failed: ${err}')
-				0
-			}
-			if rej_written <= 0 {
-				eprintln('[engine-synthesis] warning: reject response wrote ${rej_written} bytes')
-			}
-			conn.close() or {
-				eprintln('[engine-synthesis] warning: rejected conn close failed: ${err}')
-			}
+			write_accept_reject(mut conn, '${rctx.reject_status} Forbidden', '{"error":${json2.encode(rctx.reject_reason)}}', 'reject')
 			continue
 		}
-		mut admitted := false
-		select {
-			conn_sem <- true {
-				admitted = true
-			}
-			else {
-				admitted = false
-			}
+		mut admitted := try_send_bool(conn_sem)
+		mut use_fast := false
+		if !admitted && is_fast_lane_peek_request(conn.handle) {
+			admitted = try_send_bool(fast_sem)
+			use_fast = admitted
 		}
 		if !admitted {
-			busy_body := '{"error":"server connection limit reached"}'
-			busy_written := conn.write_string('HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: ${busy_body.len}\r\nConnection: close\r\n\r\n${busy_body}') or {
-				eprintln('[engine-synthesis] warning: 503 write failed: ${err}')
-				0
-			}
-			if busy_written <= 0 {
-				eprintln('[engine-synthesis] warning: 503 response wrote ${busy_written} bytes')
-			}
-			conn.close() or {
-				eprintln('[engine-synthesis] warning: busy conn close failed: ${err}')
-			}
-			ext_chain.run_complete(rctx, 503, 0.0)
+			reject_busy_conn(mut conn, ext_chain, rctx)
 			continue
 		}
-		ext_chain.run_complete(rctx, 200, 0.0)
 		conn_wg.add(1)
-		spawn serve_tcp_conn_bounded_wg(mut handler_ptr, mut conn, conn_sem, mut conn_wg)
+		job := &TcpConnJob{
+			conn:      conn
+			rctx:      rctx
+			ext_chain: ext_chain
+			start_ns:  time.sys_mono_now()
+		}
+		t_jobs := if use_fast { fast_jobs } else { conn_jobs }
+		t_sem := if use_fast { fast_sem } else { conn_sem }
+		t_max := if use_fast { tcp_fast_lane_pool_size } else { tcp_pool_max }
+		mut t_spawned := if use_fast { &fast_spawned } else { &main_spawned }
+		select {
+			t_jobs <- job {
+				if t_sem.len > int(stdatomic.load_u64(t_spawned)) {
+					maybe_grow_tcp_workers(mut handler_ptr, t_jobs, t_sem, mut conn_wg, t_spawned, t_max)
+				}
+			}
+			else {
+				release_slot(t_sem)
+				conn_wg.done()
+				reject_busy_conn(mut conn, ext_chain, rctx)
+			}
+		}
 	}
 	handler.sched.stage_prof.nvtx.pop_range()
 	println('[engine-synthesis] shutdown signal received; draining and closing resources')
-	listener.close() or {
-		eprintln('[engine-synthesis] warning: listener close failed: ${err}')
-	}
-	println('[engine-synthesis] shutdown: listener closed')
+	listener.close() or { eprintln('[engine-synthesis] warning: listener close failed: ${err}') }
+	conn_jobs.close()
+	fast_jobs.close()
 	image_routes.request_image_gen_interrupt(mut handler.image_st)
 	signaled_conns := handler.shutdown_active_conns()
 	println('[engine-synthesis] shutdown: active conns signaled (${signaled_conns})')
-	conn_wg.wait()
-	println('[engine-synthesis] shutdown: conn_wg drained')
-	// Stop watchdog before owner.stop() so run_barrier never falls back during teardown.
-	select {
-		watchdog_stop <- true {}
-		else {}
+	wg_done := chan bool{cap: 1}
+	spawn fn [mut conn_wg, wg_done] () {
+		conn_wg.wait()
+		wg_done <- true
+	}()
+	conns_drained := await_done(wg_done, 6 * time.second, '[engine-synthesis] shutdown: conn_wg drained', '[engine-synthesis] warning: conn_wg drain timed out after 6s')
+	if !conns_drained {
+		abort_shutdown_live_subsystem('connection workers still live; persist_long_lived_on_shutdown skipped to avoid racing live workers')
 	}
-	_ = <-watchdog_done
+	stdatomic.store_u64(&handler.rss_watchdog_stopping, 1)
+	_ = try_send_bool(watchdog_stop)
+	watchdog_stopped := await_done(watchdog_done, 5 * time.second, '', '[engine-synthesis] warning: watchdog shutdown timed out after 5s')
+	if !watchdog_stopped {
+		abort_shutdown_live_subsystem('RSS watchdog still live; persist_long_lived_on_shutdown skipped to avoid racing watchdog')
+	}
 	if handler.owner != unsafe { nil } {
-		handler.owner.stop()
-		println('[engine-synthesis] shutdown: owner stopped')
+		owner_done := chan bool{cap: 1}
+		mut owner_ptr := handler.owner
+		spawn fn [mut owner_ptr, owner_done] () {
+			owner_ptr.stop()
+			owner_done <- true
+		}()
+		owner_stopped := await_done(owner_done, 12 * time.second, '[engine-synthesis] shutdown: owner stopped', '[engine-synthesis] warning: owner stop timed out after 12s')
+		if !owner_stopped {
+			abort_shutdown_live_subsystem('owner loop still live; persist_long_lived_on_shutdown skipped to avoid racing owner loop')
+		}
 	}
+	handler.owner = unsafe { nil }
 	handler.close_resources()
 	println('[engine-synthesis] shutdown: resources closed')
 	persisted_ll := handler.sched.persist_long_lived_on_shutdown(2)
-	if persisted_ll > 0 {
-		println('[engine-synthesis] persisted ${persisted_ll} long-lived KV entries on shutdown')
-	}
-	flushed_pending := handler.sched.flush_pending_disk_persistence(0)
-	if flushed_pending > 0 {
-		println('[engine-synthesis] flushed ${flushed_pending} pending disk persistence entries on shutdown')
+	if handler.spill_vault != unsafe { nil } {
+		handler.spill_vault.close()
 	}
 	flushed_ram := handler.pt.flush_ram_to_disk()
-	if flushed_ram > 0 {
-		println('[engine-synthesis] flushed ${flushed_ram} RAM KV pages to disk tier')
-	}
-	flushed_unload := if handler.pt.disk_tier != unsafe { nil } {
-		handler.pt.disk_tier.flush_on_unload()
-	} else {
-		0
-	}
-	if flushed_unload > 0 {
-		println('[engine-synthesis] flushed ${flushed_unload} disk tier entries on unload')
+	flushed_unload := if handler.pt.disk_tier != unsafe { nil } { handler.pt.disk_tier.flush_on_unload() } else { 0 }
+	if persisted_ll > 0 || flushed_ram > 0 || flushed_unload > 0 {
+		println('[engine-synthesis] shutdown: flushed long_lived=${persisted_ll} ram_pages=${flushed_ram} disk_entries=${flushed_unload}')
 	}
 	recent_faults := handler.sched.recovery.recent_faults(5)
 	if recent_faults.len > 0 {
@@ -1353,6 +1376,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 	}
 	println('[engine-synthesis] shutdown: stage_profiler=${handler.sched.stage_prof.summary_json()}')
 	handler.sched.stage_prof.reset()
+	handler.sched.stage_prof.close()
 	if handler.pt.disk_tier != unsafe { nil } {
 		handler.pt.disk_tier.release_process_lock()
 		handler.pt.disk_tier.close_all()
@@ -1361,16 +1385,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 		handler.sched.store.close()
 	}
 	uptime_s := u64(boot_sw.elapsed().seconds())
-	if req_logger.enabled() {
-		req_logger.log_entry(telemetry.RequestLogEntry{
-			request_id: 'shutdown'
-			method:     'LIFECYCLE'
-			path:       '/shutdown'
-			status:     200
-		}) or {
-			eprintln('[engine-synthesis] warning: shutdown request log failed: ${err}')
-		}
-	}
+	log_lifecycle(mut req_logger, 'shutdown', '/shutdown')
 	handler.metrics.mu.@lock()
 	run_prompt_tokens := handler.metrics.prompt_tokens_total
 	run_completion_tokens := handler.metrics.completion_tokens_total
@@ -1378,16 +1393,8 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 	handler.metrics.mu.unlock()
 	gpu_snap := gpu_health.snapshot()
 	nvml_sample := if nvml_ready { nvml_probe.sample() } else { sys.NvmlSample{} }
-	vram_pct := if gpu_snap.last_total_bytes > 0 {
-		f64(gpu_snap.last_total_bytes - gpu_snap.last_free_bytes) * 100.0 / f64(gpu_snap.last_total_bytes)
-	} else {
-		0.0
-	}
-	avg_tps := if uptime_s > 0 {
-		f64(run_completion_tokens) / f64(uptime_s)
-	} else {
-		0.0
-	}
+	vram_pct := if gpu_snap.last_total_bytes > 0 { f64(gpu_snap.last_total_bytes - gpu_snap.last_free_bytes) * 100.0 / f64(gpu_snap.last_total_bytes) } else { 0.0 }
+	avg_tps := if uptime_s > 0 { f64(run_completion_tokens) / f64(uptime_s) } else { 0.0 }
 	shutdown_cfg := store.snapshot()
 	fired_alerts := hub.ingest(telemetry.NodeTelemetrySample{
 		node_id:     shutdown_cfg.served_name

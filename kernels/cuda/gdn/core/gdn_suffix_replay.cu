@@ -22,19 +22,12 @@ __device__ __forceinline__ float sr_warp_sum4_hi(
     return (upper8 ? pair1 : pair0) + __shfl_xor_sync(mask, upper8 ? pair0 : pair1, 8);
 }
 
-__device__ __forceinline__ float sr_clamp_f16_f32(float v) {
-    constexpr float FP16_MAX = 65504.0f;
-    if (isnan(v)) return 0.0f;
-    if (v > FP16_MAX) return FP16_MAX;
-    if (v < -FP16_MAX) return -FP16_MAX;
-    return v;
-}
-
 // Fused SuffixReplay kernel (arXiv:2609.33477):
 // Zero-initializes S[nh_v, dk, dv] in registers and replays n_anchors (k, v, alpha, beta)
 // tuples with zero global state round-trips between anchor steps.
-// Enforces finite guards, alpha in [0, 1], spectral contraction 0 <= beta * ||k||^2 <= 2,
-// and clamped FP16 output stores.
+// Enforces spectral contraction 0 <= beta * ||k||^2 <= 2 on valid finite inputs;
+// propagates qNaN/Inf without masking on non-finite anchors, out-of-range alpha/beta,
+// or FP16 overflow.
 // grid = (nh_v, (dv + 31) / 32), block = (8, 32) = 256 threads.
 __global__ __launch_bounds__(256, 2) void gdn_suffix_replay_f16_kernel(
     const half* __restrict__ k_anchors,
@@ -93,8 +86,7 @@ __global__ __launch_bounds__(256, 2) void gdn_suffix_replay_f16_kernel(
             int dt = idx / dk;
             int ki = idx - dt * dk;
             int t = t_base + dt;
-            float kv_raw = __half2float(k_anchors[(int64_t)t * k_step_stride + (int64_t)kg * dk + ki]);
-            sh_k[dt][ki] = isfinite(kv_raw) ? kv_raw : 0.0f;
+            sh_k[dt][ki] = __half2float(k_anchors[(int64_t)t * k_step_stride + (int64_t)kg * dk + ki]);
         }
 
         // Cooperatively load v_anchors[t_base..t_base+t_len-1, h, v_tile_base..+31]
@@ -104,18 +96,18 @@ __global__ __launch_bounds__(256, 2) void gdn_suffix_replay_f16_kernel(
             int vj = idx & 31;
             int j = v_tile_base + vj;
             int t = t_base + dt;
-            float vv_raw = (j < dv)
+            sh_v[dt][vj] = (j < dv)
                 ? __half2float(v_anchors[(int64_t)t * v_step_stride + (int64_t)h * dv + j])
                 : 0.0f;
-            sh_v[dt][vj] = isfinite(vv_raw) ? vv_raw : 0.0f;
         }
 
         if (tid < t_len) {
             int t = t_base + tid;
             float a_raw = alpha_anchors[(int64_t)t * nh_v + h];
             float b_raw = beta_anchors[(int64_t)t * nh_v + h];
-            sh_alpha[tid] = isfinite(a_raw) ? fminf(fmaxf(a_raw, 0.0f), 1.0f) : 0.0f;
-            sh_beta[tid]  = (isfinite(b_raw) && b_raw > 0.0f) ? b_raw : 0.0f;
+            const float qnan = __int_as_float(0x7fc00000);
+            sh_alpha[tid] = (isfinite(a_raw) && a_raw >= 0.0f && a_raw <= 1.0f) ? a_raw : qnan;
+            sh_beta[tid]  = (isfinite(b_raw) && b_raw >= 0.0f) ? b_raw : qnan;
         }
         __syncthreads();
 
@@ -142,9 +134,13 @@ __global__ __launch_bounds__(256, 2) void gdn_suffix_replay_f16_kernel(
                 }
                 if (lane == 0) {
                     const float b = sh_beta[dt];
-                    float b_eff = 0.0f;
-                    if (warp_ok && isfinite(k_sq) && k_sq > 0.0f && isfinite(b) && b > 0.0f) {
+                    float b_eff;
+                    if (!warp_ok || !isfinite(k_sq) || !isfinite(b) || b < 0.0f) {
+                        b_eff = __int_as_float(0x7fc00000);
+                    } else if (k_sq > 0.0f && b > 0.0f) {
                         b_eff = (b * k_sq > 2.0f) ? (2.0f / k_sq) : b;
+                    } else {
+                        b_eff = 0.0f;
                     }
                     sh_beta_eff[red_buf] = b_eff;
                 }
@@ -152,29 +148,19 @@ __global__ __launch_bounds__(256, 2) void gdn_suffix_replay_f16_kernel(
 
             float vp0 = 0.0f, vp1 = 0.0f, vp2 = 0.0f, vp3 = 0.0f;
             if (v_any_active) {
-                if (decay == 0.0f) {
-                    #pragma unroll
-                    for (int m = 0; m < SR_K_PER_THREAD; ++m) {
-                        s_reg[m][0] = 0.0f;
-                        s_reg[m][1] = 0.0f;
-                        s_reg[m][2] = 0.0f;
-                        s_reg[m][3] = 0.0f;
-                    }
-                } else {
-                    #pragma unroll
-                    for (int m = 0; m < SR_K_PER_THREAD; ++m) {
-                        int i = ty + m * SR_K_THREADS;
-                        if (i < dk) {
-                            float ki = sh_k[dt][i];
-                            s_reg[m][0] *= decay;
-                            s_reg[m][1] *= decay;
-                            s_reg[m][2] *= decay;
-                            s_reg[m][3] *= decay;
-                            vp0 = fmaf(s_reg[m][0], ki, vp0);
-                            vp1 = fmaf(s_reg[m][1], ki, vp1);
-                            vp2 = fmaf(s_reg[m][2], ki, vp2);
-                            vp3 = fmaf(s_reg[m][3], ki, vp3);
-                        }
+                #pragma unroll
+                for (int m = 0; m < SR_K_PER_THREAD; ++m) {
+                    int i = ty + m * SR_K_THREADS;
+                    if (i < dk) {
+                        float ki = sh_k[dt][i];
+                        s_reg[m][0] *= decay;
+                        s_reg[m][1] *= decay;
+                        s_reg[m][2] *= decay;
+                        s_reg[m][3] *= decay;
+                        vp0 = fmaf(s_reg[m][0], ki, vp0);
+                        vp1 = fmaf(s_reg[m][1], ki, vp1);
+                        vp2 = fmaf(s_reg[m][2], ki, vp2);
+                        vp3 = fmaf(s_reg[m][3], ki, vp3);
                     }
                 }
             }
@@ -189,16 +175,11 @@ __global__ __launch_bounds__(256, 2) void gdn_suffix_replay_f16_kernel(
             #pragma unroll
             for (int c = 0; c < 4; ++c) {
                 int col = (tx << 2) + c;
-                if (beta == 0.0f) {
-                    delta[c] = 0.0f;
-                } else {
-                    float v_pred = ((red_cur[0 * SR_V_TILE + col] + red_cur[1 * SR_V_TILE + col])
-                                  + (red_cur[2 * SR_V_TILE + col] + red_cur[3 * SR_V_TILE + col]))
-                                 + ((red_cur[4 * SR_V_TILE + col] + red_cur[5 * SR_V_TILE + col])
-                                  + (red_cur[6 * SR_V_TILE + col] + red_cur[7 * SR_V_TILE + col]));
-                    float d_val = beta * (sh_v[dt][col] - v_pred);
-                    delta[c] = isfinite(d_val) ? d_val : 0.0f;
-                }
+                float v_pred = ((red_cur[0 * SR_V_TILE + col] + red_cur[1 * SR_V_TILE + col])
+                              + (red_cur[2 * SR_V_TILE + col] + red_cur[3 * SR_V_TILE + col]))
+                             + ((red_cur[4 * SR_V_TILE + col] + red_cur[5 * SR_V_TILE + col])
+                              + (red_cur[6 * SR_V_TILE + col] + red_cur[7 * SR_V_TILE + col]));
+                delta[c] = beta * (sh_v[dt][col] - v_pred);
             }
 
             if (v_any_active) {
@@ -232,8 +213,8 @@ __global__ __launch_bounds__(256, 2) void gdn_suffix_replay_f16_kernel(
             if (i < dk) {
                 half* row_d = dst_head + (int64_t)i * dv + j_base;
                 if (vec4_ok) {
-                    half2 h0 = __floats2half2_rn(sr_clamp_f16_f32(s_reg[m][0]), sr_clamp_f16_f32(s_reg[m][1]));
-                    half2 h1 = __floats2half2_rn(sr_clamp_f16_f32(s_reg[m][2]), sr_clamp_f16_f32(s_reg[m][3]));
+                    half2 h0 = __floats2half2_rn(s_reg[m][0], s_reg[m][1]);
+                    half2 h1 = __floats2half2_rn(s_reg[m][2], s_reg[m][3]);
                     uint2 pkt;
                     pkt.x = *reinterpret_cast<const uint32_t*>(&h0);
                     pkt.y = *reinterpret_cast<const uint32_t*>(&h1);
@@ -242,7 +223,7 @@ __global__ __launch_bounds__(256, 2) void gdn_suffix_replay_f16_kernel(
                     #pragma unroll
                     for (int c = 0; c < 4; ++c) {
                         if (j_base + c < dv) {
-                            row_d[c] = __float2half_rn(sr_clamp_f16_f32(s_reg[m][c]));
+                            row_d[c] = __float2half_rn(s_reg[m][c]);
                         }
                     }
                 }

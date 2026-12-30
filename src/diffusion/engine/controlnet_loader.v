@@ -358,6 +358,10 @@ fn load_gpu_classic_controlnet_weights(path string, arch core.DiffusionArch, str
 			gpu_weights.rollback_gpu_load(mut w, mut extra_ptrs)
 			return err
 		}
+		if norm_name in w.exl3_layers {
+			gpu_weights.rollback_gpu_load(mut w, mut extra_ptrs)
+			return error('load_gpu_classic_controlnet_weights: duplicate EXL3 key ${norm_name}')
+		}
 		w.total_vram_bytes = core.checked_add_u64(w.total_vram_bytes, layer_bytes) or {
 			gpu_weights.rollback_gpu_load(mut w, mut extra_ptrs)
 			return err
@@ -681,6 +685,10 @@ fn load_gpu_sd35_controlnet_weights(path string, stream cuda.Stream) !(gpu_weigh
 			gpu_weights.rollback_gpu_load(mut w, mut extra_ptrs)
 			return err
 		}
+		if norm_name in w.exl3_layers {
+			gpu_weights.rollback_gpu_load(mut w, mut extra_ptrs)
+			return error('load_gpu_sd35_controlnet_weights: duplicate EXL3 key ${norm_name}')
+		}
 		w.total_vram_bytes = core.checked_add_u64(w.total_vram_bytes, layer_bytes) or {
 			gpu_weights.rollback_gpu_load(mut w, mut extra_ptrs)
 			return err
@@ -714,6 +722,11 @@ fn load_gpu_sd35_controlnet_weights(path string, stream cuda.Stream) !(gpu_weigh
 			bytes:   buf.bytes
 			dtype:   buf.dtype
 			shape:   buf.shape
+		}
+		if norm_k in w.dense_tensors {
+			cuda.free_device(norm_buf.dev_ptr)
+			gpu_weights.rollback_gpu_load(mut w, mut extra_ptrs)
+			return error('load_gpu_sd35_controlnet_weights: duplicate dense key ${norm_k}')
 		}
 		max_bf16 = track_max_bf16_tensor_bytes(max_bf16, norm_buf.dtype, norm_buf.bytes)
 		w.total_vram_bytes = core.checked_add_u64(w.total_vram_bytes, norm_buf.bytes) or {
@@ -900,6 +913,9 @@ pub fn resolve_live_qwen_controlnet(mut eng DiffusionEngine, mut rt gpu_pipeline
 	}
 	mtime := os.file_last_mod_unix(cn_path)
 	fsize := os.file_size(cn_path)
+	if eng.cfg.controlnet_cache_bytes > 0 && fsize > eng.cfg.controlnet_cache_bytes {
+		return error('resolve_live_qwen_controlnet: controlnet "${req_model}" (${fsize}B) exceeds controlnet_cache_bytes (${eng.cfg.controlnet_cache_bytes}B)')
+	}
 	cache_key := '${req_model}|${cn_path}|${mtime}|${fsize}'
 	if rt.has_controlnet && rt.controlnet_cache_key == cache_key {
 		return true
@@ -915,6 +931,17 @@ pub fn resolve_live_qwen_controlnet(mut eng DiffusionEngine, mut rt gpu_pipeline
 			mut w := gpu_weights.load_gpu_safetensors_subset(cn_path, '', rt.stream)!
 			w.arch = rt.arch
 			w
+		}
+		if eng.cfg.controlnet_cache_bytes > 0 && loaded.total_vram_bytes > eng.cfg.controlnet_cache_bytes {
+			sz := loaded.total_vram_bytes
+			gpu_weights.free_gpu_weights(mut loaded)
+			return error('resolve_live_qwen_controlnet: controlnet "${req_model}" VRAM (${sz}B) exceeds controlnet_cache_bytes (${eng.cfg.controlnet_cache_bytes}B)')
+		}
+		if eng.cfg.controlnet_cache_bytes > 0 {
+			rem_budget := eng.cfg.controlnet_cache_bytes - loaded.total_vram_bytes
+			no_pins := map[string]bool{}
+			evict_gpu_cache_lru_ex(mut eng.gpu_controlnet_cache, mut eng.controlnet_lru, rem_budget,
+				rem_budget == 0, no_pins, rt.stream)
 		}
 		if rt.has_controlnet {
 			rc_sync := cuda.stream_synchronize(rt.stream)

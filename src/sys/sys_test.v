@@ -10,6 +10,9 @@ import net
 import os
 import time
 
+fn C.GC_get_free_space_divisor() uint
+fn C.GC_get_force_unmap_on_gcollect() int
+
 struct SysSliceReader {
 	data []u8
 mut:
@@ -520,9 +523,82 @@ fn test_sys_remaining_coverage_helpers() {
 	}
 
 	// statvfs helpers.
+	$if linux {
+		assert sizeof(C.statvfs) == 112
+	}
 	vfs := statvfs_info('/') or { panic(err) }
+	assert vfs.bsize > 0
+	assert vfs.frsize > 0
 	assert vfs.total_bytes > 0
+	assert vfs.total_bytes >= vfs.free_bytes
 	assert (statvfs_free_bytes('/') or { panic(err) }) > 0
+
+	// Boehm GC 64-bit ABI stack-canary check (R1: in this V toolchain uint == size_t == 8B == GC_word; usize is deprecated).
+	assert sizeof(uint) == sizeof(voidptr)
+	canary_lo := u64(0xDEADBEEF_CAFEBABE)
+	$if gcboehm ? {
+		mut h_b := uint(0)
+		mut f_b := uint(0)
+		mut u_b := uint(0)
+		mut s_b := uint(0)
+		mut t_b := uint(0)
+		c_mid := u64(0xA5A5A5A5_5A5A5A5A)
+		C.GC_get_heap_usage_safe(&h_b, &f_b, &u_b, &s_b, &t_b)
+		assert c_mid == u64(0xA5A5A5A5_5A5A5A5A)
+		assert t_b >= h_b || t_b > 0
+		assert h_b > 0
+	}
+	gc_u := read_host_gc_usage()
+	canary_hi := u64(0x01234567_89ABCDEF)
+	assert canary_lo == u64(0xDEADBEEF_CAFEBABE)
+	assert canary_hi == u64(0x01234567_89ABCDEF)
+	$if gcboehm ? {
+		assert gc_u.heap_bytes > 0
+		assert gc_u.total_bytes >= gc_u.heap_bytes || gc_u.total_bytes > 0
+		// Guard against Boehm GC_alloc_large retry exhaustion: free_space_divisor
+		// must stay at the safe default (3) while force_unmap_on_gcollect remains enabled.
+		configure_host_gc_hygiene()
+		assert C.GC_get_free_space_divisor() == uint(3)
+		assert C.GC_get_force_unmap_on_gcollect() == 1
+		unmapped_before := read_host_gc_usage().unmapped_bytes
+		mut burst := [][]u8{}
+		for i in 0 .. 8 {
+			burst << []u8{len: 2 * 1024 * 1024, init: u8(i + 1)}
+		}
+		assert burst[0][0] == 1 && burst[7][0] == 8
+		burst = [][]u8{}
+		assert trigger_host_gc_unmap() > 0
+		assert trigger_host_gc_unmap() > 0
+		unmapped_after := read_host_gc_usage().unmapped_bytes
+		assert unmapped_after >= unmapped_before + u64(4 * 1024 * 1024), 'trigger_host_gc_unmap() must unmap freed multi-MiB blocks to OS (before=${unmapped_before}, after=${unmapped_after})'
+		for i in 0 .. 4 {
+			mut ring := []f32{len: 1050 * 1024} // >= 4.1 MiB
+			ring[0] = f32(i + 1)
+			ring[ring.len - 1] = f32(i + 2)
+			assert ring[0] == f32(i + 1) && ring[ring.len - 1] == f32(i + 2)
+			ring = []f32{}
+			assert trigger_host_gc_unmap() > 0
+		}
+	}
+
+	// StageProfiler copy-by-value shares heap-backed mutex pointer safely (K6).
+	mut sp1 := StageProfiler{}
+	mut sp2 := sp1
+	assert sp1.mu != unsafe { nil }
+	assert voidptr(sp1.mu) == voidptr(sp2.mu)
+	t1 := spawn fn (mut p StageProfiler) {
+		for _ in 0 .. 200 {
+			p.record_stage('copy_test', 1.0, 1)
+		}
+	}(mut sp1)
+	t2 := spawn fn (mut p StageProfiler) {
+		for _ in 0 .. 200 {
+			p.record_stage('copy_test', 1.0, 1)
+		}
+	}(mut sp2)
+	t1.wait()
+	t2.wait()
+	assert sp1.summary_json().contains('"calls":400')
 
 	// HTTP header/IP/URL helpers.
 	assert has_header_ctl_byte('bad\r\nval')
@@ -614,4 +690,9 @@ fn test_sys_remaining_coverage_helpers() {
 	assert kill_pid(child_pid, sigkill) == 0
 	wpid, _ := waitpid(child_pid, 0)
 	assert wpid == child_pid
+	pg_rc, pg_pid := posix_spawn_argv_pgroup('/bin/sh', ['-c', 'exit 0'], [], '', -1, -1, [])
+	assert pg_rc == 0 && pg_pid > 0
+	pg_wpid, pg_status := waitpid(pg_pid, 0)
+	assert pg_wpid == pg_pid
+	assert (pg_status & 0x7F) == 0 && ((pg_status >> 8) & 0xFF) == 0
 }

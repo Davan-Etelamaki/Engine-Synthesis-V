@@ -1,7 +1,7 @@
 // Production handlers for /v1/runtime/cognition and /v1/runtime/cognition/parser-splade,
 // executing real scheduler.* cognition/grammar/parser/SPLADE paths with captured
 // immutable vocab_trie and injected CognitionProtocolHooks (zero stubs).
-module http
+module admin
 
 import contracts
 import math
@@ -10,7 +10,7 @@ import scheduler
 import server.infra
 import tokenizer
 
-fn run_runtime_cognition_probe(mut infra_st infra.ServerInfraState, vocab_trie &scheduler.TokenizerPrefixTree, req nhttp.Request) nhttp.Response {
+pub fn run_runtime_cognition_probe(mut infra_st infra.ServerInfraState, vocab_trie &scheduler.TokenizerPrefixTree, req nhttp.Request) nhttp.Response {
 	if req.method != .post && req.method != .get {
 		return infra.err_resp(.method_not_allowed, 'GET or POST required', 'method_not_allowed')
 	}
@@ -148,7 +148,7 @@ fn run_runtime_cognition_probe(mut infra_st infra.ServerInfraState, vocab_trie &
 	return infra.json_resp(.ok, '{"cjk_env":${cjk_env},"has_cjk":${has_cjk},"cjk_applied":${cjk_applied},"mbr_idx":${mbr.selected_index},"regex_valid":${regex_res.ok},"mask_allowed":${mask_allowed},"mask_hits":${mask_hits},"trie_root_toks":${trie_root_toks},"gbnf_rules":${gbnf.rules.len},"branch_acc":${branch_acc.len},"narrow_gbnf":${narrow_gbnf.allowed_ids.len},"narrow_tok":${narrow_tok},"pda_fed":${pda_fed},"pda_complete":${pda_complete},"forced_count":${forced_count},"draft_acc":${draft_acc},"lp_spans":${lp_spans.len},"loop_tok":${loop_tok},"loop_tc":${loop_tc},"tb_act":${int(tb_act)},"ans_limit":${ans_limit},"reuse_kv":${reuse_kv},"dry_hits":${dry_hits},"win_hits":${win_hits},"eff_max_tokens":${eff_samp.max_tokens},"eos_tier":${eos_res.tier},"rejected_off":${rej_off},"stuck_reps":${stuck_verdict.repeat_count},"eagle_len":${eagle_fused.len},"canon_msgs":${canon_msgs.len},"rendered_len":${rendered_chat.text.len},"trig_len":${trig_len},"param_close_idx":${param_close_idx},"ff_len":${ff_chunk.len},"closed_param":${infra.jstr(closed_param)}}')
 }
 
-fn run_runtime_parser_splade_probe(mut infra_st infra.ServerInfraState, req nhttp.Request) nhttp.Response {
+pub fn run_runtime_parser_splade_probe(mut infra_st infra.ServerInfraState, req nhttp.Request) nhttp.Response {
 	if req.method != .post && req.method != .get {
 		return infra.err_resp(.method_not_allowed, 'GET or POST required', 'method_not_allowed')
 	}

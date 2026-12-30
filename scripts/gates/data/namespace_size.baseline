@@ -1,13 +1,12 @@
-# entries_sha256: 4642eb28fd773fa4fbede4470900d4896e0099e2de63965d5ab88b4c5a969471
+# entries_sha256: 510377ab57ab443e7e54b485f16c98d9cdf87066d217c7381ea0179ab144df7e
 # baseline_id: ESV-NS-SIZE-BASELINE-2026-12-28
 # snapshot_state: PRE_COMMIT_DIRTY_TREE
-# commit_sha: 0c555c18f4af1b6fbc9a88b8a26b94b3e9561abfd51499e0c8a41e94be97b9b7
-# generated_at_utc: 2026-12-28T20:39:39Z
+# commit_sha: 8a80cfb9e4bd6ff0bb00387ff03c0e5dafedd2021c26c0780f1e67fcaa3ddb21
+# generated_at_utc: 2026-12-30T02:23:58Z
 # tool_version: check_no_monoliths_ns_v1
 # rule_set_version: 1.0.0
 # max_files: 16
 # max_loc: 12000
-# scanned_dirs: 149
-# scanned_files: 1079
+# scanned_dirs: 151
+# scanned_files: 1099
 # path	prod_files	prod_loc	owner	target_phase	target_date	commit_sha	tool_version
-src/storage	17	11641	Kernel-HAL-Lead	PHASE-5	2027-03-28	0c555c18f4af1b6fbc9a88b8a26b94b3e9561abfd51499e0c8a41e94be97b9b7	check_no_monoliths_ns_v1

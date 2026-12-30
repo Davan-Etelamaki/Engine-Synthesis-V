@@ -70,8 +70,9 @@ fn test_compile_pool_fails_closed_on_bad_chunk_and_empty_obj() {
 	cc := resolve_compiler_path('clang')
 	final_obj := os.join_path(dir, 'bad.o')
 	tmp_obj := '${final_obj}.tmp'
+	mut shc := load_stat_hash_cache('')
 	mut failed := false
-	run_compile_pool([
+	run_compile_pool_cached([
 		CompileTask{
 			label:     'bad.c'
 			cmd:       cc
@@ -79,15 +80,15 @@ fn test_compile_pool_fails_closed_on_bad_chunk_and_empty_obj() {
 			tmp_obj:   tmp_obj
 			final_obj: final_obj
 		},
-	], 1) or { failed = true }
-	assert failed, 'failing C chunk MUST fail closed in run_compile_pool'
+	], 1, mut shc) or { failed = true }
+	assert failed, 'failing C chunk MUST fail closed in run_compile_pool_cached'
 	assert !os.is_file(final_obj), 'failing C chunk must NOT produce final_obj'
 
 	// Sabotage: command exits 0 without creating tmp_obj -> must still fail closed.
 	final2 := os.join_path(dir, 'ghost.o')
 	tmp2 := '${final2}.tmp'
 	mut failed2 := false
-	run_compile_pool([
+	run_compile_pool_cached([
 		CompileTask{
 			label:     'ghost.c'
 			cmd:       resolve_compiler_path('true')
@@ -95,15 +96,16 @@ fn test_compile_pool_fails_closed_on_bad_chunk_and_empty_obj() {
 			tmp_obj:   tmp2
 			final_obj: final2
 		},
-	], 1) or { failed2 = true }
+	], 1, mut shc) or { failed2 = true }
 	assert failed2, 'exit 0 with missing tmp_obj MUST fail closed'
 	assert !os.is_file(final2)
 }
 
 fn test_component_compiler_signature_stable() {
 	cc := resolve_compiler_path('clang')
-	s1 := component_compiler_signature(cc)
-	s2 := component_compiler_signature(cc)
+	mut shc := load_stat_hash_cache('')
+	s1 := component_compiler_signature_cached(cc, mut shc)
+	s2 := component_compiler_signature_cached(cc, mut shc)
 	assert s1.len == 64 && s1 == s2
 }
 
@@ -246,4 +248,429 @@ fn test_dynamic_pool_jobs_reclaims_idle_slots() {
 	assert dynamic_pool_jobs(2, 6, dir, my_pid) == 2
 	os.write_file(os.join_path(dir, 'lanes_recorded'), '') or { assert false }
 	assert dynamic_pool_jobs(2, 6, dir, my_pid) == 5
+}
+
+fn test_stat_hash_cache_deterministic_across_file_age_and_edits() {
+	dir := os.join_path(os.temp_dir(), 'es_pcc_shc_${os.getpid()}')
+	if os.exists(dir) {
+		os.rmdir_all(dir) or { panic(err) }
+	}
+	os.mkdir_all(dir) or { assert false }
+	defer {
+		if os.exists(dir) {
+			os.rmdir_all(dir) or { panic(err) }
+		}
+	}
+	hdr_a := os.join_path(dir, 'a.h')
+	hdr_b := os.join_path(dir, 'b.h')
+	dep_f := os.join_path(dir, 'out.d')
+	os.write_file(hdr_a, '#define A 1\n') or { assert false }
+	os.write_file(hdr_b, '#define B 2\n') or { assert false }
+	os.write_file(dep_f, 'out.pch: ${hdr_a} ${hdr_b}\n') or { assert false }
+
+	// Brand-new file (age <= 2s) vs settled file (age > 2s) MUST yield identical sig.
+	mut shc1 := load_stat_hash_cache(dir)
+	sig_fresh := compute_deps_sig_cached(dep_f, mut shc1, '') or {
+		assert false, 'fresh compute_deps_sig_cached failed: ${err}'
+		return
+	}
+	rc_t, _ := run_exec(resolve_compiler_path('touch'), ['-d', '10 seconds ago', hdr_a, hdr_b])
+	assert rc_t == 0
+	sig_aged := compute_deps_sig_cached(dep_f, mut shc1, '') or {
+		assert false, 'aged compute_deps_sig_cached failed: ${err}'
+		return
+	}
+	assert sig_fresh == sig_aged, 'sig must be identical across <=2s fresh and >2s settled files'
+	shc1.save()
+
+	// Reload from disk sidecar cache and verify hit matches.
+	mut shc2 := load_stat_hash_cache(dir)
+	sig_reloaded := compute_deps_sig_cached(dep_f, mut shc2, '') or {
+		assert false, 'reloaded compute_deps_sig_cached failed: ${err}'
+		return
+	}
+	assert sig_reloaded == sig_fresh
+
+	// Skipping hdr_a excludes it from ext deps sig; editing hdr_a does not change skipped sig,
+	// while editing hdr_b MUST change it.
+	sig_skip_a1 := compute_deps_sig_cached(dep_f, mut shc2, hdr_a) or { '' }
+	os.write_file(hdr_a, '#define A 999\n') or { assert false }
+	sig_skip_a2 := compute_deps_sig_cached(dep_f, mut shc2, hdr_a) or { '' }
+	assert sig_skip_a1 == sig_skip_a2
+	sig_all_edited := compute_deps_sig_cached(dep_f, mut shc2, '') or { '' }
+	assert sig_all_edited != sig_fresh, 'editing dep file MUST change full sig'
+	os.write_file(hdr_b, '#define B 777\n') or { assert false }
+	sig_skip_a3 := compute_deps_sig_cached(dep_f, mut shc2, hdr_a) or { '' }
+	assert sig_skip_a3 != sig_skip_a1, 'editing non-skipped dep MUST change sig'
+}
+
+fn test_extract_and_rewrite_string_literals_stable_and_lex_safe() {
+	prefix1 := '#include <stdint.h>
+typedef uint8_t u8;
+typedef struct string { u8* str; int len; int is_lit; } string;
+#pragma push_macro("_SL")
+#undef _SL
+#define _SL(id, s, n) static const string id = {(u8*)s, n, 1}
+_SL(_s0, "hello", 5);
+_SL(_s1, "world", 5);
+_SL(_s2, "multi "
+"line", 10);
+#undef _SL
+#pragma pop_macro("_SL")
+extern int global_x;
+'
+	// Build 2 inserts a new literal at _s0, shifting "hello" -> _s1, "world" -> _s2, "multi line" -> _s3.
+	prefix2 := '#include <stdint.h>
+typedef uint8_t u8;
+typedef struct string { u8* str; int len; int is_lit; } string;
+#pragma push_macro("_SL")
+#undef _SL
+#define _SL(id, s, n) static const string id = {(u8*)s, n, 1}
+_SL(_s0, "inserted", 8);
+_SL(_s1, "hello", 5);
+_SL(_s2, "world", 5);
+_SL(_s3, "multi "
+"line", 10);
+#undef _SL
+#pragma pop_macro("_SL")
+extern int global_x;
+'
+	clean1, _, tbl1 := extract_string_literals(prefix1)
+	clean2, _, tbl2 := extract_string_literals(prefix2)
+	assert clean1 == clean2, 'stripped prefixes must be identical when only _SL literals change'
+	assert !clean1.contains('_SL(_s0') && !clean1.contains('_SL(_s2')
+	assert tbl1.orig_to_stable['_s2'] == tbl2.orig_to_stable['_s3']
+
+	fn1 := 'string foo(struct Obj* p) {
+	// comment _s0 _s1
+	/* block _s0 */
+	const char* lit = "_s0 _s1";
+	int field = p->_s0 + obj._s1 + keep_s0;
+	(void)lit; (void)field;
+	return _s0;
+}
+'
+	fn2 := 'string foo(struct Obj* p) {
+	// comment _s0 _s1
+	/* block _s0 */
+	const char* lit = "_s0 _s1";
+	int field = p->_s0 + obj._s1 + keep_s0;
+	(void)lit; (void)field;
+	return _s1;
+}
+'
+	rw1, used1 := rewrite_sl_refs(fn1, &tbl1)
+	rw2, used2 := rewrite_sl_refs(fn2, &tbl2)
+	assert rw1 == rw2, 'renumbered _sN referencing same string must rewrite identically'
+	assert used1 == used2 && used1.len == 1
+	assert rw1.contains('const char* lit = "_s0 _s1";'), 'must not rewrite inside string literals'
+	assert rw1.contains('p->_s0 + obj._s1 + keep_s0;'), 'must not rewrite member access or suffixes'
+	assert rw1.contains('// comment _s0 _s1'), 'must not rewrite comments'
+
+	// Compile & run rewritten C unit with clang to prove valid runtime semantics.
+	dir := os.join_path(os.temp_dir(), 'es_pcc_sl_${os.getpid()}')
+	if os.exists(dir) {
+		os.rmdir_all(dir) or { panic(err) }
+	}
+	os.mkdir_all(dir) or { assert false }
+	defer {
+		if os.exists(dir) {
+			os.rmdir_all(dir) or { panic(err) }
+		}
+	}
+	c_src := '${clean1}\n#include <string.h>\n${format_sl_block(used1, &tbl1)}\n' +
+		'int main(void) { string s = ${used1[0]}; return (s.len == 5 && memcmp(s.str, "hello", 5) == 0) ? 0 : 1; }\n'
+	c_path := os.join_path(dir, 'sl_check.c')
+	bin_p := os.join_path(dir, 'sl_check')
+	os.write_file(c_path, c_src) or { assert false }
+	cc := resolve_compiler_path('clang')
+	rc_c, out_c := run_exec(cc, ['-O1', c_path, '-o', bin_p])
+	assert rc_c == 0, 'sl_check compile failed: ${out_c}'
+	rc_r, out_r := run_exec(bin_p, []string{})
+	assert rc_r == 0, 'sl_check runtime failed: ${out_r}'
+}
+
+fn test_header_decl_index_soundness_positive_and_sabotage() {
+	base_hdr := '#include <stdint.h>
+#define V_NULL ((void*)0)
+typedef enum {
+	mod__EnumC__zero = 0,
+	mod__EnumC__one = 1
+} mod__EnumC;
+typedef struct mod__StructB mod__StructB;
+struct mod__StructB {
+	mod__EnumC tag;
+	int val;
+};
+typedef struct other__Unrelated other__Unrelated;
+struct other__Unrelated {
+	int a;
+};
+#define mod__const_val (42)
+#define other__const_val (7)
+extern int mod__global_x;
+int mod__fn_a(mod__StructB* b);
+int other__fn_z(other__Unrelated* u);
+'
+	chunk := 'int caller(void) { return mod__fn_a(V_NULL) + mod__const_val + mod__global_x; }\n'
+	idx1 := build_header_decl_index(base_hdr)
+	sig1 := chunk_decls_signature(chunk, &idx1)
+
+	// 1. Positive (isolation): adding/modifying unrelated struct, define, fn-ptr typedef returning struct,
+	//    and prototype must NOT change base_sig or chunk_decls_signature.
+	hdr_unrel := base_hdr.replace('int a;\n};', 'int a;\n\tdouble extra;\n};')
+		.replace('#define other__const_val (7)', '#define other__const_val (99)') +
+		'typedef struct brand_new__Foo brand_new__Foo;\nstruct brand_new__Foo { int q; };\n' +
+		'typedef struct brand_new__Foo (*_fn_ptr_deadbeef12345678)(int, brand_new__Foo*);\n' +
+		'int brand_new__run(brand_new__Foo* f);\n'
+	idx_unrel := build_header_decl_index(hdr_unrel)
+	assert idx_unrel.base_sig == idx1.base_sig
+	assert chunk_decls_signature(chunk, &idx_unrel) == sig1, 'unrelated decl edits must keep chunk sig identical'
+
+	// 2. Positive (order invariance): moving an enum to the bottom keeps sig identical.
+	hdr_reordered := base_hdr.replace('typedef enum {\n\tmod__EnumC__zero = 0,\n\tmod__EnumC__one = 1\n} mod__EnumC;\n',
+		'') + 'typedef enum {\n\tmod__EnumC__zero = 0,\n\tmod__EnumC__one = 1\n} mod__EnumC;\n'
+	idx_reord := build_header_decl_index(hdr_reordered)
+	assert chunk_decls_signature(chunk, &idx_reord) == sig1, 'reordering decls must keep chunk sig identical'
+
+	// 3. Sabotage (transitive): changing EnumC -> StructB -> fn_a -> chunk MUST change sig.
+	hdr_enum_chg := base_hdr.replace('mod__EnumC__one = 1', 'mod__EnumC__one = 2')
+	idx_enum_chg := build_header_decl_index(hdr_enum_chg)
+	assert chunk_decls_signature(chunk, &idx_enum_chg) != sig1, 'transitive enum change MUST invalidate chunk'
+
+	// 4. Sabotage (direct define & extern & prototype): each MUST change sig.
+	hdr_def_chg := base_hdr.replace('#define mod__const_val (42)', '#define mod__const_val (43)')
+	idx_def_chg := build_header_decl_index(hdr_def_chg)
+	assert chunk_decls_signature(chunk, &idx_def_chg) != sig1
+	hdr_ext_chg := base_hdr.replace('extern int mod__global_x;', 'extern long mod__global_x;')
+	idx_ext_chg := build_header_decl_index(hdr_ext_chg)
+	assert chunk_decls_signature(chunk, &idx_ext_chg) != sig1
+	hdr_fn_chg := base_hdr.replace('int mod__fn_a(mod__StructB* b);', 'long mod__fn_a(mod__StructB* b);')
+	idx_fn_chg := build_header_decl_index(hdr_fn_chg)
+	assert chunk_decls_signature(chunk, &idx_fn_chg) != sig1
+
+	// 5. Sabotage (base macro): changing non-__ macro MUST change base_sig.
+	hdr_base_chg := base_hdr.replace('#define V_NULL ((void*)0)', '#define V_NULL 0')
+	assert build_header_decl_index(hdr_base_chg).base_sig != idx1.base_sig
+}
+
+fn test_split_body_into_chunks_grouped_order_invariant() {
+	b1 := 'void mod_a__Type1__f1(void) {\n\treturn;\n}\nvoid mod_b__g1(void) {\n\treturn;\n}\nvoid mod_a__Type1__f2(void) {\n\treturn;\n}\n'
+	b2 := 'void mod_a__Type1__f2(void) {\n\treturn;\n}\nvoid mod_b__g1(void) {\n\treturn;\n}\nvoid mod_a__Type1__f1(void) {\n\treturn;\n}\n'
+	c1 := split_body_into_chunks_grouped(b1, 16)
+	c2 := split_body_into_chunks_grouped(b2, 16)
+	assert c1 == c2, 'reordered functions must produce byte-identical grouped chunks'
+	// Both mod_a__Type1 methods must land in the same chunk.
+	mut found_pair := false
+	for ch in c1 {
+		if ch.body.contains('mod_a__Type1__f1') && ch.body.contains('mod_a__Type1__f2') {
+			found_pair = true
+		}
+	}
+	assert found_pair, 'methods of same module/type must colocate in one chunk'
+}
+
+fn test_base_sb_macro_to_indexed_decl_sabotage() {
+	hdr1 := '#define array_set(a, i, v) array__set((a), (i), (v))
+typedef enum {
+	ArrayFlags__noslices = 0,
+	ArrayFlags__is_slice = 1
+} ArrayFlags;
+void array__set(void* a, int i, void* v);
+'
+	hdr_changed_proto := hdr1.replace('void array__set(void* a, int i, void* v);',
+		'int array__set(void* a, long i, void* v);')
+	idx1 := build_header_decl_index(hdr1)
+	idx2 := build_header_decl_index(hdr_changed_proto)
+	assert idx1.base_sig != idx2.base_sig, 'changing an indexed decl referenced by a base_sb macro MUST invalidate base_sig'
+}
+
+fn test_pragma_pack_move_sabotage() {
+	hdr_a := '#pragma pack(push, 1)
+struct net__Ip {
+	int a;
+	char b;
+};
+#pragma pack(pop)
+struct net__Other {
+	int x;
+	char y;
+};
+'
+	hdr_b := 'struct net__Ip {
+	int a;
+	char b;
+};
+#pragma pack(push, 1)
+struct net__Other {
+	int x;
+	char y;
+};
+#pragma pack(pop)
+'
+	idx_a := build_header_decl_index(hdr_a)
+	idx_b := build_header_decl_index(hdr_b)
+	assert idx_a.base_sig != idx_b.base_sig, 'moving #pragma pack(push, 1) from struct A to struct B MUST change base_sig'
+}
+
+fn test_classify_header_decl_fails_closed_on_ambiguous_forms() {
+	ambiguous := [
+		'V_CRT_LINKAGE int V_CRT_CALL (getchar)(void);',
+		'static inline __attribute__((always_inline)) int mod__fast(int x) { return x; }',
+		'int (*mod__hook)(int x);',
+		'typedef int mod__Fn(int x);',
+		'extern int mod__a, mod__b;',
+		'struct mod__S { int x; } mod__var;',
+		'typedef enum { /* comment */ mod__E__a = 0 } mod__E;',
+	]
+	for item in ambiguous {
+		names := classify_header_decl_names(item)
+		assert names.len == 0, 'ambiguous declarator MUST fail closed into base_sb: ${item} -> ${names}'
+	}
+	// Verify all_include_flags_abs handles glued and two-token include/sysroot flags.
+	assert all_include_flags_abs(['-I/usr/include', '-isystem/opt/inc', '--sysroot=/sys', '-B/usr/bin'])
+	assert !all_include_flags_abs(['-isystemrel/inc'])
+	assert !all_include_flags_abs(['-iquote', 'local_inc'])
+	assert !all_include_flags_abs(['--sysroot=rel_sys'])
+}
+
+fn test_header_referenced_sl_compiles_and_links_without_redefinition() {
+	prefix := '#include <stdint.h>
+#include <string.h>
+typedef uint8_t u8;
+struct string { u8* str; int len; int is_lit; };
+typedef struct string string;
+#pragma push_macro("_SL")
+#undef _SL
+#define _SL(id, s, n) static const string id = {(u8*)s, n, 1}
+_SL(_s0, "shared_hdr", 10);
+_SL(_s1, "chunk_only", 10);
+#undef _SL
+#pragma pop_macro("_SL")
+static inline string hdr_get_shared(void) { return _s0; }
+'
+	clean_no_sl, _, sl_tbl := extract_string_literals(prefix)
+	hdr_rw, hdr_used := rewrite_sl_refs(clean_no_sl, &sl_tbl)
+	assert hdr_used.len == 1
+	header := insert_sl_block_in_header(hdr_rw, format_sl_block(hdr_used, &sl_tbl))
+	mut hdr_sl_set := map[string]bool{}
+	for sid in hdr_used {
+		hdr_sl_set[sid] = true
+	}
+
+	chunk_raw := 'int main(void) {
+	string a = hdr_get_shared();
+	string b = _s0;
+	string c = _s1;
+	int cmp = (1 > 0) ? 1 : 0;
+	return (cmp && a.len == 10 && b.len == 10 && c.len == 10 && memcmp(a.str, b.str, 10) == 0 && memcmp(c.str, "chunk_only", 10) == 0) ? 0 : 1;
+}
+'
+	chunk_rw, chunk_raw_used := rewrite_sl_refs(chunk_raw, &sl_tbl)
+	chunk_filtered := filter_out_sl_ids(chunk_raw_used, hdr_sl_set)
+	assert chunk_filtered.len == 1, 'header-defined _SL must be filtered out of chunk to prevent redefinition'
+	chunk_src := '${format_sl_block(chunk_filtered, &sl_tbl)}\n${chunk_rw}'
+
+	dir := os.join_path(os.temp_dir(), 'es_pcc_hdr_sl_${os.getpid()}')
+	if os.exists(dir) {
+		os.rmdir_all(dir) or { panic(err) }
+	}
+	os.mkdir_all(dir) or { assert false }
+	defer {
+		if os.exists(dir) {
+			os.rmdir_all(dir) or { panic(err) }
+		}
+	}
+	h_path := os.join_path(dir, 'hdr.h')
+	pch_path := os.join_path(dir, 'hdr.h.pch')
+	c_path := os.join_path(dir, 'chunk.c')
+	bin_p := os.join_path(dir, 'check_hdr_sl')
+	os.write_file(h_path, header) or { assert false }
+	os.write_file(c_path, chunk_src) or { assert false }
+	cc := resolve_compiler_path('clang')
+	rc_p, out_p := run_exec(cc, ['-O1', '-x', 'c-header', h_path, '-o', pch_path])
+	assert rc_p == 0, 'PCH compile failed: ${out_p}'
+	rc_c, out_c := run_exec(cc, ['-O1', '-include-pch', pch_path, c_path, '-o', bin_p])
+	assert rc_c == 0, 'chunk compile+link failed: ${out_c}'
+	rc_r, out_r := run_exec(bin_p, []string{})
+	assert rc_r == 0, 'check_hdr_sl failed: ${out_r}'
+}
+
+fn test_rewrite_sl_refs_gt_vs_arrow_paste_and_collisions() {
+	prefix := '#pragma push_macro("_SL")
+#undef _SL
+#define _SL(id, s, n) static const string id = {(u8*)s, n, 1}
+_SL(_s0, "alpha", 5);
+_SL(_s1, "beta", 4);
+_SL(_s2, "gamma", 5);
+_SL(_s3, "delta", 5);
+#undef _SL
+#pragma pop_macro("_SL")
+'
+	_, _, mut tbl := extract_string_literals(prefix)
+	// Collisions: `int _s1 = 7;`, fn-ptr `int (*_s2)(void)`, and `#if defined(_s3)` -> excluded from rewriting.
+	src := '#include <stdio.h>
+#define _s0_macro(x) (x)
+#if defined(_s3)
+#endif
+int f(int a, struct P* p, int (*_s2)(void)) {
+	int _s1 = 7;
+	int cmp = a > _s0;
+	int fld = p->_s0;
+	// line comment _s0 \\
+	_s0 still in comment
+	return cmp + fld + _s1 + (_s2 != 0);
+}
+'
+	preserved := exclude_colliding_sl_names([src], mut tbl)
+	assert preserved.contains('_SL(_s1, "beta", 4);'), 'colliding _s1 must be preserved verbatim'
+	assert preserved.contains('_SL(_s2, "gamma", 5);'), 'fn-ptr colliding _s2 must be preserved verbatim'
+	assert preserved.contains('_SL(_s3, "delta", 5);'), 'defined(_s3) colliding _s3 must be preserved verbatim'
+	assert '_s1' !in tbl.orig_to_stable && '_s2' !in tbl.orig_to_stable && '_s3' !in tbl.orig_to_stable
+	assert '_s0' in tbl.orig_to_stable
+	rw, used := rewrite_sl_refs(src, &tbl)
+	assert used.len == 1
+	assert rw.contains('int cmp = a > _vsl_'), 'binary > _s0 MUST be rewritten'
+	assert rw.contains('int fld = p->_s0;'), 'arrow member p->_s0 must NOT be rewritten'
+	assert rw.contains('int _s1 = 7;'), 'colliding _s1 must NOT be rewritten'
+	assert rw.contains('int (*_s2)(void)'), 'fn-ptr _s2 must NOT be rewritten'
+	assert rw.contains('#if defined(_s3)'), 'defined(_s3) must NOT be rewritten'
+	assert rw.contains('_s0 still in comment'), 'backslash-continued // comment must NOT be rewritten'
+
+	// Inline `typedef struct string { ... } string;` anchor placement check.
+	inline_hdr := 'typedef struct string { unsigned char* str; int len; int is_lit; } string;\nstatic inline string h(void) { return _vsl_abc; }\n'
+	placed := insert_sl_block_in_header(inline_hdr, '/* SL_BLOCK */')
+	assert placed.index('} string;\n/* SL_BLOCK */') != none, 'SL block must be placed after inline typedef struct string { ... } string;'
+}
+
+fn test_stat_hash_follows_symlink_target_edits() {
+	dir := os.join_path(os.temp_dir(), 'es_pcc_sym_${os.getpid()}')
+	if os.exists(dir) {
+		os.rmdir_all(dir) or { panic(err) }
+	}
+	os.mkdir_all(dir) or { assert false }
+	defer {
+		if os.exists(dir) {
+			os.rmdir_all(dir) or { panic(err) }
+		}
+	}
+	target := os.join_path(dir, 'target.h')
+	link := os.join_path(dir, 'link.h')
+	dep_f := os.join_path(dir, 'sym.d')
+	os.write_file(target, '#define V 1\n') or { assert false }
+	os.symlink(target, link) or { assert false }
+	os.write_file(dep_f, 'out.o: ${link}\n') or { assert false }
+	rc_t, _ := run_exec(resolve_compiler_path('touch'), ['-h', '-d', '10 seconds ago', target,
+		link])
+	assert rc_t == 0
+
+	mut shc := load_stat_hash_cache(dir)
+	sig1 := compute_deps_sig_cached(dep_f, mut shc, '') or { '' }
+	assert sig1.len == 64
+	// Modify ONLY target.h (link.h symlink itself is untouched!) and age target.h.
+	os.write_file(target, '#define V 22222\n') or { assert false }
+	rc_t2, _ := run_exec(resolve_compiler_path('touch'), ['-d', '10 seconds ago', target])
+	assert rc_t2 == 0
+	sig2 := compute_deps_sig_cached(dep_f, mut shc, '') or { '' }
+	assert sig2 != sig1, 'editing symlink target MUST invalidate cached SHA-256 (C.stat vs C.lstat)'
 }

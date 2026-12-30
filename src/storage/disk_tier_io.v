@@ -186,16 +186,66 @@ fn (mut dt DiskTier) put_page_impl(phash u64, data []u8, token_ids []u32) ! {
 	}
 	dt.flushed_pages++
 	dt.writes++
-	mut index_snapshot := []u8{}
-	mut index_dir := ''
-	if dt.writes % disk_tier_persist_interval == 0 && dt.dir.len > 0 {
-		index_snapshot = dt.snapshot_index_bytes_locked()
-		index_dir = dt.dir
+	need_persist := dt.writes % disk_tier_persist_interval == 0 && dt.dir.len > 0
+	dt.mu.unlock()
+	// Never return a write error after committing in-memory page state; persist serialized outside dt.mu.
+	if need_persist {
+		dt.persist_index_serialized() or {
+			eprintln('[disk_tier] WARN: index persistence deferred after committed write for ${phash}: ${err}')
+		}
+	}
+}
+
+// persist_index_serialized enforces lock order index_persist_mu -> mu:
+// snapshots (and AEAD-encodes in memory) under dt.mu, releases dt.mu, then writes/fsyncs/renames
+// serialized by index_persist_mu so older snapshots can never overwrite newer ones.
+fn (mut dt DiskTier) persist_index_serialized() ! {
+	dt.index_persist_mu.@lock()
+	defer {
+		dt.index_persist_mu.unlock()
+	}
+	dt.mu.@lock()
+	index_dir := dt.dir
+	if index_dir.len == 0 {
+		dt.mu.unlock()
+		return
+	}
+	mut raw := dt.snapshot_index_bytes_locked()
+	if dt.aead.enabled {
+		if dt.aead_load_blocked || dt.aead.aead_load_blocked {
+			shred_bytes(mut raw)
+			dt.mu.unlock()
+			return error('DiskTier AEAD persist refused: aead_load_blocked is set')
+		}
+		if raw.len + cold_obj_envelope_overhead > idx_page_max_payload {
+			shred_bytes(mut raw)
+			dt.mu.unlock()
+			return error('DiskTier AEAD index snapshot ${raw.len} B exceeds single idx_page limit ${idx_page_max_payload - cold_obj_envelope_overhead} B; refusing plaintext fallback')
+		}
+		page := encode_idx_page(mut dt.aead, 'disk_tier', 0, raw) or {
+			shred_bytes(mut raw)
+			dt.mu.unlock()
+			return err
+		}
+		shred_bytes(mut raw)
+		write_epoch := dt.aead.write_epoch
+		write_gen := dt.aead.generation
+		dt.mu.unlock()
+		write_index_bytes_unlocked(index_dir, page)!
+		write_index_epoch_sidecar(index_dir, write_epoch)!
+		write_index_gen_sidecar(index_dir, write_gen, write_gen)!
+		dt.mu.@lock()
+		if dt.aead.generation == write_gen {
+			dt.aead.read_generation = write_gen
+		}
+		if write_epoch > dt.aead.min_valid_epoch {
+			dt.aead.min_valid_epoch = write_epoch
+		}
+		dt.mu.unlock()
+		return
 	}
 	dt.mu.unlock()
-	if index_snapshot.len > 0 {
-		write_index_bytes_unlocked(index_dir, index_snapshot)!
-	}
+	write_index_bytes_unlocked(index_dir, raw)!
 }
 
 fn (mut dt DiskTier) inc_live_page_locked(seg_id int) {
@@ -257,9 +307,6 @@ fn (mut dt DiskTier) purge_corrupt_segment_locked(bad_seg_id int) {
 			0, ~u64(0)))
 	}
 	dt.cleanup_dead_segments_locked()
-	dt.persist_index_locked() or {
-		eprintln('[disk_tier] purge_corrupt_segment persist_index failed: ${err}')
-	}
 }
 
 pub fn (mut dt DiskTier) get_page(phash u64) ![]u8 {
@@ -282,6 +329,9 @@ pub fn (mut dt DiskTier) get_page_verified(phash u64, expected_tokens []u32) ![]
 		dt.purge_corrupt_segment_locked(loc.seg_id)
 		dt.misses++
 		dt.mu.unlock()
+		dt.persist_index_serialized() or {
+			eprintln('[disk_tier] purge_corrupt_segment persist_index failed: ${err}')
+		}
 		return error('DiskTier token ID mismatch for page ${phash}: segment ${loc.seg_id} purged')
 	}
 	fd := dt.seg_fds[loc.seg_id] or { -1 }
@@ -294,11 +344,18 @@ pub fn (mut dt DiskTier) get_page_verified(phash u64, expected_tokens []u32) ![]
 	buf := dt.read_fd_or_path(phash, fd, seg_path, loc, use_direct, verify_sha) or {
 		dt.mu.@lock()
 		dt.release_seg_ref_locked(loc.seg_id)
+		mut purged := false
 		if err.msg().contains('mismatch') {
 			dt.purge_corrupt_segment_locked(loc.seg_id)
+			purged = true
 		}
 		dt.misses++
 		dt.mu.unlock()
+		if purged {
+			dt.persist_index_serialized() or {
+				eprintln('[disk_tier] purge_corrupt_segment persist_index failed: ${err}')
+			}
+		}
 		return err
 	}
 
@@ -551,6 +608,7 @@ fn (mut dt DiskTier) cleanup_dead_segments_locked() {
 			kept << s
 		} else {
 			in_flight := dt.in_flight_reads[s.seg_id] or { 0 }
+			dt.fd_pool.remove_without_close(s.seg_id)
 			if fd := dt.seg_fds[s.seg_id] {
 				if fd >= 0 {
 					if in_flight > 0 {
@@ -601,10 +659,9 @@ pub fn (mut dt DiskTier) flush_all() !int {
 		}
 	}
 	index_dir := dt.dir
-	index_snapshot := if index_dir.len > 0 { dt.snapshot_index_bytes_locked() } else { []u8{} }
 	dt.mu.unlock()
 
-	// Run fsync and index write unlocked so concurrent readers/writers are not blocked.
+	// Run fsync and serialized index persistence unlocked so concurrent readers/writers are not blocked.
 	mut fsync_err := ''
 	for ds in dirty_segs {
 		if ds.fd >= 0 {
@@ -632,8 +689,8 @@ pub fn (mut dt DiskTier) flush_all() !int {
 			}
 		}
 	}
-	if fsync_err.len == 0 && index_snapshot.len > 0 {
-		write_index_bytes_unlocked(index_dir, index_snapshot) or { fsync_err = err.msg() }
+	if fsync_err.len == 0 && index_dir.len > 0 {
+		dt.persist_index_serialized() or { fsync_err = err.msg() }
 	}
 	dt.mu.@lock()
 	for ds in dirty_segs {

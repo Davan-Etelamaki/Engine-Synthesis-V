@@ -100,6 +100,7 @@ pub mut:
 	enabled               bool
 	cuda_enabled          bool
 	snapshots             map[int]DraftWindowSnapshot
+	snapshot_gen          map[int]u64
 	prefix_snapshots      map[string]DraftWindowSnapshot
 	prefix_lru_order      []string
 	prefix_lru_cap        int = draft_window_prefix_lru_cap
@@ -193,8 +194,59 @@ pub fn (mut d DraftWindowRuntime) close() {
 	d.tap_row_scratch = []f32{}
 	d.windows.clear()
 	d.snapshots.clear()
+	d.snapshot_gen.clear()
 	d.prefix_snapshots.clear()
 	d.prefix_lru_order.clear()
+	no_busy_slots := map[int]bool{}
+	released_slots := d.release_idle_pool_slots_locked(no_busy_slots)
+	if d.pool.resident_slots != 0 {
+		eprintln('[engine-synthesis] warning: draft window close left ${d.pool.resident_slots} resident slots after releasing ${released_slots}')
+		d.pool.resident_slots = 0
+	}
+}
+
+fn (mut d DraftWindowRuntime) release_idle_pool_slots_locked(busy_slots map[int]bool) int {
+	mut freed := 0
+	for sid in 0 .. d.pool.slots.len {
+		if sid in busy_slots {
+			continue
+		}
+		if d.pool.slots[sid].data.len > 0 || d.pool.slots[sid].written_pos.len > 0
+			|| d.pool.slots[sid].max_pos >= 0 {
+			d.pool.slots[sid] = DraftWindowRingSlot{
+				ring_rows:    d.pool.ring_rows
+				hidden_dim:   d.pool.hidden_dim
+				draft_window: d.pool.draft_window
+				data:         []f32{}
+				written_pos:  []i64{}
+				max_pos:      -1
+			}
+			if sid < d.pool.last_used.len {
+				d.pool.last_used[sid] = 0
+			}
+			if sid < d.pool.slot_gen.len {
+				d.pool.slot_gen[sid]++
+			}
+			d.snapshot_gen.delete(sid)
+			if d.pool.resident_slots > 0 {
+				d.pool.resident_slots--
+			}
+			freed++
+		}
+	}
+	return freed
+}
+
+fn (mut d DraftWindowRuntime) clear_evicted_slot_cache_locked() {
+	for ev in d.pool.drain_evicted_slots() {
+		cur_gen := if ev >= 0 && ev < d.pool.slot_gen.len { d.pool.slot_gen[ev] } else { u64(0) }
+		snap_gen := d.snapshot_gen[ev] or { u64(0) }
+		if ev !in d.snapshot_gen || snap_gen != cur_gen {
+			d.snapshots.delete(ev)
+			d.snapshot_gen.delete(ev)
+			d.windows.delete(ev)
+		}
+	}
 }
 
 fn draft_snapshot_bytes(meta DraftWindowSnapshot) u64 {
@@ -306,8 +358,10 @@ pub fn (mut d DraftWindowRuntime) evict_idle_for_pressure() int {
 	for k in d.snapshots.keys() {
 		if k !in busy_slots {
 			d.snapshots.delete(k)
+			d.snapshot_gen.delete(k)
 		}
 	}
+	evicted += d.release_idle_pool_slots_locked(busy_slots)
 	evicted += d.prefix_snapshots.len
 	d.prefix_snapshots.clear()
 	d.prefix_lru_order.clear()
@@ -336,6 +390,7 @@ pub fn (mut d DraftWindowRuntime) ensure_slot_capacity(slot_cap int) ! {
 			max_pos:      -1
 		}
 		d.pool.last_used << u64(0)
+		d.pool.slot_gen << u64(0)
 	}
 }
 
@@ -391,6 +446,7 @@ pub fn new_draft_window_runtime_with_cuda(mdl &qwen4.Qwen4ExpModel, cfg &config.
 		enabled:          true
 		cuda_enabled:     cuda_enabled
 		snapshots:        map[int]DraftWindowSnapshot{}
+		snapshot_gen:     map[int]u64{}
 		prefix_snapshots: map[string]DraftWindowSnapshot{}
 		prefix_lru_order: []string{}
 		prefix_lru_cap:   draft_window_prefix_lru_cap
@@ -467,6 +523,7 @@ fn (mut d DraftWindowRuntime) commit_host_staging_tap(idx int, slot int, pos i64
 		d.tap_row_scratch[i] = adapters.f16_bits_to_f32(d.tap_bits_scratch[i])
 	}
 	d.pool.write_tap(slot, pos, d.tap_row_scratch[..dim])!
+	d.clear_evicted_slot_cache_locked()
 	d.taps++
 }
 
@@ -628,6 +685,7 @@ pub fn (mut d DraftWindowRuntime) record_hidden_tap(mdl &qwen4.Qwen4ExpModel, sl
 			d.tap_dropped++
 			return
 		}
+		d.clear_evicted_slot_cache_locked()
 		d.taps++
 		return
 	}
@@ -778,20 +836,21 @@ pub fn (mut d DraftWindowRuntime) capture_for_slot(slot int, prefix_tokens []u32
 		eprintln('[engine-synthesis] warning: draft window snapshot row length mismatch slot=${slot}')
 		return false
 	}
-	if slot !in d.windows && d.pool.slots.len > 0 && d.windows.len >= d.pool.slots.len {
+	if slot !in d.snapshots && d.pool.slots.len > 0 && d.snapshots.len >= d.pool.slots.len {
 		mut evict_slot := -1
-		for k in d.windows.keys() {
+		for k in d.snapshots.keys() {
 			if k < 0 || k >= d.pool.slots.len {
 				evict_slot = k
 				break
 			}
 		}
-		if evict_slot < 0 && d.windows.len > 0 {
-			evict_slot = d.windows.keys()[0]
+		if evict_slot < 0 && d.snapshots.len > 0 {
+			evict_slot = d.snapshots.keys()[0]
 		}
 		if evict_slot >= 0 {
 			d.windows.delete(evict_slot)
 			d.snapshots.delete(evict_slot)
+			d.snapshot_gen.delete(evict_slot)
 		}
 	}
 	meta := DraftWindowSnapshot{
@@ -801,8 +860,10 @@ pub fn (mut d DraftWindowRuntime) capture_for_slot(slot int, prefix_tokens []u32
 		page_size:   ps
 		page_hashes: page_hashes
 	}
-	d.windows[slot] = rows
 	d.snapshots[slot] = meta
+	if slot < d.pool.slot_gen.len {
+		d.snapshot_gen[slot] = d.pool.slot_gen[slot]
+	}
 	if best_k_len > 0 {
 		pk := draft_prefix_lru_key(page_hashes[best_k_len], best_k_len, ps)
 		d.insert_prefix_snapshot_locked(pk, meta)
@@ -1023,6 +1084,7 @@ pub fn (mut d DraftWindowRuntime) restore_for_prefix_detailed(slot int, cached_p
 			detail: err.msg()
 		}
 	}
+	d.clear_evicted_slot_cache_locked()
 	verified := d.pool.read_window(slot, i64(first_pos), valid_len) or {
 		d.restore_failures++
 		return DraftWindowRestoreResult{
@@ -1037,9 +1099,11 @@ pub fn (mut d DraftWindowRuntime) restore_for_prefix_detailed(slot int, cached_p
 			detail: 'got=${verified.len} want=${rows.len}'
 		}
 	}
-	d.windows[slot] = verified
 	if from_prefix {
 		d.snapshots[slot] = meta
+		if slot < d.pool.slot_gen.len {
+			d.snapshot_gen[slot] = d.pool.slot_gen[slot]
+		}
 	}
 	return DraftWindowRestoreResult{
 		ok:          true

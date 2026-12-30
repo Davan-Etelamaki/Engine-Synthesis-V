@@ -11,6 +11,7 @@ import loader.runtime
 import math
 import model.adapters
 import os
+import sync
 import tokenizer
 
 pub const eg2_model_type = 'embedding_gemma2'
@@ -290,6 +291,7 @@ pub mut:
 	d_embedding_projection voidptr = unsafe { nil }
 	d_ple_model_projection voidptr = unsafe { nil }
 	d_ple_projection_norm  voidptr = unsafe { nil }
+	gpu_rt_mu              sync.Mutex
 	gpu_rt                 &Eg2GpuRuntime = unsafe { nil }
 }
 
@@ -453,6 +455,11 @@ pub fn (mut e EmbeddingGemma2Engine) set_pooling_mode(mode string) {
 }
 
 pub fn (mut e EmbeddingGemma2Engine) free_gpu() {
+	e.gpu_rt_mu.@lock()
+	defer {
+		e.gpu_rt_mu.unlock()
+	}
+	e.gpu_ready = false
 	if e.gpu_rt != unsafe { nil } {
 		mut rt := unsafe { e.gpu_rt }
 		rt.invalidate_captured_before_free()
@@ -941,32 +948,39 @@ fn eg2_try_load_exl3_linear(manifest &loader_manifest.ModelManifest, base_suffix
 	} else {
 		return none
 	}
-	trellis := loader_manifest.read_tensor_loc_bytes(t_loc) or {
+	mut trellis := loader_manifest.read_tensor_loc_bytes(t_loc) or {
 		eprintln('[embedding_gemma2] WARN: read EXL3 trellis failed for ${base_suffix}: ${err}')
 		return none
 	}
-	suh := if su_loc := manifest.find_tensor(eg2_text_namespace + base_suffix + '.suh') {
-		loader_manifest.read_tensor_loc_bytes(su_loc) or {
+	mut suh := []u8{}
+	if su_loc := manifest.find_tensor(eg2_text_namespace + base_suffix + '.suh') {
+		suh = loader_manifest.read_tensor_loc_bytes(su_loc) or {
 			eprintln('[embedding_gemma2] WARN: read EXL3 suh failed for ${base_suffix}: ${err}')
-			[]u8{}
+			eg2_release_u8_buf(mut trellis)
+			return none
 		}
-	} else {
-		[]u8{}
 	}
-	svh := if sv_loc := manifest.find_tensor(eg2_text_namespace + base_suffix + '.svh') {
-		loader_manifest.read_tensor_loc_bytes(sv_loc) or {
+	mut svh := []u8{}
+	if sv_loc := manifest.find_tensor(eg2_text_namespace + base_suffix + '.svh') {
+		svh = loader_manifest.read_tensor_loc_bytes(sv_loc) or {
 			eprintln('[embedding_gemma2] WARN: read EXL3 svh failed for ${base_suffix}: ${err}')
-			[]u8{}
+			eg2_release_u8_buf(mut trellis)
+			eg2_release_u8_buf(mut suh)
+			return none
 		}
-	} else {
-		[]u8{}
 	}
 	tiles := (k_dim / 16) * (n_dim / 16)
 	if tiles <= 0 || trellis.len % (tiles * 32) != 0 {
+		eg2_release_u8_buf(mut trellis)
+		eg2_release_u8_buf(mut suh)
+		eg2_release_u8_buf(mut svh)
 		return none
 	}
 	bpw := trellis.len / (tiles * 32)
 	if bpw !in [2, 3, 4, 5, 6, 8] {
+		eg2_release_u8_buf(mut trellis)
+		eg2_release_u8_buf(mut suh)
+		eg2_release_u8_buf(mut svh)
 		return none
 	}
 	mut cb := 0

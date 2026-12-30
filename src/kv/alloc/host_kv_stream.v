@@ -611,10 +611,12 @@ pub fn (mut p HostKvStreamPool) reclaim_empty_slabs() (int, u64) {
 		return 0, 0
 	}
 	mut occupied := []bool{len: p.slabs.len}
-	for _, entry in p.pages {
-		if entry.slab_idx >= 0 && entry.slab_idx < occupied.len {
-			occupied[entry.slab_idx] = true
+	for k, entry in p.pages {
+		if entry.slab_idx < 0 || entry.slab_idx >= occupied.len {
+			eprintln('host_kv_stream: aborting reclaim_empty_slabs due to out-of-range slab_idx=${entry.slab_idx} on key=${k} (slabs=${occupied.len})')
+			return 0, 0
 		}
+		occupied[entry.slab_idx] = true
 	}
 	mut old_to_new := []int{len: p.slabs.len, init: -1}
 	mut kept_slabs := []HostSlab{cap: p.slabs.len}
@@ -649,35 +651,43 @@ pub fn (mut p HostKvStreamPool) reclaim_empty_slabs() (int, u64) {
 	}
 	mut remapped_pages := map[u64]HostPageEntry{}
 	for k, entry in p.pages {
-		if entry.slab_idx >= 0 && entry.slab_idx < old_to_new.len {
-			new_idx := old_to_new[entry.slab_idx]
-			if new_idx >= 0 {
-				remapped_pages[k] = HostPageEntry{
-					seq_id:       entry.seq_id
-					page_idx:     entry.page_idx
-					slab_idx:     new_idx
-					offset:       entry.offset
-					length:       entry.length
-					phash:        entry.phash
-					last_access:  entry.last_access
-					access_count: entry.access_count
-					gdsf_base_l:  entry.gdsf_base_l
-				}
-			}
+		if entry.slab_idx < 0 || entry.slab_idx >= old_to_new.len {
+			eprintln('host_kv_stream: out-of-range slab_idx=${entry.slab_idx} during remap on key=${k}; aborting page table swap')
+			return 0, 0
+		}
+		new_idx := old_to_new[entry.slab_idx]
+		if new_idx < 0 {
+			eprintln('host_kv_stream: remapped slab_idx=${entry.slab_idx} -> -1 on key=${k}; aborting page table swap')
+			return 0, 0
+		}
+		remapped_pages[k] = HostPageEntry{
+			seq_id:       entry.seq_id
+			page_idx:     entry.page_idx
+			slab_idx:     new_idx
+			offset:       entry.offset
+			length:       entry.length
+			phash:        entry.phash
+			last_access:  entry.last_access
+			access_count: entry.access_count
+			gdsf_base_l:  entry.gdsf_base_l
 		}
 	}
 	old_spans := p.extent_alloc.list_free_extents_by_offset()
 	prev_may_write := p.extent_alloc.may_write
 	p.extent_alloc.reset()
 	for sp in old_spans {
-		if sp.slab_idx >= 0 && sp.slab_idx < old_to_new.len {
-			new_idx := old_to_new[sp.slab_idx]
-			if new_idx >= 0 {
-				_ = p.extent_alloc.free_extent(new_idx, sp.offset, sp.size) or {
-					eprintln('host_kv_stream: extent remap failed slab=${new_idx} off=${sp.offset} sz=${sp.size}: ${err}')
-					ExtentSpan{}
-				}
-			}
+		if sp.slab_idx < 0 || sp.slab_idx >= old_to_new.len {
+			eprintln('host_kv_stream: skipping out-of-range free extent slab_idx=${sp.slab_idx} (slabs=${old_to_new.len})')
+			continue
+		}
+		new_idx := old_to_new[sp.slab_idx]
+		if new_idx < 0 {
+			eprintln('host_kv_stream: skipping free extent on reclaimed slab_idx=${sp.slab_idx}')
+			continue
+		}
+		_ = p.extent_alloc.free_extent(new_idx, sp.offset, sp.size) or {
+			eprintln('host_kv_stream: extent remap failed slab=${new_idx} off=${sp.offset} sz=${sp.size}: ${err}')
+			ExtentSpan{}
 		}
 	}
 	if !prev_may_write {

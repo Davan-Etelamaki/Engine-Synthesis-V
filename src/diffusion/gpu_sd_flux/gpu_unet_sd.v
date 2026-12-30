@@ -408,8 +408,12 @@ fn split_openclip_in_proj_buf(mut w gpu_weights.GpuModelWeights, key string, buf
 	part_shape[0] = buf.shape[0] / 3
 	names := ['${base}q_proj.${sfx}', '${base}k_proj.${sfx}', '${base}v_proj.${sfx}']
 	mut allocated := []voidptr{cap: 3}
+	mut launched := false
 	for i, name in names {
 		dst := cuda.malloc_device(part_bytes) or {
+			if launched {
+				core.sync_stream_log(stream, 'split_openclip_in_proj_buf.alloc_err')
+			}
 			for p in allocated {
 				cuda.free_device(p)
 			}
@@ -419,11 +423,15 @@ fn split_openclip_in_proj_buf(mut w gpu_weights.GpuModelWeights, key string, buf
 		src := unsafe { voidptr(u64(buf.dev_ptr) + u64(i) * part_bytes) }
 		rc := cuda.memcpy_async(dst, src, part_bytes, cuda.cuda_memcpy_device_to_device, stream)
 		if rc != 0 {
+			if launched {
+				core.sync_stream_log(stream, 'split_openclip_in_proj_buf.copy_err')
+			}
 			for p in allocated {
 				cuda.free_device(p)
 			}
 			return error('split_openclip_in_proj_buf: D2D split failed for ${name} rc=${rc}')
 		}
+		launched = true
 	}
 	d2_check_rc(cuda.stream_synchronize(stream), 'split_openclip_in_proj_buf.sync') or {
 		for p in allocated {
@@ -432,6 +440,10 @@ fn split_openclip_in_proj_buf(mut w gpu_weights.GpuModelWeights, key string, buf
 		return err
 	}
 	for i, name in names {
+		if name in w.dense_tensors {
+			cuda.free_device(allocated[i])
+			continue
+		}
 		w.dense_tensors[name] = gpu_weights.GpuTensorBuf{
 			name:    name
 			dev_ptr: allocated[i]
@@ -440,6 +452,7 @@ fn split_openclip_in_proj_buf(mut w gpu_weights.GpuModelWeights, key string, buf
 			shape:   part_shape.clone()
 		}
 	}
+	core.sync_stream_log(stream, 'split_openclip_in_proj_buf.free_src')
 	cuda.free_device(buf.dev_ptr)
 }
 

@@ -4,7 +4,7 @@
 # zero_range_grants: true
 # schema: src_pkg<TAB>dst_pkg (exact single-edge grants only; no wildcards, braces, or ranges)
 #
-# Exact live acyclic production DAG (74 packages, 433 edges, 0 SCC cycles).
+# Exact live acyclic production DAG (75 packages, 436 edges, 0 SCC cycles).
 # All legacy substrate entries and TEMP_PRESPLIT_COMPAT sections retired.
 # Known live cross-edges retained verbatim to match current src/ without illegal edges:
 #   - config -> contracts (L0 -> L0 DTO types; src/config/runtime_config*.v)
@@ -22,7 +22,7 @@
 #   L2: loader/{exlr8,fitq,manifest,ple,runtime}, multimodal,
 #       cognition/{consensus,dfa,grammar,jinja,parser,policy},
 #       kv/{alloc,codecs,core,gdn}, draft/{control,methods,replay,store,template}
-#   L1: cuda, storage, weight_reader, recovery, sys, sys/{cpu_ops,telemetry}
+#   L1: cuda, storage, storage/csr_graph, weight_reader, recovery, sys, sys/{cpu_ops,telemetry}
 #   L0: contracts, config, media, tokenizer
 #
 # Non-prod: src/integration/ may import L0-L5 (outbound exempt); prod -> integration FORBIDDEN.
@@ -32,7 +32,7 @@
 # Layer 5
 # ============================================================================
 
-# L5: main (38 edges)
+# L5: main (39 edges)
 main	cognition/parser
 main	cognition/policy
 main	config
@@ -67,6 +67,7 @@ main	server/infra
 main	server/prompt_assist
 main	server/security
 main	storage
+main	storage/csr_graph
 main	sys
 main	sys/telemetry
 main	tokenizer
@@ -83,7 +84,7 @@ server/admin	sys
 server/admin	sys/telemetry
 server/admin	tokenizer
 
-# L5: server/http (20 edges)
+# L5: server/http (22 edges)
 server/http	cognition/consensus
 server/http	config
 server/http	contracts
@@ -607,6 +608,10 @@ recovery	sys
 # L1: storage (2 edges)
 storage	contracts
 storage	sys
+
+# L1: storage/csr_graph (2 edges)
+storage/csr_graph	contracts
+storage/csr_graph	sys
 
 # L1: sys (0 internal package imports)
 

@@ -346,14 +346,27 @@ fn test_build_curve_lut_256_ignores_nan_and_inf() {
 	pts := [
 		f32(0.0), 0.0,
 		f32(math.inf(1)), 0.5,
+		f32(math.inf(-1)), 0.5,
 		f32(math.nan()), 0.5,
 		f32(1.0), 1.0,
 	]
 	lut := build_curve_lut_256(pts)
-	// +Inf must not poison scale factor to 1/255; endpoint 1.0 stays normalized.
+	// +Inf/-Inf/NaN must not poison scale factor to 1/255; endpoint 1.0 stays normalized.
 	assert lut[0] == 0
 	assert lut[255] == 255
 	assert lut[128] >= 120 && lut[128] <= 136
+
+	// Normalized 0..1 curve (max_c <= 1.5) keeps scale 1.0 and bends midpoint upward.
+	lut_norm := build_curve_lut_256([f32(0.0), 0.0, 0.5, 0.8, 1.0, 1.0])
+	assert lut_norm[0] == 0
+	assert lut_norm[128] >= 200 && lut_norm[128] <= 208
+	assert lut_norm[255] == 255
+
+	// 0..255 curve (max_c > 1.5) scales by 1/255.0 so (128, 200) maps near 200.
+	lut_u8 := build_curve_lut_256([f32(0.0), 0.0, 128.0, 200.0, 255.0, 255.0])
+	assert lut_u8[0] == 0
+	assert lut_u8[128] >= 196 && lut_u8[128] <= 204
+	assert lut_u8[255] == 255
 }
 
 fn test_crop_rgba_and_sel_explicit_pixel_vs_normalized() {
@@ -796,6 +809,26 @@ fn test_sel_modify_border_ring_mask() {
 	assert res.selection[16 * w + 24] == 255
 	// Outer dilated square [6..26)^2 = 400 minus inner eroded square [10..22)^2 = 144 -> 256 px border ring.
 	assert ops_count_selected(res.selection) == 256
+}
+
+fn test_param_f64_and_has_finite_param_guards() {
+	m := {
+		'nan':    math.nan()
+		'posinf': math.inf(1)
+		'neginf': math.inf(-1)
+		'ok':     3.5
+	}
+	assert !has_finite_param(m, 'nan')
+	assert !has_finite_param(m, 'posinf')
+	assert !has_finite_param(m, 'neginf')
+	assert !has_finite_param(m, 'missing')
+	assert has_finite_param(m, 'ok')
+
+	assert param_f64(m, 'nan', 9.25) == 9.25
+	assert param_f64(m, 'posinf', 9.25) == 9.25
+	assert param_f64(m, 'neginf', 9.25) == 9.25
+	assert param_f64(m, 'missing', 9.25) == 9.25
+	assert param_f64(m, 'ok', 9.25) == 3.5
 }
 
 fn test_tone_modes_and_mask_respect() {

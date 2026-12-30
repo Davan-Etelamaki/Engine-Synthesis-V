@@ -158,13 +158,24 @@ fn run_self_test() int {
 		'  return !(state && state.connected && state.persistentStream);\n' +
 		'}\n' +
 		'function esvSyncFallbackPoller() {\n' +
-		'  if (timer !== 0) { clearInterval(timer); timer = 0; }\n' +
-		'  if (esvShouldRunPeriodicPoll(esvSseState, paused, document.hidden)) {\n' +
-		'    timer = setInterval(() => {\n' +
-		'      const activeSurface = (typeof document.querySelector === "function") ? document.querySelector(".tab-panel.active") : undefined;\n' +
-		'      if (activeSurface !== undefined && typeof esvIsSurfaceVisible === "function" && !esvIsSurfaceVisible(activeSurface)) return;\n' +
-		'      pollAll();\n' +
-		'    }, POLL_MS);\n' +
+		'  state.pollGen = (state.pollGen || 0) + 1;\n' +
+		'  const myGen = state.pollGen;\n' +
+		'  if (state.timer !== 0) { clearTimeout(state.timer); clearInterval(state.timer); state.timer = 0; }\n' +
+		'  if (esvShouldRunPeriodicPoll(esvSseState, state.paused, document.hidden)) {\n' +
+		'    const scheduleNext = () => {\n' +
+		'      if (myGen !== state.pollGen) return;\n' +
+		'      state.timer = setTimeout(async () => {\n' +
+		'        if (myGen !== state.pollGen) return;\n' +
+		'        state.timer = 0;\n' +
+		'        if (!esvShouldRunPeriodicPoll(esvSseState, state.paused, document.hidden)) return;\n' +
+		'        const activeSurface = (typeof document.querySelector === "function") ? document.querySelector(".tab-panel.active") : undefined;\n' +
+		'        const visible = activeSurface === undefined || typeof esvIsSurfaceVisible !== "function" || esvIsSurfaceVisible(activeSurface);\n' +
+		'        if (visible) { try { await pollAll(); } catch (_e) {} }\n' +
+		'        if (myGen !== state.pollGen) return;\n' +
+		'        if (state.timer === 0 && esvShouldRunPeriodicPoll(esvSseState, state.paused, document.hidden)) scheduleNext();\n' +
+		'      }, state.POLL_MS);\n' +
+		'    };\n' +
+		'    scheduleNext();\n' +
 		'  }\n' +
 		'}\n' +
 		'// prompt_tokens_details -> asstTurn.cachedTokens = cachedTokens;\n' +
@@ -393,6 +404,8 @@ fn run_self_test() int {
 		['edgeset', pos_js.replace('const ESV_SSE_SETTLE_MS = 400;', 'const ESV_SSE_SETTLE_MS = 0;'), pos_html, 'edge-settle debounce removal sabotage passed'],
 		['edgemax', pos_js.replace('if (rem === 0) { esvFlushEdgeRefresh(); return; }\n  esvSseState.edgeTimer = setTimeout(() => { esvFlushEdgeRefresh(); }, Math.min(baseWait, rem));', 'esvSseState.edgeTimer = setTimeout(() => { esvFlushEdgeRefresh(); }, baseWait);'), pos_html, 'edge-settle max-wait starvation sabotage passed'],
 		['dagproto', pos_js.replace('const positions = Object.create(null);', 'const positions = {};'), pos_html, 'DAG null-prototype map sabotage passed'],
+		['pollint', pos_js.replace('state.timer = setTimeout(async () => {', 'state.timer = setInterval(async () => {'), pos_html, 'overlapping setInterval poller regression sabotage passed'],
+		['pollgen', pos_js.replace('if (myGen !== state.pollGen) return;', ''), pos_html, 'missing pollGen stale-tick guard sabotage passed'],
 	]
 	for c in cases {
 		c_dir := write_fixture(tmp_dir, c[0], c[1], c[2]) or { return 1 }

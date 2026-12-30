@@ -459,7 +459,7 @@ fn test_ffi_remaining_abi_and_error_paths() {
 		assert mtp_build_block_prototypes_exl3_f16(n, n, n, n, 0, 0, 4, 0, s) != -999
 		assert mtp_select_hot_blocks_f16(n, n, n, 0, n, 0, 0, 0, s) != -999
 		assert nvfp4_dequant_kv_layer_f16_kvarn(n, n, n, n, n, n, n, n, n, n, n, n, 0, 1, 64, 16, 1, s) != -999
-		assert moe_spec_budget_f32(n, n, 0, 2, 2, 4, 2, 1, s) != -999
+		assert moe_spec_budget_f32(n, n, 0, 2, 2, 4, 2, 1, s) == es_err_invalid_arg
 		assert nvfp4_paged_attn_decode_tree(n, n, n, n, n, n, n, n, n, n, 1, 1, 64, 16, 0.125, n, 0, 0, n, s) != -999
 		assert kv_compact_accepted_path(n, n, n, n, n, n, n, n, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 64, 16, s) != -999
 		assert ple_inject_verify_tree_f32(n, n, n, n, n, n, n, n, n, 0, 32, 2, 4, 1, 1, 1e-5, n, s) != -999
@@ -481,9 +481,9 @@ fn test_ffi_remaining_abi_and_error_paths() {
 		assert photon_tail_append_f16(n, n, n, n, n, 0, 4, 1, 32, s) != -999
 		assert photon_select_pages_f16(n, n, n, n, 0, 4, 16, 1, 1, 32, 1, s) != -999
 		assert gdn_v2_decode_int8_ef_f16(n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, 0, 0, 1, 16, 1, 16, 1, 1, 1, 0, 0, s) != -999
-		assert gdn_suffix_replay_f16(n, n, n, n, n, n, 0, 1, 1, 16, 16, s) != -999
-		assert gdn_unwrite_track_delta_f16(n, n, 1.0, 1.0, 1, 1, 16, 0, s) != -999
-		assert gdn_unwrite_apply_f16(n, n, n, 1, 16, 16, 0, s) != -999
+		assert gdn_suffix_replay_f16(n, n, n, n, n, n, 0, 1, 1, 16, 16, s) == es_err_invalid_arg
+		assert gdn_unwrite_track_delta_f16(n, n, 1.0, 1.0, 1, 1, 16, 0, s) == es_err_invalid_arg
+		assert gdn_unwrite_apply_f16(n, n, n, 1, 16, 16, 0, s) == es_err_invalid_arg
 		assert hydragen_shared_prefix_qsa_f16(n, n, n, n, n, n, n, n, n, 0, 0, 0, 1, 1, 64, 16, 0.125, n, n, s) != -999
 		assert hydragen_merge_prefix_suffix_f16(n, n, n, n, n, 0, 1, 64, s) != -999
 		assert relaxkv_rerope_k_f16(n, n, 0, 1, 64, 64, 0, 10000.0, 1.0, s) != -999

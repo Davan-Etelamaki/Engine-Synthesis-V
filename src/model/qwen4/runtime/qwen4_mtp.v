@@ -618,7 +618,8 @@ pub fn (mut rt Qwen4MtpRuntime) forward_mtp_draft(hidden_ptr voidptr, prev_token
 		lm_head_screen:    m.cfg.lm_head_screen_enabled && m.act.lm_head_exl3 && m.act.lm_head_bpw > 4 && m.act.lm_head_screen_hi != unsafe { nil } && m.act.lm_head_screen_sc != unsafe { nil }
 		moe_conf_topk:     m.cfg.moe_conf_topk
 		moe_conf_thresh:   if m.cfg.moe_conf_topk { m.cfg.moe_conf_thresh } else { f32(0.0) }
-		moe_budget_tokens: if m.cfg.moe_spec_budget > 0 { m.cfg.moe_spec_budget } else { 0 }
+		// root_stride == 1 in MTP (bsz == r), so moe_spec_budget_f32 never launches (matches qwen4_forward.v).
+		moe_budget_tokens: 0
 		aqua_active:       rt.aqua_enabled
 		sgf_active:        rt.sgf_enabled
 		lora_id:           rt.lora_stack.graph_cache_key()

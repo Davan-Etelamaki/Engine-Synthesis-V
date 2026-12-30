@@ -10,6 +10,9 @@ import sys
 import time
 import x.json2
 
+const memory_store_max_wal_line_bytes = 16 * 1024 * 1024
+const memory_store_max_wal_file_bytes = u64(256 * 1024 * 1024)
+
 const memory_keywords = [
 	'retrieve_stored_message',
 	'search_stored_messages',
@@ -48,6 +51,12 @@ pub mut:
 	record_type     string
 }
 
+struct RetiredWalFd {
+mut:
+	fd        int
+	in_flight int
+}
+
 @[heap]
 pub struct NativeMemoryStore {
 pub mut:
@@ -55,19 +64,23 @@ pub mut:
 	max_entries     int = 10000
 	max_bytes       i64 = 67108864
 mut:
-	mu         sync.RwMutex
-	data_dir   string
-	wal_path   string
-	wal_fd     int = -1
-	hot        map[string]MemoryRecord
-	hot_bytes  i64
-	lru_prev   map[string]string
-	lru_next   map[string]string
-	lru_head   string
-	lru_tail   string
-	offset_map map[string]i64
-	wal_size   i64
-	wal_valve  WalCompactionValve = new_wal_compaction_valve(default_wal_valve_min_growth_bytes, 2, 1)
+	mu               sync.RwMutex
+	wal_ref_mu       &sync.Mutex = sync.new_mutex()
+	data_dir         string
+	wal_path         string
+	wal_fd           int = -1
+	wal_fd_gen       u64
+	wal_fd_in_flight int
+	wal_fd_retired   map[u64]RetiredWalFd
+	hot              map[string]MemoryRecord
+	hot_bytes        i64
+	lru_prev         map[string]string
+	lru_next         map[string]string
+	lru_head         string
+	lru_tail         string
+	offset_map       map[string]i64
+	wal_size         i64
+	wal_valve        WalCompactionValve = new_wal_compaction_valve(default_wal_valve_min_growth_bytes, 2, 1)
 }
 
 fn checked_close(fd int, label string) {
@@ -86,10 +99,11 @@ pub fn new_native_memory_store(data_dir string) !&NativeMemoryStore {
 	mut s := &NativeMemoryStore{
 		data_dir:   data_dir
 		wal_fd:     -1
-		hot:        map[string]MemoryRecord{}
-		lru_prev:   map[string]string{}
-		lru_next:   map[string]string{}
-		offset_map: map[string]i64{}
+		hot:            map[string]MemoryRecord{}
+		lru_prev:       map[string]string{}
+		lru_next:       map[string]string{}
+		offset_map:     map[string]i64{}
+		wal_fd_retired: map[u64]RetiredWalFd{}
 	}
 	if data_dir != '' {
 		os.mkdir_all(data_dir)!
@@ -104,25 +118,55 @@ pub fn new_native_memory_store(data_dir string) !&NativeMemoryStore {
 	return s
 }
 
+fn (mut s NativeMemoryStore) retire_wal_fd_locked() {
+	s.wal_ref_mu.@lock()
+	if s.wal_fd >= 0 {
+		if s.wal_fd_in_flight > 0 {
+			s.wal_fd_retired[s.wal_fd_gen] = RetiredWalFd{
+				fd:        s.wal_fd
+				in_flight: s.wal_fd_in_flight
+			}
+			s.wal_fd_in_flight = 0
+		} else {
+			checked_close(s.wal_fd, 'wal')
+		}
+		s.wal_fd = -1
+		s.wal_fd_gen++
+	}
+	s.wal_ref_mu.unlock()
+}
+
+fn (mut s NativeMemoryStore) release_wal_fd_pin(pin_gen u64) {
+	s.wal_ref_mu.@lock()
+	if pin_gen == s.wal_fd_gen {
+		if s.wal_fd_in_flight > 0 {
+			s.wal_fd_in_flight--
+		}
+	} else if mut ret := s.wal_fd_retired[pin_gen] {
+		ret.in_flight--
+		if ret.in_flight <= 0 {
+			checked_close(ret.fd, 'wal_retired')
+			s.wal_fd_retired.delete(pin_gen)
+		} else {
+			s.wal_fd_retired[pin_gen] = ret
+		}
+	}
+	s.wal_ref_mu.unlock()
+}
+
 pub fn (mut s NativeMemoryStore) close() {
 	s.mu.lock()
 	defer {
 		s.mu.unlock()
 	}
-	if s.wal_fd >= 0 {
-		checked_close(s.wal_fd, 'wal')
-		s.wal_fd = -1
-	}
+	s.retire_wal_fd_locked()
 }
 
 fn (mut s NativeMemoryStore) open_wal_fd_locked() ! {
 	if s.wal_path == '' {
 		return
 	}
-	if s.wal_fd >= 0 {
-		checked_close(s.wal_fd, 'wal')
-		s.wal_fd = -1
-	}
+	s.retire_wal_fd_locked()
 	fd := sys.open_mode(s.wal_path,
 		sys.o_rdwr | sys.o_creat | sys.o_append | disk_open_safe_flags, u32(0o600))
 	if fd < 0 {
@@ -133,7 +177,10 @@ fn (mut s NativeMemoryStore) open_wal_fd_locked() ! {
 		checked_close(fd, 'wal')
 		return error('failed to enforce 0600 permissions on memory store WAL ${s.wal_path} (errno=${ch_err})')
 	}
+	s.wal_ref_mu.@lock()
 	s.wal_fd = fd
+	s.wal_fd_in_flight = 0
+	s.wal_ref_mu.unlock()
 }
 
 pub fn (mut s NativeMemoryStore) store(rec MemoryRecord) !string {
@@ -221,7 +268,14 @@ pub fn (mut s NativeMemoryStore) store(rec MemoryRecord) !string {
 		}
 		_ = s.compact() or {
 			eprintln('[memory_store] WARN: baseline-relative WAL compaction failed: ${err}')
-			0
+			s.mu.lock()
+			cur_sz := u64(s.wal_size)
+			s.wal_valve.record_truncate_result(false, cur_sz, cur_sz) or {
+				s.mu.unlock()
+				return err
+			}
+			s.mu.unlock()
+			return err
 		}
 	}
 	return key
@@ -271,11 +325,28 @@ pub fn (mut s NativeMemoryStore) retrieve(storage_key string) ?MemoryRecord {
 			break
 		}
 	}
-	s.mu.runlock()
 	if cold_off < 0 || wal_path == '' {
+		s.mu.runlock()
 		return none
 	}
-	// Unlocked pread so concurrent readers are never serialized on disk latency.
+	// Pin wal_fd generation under wal_ref_mu (lock order mu -> wal_ref_mu) and release rlock
+	// before blocking pread so concurrent writers and compact() are not starved.
+	mut wal_pin_gen := u64(0)
+	mut wal_pinned := false
+	s.wal_ref_mu.@lock()
+	wal_fd = s.wal_fd
+	if wal_fd >= 0 {
+		wal_pin_gen = s.wal_fd_gen
+		s.wal_fd_in_flight++
+		wal_pinned = true
+	}
+	s.wal_ref_mu.unlock()
+	s.mu.runlock()
+	defer {
+		if wal_pinned {
+			s.release_wal_fd_pin(wal_pin_gen)
+		}
+	}
 	mut rec := read_wal_at_unlocked(wal_path, wal_fd, cold_off) or {
 		eprintln('[memory_store] WARN: retrieve read_wal_at_unlocked failed offset=${cold_off}: ${err}')
 		return none
@@ -1042,6 +1113,9 @@ fn read_wal_at_unlocked(wal_path string, persistent_fd int, offset i64) !MemoryR
 				found_nl = true
 				break
 			}
+			if line_bytes.len >= memory_store_max_wal_line_bytes {
+				return error('WAL record exceeds max line size ${memory_store_max_wal_line_bytes} bytes at offset ${offset}')
+			}
 			line_bytes << buf[i]
 		}
 		if found_nl {
@@ -1060,12 +1134,19 @@ fn (s &NativeMemoryStore) read_wal_at_locked(offset i64) !MemoryRecord {
 }
 
 fn (mut s NativeMemoryStore) replay_wal_locked() ! {
+	wal_sz := os.file_size(s.wal_path)
+	if wal_sz > memory_store_max_wal_file_bytes {
+		return error('WAL file ${s.wal_path} size ${wal_sz} exceeds cap ${memory_store_max_wal_file_bytes}')
+	}
 	raw := os.read_file(s.wal_path)!
 	s.wal_size = i64(raw.len)
 	mut pos := 0
 	for pos < raw.len {
 		line_start := pos
 		mut nl := raw.index_after('\n', pos) or { raw.len }
+		if nl - line_start > memory_store_max_wal_line_bytes {
+			return error('WAL line at offset ${line_start} exceeds cap ${memory_store_max_wal_line_bytes}')
+		}
 		line := raw[line_start..nl].trim_space()
 		pos = if nl < raw.len { nl + 1 } else { raw.len }
 		if line.len == 0 {

@@ -25,23 +25,6 @@ pub fn resolve_cors_origin(req nhttp.Request) string {
 	return wire.resolve_cors_origin(req)
 }
 
-fn apply_cors_for_req(resp nhttp.Response, req nhttp.Request, path string) nhttp.Response {
-	if is_sensitive_cors_path(path) {
-		mut r := resp
-		r.header.delete(.access_control_allow_origin)
-		return r
-	}
-	orig := resolve_cors_origin(req)
-	mut r := resp
-	if orig.len == 0 {
-		r.header.delete(.access_control_allow_origin)
-	} else {
-		r.header.set(.access_control_allow_origin, orig)
-		r.header.set(.vary, 'Origin')
-	}
-	return r
-}
-
 pub fn cors_preflight_resp_for_req(req nhttp.Request, path string) nhttp.Response {
 	mut h := nhttp.new_header()
 	sensitive := is_sensitive_cors_path(path)

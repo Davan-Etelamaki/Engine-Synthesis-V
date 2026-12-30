@@ -48,7 +48,7 @@ const cache_max_files = 4000
 const cache_target_files = 3000
 const cache_max_bytes = i64(12884901888) // 12 GiB (378 tcc test bins ~4-6 GiB)
 const cache_target_bytes = i64(9663676416) // 9 GiB
-const auto_o2_threshold_ms = i64(2000)
+const auto_o2_threshold_ms = i64(5000)
 
 struct TimingRecord {
 mut:
@@ -92,21 +92,22 @@ struct FileHashEntry {
 }
 
 struct TestJob {
-	idx                int
-	tfile              string
-	bin_path           string
-	full_key_hex       string
-	legacy_bin_path    string
-	legacy_key_hex     string
-	legacy_v2_bin_path string
-	legacy_v2_key_hex  string
-	cc_tier            string
-	exclusive_gpu      bool
-	bundle_pkg         string
-	bundle_mod         string
-	bundle_files       []string
-	mega_shards        []GpuBundleSpec
-	proof_sym_ids      []string
+	idx                    int
+	tfile                  string
+	bin_path               string
+	full_key_hex           string
+	legacy_bin_path        string
+	legacy_key_hex         string
+	legacy_v2_bin_path     string
+	legacy_v2_key_hex      string
+	legacy_mega_verified   bool
+	cc_tier                string
+	exclusive_gpu          bool
+	bundle_pkg             string
+	bundle_mod             string
+	bundle_files           []string
+	mega_shards            []GpuBundleSpec
+	proof_sym_ids          []string
 	proof_takes_args       []bool
 	proof_obj_paths        []string
 	proof_legacy_obj_paths []string
@@ -117,6 +118,7 @@ mut:
 	tfile      string
 	cc_tier    string
 	hit        bool
+	pass_hit   bool
 	compile_ms i64
 	run_ms     i64
 	ok         bool
@@ -149,7 +151,14 @@ mut:
 	out_mu           &sync.Mutex = sync.new_mutex()
 	excl_mu          &sync.Mutex = sync.new_mutex()
 	run_sem          &sync.Semaphore
-	next_idx         int
+	ready_sem        &sync.Semaphore = sync.new_semaphore_init(0)
+	ready_q          []ReadyGpuJob
+	compiles_done    bool
+	active_compiles   int
+	active_runs       int
+	pipe_last_avail   int
+	pipe_last_poll_ms i64
+	next_idx          int
 	deferred_excl    []int
 	failed           bool
 	active_tmp_files map[string]bool
@@ -330,6 +339,8 @@ fn (mut st RunnerState) compile_test(job TestJob, worker_id int) (bool, i64, str
 		if ccm == 'ccov' {
 			args << '-cc'
 			args << st.cfg.cc_wrap
+		} else if ccm == 'gcc_o2' && st.cfg.mode == 'gpu' {
+			append_gpu_o2_cc_args(mut args)
 		} else {
 			append_preferred_cc_args(ccm, mut args)
 		}
@@ -423,6 +434,23 @@ fn (mut st RunnerState) run_worker(worker_id int) {
 		mut comp_ms := i64(0)
 		if !from_deferred {
 			if is_gpu_dyn {
+				if !st.no_pass_reads && job.legacy_mega_verified {
+					st.out_mu.lock()
+					print_job_pass_lines(st.cfg.mode, job)
+					st.results[idx] = TestResult{
+						tfile:      job.tfile
+						cc_tier:    job.cc_tier
+						hit:        true
+						pass_hit:   true
+						compile_ms: 0
+						run_ms:     0
+						ok:         true
+					}
+					st.hits++
+					st.pass_hits++
+					st.out_mu.unlock()
+					continue
+				}
 				// Dynamically linked GPU tests & CUDA proofs: resolve/compile binary by
 				// compile_key FIRST (never invalidated by .cu/.o edits), then compute the
 				// exact ELF nm -u + transitive .o pass_key.
@@ -438,12 +466,7 @@ fn (mut st RunnerState) run_worker(worker_id int) {
 				}
 				pass_key, _ := st.compute_job_pass_key(job)
 				pr_path := pass_receipt_path(st.pass_dir, job.tfile, pass_key)
-				mut pass_ok := !st.no_pass_reads && pass_receipt_read_ok(pr_path, pass_key)
-				if !pass_ok && !st.no_pass_reads && job.legacy_v2_key_hex.len == 64 {
-					legacy_v2_pr := pass_receipt_path(st.pass_dir, job.tfile, job.legacy_v2_key_hex)
-					pass_ok = promote_pass_receipt_v1_to_v2(legacy_v2_pr, job.legacy_v2_key_hex,
-						pr_path, pass_key)
-				}
+				pass_ok := !st.no_pass_reads && pass_receipt_read_ok(pr_path, pass_key)
 				if pass_ok {
 					st.out_mu.lock()
 					print_job_pass_lines(st.cfg.mode, job)
@@ -451,6 +474,7 @@ fn (mut st RunnerState) run_worker(worker_id int) {
 						tfile:      job.tfile
 						cc_tier:    job.cc_tier
 						hit:        true
+						pass_hit:   true
 						compile_ms: comp_ms
 						run_ms:     0
 						ok:         true
@@ -464,10 +488,19 @@ fn (mut st RunnerState) run_worker(worker_id int) {
 			} else {
 				pr_path := pass_receipt_path(st.pass_dir, job.tfile, job.full_key_hex)
 				mut pass_ok := !st.no_pass_reads && pass_receipt_read_ok(pr_path, job.full_key_hex)
+				if !pass_ok && !st.no_pass_reads && job.legacy_v2_key_hex.len == 64 {
+					legacy_v2_pr := pass_receipt_path(st.pass_dir, job.tfile, job.legacy_v2_key_hex)
+					pass_ok = promote_pass_receipt_v1_to_v2(legacy_v2_pr, job.legacy_v2_key_hex,
+						pr_path, job.full_key_hex)
+				}
 				if !pass_ok && !st.no_pass_reads && job.legacy_key_hex.len == 64 {
 					legacy_pr := pass_receipt_path(st.pass_dir, job.tfile, job.legacy_key_hex)
 					pass_ok = promote_pass_receipt_v1_to_v2(legacy_pr, job.legacy_key_hex, pr_path,
 						job.full_key_hex)
+				}
+				if !pass_ok && !st.no_pass_reads && job.legacy_mega_verified {
+					pass_receipt_write_ok(pr_path, job.full_key_hex, 0)
+					pass_ok = pass_receipt_read_ok(pr_path, job.full_key_hex)
 				}
 				if pass_ok {
 					st.out_mu.lock()
@@ -476,6 +509,7 @@ fn (mut st RunnerState) run_worker(worker_id int) {
 						tfile:      job.tfile
 						cc_tier:    job.cc_tier
 						hit:        true
+						pass_hit:   true
 						compile_ms: 0
 						run_ms:     0
 						ok:         true
@@ -702,6 +736,7 @@ fn parse_args(args []string) !RunnerConfig {
 	if cfg.repo.len == 0 || cfg.list_file.len == 0 || (cfg.mode != 'cuda_proofs' && cfg.v_bin.len == 0) {
 		return error('--repo, --list, and --v-bin (unless --mode cuda_proofs) are required')
 	}
+	cfg.repo = os.abs_path(cfg.repo)
 	validate_ccov_config(cfg, timeout_explicit)!
 	if cfg.cache_dir.len == 0 {
 		sub := if cfg.mode == 'cuda_proofs' {
@@ -714,6 +749,8 @@ fn parse_args(args []string) !RunnerConfig {
 			'test_bins'
 		}
 		cfg.cache_dir = os.join_path(cfg.repo, '.v3cache', sub)
+	} else {
+		cfg.cache_dir = os.abs_path(cfg.cache_dir)
 	}
 	if cfg.work_tmp.len == 0 {
 		cfg.work_tmp = os.temp_dir()
@@ -842,11 +879,7 @@ fn main() {
 				all_rels << 'v.mod'
 			}
 			walk_collect_vectors(os.join_path(cfg.repo, 'src'), 'src', mut all_rels)
-			for wf in ['web/admin.html', 'web/admin.js'] {
-				if os.is_file(os.join_path(cfg.repo, wf)) {
-					all_rels << wf
-				}
-			}
+			walk_collect_web_admin(cfg.repo, mut all_rels)
 		}
 		all_rels.sort()
 		hashed = hash_files_parallel(cfg.repo, all_rels, cfg.jobs) or {
@@ -857,6 +890,7 @@ fn main() {
 
 	mut file_hash := map[string]string{}
 	mut file_meta := map[string]DepFileMeta{}
+	mut file_sym_meta := map[string]VFileSymMeta{}
 	mut file_imports := map[string][]string{}
 	mut file_excl_gpu := map[string]bool{}
 	mut pkg_non_test_files := map[string][]string{}
@@ -867,10 +901,13 @@ fn main() {
 	for e in hashed {
 		file_hash[e.rel] = e.hash
 		file_meta[e.rel] = e.dep_meta
+		if e.rel.ends_with('.v') {
+			file_sym_meta[e.rel] = e.dep_meta.sym_meta
+		}
 		if e.exclusive_gpu {
 			file_excl_gpu[e.rel] = true
 		}
-		if e.rel == 'web/admin.html' || e.rel == 'web/admin.js' {
+		if e.rel == 'web/admin.html' || e.rel == 'web/admin.js' || e.rel.starts_with('web/admin/') {
 			web_admin_sb.write_string('${e.rel}:${e.hash}\n')
 		} else if e.rel.ends_with('.v') {
 			file_imports[e.rel] = e.imports
@@ -930,6 +967,7 @@ fn main() {
 			mod_to_pkg[mod_name] = pkg
 		}
 	}
+	v_dep_graph := build_v_dep_graph(file_hash, file_sym_meta, pkg_non_test_files, mod_to_pkg)
 
 	base_env := os.environ()
 	nvcc_bin := if cfg.mode == 'cuda_proofs' { resolve_nvcc_bin() } else { '' }
@@ -968,9 +1006,9 @@ fn main() {
 	}
 	if cfg.mode == 'vcov' {
 		hash_ms := hash_sw.elapsed().milliseconds()
-		run_vcov_mode(cfg, test_files, file_hash, file_imports, file_excl_gpu, pkg_imports,
-			pkg_hash, pkg_non_test_files, mod_to_pkg, dep_graph, web_admin_hash, compiler_ver,
-			base_env, timings, hash_ms, wall_sw) or {
+		run_vcov_mode(cfg, test_files, file_hash, file_imports, file_excl_gpu,
+			pkg_non_test_files, dep_graph, v_dep_graph, web_admin_hash, compiler_ver, base_env,
+			timings, hash_ms, wall_sw) or {
 			eprintln('FATAL [es_test_runner] vcov failed: ${err}')
 			exit(1)
 		}
@@ -1006,6 +1044,17 @@ fn main() {
 	} else {
 		''
 	}
+	pass_dir := pass_receipt_dir(cfg.repo, cfg.mode)
+	os.mkdir_all(pass_dir) or {}
+	no_pass_reads := pass_cache_reads_disabled(cfg)
+	mut legacy_mega_verified_files := map[string]bool{}
+	if !no_pass_reads && (cfg.mode == 'cpu' || cfg.mode == 'gpu') {
+		legacy_mega_verified_files = collect_legacy_mega_verified_files(cfg, test_files,
+			file_hash, file_imports, file_excl_gpu, pkg_imports, pkg_hash, pkg_non_test_files,
+			mod_to_pkg, dep_graph, web_admin_hash, compiler_ver, timings, pass_dir, obj_idx,
+			base_env)
+	}
+	gpu_o2_cc_sig := if cfg.mode == 'gpu' { resolve_cacheable_cc_tier_sig('-O2') } else { '' }
 	mut jobs_list := []TestJob{cap: test_files.len}
 	if cfg.mode == 'gpu' || cfg.mode == 'cpu' || cfg.mode == 'ccov' {
 		specs := plan_mega_bundles(cfg.repo, test_files, cfg.mode, file_excl_gpu, timings)
@@ -1013,10 +1062,7 @@ fn main() {
 			is_mega := spec.pkg_shards.len > 0
 			mut job_cc_tier := cfg.cc_mode
 			if has_gcc && cfg.mode != 'ccov' {
-				if cfg.mode == 'gpu' && spec.all_files.len == 1
-					&& spec.all_files[0] == 'src/cuda/ffi_nemochonk_moe_mxfp4_gpu_test.v' {
-					job_cc_tier = 'gcc_o2'
-				} else if !is_mega && allow_o2_for_target(cfg.mode, spec.label) {
+				if !is_mega && allow_o2_for_target(cfg.mode, spec.label) {
 					if rec := timings['${cfg.mode}:${spec.label}'] {
 						if rec.run_ms >= auto_o2_threshold_ms {
 							job_cc_tier = 'gcc_o2'
@@ -1024,79 +1070,95 @@ fn main() {
 					}
 				}
 			}
-			mut seen_q := map[string]bool{}
-			mut queue := []string{}
+			mut own_pkgs := []string{}
+			mut seen_op := map[string]bool{}
 			if is_mega {
 				for ps in spec.pkg_shards {
-					for p in compute_pkg_closure(ps.pkg, ps.files, file_imports, pkg_imports,
-						mod_to_pkg) {
-						if !seen_q[p] {
-							seen_q[p] = true
-							queue << p
-						}
+					if !seen_op[ps.pkg] {
+						seen_op[ps.pkg] = true
+						own_pkgs << ps.pkg
 					}
 				}
-				queue.sort()
 			} else {
-				queue = compute_pkg_closure(os.dir(spec.all_files[0]), spec.all_files,
-					file_imports, pkg_imports, mod_to_pkg)
+				op := os.dir(spec.all_files[0])
+				own_pkgs << op
 			}
-			c_dep_hash := dep_graph.closure_c_dep_hash(cfg.mode, spec.all_files, queue,
-				pkg_non_test_files)
+			v_closure := v_dep_graph.compute_v_file_closure(own_pkgs, spec.all_files, file_imports)
+			c_dep_hash := dep_graph.closure_c_dep_hash(cfg.mode, spec.all_files,
+				v_closure.reached_pkgs, pkg_non_test_files)
 			mut key_sb := strings.new_builder(1024)
 			prefix := if is_mega {
-				'es_${cfg.mode}_mega_v1\n'
+				// Keep v2 prefix so unchanged bundles hit cache (spec.all_files is already hashed below).
+				'es_${cfg.mode}_mega_v2\n'
 			} else if cfg.mode == 'gpu' {
-				'es_test_runner_v3\n'
+				'es_test_runner_v4\n'
 			} else {
-				'es_test_runner_v2\n'
+				'es_test_runner_v3\n'
 			}
-			key_sb.write_string('${prefix}${cfg.v_bin}:${compiler_ver}\n${cfg.mode}:${job_cc_tier}\ncdep:${c_dep_hash}\n')
+			key_sb.write_string('${prefix}${cfg.v_bin}:${compiler_ver}\n${cfg.mode}:${job_cc_tier}\ncdep:${c_dep_hash}\nvdep:${v_closure.v_dep_hash}\n')
+			if cfg.mode == 'gpu' && job_cc_tier == 'gcc_o2' {
+				key_sb.write_string('ccsig:${gpu_o2_cc_sig}\n')
+			}
 			if cfg.mode == 'ccov' {
 				job_ccov_map_sha := collect_job_ccov_map_sha(cfg.repo, spec.all_files,
-					queue, pkg_non_test_files, ccov_targets, ccov_obj_shas, mut ccov_file_bases_memo)
+					v_closure.reached_pkgs, pkg_non_test_files, ccov_targets, ccov_obj_shas, mut
+					ccov_file_bases_memo)
 				key_sb.write_string(build_ccov_cache_key_suffix(cfg, job_ccov_map_sha,
 					ccov_wrap_sha, ccov_link_cc))
 			}
-			if web_admin_hash.len > 0 && 'src/server' in queue {
+			if web_admin_hash.len > 0 && ('src/server' in v_closure.reached_pkgs
+				|| 'src/server/admin' in v_closure.reached_pkgs) {
 				key_sb.write_string('web:${web_admin_hash}\n')
 			}
 			for mf in spec.all_files {
 				key_sb.write_string('${mf}:${file_hash[mf]}\n')
 			}
-			for p in queue {
-				if ph := pkg_hash[p] {
-					key_sb.write_string('${p}:${ph}\n')
-				}
-			}
 			key_hex := sha256.sum(key_sb.str().bytes()).hex()
+			has_unpinned_admin := web_admin_hash.len > 0
+				&& 'src/server/admin' in v_closure.reached_pkgs
+				&& 'src/server' !in v_closure.reached_pkgs
 			mut legacy_v2_key := ''
-			if cfg.mode == 'gpu' && !is_mega {
-				es_syms := dep_graph.closure_c_es_syms(spec.all_files, queue, pkg_non_test_files)
-				gpu_obj_h, _ := obj_idx.resolve_gpu_dep_hash_v1_objs(es_syms, dep_graph.declared_es,
-					true, cfg.local_cuda_sha)
-				mut v2_sb := strings.new_builder(1024)
-				v2_sb.write_string('es_test_runner_v2\n${cfg.v_bin}:${compiler_ver}\n${cfg.mode}:${job_cc_tier}\n')
-				v2_sb.write_string('${cfg.local_cuda_dir}:${gpu_obj_h}\ncdep:${c_dep_hash}\n')
-				if web_admin_hash.len > 0 && 'src/server' in queue {
-					v2_sb.write_string('web:${web_admin_hash}\n')
+			mut legacy_key := ''
+			if !is_mega && cfg.mode != 'ccov' && !has_unpinned_admin {
+				old_queue := compute_pkg_closure(os.dir(spec.all_files[0]), spec.all_files,
+					file_imports, pkg_imports, mod_to_pkg)
+				old_c_dep := dep_graph.closure_c_dep_hash(cfg.mode, spec.all_files, old_queue,
+					pkg_non_test_files)
+				mut prev_sb := strings.new_builder(1024)
+				prev_pfx := if cfg.mode == 'gpu' {
+					'es_test_runner_v3\n'
+				} else {
+					'es_test_runner_v2\n'
+				}
+				prev_sb.write_string('${prev_pfx}${cfg.v_bin}:${compiler_ver}\n${cfg.mode}:${job_cc_tier}\ncdep:${old_c_dep}\n')
+				if web_admin_hash.len > 0 && 'src/server' in old_queue {
+					prev_sb.write_string('web:${web_admin_hash}\n')
 				}
 				for mf in spec.all_files {
-					v2_sb.write_string('${mf}:${file_hash[mf]}\n')
+					prev_sb.write_string('${mf}:${file_hash[mf]}\n')
 				}
-				for p in queue {
+				for p in old_queue {
 					if ph := pkg_hash[p] {
-						v2_sb.write_string('${p}:${ph}\n')
+						prev_sb.write_string('${p}:${ph}\n')
 					}
 				}
-				legacy_v2_key = sha256.sum(v2_sb.str().bytes()).hex()
+				legacy_v2_key = sha256.sum(prev_sb.str().bytes()).hex()
+				legacy_key = compute_legacy_v1_test_key(cfg.mode, false, cfg.v_bin, compiler_ver,
+					job_cc_tier, cfg.local_cuda_dir, cfg.local_cuda_sha, legacy_v1, web_admin_hash,
+					spec.all_files, file_hash, old_queue, pkg_hash)
 			}
-			legacy_key := if !is_mega && cfg.mode != 'ccov' {
-				compute_legacy_v1_test_key(cfg.mode, false, cfg.v_bin, compiler_ver, job_cc_tier,
-					cfg.local_cuda_dir, cfg.local_cuda_sha, legacy_v1, web_admin_hash,
-					spec.all_files, file_hash, queue, pkg_hash)
-			} else {
-				''
+			// Never promote a legacy mega receipt when cc_tier differs (e.g. tcc -> gcc_o2)
+			// or when src/server/admin requires web_admin_hash not bound by legacy keys.
+			mut all_legacy_mega_ok := !no_pass_reads && !has_unpinned_admin
+				&& job_cc_tier == cfg.cc_mode && spec.all_files.len > 0
+				&& legacy_mega_verified_files.len > 0
+			if all_legacy_mega_ok {
+				for mf in spec.all_files {
+					if !legacy_mega_verified_files[mf] {
+						all_legacy_mega_ok = false
+						break
+					}
+				}
 			}
 			slug := spec.label.replace('/', '__').replace(':', '_').replace('(', '_').replace(')', '')
 			bin_path := os.join_path(cfg.cache_dir, '${slug}.${key_hex[..32]}')
@@ -1111,20 +1173,21 @@ fn main() {
 				''
 			}
 			jobs_list << TestJob{
-				idx:                idx
-				tfile:              spec.label
-				bin_path:           bin_path
-				full_key_hex:       key_hex
-				legacy_bin_path:    legacy_bin
-				legacy_key_hex:     legacy_key
-				legacy_v2_bin_path: legacy_v2_bin
-				legacy_v2_key_hex:  legacy_v2_key
-				cc_tier:            job_cc_tier
-				exclusive_gpu:      spec.excl_gpu
-				bundle_pkg:         if is_mega { '' } else { os.dir(spec.all_files[0]) }
-				bundle_mod:         ''
-				bundle_files:       if is_mega { spec.all_files } else { []string{} }
-				mega_shards:        spec.pkg_shards
+				idx:                  idx
+				tfile:                spec.label
+				bin_path:             bin_path
+				full_key_hex:         key_hex
+				legacy_bin_path:      legacy_bin
+				legacy_key_hex:       legacy_key
+				legacy_v2_bin_path:   legacy_v2_bin
+				legacy_v2_key_hex:    legacy_v2_key
+				legacy_mega_verified: all_legacy_mega_ok
+				cc_tier:              job_cc_tier
+				exclusive_gpu:        spec.excl_gpu
+				bundle_pkg:           if is_mega { '' } else { os.dir(spec.all_files[0]) }
+				bundle_mod:           ''
+				bundle_files:         if is_mega { spec.all_files } else { []string{} }
+				mega_shards:          spec.pkg_shards
 			}
 		}
 	} else if cfg.mode == 'cuda_proofs' {
@@ -1172,15 +1235,15 @@ fn main() {
 			bin_path := os.join_path(cfg.cache_dir, '${slug}.${key_hex[..32]}')
 			legacy_v2_bin := os.join_path(cfg.cache_dir, '${slug}.${legacy_v2_key[..32]}')
 			jobs_list << TestJob{
-				idx:                idx
-				tfile:              spec.label
-				bin_path:           bin_path
-				full_key_hex:       key_hex
-				legacy_v2_bin_path: legacy_v2_bin
-				legacy_v2_key_hex:  legacy_v2_key
-				cc_tier:            'nvcc_o3'
-				bundle_files:       if is_bundle { spec.files } else { []string{} }
-				proof_sym_ids:      if is_bundle { spec.sym_ids } else { []string{} }
+				idx:                    idx
+				tfile:                  spec.label
+				bin_path:               bin_path
+				full_key_hex:           key_hex
+				legacy_v2_bin_path:     legacy_v2_bin
+				legacy_v2_key_hex:      ''
+				cc_tier:                'nvcc_o3'
+				bundle_files:           if is_bundle { spec.files } else { []string{} }
+				proof_sym_ids:          if is_bundle { spec.sym_ids } else { []string{} }
 				proof_takes_args:       if is_bundle { spec.takes_args } else { []bool{} }
 				proof_obj_paths:        obj_paths
 				proof_legacy_obj_paths: legacy_obj_paths
@@ -1273,8 +1336,11 @@ fn main() {
 	}
 
 	timeout_b := os.find_abs_path_of_executable('timeout') or { '' }
-	pass_dir := pass_receipt_dir(cfg.repo, cfg.mode)
-	os.mkdir_all(pass_dir) or {}
+	eff_run_sem := if cfg.mode == 'cpu' || cfg.mode == 'ccov' {
+		if dyn_max_jobs > cfg.run_jobs { dyn_max_jobs } else { cfg.run_jobs }
+	} else {
+		cfg.run_jobs
+	}
 	mut st := &RunnerState{
 		cfg:           cfg
 		jobs_list:     jobs_list
@@ -1284,23 +1350,30 @@ fn main() {
 		ccache_bin:    ccache_bin
 		has_lld:       has_lld
 		pass_dir:      pass_dir
-		no_pass_reads: pass_cache_reads_disabled(cfg)
+		no_pass_reads: no_pass_reads
 		obj_idx:       obj_idx
 		declared_es:   dep_graph.declared_es
 		base_jobs:     cfg.jobs
 		dyn_max_jobs:  dyn_max_jobs
 		fv_work_tmp:   fv_work_tmp
 		fv_lane_pid:   fv_lane_pid
-		run_sem:       sync.new_semaphore_init(u32(cfg.run_jobs))
+		run_sem:       sync.new_semaphore_init(u32(eff_run_sem))
 		results:       []TestResult{len: jobs_list.len}
 	}
 
 	worker_count := dyn_max_jobs
-	mut threads := []thread{cap: worker_count}
-	for wid := 0; wid < worker_count; wid++ {
-		threads << spawn st.run_worker(wid)
+	use_gpu_pipe := (cfg.mode == 'gpu' || cfg.mode == 'cuda_proofs') && cfg.run_jobs == 1
+		&& worker_count > 1 && jobs_list.len > 1
+	if use_gpu_pipe {
+		run_gpu_pipelined(mut st, worker_count)
+	} else {
+		mut threads := []thread{cap: worker_count}
+		for wid := 0; wid < worker_count; wid++ {
+			threads << spawn st.run_worker(wid)
+		}
+		threads.wait()
 	}
-	threads.wait()
+	release_lane_slots(cfg.jobs, fv_work_tmp, fv_lane_pid)
 
 	if st.is_failed() {
 		st.q_mu.lock()

@@ -688,3 +688,92 @@ fn test_set_startup_sysmem_budgets_persists_across_snapshot_and_reallocate() {
 		assert false, 'expected gpu_health_interval_s=3601 to fail'
 	}
 }
+
+fn test_validate_config_modes_and_prefill_yield_chunks() {
+	for pm in ['mean', 'last'] {
+		validate_config(RuntimeConfig{
+			pooling_mode: pm
+		}) or { panic('expected pooling_mode=${pm} to pass: ${err}') }
+	}
+	if _ := validate_config(RuntimeConfig{
+		pooling_mode: 'max'
+	}) {
+		assert false, 'expected pooling_mode=max to fail'
+	}
+
+	for pwm in ['full', 'auto', 'eco'] {
+		validate_config(RuntimeConfig{
+			power_mode: pwm
+		}) or { panic('expected power_mode=${pwm} to pass: ${err}') }
+	}
+	if _ := validate_config(RuntimeConfig{
+		power_mode: 'turbo'
+	}) {
+		assert false, 'expected power_mode=turbo to fail'
+	}
+
+	for pyc in [0, 64] {
+		validate_config(RuntimeConfig{
+			prefill_yield_chunks: pyc
+		}) or { panic('expected prefill_yield_chunks=${pyc} to pass: ${err}') }
+	}
+	for bad_pyc in [-1, 65] {
+		if _ := validate_config(RuntimeConfig{
+			prefill_yield_chunks: bad_pyc
+		}) {
+			assert false, 'expected prefill_yield_chunks=${bad_pyc} to fail'
+		}
+	}
+
+	for pp in ['balanced', 'low_latency', 'throughput', 'eco'] {
+		validate_config(RuntimeConfig{
+			prefill_profile: pp
+		}) or { panic('expected prefill_profile=${pp} to pass: ${err}') }
+	}
+	if _ := validate_config(RuntimeConfig{
+		prefill_profile: 'turbo'
+	}) {
+		assert false, 'expected prefill_profile=turbo to fail'
+	}
+}
+
+fn test_validate_config_sysmem_kv_mb_bounds() {
+	for ok_mb in [0, 2097152] {
+		validate_config(RuntimeConfig{
+			sysmem_kv_mb: ok_mb
+		}) or { panic('expected sysmem_kv_mb=${ok_mb} to pass: ${err}') }
+	}
+	for bad_mb in [-1, 2097153] {
+		if _ := validate_config(RuntimeConfig{
+			sysmem_kv_mb: bad_mb
+		}) {
+			assert false, 'expected sysmem_kv_mb=${bad_mb} to fail'
+		}
+	}
+}
+
+fn test_parse_gdn_deltalog_window_env_and_gdn_config_validation() {
+	assert (parse_gdn_deltalog_window_env('') or { panic(err) }) == 16
+	assert (parse_gdn_deltalog_window_env('  ') or { panic(err) }) == 16
+	assert (parse_gdn_deltalog_window_env('0') or { panic(err) }) == 0
+	assert (parse_gdn_deltalog_window_env('8') or { panic(err) }) == 8
+	assert (parse_gdn_deltalog_window_env('16') or { panic(err) }) == 16
+	for bad in ['4', '-8', '32', 'abc', '8x'] {
+		if _ := parse_gdn_deltalog_window_env(bad) {
+			assert false, 'expected parse_gdn_deltalog_window_env to reject ${bad}'
+		}
+	}
+	mut cfg := RuntimeConfig{
+		gdn_state_int8:      true
+		gdn_deltalog_window: 8
+	}
+	validate_config(cfg) or { panic('expected valid gdn config: ${err}') }
+	store := new_config_store(cfg)
+	snap := store.snapshot()
+	assert snap.gdn_state_int8 == true
+	assert snap.gdn_deltalog_window == 8
+	cfg.gdn_deltalog_window = 12
+	if _ := validate_config(cfg) {
+		assert false, 'expected validate_config to reject gdn_deltalog_window=12'
+	}
+}

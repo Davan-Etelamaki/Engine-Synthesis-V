@@ -664,6 +664,12 @@ pub:
 pub fn run_lookup_session_splice_with_store(corpus []u32, verified_prefix []u32, neural_spine []u32, mut sam replay.ReplaySAM, route_hints []u16, expected_pos int, max_draft int, eos_tokens []u32, session_id string, now_ms i64, mut pat_store template.SessionPatternStore) LookupSessionResult {
 	sp := replay.splice_edit_lookup(corpus, verified_prefix, expected_pos, 4, 32, max_draft, 4, eos_tokens)
 	gr := replay.graft_pld_leaves(verified_prefix, neural_spine, mut sam, route_hints, max_draft, eos_tokens)
+	if session_id.len == 0 {
+		return LookupSessionResult{
+			splice:  sp
+			grafted: gr
+		}
+	}
 	pat_store.evict_expired(now_ms)
 	ok := pat_store.ingest_turn(session_id, verified_prefix, now_ms)
 	hits := if ok {
@@ -682,6 +688,14 @@ pub fn run_lookup_session_splice_with_store(corpus []u32, verified_prefix []u32,
 // run_lookup_session_splice is the stateless one-shot helper; production uses
 // run_lookup_session_splice_with_store via SpeculationController's held store.
 pub fn run_lookup_session_splice(corpus []u32, verified_prefix []u32, neural_spine []u32, mut sam replay.ReplaySAM, route_hints []u16, expected_pos int, max_draft int, eos_tokens []u32, session_id string, now_ms i64, ttl_ms i64) LookupSessionResult {
+	if session_id.len == 0 {
+		sp := replay.splice_edit_lookup(corpus, verified_prefix, expected_pos, 4, 32, max_draft, 4, eos_tokens)
+		gr := replay.graft_pld_leaves(verified_prefix, neural_spine, mut sam, route_hints, max_draft, eos_tokens)
+		return LookupSessionResult{
+			splice:  sp
+			grafted: gr
+		}
+	}
 	mut pat_store := template.new_session_pattern_store(ttl_ms, 64, 12, 8192)
 	return run_lookup_session_splice_with_store(corpus, verified_prefix, neural_spine, mut sam, route_hints, expected_pos, max_draft, eos_tokens, session_id, now_ms, mut pat_store)
 }

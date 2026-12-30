@@ -374,7 +374,7 @@ fn bind_extended_component_callbacks(mut sec_st security.AuthSecurityState, mut 
 		mu_b, mc_mb, mm_en := ve.cache.used_bytes, ve.cache.cfg.sysmem_cache_mb, ve.cache.cfg.enabled
 		ve.cache.mu.unlock()
 		ve.encoder_cache.mu.@lock()
-		ve_n, ve_me, ve_ub, ve_mb := ve.encoder_cache.len(), ve.encoder_cache.max_entries, ve.encoder_cache.used_bytes, ve.encoder_cache.max_bytes
+		ve_n, ve_me, ve_ub, ve_mb := ve.encoder_cache.entries.len, ve.encoder_cache.max_entries, ve.encoder_cache.used_bytes, ve.encoder_cache.max_bytes
 		ve_h, ve_m, ve_e := ve.encoder_cache.hits, ve.encoder_cache.misses, ve.encoder_cache.evictions
 		ve.encoder_cache.mu.unlock()
 		vc := ve.vcfg

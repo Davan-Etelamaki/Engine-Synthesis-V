@@ -514,7 +514,7 @@ static bool get_lm_prune_scratch(cudaStream_t stream, LmPruneScratch* out) {
     };
     static std::mutex s_mu;
     static Slot s_slots[16][k_lm_max_streams];
-    std::lock_guard<std::mutex> lock(s_mu);
+    std::unique_lock<std::mutex> lock(s_mu);
     int free_idx = -1;
     for (int i = 0; i < k_lm_max_streams; ++i) {
         if (s_slots[dev][i].valid && s_slots[dev][i].stream == stream) {
@@ -550,8 +550,15 @@ static bool get_lm_prune_scratch(cudaStream_t stream, LmPruneScratch* out) {
     }
     err = cudaMemsetAsync(base, 0, k_total_bytes, stream);
     if (err != cudaSuccess) {
+        lock.unlock();
         (void)cudaGetLastError();
-        cudaFree(base);
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+            cap_st == cudaStreamCaptureStatusNone &&
+            cudaStreamSynchronize(stream) == cudaSuccess) {
+            (void)cudaFree(base);
+        }
+        (void)cudaGetLastError();
         fprintf(stderr, "[lmhead_prune] cudaMemsetAsync failed: %s\n", cudaGetErrorString(err));
         return false;
     }

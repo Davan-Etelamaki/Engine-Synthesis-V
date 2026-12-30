@@ -142,7 +142,7 @@ V_PROD_INLINE_FLAG := $(if $(filter clang clang-23 aoc,$(notdir $(V_PROD_CC))),-
 V_PROD_WARN_FLAG := $(if $(filter clang clang-23 aoc,$(notdir $(V_PROD_CC))),-Wno-incompatible-pointer-types,)
 V_PROD_ARCH_FLAG ?= $(if $(filter x86_64,$(shell uname -m)),-march=x86-64-v3 -mno-avx512f,)
 LTO_FLAG := $(if $(filter 1,$(ENABLE_LTO)),-flto=auto,)
-V_PROD_CHUNKS ?= 32
+V_PROD_CHUNKS ?= 64
 V_PROD_FLAGS ?= -cc $(V_PROD_CC) -no-prod-options -cflags "$(strip $(V_PROD_OPT) $(V_PROD_INLINE_FLAG) $(V_PROD_WARN_FLAG) $(V_PROD_ARCH_FLAG) $(LTO_FLAG) $(CC_LLD_FLAG))"
 V_DEV_FLAGS ?= -cc tcc
 
@@ -160,11 +160,11 @@ _es_v_stamp_init := $(shell mkdir -p build; \
 
 bin/prod-pcc: tools/prod_pcc/*.v
 	@mkdir -p bin "$(V_CACHE_DIR)"
-	@tmp="$@.tmp.$$$$"; trap 'rm -f "$$tmp"' EXIT; V3CACHE="$(V_CACHE_DIR)" $(V) -prod -cc $(V_PROD_CC) -no-prod-options -cflags "$(strip $(V_PROD_OPT) $(V_PROD_WARN_FLAG) $(V_PROD_ARCH_FLAG) $(CC_LLD_FLAG))" -o "$$tmp" tools/prod_pcc && mv -Tf "$$tmp" $@
+	@tmp="$@.tmp.$$$$"; trap 'rm -f "$$tmp"' EXIT INT TERM; V3CACHE="$(V_CACHE_DIR)" $(V) -prod -cc $(V_PROD_CC) -no-prod-options -cflags "$(strip $(V_PROD_OPT) $(V_PROD_WARN_FLAG) $(V_PROD_ARCH_FLAG) $(CC_LLD_FLAG))" -o "$$tmp" tools/prod_pcc && mv -Tf "$$tmp" $@
 
 $(OUT_BIN): $(V_SRCS) $(ES_KERNEL_HDRS) $(CPU_KERNEL_SRCS) $(CPU_KERNEL_HDRS) v.mod $(SRC_C_HDRS) $(REF_CUDA_HDRS) $(V_FLAGS_STAMP) src/server/admin/admin_assets.v bin/prod-pcc | bin/libes_kernels.so
 	@mkdir -p bin "$(V_CACHE_DIR)" "$(V_CACHE_DIR)/cproj_cache"
-	@tmp="$@.tmp.$$$$"; cproj=$$(mktemp -d "$(V_CACHE_DIR)/cproj.XXXXXX"); trap 'rm -rf "$$tmp" "$$cproj"' EXIT; \
+	@tmp="$@.tmp.$$$$"; cproj=$$(mktemp -d "$(V_CACHE_DIR)/cproj.XXXXXX"); trap 'rm -rf "$$tmp" "$$cproj"' EXIT INT TERM; \
 	abs_cproj=$$(readlink -f "$$cproj"); \
 	{ \
 		[ -f "$(V_FLAGS_STAMP)" ] && printf '%s\n' "$(V_FLAGS_STAMP)"; \

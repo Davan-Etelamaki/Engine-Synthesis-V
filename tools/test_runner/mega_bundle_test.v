@@ -40,33 +40,29 @@ fn new_mega_test_state(repo string, v_bin string) RunnerState {
 }
 
 fn test_mega_tier_and_conflict_layer_planning() {
-	assert mega_tier_for_pkg('cpu', 'src') == 'root'
-	assert mega_tier_for_pkg('cpu', 'src/integration') == 'integration'
-	assert mega_tier_for_pkg('cpu', 'src/server') == 'server'
-	assert mega_tier_for_pkg('cpu', 'src/server/admin') == 'server'
-	assert mega_tier_for_pkg('cpu', 'src/integration/truth') == 'server'
-	assert mega_tier_for_pkg('cpu', 'src/model') == 'model'
-	assert mega_tier_for_pkg('cpu', 'src/kv') == 'model'
-	assert mega_tier_for_pkg('cpu', 'src/scheduler') == 'model'
-	assert mega_tier_for_pkg('cpu', 'src/planner') == 'model'
-	assert mega_tier_for_pkg('cpu', 'src/diffusion') == 'diff'
-	assert mega_tier_for_pkg('cpu', 'src/multimodal') == 'diff'
-	assert mega_tier_for_pkg('cpu', 'src/loader') == 'leaf_io'
-	assert mega_tier_for_pkg('cpu', 'src/storage') == 'leaf_io'
-	assert mega_tier_for_pkg('cpu', 'src/weight_reader') == 'leaf_io'
-	assert mega_tier_for_pkg('cpu', 'src/config') == 'leaf_io'
-	assert mega_tier_for_pkg('cpu', 'src/tokenizer') == 'leaf_tok'
-	assert mega_tier_for_pkg('cpu', 'src/cognition') == 'leaf_tok'
-	assert mega_tier_for_pkg('cpu', 'src/draft') == 'leaf_tok'
-	assert mega_tier_for_pkg('cpu', 'src/audio') == 'leaf_tok'
-	assert mega_tier_for_pkg('cpu', 'src/contracts') == 'leaf_ops'
-	assert mega_tier_for_pkg('gpu', 'src/cuda') == 'gpu_leaf'
-	assert mega_tier_for_pkg('gpu', 'src/loader') == 'gpu_leaf'
-	assert mega_tier_for_pkg('gpu', 'src/config') == 'gpu_leaf'
-	assert mega_tier_for_pkg('gpu', 'src/model') == 'gpu_modeldiff'
-	assert mega_tier_for_pkg('gpu', 'src/diffusion') == 'gpu_modeldiff'
-	assert mega_tier_for_pkg('gpu', 'src/multimodal') == 'gpu_modeldiff'
-	assert mega_tier_for_pkg('gpu', 'src/integration') == 'gpu_modeldiff'
+	// Per-package isolation across cpu, gpu, and ccov prevents cross-package cache busting.
+	assert mega_tier_for_pkg('cpu', 'src') == 'src'
+	assert mega_tier_for_pkg('cpu', 'src/integration') == 'src/integration'
+	assert mega_tier_for_pkg('cpu', 'src/server') == 'src/server'
+	assert mega_tier_for_pkg('cpu', 'src/server/admin') == 'src/server/admin'
+	assert mega_tier_for_pkg('cpu', 'src/integration/truth') == 'src/integration/truth'
+	assert mega_tier_for_pkg('cpu', 'src/model') == 'src/model'
+	assert mega_tier_for_pkg('cpu', 'src/kv') == 'src/kv'
+	assert mega_tier_for_pkg('cpu', 'src/scheduler') == 'src/scheduler'
+	assert mega_tier_for_pkg('cpu', 'src/planner') == 'src/planner'
+	assert mega_tier_for_pkg('cpu', 'src/diffusion') == 'src/diffusion'
+	assert mega_tier_for_pkg('cpu', 'src/multimodal') == 'src/multimodal'
+	assert mega_tier_for_pkg('cpu', 'src/tokenizer') == 'src/tokenizer'
+	assert mega_tier_for_pkg('cpu', 'src/cognition') == 'src/cognition'
+	assert mega_tier_for_pkg('cpu', 'src/draft') == 'src/draft'
+	assert mega_tier_for_pkg('gpu', 'src/cuda') == 'src/cuda'
+	assert mega_tier_for_pkg('gpu', 'src/model') == 'src/model'
+	assert mega_tier_for_pkg('gpu', 'src/diffusion') == 'src/diffusion'
+	// Legacy tier mapping retained strictly for zero-bust upgrade pass-receipt promotion.
+	assert legacy_mega_tier_for_pkg('cpu', 'src/tokenizer') == 'leaf_tok'
+	assert legacy_mega_tier_for_pkg('cpu', 'src/model') == 'model'
+	assert legacy_mega_tier_for_pkg('gpu', 'src/cuda') == 'gpu_leaf'
+	assert legacy_mega_tier_for_pkg('gpu', 'src/model') == 'gpu_modeldiff'
 
 	dir := make_mega_test_repo('plan')
 	defer {
@@ -100,30 +96,38 @@ fn test_mega_tier_and_conflict_layer_planning() {
 		'src/cuda/_es_gpu_bundle_12345_0_0_test.v',
 	], 'cpu', empty_excl, empty_timings)
 
-	mut saw_leaf_l0 := false
-	mut saw_leaf_l1 := false
-	mut saw_server_with_sub := false
-	mut saw_leaf_io_isolated := false
+	mut saw_tok_a := false
+	mut saw_tok_b := false
+	mut saw_cog_isolated := false
+	mut saw_server_bundled := false
+	mut saw_admin_isolated := false
+	mut saw_storage_isolated := false
 	for sp in cpu_specs {
 		for af in sp.all_files {
 			assert !is_transient_bundle_file(af), 'transient bundle file leaked into plan: ${af}'
 		}
-		if sp.label.starts_with('mega:cpu:leaf_tok:l0(') {
-			saw_leaf_l0 = true
-			assert 'src/cognition/c_test.v' in sp.all_files
-			assert !('src/storage/s_test.v' in sp.all_files)
-			assert !('src/tokenizer/a_test.v' in sp.all_files
-				&& 'src/tokenizer/b_test.v' in sp.all_files)
-		} else if sp.label == 'src/tokenizer/b_test.v' || sp.label == 'src/tokenizer/a_test.v'
-			|| sp.label.starts_with('mega:cpu:leaf_tok:l1(') {
-			saw_leaf_l1 = true
+		if 'src/tokenizer/a_test.v' in sp.all_files {
+			saw_tok_a = true
+			assert !('src/tokenizer/b_test.v' in sp.all_files)
+			assert !('src/cognition/c_test.v' in sp.all_files)
+		}
+		if 'src/tokenizer/b_test.v' in sp.all_files {
+			saw_tok_b = true
+		}
+		if sp.label == 'src/cognition/c_test.v' {
+			saw_cog_isolated = true
 		} else if sp.label == 'src/storage/s_test.v' {
-			saw_leaf_io_isolated = true
-		} else if sp.label.starts_with('mega:cpu:server:l0(') {
-			saw_server_with_sub = 'src/server/admin/admin_test.v' in sp.all_files
+			saw_storage_isolated = true
+		} else if sp.label == 'src/server/admin/admin_test.v' {
+			saw_admin_isolated = true
+		} else if sp.label.starts_with('mega:cpu:src/server:l0(') {
+			saw_server_bundled = 'src/server/s0_test.v' in sp.all_files
+				&& 'src/server/s1_test.v' in sp.all_files
+				&& !('src/server/admin/admin_test.v' in sp.all_files)
 		}
 	}
-	assert saw_leaf_l0 && saw_leaf_l1 && saw_server_with_sub && saw_leaf_io_isolated
+	assert saw_tok_a && saw_tok_b && saw_cog_isolated && saw_server_bundled && saw_admin_isolated
+		&& saw_storage_isolated
 
 	// Verify src/cuda/ffi_nemochonk_moe_mxfp4_gpu_test.v always stays standalone.
 	os.write_file(os.join_path(dir, 'src/cuda/ffi_nemochonk_moe_mxfp4_gpu_test.v'), 'module cuda\n\nfn test_mxfp4() { assert true }\n') or { assert false }
@@ -142,7 +146,7 @@ fn test_mega_tier_and_conflict_layer_planning() {
 	}
 	assert found_standalone_mxfp4
 
-	// Verify updated shard counts: src/server>=6 conflict-free -> 1 bundle, gpu_leaf>=6 -> 6 shards, gpu_modeldiff>=6 -> 2 shards.
+	// Verify updated shard counts: src/server>=6 conflict-free -> 1 bundle, src/cuda>=6 -> 6 shards, src/model>=6 -> 2 shards.
 	os.mkdir_all(os.join_path(dir, 'src/model')) or { assert false }
 	mut srv3_files := []string{}
 	for i in 0 .. 6 {
@@ -151,7 +155,7 @@ fn test_mega_tier_and_conflict_layer_planning() {
 		srv3_files << rel
 	}
 	srv3_specs := plan_mega_bundles(dir, srv3_files, 'cpu', empty_excl, empty_timings)
-	assert srv3_specs.filter(it.label.starts_with('mega:cpu:server:')).len == 1, 'expected 1 min conflict-free src/server bundle: ${srv3_specs}'
+	assert srv3_specs.filter(it.label.starts_with('mega:cpu:src/server:')).len == 1, 'expected 1 min conflict-free src/server bundle: ${srv3_specs}'
 
 	mut gleaf_files := []string{}
 	for i in 0 .. 12 {
@@ -160,7 +164,7 @@ fn test_mega_tier_and_conflict_layer_planning() {
 		gleaf_files << rel
 	}
 	gleaf_specs := plan_mega_bundles(dir, gleaf_files, 'gpu', empty_excl, empty_timings)
-	assert gleaf_specs.filter(it.label.starts_with('mega:gpu:gpu_leaf:')).len == 6, 'expected 6 gpu_leaf shards: ${gleaf_specs}'
+	assert gleaf_specs.filter(it.label.starts_with('mega:gpu:src/cuda:')).len == 6, 'expected 6 src/cuda shards: ${gleaf_specs}'
 
 	mut gmd_files := []string{}
 	for i in 0 .. 6 {
@@ -169,7 +173,7 @@ fn test_mega_tier_and_conflict_layer_planning() {
 		gmd_files << rel
 	}
 	gmd_specs := plan_mega_bundles(dir, gmd_files, 'gpu', empty_excl, empty_timings)
-	assert gmd_specs.filter(it.label.starts_with('mega:gpu:gpu_modeldiff:')).len == 2, 'expected 2 gpu_modeldiff shards: ${gmd_specs}'
+	assert gmd_specs.filter(it.label.starts_with('mega:gpu:src/model:')).len == 2, 'expected 2 src/model shards: ${gmd_specs}'
 }
 
 fn test_mega_bundle_positive_and_sabotage() {
@@ -205,7 +209,13 @@ fn test_mega_bundle_positive_and_sabotage() {
 
 	empty_excl := map[string]bool{}
 	empty_timings := map[string]TimingRecord{}
-	specs := plan_mega_bundles(dir, [
+	per_pkg_specs := plan_mega_bundles(dir, [
+		'src/alpha/alpha_a_test.v',
+		'src/alpha/alpha_b_test.v',
+		'src/beta/beta_test.v',
+	], 'cpu', empty_excl, empty_timings)
+	assert per_pkg_specs.len == 2, 'expected per-package isolation (alpha bundle + beta standalone), got ${per_pkg_specs}'
+	specs := plan_legacy_mega_bundles(dir, [
 		'src/alpha/alpha_a_test.v',
 		'src/alpha/alpha_b_test.v',
 		'src/beta/beta_test.v',
@@ -410,6 +420,8 @@ fn test_parse_gpu_bundle_unit_import_aliases_and_conflicts() {
 	assert u_plain.import_alias_by_path['kv'] == 'kv'
 	assert gpu_units_conflict(&u1, &u_plain)
 	assert !gpu_units_conflict(&u1, &u2)
+	assert !mega_units_conflict(&u1, &u_plain)
+	assert !mega_units_conflict(&u1, &u2)
 
 	u_cfg_alias, _ := parse_gpu_bundle_unit(dir, f_cfg_alias, false, 100, false) or {
 		assert false, 'parse f_cfg_alias failed: ${err}'
@@ -422,6 +434,7 @@ fn test_parse_gpu_bundle_unit_import_aliases_and_conflicts() {
 	assert u_cfg_alias.bundleable && u_cfg_plain.bundleable
 	assert gpu_units_conflict(&u_cfg_alias, &u_cfg_plain)
 	assert !gpu_units_conflict(&u1, &u_cfg_alias)
+	assert !mega_units_conflict(&u_cfg_alias, &u_cfg_plain)
 
 	// Invalid, selective, commented, or self-conflicting imports must stay non-bundleable.
 	bad_cases := [
@@ -444,8 +457,8 @@ fn test_parse_gpu_bundle_unit_import_aliases_and_conflicts() {
 		assert !ub.bundleable, 'expected bad import case ${idx} (${bad_imp}) to be non-bundleable'
 	}
 
-	// Verify planning groups matching aliases together, separates conflicting aliases,
-	// bundles helper-only option tests, and keeps genuine option tests standalone.
+	// Verify multi-file mega-bundle planning packs differing per-file import aliases
+	// together in ONE shard, bundles helper-only option tests, and keeps genuine option tests standalone.
 	specs := plan_mega_bundles(dir, [
 		f_kv1,
 		f_kv2,
@@ -457,19 +470,14 @@ fn test_parse_gpu_bundle_unit_import_aliases_and_conflicts() {
 		f_opt_body,
 	], 'cpu', map[string]bool{}, map[string]TimingRecord{})
 
-	mut found_kv_pair := false
+	mut found_kv_merged := false
 	mut found_opt_helper_bundled := false
 	mut found_opt_decl_solo := false
 	mut found_opt_body_solo := false
 	for sp in specs {
-		if f_kv1 in sp.all_files || f_kv2 in sp.all_files {
-			assert !(f_kv_plain in sp.all_files), 'kv as kvmod and import kv must never share a bundle'
-		}
-		if f_cfg_alias in sp.all_files {
-			assert !(f_cfg_plain in sp.all_files), 'config as cfgmod and import config must never share a bundle'
-		}
-		if f_kv1 in sp.all_files && f_kv2 in sp.all_files {
-			found_kv_pair = true
+		if f_kv1 in sp.all_files && f_kv2 in sp.all_files && f_kv_plain in sp.all_files
+			&& f_cfg_alias in sp.all_files && f_cfg_plain in sp.all_files {
+			found_kv_merged = true
 		}
 		if f_opt_helper in sp.all_files && sp.all_files.len > 1 {
 			found_opt_helper_bundled = true
@@ -481,19 +489,141 @@ fn test_parse_gpu_bundle_unit_import_aliases_and_conflicts() {
 			found_opt_body_solo = true
 		}
 	}
-	assert found_kv_pair && found_opt_helper_bundled && found_opt_decl_solo && found_opt_body_solo
+	assert found_kv_merged && found_opt_helper_bundled && found_opt_decl_solo && found_opt_body_solo
 
-	assembled := assemble_mega_pkg_source(dir, GpuBundleSpec{
-		label:    'src/model:cpu:l0(3)'
+	emitted := assemble_mega_pkg_files(dir, GpuBundleSpec{
+		label:    'src/model:cpu:l0(4)'
 		pkg:      'src/model'
 		mod_name: 'model'
-		files:    [f_kv1, f_kv2, f_cfg_alias]
+		files:    [f_kv1, f_kv_plain, f_cfg_alias, f_cfg_plain]
 	}, false) or {
-		assert false, 'assemble_mega_pkg_source failed: ${err}'
+		assert false, 'assemble_mega_pkg_files failed: ${err}'
 		return
 	}
-	assert assembled.count('import kv as kvmod') == 1, 'duplicate import kv as kvmod in:\n${assembled}'
-	assert assembled.count('import config as cfgmod') == 1, 'duplicate import config as cfgmod in:\n${assembled}'
+	assert emitted.len == 5, 'expected 4 per-file tests + 1 dispatcher, got ${emitted.len}'
+	assert emitted[0].filename == '_es_mega_model_0_tests.v'
+	assert emitted[0].content.contains('import kv as kvmod\n')
+	assert !emitted[0].content.contains('\nimport kv\n')
+	assert emitted[1].filename == '_es_mega_model_1_tests.v'
+	assert emitted[1].content.contains('import kv\n')
+	assert !emitted[1].content.contains('import kv as kvmod')
+	assert emitted[4].filename == '_es_mega_model_dispatch.v'
+	assert emitted[4].content.contains('pub fn es_mega_run_src_model()')
+}
+
+fn test_mega_per_file_import_aliases_compile_and_symbol_collisions_split() {
+	v_bin := os.find_abs_path_of_executable('v') or {
+		assert false, 'v compiler not found'
+		return
+	}
+	dir := make_mega_test_repo('per_file_alias')
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	os.mkdir_all(os.join_path(dir, 'src/kv/core')) or { assert false }
+	os.mkdir_all(os.join_path(dir, 'src/server')) or { assert false }
+	os.mkdir_all(os.join_path(dir, 'src/integration')) or { assert false }
+	os.write_file(os.join_path(dir, 'src/kv/core/kv_core.v'), 'module core\n\npub fn kv_magic() int { return 77 }\n') or { assert false }
+	os.write_file(os.join_path(dir, 'src/server/srv_stub.v'), 'module server\n\npub fn srv_ok() int { return 1 }\n') or { assert false }
+	f_a := 'src/integration/alias_plain_test.v'
+	f_b := 'src/integration/alias_renamed_test.v'
+	f_c := 'src/integration/coll_dup_test.v'
+	f_d := 'src/integration/coll_const_a_test.v'
+	f_e := 'src/integration/coll_const_b_test.v'
+	os.write_file(os.join_path(dir, f_a), 'module integration\n\nimport kv.core\nimport server\n\nfn shared_helper() int { return core.kv_magic() + server.srv_ok() - 1 }\n\nfn test_alias_plain() { assert shared_helper() == 77 }\n') or { assert false }
+	os.write_file(os.join_path(dir, f_b), 'module integration\n\nimport kv.core as kv_core\nimport server\n\nfn test_alias_renamed() { assert kv_core.kv_magic() == 77 && server.srv_ok() == 1 }\n') or { assert false }
+	os.write_file(os.join_path(dir, f_c), 'module integration\n\nimport kv.core\nimport server\n\nfn shared_helper() int { return 99 }\n\nfn test_coll_dup() { assert shared_helper() == 99 && core.kv_magic() == 77 && server.srv_ok() == 1 }\n') or { assert false }
+	os.write_file(os.join_path(dir, f_d), 'module integration\n\nimport kv.core\nimport server\n\nconst dup_k = 1\nstruct DupBox { v int }\n\nfn test_dup_const_a() { b := DupBox{ v: dup_k }; assert b.v == 1 && core.kv_magic() == 77 && server.srv_ok() == 1 }\n') or { assert false }
+	os.write_file(os.join_path(dir, f_e), 'module integration\n\nimport kv.core as kv_core\nimport server\n\nconst dup_k = 2\nstruct DupBox { v int }\n\nfn test_dup_const_b() { b := DupBox{ v: dup_k }; assert b.v == 2 && kv_core.kv_magic() == 77 && server.srv_ok() == 1 }\n') or { assert false }
+
+	// (a) Conflicting import aliases (kv.core vs kv.core as kv_core) pack into ONE shard and compile/pass.
+	alias_specs := plan_mega_bundles(dir, [f_a, f_b], 'cpu', map[string]bool{}, map[string]TimingRecord{})
+	assert alias_specs.len == 1, 'expected 1 mega shard for differing import aliases, got ${alias_specs}'
+	assert alias_specs[0].pkg_shards.len == 1
+	assert f_a in alias_specs[0].all_files && f_b in alias_specs[0].all_files
+
+	mut st := new_mega_test_state(dir, v_bin)
+	bin_alias := os.join_path(dir, 'cache', 'mega_alias_ok')
+	job_alias := TestJob{
+		idx:          0
+		tfile:        alias_specs[0].label
+		bin_path:     bin_alias
+		cc_tier:      'tcc'
+		bundle_files: alias_specs[0].all_files
+		mega_shards:  alias_specs[0].pkg_shards
+	}
+	ok_c, _, cout := st.compile_mega_test(job_alias, 0)
+	assert ok_c, 'per-file import-alias mega compile failed:\n${cout}'
+	rc_ok, out_ok := run_proc_capture(bin_alias, []string{}, dir, os.environ())
+	assert rc_ok == 0, 'per-file import-alias mega run failed (rc=${rc_ok}):\n${out_ok}'
+
+	// (b) Colliding module-level fn / const / struct names MUST still split into separate layers,
+	// while same-alias-different-module imports (e.g. `import kv.core` vs `import diffusion.core`)
+	// pack together and compile cleanly via per-file alias disambiguation (incl. `${...}` strings).
+	os.mkdir_all(os.join_path(dir, 'src/diffusion/core')) or { assert false }
+	os.write_file(os.join_path(dir, 'src/diffusion/core/diff_core.v'), 'module core\n\npub fn diff_magic() int { return 88 }\n') or { assert false }
+	f_diff_core := 'src/integration/diff_core_alias_test.v'
+	os.write_file(os.join_path(dir, f_diff_core), "module integration\n\nimport diffusion.core\nimport server\n\nfn test_diff_core_alias() {\n\tassert core.diff_magic() == 88 && server.srv_ok() == 1\n\tassert 'v=\${core.diff_magic()}' == 'v=88'\n\tassert 'core.diff_magic()' == 'core.diff_magic()'\n}\n") or { assert false }
+	u_kv_c, _ := parse_gpu_bundle_unit(dir, f_a, false, 100, false) or { assert false; return }
+	u_kv_ren, _ := parse_gpu_bundle_unit(dir, f_b, false, 100, false) or { assert false; return }
+	u_diff_c, _ := parse_gpu_bundle_unit(dir, f_diff_core, false, 100, false) or { assert false; return }
+	assert !mega_units_conflict(&u_kv_c, &u_kv_ren), 'same module with different alias must not conflict'
+	assert !mega_units_conflict(&u_kv_c, &u_diff_c), 'disambiguable same-alias-different-module must pack together'
+
+	// Compile & run kv.core + kv.core as kv_core + diffusion.core in ONE mega-bundle shard.
+	disambig_specs := plan_mega_bundles(dir, [f_a, f_b, f_diff_core], 'cpu', map[string]bool{}, map[string]TimingRecord{})
+	assert disambig_specs.len == 1 && disambig_specs[0].all_files.len == 3
+	bin_dis := os.join_path(dir, 'cache', 'mega_disambig_ok')
+	ok_d, _, cout_d := st.compile_mega_test(TestJob{
+		idx:          1
+		tfile:        disambig_specs[0].label
+		bin_path:     bin_dis
+		cc_tier:      'tcc'
+		bundle_files: disambig_specs[0].all_files
+		mega_shards:  disambig_specs[0].pkg_shards
+	}, 0)
+	assert ok_d, 'disambiguated alias mega compile failed:\n${cout_d}'
+	rc_d, out_d := run_proc_capture(bin_dis, []string{}, dir, os.environ())
+	assert rc_d == 0, 'disambiguated alias mega run failed (rc=${rc_d}):\n${out_d}'
+
+	coll_specs := plan_mega_bundles(dir, [f_a, f_b, f_c, f_d, f_e, f_diff_core], 'cpu', map[string]bool{}, map[string]TimingRecord{})
+	assert coll_specs.len == 2, 'expected 2 layers due to fn/const/struct collisions, got ${coll_specs.len}'
+	for sp in coll_specs {
+		assert !(f_a in sp.all_files && f_c in sp.all_files), 'colliding fn shared_helper must split'
+		assert !(f_d in sp.all_files && f_e in sp.all_files), 'colliding const/struct must split'
+	}
+}
+
+fn test_real_repo_integration_server_layer_budget() {
+	repo_root := os.real_path(os.join_path(os.dir(@FILE), '..', '..'))
+	int_dir := os.join_path(repo_root, 'src', 'integration')
+	assert os.is_dir(int_dir), 'expected src/integration at ${int_dir}'
+	entries := os.ls(int_dir) or {
+		assert false, 'failed to list ${int_dir}: ${err}'
+		return
+	}
+	mut int_files := []string{}
+	for name in entries {
+		if name.ends_with('_test.v') && !name.ends_with('_gpu_test.v')
+			&& !name.ends_with('_gpu_integration_test.v') && !is_transient_bundle_file(name) {
+			int_files << 'src/integration/${name}'
+		}
+	}
+	int_files.sort()
+	assert int_files.len >= 50, 'expected >=50 CPU tests in src/integration, got ${int_files.len}'
+	specs := plan_mega_bundles(repo_root, int_files, 'cpu', map[string]bool{}, map[string]TimingRecord{})
+	mut covered := map[string]bool{}
+	mut srv_layers := 0
+	for sp in specs {
+		if sp.label.starts_with('mega:cpu:src/integration:server:') {
+			srv_layers++
+		}
+		for f in sp.all_files {
+			covered[f] = true
+		}
+	}
+	assert covered.len == int_files.len, 'dropped files in plan_mega_bundles: covered=${covered.len} != total=${int_files.len}'
+	assert srv_layers >= 1 && srv_layers <= 4, 'expected <= 4 src/integration:server mega layers, got ${srv_layers}'
 }
 
 fn test_mega_entry_aliases_avoid_basename_collisions() {
@@ -556,4 +686,46 @@ fn test_mega_entry_aliases_avoid_basename_collisions() {
 	}
 	res := os.exec([v_bin, '-cc', 'tcc', '-path', '${os.join_path(dir, "src")}:@vlib:@vmodules', 'test', entry_file])
 	assert res.exit_code == 0, 'colliding-basename mega entry failed to compile/run:\n${res.output}'
+}
+
+fn test_mega_local_decls_directives_and_hard_shard_cap() {
+	// 1. Method param + inline closure param shadowing are captured in local_decls.
+	mut mdecls := map[string]bool{}
+	extract_line_local_decls('fn (r MyRecv) handle(core Other, mut cfg Cfg) {', mut mdecls)
+	assert 'r' in mdecls && 'core' in mdecls && 'cfg' in mdecls
+	mut cdecls := map[string]bool{}
+	extract_line_local_decls('cb := fn [ctx] (core Other) int { return core.x }', mut cdecls)
+	assert 'cb' in cdecls && 'core' in cdecls
+
+	// 2. #flag, #include, #insert, and #define lines are never rewritten by alias disambiguation.
+	raw_src := '#flag -Icore.dir\n#include "core.h"\n#insert "core.inc"\n#define core.macro 1\nx := core.val()\n'
+	rewritten := rewrite_import_alias_qualifiers(raw_src, {
+		'core': 'es_imp_diffusion_core'
+	})
+	assert rewritten.contains('#flag -Icore.dir\n')
+	assert rewritten.contains('#include "core.h"\n')
+	assert rewritten.contains('#insert "core.inc"\n')
+	assert rewritten.contains('#define core.macro 1\n')
+	assert rewritten.contains('x := es_imp_diffusion_core.val()\n')
+
+	// 3. LPT sub-sharding enforces max_units_per_shard=48 as a hard cap (1 heavy + 97 light = 98 units -> 3 shards <= 48).
+	mut units := []GpuBundleUnit{cap: 98}
+	units << GpuBundleUnit{
+		rel:    'src/integration/u000_test.v'
+		est_ms: 100000
+	}
+	for i := 1; i < 98; i++ {
+		units << GpuBundleUnit{
+			rel:    'src/integration/u${i:03}_test.v'
+			est_ms: 10
+		}
+	}
+	packed := pack_unit_shards(units, 1, true, 48)
+	assert packed.len == 3, 'expected 3 shards for 98 units at cap 48, got ${packed.len}'
+	mut total := 0
+	for sh in packed {
+		assert sh.len <= 48, 'shard len ${sh.len} exceeded hard cap 48'
+		total += sh.len
+	}
+	assert total == 98
 }

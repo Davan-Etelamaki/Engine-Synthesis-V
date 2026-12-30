@@ -5,8 +5,25 @@ import cuda
 import encoding.binary
 import loader.manifest
 import os
+import sync.stdatomic
 import sys
 import time
+
+struct WkShutdownState {
+mut:
+	requested i64
+}
+
+const g_wk_shutdown = &WkShutdownState{}
+
+fn on_wk_shutdown_signal(sig os.Signal) {
+	_ = sig
+	stdatomic.store_i64(&g_wk_shutdown.requested, 1)
+}
+
+fn wk_shutdown_requested() bool {
+	return stdatomic.load_i64(&g_wk_shutdown.requested) != 0
+}
 
 const wk_parallel_pread_chunk = u64(1024 * 1024)
 const wk_parallel_pread_max_workers = 4
@@ -536,6 +553,18 @@ pub fn run_weight_keeper_daemon(sock_path string, model_dir string, skip_embed_t
 	if !cuda.is_cuda_enabled() || !cuda.vmm_available() {
 		return error('weight-keeper requires CUDA VMM support')
 	}
+	// Install signal handlers before long model preload (never reset requested flag after install).
+	os.signal_opt(.int, on_wk_shutdown_signal) or {
+		eprintln('[weight-keeper] WARN: failed to register SIGINT handler: ${err}')
+	}
+	os.signal_opt(.term, on_wk_shutdown_signal) or {
+		eprintln('[weight-keeper] WARN: failed to register SIGTERM handler: ${err}')
+	}
+	if wk_shutdown_requested() {
+		println('[weight-keeper] shutdown requested before preload')
+		os.flush()
+		return
+	}
 	// Ensure CUDA runtime primary context is initialized before Driver VMM calls.
 	free_b, total_b := cuda.mem_info_bytes() or {
 		return error('weight_keeper: mem_info_bytes failed: ${err}')
@@ -552,7 +581,9 @@ pub fn run_weight_keeper_daemon(sock_path string, model_dir string, skip_embed_t
 	n_tensors := res.n_tensors
 	vmm_fd := res.vmm_fd
 	defer {
-		sys.close(vmm_fd)
+		if sys.close(vmm_fd) != 0 {
+			eprintln('[weight-keeper] WARN: close failed on vmm_fd (errno=${sys.last_errno()})')
+		}
 		rc_unmap := cuda.vmm_unmap_chunk(va, alloc_sz)
 		if rc_unmap != 0 {
 			eprintln('[weight-keeper] vmm_unmap_chunk failed during cleanup: rc=${rc_unmap}')
@@ -565,6 +596,11 @@ pub fn run_weight_keeper_daemon(sock_path string, model_dir string, skip_embed_t
 		if rc_free != 0 {
 			eprintln('[weight-keeper] vmm_free_va failed during cleanup: rc=${rc_free}')
 		}
+	}
+	if wk_shutdown_requested() {
+		println('[weight-keeper] shutdown requested during preload; cleaning up cleanly')
+		os.flush()
+		return
 	}
 
 	lfd := sys.unix_listen(sock_path)
@@ -597,7 +633,29 @@ pub fn run_weight_keeper_daemon(sock_path string, model_dir string, skip_embed_t
 	println('[weight-keeper] ready sock=${sock_path} fp=${fp[..12]} tensors=${n_tensors} bytes=${gib:.2f} GiB boot_ms=${elapsed_ms:.0f}')
 	os.flush()
 
-	for {
+	mut poll_err := ''
+	for !wk_shutdown_requested() {
+		prc, revents := sys.poll_single(lfd, sys.pollin, 250)
+		if prc < 0 {
+			err_no := sys.last_errno()
+			if err_no == sys.eintr {
+				continue
+			}
+			poll_err = 'weight-keeper poll failed on listen fd=${lfd} (errno=${err_no})'
+			eprintln('[weight-keeper] ${poll_err}')
+			break
+		}
+		if prc == 0 {
+			continue
+		}
+		if (revents & (sys.pollerr | sys.pollnval | sys.pollhup)) != 0 {
+			poll_err = 'weight-keeper listen socket closed or errored (revents=${revents})'
+			eprintln('[weight-keeper] ${poll_err}')
+			break
+		}
+		if (revents & sys.pollin) == 0 {
+			continue
+		}
 		cfd := sys.unix_accept(lfd)
 		if cfd < 0 {
 			continue
@@ -630,6 +688,13 @@ pub fn run_weight_keeper_daemon(sock_path string, model_dir string, skip_embed_t
 				eprintln('[weight-keeper] failed to send mismatch marker: ${err}')
 			}
 		}
-		sys.close(cfd)
+		if sys.close(cfd) != 0 {
+			eprintln('[weight-keeper] WARN: close failed on client fd=${cfd} (errno=${sys.last_errno()})')
+		}
 	}
+	if poll_err.len > 0 {
+		return error(poll_err)
+	}
+	println('[weight-keeper] shutting down cleanly')
+	os.flush()
 }

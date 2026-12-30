@@ -307,6 +307,10 @@ pub fn (mut p BoundedSegFdPool) insert(seg_id int, fd int, dev u64, ino u64, in_
 	return evicted
 }
 
+pub fn (mut p BoundedSegFdPool) remove_without_close(seg_id int) {
+	p.entries.delete(seg_id)
+}
+
 pub fn (mut p BoundedSegFdPool) clear_unlocked() {
 	p.entries = map[int]FdPoolEntry{}
 }

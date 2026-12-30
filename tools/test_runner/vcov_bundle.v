@@ -195,14 +195,13 @@ struct VcoverReportJson {
 }
 
 struct VcovJob {
-	idx               int
-	label             string
-	cache_path        string
-	legacy_cache_path string
-	bundle_pkg        string
-	bundle_mod        string
-	bundle_files      []string
-	target_file       string
+	idx          int
+	label        string
+	cache_path   string
+	bundle_pkg   string
+	bundle_mod   string
+	bundle_files []string
+	target_file  string
 }
 
 struct VcovResult {
@@ -454,7 +453,7 @@ fn (mut st VcovState) run_vcov_job(job VcovJob, worker_id int) (bool, bool, i64,
 	os.mkdir_all(vtmp) or {
 		return false, false, 0, 0, []string{}, []string{}, []string{}, 'mkdir_all failed: ${err}'
 	}
-	tmp_bin := os.join_path(run_dir, 'vcov_test_bin')
+	tmp_bin := os.join_path(run_dir, 'vcov_test_bin_${job.idx}')
 	mut temp_bundle_abs := ''
 	mut target_v_file := job.target_file
 	defer {
@@ -482,38 +481,25 @@ fn (mut st VcovState) run_vcov_job(job VcovJob, worker_id int) (bool, bool, i64,
 		target_v_file = bundle_rel
 	}
 
-	env := build_gpu_env(st.base_env, '', vtmp, st.vcache)
+	vtmp_env := shared_vtmp_dir(st.vcache, 'vcov', vtmp)
+	env := build_gpu_env(st.base_env, '', vtmp_env, st.vcache)
 	csw := time.new_stopwatch()
 	mut comp_rc := 1
 	mut comp_out := ''
-	for attempt := 0; attempt < 2; attempt++ {
-		if st.is_failed() {
-			return false, false, csw.elapsed().milliseconds(), 0, []string{}, []string{}, []string{}, 'aborted'
-		}
-		mut args := []string{}
-		if attempt == 0 {
-			args << ['-no-retry-compilation', '-cc', 'tcc']
-		} else {
-			mut cflags := '-O0 -pipe'
-			if _ := os.find_abs_path_of_executable('ld.lld') {
-				cflags = '-O0 -pipe -fuse-ld=lld'
-			}
-			args << ['-no-retry-compilation', '-cc', resolve_preferred_cc(), '-cflags', cflags]
-		}
-		args << ['-no-skip-unused', '-coverage', cov_dir, '-enable-globals', '-path',
-			'src:tools:@vlib:@vmodules', '-o', tmp_bin, target_v_file]
-		comp_rc, comp_out = run_proc_capture_abortable(st.cfg.v_bin, args, st.cfg.repo, env, fn [mut st] () bool {
-			return st.is_failed()
-		})
-		if comp_rc == 0 && os.is_file(tmp_bin) {
-			break
-		}
-		if attempt == 0 {
-			if !comp_out.contains('tcc') && !comp_out.contains('.c:') && !comp_out.contains('C error') {
-				break
-			}
-		}
+	// Use a cacheable system ELF compiler (/usr/bin/clang-23 -> clang -> gcc) directly
+	// with persistent shared vtmp so V 0.5.3 reuses v3_thirdparty_objs and skips doomed
+	// tcc attempts on kernels/cpu/*.c (__builtin_prefetch).
+	vcov_cc := resolve_cacheable_ccov_cc()
+	mut cflags := '-O0 -pipe'
+	if _ := os.find_abs_path_of_executable('ld.lld') {
+		cflags = '-O0 -pipe -fuse-ld=lld'
 	}
+	mut args := ['-no-retry-compilation', '-cc', vcov_cc, '-cflags', cflags, '-no-skip-unused',
+		'-coverage', cov_dir, '-enable-globals', '-path', 'src:tools:@vlib:@vmodules', '-o',
+		tmp_bin, target_v_file]
+	comp_rc, comp_out = run_proc_capture_abortable(st.cfg.v_bin, args, st.cfg.repo, env, fn [mut st] () bool {
+		return st.is_failed()
+	})
 	comp_ms := csw.elapsed().milliseconds()
 	if comp_rc != 0 || !os.is_file(tmp_bin) {
 		return false, false, comp_ms, 0, []string{}, []string{}, []string{}, comp_out
@@ -701,7 +687,7 @@ fn compute_pkg_closure(start_pkg string, member_files []string, file_imports map
 	return queue
 }
 
-fn run_vcov_mode(cfg RunnerConfig, test_files []string, file_hash map[string]string, file_imports map[string][]string, file_excl_gpu map[string]bool, pkg_imports map[string][]string, pkg_hash map[string]string, pkg_non_test_files map[string][]string, mod_to_pkg map[string]string, dep_graph DepGraph, web_admin_hash string, compiler_ver string, base_env map[string]string, timings map[string]TimingRecord, hash_ms i64, wall_sw time.StopWatch) ! {
+fn run_vcov_mode(cfg RunnerConfig, test_files []string, file_hash map[string]string, file_imports map[string][]string, file_excl_gpu map[string]bool, pkg_non_test_files map[string][]string, dep_graph DepGraph, v_dep_graph VDepGraph, web_admin_hash string, compiler_ver string, base_env map[string]string, timings map[string]TimingRecord, hash_ms i64, wall_sw time.StopWatch) ! {
 	vcov_cache_dir := os.join_path(cfg.repo, '.v3cache', 'vcov_bundles')
 	os.mkdir_all(vcov_cache_dir) or {
 		return error('mkdir_all(${vcov_cache_dir}) failed: ${err}')
@@ -732,51 +718,34 @@ fn run_vcov_mode(cfg RunnerConfig, test_files []string, file_hash map[string]str
 		return 0
 	})
 
+	vcov_cc_sig := resolve_cacheable_cc_tier_sig('-O0')
 	mut jobs_list := []VcovJob{cap: specs.len}
 	for idx, spec in specs {
 		is_bundle := spec.files.len > 1
-		queue := compute_pkg_closure(spec.pkg, spec.files, file_imports, pkg_imports, mod_to_pkg)
-		c_dep_hash := dep_graph.closure_c_dep_hash('vcov', spec.files, queue, pkg_non_test_files)
+		v_closure := v_dep_graph.compute_v_file_closure([spec.pkg], spec.files, file_imports)
+		c_dep_hash := dep_graph.closure_c_dep_hash('vcov', spec.files, v_closure.reached_pkgs,
+			pkg_non_test_files)
 		mut key_sb := strings.new_builder(1024)
-		key_sb.write_string(if is_bundle { 'es_vcov_bundle_v3\n' } else { 'es_vcov_unit_v3\n' })
-		key_sb.write_string(cfg.v_bin)
-		key_sb.write_u8(`:`)
-		key_sb.write_string(compiler_ver)
-		key_sb.write_u8(`\n`)
-		key_sb.write_string('cdep:')
-		key_sb.write_string(c_dep_hash)
-		key_sb.write_u8(`\n`)
-		if web_admin_hash.len > 0 && 'src/server' in queue {
-			key_sb.write_string('web:')
-			key_sb.write_string(web_admin_hash)
-			key_sb.write_u8(`\n`)
+		key_sb.write_string(if is_bundle { 'es_vcov_bundle_v4\n' } else { 'es_vcov_unit_v4\n' })
+		key_sb.write_string('${cfg.v_bin}:${compiler_ver}\nccsig:${vcov_cc_sig}\ncdep:${c_dep_hash}\nvdep:${v_closure.v_dep_hash}\n')
+		if web_admin_hash.len > 0 && ('src/server' in v_closure.reached_pkgs
+			|| 'src/server/admin' in v_closure.reached_pkgs) {
+			key_sb.write_string('web:${web_admin_hash}\n')
 		}
 		for mf in spec.files {
-			key_sb.write_string(mf)
-			key_sb.write_u8(`:`)
-			key_sb.write_string(file_hash[mf])
-			key_sb.write_u8(`\n`)
-		}
-		for p in queue {
-			if ph := pkg_hash[p] {
-				key_sb.write_string(p)
-				key_sb.write_u8(`:`)
-				key_sb.write_string(ph)
-				key_sb.write_u8(`\n`)
-			}
+			key_sb.write_string('${mf}:${file_hash[mf]}\n')
 		}
 		bkey := sha256.sum(key_sb.str().bytes()).hex()
 		slug := spec.label.replace('/', '__').replace(':', '_').replace('(', '_').replace(')', '')
 		cache_path := os.join_path(vcov_cache_dir, '${slug}.${bkey[..32]}.tsv')
 		jobs_list << VcovJob{
-			idx:               idx
-			label:             spec.label
-			cache_path:        cache_path
-			legacy_cache_path: ''
-			bundle_pkg:        spec.pkg
-			bundle_mod:        spec.mod_name
-			bundle_files:      if is_bundle { spec.files } else { []string{} }
-			target_file:       spec.files[0]
+			idx:          idx
+			label:        spec.label
+			cache_path:   cache_path
+			bundle_pkg:   spec.pkg
+			bundle_mod:   spec.mod_name
+			bundle_files: if is_bundle { spec.files } else { []string{} }
+			target_file:  spec.files[0]
 		}
 	}
 
@@ -831,6 +800,7 @@ fn run_vcov_mode(cfg RunnerConfig, test_files []string, file_hash map[string]str
 		threads << spawn st.run_worker(wid)
 	}
 	threads.wait()
+	release_lane_slots(base_jobs, fv_work_tmp, fv_lane_pid)
 
 	if st.is_failed() {
 		st.q_mu.lock()

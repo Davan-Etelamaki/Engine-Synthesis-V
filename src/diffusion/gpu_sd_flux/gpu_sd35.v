@@ -427,27 +427,14 @@ fn sd35_patchify_conv_gpu(mut w gpu_weights.GpuModelWeights, mut scope gpu_weigh
 
 // sd35_unpatchify_gpu scatters [h_p*w_p, out_ch*p*p] patch tokens back into NCHW [out_ch, h_p*p, w_p*p] on GPU.
 fn sd35_unpatchify_gpu(d_tokens voidptr, out_ch int, h_p int, w_p int, patch_size int, d_out_latent voidptr, stream cuda.Stream) ! {
+	if d_tokens == unsafe { nil } || d_out_latent == unsafe { nil } || out_ch <= 0 || h_p <= 0
+		|| w_p <= 0 || patch_size <= 0 {
+		return error('sd35_unpatchify_gpu: invalid args out_ch=${out_ch} grid=${h_p}x${w_p} p=${patch_size}')
+	}
 	height := h_p * patch_size
 	width := w_p * patch_size
-	hw := height * width
-	token_dim := out_ch * patch_size * patch_size
-	spitch := u64(token_dim) * 2
-	dpitch := u64(patch_size) * 2
-	row_w := u64(patch_size) * 2
-	for py in 0 .. h_p {
-		tok_row_base := py * w_p * token_dim
-		for c in 0 .. out_ch {
-			c_off := c * hw
-			for dy in 0 .. patch_size {
-				src_off := tok_row_base + (c * patch_size + dy) * patch_size
-				dst_off := c_off + (py * patch_size + dy) * width
-				src := d2_slice_bf16(d_tokens, src_off)
-				dst := d2_slice_bf16(d_out_latent, dst_off)
-				d2_check_rc(cuda.memcpy_2d_async(dst, dpitch, src, spitch, row_w, u64(w_p),
-					cuda.cuda_memcpy_device_to_device, stream), 'sd35_unpatchify')!
-			}
-		}
-	}
+	d2_check_rc(cuda.diff_unpatchify_bf16(d_tokens, d_out_latent, 1, i32(out_ch), i32(height),
+		i32(width), i32(patch_size), stream), 'sd35_unpatchify')!
 }
 
 // map_sd35_key_to_canonical translates diffusers/SGM SD3.5 checkpoint tensor keys

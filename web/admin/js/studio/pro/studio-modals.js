@@ -278,6 +278,8 @@ export function wireStudioModals(sc) {
     }
     let imgProgressTimer = null;
     let imgProgressInFlight = false;
+    let imgProgressAbort = null;
+    let imgProgressGen = 0;
     const setImgProgress = (txt, pct, indeterminate) => {
         const el = document.getElementById('img_progress_txt');
         const pctEl = document.getElementById('img_progress_pct');
@@ -303,8 +305,11 @@ export function wireStudioModals(sc) {
         if (document.hidden || !esvIsSurfaceVisible(document.getElementById('tab-image')))
             return;
         imgProgressInFlight = true;
+        const myGen = ++imgProgressGen;
+        const progAc = typeof AbortController === 'function' ? new AbortController() : null;
+        imgProgressAbort = progAc;
         try {
-            const pr = await reqJson('/sdapi/v1/progress', 'GET');
+            const pr = await reqJson('/sdapi/v1/progress', 'GET', undefined, progAc ? progAc.signal : undefined);
             if (!pr)
                 return;
             if (pr.interrupted) {
@@ -336,11 +341,16 @@ export function wireStudioModals(sc) {
                 setImgProgress(state.imgStudioGenerating ? 'starting...' : 'idle', 0, state.imgStudioGenerating);
             }
         }
-        catch (_) {
+        catch (e) {
+            if (e && e.name === 'AbortError')
+                return;
             setImgProgress(state.imgStudioGenerating ? 'working...' : 'idle', state.imgStudioGenerating ? 0 : 0, state.imgStudioGenerating);
         }
         finally {
-            imgProgressInFlight = false;
+            if (imgProgressGen === myGen && imgProgressAbort === progAc) {
+                imgProgressAbort = null;
+                imgProgressInFlight = false;
+            }
         }
     };
     const startImgProgress = () => {
@@ -356,10 +366,16 @@ export function wireStudioModals(sc) {
         imgProgressTimer = setInterval(pollImgProgress, 500);
     };
     const stopImgProgress = (finalTxt, finalPct) => {
+        ++imgProgressGen;
         if (imgProgressTimer) {
             clearInterval(imgProgressTimer);
             imgProgressTimer = null;
         }
+        if (imgProgressAbort) {
+            try { imgProgressAbort.abort(); } catch (_e) { }
+            imgProgressAbort = null;
+        }
+        imgProgressInFlight = false;
         if (state.imgStudioElapsedTimer) {
             clearInterval(state.imgStudioElapsedTimer);
             state.imgStudioElapsedTimer = null;

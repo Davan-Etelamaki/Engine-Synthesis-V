@@ -38,8 +38,10 @@ pub mut:
 	slots          []DraftWindowRingSlot
 	resident_slots int
 	last_used      []u64
+	slot_gen       []u64
 	lru_tick       u64
 	evictions      u64
+	evicted_slots  []int
 }
 
 // new_gdn_draft_window_pool allocates only slot metadata; each [R, H] ring is backed on
@@ -90,7 +92,19 @@ pub fn new_gdn_draft_window_pool(num_gdn_slots int, draft_window int, block_size
 		slots:              slots
 		resident_slots:     0
 		last_used:          []u64{len: num_gdn_slots, init: u64(0)}
+		slot_gen:           []u64{len: num_gdn_slots, init: u64(0)}
+		evicted_slots:      []int{}
 	}
+}
+
+// drain_evicted_slots returns and clears all victim slot ids evicted since the last drain.
+pub fn (mut p GdnDraftWindowPool) drain_evicted_slots() []int {
+	if p.evicted_slots.len == 0 {
+		return []int{}
+	}
+	out := p.evicted_slots.clone()
+	p.evicted_slots.clear()
+	return out
 }
 
 fn (mut p GdnDraftWindowPool) touch_slot_locked(slot_id int) {
@@ -146,7 +160,11 @@ fn (mut p GdnDraftWindowPool) ensure_slot_allocated(slot_id int) ! {
 		if p.resident_slots > 0 {
 			p.resident_slots--
 		}
+		if victim < p.slot_gen.len {
+			p.slot_gen[victim]++
+		}
 		p.evictions++
+		p.evicted_slots << victim
 	}
 	p.slots[slot_id] = DraftWindowRingSlot{
 		ring_rows:    p.ring_rows
@@ -155,6 +173,9 @@ fn (mut p GdnDraftWindowPool) ensure_slot_allocated(slot_id int) ! {
 		data:         []f32{len: expected_data, init: f32(0.0)}
 		written_pos:  []i64{len: p.ring_rows, init: i64(-1)}
 		max_pos:      -1
+	}
+	if slot_id < p.slot_gen.len {
+		p.slot_gen[slot_id]++
 	}
 	p.resident_slots++
 	p.touch_slot_locked(slot_id)

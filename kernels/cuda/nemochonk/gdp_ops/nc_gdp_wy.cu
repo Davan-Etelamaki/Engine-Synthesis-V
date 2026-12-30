@@ -134,11 +134,13 @@ void* nc_gdp_ensure_wy_scratch_ex(
         return nullptr;
     }
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    const bool capturing =
-        (cudaStreamIsCapturing(cu_stream, &cap_status) == cudaSuccess &&
-         cap_status != cudaStreamCaptureStatusNone);
+    cudaError_t cap_err = cudaStreamIsCapturing(cu_stream, &cap_status);
+    if (cap_err != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+    const bool capturing = (cap_err != cudaSuccess || cap_status != cudaStreamCaptureStatusNone);
     NcGdpWyScratch& s = nc_gdp_wy_scratch(dev_id, pool_id);
-    std::lock_guard<std::mutex> lock(s.mu);
+    std::unique_lock<std::mutex> lock(s.mu);
     if (s.cap < need_bytes || s.ptr == nullptr) {
         if (capturing) {
             return nullptr;
@@ -150,8 +152,15 @@ void* nc_gdp_ensure_wy_scratch_ex(
         }
         if (zero_init) {
             if (cudaMemsetAsync(p, 0, need_bytes, cu_stream) != cudaSuccess) {
+                lock.unlock();
                 (void)cudaGetLastError();
-                (void)cudaFree(p);
+                cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+                if (cudaStreamIsCapturing(cu_stream, &cap_st) == cudaSuccess &&
+                    cap_st == cudaStreamCaptureStatusNone &&
+                    cudaStreamSynchronize(cu_stream) == cudaSuccess) {
+                    (void)cudaFree(p);
+                }
+                (void)cudaGetLastError();
                 return nullptr;
             }
         }

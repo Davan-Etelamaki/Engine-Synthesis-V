@@ -5,10 +5,15 @@ module core
 
 import config
 import draft.store
+import draft.template
 import kv.core as kv_core
+import kv.gdn
 import os
+import scheduler.infra
 import storage
+import sync
 import sys
+import time
 
 fn test_preempted_jobs_strictly_bounded_and_stripped_across_500_preemptions() {
 	mut pt := kv_core.new_page_table(64, 16, false, false)
@@ -61,13 +66,11 @@ fn test_prefix_ring_records_strictly_bounded_across_500_evictions() {
 
 	for i in 1 .. 521 {
 		_ = sched.gdn_milestones.alloc_slot(i, 16, []i64{}, 0) or {
+			sched.drain_evicted_milestone_ckpts()
 			assert false, 'alloc_slot failed at ckpt ${i}'
 			return
 		}
-		if sched.gdn_milestones.last_evicted_ckpt >= 0
-			&& !sched.gdn_milestones.contains(sched.gdn_milestones.last_evicted_ckpt) {
-			sched.clear_gdn_checkpoint_and_ring(sched.gdn_milestones.last_evicted_ckpt)
-		}
+		sched.drain_evicted_milestone_ckpts()
 		sched.prefix_ring_records[i] = PrefixRingRecord{
 			slot_id:     i % max_slabs
 			page_ids:    [0]
@@ -268,9 +271,15 @@ fn test_dynamic_slots_bidirectional_scale_up_and_down_idle_and_pressure() {
 	assert m.active_slot_capacity == dec_eval_down.new_capacity
 	assert m.dynamic_slot_scale_ups == 3
 	assert m.dynamic_slot_scale_downs >= 4
+	assert sched.spec_ctrl.session_patterns.ingest_turn('prom_sess', [u32(10), 20, 30, 40], 1000)
+	draft := sched.spec_ctrl.session_patterns.query('prom_sess', [u32(10), 20], 2, 0.5, 1001, []u32{})
+	assert draft == [u32(30), 40]
 	prom := sched.export_prometheus()
 	assert prom.contains('es_active_slot_capacity ${dec_eval_down.new_capacity}\n')
 	assert prom.contains('es_dynamic_slot_scale_ups_total 3\n')
+	assert prom.contains('es_session_pattern_ingest_tokens_total 4\n')
+	assert prom.contains('es_session_pattern_queries_total 1\n')
+	assert prom.contains('es_session_pattern_hits_total 1\n')
 	assert probe.history.len >= 7
 }
 
@@ -674,6 +683,20 @@ fn test_a5_finished_then_cancel_does_not_double_release_reused_slot() {
 	assert sched.jobs[0].gdn_slot == slot_b
 	assert sched.expert_heat_sampling_mode() == 'unavailable'
 	assert sched.vision_cache_len() == 0
+	h_st0, v_st0 := sched.telemetry_probe_status()
+	assert h_st0 == .unwired && v_st0 == .unwired
+	sched.on_expert_heat_mode = fn () string {
+		return 'sampled'
+	}
+	sched.on_vision_cache_len = fn () int {
+		return 7
+	}
+	h_st1, v_st1 := sched.telemetry_probe_status()
+	assert h_st1 == .active && v_st1 == .active
+	assert sched.expert_heat_sampling_mode() == 'sampled'
+	assert sched.vision_cache_len() == 7
+	sched.on_expert_heat_mode = none
+	sched.on_vision_cache_len = none
 	_ = sched.gpu_sm_count()
 	_, _ = sched.gpu_mem_info_bytes()
 	_ = sched.kv_tier_telemetry_snapshot()
@@ -743,4 +766,589 @@ fn test_mtp_desync_skips_isolated_from_batch_mtp_skipped_steps() {
 	assert !should_enqueue_radix_persist(42, true)
 	assert should_enqueue_radix_persist(42, false)
 	pt.disk_tier = unsafe { nil }
+}
+
+fn test_session_pattern_store_remove_and_clear() {
+	mut store_pat := template.new_session_pattern_store(60_000, 16, 8, 256)
+	assert store_pat.ingest_turn('s1', [u32(1), 2, 3, 4], 1000)
+	assert store_pat.ingest_turn('s2', [u32(5), 6, 7, 8], 1000)
+	assert store_pat.ingest_turn('s3', [u32(9), 10, 11, 12], 1000)
+	assert store_pat.sessions.len == 3
+	store_pat.remove('')
+	assert store_pat.sessions.len == 3
+	store_pat.remove('s1')
+	assert 's1' !in store_pat.sessions
+	assert store_pat.sessions.len == 2
+	cleared := store_pat.clear()
+	assert cleared == 2
+	assert store_pat.sessions.len == 0
+	assert store_pat.clear() == 0
+}
+
+fn test_preempt_job_strips_replay_state_and_preserves_victim_on_alloc_denial() {
+	mut pt := kv_core.new_page_table(32, 16, false, false)
+	mut st := store.new_mmap_store('', 256)
+	mut cfg_store := config.new_config_store(config.RuntimeConfig{
+		max_batch_size: 4
+		max_seq_len:    512
+		page_size:      16
+	})
+	mut sched := new_scheduler(cfg_store, unsafe { &st }, &pt)
+	sched.set_milestone_hooks(
+		fn (slot int, gdn_dst voidptr, ple_dst voidptr) !([]i64, int) {
+			return [i64(slot)], 1
+		},
+		fn (slot int, gdn_src voidptr, ple_src voidptr, hist []i64, photon_len int) ! {},
+		1,
+		16,
+		16,
+	)
+	prompt := []u32{len: 32, init: u32(index + 1)}
+	jid_a := sched.submit_request(SubmitReq{
+		prompt_tokens:  prompt
+		max_new_tokens: 8
+	}) or { panic(err) }
+	jid_b := sched.submit_request(SubmitReq{
+		prompt_tokens:  prompt
+		max_new_tokens: 8
+	}) or { panic(err) }
+
+	// Occupy the single milestone slab with a pinned checkpoint so alloc_slot denies jid_a.
+	_ = sched.gdn_milestones.alloc_slot(99, 16, []i64{}, 0) or { panic('alloc_slot 99 failed') }
+	sched.gdn_milestones.pin_slot(99)
+	idx_a := sched.find_job_idx(jid_a)
+	assert idx_a >= 0
+	sched.jobs[idx_a].gdn_state.staged_active = true
+	sched.jobs[idx_a].gdn_state.stage_tok_count = 3
+	if _ := sched.preempt_job(jid_a) {
+		assert false, 'expected preempt_job to fail when milestone slab is pinned'
+	}
+	assert sched.jobs[idx_a].gdn_state.staged_active, 'alloc_slot denial must preserve victim staged_active'
+	assert sched.jobs[idx_a].gdn_state.stage_tok_count == 3
+	assert jid_a !in sched.jobs[idx_a].gdn_state.checkpoints, 'alloc_slot denial must not stash checkpoint on live victim'
+
+	// Unpin so preemption succeeds and strips sam, suffix_idx, and tpl_extrap.
+	sched.gdn_milestones.unpin_slot(99)
+	idx_b := sched.find_job_idx(jid_b)
+	assert idx_b >= 0
+	sched.jobs[idx_b].sam.ingest(prompt)
+	sched.jobs[idx_b].suffix_idx.update(prompt)
+	sched.jobs[idx_b].tpl_extrap = template.TemplateExtrapolator{
+		streak: 5
+	}
+	sched.preempt_job(jid_b) or { panic(err) }
+	assert sched.preempted_jobs.len > 0
+	archived := sched.preempted_jobs[sched.preempted_jobs.len - 1]
+	assert archived.id == jid_b
+	assert archived.sam.tokens.len == 0 && archived.sam.states.len == 0
+	assert archived.suffix_idx.short_table.len == 0 && archived.suffix_idx.long_table.len == 0
+	assert archived.tpl_extrap.streak == 0
+	assert gdn.GdnSlotState{}.checkpoints.len == 0
+}
+
+fn test_mid_step_ensure_free_pages_preemption_retires_owner_loop_channel() {
+	mut pt := kv_core.new_page_table(4, 4, false, false)
+	mut st := store.new_mmap_store('', 256)
+	mut cfg_store := config.new_config_store(config.RuntimeConfig{
+		max_batch_size:   4
+		max_seq_len:      64
+		page_size:        4
+		braid_kv_enabled: true
+	})
+	mut sched := new_scheduler(cfg_store, unsafe { &st }, &pt)
+	mut ol := new_owner_loop(&sched, .serial)
+	jid1 := sched.submit_request(SubmitReq{
+		prompt_tokens:  [u32(1), 2, 3, 4]
+		max_new_tokens: 4
+	}) or { panic(err) }
+	jid2 := sched.submit_request(SubmitReq{
+		prompt_tokens:  [u32(5), 6, 7, 8]
+		max_new_tokens: 4
+	}) or { panic(err) }
+	// Fill remaining pages so ensure_free_pages_protecting must preempt jid2 (protecting jid1).
+	p_idx := sched.find_job_idx(jid1)
+	assert p_idx >= 0
+	sched.jobs[p_idx].page_ids = pt.append_tokens_kv(jid1, [u32(1), 2, 3, 4, 5, 6, 7, 8]) or {
+		panic(err)
+	}
+	v_idx := sched.find_job_idx(jid2)
+	assert v_idx >= 0
+	sched.jobs[v_idx].page_ids = pt.append_tokens_kv(jid2, [u32(10), 11, 12, 13, 14, 15, 16, 17]) or {
+		panic(err)
+	}
+	assert pt.free_list.len == 0
+	ch2 := chan StepOutput{cap: 4}
+	ol.outs[jid2] = ch2
+	pre_p := sched.preemptions
+	assert sched.ensure_free_pages_protecting(2, [jid1])
+	assert sched.preemptions > pre_p
+	ol.retire_mid_step_preemptions(pre_p, 7)
+	assert jid2 !in ol.outs
+	assert jid2 in ol.retired_jobs
+	mut fr := StepOutput{}
+	select {
+		got := <-ch2 {
+			fr = got
+		}
+		10000000 {
+			assert false, 'expected preempted frame on victim out-channel'
+		}
+	}
+	assert fr.job_id == jid2
+	assert fr.finished
+	assert fr.finish_reason == 'preempted'
+	assert fr.step_index == 7
+}
+
+fn test_restore_prefix_pages_failure_invalidates_poisoned_radix_node() {
+	mut pt := kv_core.new_page_table(16, 16, false, false)
+	mut st := store.new_mmap_store('', 512)
+	mut cfg_store := config.new_config_store(config.RuntimeConfig{
+		max_batch_size:        4
+		page_size:             16
+		chunk_size:            64
+		draft_tokens:          0
+		mtp_draft_tokens:      0
+		uniprefill_keep_ratio: 1.0
+	})
+	mut sched := new_scheduler(cfg_store, unsafe { &st }, &pt)
+	sched.set_dry_run_accept_cap(0)
+	mut calls := 0
+	calls_ptr := &calls
+	sched.set_milestone_hooks(
+		fn (slot int, gdn_dst voidptr, ple_dst voidptr) !([]i64, int) {
+			return [i64(slot)], 1
+		},
+		fn (slot int, gdn_src voidptr, ple_src voidptr, hist []i64, photon_len int) ! {},
+		4,
+		32,
+		16,
+	)
+	sched.set_prefix_page_hooks(
+		fn (slot int, page_ids []int, page_size int) ! {},
+		fn [calls_ptr] (slot int, page_ids []int, page_size int) ! {
+			unsafe {
+				(*calls_ptr)++
+			}
+			return error('poisoned prefix page')
+		},
+	)
+	prompt := []u32{len: 34, init: u32(index + 700)}
+	_ = sched.submit_request(SubmitReq{
+		prompt_tokens:  prompt
+		max_new_tokens: 2
+	}) or { panic(err) }
+	for _ in 0 .. 20 {
+		_ = sched.step_batch() or { panic(err) }
+		if sched.jobs.len == 0 {
+			break
+		}
+	}
+	assert sched.radix_tree.match_prefix_full(prompt[..32], 16).gdn_checkpoint_id >= 0
+	jid1 := sched.submit_request(SubmitReq{
+		prompt_tokens:  prompt
+		max_new_tokens: 2
+	}) or { panic(err) }
+	assert calls == 1
+	assert sched.radix_tree.match_prefix_full(prompt[..32], 16).gdn_checkpoint_id == -1
+	jid2 := sched.submit_request(SubmitReq{
+		prompt_tokens:  prompt
+		max_new_tokens: 2
+	}) or { panic(err) }
+	assert calls == 1, 'poisoned radix node must not be re-matched on subsequent submit'
+	assert sched.cancel_request(jid1)
+	assert sched.cancel_request(jid2)
+	sched.reset_radix_cache()
+
+	// Transient OOM/slot error and pin_count > 1 must NOT evict milestone or clear radix node.
+	for case_idx in [0, 1] {
+		mut pt2 := kv_core.new_page_table(16, 16, false, false)
+		mut st2 := store.new_mmap_store('', 512)
+		mut cs2 := config.new_config_store(config.RuntimeConfig{
+			max_batch_size:        4
+			page_size:             16
+			chunk_size:            64
+			draft_tokens:          0
+			mtp_draft_tokens:      0
+			uniprefill_keep_ratio: 1.0
+		})
+		mut sc2 := new_scheduler(cs2, unsafe { &st2 }, &pt2)
+		sc2.set_dry_run_accept_cap(0)
+		sc2.set_milestone_hooks(
+			fn (slot int, gdn_dst voidptr, ple_dst voidptr) !([]i64, int) {
+				return [i64(slot)], 1
+			},
+			fn (slot int, gdn_src voidptr, ple_src voidptr, hist []i64, photon_len int) ! {},
+			4,
+			32,
+			16,
+		)
+		err_msg := if case_idx == 0 { 'transient slot busy oom' } else { 'poisoned prefix page' }
+		sc2.set_prefix_page_hooks(
+			fn (slot int, page_ids []int, page_size int) ! {},
+			fn [err_msg] (slot int, page_ids []int, page_size int) ! {
+				return error(err_msg)
+			},
+		)
+		_ = sc2.submit_request(SubmitReq{
+			prompt_tokens:  prompt
+			max_new_tokens: 2
+		}) or { panic(err) }
+		for _ in 0 .. 20 {
+			_ = sc2.step_batch() or { panic(err) }
+			if sc2.jobs.len == 0 {
+				break
+			}
+		}
+		cid := sc2.radix_tree.match_prefix_full(prompt[..32], 16).gdn_checkpoint_id
+		assert cid >= 0
+		if case_idx == 1 {
+			// Second pin simulates another concurrent holder.
+			sc2.gdn_milestones.pin_slot(cid)
+		}
+		jid_t := sc2.submit_request(SubmitReq{
+			prompt_tokens:  prompt
+			max_new_tokens: 2
+		}) or { panic(err) }
+		assert sc2.radix_tree.match_prefix_full(prompt[..32], 16).gdn_checkpoint_id == cid, 'case ${case_idx} must preserve radix checkpoint'
+		assert sc2.gdn_milestones.contains(cid), 'case ${case_idx} must preserve milestone slab'
+		if case_idx == 1 {
+			sc2.gdn_milestones.unpin_slot(cid)
+		}
+		assert sc2.cancel_request(jid_t)
+		sc2.reset_radix_cache()
+	}
+}
+
+fn test_draft_window_evict_idle_and_scratch_pool_bounds() {
+	pool := infra.new_gdn_draft_window_pool(4, 4, 4, 4, 8) or { panic(err) }
+	mut rt := &infra.DraftWindowRuntime{
+		mu:               sync.new_mutex()
+		pool:             pool
+		enabled:          true
+		snapshots:        map[int]infra.DraftWindowSnapshot{}
+		snapshot_gen:     map[int]u64{}
+		prefix_snapshots: map[string]infra.DraftWindowSnapshot{}
+		windows:          map[int][]f32{}
+	}
+	row := []f32{len: 8, init: f32(index + 1)}
+	rt.pool.write_tap(0, 0, row) or { panic(err) }
+	rt.pool.write_tap(1, 0, row) or { panic(err) }
+	assert rt.pool.resident_slots == 2
+	rt.windows[0] = row.clone()
+	rt.windows[1] = row.clone()
+	rt.snapshots[0] = infra.DraftWindowSnapshot{ prefix_len: 1 }
+	evicted := rt.evict_idle_for_pressure()
+	assert evicted >= 4
+	assert rt.pool.resident_slots == 0
+	for sid in 0 .. 2 {
+		assert rt.pool.slots[sid].data.len == 0
+		assert rt.pool.slots[sid].written_pos.len == 0
+		assert rt.pool.slots[sid].max_pos == -1
+		assert rt.pool.last_used[sid] == 0
+	}
+	// PowerOfTwoScratchPool caps bucket at 28 and evict_for_pressure frees retained bytes.
+	assert infra.scratch_pool_bucket_index(u32(0xffffffff)) == infra.scratch_pool_max_bucket
+	assert infra.scratch_pool_bucket_capacity(29) == 0
+	assert infra.scratch_pool_bucket_capacity(31) == 0
+	mut sp := infra.new_power_of_two_scratch_pool()
+	mut h := sp.acquire(4096)
+	sp.release(mut h)
+	assert sp.retained_bytes == 4096
+	assert sp.evict_for_pressure() == 1
+	assert sp.retained_bytes == 0
+	assert sp.free_count(12) == 0
+}
+
+fn test_transient_restore_errors_and_host_kv_rollback_single_free_cb() {
+	assert is_transient_prefix_restore_error('cuda stream_synchronize failed rc=4')
+	assert is_transient_prefix_restore_error('backend device busy during restore')
+	assert !is_transient_prefix_restore_error('poisoned prefix page checksum mismatch')
+
+	// Host-KV rollback invokes pt.on_free_page exactly once when was_live == true
+	// and free_page transitions ref_count 1 -> 0 (no double call, no missed call).
+	mut pt := kv_core.new_page_table(16, 4, false, false)
+	pt.max_ram_bytes = 4096
+	mut st := store.new_mmap_store('', 256)
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		max_batch_size:        4
+		page_size:             4
+		chunk_size:            16
+		draft_tokens:          0
+		mtp_draft_tokens:      0
+		uniprefill_keep_ratio: 1.0
+	})
+	mut sched := new_scheduler(cs, unsafe { &st }, &pt)
+	mut free_calls := []int{}
+	free_ptr := &free_calls
+	pt.on_free_page = fn [free_ptr] (pid int) {
+		unsafe {
+			(*free_ptr) << pid
+		}
+	}
+	mut imp_calls := 0
+	imp_ptr := &imp_calls
+	sched.set_kv_page_io_hooks(
+		fn (pid int) ![]u8 {
+			return [u8(1), 2, 3, 4]
+		},
+		fn [imp_ptr] (pid int, data []u8) ! {
+			unsafe {
+				(*imp_ptr)++
+			}
+		},
+	)
+	prompt := [u32(10), 11, 12, 13, 20, 21, 22, 23, 30, 31]
+	ph := u64(0xabc123)
+	pt.store_offloaded_prefix_page(ph, [u8(9), 8, 7, 6]) or { panic(err) }
+	jid := sched.submit_request(SubmitReq{
+		prompt_tokens:  prompt
+		max_new_tokens: 2
+	}) or { panic(err) }
+	j_idx := sched.find_job_idx(jid)
+	assert j_idx >= 0
+	// Insert a 2-page radix prefix (max_skip=8 -> num_pages=2) where page 0 restores+imports from host KV and page 1 fails.
+	tmp_p0 := pt.alloc_page(false) or { panic(err) }
+	tmp_p1 := pt.alloc_page(false) or { panic(err) }
+	pt.free_page(tmp_p0)
+	pt.free_page(tmp_p1)
+	free_calls.clear()
+	_, _ = sched.radix_tree.insert_prefix_with_state_tracked(prompt[..8], [tmp_p0, tmp_p1], 4, 1, 0)
+	m := sched.radix_tree.match_prefix_full(prompt[..8], 4)
+	assert m.node_indices.len >= 2
+	sched.radix_tree.nodes[m.node_indices[0]].page_id = -1
+	sched.radix_tree.nodes[m.node_indices[0]].offloaded_phash = ph
+	sched.radix_tree.nodes[m.node_indices[1]].page_id = -1
+	sched.radix_tree.nodes[m.node_indices[1]].offloaded_phash = u64(0xdeadbeef)
+	assert !sched.try_attach_cached_prefix_to_waiter(j_idx, 4)
+	assert imp_calls == 1, 'expected imp_fn to run once on page 0 before rollback'
+	assert free_calls.len == 1, 'expected pt.on_free_page exactly once on rollback (got ${free_calls.len})'
+	assert sched.cancel_request(jid)
+	sched.reset_radix_cache()
+}
+
+fn test_owner_loop_admission_preemption_and_typed_submit_rejections() {
+	// 1. A2: over-cap, expired, and shutdown-drain rejections via typed SubmitAckResult (no nil-chan crash).
+	mut pt := kv_core.new_page_table(4, 4, false, false)
+	mut st := store.new_mmap_store('', 256)
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		max_batch_size:   4
+		max_seq_len:      64
+		page_size:        4
+		chunk_size:       16
+		braid_kv_enabled: true
+	})
+	mut sched := new_scheduler(cs, unsafe { &st }, &pt)
+	sched.set_forward_fn(fn (inp ForwardVerifyInput) !ForwardVerifyOutput {
+		time.sleep(1 * time.millisecond)
+		if inp.is_prefill {
+			return ForwardVerifyOutput{}
+		}
+		return ForwardVerifyOutput{
+			next_token: 42
+			finished:   false
+		}
+	})
+	mut ol := new_owner_loop(&sched, .serial)
+	// Bypass default_forced_sink so job 2 reaches submit_request_at_with_cfg and preempts job 1 there.
+	ol.set_admission_fn(fn (ctx &StepCtx) []int {
+		return ctx.waiting_fifo.clone()
+	})
+	ol.start()
+	defer {
+		ol.stop()
+	}
+	mut got_overcap := false
+	if _ := ol.submit_ack_with_deadline(SubmitReq{
+		prompt_tokens:  []u32{len: 20, init: u32(index + 1)}
+		max_new_tokens: 2
+	}, 0) {
+		assert false, 'expected over-cap prompt rejection'
+	} else {
+		got_overcap = err.msg().contains('exceed')
+	}
+	assert got_overcap
+
+	mut got_expired := false
+	if _ := ol.submit_ack_with_deadline(SubmitReq{
+		prompt_tokens:  [u32(1), 2, 3]
+		max_new_tokens: 2
+	}, time.sys_mono_now() - 1_000_000) {
+		assert false, 'expected expired submit rejection'
+	} else {
+		got_expired = err.msg().contains('expired')
+	}
+	assert got_expired
+
+	// Direct shutdown-drain rejection helper check via typed SubmitAckResult.
+	drain_res := chan SubmitAckResult{cap: 1}
+	reply_submit_reject(&OwnerCmd{
+		kind:              .submit
+		submit_result:     drain_res
+		use_submit_result: true
+	}, 'owner loop shutting down')
+	dr := <-drain_res
+	assert !dr.ok && dr.job_id == -1 && dr.reason == 'owner loop shutting down'
+
+	// 2. S1: real OwnerLoop admission-time preemption emits terminal preempted frame and closes out-channel.
+	// Use 2 admitted jobs (s.jobs.len == 2 > 1) filling all 4 KV pages so admitting job 3
+	// triggers ensure_free_pages(1) inside submit_request_at_with_cfg -> braid preempt.
+	ack1 := ol.submit_ack(SubmitReq{
+		prompt_tokens:  [u32(1), 2, 3, 4]
+		max_new_tokens: 100
+	}) or { panic(err) }
+	ack2 := ol.submit_ack(SubmitReq{
+		prompt_tokens:  [u32(5), 6, 7, 8]
+		max_new_tokens: 100
+	}) or { panic(err) }
+	mut pt_ref := &pt
+	mut sched_ref := &sched
+	j1_id := ack1.job_id
+	j2_id := ack2.job_id
+	for _ in 0 .. 20 {
+		mut both_admitted := false
+		both_ptr := &both_admitted
+		ol.run_barrier(fn [sched_ref, j1_id, j2_id, both_ptr] () {
+			if sched_ref.find_job_idx(j1_id) >= 0 && sched_ref.find_job_idx(j2_id) >= 0 {
+				unsafe {
+					*both_ptr = true
+				}
+			}
+		})
+		if both_admitted {
+			break
+		}
+		time.sleep(1 * time.millisecond)
+	}
+	ol.run_barrier(fn [mut pt_ref, mut sched_ref, j1_id] () {
+		idx := sched_ref.find_job_idx(j1_id)
+		if idx >= 0 && pt_ref.free_list.len > 0 {
+			extra := []u32{len: pt_ref.free_list.len * 4, init: u32(7)}
+			sched_ref.jobs[idx].page_ids = pt_ref.append_tokens_kv(j1_id, extra) or { panic(err) }
+			sched_ref.jobs[idx].kv_noop_limit = sched_ref.jobs[idx].page_ids.len * 4
+			// Keep seq_len well below page-table capacity so decode steps don't fault before job 3 admits.
+			sched_ref.jobs[idx].seq_len = 0
+		}
+	})
+	ack3 := ol.submit_ack(SubmitReq{
+		prompt_tokens:  [u32(9), 10, 11, 12]
+		max_new_tokens: 2
+	}) or { panic(err) }
+	mut got_preempted := false
+	deadline := time.sys_mono_now() + 2 * i64(time.second)
+	for time.sys_mono_now() < deadline && !got_preempted {
+		select {
+			fr := <-ack1.ch {
+				if fr.finished && fr.finish_reason == 'preempted' {
+					assert fr.job_id == ack1.job_id
+					got_preempted = true
+					break
+				}
+			}
+			fr2 := <-ack2.ch {
+				if fr2.finished && fr2.finish_reason == 'preempted' {
+					assert fr2.job_id == ack2.job_id
+					got_preempted = true
+					break
+				}
+			}
+			5 * time.millisecond {
+			}
+		}
+	}
+	assert got_preempted, 'victim preempted during admission must receive terminal preempted frame'
+	ol.cancel(ack1.job_id)
+	ol.cancel(ack2.job_id)
+	ol.cancel(ack3.job_id)
+
+	// 3. S7/A13: SessionPatternStore caps ingest to 512 tokens and tracks telemetry counters.
+	mut sp := template.new_session_pattern_store(60_000, 4, 8, 256)
+	long_turn := []u32{len: 1200, init: u32(index + 1)}
+	assert sp.ingest_turn('job_77', long_turn, 1000)
+	assert sp.ingest_tokens_total == u64(template.lookup_session_max_ingest_tokens)
+	_ = sp.query('job_77', long_turn[long_turn.len - 4..], 4, 0.5, 1001, []u32{})
+	assert sp.queries_total == 1
+	sp.remove('job_77')
+	assert sp.removals_total == 1
+
+	// 4. M5/S6: multi-eviction drain never drops ids or deletes a reallocated slot's fresh snapshot.
+	mut pool := infra.new_gdn_draft_window_pool(4, 2, 2, 2, 4) or { panic(err) }
+	mut small_pool := infra.GdnDraftWindowPool{
+		ring_rows:          pool.ring_rows
+		hidden_dim:         pool.hidden_dim
+		draft_window:       pool.draft_window
+		max_resident_slots: 2
+		slots:              pool.slots
+		last_used:          pool.last_used
+		slot_gen:           pool.slot_gen
+		evicted_slots:      []int{}
+	}
+	r4 := [f32(1), 2, 3, 4]
+	small_pool.write_tap(0, 0, r4) or { panic(err) }
+	small_pool.write_tap(1, 0, r4) or { panic(err) }
+	small_pool.write_tap(2, 0, r4) or { panic(err) } // evicts 0
+	small_pool.write_tap(3, 0, r4) or { panic(err) } // evicts 1
+	evs := small_pool.drain_evicted_slots()
+	assert evs == [0, 1], 'expected both evicted slots preserved, got ${evs}'
+	assert small_pool.drain_evicted_slots().len == 0
+
+	// Exercise DraftWindowRuntime.clear_evicted_slot_cache_locked() via restore_for_prefix_detailed:
+	// stale evicted slot 1 is cleared while reallocated slot 0's fresh snapshot (matching slot_gen) is preserved.
+	base_pool := infra.new_gdn_draft_window_pool(4, 2, 2, 2, 4) or { panic(err) }
+	mut rt_gen := &infra.DraftWindowRuntime{
+		mu:               sync.new_mutex()
+		pool:             infra.GdnDraftWindowPool{
+			ring_rows:          base_pool.ring_rows
+			hidden_dim:         base_pool.hidden_dim
+			draft_window:       base_pool.draft_window
+			max_resident_slots: 2
+			slots:              base_pool.slots
+			last_used:          base_pool.last_used
+			slot_gen:           base_pool.slot_gen
+			evicted_slots:      []int{}
+		}
+		enabled:          true
+		snapshots:        map[int]infra.DraftWindowSnapshot{}
+		snapshot_gen:     map[int]u64{}
+		prefix_snapshots: map[string]infra.DraftWindowSnapshot{}
+		windows:          map[int][]f32{}
+	}
+	for pos in 0 .. 4 {
+		rt_gen.pool.write_tap(0, i64(pos), r4) or { panic(err) }
+	}
+	snap0 := rt_gen.pool.snapshot_slot(0) or { panic(err) }
+	rt_gen.pool.write_tap(1, 0, r4) or { panic(err) }
+	rt_gen.snapshots[0] = infra.DraftWindowSnapshot{ snap: snap0, prefix_len: 10, page_size: 4 }
+	rt_gen.snapshot_gen[0] = rt_gen.pool.slot_gen[0]
+	rt_gen.snapshots[1] = infra.DraftWindowSnapshot{ snap: snap0, prefix_len: 20, page_size: 4 }
+	rt_gen.snapshot_gen[1] = rt_gen.pool.slot_gen[1]
+	// Slot 2 evicts slot 0; reallocating slot 0 evicts slot 1 and installs a fresh snapshot at new gen.
+	rt_gen.pool.write_tap(2, 0, r4) or { panic(err) }
+	rt_gen.pool.write_tap(0, 0, r4) or { panic(err) }
+	rt_gen.snapshots[0] = infra.DraftWindowSnapshot{ snap: snap0, prefix_len: 42, page_size: 4 }
+	rt_gen.snapshot_gen[0] = rt_gen.pool.slot_gen[0]
+	// Seed a matching prefix snapshot (FNV-1a of [1,2,3,4] len 4) and restore into slot 3 to trigger drain.
+	toks := [u32(1), 2, 3, 4]
+	mut ph := u64(0xCBF29CE484222325)
+	for t in toks {
+		ph ^= u64(t)
+		ph *= u64(0x100000001B3)
+	}
+	ph ^= u64(toks.len)
+	ph *= u64(0x100000001B3)
+	pk := '${ph:016x}:4:4'
+	rt_gen.prefix_snapshots[pk] = infra.DraftWindowSnapshot{
+		snap:        snap0
+		prefix_hash: ph
+		prefix_len:  4
+		page_size:   4
+		page_hashes: {
+			4: ph
+		}
+	}
+	rr := rt_gen.restore_for_prefix_detailed(3, 4, toks, 4)
+	assert rr.ok, 'expected restore_for_prefix_detailed ok, got ${rr.reason}: ${rr.detail}'
+	assert rt_gen.pool.drain_evicted_slots().len == 0
+	assert 0 in rt_gen.snapshots && rt_gen.snapshots[0].prefix_len == 42, 'fresh slot_gen snapshot for slot 0 must survive stale eviction drain'
+	assert 1 !in rt_gen.snapshots && 1 !in rt_gen.snapshot_gen, 'stale evicted slot 1 snapshot must be cleared'
 }

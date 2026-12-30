@@ -8,6 +8,7 @@ import math
 import media
 import os
 import diffusion.core
+import diffusion.gpu_pipeline
 import diffusion.gpu_sd_flux
 import diffusion.gpu_weights
 import diffusion.imaging
@@ -717,4 +718,80 @@ fn test_controlnet_quant_stem_resolution_and_allowed_roots() ! {
 	mut amb_err := ''
 	resolve_controlnet_safetensors_path(cn_dir, 'Dup-CN') or { amb_err = err.msg() }
 	assert amb_err.contains('ambiguous'), 'expected ambiguous error, got: ${amb_err}'
+}
+
+fn test_resolve_live_qwen_controlnet_guards() ! {
+	mut eng := DiffusionEngine{}
+	mut rt := gpu_pipeline.GpuQwenImageRuntime{}
+
+	// nil plan returns false without error.
+	assert !resolve_live_qwen_controlnet(mut eng, mut rt, unsafe { nil })!
+
+	// Non-nil plan with disabled / zero-weight units returns false.
+	inactive_plan := core.WorkflowPlan{
+		stages: [
+			core.WorkflowStage{
+				controlnets: [
+					core.ControlNetUnit{
+						enabled: false
+						weight:  1.0
+						model:   'cn_a'
+					},
+					core.ControlNetUnit{
+						enabled: true
+						weight:  0.0
+						model:   'cn_b'
+					},
+				]
+			},
+		]
+	}
+	assert !resolve_live_qwen_controlnet(mut eng, mut rt, &inactive_plan)!
+
+	// Enabled unit missing model name fails closed.
+	missing_model_plan := core.WorkflowPlan{
+		stages: [
+			core.WorkflowStage{
+				controlnets: [
+					core.ControlNetUnit{
+						enabled: true
+						weight:  1.0
+						model:   '   '
+					},
+				]
+			},
+		]
+	}
+	mut missing_err := ''
+	_ = resolve_live_qwen_controlnet(mut eng, mut rt, &missing_model_plan) or {
+		missing_err = err.msg()
+		false
+	}
+	assert missing_err.contains('missing model name'), 'unexpected error: ${missing_err}'
+
+	// Two distinct active models fail closed.
+	distinct_plan := core.WorkflowPlan{
+		stages: [
+			core.WorkflowStage{
+				controlnets: [
+					core.ControlNetUnit{
+						enabled: true
+						weight:  0.8
+						model:   'cn_one'
+					},
+					core.ControlNetUnit{
+						enabled: true
+						weight:  0.5
+						model:   'cn_two'
+					},
+				]
+			},
+		]
+	}
+	mut distinct_err := ''
+	_ = resolve_live_qwen_controlnet(mut eng, mut rt, &distinct_plan) or {
+		distinct_err = err.msg()
+		false
+	}
+	assert distinct_err.contains('one active ControlNet model per request'), 'unexpected error: ${distinct_err}'
 }

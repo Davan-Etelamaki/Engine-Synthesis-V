@@ -1,6 +1,170 @@
 module multimodal
 
+import contracts
+import crypto.sha256
 import cuda
+import os
+import sync
+
+const pos_embed_cache_max_entries = 4
+const pos_embed_cache_max_bytes = u64(64 * 1024 * 1024)
+const pos_embed_sha_cache_max_entries = 64
+
+struct PosEmbedStatSha {
+	stat_sig    string
+	content_sha string
+}
+
+struct PosEmbedShaCache {
+mut:
+	mu      sync.Mutex
+	entries map[string]PosEmbedStatSha
+}
+
+fn new_pos_embed_sha_cache() &PosEmbedShaCache {
+	return &PosEmbedShaCache{
+		entries: map[string]PosEmbedStatSha{}
+	}
+}
+
+fn (mut c PosEmbedShaCache) get_or_compute(name string, stat_sig string, ve &VisionEncoder, loc contracts.VisionTensorLoc) ?string {
+	c.mu.@lock()
+	if cached := c.entries[name] {
+		if cached.stat_sig == stat_sig {
+			c.mu.unlock()
+			return cached.content_sha
+		}
+	}
+	c.mu.unlock()
+	raw := ve.manifest.read_bytes(loc) or {
+		eprintln('[vision] WARN: pos_embed sha read_bytes failed for ${name}: ${err}')
+		return none
+	}
+	content_sha := sha256.sum(raw).hex()
+	c.mu.@lock()
+	if c.entries.len >= pos_embed_sha_cache_max_entries && name !in c.entries {
+		c.entries.clear()
+	}
+	c.entries[name] = PosEmbedStatSha{
+		stat_sig:    stat_sig
+		content_sha: content_sha
+	}
+	c.mu.unlock()
+	return content_sha
+}
+
+struct PosEmbedCacheEntry {
+	key   string
+	bytes u64
+	data  []f32
+}
+
+struct PosEmbedHostCache {
+mut:
+	mu          sync.Mutex
+	entries     []PosEmbedCacheEntry
+	total_bytes u64
+}
+
+const g_pos_embed_cache = &PosEmbedHostCache{}
+
+fn pos_embed_cache_ref() &PosEmbedHostCache {
+	return unsafe { g_pos_embed_cache }
+}
+
+fn (mut c PosEmbedHostCache) get_entry_clone(key string) ?[]f32 {
+	c.mu.@lock()
+	defer {
+		c.mu.unlock()
+	}
+	for i, entry in c.entries {
+		if entry.key == key {
+			cloned := entry.data.clone()
+			if i + 1 < c.entries.len {
+				hit := c.entries[i]
+				c.entries.delete(i)
+				c.entries << hit
+			}
+			return cloned
+		}
+	}
+	return none
+}
+
+fn (mut c PosEmbedHostCache) put_entry(key string, data []f32, max_entries int, max_bytes u64) []f32 {
+	entry_bytes := u64(data.len) * 4
+	if max_entries <= 0 || max_bytes == 0 || entry_bytes == 0 || entry_bytes > max_bytes {
+		return data
+	}
+	c.mu.@lock()
+	defer {
+		c.mu.unlock()
+	}
+	for i, entry in c.entries {
+		if entry.key == key {
+			cloned := entry.data.clone()
+			if i + 1 < c.entries.len {
+				hit := c.entries[i]
+				c.entries.delete(i)
+				c.entries << hit
+			}
+			return cloned
+		}
+	}
+	for c.entries.len > 0 && (c.entries.len >= max_entries || c.total_bytes + entry_bytes > max_bytes) {
+		ev := c.entries[0]
+		c.entries.delete(0)
+		if c.total_bytes >= ev.bytes {
+			c.total_bytes -= ev.bytes
+		} else {
+			c.total_bytes = 0
+		}
+	}
+	c.entries << PosEmbedCacheEntry{
+		key:   key
+		bytes: entry_bytes
+		data:  data.clone()
+	}
+	c.total_bytes += entry_bytes
+	return data
+}
+
+fn (ve &VisionEncoder) interpolate_pos_embed_cached(name string, vcfg VisionModelConfig, grid_t int, grid_h int, grid_w int) ![]u16 {
+	mut cache_key := ''
+	if loc := ve.find_loc(name) {
+		pinned_on_gpu := cuda.is_cuda_enabled() && ve.pinned_f16_ptr(name) != unsafe { nil }
+		if !pinned_on_gpu && loc.shard_path.len > 0 && loc.meta.dtype != contracts.fitq_decoded_dtype
+			&& loc.meta.length > 0 && loc.meta.length <= pos_embed_cache_max_bytes {
+			if st := os.stat(loc.shard_path) {
+				stat_sig := '${loc.shard_path}|${st.dev}|${st.inode}|${st.size}|${st.mtime}|${loc.data_offset}|${loc.meta.offset}|${loc.meta.length}|${loc.meta.dtype}'
+				mut content_sha := ''
+				if ve.pos_embed_sha != unsafe { nil } {
+					mut sc := ve.pos_embed_sha
+					content_sha = sc.get_or_compute(name, stat_sig, ve, loc) or { '' }
+				} else if raw := ve.manifest.read_bytes(loc) {
+					content_sha = sha256.sum(raw).hex()
+				}
+				if content_sha.len > 0 {
+					cache_key = '${ve.model_dir}|${name}|${stat_sig}|${vcfg.num_position_embeddings}|${vcfg.hidden_size}|${content_sha}'
+				}
+			}
+		}
+	}
+	if cache_key.len == 0 {
+		pos_table_f32 := ve.load_tensor_f32_host(name)!
+		return fast_pos_embed_interpolate(pos_table_f32, vcfg.num_position_embeddings,
+			vcfg.hidden_size, vcfg.spatial_merge_size, grid_t, grid_h, grid_w)
+	}
+	mut cache := pos_embed_cache_ref()
+	if hit_data := cache.get_entry_clone(cache_key) {
+		return fast_pos_embed_interpolate(hit_data, vcfg.num_position_embeddings,
+			vcfg.hidden_size, vcfg.spatial_merge_size, grid_t, grid_h, grid_w)
+	}
+	loaded_f32 := ve.load_tensor_f32_host(name)!
+	pos_table_f32 := cache.put_entry(cache_key, loaded_f32, pos_embed_cache_max_entries, pos_embed_cache_max_bytes)
+	return fast_pos_embed_interpolate(pos_table_f32, vcfg.num_position_embeddings,
+		vcfg.hidden_size, vcfg.spatial_merge_size, grid_t, grid_h, grid_w)
+}
 
 fn (mut ve VisionEncoder) encode_device_patches_gpu(d_patches voidptr, grid_t int, grid_h int, grid_w int, img_hash u64, stream cuda.Stream) !EncodedImageTokens {
 	if ve.vcfg.is_pixtral {
@@ -21,8 +185,7 @@ fn (mut ve VisionEncoder) encode_device_patches_gpu(d_patches voidptr, grid_t in
 	out_h := vcfg.out_hidden_size
 	patch_dim := 3 * vcfg.temporal_patch_size * vcfg.patch_size * vcfg.patch_size
 
-	pos_table_f32 := ve.load_tensor_f32_host('${pfx}.pos_embed.weight')!
-	pos_emb_f16 := fast_pos_embed_interpolate(pos_table_f32, vcfg.num_position_embeddings, h_dim, merge, grid_t, grid_h, grid_w)
+	pos_emb_f16 := ve.interpolate_pos_embed_cached('${pfx}.pos_embed.weight', vcfg, grid_t, grid_h, grid_w)!
 	inv_freq_f32 := qwen2_position_embedding_grid_2d(grid_t, grid_h, grid_w, head_dim, merge, vcfg.rope_theta)
 
 	// Allocate temporary GPU scratch buffers — freed via defer so steady-state VRAM overhead is 0 MiB.

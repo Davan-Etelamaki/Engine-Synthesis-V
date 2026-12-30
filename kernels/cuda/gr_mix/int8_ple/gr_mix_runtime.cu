@@ -357,7 +357,11 @@ GrWorkspace* gr_workspace(cudaStream_t stream) {
 
 bool gr_stream_is_capturing(cudaStream_t stream) {
     cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
-    return (cudaStreamIsCapturing(stream, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone);
+    if (cudaStreamIsCapturing(stream, &st) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return true;
+    }
+    return st != cudaStreamCaptureStatusNone;
 }
 
 void* gr_ensure_workspace_locked(GrWorkspace& ws, size_t need_bytes, cudaStream_t stream) {

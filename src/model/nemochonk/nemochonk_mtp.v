@@ -259,6 +259,15 @@ fn (mut m NemoChonkEngine) init_nc_mtp_subvocab_bank(vocab int, k_dim int, shado
 	nc_check(cuda.memcpy_sync(d_ids, active_ids.data, u64(cap) * 4,
 		cuda.cuda_memcpy_host_to_device), 'memcpy_sync(subvocab_ids)')!
 
+	if m.nc.feat.mtp_subvocab.stage_done_armed {
+		if m.nc.feat.mtp_subvocab.stage_done_ev != unsafe { nil } {
+			nc_check(cuda.event_synchronize(m.nc.feat.mtp_subvocab.stage_done_ev),
+				'event_synchronize(subvocab_reinit)')!
+		} else {
+			nc_check(cuda.stream_synchronize(m.streams.compute),
+				'stream_synchronize(subvocab_reinit)')!
+		}
+	}
 	m.nc.weights.owned_dev_ptrs << d_w
 	m.nc.weights.owned_dev_ptrs << d_sc
 	m.nc.weights.owned_dev_ptrs << d_ids
@@ -266,6 +275,18 @@ fn (mut m NemoChonkEngine) init_nc_mtp_subvocab_bank(vocab int, k_dim int, shado
 	m.nc.weights.owned_dev_ptrs << d_si
 	committed = true
 
+	if m.nc.feat.mtp_subvocab.h_stage_w != unsafe { nil } {
+		cuda.free_host_pinned(m.nc.feat.mtp_subvocab.h_stage_w)
+	}
+	if m.nc.feat.mtp_subvocab.h_stage_sc != unsafe { nil } {
+		cuda.free_host_pinned(voidptr(m.nc.feat.mtp_subvocab.h_stage_sc))
+	}
+	if m.nc.feat.mtp_subvocab.h_stage_ids != unsafe { nil } {
+		cuda.free_host_pinned(voidptr(m.nc.feat.mtp_subvocab.h_stage_ids))
+	}
+	if m.nc.feat.mtp_subvocab.stage_done_ev != unsafe { nil } {
+		cuda.event_destroy(m.nc.feat.mtp_subvocab.stage_done_ev)
+	}
 	m.nc.feat.mtp_subvocab = NemoChonkMtpSubvocabState{
 		disabled:      m.nc.feat.mtp_subvocab.disabled
 		shadow_ready:  true
@@ -344,6 +365,27 @@ fn (mut m NemoChonkEngine) update_nc_mtp_subvocab_tokens(toks []u32, stream cuda
 		sv.stage_cap = new_cap
 	}
 	mut staged_n := 0
+	defer {
+		if staged_n > 0 && !sv.stage_done_armed {
+			mut armed := false
+			if sv.stage_done_ev != unsafe { nil } {
+				rc_ev := cuda.event_record(sv.stage_done_ev, stream)
+				if rc_ev == 0 {
+					armed = true
+				} else {
+					eprintln('[nemochonk_mtp] WARN: event_record(subvocab_stage_defer) rc=${rc_ev}')
+				}
+			}
+			if armed {
+				sv.stage_done_armed = true
+			} else if stream != unsafe { nil } {
+				rc_sy := cuda.stream_synchronize(stream)
+				if rc_sy != 0 {
+					eprintln('[nemochonk_mtp] WARN: stream_synchronize(subvocab_stage_defer) rc=${rc_sy}')
+				}
+			}
+		}
+	}
 	for tok_u in toks {
 		tid := i32(tok_u)
 		if tid < 0 || int(tid) >= sv.vocab_size {
@@ -384,9 +426,18 @@ fn (mut m NemoChonkEngine) update_nc_mtp_subvocab_tokens(toks []u32, stream cuda
 	}
 	if staged_n > 0 {
 		if sv.stage_done_ev != unsafe { nil } {
-			nc_check(cuda.event_record(sv.stage_done_ev, stream), 'event_record(subvocab_stage)')!
+			rc_ev := cuda.event_record(sv.stage_done_ev, stream)
+			if rc_ev == 0 {
+				sv.stage_done_armed = true
+			} else {
+				eprintln('[nemochonk_mtp] WARN: event_record(subvocab_stage) rc=${rc_ev}; falling back to stream_synchronize')
+				nc_check(cuda.stream_synchronize(stream), 'stream_synchronize(subvocab_stage_fallback)')!
+				staged_n = 0
+			}
+		} else {
+			nc_check(cuda.stream_synchronize(stream), 'stream_synchronize(subvocab_stage_no_ev)')!
+			staged_n = 0
 		}
-		sv.stage_done_armed = true
 	}
 }
 
@@ -800,8 +851,10 @@ fn (mut m NemoChonkEngine) run_nemochonk_mtp_step(prev_hidden_f16 voidptr, draft
 	ring_ok := m.nc.feat.mtp_ring_enabled && mtp_slot_cap >= 16
 	if lw.dsa_wq.w != unsafe { nil } && lw.dsa_wk.w != unsafe { nil }
 		&& lw.dsa_wv.w != unsafe { nil } && lw.dsa_wo.w != unsafe { nil }
-		&& slot_id < m.nc.dsa.mtp_dsa_k_cache.len && m.nc.dsa.mtp_dsa_k_cache[slot_id] != unsafe { nil }
-		&& pos >= 0 && (int(pos) < mtp_slot_cap || ring_ok) {
+		&& slot_id < m.nc.dsa.mtp_dsa_k_cache.len && m.nc.dsa.mtp_dsa_k_cache[slot_id] != unsafe { nil } {
+		if pos < 0 || (int(pos) >= mtp_slot_cap && !ring_ok) {
+			return error('run_nemochonk_mtp_step: slot=${slot_id} pos=${pos} out of mtp_dsa_slot_cap=${mtp_slot_cap} (ring=${ring_ok})')
+		}
 		phys_pos := i32(if ring_ok { nc_mtp_kv_phys_slot(int(pos), mtp_slot_cap) } else { int(pos) })
 		kv_len := i32(if ring_ok { nc_mtp_kv_eff_len(int(pos), mtp_slot_cap) } else { int(pos) + 1 })
 		q_heads := i32(if cfg.num_attention_heads > 0 { cfg.num_attention_heads } else { 32 })
@@ -1106,13 +1159,10 @@ pub fn (mut m NemoChonkEngine) seed_nemochonk_mtp_kv(h_f16 voidptr, next_toks []
 	if sid < 0 || sid >= m.nc.gdp.max_slots {
 		return error('seed_nemochonk_mtp_kv: slot ${sid} out of range 0..${m.nc.gdp.max_slots - 1}')
 	}
-	if start_pos < 0 || start_pos >= m.nc.dsa.dsa_kv_cap {
-		return
+	if start_pos < 0 || start_pos >= m.nc.dsa.dsa_kv_cap || n > m.nc.dsa.dsa_kv_cap - start_pos {
+		return error('seed_nemochonk_mtp_kv: slot=${sid} range ${start_pos}..${start_pos + n} exceeds dsa_kv_cap=${m.nc.dsa.dsa_kv_cap}')
 	}
-	n_eff := if start_pos + n > m.nc.dsa.dsa_kv_cap { m.nc.dsa.dsa_kv_cap - start_pos } else { n }
-	if n_eff <= 0 {
-		return
-	}
+	n_eff := n
 	m.ensure_nc_scratch(n_eff)!
 	m.ensure_nemochonk_dsa_slot_cap(sid, start_pos + n_eff - 1)!
 	if sid >= m.nc.dsa.mtp_dsa_k_cache.len || m.nc.dsa.mtp_dsa_k_cache[sid] == unsafe { nil } {

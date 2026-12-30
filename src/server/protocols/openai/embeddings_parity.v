@@ -11,6 +11,8 @@ import server.wire
 import strings
 import tokenizer
 
+const eg2_max_batch_items = 256
+
 pub fn get_eg2_engine(mut ctx OpenAiProtocolState, model_dir string) !contracts.EmbeddingEnginePort {
 	ctx.eg2_mu.@lock()
 	defer {
@@ -109,6 +111,9 @@ pub fn handle_embeddings(mut ctx OpenAiProtocolState, req http.Request) http.Res
 						inputs << decoded_single
 					} else {
 						for item in inp_any {
+							if inputs.len >= eg2_max_batch_items {
+								return wire.err_resp(.bad_request, 'input exceeds maximum batch size of ${eg2_max_batch_items}', 'invalid_request_error')
+							}
 							match item {
 								string {
 									inputs << item
@@ -290,6 +295,10 @@ pub fn handle_embeddings(mut ctx OpenAiProtocolState, req http.Request) http.Res
 			if i > 0 {
 				sb.write_string(',')
 			}
+			if desc.byte_offset < 0 || desc.byte_len < 0 || desc.byte_offset > mv_buf.len
+				|| desc.byte_len > mv_buf.len - desc.byte_offset {
+				return wire.err_resp(.internal_server_error, 'multivector_f16 slice out of bounds', 'embedding_failed')
+			}
 			slice_b64 := base64.encode(mv_buf[desc.byte_offset..desc.byte_offset + desc.byte_len])
 			token_dims := if i < unpacked_lens.len { unpacked_lens[i] } else { 0 }
 			sb.write_string('{"object":"embedding","index":${i},"encoding_format":"multivector_f16","num_tokens":${desc.num_tokens},"token_dims":${token_dims},"embedding":${wire.jstr(slice_b64)}}')
@@ -388,6 +397,9 @@ pub fn handle_rerank(mut ctx OpenAiProtocolState, req http.Request) http.Respons
 	if docs_any := req_map['documents'] {
 		match docs_any {
 			[]json2.Any {
+				if docs_any.len > eg2_max_batch_items {
+					return wire.err_resp(.bad_request, 'documents exceeds maximum batch size of ${eg2_max_batch_items}', 'invalid_request_error')
+				}
 				for item in docs_any {
 					match item {
 						string {
@@ -481,7 +493,11 @@ pub fn handle_detokenize(mut ctx OpenAiProtocolState, req http.Request) http.Res
 	}
 	mut ids := []u32{}
 	if toks_any := req_map['tokens'] {
-		for item in toks_any.as_array() {
+		toks_arr := toks_any.as_array()
+		if toks_arr.len > eg2_max_batch_items {
+			return wire.err_resp(.bad_request, 'tokens exceeds maximum length of ${eg2_max_batch_items}', 'invalid_request_error')
+		}
+		for item in toks_arr {
 			iv := item.int()
 			if iv >= 0 {
 				ids << u32(iv)

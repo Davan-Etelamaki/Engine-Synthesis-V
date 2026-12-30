@@ -420,51 +420,45 @@ fn pm_vote_gpu(mut l PmLevel, f &PmField, r int, uniform bool, s2 f64) bool {
 		nnf_bytes := u64(n) * 2 * 4
 		dist_bytes := u64(n) * 4
 		mask_bytes := u64(n)
-		d_src := cuda_upload_opt(src_rgb.data, rgb_bytes) or {
+		stream := ops_create_stream() or {
+			eprintln('[diffusion] patchmatch stream create failed: ${err}')
+			return false
+		}
+		mut d_ptrs := []voidptr{cap: 5}
+		defer { ops_cleanup_gpu(stream, d_ptrs) }
+		d_src := ops_upload_tracked(src_rgb.data, rgb_bytes, stream, mut d_ptrs) or {
 			eprintln('[diffusion] patchmatch upload d_src (${rgb_bytes}) failed: ${err}')
 			return false
 		}
-		defer {
-			cuda.free_device(d_src)
-		}
-		d_nnf := cuda_upload_opt(nnf_xy.data, nnf_bytes) or {
+		d_nnf := ops_upload_tracked(nnf_xy.data, nnf_bytes, stream, mut d_ptrs) or {
 			eprintln('[diffusion] patchmatch upload d_nnf (${nnf_bytes}) failed: ${err}')
 			return false
 		}
-		defer {
-			cuda.free_device(d_nnf)
-		}
-		d_dist := cuda_upload_opt(nnf_dist.data, dist_bytes) or {
+		d_dist := ops_upload_tracked(nnf_dist.data, dist_bytes, stream, mut d_ptrs) or {
 			eprintln('[diffusion] patchmatch upload d_dist (${dist_bytes}) failed: ${err}')
 			return false
 		}
-		defer {
-			cuda.free_device(d_dist)
-		}
-		d_mask := cuda_upload_opt(l.hole.data, mask_bytes) or {
+		d_mask := ops_upload_tracked(l.hole.data, mask_bytes, stream, mut d_ptrs) or {
 			eprintln('[diffusion] patchmatch upload d_mask (${mask_bytes}) failed: ${err}')
 			return false
 		}
-		defer {
-			cuda.free_device(d_mask)
-		}
-		d_dst := cuda.malloc_device(rgb_bytes) or {
+		d_dst := ops_alloc_tracked(rgb_bytes, mut d_ptrs) or {
 			eprintln('[diffusion] patchmatch malloc d_dst (${rgb_bytes}) failed: ${err}')
 			return false
-		}
-		defer {
-			cuda.free_device(d_dst)
 		}
 		weight_sigma := if uniform { f32(0.0) } else { f32(math.sqrt(math.max(1.0, s2))) }
 		rc := unsafe {
 			cuda.patchmatch_vote_f32(&f32(d_src), &i32(d_nnf), &f32(d_dist), &u8(d_mask),
-				&f32(d_dst), l.w, l.h, r, weight_sigma, cuda.Stream(nil))
+				&f32(d_dst), l.w, l.h, r, weight_sigma, stream)
 		}
 		if rc != 0 {
 			return false
 		}
 		mut dst_rgb := []f32{len: n * 3}
-		if cuda.memcpy_sync(dst_rgb.data, d_dst, rgb_bytes, cuda.cuda_memcpy_device_to_host) != 0 {
+		if cuda.memcpy_async(dst_rgb.data, d_dst, rgb_bytes, cuda.cuda_memcpy_device_to_host, stream) != 0 {
+			return false
+		}
+		if cuda.stream_synchronize(stream) != 0 {
 			return false
 		}
 		for p := 0; p < n; p++ {

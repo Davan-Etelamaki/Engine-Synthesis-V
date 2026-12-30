@@ -159,12 +159,10 @@ pub fn (mut s Scheduler) ensure_resident_gdn_slot(job_idx int, protected_ids []i
 			ckpt_id := s.next_ckpt_id
 			s.next_ckpt_id++
 			mut slab := s.gdn_milestones.alloc_slot(ckpt_id, s.jobs[victim_idx].seq_len, []i64{}, 0) or {
-				return err
+				s.drain_evicted_milestone_ckpts()
+				return error('ensure_resident_gdn_slot: gdn_milestones.alloc_slot denied ckpt_id=${ckpt_id}')
 			}
-			if s.gdn_milestones.last_evicted_ckpt >= 0
-				&& !s.gdn_milestones.contains(s.gdn_milestones.last_evicted_ckpt) {
-				s.clear_gdn_checkpoint_and_ring(s.gdn_milestones.last_evicted_ckpt)
-			}
+			s.drain_evicted_milestone_ckpts()
 			hist, plen := snap_fn(s.jobs[victim_idx].gdn_slot, slab.gdn_ptr, slab.ple_ptr) or {
 				s.evict_gdn_milestone_and_ring(ckpt_id)
 				return err
@@ -246,13 +244,11 @@ pub fn (mut s Scheduler) borrow_side_lane_slot(borrower_job_id int, utility_prom
 				ckpt_id = s.next_ckpt_id
 				s.next_ckpt_id++
 				mut slab := s.gdn_milestones.alloc_slot(ckpt_id, s.jobs[i].seq_len, []i64{}, 0) or {
+					s.drain_evicted_milestone_ckpts()
 					s.side_lane.rejects_total++
 					return error('failed to allocate GDN milestone slab for borrowed slot ${slot_id} (job ${s.jobs[i].id})')
 				}
-				if s.gdn_milestones.last_evicted_ckpt >= 0
-					&& !s.gdn_milestones.contains(s.gdn_milestones.last_evicted_ckpt) {
-					s.clear_gdn_checkpoint_and_ring(s.gdn_milestones.last_evicted_ckpt)
-				}
+				s.drain_evicted_milestone_ckpts()
 				hist, plen := snap_fn(slot_id, slab.gdn_ptr, slab.ple_ptr) or {
 					s.evict_gdn_milestone_and_ring(ckpt_id)
 					s.side_lane.rejects_total++

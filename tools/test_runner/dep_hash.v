@@ -9,13 +9,15 @@ import strings
 import time
 
 struct DepFileMeta {
-	includes      []string
-	flag_files    []string
-	flag_inc_dirs []string
-	flag_globs    []string
+	includes         []string
+	flag_files       []string
+	flag_inc_dirs    []string
+	flag_globs       []string
 	c_es_syms        []string
 	es_syms          []string
 	has_shared_decls bool
+mut:
+	sym_meta         VFileSymMeta
 }
 
 struct ObjSymCacheEntry {
@@ -139,8 +141,10 @@ fn extract_v_dep_meta(data []u8) DepFileMeta {
 		raw_line := unsafe { tos(&data[line_start], line_end - line_start) }
 		trimmed := raw_line.trim_space()
 		if bc == 0 {
-			if trimmed.starts_with('#include ') {
-				rest := trimmed[9..].trim_space()
+			if trimmed.starts_with('#include ') || trimmed.starts_with('#include\t')
+				|| trimmed.starts_with('#insert ') || trimmed.starts_with('#insert\t') {
+				pfx_len := if trimmed.starts_with('#include') { 9 } else { 8 }
+				rest := trimmed[pfx_len..].trim_space()
 				if rest.len >= 3 && (rest[0] == `"` || rest[0] == `<`) {
 					close_ch := if rest[0] == `"` { u8(`"`) } else { u8(`>`) }
 					mut end_idx := 1
@@ -155,7 +159,7 @@ fn extract_v_dep_meta(data []u8) DepFileMeta {
 						}
 					}
 				}
-			} else if trimmed.starts_with('#flag ') {
+			} else if trimmed.starts_with('#flag ') || trimmed.starts_with('#flag\t') {
 				parse_v_flag_line(trimmed[6..].trim_space(), mut flag_files, mut ff_seen, mut
 					flag_inc_dirs, mut fi_seen, mut flag_globs, mut fg_seen)
 			}
@@ -835,7 +839,7 @@ fn compute_legacy_v1_hashes(mode string, hashed []FileHashEntry) LegacyV1Hashes 
 	mut hdr_stub_sb := strings.new_builder(4096)
 	mut cpu_kc_sb := strings.new_builder(1024)
 	for e in hashed {
-		if e.rel == 'web/admin.html' || e.rel == 'web/admin.js' {
+		if e.rel == 'web/admin.html' || e.rel == 'web/admin.js' || e.rel.starts_with('web/admin/') {
 			continue
 		} else if e.rel.ends_with('.v') {
 			continue
@@ -1368,9 +1372,11 @@ fn hash_scoped_cpu_closure(repo string, test_files []string, jobs int) !([]FileH
 					pending << vrel
 				}
 			}
-			if pkg == 'src/server' {
-				for wf in ['web/admin.html', 'web/admin.js'] {
-					if os.is_file(os.join_path(repo, wf)) && !seen_rels[wf] {
+			if pkg == 'src/server' || pkg == 'src/server/admin' {
+				mut wfs := []string{}
+				walk_collect_web_admin(repo, mut wfs)
+				for wf in wfs {
+					if !seen_rels[wf] {
 						seen_rels[wf] = true
 						pending << wf
 					}

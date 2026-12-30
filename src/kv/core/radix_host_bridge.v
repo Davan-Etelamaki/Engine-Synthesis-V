@@ -106,11 +106,12 @@ pub fn get_radix_cold_frame(mut pool alloc.HostChatsPool, chat_id string, rt &Ra
 // drain_post_done_copies executes deferred host checkpoint copies AFTER [DONE]
 // has been flushed to the client, populating both HostChatsPool and RadixTree.
 pub fn drain_post_done_copies(mut q alloc.DeferredDoneCopyQueue, mut pool alloc.HostChatsPool, mut rt RadixTree, page_size int) int {
-	if q.pending.len == 0 {
+	pending := q.drain_pending()
+	if pending.len == 0 {
 		return 0
 	}
 	mut committed := 0
-	for item in q.pending {
+	for item in pending {
 		if page_size > 0 && item.full_tokens.len >= page_size && item.page_ids.len > 0 {
 			mut valid_pids := true
 			for pid in item.page_ids {
@@ -147,6 +148,5 @@ pub fn drain_post_done_copies(mut q alloc.DeferredDoneCopyQueue, mut pool alloc.
 		q.committed_count++
 		committed++
 	}
-	q.pending.clear()
 	return committed
 }

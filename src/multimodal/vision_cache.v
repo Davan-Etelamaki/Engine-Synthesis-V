@@ -14,6 +14,9 @@ pub mut:
 	cached_hashes     map[string]int
 	cached_ptrs       map[string]voidptr
 	cached_bytes      map[string]u64
+	raw_key_hashes    map[string]u64
+	raw_pin_counts    map[string]int
+	insert_mu         &sync.Mutex = sync.new_mutex()
 	cached_embeds     map[u64]EncodedImageTokens
 	embed_bytes       map[u64]u64
 	owned_image_bytes map[string][]u8
@@ -34,6 +37,9 @@ pub fn new_multimodal_cache(cfg ImagePatchConfig) MultimodalCache {
 		cached_hashes:     map[string]int{}
 		cached_ptrs:       map[string]voidptr{}
 		cached_bytes:      map[string]u64{}
+		raw_key_hashes:    map[string]u64{}
+		raw_pin_counts:    map[string]int{}
+		insert_mu:         sync.new_mutex()
 		cached_embeds:     map[u64]EncodedImageTokens{}
 		embed_bytes:       map[u64]u64{}
 		owned_image_bytes: map[string][]u8{}
@@ -60,12 +66,17 @@ fn (c &MultimodalCache) cache_limit_unlocked() u64 {
 }
 
 fn (mut c MultimodalCache) remove_raw_entry_unlocked(raw_key string) {
+	if (c.raw_pin_counts[raw_key] or { 0 }) > 0 {
+		return
+	}
 	if b := c.cached_bytes[raw_key] {
 		c.used_bytes -= if c.used_bytes > b { b } else { c.used_bytes }
 	}
 	c.cached_hashes.delete(raw_key)
 	c.cached_ptrs.delete(raw_key)
 	c.cached_bytes.delete(raw_key)
+	c.raw_key_hashes.delete(raw_key)
+	c.raw_pin_counts.delete(raw_key)
 	c.owned_image_bytes.delete(raw_key)
 	for i, h in c.lru_order {
 		if h == raw_key {
@@ -73,6 +84,17 @@ fn (mut c MultimodalCache) remove_raw_entry_unlocked(raw_key string) {
 			break
 		}
 	}
+}
+
+fn (mut c MultimodalCache) evict_oldest_unpinned_raw_unlocked() bool {
+	for rk in c.lru_order {
+		if (c.raw_pin_counts[rk] or { 0 }) > 0 {
+			continue
+		}
+		c.remove_raw_entry_unlocked(rk)
+		return true
+	}
+	return false
 }
 
 fn (mut c MultimodalCache) remove_embed_entry_unlocked(img_hash u64) {
@@ -122,9 +144,7 @@ fn (mut c MultimodalCache) evict_any_until_fit_unlocked(bytes u64) bool {
 	}
 	for c.used_bytes + bytes > limit {
 		mut evicted := false
-		if c.lru_order.len > 0 {
-			cand := c.lru_order[0]
-			c.remove_raw_entry_unlocked(cand)
+		if c.evict_oldest_unpinned_raw_unlocked() {
 			evicted = true
 		}
 		if evicted {
@@ -153,6 +173,9 @@ fn (mut c MultimodalCache) evict_any_until_fit_unlocked(bytes u64) bool {
 fn (mut c MultimodalCache) evict_raw_to_fit_unlocked(raw_key string, bytes u64) bool {
 	limit := c.cache_limit_unlocked()
 	if raw_key in c.cached_bytes {
+		if (c.raw_pin_counts[raw_key] or { 0 }) > 0 {
+			return false
+		}
 		c.remove_raw_entry_unlocked(raw_key)
 	}
 	if limit == 0 {
@@ -166,10 +189,12 @@ fn (mut c MultimodalCache) evict_raw_to_fit_unlocked(raw_key string, bytes u64) 
 		return false
 	}
 	// Raw-image registration is auxiliary to the embed/sha cache: reclaim only other
-	// raw entries so a raw insert can never evict embeddings or video frames.
-	for c.used_bytes + bytes > limit && c.lru_order.len > 0 {
-		cand := c.lru_order[0]
-		c.remove_raw_entry_unlocked(cand)
+	// unpinned raw entries so a raw insert can never evict embeddings, video frames,
+	// or live consumer-held owned_image_bytes.
+	for c.used_bytes + bytes > limit {
+		if !c.evict_oldest_unpinned_raw_unlocked() {
+			break
+		}
 	}
 	return c.used_bytes + bytes <= limit
 }
@@ -206,6 +231,8 @@ pub fn (c &MultimodalCache) get_image_tokens(key_in VisionCacheKey) ?int {
 	return c.cached_hashes[raw_key] or { return none }
 }
 
+// get_image_ptr returns the cached raw pointer and increments raw_pin_counts when
+// backed by owned_image_bytes so eviction cannot free it until release_image_ptr.
 pub fn (c &MultimodalCache) get_image_ptr(key_in VisionCacheKey) ?voidptr {
 	raw_key := vision_cache_key_string(key_in)
 	mut mu := c.mu
@@ -213,7 +240,26 @@ pub fn (c &MultimodalCache) get_image_ptr(key_in VisionCacheKey) ?voidptr {
 	defer {
 		mu.unlock()
 	}
-	return c.cached_ptrs[raw_key] or { return none }
+	ptr := c.cached_ptrs[raw_key] or { return none }
+	if raw_key in c.owned_image_bytes {
+		mut pins := unsafe { &c.raw_pin_counts }
+		(*pins)[raw_key] = ((*pins)[raw_key] or { 0 }) + 1
+	}
+	return ptr
+}
+
+pub fn (mut c MultimodalCache) release_image_ptr(key_in VisionCacheKey) {
+	raw_key := vision_cache_key_string(key_in)
+	c.mu.lock()
+	defer {
+		c.mu.unlock()
+	}
+	cnt := c.raw_pin_counts[raw_key] or { return }
+	if cnt <= 1 {
+		c.raw_pin_counts.delete(raw_key)
+	} else {
+		c.raw_pin_counts[raw_key] = cnt - 1
+	}
 }
 
 pub fn (mut c MultimodalCache) get_embeds(img_hash u64) ?EncodedImageTokens {
@@ -240,24 +286,16 @@ fn (mut c MultimodalCache) insert_raw_locked(raw_key string, num_tokens int, hos
 	c.used_bytes += bytes
 }
 
-pub fn (mut c MultimodalCache) insert_image(key_in VisionCacheKey, num_tokens int, host_ptr voidptr, bytes u64) bool {
-	raw_key := vision_cache_key_string(key_in)
-	if !c.cfg.enabled {
-		return true
-	}
-	if num_tokens <= 0 {
-		return false
-	}
-	c.mu.lock()
-	defer {
-		c.mu.unlock()
-	}
+fn (mut c MultimodalCache) insert_image_unlocked(raw_key string, num_tokens int, host_ptr voidptr, bytes u64) bool {
 	if raw_key in c.owned_image_bytes {
 		existing := c.owned_image_bytes[raw_key]
 		if host_ptr != voidptr(existing.data) {
 			return false
 		}
-		if raw_key in c.cached_ptrs {
+		if cached_ptr := c.cached_ptrs[raw_key] {
+			if cached_ptr != host_ptr {
+				return false
+			}
 			c.cached_hashes[raw_key] = num_tokens
 			return true
 		}
@@ -270,6 +308,21 @@ pub fn (mut c MultimodalCache) insert_image(key_in VisionCacheKey, num_tokens in
 	}
 	c.insert_raw_locked(raw_key, num_tokens, host_ptr, bytes)
 	return true
+}
+
+pub fn (mut c MultimodalCache) insert_image(key_in VisionCacheKey, num_tokens int, host_ptr voidptr, bytes u64) bool {
+	raw_key := vision_cache_key_string(key_in)
+	if !c.cfg.enabled {
+		return true
+	}
+	if num_tokens <= 0 {
+		return false
+	}
+	c.mu.lock()
+	defer {
+		c.mu.unlock()
+	}
+	return c.insert_image_unlocked(raw_key, num_tokens, host_ptr, bytes)
 }
 
 pub fn (mut c MultimodalCache) insert_owned_image(key_in VisionCacheKey, num_tokens int, raw []u8) bool {
@@ -287,10 +340,20 @@ pub fn (mut c MultimodalCache) insert_owned_image(key_in VisionCacheKey, num_tok
 		}
 	}
 	owned := raw.clone()
+	// Serialize owned-image registration and commit so insert_image runs with the
+	// backing buffer pinned via raw_pin_counts (lock order: insert_mu -> mu).
+	c.insert_mu.lock()
+	defer {
+		c.insert_mu.unlock()
+	}
+	c.mu.lock()
+	if raw_key in c.cached_ptrs && raw_key !in c.owned_image_bytes {
+		c.mu.unlock()
+		return false
+	}
 	mut ptr := voidptr(unsafe { nil })
 	mut bytes := u64(0)
 	mut created := false
-	c.mu.lock()
 	if raw_key in c.owned_image_bytes {
 		existing := c.owned_image_bytes[raw_key]
 		if existing.len != owned.len {
@@ -311,15 +374,22 @@ pub fn (mut c MultimodalCache) insert_owned_image(key_in VisionCacheKey, num_tok
 		ptr = voidptr(c.owned_image_bytes[raw_key].data)
 		bytes = u64(c.owned_image_bytes[raw_key].len)
 	}
+	c.raw_pin_counts[raw_key] = (c.raw_pin_counts[raw_key] or { 0 }) + 1
 	c.mu.unlock()
 	ok := c.insert_image(key_in, num_tokens, ptr, bytes)
+	c.mu.lock()
+	cnt := c.raw_pin_counts[raw_key] or { 0 }
+	if cnt <= 1 {
+		c.raw_pin_counts.delete(raw_key)
+	} else {
+		c.raw_pin_counts[raw_key] = cnt - 1
+	}
 	if !ok && created {
-		c.mu.lock()
 		if raw_key in c.owned_image_bytes && raw_key !in c.cached_ptrs {
 			c.owned_image_bytes.delete(raw_key)
 		}
-		c.mu.unlock()
 	}
+	c.mu.unlock()
 	return ok
 }
 
@@ -422,6 +492,9 @@ pub fn (mut c MultimodalCache) insert_video_embeds(video_hash u64, tok EncodedVi
 	mut bytes := u64(0)
 	for f in tok.frames {
 		bytes += u64(f.embeds_f16.len) * 2
+		for ds in f.deepstack_features {
+			bytes += u64(ds.len) * 2
+		}
 	}
 	c.mu.lock()
 	defer {
@@ -437,14 +510,71 @@ pub fn (mut c MultimodalCache) insert_video_embeds(video_hash u64, tok EncodedVi
 	return true
 }
 
+pub fn (mut c MultimodalCache) register_raw_key_hash(key_in VisionCacheKey, img_hash u64) {
+	if !c.cfg.enabled || img_hash == 0 {
+		return
+	}
+	raw_key := vision_cache_key_string(key_in)
+	c.mu.lock()
+	defer {
+		c.mu.unlock()
+	}
+	if raw_key in c.cached_ptrs {
+		c.raw_key_hashes[raw_key] = img_hash
+	}
+}
+
+fn (c &MultimodalCache) is_raw_key_pinned_unlocked(raw_key string, pinned_hashes map[u64]bool) bool {
+	if (c.raw_pin_counts[raw_key] or { 0 }) > 0 {
+		return true
+	}
+	if pinned_hashes.len == 0 {
+		return false
+	}
+	if h := c.raw_key_hashes[raw_key] {
+		if h in pinned_hashes {
+			return true
+		}
+	}
+	if raw_key.starts_with('u64:') {
+		h := raw_key[4..].u64()
+		if h != 0 && h in pinned_hashes {
+			return true
+		}
+	}
+	return false
+}
+
+fn (c &MultimodalCache) is_video_pinned_unlocked(video_hash u64, pinned_hashes map[u64]bool) bool {
+	if pinned_hashes.len == 0 {
+		return false
+	}
+	if video_hash in pinned_hashes {
+		return true
+	}
+	if tok := c.cached_videos[video_hash] {
+		for f in tok.frames {
+			if f.img_hash != 0 && f.img_hash in pinned_hashes {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 fn (mut c MultimodalCache) evict_unpinned_entries(pinned_hashes map[u64]bool) int {
 	c.mu.lock()
 	defer {
 		c.mu.unlock()
 	}
 	mut evicted := 0
-	raw_keys := c.lru_order.clone()
-	for rk in raw_keys {
+	mut ri := 0
+	for ri < c.lru_order.len {
+		rk := c.lru_order[ri]
+		if c.is_raw_key_pinned_unlocked(rk, pinned_hashes) {
+			ri++
+			continue
+		}
 		c.remove_raw_entry_unlocked(rk)
 		evicted++
 	}
@@ -458,8 +588,13 @@ fn (mut c MultimodalCache) evict_unpinned_entries(pinned_hashes map[u64]bool) in
 		c.remove_embed_entry_unlocked(h)
 		evicted++
 	}
-	vid_keys := c.video_lru_order.clone()
-	for vh in vid_keys {
+	mut vi := 0
+	for vi < c.video_lru_order.len {
+		vh := c.video_lru_order[vi]
+		if c.is_video_pinned_unlocked(vh, pinned_hashes) {
+			vi++
+			continue
+		}
 		c.remove_video_entry_unlocked(vh)
 		evicted++
 	}
@@ -770,6 +905,8 @@ fn (mut c VisionEncoderCache) remove_img_alias_unlocked(img_hash u64, key string
 }
 
 fn (mut c VisionEncoderCache) remove_key_aliases_unlocked(key string) {
+	mut to_delete := []u64{}
+	mut to_update := map[u64][]string{}
 	for h, list in c.img_hash_to_keys {
 		mut found := false
 		for k in list {
@@ -788,10 +925,16 @@ fn (mut c VisionEncoderCache) remove_key_aliases_unlocked(key string) {
 			}
 		}
 		if out.len == 0 {
-			c.img_hash_to_keys.delete(h)
+			to_delete << h
 		} else {
-			c.img_hash_to_keys[h] = out
+			to_update[h] = out
 		}
+	}
+	for h in to_delete {
+		c.img_hash_to_keys.delete(h)
+	}
+	for h, out in to_update {
+		c.img_hash_to_keys[h] = out
 	}
 }
 

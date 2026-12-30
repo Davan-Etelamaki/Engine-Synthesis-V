@@ -12,8 +12,10 @@ import net
 import net.http as nhttp
 import scheduler
 import scheduler.core as sched_core
+import server.admin
 import server.infra
 import server.web_tools
+import sys
 
 fn apply_penalties_ref(mut logits []f32, history []u32, rep_pen f32, freq_pen f32, pres_pen f32) {
 	mut counts := map[u32]int{}
@@ -270,4 +272,445 @@ fn test_handle_sleep_preempts_only_when_sleep_spill_fn_wired() {
 		ok_box[0] = sched_ref.preempted_jobs.len
 	})
 	assert ok_box[0] == 1
+}
+
+fn test_http_handler_pointer_capture_and_flat_gc_heap() {
+	mut cs := config.new_config_store(config.RuntimeConfig{})
+	mut pt := kv_core.new_page_table(8, 16, false, false)
+	mut h := new_handler(mut cs, mut pt, ServerOptions{
+		host:    '0.0.0.0'
+		dry_run: true
+	})
+	h.ensure_callbacks_bound()
+	bound_ptr := h.callbacks_bound_ptr
+	assert bound_ptr == voidptr(&h)
+	handle_fn_ptr := voidptr(h.infra_st.handle_request_fn)
+	assert handle_fn_ptr != unsafe { nil }
+	assert h.infra_st.live_cidr_rules_fn != unsafe { nil }
+
+	// Verify callbacks capture &h by pointer (mutation visible on original h).
+	seq_before := h.req_seq
+	rid := h.openai_st.next_req_id_fn('ptrchk')
+	assert rid.starts_with('ptrchk-')
+	assert h.req_seq == seq_before + 1
+	assert h.infra_st.check_loopback_fn(nhttp.Request{
+		header: nhttp.new_header(key: .host, value: 'example.com')
+	}, '/health')
+	h.opts.host = '127.0.0.1:8888'
+	assert !h.infra_st.check_loopback_fn(nhttp.Request{
+		header: nhttp.new_header(key: .host, value: 'example.com')
+	}, '/health')
+	h.opts.host = '0.0.0.0'
+
+	mcp_req := nhttp.Request{
+		method: .post
+		url:    '/mcp'
+		data:   '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+	}
+	health_req := nhttp.Request{
+		method: .get
+		url:    '/health'
+	}
+	models_req := nhttp.Request{
+		method: .get
+		url:    '/v1/models'
+	}
+	// Warm up one-time allocations before taking the baseline heap snapshot.
+	for _ in 0 .. 20 {
+		assert h.infra_st.handle_request_fn(health_req, '127.0.0.1', true).status_code == 200
+		assert h.infra_st.handle_request_fn(models_req, '127.0.0.1', true).status_code == 200
+		assert h.handle_mcp(mcp_req).status_code == 200
+	}
+	_ = sys.trigger_host_gc_unmap()
+	gc_before := sys.read_host_gc_usage()
+	live_before := if gc_before.heap_bytes >= gc_before.free_bytes {
+		gc_before.heap_bytes - gc_before.free_bytes
+	} else {
+		u64(0)
+	}
+	for i in 0 .. 1000 {
+		req := if i % 2 == 0 { health_req } else { models_req }
+		r := h.infra_st.handle_request_fn(req, '127.0.0.1', true)
+		assert r.status_code == 200
+		if i < 200 {
+			rm := h.handle_mcp(mcp_req)
+			assert rm.status_code == 200
+		}
+	}
+	assert h.callbacks_bound_ptr == voidptr(&h)
+	assert h.callbacks_bound_ptr == bound_ptr
+	assert voidptr(h.infra_st.handle_request_fn) == handle_fn_ptr
+	_ = sys.trigger_host_gc_unmap()
+	gc_after := sys.read_host_gc_usage()
+	if gc_after.heap_bytes > 0 {
+		live_after := if gc_after.heap_bytes >= gc_after.free_bytes {
+			gc_after.heap_bytes - gc_after.free_bytes
+		} else {
+			u64(0)
+		}
+		growth := if live_after > live_before { live_after - live_before } else { u64(0) }
+		assert growth < u64(1024 * 1024), 'heap grew by ${growth} B over 1000 requests + 200 /mcp calls'
+	}
+}
+
+fn test_invalidate_evicted_dsa_pages_clears_radix_gdn_ring_and_unpinned_pages() {
+	mut cs := config.new_config_store(config.RuntimeConfig{})
+	mut pt := kv_core.new_page_table(8, 4, false, false)
+	mut sched := scheduler.new_scheduler(cs, unsafe { nil }, &pt)
+	p0 := pt.alloc_page(false) or { panic('alloc p0 failed') }
+	p1 := pt.alloc_page(false) or { panic('alloc p1 failed') }
+	p2 := pt.alloc_page(false) or { panic('alloc p2 failed') }
+	p3 := pt.alloc_page(false) or { panic('alloc p3 failed') }
+	p_keep := pt.alloc_page(false) or { panic('alloc p_keep failed') }
+	p_pin := pt.alloc_page(false) or { panic('alloc p_pin failed') }
+	// Branch A: [1,2,3,4] -> p0, [5,6,7,8] -> p1 (evicted!), [9,10,11,12] -> p2 (descendant with ckpt 11).
+	sched.radix_tree.insert_prefix_with_state([u32(1), 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+		[p0, p1, p2], 4, 11, 0)
+	// Branch B: [20,21,22,23] -> p_keep (must survive intact).
+	sched.radix_tree.insert_prefix_with_state([u32(20), 21, 22, 23], [p_keep], 4, 22, 0)
+	// Branch C: [30,31,32,33] -> p_pin (pinned in PageTable, evicted from DSA).
+	sched.radix_tree.insert_prefix_with_state([u32(30), 31, 32, 33], [p_pin], 4, 33, 0)
+	pt.pinned_sys_pages[p_pin] = 1
+	// Also test compacted_page_ids matching on Branch A's surviving ancestor or standalone node.
+	comp_idx := sched.radix_tree.insert_prefix_with_state([u32(40), 41, 42, 43], [p3], 4, -1, 0)
+	sched.radix_tree.nodes[comp_idx].compacted_page_ids = [p1]
+	// Seed GDN milestone + prefix ring record for ckpt 11 (unpinned) and ckpt 33 (pinned).
+	_ = sched.gdn_milestones.save_with_id(11, [f32(1.0)], [f32(2.0)], 12, unsafe { nil }, false)
+	sid, dhi, dlo := pt.prefix_ring.pack_all_layers([u32(1), 2, 3, 4], 0, [[u8(7)]], [][]u8{}) or {
+		panic('pack failed: ${err}')
+	}
+	sched.prefix_ring_records[11] = sched_core.PrefixRingRecord{
+		slot_id:   sid
+		digest_hi: dhi
+		digest_lo: dlo
+	}
+	// Clear owner_count/ref_count so p1, p2, p3 simulate radix-only pages (not live seq pages).
+	for pid in [p0, p1, p2, p3, p_keep] {
+		pt.pages[pid].owner_count = 0
+		pt.pages[pid].ref_count = 1
+	}
+	inv_n := admin.invalidate_evicted_dsa_pages(mut &pt, mut &sched, [p1, p_pin])
+	assert inv_n == 4, 'expected 4 invalidated nodes (p1, p2 descendant, compacted p3, p_pin), got ${inv_n}'
+	// Evicted branch stops before p1; dependent descendant and ckpt 11 are completely gone.
+	m_ev := sched.radix_tree.match_prefix_full([u32(1), 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], 4)
+	assert m_ev.matched_tokens == 4
+	assert m_ev.page_ids == [p0]
+	assert m_ev.gdn_checkpoint_id == -1
+	assert 11 !in sched.prefix_ring_records
+	assert !pt.prefix_ring.slots[sid].in_flight
+	// Compacted node referencing p1 is gone.
+	m_comp := sched.radix_tree.match_prefix_full([u32(40), 41, 42, 43], 4)
+	assert m_comp.matched_tokens == 0
+	// Unpinned evicted/dependent pages freed; pinned p_pin invalidated in radix but NOT freed in PageTable.
+	assert pt.pages[p1].state == .free_page
+	assert pt.pages[p2].state == .free_page
+	assert pt.pages[p3].state == .free_page
+	assert pt.pages[p_pin].state != .free_page
+	m_pin := sched.radix_tree.match_prefix_full([u32(30), 31, 32, 33], 4)
+	assert m_pin.matched_tokens == 0
+	// Unrelated Branch B and ancestor p0 survive untouched.
+	m_keep := sched.radix_tree.match_prefix_full([u32(20), 21, 22, 23], 4)
+	assert m_keep.matched_tokens == 4
+	assert m_keep.page_ids == [p_keep]
+	assert m_keep.gdn_checkpoint_id == 22
+	assert pt.pages[p0].state != .free_page
+	assert pt.pages[p_keep].state != .free_page
+	// Ensure zero live radix nodes reference p1 or p_pin.
+	for i := 1; i < sched.radix_tree.nodes.len; i++ {
+		n := sched.radix_tree.nodes[i]
+		if !n.alive {
+			continue
+		}
+		assert n.page_id != p1 && n.page_id != p_pin
+		assert p1 !in n.compacted_page_ids && p_pin !in n.compacted_page_ids
+		assert !(n.page_id < 0 && n.compacted_page_ids.len == 0 && n.children.len == 0), 'hollow zombie radix node left alive at idx=${i}'
+	}
+
+	// Passing both ancestor and descendant explicitly must still unlink deepest-first
+	// with zero alive hollow zombie nodes regardless of map iteration order.
+	mut pt2 := kv_core.new_page_table(8, 4, false, false)
+	mut sched2 := scheduler.new_scheduler(cs, unsafe { nil }, &pt2)
+	a0 := pt2.alloc_page(false) or { panic('alloc a0 failed') }
+	a1 := pt2.alloc_page(false) or { panic('alloc a1 failed') }
+	a2 := pt2.alloc_page(false) or { panic('alloc a2 failed') }
+	a3 := pt2.alloc_page(false) or { panic('alloc a3 failed') }
+	sched2.radix_tree.insert_prefix_with_state([u32(100), 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115],
+		[a0, a1, a2, a3], 4, -1, 0)
+	for pid in [a0, a1, a2, a3] {
+		pt2.pages[pid].owner_count = 0
+		pt2.pages[pid].ref_count = 1
+	}
+	inv2 := admin.invalidate_evicted_dsa_pages(mut &pt2, mut &sched2, [a1, a2, a3])
+	assert inv2 == 3, 'expected 3 invalidated nodes (a1, a2, a3), got ${inv2}'
+	m2 := sched2.radix_tree.match_prefix_full([u32(100), 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115], 4)
+	assert m2.matched_tokens == 4 && m2.page_ids == [a0]
+	assert pt2.pages[a0].state != .free_page
+	assert pt2.pages[a1].state == .free_page
+	assert pt2.pages[a2].state == .free_page
+	assert pt2.pages[a3].state == .free_page
+	for i := 1; i < sched2.radix_tree.nodes.len; i++ {
+		n := sched2.radix_tree.nodes[i]
+		if !n.alive {
+			continue
+		}
+		assert n.page_id != a1 && n.page_id != a2 && n.page_id != a3
+		assert !(n.page_id < 0 && n.compacted_page_ids.len == 0 && n.children.len == 0), 'hollow zombie radix node left alive at idx=${i}'
+	}
+}
+
+fn test_recent_reqs_unified_lock_and_watchdog_nil_metrics_guard() {
+	mut cs := config.new_config_store(config.RuntimeConfig{})
+	mut pt := kv_core.new_page_table(4, 4, false, false)
+	mut h := new_handler(mut cs, mut pt, ServerOptions{
+		host:    '0.0.0.0'
+		dry_run: true
+	})
+	h.ensure_callbacks_bound()
+	// new_handler must leave callbacks unbound until caller invokes at its final address.
+	mut h_raw := new_handler(mut cs, mut pt, ServerOptions{
+		host:    '0.0.0.0'
+		dry_run: true
+	})
+	assert h_raw.callbacks_bound_ptr == unsafe { nil }
+
+	// Concurrent writers and readers on recent_reqs share ServerInfraState.mu cleanly.
+	mut h_ptr := &h
+	mut w_threads := []thread{}
+	for wi in 0 .. 4 {
+		w_threads << spawn fn [mut h_ptr, wi] () {
+			for i in 0 .. 40 {
+				h_ptr.record_recent_request(wi * 100 + i, i, 1.5, 42.0, 'stop')
+			}
+		}()
+	}
+	mut r_threads := []thread{}
+	for _ in 0 .. 4 {
+		r_threads << spawn fn [mut h_ptr] () {
+			for _ in 0 .. 40 {
+				snap := h_ptr.infra_st.snapshot_recent_requests()
+				assert snap.len <= 32
+				adm := h_ptr.admin_st.recent_reqs_fn()
+				assert adm.len <= 32
+				for e in snap {
+					assert e.finish_reason == 'stop'
+				}
+			}
+		}()
+	}
+	for t in w_threads {
+		t.wait()
+	}
+	for t in r_threads {
+		t.wait()
+	}
+	final_snap := h.infra_st.snapshot_recent_requests()
+	assert final_snap.len == 32
+
+	// Watchdog must treat nil metrics as NOT idle (fail-closed).
+	mut h_nil := Handler{
+		cfg_store:    cs
+		sched:        unsafe { nil }
+		metrics:      unsafe { nil }
+		loop_breaker: contracts.LoopBreakerPort(&infra.UnwiredLoopBreaker{})
+	}
+	assert !h_nil.is_rss_watchdog_idle()
+	assert !h_nil.check_host_rss_watchdog_at(100_000, u64(64) * 1024 * 1024 * 1024)
+
+	// Telemetry fallback returns explicit 'unavailable' marker when refs are nil (no silent zero-fab).
+	mut h_unw := new_handler(mut cs, mut pt, ServerOptions{ dry_run: true })
+	mut empty_infra := infra.ServerInfraState{
+		tel_bus: unsafe { nil }
+	}
+	h_unw.infra_st = &empty_infra
+	mut m := infra.ServerMetrics{}
+	m.active_jobs = 2
+	m.sync_gpu_health_active_requests()
+	assert h_unw.infra_st.cancel_pipe == unsafe { nil }
+	cp := h_unw.infra_st.ensure_cancel_pipe('unit_test')
+	assert cp != unsafe { nil }
+	h_unw.infra_st.close_all()
+
+	// Verify telemetry probes are wired live by new_handler and reported by telemetry_probe_status.
+	heat_st, vis_st := h.sched.telemetry_probe_status()
+	assert heat_st == .active && vis_st == .active
+	assert h.sched.expert_heat_sampling_mode() == 'sampled'
+	assert h.get_telemetry_snapshot().expert_heat_mode == 'sampled'
+	assert h.get_telemetry_snapshot().vision_cache_entries == 0
+}
+
+fn test_extract_candidate_logits_for_ids_full_vocab_and_packed() {
+	mut full := []f32{len: 262144, init: f32(-9.5)}
+	full[0] = f32(-777.0)
+	full[1] = f32(-888.0)
+	full[12345] = f32(3.25)
+	full[200001] = f32(-1.75)
+	req_ids := [u32(12345), u32(200001)]
+	idx_map := {
+		u32(12345):  0
+		u32(200001): 1
+	}
+
+	// (a) Full-vocab vector (is_full_vocab=true) always indexes by token ID, even when len == requested_ids.len.
+	got_single := extract_candidate_logits_for_ids(full, req_ids, map[u32]int{}, 0, true) or {
+		panic('full-vocab single extract failed: ${err}')
+	}
+	assert got_single == [f32(3.25), f32(-1.75)]
+	got_batch_full := extract_candidate_logits_for_ids(full, req_ids, idx_map, 2, true) or {
+		panic('full-vocab batch extract failed: ${err}')
+	}
+	assert got_batch_full == [f32(3.25), f32(-1.75)]
+	got_perm := extract_candidate_logits_for_ids([f32(11.0), f32(22.0)], [u32(1), u32(0)],
+		map[u32]int{}, 0, true) or { panic('full-vocab permutation failed: ${err}') }
+	assert got_perm == [f32(22.0), f32(11.0)]
+	got_dup_full := extract_candidate_logits_for_ids(full, [u32(12345), u32(12345)],
+		map[u32]int{}, 0, true) or { panic('full-vocab duplicate failed: ${err}') }
+	assert got_dup_full == [f32(3.25), f32(3.25)]
+
+	// (b) Packed vector (is_full_vocab=false, len == packed_len == 2) gathers via packed_idx_map and fails closed on missing/OOB entries.
+	packed := [f32(10.5), f32(-4.25)]
+	swapped_map := {
+		u32(12345):  1
+		u32(200001): 0
+	}
+	got_packed := extract_candidate_logits_for_ids(packed, req_ids, swapped_map, 2, false) or {
+		panic('packed extract failed: ${err}')
+	}
+	assert got_packed == [f32(-4.25), f32(10.5)]
+	got_packed_direct := extract_candidate_logits_for_ids(packed, req_ids, map[u32]int{}, 0, false) or {
+		panic('packed direct extract failed: ${err}')
+	}
+	assert got_packed_direct == [f32(10.5), f32(-4.25)]
+	got_dup_packed := extract_candidate_logits_for_ids(packed, [u32(12345), u32(12345)],
+		swapped_map, 2, false) or { panic('packed duplicate failed: ${err}') }
+	assert got_dup_packed == [f32(-4.25), f32(-4.25)]
+	mut missing_key_failed := false
+	_ = extract_candidate_logits_for_ids(packed, req_ids, {
+		u32(12345): 1
+	}, 2, false) or {
+		missing_key_failed = true
+		[]f32{}
+	}
+	assert missing_key_failed
+	mut neg_uidx_failed := false
+	_ = extract_candidate_logits_for_ids(packed, req_ids, {
+		u32(12345):  -1
+		u32(200001): 0
+	}, 2, false) or {
+		neg_uidx_failed = true
+		[]f32{}
+	}
+	assert neg_uidx_failed
+	mut oob_uidx_failed := false
+	_ = extract_candidate_logits_for_ids(packed, req_ids, {
+		u32(12345):  2
+		u32(200001): 0
+	}, 2, false) or {
+		oob_uidx_failed = true
+		[]f32{}
+	}
+	assert oob_uidx_failed
+	mut wrong_mode_failed := false
+	_ = extract_candidate_logits_for_ids(full, req_ids, idx_map, 2, false) or {
+		wrong_mode_failed = true
+		[]f32{}
+	}
+	assert wrong_mode_failed
+
+	// (c) OOB token IDs (including u32 >= 2^31 signed overflow) fail closed in extraction and pre-forward validation.
+	mut oob_failed := false
+	_ = extract_candidate_logits_for_ids(full, [u32(262144)], map[u32]int{}, 0, true) or {
+		oob_failed = true
+		[]f32{}
+	}
+	assert oob_failed
+	mut overflow_failed := false
+	_ = extract_candidate_logits_for_ids(full, [u32(0x8000_0000)], map[u32]int{}, 0, true) or {
+		overflow_failed = true
+		[]f32{}
+	}
+	assert overflow_failed
+	validate_candidate_token_ids([u32(262143)], 262144) or { panic(err) }
+	mut pre_oob_failed := false
+	validate_candidate_token_ids([u32(262144)], 262144) or { pre_oob_failed = true }
+	assert pre_oob_failed
+
+	// (d) Empty raw_logits and empty requested_ids fail closed.
+	mut empty_raw_failed := false
+	_ = extract_candidate_logits_for_ids([]f32{}, req_ids, idx_map, 2, true) or {
+		empty_raw_failed = true
+		[]f32{}
+	}
+	assert empty_raw_failed
+	mut empty_req_failed := false
+	_ = extract_candidate_logits_for_ids(full, []u32{}, map[u32]int{}, 0, true) or {
+		empty_req_failed = true
+		[]f32{}
+	}
+	assert empty_req_failed
+
+	// (e) Guard remapping: non-candidate token 1 must NOT alias candidate slot 1 (tid 200001).
+	mut unaliased := got_batch_full.clone()
+	st_noncand := JobForwardState{
+		candidate_token_ids: req_ids
+		params:              contracts.SamplerParams{
+			repetition_penalty: f32(2.0)
+			frequency_penalty:  f32(0.0)
+			presence_penalty:   f32(0.0)
+		}
+		logit_bias:          {
+			1: f32(0.5)
+		}
+	}
+	apply_host_candidate_logit_guards(mut unaliased, [u32(10), u32(1), u32(1)], &st_noncand,
+		f32(0.0))
+	assert unaliased == [f32(3.25), f32(-1.75)]
+
+	// Matching candidate token 200001 (even with prefix.len == 1) DOES modify slot 1: -1.75 * 2.0 + 0.5 = -3.0.
+	mut matched := got_batch_full.clone()
+	st_cand := JobForwardState{
+		candidate_token_ids: req_ids
+		params:              contracts.SamplerParams{
+			repetition_penalty: f32(2.0)
+			frequency_penalty:  f32(0.0)
+			presence_penalty:   f32(0.0)
+		}
+		logit_bias:          {
+			200001: f32(0.5)
+		}
+	}
+	apply_host_candidate_logit_guards(mut matched, [u32(200001)], &st_cand, f32(0.0))
+	assert matched.len == req_ids.len
+	assert math.abs(f64(matched[0]) - 3.25) < 1e-6
+	assert math.abs(f64(matched[1]) - (-3.0)) < 1e-6
+
+	// Frequency/presence penalties fire even when repetition_penalty == 1.0.
+	mut fp_only := got_batch_full.clone()
+	st_fp := JobForwardState{
+		candidate_token_ids: req_ids
+		params:              contracts.SamplerParams{
+			repetition_penalty: f32(1.0)
+			frequency_penalty:  f32(0.5)
+			presence_penalty:   f32(0.25)
+		}
+	}
+	apply_host_candidate_logit_guards(mut fp_only, [u32(12345), u32(12345)], &st_fp, f32(0.0))
+	assert math.abs(f64(fp_only[0]) - 2.0) < 1e-6
+	assert math.abs(f64(fp_only[1]) - (-1.75)) < 1e-6
+
+	// Duplicate requested_ids receive exact penalty (no double-count) and bias in all matching slots.
+	mut dup_guarded := [f32(3.25), f32(3.25)]
+	st_dup := JobForwardState{
+		candidate_token_ids: [u32(12345), u32(12345)]
+		params:              contracts.SamplerParams{
+			repetition_penalty: f32(1.0)
+			frequency_penalty:  f32(0.5)
+			presence_penalty:   f32(0.0)
+		}
+		logit_bias:          {
+			12345: f32(0.25)
+		}
+	}
+	apply_host_candidate_logit_guards(mut dup_guarded, [u32(12345)], &st_dup, f32(0.0))
+	assert math.abs(f64(dup_guarded[0]) - 3.0) < 1e-6
+	assert math.abs(f64(dup_guarded[1]) - 3.0) < 1e-6
 }

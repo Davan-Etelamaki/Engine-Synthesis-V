@@ -6,6 +6,8 @@ pub const suffix_dh_table_size = 16384
 pub const suffix_dh_table_mask = suffix_dh_table_size - 1
 pub const suffix_dh_bucket_ways = 16
 pub const suffix_dh_max_match = 128
+pub const suffix_dh_max_tokens = 32768
+pub const suffix_dh_trim_keep = suffix_dh_max_tokens / 2
 const suffix_dh_sentinel = u32(0xffffffff)
 
 pub struct DualHashSuffixIndex {
@@ -52,17 +54,8 @@ fn (mut idx DualHashSuffixIndex) reset() {
 	idx.tokens.clear()
 }
 
-fn (mut idx DualHashSuffixIndex) ingest(tokens []u32) {
-	if tokens.len == 0 {
-		return
-	}
-	idx.ensure_init()
-	if idx.tokens.len > 0 {
-		idx.tokens << suffix_dh_sentinel
-	}
-	base := idx.tokens.len
-	idx.tokens << tokens
-	for i := 0; i < tokens.len; i++ {
+fn (mut idx DualHashSuffixIndex) index_range(base int, count int) {
+	for i := 0; i < count; i++ {
 		p := base + i
 		if i >= 2 {
 			b3 := dh_hash_gram(idx.tokens, p - 2, 3)
@@ -85,6 +78,58 @@ fn (mut idx DualHashSuffixIndex) ingest(tokens []u32) {
 			idx.counts_8[b8] = if c8 < 16 { c8 + 1 } else { u8(16 + ((int(c8) + 1) & 15)) }
 		}
 	}
+}
+
+fn (mut idx DualHashSuffixIndex) ingest(tokens []u32) {
+	if tokens.len == 0 {
+		return
+	}
+	idx.ensure_init()
+	need_sep := if idx.tokens.len > 0 { 1 } else { 0 }
+	if idx.tokens.len + need_sep + tokens.len > suffix_dh_max_tokens {
+		if tokens.len >= suffix_dh_max_tokens {
+			tail := tokens[tokens.len - suffix_dh_max_tokens..]
+			idx.reset()
+			idx.tokens << tail
+			idx.index_range(0, tail.len)
+			return
+		}
+		max_keep := suffix_dh_max_tokens - tokens.len - 1
+		keep_cap := if max_keep < suffix_dh_trim_keep { max_keep } else { suffix_dh_trim_keep }
+		mut prev := []u32{}
+		if keep_cap > 0 && idx.tokens.len > 0 {
+			start := if idx.tokens.len > keep_cap { idx.tokens.len - keep_cap } else { 0 }
+			prev = idx.tokens[start..].clone()
+		}
+		idx.reset()
+		mut p_start := 0
+		for p_start < prev.len && prev[p_start] == suffix_dh_sentinel {
+			p_start++
+		}
+		mut p_end := prev.len
+		for p_end > p_start && prev[p_end - 1] == suffix_dh_sentinel {
+			p_end--
+		}
+		if p_end > p_start {
+			kept := unsafe { prev[p_start..p_end] }
+			idx.tokens << kept
+			mut run_start := 0
+			for i := 0; i <= kept.len; i++ {
+				if i == kept.len || kept[i] == suffix_dh_sentinel {
+					if i > run_start {
+						idx.index_range(run_start, i - run_start)
+					}
+					run_start = i + 1
+				}
+			}
+		}
+	}
+	if idx.tokens.len > 0 {
+		idx.tokens << suffix_dh_sentinel
+	}
+	base := idx.tokens.len
+	idx.tokens << tokens
+	idx.index_range(base, tokens.len)
 }
 
 fn (idx &DualHashSuffixIndex) probe_bucket(context []u32, gram_len int, max_len int, min_conf f32) []u32 {

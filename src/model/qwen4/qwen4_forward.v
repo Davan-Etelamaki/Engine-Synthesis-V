@@ -656,6 +656,12 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch &infra.ForwardBatch) !infra.Forw
 		}
 	}
 	use_rope_positions := !batch.dry_run && batch.image_spans.len == 0 && batch.rope_positions.len > 0 && m.kv_bufs.d_rope_positions != unsafe { nil }
+	moe_budget_active := !batch.is_prefill && rows > 1 && m.cfg.moe_spec_budget > 0
+	if moe_budget_active && bsz > 1 && rows % bsz != 0 {
+		return error('qwen4_forward: moe_spec_budget requires rows(${rows}) divisible by bsz(${bsz})')
+	}
+	moe_budget_root_stride := if !moe_budget_active { 0 } else if bsz <= 1 { rows } else { rows / bsz }
+	moe_budget_launch := moe_budget_active && moe_budget_root_stride > 1
 	gkey := cuda.GraphBucketKey{
 		bucket_rows:            if batch.is_prefill {
 			bsz
@@ -698,7 +704,10 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch &infra.ForwardBatch) !infra.Forw
 		lm_head_screen:         !batch.is_prefill && rows >= 1 && rows <= 16 && m.cfg.lm_head_screen_enabled && m.act.lm_head_exl3 && m.act.lm_head_bpw > 4 && m.act.lm_head_screen_hi != unsafe { nil } && m.act.lm_head_screen_sc != unsafe { nil }
 		moe_conf_topk:          !batch.is_prefill && rows >= 2 && m.cfg.moe_conf_topk
 		moe_conf_thresh:        if !batch.is_prefill && rows >= 2 && m.cfg.moe_conf_topk { m.cfg.moe_conf_thresh } else { f32(0.0) }
-		moe_budget_tokens:      if !batch.is_prefill && rows > bsz && rows % bsz == 0 && m.cfg.moe_spec_budget > 0 { m.cfg.moe_spec_budget } else { 0 }
+		moe_budget_tokens:      if moe_budget_launch { m.cfg.moe_spec_budget } else { 0 }
+		moe_budget_rows:        if moe_budget_launch { rows } else { 0 }
+		moe_budget_top_k:       if moe_budget_launch { top_k } else { 0 }
+		moe_budget_root_stride: if moe_budget_launch { moe_budget_root_stride } else { 0 }
 		aqua_active:            m.weight_loader != unsafe { nil } && m.weight_loader.aqua_state.enabled
 		sgf_active:             m.weight_loader != unsafe { nil } && m.weight_loader.aqua_state.sgf_enabled
 		lora_id:                m.lora_stack.graph_cache_key()

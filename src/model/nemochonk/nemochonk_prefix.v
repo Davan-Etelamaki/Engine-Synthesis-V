@@ -8,7 +8,28 @@ const nc_dsa_page_magic = u32(0x4E434453) // "NCDS"
 const nc_dsa_page_version = u32(2)
 const nc_dsa_page_hdr_bytes = 44
 const nc_dsa_page_flag_pending_mtp_h = u32(1)
-const nc_dsa_page_cache_max_pages = 1024
+const nc_dsa_page_cache_default_max_bytes = u64(1024) * 1024 * 1024
+
+@[inline]
+fn nc_dsa_cache_limit(max_bytes u64) u64 {
+	return if max_bytes > 0 { max_bytes } else { nc_dsa_page_cache_default_max_bytes }
+}
+
+fn nc_dsa_cached_page_is_full_interior(data []u8, page_size int, mtp_active bool) bool {
+	if data.len < nc_dsa_page_hdr_bytes {
+		return false
+	}
+	if int(nc_get_u32_le(data, 8)) != page_size {
+		return false
+	}
+	if (nc_get_u32_le(data, 40) & nc_dsa_page_flag_pending_mtp_h) != 0 {
+		return false
+	}
+	if mtp_active && int(nc_get_u32_le(data, 36)) != page_size {
+		return false
+	}
+	return true
+}
 
 fn nc_gdp_layer_strides(cfg &manifest.ModelConfig) (u64, u64, u64, u64) {
 	gdp_hv := if cfg.gdp_n_v_heads > 0 { cfg.gdp_n_v_heads } else { 32 }
@@ -307,6 +328,9 @@ pub fn (mut m NemoChonkEngine) restore_nc_slot_milestone(slot int, gdn_src voidp
 		}
 	}
 	m.clear_nemochonk_slot_verify_state(slot)
+	if slot < m.nc.dsa.dsa_kv_lens.len {
+		m.nc.dsa.dsa_kv_lens[slot] = 0
+	}
 	if slot < m.nc.dsa.mtp_dsa_kv_lens.len {
 		m.nc.dsa.mtp_dsa_kv_lens[slot] = 0
 	}
@@ -329,6 +353,10 @@ fn (mut m NemoChonkEngine) export_nc_dsa_page_slice(sid int, page_idx int, page_
 	slot_cap := if sid < m.nc.dsa.dsa_slot_caps.len { m.nc.dsa.dsa_slot_caps[sid] } else { 0 }
 	if end_tok > slot_cap {
 		return error('export_nc_dsa_page_slice: slot=${sid} range ${start_tok}..${end_tok} exceeds slot_cap=${slot_cap}')
+	}
+	kv_len := if sid < m.nc.dsa.dsa_kv_lens.len { m.nc.dsa.dsa_kv_lens[sid] } else { 0 }
+	if end_tok > kv_len {
+		return error('export_nc_dsa_page_slice: slot=${sid} range ${start_tok}..${end_tok} exceeds dsa_kv_len=${kv_len}')
 	}
 	dsa_use_fp8 := m.nc.dsa.dsa_use_fp8
 	mut mtp_rows := 0
@@ -373,6 +401,9 @@ fn (mut m NemoChonkEngine) export_nc_dsa_page_slice(sid int, page_idx int, page_
 	kv_rb, ik_rb, kvs_rb, iks_rb := nc_dsa_row_bytes(&m.manifest.cfg, dsa_use_fp8)
 	payload_bytes := nc_dsa_page_payload_bytes(n_dsa, page_size, mtp_rows, has_pending_mtp_h,
 		pend_h_bytes, dsa_use_fp8, kv_rb, ik_rb, kvs_rb, iks_rb)
+	if payload_bytes > u64(max_i32) - u64(nc_dsa_page_hdr_bytes) {
+		return error('export_nc_dsa_page_slice: page byte size overflows i32 (payload=${payload_bytes})')
+	}
 	total_bytes := u64(nc_dsa_page_hdr_bytes) + payload_bytes
 	mut buf := []u8{len: int(total_bytes)}
 	nc_write_dsa_page_header(mut buf, page_size, n_dsa, mtp_rows, has_pending_mtp_h, dsa_use_fp8,
@@ -671,22 +702,102 @@ fn (mut m NemoChonkEngine) import_nc_dsa_page_slice(sid int, page_idx int, data 
 	return if m.nc.weights.mtp.active { mtp_rows } else { 0 }, restore_pend_h
 }
 
-fn (mut m NemoChonkEngine) store_nc_dsa_page_cache_bounded(pid int, data []u8) {
-	if pid !in m.nc.dsa.dsa_page_cache && m.nc.dsa.dsa_page_cache.len >= nc_dsa_page_cache_max_pages {
-		// Evict the lowest page id deterministically to cap V-heap memory.
+fn (mut m NemoChonkEngine) store_nc_dsa_page_cache_bounded(pid int, data []u8, protected_pids []int) {
+	m.nc.dsa.dsa_cache_mu.@lock()
+	defer {
+		m.nc.dsa.dsa_cache_mu.unlock()
+	}
+	limit := nc_dsa_cache_limit(m.nc.dsa.dsa_cache_max_bytes)
+	new_bytes := u64(data.len)
+	if old_data := m.nc.dsa.dsa_page_cache[pid] {
+		old_b := u64(old_data.len)
+		m.nc.dsa.dsa_cache_bytes = if m.nc.dsa.dsa_cache_bytes >= old_b {
+			m.nc.dsa.dsa_cache_bytes - old_b
+		} else {
+			0
+		}
+		m.nc.dsa.dsa_page_cache.delete(pid)
+		m.nc.dsa.dsa_cache_lru.delete(pid)
+	}
+	for m.nc.dsa.dsa_page_cache.len > 0
+		&& (new_bytes > limit || m.nc.dsa.dsa_cache_bytes > limit - new_bytes) {
 		mut victim := -1
+		mut oldest_seq := max_u64
 		for k, _ in m.nc.dsa.dsa_page_cache {
-			if victim < 0 || k < victim {
+			if k == pid || k in protected_pids {
+				continue
+			}
+			seq := m.nc.dsa.dsa_cache_lru[k] or { u64(0) }
+			if victim < 0 || seq < oldest_seq || (seq == oldest_seq && k < victim) {
+				oldest_seq = seq
 				victim = k
 			}
 		}
-		if victim >= 0 {
-			m.nc.dsa.dsa_page_cache.delete(victim)
+		if victim < 0 {
+			break
 		}
+		vb := u64(m.nc.dsa.dsa_page_cache[victim].len)
+		m.nc.dsa.dsa_cache_bytes = if m.nc.dsa.dsa_cache_bytes >= vb {
+			m.nc.dsa.dsa_cache_bytes - vb
+		} else {
+			0
+		}
+		m.nc.dsa.dsa_page_cache.delete(victim)
+		m.nc.dsa.dsa_cache_lru.delete(victim)
 	}
+	m.nc.dsa.dsa_cache_seq++
 	m.nc.dsa.dsa_page_cache[pid] = data
+	m.nc.dsa.dsa_cache_bytes += new_bytes
+	m.nc.dsa.dsa_cache_lru[pid] = m.nc.dsa.dsa_cache_seq
 }
 
+pub fn (mut m NemoChonkEngine) evict_dsa_page_cache_for_pressure_except(target_free_bytes u64, protected_pids []int) (int, []int, u64) {
+	m.nc.dsa.dsa_cache_mu.@lock()
+	defer {
+		m.nc.dsa.dsa_cache_mu.unlock()
+	}
+	if target_free_bytes == 0 || m.nc.dsa.dsa_page_cache.len == 0 {
+		return 0, []int{}, u64(0)
+	}
+	mut evicted_pids := []int{}
+	mut freed := u64(0)
+	for freed < target_free_bytes && m.nc.dsa.dsa_page_cache.len > 0 {
+		mut victim := -1
+		mut oldest_seq := max_u64
+		for k, _ in m.nc.dsa.dsa_page_cache {
+			if k in protected_pids {
+				continue
+			}
+			seq := m.nc.dsa.dsa_cache_lru[k] or { u64(0) }
+			if victim < 0 || seq < oldest_seq || (seq == oldest_seq && k < victim) {
+				oldest_seq = seq
+				victim = k
+			}
+		}
+		if victim < 0 {
+			break
+		}
+		vb := u64(m.nc.dsa.dsa_page_cache[victim].len)
+		m.nc.dsa.dsa_page_cache.delete(victim)
+		m.nc.dsa.dsa_cache_lru.delete(victim)
+		m.nc.dsa.dsa_cache_bytes = if m.nc.dsa.dsa_cache_bytes >= vb {
+			m.nc.dsa.dsa_cache_bytes - vb
+		} else {
+			0
+		}
+		freed += vb
+		evicted_pids << victim
+	}
+	if m.nc.dsa.dsa_page_cache.len == 0 {
+		m.nc.dsa.dsa_page_cache = map[int][]u8{}
+		m.nc.dsa.dsa_cache_lru = map[int]u64{}
+		m.nc.dsa.dsa_cache_bytes = 0
+	}
+	return evicted_pids.len, evicted_pids, freed
+}
+
+// Note: dsa_cache_mu is released across CUDA D2H/sync; concurrent pressure callers
+// should pass active page_ids to evict_dsa_page_cache_for_pressure_except.
 pub fn (mut m NemoChonkEngine) capture_nc_prefix_pages(sid int, page_ids []int, page_size int) ! {
 	if page_ids.len == 0 || page_size <= 0 {
 		return
@@ -694,12 +805,32 @@ pub fn (mut m NemoChonkEngine) capture_nc_prefix_pages(sid int, page_ids []int, 
 	if nc_dsa_layer_count(m) <= 0 {
 		return
 	}
+	mtp_active := m.nc.weights.mtp.active
 	for pi, pid in page_ids {
 		if pid < 0 {
 			return error('capture_nc_prefix_pages: invalid pid=${pid} at index ${pi}')
 		}
+		if pi < page_ids.len - 1 {
+			m.nc.dsa.dsa_cache_mu.@lock()
+			mut skip_cached := false
+			if cached := m.nc.dsa.dsa_page_cache[pid] {
+				if nc_dsa_cached_page_is_full_interior(cached, page_size, mtp_active) {
+					m.nc.dsa.dsa_cache_seq++
+					m.nc.dsa.dsa_cache_lru[pid] = m.nc.dsa.dsa_cache_seq
+					skip_cached = true
+				}
+			}
+			m.nc.dsa.dsa_cache_mu.unlock()
+			if skip_cached {
+				continue
+			}
+		}
 		slice := m.export_nc_dsa_page_slice(sid, pi, page_size)!
-		m.store_nc_dsa_page_cache_bounded(pid, slice)
+		if pi != page_ids.len - 1 && slice.len >= nc_dsa_page_hdr_bytes
+			&& (nc_get_u32_le(slice, 40) & nc_dsa_page_flag_pending_mtp_h) != 0 {
+			return error('capture_nc_prefix_pages: interior page index=${pi} pid=${pid} carries pending_mtp_h flag')
+		}
+		m.store_nc_dsa_page_cache_bounded(pid, slice, page_ids)
 	}
 }
 
@@ -714,11 +845,18 @@ pub fn (mut m NemoChonkEngine) restore_nc_prefix_pages(sid int, page_ids []int, 
 	mut restored_pend_valid := false
 	mut restored_pend_pos := 0
 	if nc_dsa_layer_count(m) > 0 {
+		mut cached_pages := [][]u8{cap: page_ids.len}
+		m.nc.dsa.dsa_cache_mu.@lock()
 		for pi, pid in page_ids {
-			if pid !in m.nc.dsa.dsa_page_cache {
+			page_data := m.nc.dsa.dsa_page_cache[pid] or {
+				m.nc.dsa.dsa_cache_mu.unlock()
 				return error('restore_nc_prefix_pages: missing cached DSA page pid=${pid} at index ${pi}')
 			}
+			m.nc.dsa.dsa_cache_seq++
+			m.nc.dsa.dsa_cache_lru[pid] = m.nc.dsa.dsa_cache_seq
+			cached_pages << page_data
 		}
+		m.nc.dsa.dsa_cache_mu.unlock()
 		if (m.device_arena == unsafe { nil } || !m.device_arena.dry_run) && cuda.is_cuda_enabled() {
 			// Pre-size slot DSA capacity ONCE and batch all H2D copies behind a single sync.
 			total_needed_pos := page_ids.len * page_size - 1
@@ -727,7 +865,7 @@ pub fn (mut m NemoChonkEngine) restore_nc_prefix_pages(sid int, page_ids []int, 
 			mut srcs := []voidptr{}
 			mut sizes := []u64{}
 			for pi, pid in page_ids {
-				data := m.nc.dsa.dsa_page_cache[pid]
+				data := cached_pages[pi]
 				ps_hdr, n_dsa, mtp_rows, has_pending_mtp_h, dsa_use_fp8, kv_rb, ik_rb, kvs_rb, iks_rb := nc_validate_dsa_page_header(m,
 					data)!
 				if ps_hdr != page_size {
@@ -871,9 +1009,8 @@ pub fn (mut m NemoChonkEngine) restore_nc_prefix_pages(sid int, page_ids []int, 
 				}
 			}
 		} else {
-			for pi, pid in page_ids {
-				mtp_rows, has_pend_h := m.import_nc_dsa_page_slice(sid, pi,
-					m.nc.dsa.dsa_page_cache[pid])!
+			for pi, _ in page_ids {
+				mtp_rows, has_pend_h := m.import_nc_dsa_page_slice(sid, pi, cached_pages[pi])!
 				if m.nc.weights.mtp.active && restored_mtp_len == pi * page_size && mtp_rows > 0 {
 					restored_mtp_len = pi * page_size + mtp_rows
 					if pi == page_ids.len - 1 && has_pend_h && mtp_rows == page_size - 1 {
@@ -932,9 +1069,15 @@ pub fn (mut m NemoChonkEngine) export_nc_kv_page_bytes(pid int) ![]u8 {
 	if pid < 0 {
 		return error('export_nc_kv_page_bytes: invalid page id ${pid}')
 	}
+	m.nc.dsa.dsa_cache_mu.@lock()
+	defer {
+		m.nc.dsa.dsa_cache_mu.unlock()
+	}
 	payload := m.nc.dsa.dsa_page_cache[pid] or {
 		return error('export_nc_kv_page_bytes: page ${pid} not cached')
 	}
+	m.nc.dsa.dsa_cache_seq++
+	m.nc.dsa.dsa_cache_lru[pid] = m.nc.dsa.dsa_cache_seq
 	return payload.clone()
 }
 
@@ -943,11 +1086,30 @@ pub fn (mut m NemoChonkEngine) import_nc_kv_page_bytes(pid int, data []u8) ! {
 		return error('import_nc_kv_page_bytes: invalid page id ${pid}')
 	}
 	_, _, _, _, _, _, _, _, _ := nc_validate_dsa_page_header(m, data)!
-	m.store_nc_dsa_page_cache_bounded(pid, data.clone())
+	m.store_nc_dsa_page_cache_bounded(pid, data.clone(), [pid])
 }
 
 pub fn (mut m NemoChonkEngine) evict_nc_kv_page(pid int) {
-	if pid >= 0 && pid in m.nc.dsa.dsa_page_cache {
+	if pid < 0 {
+		return
+	}
+	m.nc.dsa.dsa_cache_mu.@lock()
+	defer {
+		m.nc.dsa.dsa_cache_mu.unlock()
+	}
+	if old_data := m.nc.dsa.dsa_page_cache[pid] {
+		ob := u64(old_data.len)
 		m.nc.dsa.dsa_page_cache.delete(pid)
+		m.nc.dsa.dsa_cache_lru.delete(pid)
+		m.nc.dsa.dsa_cache_bytes = if m.nc.dsa.dsa_cache_bytes >= ob {
+			m.nc.dsa.dsa_cache_bytes - ob
+		} else {
+			0
+		}
+		if m.nc.dsa.dsa_page_cache.len == 0 {
+			m.nc.dsa.dsa_page_cache = map[int][]u8{}
+			m.nc.dsa.dsa_cache_lru = map[int]u64{}
+			m.nc.dsa.dsa_cache_bytes = 0
+		}
 	}
 }

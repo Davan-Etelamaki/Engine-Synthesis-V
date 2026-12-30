@@ -81,6 +81,20 @@ fn test_bounded_seg_fd_pool_lru_and_inode_replacement_detection() {
 	pool.clear_unlocked()
 	assert pool.entries.len == 0
 	assert 99 !in pool.entries
+
+	// Verify remove_without_close drops the entry while leaving the underlying FD open.
+	rwc_path := os.join_path(dir, 'seg_rwc.bin')
+	os.write_file(rwc_path, 'rwc_payload') or { panic(err) }
+	rwc_fd := C.open(&char(rwc_path.str), C.O_RDONLY | disk_open_safe_flags, u32(0))
+	assert rwc_fd >= 0
+	rwc_dev, rwc_ino := stat_fd_identity(rwc_fd) or { panic(err) }
+	pool.insert(7, rwc_fd, rwc_dev, rwc_ino, in_flight)
+	assert 7 in pool.entries
+	pool.remove_without_close(7)
+	assert 7 !in pool.entries
+	still_dev, still_ino := stat_fd_identity(rwc_fd) or { panic('remove_without_close must not close fd: ${err}') }
+	assert still_dev == rwc_dev && still_ino == rwc_ino
+	assert C.close(rwc_fd) == 0
 }
 
 fn test_gc_stale_generations_flock_preserves_active_and_skips_when_locked() {
@@ -325,4 +339,124 @@ fn test_atomic_exchange_files_and_safe_spill_verification() {
 		[]u8{}
 	}
 	assert snap_tamper_err
+}
+
+fn test_unlinked_kv_spill_evicted_error_and_in_flight_fd_pin() {
+	dir := '/tmp/es_kv_spill_k2_${os.getpid()}'
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	mut store := open_unlinked_kv_spill_store(UnlinkedKvSpillConfig{
+		dir:               dir
+		min_free_bytes:    u64(4096)
+		crc_window_bytes:  u64(4096)
+		segment_max_bytes: u64(4096)
+	}) or { panic(err) }
+	defer {
+		store.close()
+	}
+	payload := []u8{len: 4096, init: u8(0x5a)}
+	// Fill segment 0 and rotate past kv_spill_default_max_segments to evict prefix 100.
+	_ = store.spill_prefix_layers(u64(100), [payload]) or { panic(err) }
+	for i := 1; i <= kv_spill_default_max_segments; i++ {
+		_ = store.spill_prefix_layers(u64(100 + i), [payload]) or { panic(err) }
+	}
+	// Evicted prefix must return a distinguishable 'evicted' error, distinct from unknown prefix.
+	mut got_evicted := false
+	_ = store.restore_prefix_layers(u64(100)) or {
+		got_evicted = err.msg().contains('evicted')
+		[][]u8{}
+	}
+	assert got_evicted, 'expected distinguishable evicted error for evicted prefix 100'
+	mut got_unknown := false
+	_ = store.restore_prefix_layers(u64(999999)) or {
+		got_unknown = err.msg().contains('unknown prefix_id') && !err.msg().contains('evicted')
+		[][]u8{}
+	}
+	assert got_unknown, 'expected unknown prefix_id error for never-spilled prefix'
+
+	// Re-spilling an evicted prefix clears its evicted tombstone and restores cleanly.
+	_ = store.spill_prefix_layers(u64(100), [payload]) or { panic(err) }
+	restored := store.restore_prefix_layers(u64(100)) or { panic(err) }
+	assert restored.len == 1 && restored[0] == payload
+
+	// Simulate an in-flight restore pinning the active segment across close_segment_fd_locked.
+	store.mu.@lock()
+	sid := store.active_seg_id
+	mut seg := store.segments[sid] or { panic('missing active segment') }
+	sgen := seg.generation
+	seg.in_flight = 1
+	store.segments[sid] = seg
+	store.close_segment_fd_locked(sid)
+	pinned := store.segments[sid] or { panic('segment closed while in_flight > 0') }
+	assert pinned.pending_close && pinned.in_flight == 1
+	store.release_segment_read_locked(sid, sgen)
+	assert sid !in store.segments, 'segment must close once final in_flight reader releases'
+	store.mu.unlock()
+}
+
+fn test_unlinked_kv_spill_no_ftruncate_while_in_flight_and_evict_gen_isolation() {
+	dir := '/tmp/es_kv_spill_k2_gen_${os.getpid()}'
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	mut store := open_unlinked_kv_spill_store(UnlinkedKvSpillConfig{
+		dir:               dir
+		min_free_bytes:    u64(4096)
+		crc_window_bytes:  u64(4096)
+		segment_max_bytes: u64(16384)
+	}) or { panic(err) }
+	defer {
+		store.close()
+	}
+	payload := []u8{len: 4096, init: u8(0x3c)}
+	_ = store.spill_prefix_layers(u64(42), [payload]) or { panic(err) }
+
+	// Empty records while active segment has next_offset > 0 and in_flight > 0:
+	// spill must rotate instead of calling ftruncate(0) under the active reader.
+	store.mu.@lock()
+	old_sid := store.active_seg_id
+	mut old_seg := store.segments[old_sid] or { panic('missing active segment') }
+	old_gen := old_seg.generation
+	old_fd := old_seg.fd
+	old_seg.in_flight = 1
+	store.segments[old_sid] = old_seg
+	store.records.delete(u64(42))
+	store.record_seg_ids.delete(u64(42))
+	store.mu.unlock()
+
+	_ = store.spill_prefix_layers(u64(43), [payload]) or { panic(err) }
+	store.mu.@lock()
+	assert store.active_seg_id != old_sid, 'spill must rotate when empty active segment has in_flight > 0'
+	still_open := store.segments[old_sid] or { panic('old active segment closed while in_flight > 0') }
+	assert still_open.pending_close && still_open.in_flight == 1
+	rc_st, st := sys.fstat(old_fd)
+	assert rc_st == 0 && st.size == 4096, 'active segment must not be ftruncated while in_flight > 0 (got size=${st.size})'
+	store.release_segment_read_locked(old_sid, old_gen)
+	assert old_sid !in store.segments, 'old active segment must close once final reader releases'
+
+	// Generation isolation: stale wrap-around entry for prefix 42 must NOT evict newer gen tombstone.
+	store.evicted_prefixes.clear()
+	store.evicted_order.clear()
+	store.evicted_head = 0
+	store.evict_gen = 0
+	store.mark_prefix_evicted_locked(u64(42))
+	g1 := store.evicted_prefixes[u64(42)] or { panic('missing gen1 tombstone') }
+	store.evicted_prefixes.delete(u64(42)) // simulated re-spill
+	store.mark_prefix_evicted_locked(u64(42))
+	g2 := store.evicted_prefixes[u64(42)] or { panic('missing gen2 tombstone') }
+	assert g2 > g1
+	// Pad ring to cap so next eviction wraps onto slot 0 (which holds stale {42, g1}).
+	for store.evicted_order.len < kv_spill_default_max_records {
+		store.evicted_order << EvictedPrefixSlot{
+			prefix_id: u64(1000000 + store.evicted_order.len)
+			gen:       u64(0)
+		}
+	}
+	store.evicted_head = 0
+	store.mark_prefix_evicted_locked(u64(999))
+	assert (store.evicted_prefixes[u64(42)] or { 0 }) == g2, 'stale ring slot must not delete newer eviction generation'
+	store.mu.unlock()
 }

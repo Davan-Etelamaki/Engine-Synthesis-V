@@ -608,6 +608,8 @@ pub mut:
 	num_single_blocks int
 	in_channels       int
 	out_channels      int
+	context_in_dim    int
+	pooled_in_dim     int
 	guidance_embeds   bool
 	shared_modulation bool
 	lat_h             int
@@ -676,6 +678,8 @@ pub fn (mut g GpuFluxStepGraph) free_gpu(stream cuda.Stream) {
 	g.num_single_blocks = 0
 	g.in_channels = 0
 	g.out_channels = 0
+	g.context_in_dim = 0
+	g.pooled_in_dim = 0
 	g.guidance_embeds = false
 	g.shared_modulation = false
 	g.lat_h = 0
@@ -744,6 +748,8 @@ pub fn gpu_flux_graph_step(mut g GpuFluxStepGraph, mut w gpu_weights.GpuModelWei
 	txt_in_bytes := core.checked_mul_u64(core.checked_mul_u64(u64(txt_len), u64(cfg.context_in_dim))!,
 		u64(2))!
 	pool_bytes := core.checked_mul_u64(u64(cfg.pooled_in_dim), u64(2))!
+	// Always hash device conditioning buffers when no explicit immutable caller hash exists,
+	// so in-place overwrites at the same pointer can never replay a stale graph.
 	c_txt_hash := gpu_weights.qwen_dit_hash_bf16_device(d_txt_cond_bf16, txt_in_bytes, stream)!
 	c_pool_hash := gpu_weights.qwen_dit_hash_bf16_device(d_pooled_cond_bf16, pool_bytes, stream)!
 	u_txt_hash := if bsz == 2 {
@@ -773,7 +779,8 @@ pub fn gpu_flux_graph_step(mut g GpuFluxStepGraph, mut w gpu_weights.GpuModelWei
 		&& g.arch == cfg.arch && g.hidden_size == cfg.hidden_size && g.num_heads == cfg.num_heads
 		&& g.head_dim == cfg.head_dim && g.num_double_blocks == cfg.num_double_blocks
 		&& g.num_single_blocks == cfg.num_single_blocks && g.in_channels == cfg.in_channels
-		&& g.out_channels == cfg.out_channels && g.guidance_embeds == cfg.guidance_embeds
+		&& g.out_channels == cfg.out_channels && g.context_in_dim == cfg.context_in_dim
+		&& g.pooled_in_dim == cfg.pooled_in_dim && g.guidance_embeds == cfg.guidance_embeds
 		&& g.shared_modulation == cfg.shared_modulation && g.lat_h == lat_h && g.lat_w == lat_w
 		&& g.txt_len == txt_len && g.bsz == bsz && g.use_cfg == use_cfg
 		&& g.pag_perturb_mid == pag_perturb_mid && g.has_kv_cache == has_kv
@@ -819,6 +826,8 @@ pub fn gpu_flux_graph_step(mut g GpuFluxStepGraph, mut w gpu_weights.GpuModelWei
 		g.num_single_blocks = cfg.num_single_blocks
 		g.in_channels = cfg.in_channels
 		g.out_channels = cfg.out_channels
+		g.context_in_dim = cfg.context_in_dim
+		g.pooled_in_dim = cfg.pooled_in_dim
 		g.guidance_embeds = cfg.guidance_embeds
 		g.shared_modulation = cfg.shared_modulation
 		g.lat_h = lat_h
@@ -1084,12 +1093,25 @@ pub fn gpu_sd35_graph_step(mut g GpuSd35StepGraph, cfg &cpu_arch.Sd35Config, mut
 	ctx_in_bytes := core.checked_mul_u64(core.checked_mul_u64(u64(params_cond.txt_len),
 		u64(cfg.joint_attention_dim))!, u64(2))!
 	pool_bytes := core.checked_mul_u64(u64(cfg.pooled_projection_dim), u64(2))!
-	c_ctx_hash := if params_cond.ctx_hash != 0 {
+	lora_ep := sd35_kv_lora_epoch(params_cond.loras_by_key)
+	w_ptr := voidptr(&w)
+	w_epoch := unet_weights_epoch(&w)
+	// Skip D2H+sync hashing only for explicit caller-supplied immutable hashes when
+	// weights, epoch, LoRA epoch, and context_in_dim (joint_attention_dim) all match.
+	cond_meta_match := (params_cond.text_kv == unsafe { nil }
+		|| (params_cond.text_kv.weights_ptr == w_ptr
+			&& params_cond.text_kv.weights_epoch == w_epoch
+			&& params_cond.text_kv.lora_epoch == lora_ep
+			&& params_cond.text_kv.joint_dim == cfg.joint_attention_dim))
+		&& (!g.captured || (g.weights_ptr == w_ptr && g.weights_epoch == w_epoch
+			&& g.lora_epoch == lora_ep
+			&& g.joint_attention_dim == cfg.joint_attention_dim))
+	c_ctx_hash := if params_cond.ctx_hash != 0 && cond_meta_match {
 		params_cond.ctx_hash
 	} else {
 		gpu_weights.qwen_dit_hash_bf16_device(params_cond.d_context, ctx_in_bytes, stream)!
 	}
-	c_pool_hash := if params_cond.pooled_hash != 0 {
+	c_pool_hash := if params_cond.pooled_hash != 0 && cond_meta_match {
 		params_cond.pooled_hash
 	} else {
 		gpu_weights.qwen_dit_hash_bf16_device(params_cond.d_pooled, pool_bytes, stream)!
@@ -1109,7 +1131,6 @@ pub fn gpu_sd35_graph_step(mut g GpuSd35StepGraph, cfg &cpu_arch.Sd35Config, mut
 		&& (c_ctx_hash != u_ctx_hash || c_pool_hash != u_pool_hash) {
 		return error('gpu_sd35_graph_step: bsz=2 cannot alias kv_cond and kv_uncond when cond/uncond inputs differ')
 	}
-	lora_ep := sd35_kv_lora_epoch(params_cond.loras_by_key)
 	has_kv := params_cond.text_kv != unsafe { nil } && (bsz == 1 || kv_uncond != unsafe { nil })
 	kv_c_gen := if params_cond.text_kv != unsafe { nil } {
 		params_cond.text_kv.gen_id
@@ -1118,8 +1139,6 @@ pub fn gpu_sd35_graph_step(mut g GpuSd35StepGraph, cfg &cpu_arch.Sd35Config, mut
 	}
 	kv_u_gen := if bsz == 2 && kv_uncond != unsafe { nil } { kv_uncond.gen_id } else { u64(0) }
 	use_cfg := bsz == 2
-	w_ptr := voidptr(&w)
-	w_epoch := unet_weights_epoch(&w)
 	nf_ptr := voidptr(params_cond.d_nonfinite)
 
 	key_match := g.captured && g.stream == stream && g.weights_ptr == w_ptr && g.weights_epoch == w_epoch

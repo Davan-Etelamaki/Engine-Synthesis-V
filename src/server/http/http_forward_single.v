@@ -658,6 +658,9 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 			fwd_state.mu.unlock()
 			return scheduler.ForwardVerifyOutput{ accepted_count: acc_tree.len, accepted_tokens: acc_tree, next_token: bonus_tree, extra_emitted_tokens: extra_tree, mtp_tokens: tree_mtp_toks, mtp_parents: tree_mtp_parents, finished: stop_tree }
 		}
+		if st.candidate_token_ids.len > 0 {
+			validate_candidate_token_ids(st.candidate_token_ids, mdl.manifest.cfg.vocab_size)!
+		}
 		is_spec_verify := !is_dry && batch_toks.len > 1 && !(is_first_prefill || inp.is_prefill)
 			&& cfg.gdn_staged
 		if is_spec_verify {
@@ -751,8 +754,18 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 				}
 			}
 		}
+		mut cand_err := ''
 		if res.candidate_logits.len > 0 {
-			st.candidate_logits = res.candidate_logits.clone()
+			st.candidate_logits = if st.candidate_token_ids.len > 0 {
+				extract_candidate_logits_for_ids(res.candidate_logits, st.candidate_token_ids,
+					map[u32]int{}, 0, mdl.active_arch.family == .nemochonk) or {
+					cand_err = err.msg()
+					eprintln('[engine-synthesis] job=${inp.job_id} candidate logits extraction failed: ${cand_err}')
+					[]f32{}
+				}
+			} else {
+				res.candidate_logits.clone()
+			}
 		}
 		mut accepted := 0
 		mut stop_hit := false
@@ -1268,7 +1281,7 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 		mut mtp_toks, mut mtp_parents := []u32{}, []i32{}
 		allow_draft_prop := cfg.draft_mode != 'off' && cfg.draft_mode != 'ngram'
 			&& (cfg.draft_mode == 'dflash' || cfg.mtp_draft_tokens > 0 || cfg.draft_tokens > 0)
-		if !stop_hit && extra_emitted.len == 0 && !inp.skip_mtp && allow_draft_prop && !is_dry {
+		if !stop_hit && cand_err.len == 0 && extra_emitted.len == 0 && !inp.skip_mtp && allow_draft_prop && !is_dry {
 			t_dr0 := time.sys_mono_now()
 			if cfg.draft_mode == 'dflash' && mdl.dflash_ready() {
 				max_df := if mdl.dflash.cfg.block_size > 1 {
@@ -1393,6 +1406,9 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 		if !is_dry && metrics_ptr.gpu_health != unsafe { nil } {
 			mut gh := metrics_ptr.gpu_health
 			gh.record_activity()
+		}
+		if cand_err.len > 0 {
+			return error(cand_err)
 		}
 		return scheduler.ForwardVerifyOutput{
 			accepted_count:       accepted

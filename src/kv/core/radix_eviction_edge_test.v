@@ -391,3 +391,225 @@ fn test_lru_heap_upsert_rejects_root_and_duo_retention_mask_len_check() {
 	}
 	assert len_err.contains('mask len 2 != 4')
 }
+
+fn test_response_cache_clear_resets_bytes_and_tick() {
+	mut rc := new_response_cache(16)
+	params := GreedyResponseParams{
+		temperature:   0.0
+		max_tokens:    8
+		model_fp_hash: 0x99
+	}
+	assert rc.put([u32(1), 2, 3], &params, [u32(4), 5], 'stop')
+	assert rc.put([u32(6), 7], &params, [u32(8)], 'stop')
+	assert rc.entries.len == 2
+	assert rc.order.len == 2
+	assert rc.total_bytes > 0
+	assert rc.tick == 2
+	evicted := rc.clear()
+	assert evicted == 2
+	assert rc.entries.len == 0
+	assert rc.order.len == 0
+	assert rc.total_bytes == 0
+	assert rc.tick == 0
+	assert rc.get([u32(1), 2, 3], &params) == none
+	assert rc.put([u32(1), 2, 3], &params, [u32(4)], 'stop')
+	assert rc.tick == 1
+	assert rc.total_bytes == u64(3) * 4 + u64(1) * 4 + u64('stop'.len)
+}
+
+fn test_deferred_done_copy_queue_caps_and_drain() {
+	mut q := alloc.new_deferred_done_copy_queue()
+	q.max_pending_entries = 2
+	q.max_pending_bytes = 64
+	hyg := alloc.DecodeHygieneInput{
+		decoded_tokens:  4
+		min_keep_tokens: 1
+		finish_reason:   'stop'
+	}
+	assert q.enqueue_post_done_copy(alloc.PostDecodeSnapshot{
+		chat_id:         'c1'
+		gdn_state_bytes: []u8{len: 20, init: u8(1)}
+		hygiene:         hyg
+	}).keep
+	assert q.enqueue_post_done_copy(alloc.PostDecodeSnapshot{
+		chat_id:         'c2'
+		gdn_state_bytes: []u8{len: 20, init: u8(2)}
+		hygiene:         hyg
+	}).keep
+	assert q.pending.len == 2
+	assert q.pending_bytes == 44
+	// Third entry exceeds both entry cap and byte cap -> drops oldest ('c1').
+	v3 := q.enqueue_post_done_copy(alloc.PostDecodeSnapshot{
+		chat_id:         'c3'
+		gdn_state_bytes: []u8{len: 20, init: u8(3)}
+		hygiene:         hyg
+	})
+	assert v3.keep && v3.reason == 'hygiene_passed_evicted_1'
+	assert q.pending.len == 2
+	assert q.pending[0].chat_id == 'c2'
+	assert q.pending[1].chat_id == 'c3'
+	assert q.dropped_count == 1
+	assert q.dropped_cap_evictions == 1
+	assert q.dropped_oversized == 0
+	assert q.last_drop_delta == 1
+	assert q.pending_bytes == 44
+	// Oversized single snapshot is rejected fail-closed without dropping live items.
+	ov := q.enqueue_post_done_copy(alloc.PostDecodeSnapshot{
+		chat_id:         'big'
+		gdn_state_bytes: []u8{len: 80, init: u8(9)}
+		hygiene:         hyg
+	})
+	assert !ov.keep && ov.reason == 'exceeds_pending_bytes_cap'
+	assert q.dropped_oversized == 1 && q.dropped_cap_evictions == 1
+	assert q.pending.len == 2
+	// Simulate externally drifted pending_bytes; enqueue reconciles exact live byte sum.
+	q.pending_bytes = 999999
+	v4 := q.enqueue_post_done_copy(alloc.PostDecodeSnapshot{
+		chat_id:         'c4'
+		gdn_state_bytes: []u8{len: 20, init: u8(4)}
+		hygiene:         hyg
+	})
+	assert v4.keep && q.pending_bytes == 44
+	drained := q.drain_pending()
+	assert drained.len == 2
+	assert q.pending.len == 0
+	assert q.pending_bytes == 0
+}
+
+fn test_idle_compact_continuation_caps_and_ttl() {
+	mut icc := codecs.new_idle_compact_continuation()
+	icc.max_entries = 2
+	icc.max_bytes = 24
+	icc.ttl_ns = 1_000_000_000
+	icc.prepare_idle_summary('s1', 100, 'abcdef', 2)
+	icc.prepare_idle_summary('s2', 200, 'ghijkl', 2)
+	assert icc.summaries.len == 2
+	assert icc.total_bytes == 16
+	// Third entry evicts oldest ('s1').
+	icc.prepare_idle_summary('s3', 300, 'mnopqr', 2)
+	assert icc.summaries.len == 2
+	assert !icc.has_prepared('s1')
+	assert icc.has_prepared('s2') && icc.has_prepared('s3')
+	assert icc.total_bytes == 16
+	// Oversized summary is rejected without disturbing live entries.
+	icc.prepare_idle_summary('s4', 400, '012345678901234567890123456789', 8)
+	assert !icc.has_prepared('s4')
+	assert icc.summaries.len == 2
+	// Byte cap forces eviction of oldest ('s2') while retaining 's3' (8 B) + 's5' (16 B) == 24 B.
+	icc.max_entries = 8
+	icc.prepare_idle_summary('s5', 500, '01234567890123', 4)
+	assert icc.total_bytes == 24 && icc.total_bytes <= icc.max_bytes
+	assert !icc.has_prepared('s2')
+	assert icc.has_prepared('s3') && icc.has_prepared('s5')
+	// TTL expiry sweeps stale entry before has_prepared/consume, leaving 's3'.
+	icc.summaries['s5'] = codecs.PreparedCompactSummary{
+		...icc.summaries['s5']
+		prepared_at_ns: 1
+	}
+	assert !icc.has_prepared('s5')
+	assert icc.consume_for_continuation('s5') == none
+	assert icc.total_bytes == 8
+	assert icc.invalidate_all() == 1
+	assert icc.total_bytes == 0
+}
+
+fn test_gdn_evict_slot_if_unpinned_respects_holder_pins() {
+	mut mc := gdn.new_gdn_milestone_cache(4)
+	mc.configure_slabs(2, 64, 32)
+	defer {
+		mc.free_slabs()
+	}
+	assert mc.alloc_slot(10, 8, []i64{}, 0) != none
+	assert mc.alloc_slot(20, 8, []i64{}, 0) != none
+	mc.pin_slot(10)
+	// Another holder holds pin_count=1: !caller_holds_pin must refuse eviction.
+	assert !mc.evict_slot_if_unpinned(10, false)
+	assert mc.contains(10)
+	// Second holder pins slot 10 (pin_count=2): caller_holds_pin=true must still refuse.
+	mc.pin_slot(10)
+	assert !mc.evict_slot_if_unpinned(10, true)
+	assert mc.contains(10)
+	// Dropping one pin leaves only the caller's pin (pin_count=1): eviction succeeds.
+	mc.unpin_slot(10)
+	assert mc.evict_slot_if_unpinned(10, true)
+	assert !mc.contains(10)
+	// Unpinned slot 20 evicts when caller_holds_pin=false.
+	assert mc.evict_slot_if_unpinned(20, false)
+	assert !mc.contains(20)
+	// drain_evicted_ckpts copies and clears queued evicted checkpoint IDs.
+	mc.last_evicted_ckpts << 55
+	mc.last_evicted_ckpts << 77
+	drained_ckpts := mc.drain_evicted_ckpts()
+	assert drained_ckpts == [55, 77]
+	assert mc.last_evicted_ckpts.len == 0
+	assert mc.drain_evicted_ckpts().len == 0
+	// free_slabs clears any queued evicted checkpoint IDs so stale IDs never linger across reconfig.
+	mc.last_evicted_ckpts << 99
+	mc.free_slabs()
+	assert mc.drain_evicted_ckpts().len == 0
+}
+
+fn test_prune_stale_disk_pages_spares_ram_resident_entries() {
+	tmp_dir := os.join_path(os.temp_dir(), 'esv_prune_disk_ram_${os.getpid()}')
+	os.rmdir_all(tmp_dir) or {}
+	defer { os.rmdir_all(tmp_dir) or {} }
+	mut dt := storage.new_disk_tier(tmp_dir, 64)
+	defer { dt.close_all() }
+	mut pt := new_page_table(4, 16, true, true)
+	pt.attach_disk_tier(&dt)
+	mut notified := []u64{}
+	notified_ptr := &notified
+	pt.on_evict_offloaded = fn [notified_ptr] (phash u64) {
+		unsafe {
+			(*notified_ptr) << phash
+		}
+	}
+	dt.put_page(u64(1001), []u8{len: 16, init: u8(0x42)}) or { panic(err) }
+	pt.ram_pages[u64(1001)] = ArchivedPage{ phash: u64(1001), tier: .ram, byte_len: 16, last_access: 1 }
+	pt.disk_pages[u64(1001)] = ArchivedPage{ phash: u64(1001), tier: .disk, byte_len: 16, last_access: 1 }
+	pt.disk_pages[u64(1002)] = ArchivedPage{ phash: u64(1002), tier: .disk, byte_len: 16, last_access: 2 }
+	// Stale disk-only key 1002 is pruned immediately so disk_pages <= live_disk always holds.
+	assert pt.prune_stale_disk_pages() == 1
+	assert u64(1001) !in notified, 'RAM-resident key must not fire on_evict_offloaded'
+	assert u64(1002) in notified, 'disk-only key pruned from disk_pages must fire on_evict_offloaded'
+	assert u64(1002) !in pt.disk_pages && u64(1001) in pt.disk_pages
+	// Seed past pagetable_max_disk_pages_meta so stale + excess pruning runs.
+	for i := 0; i < pagetable_max_disk_pages_meta; i++ {
+		k := u64(2000 + i)
+		pt.disk_pages[k] = ArchivedPage{ phash: k, tier: .disk, byte_len: 16, last_access: u64(10 + i) }
+	}
+	pruned := pt.prune_stale_disk_pages()
+	assert pruned == pagetable_max_disk_pages_meta
+	assert u64(1001) !in notified, 'RAM-resident key must not fire on_evict_offloaded'
+	assert u64(1001) in pt.ram_pages && dt.has_page(u64(1001)), 'RAM-resident disk backing must not be deleted by metadata trim'
+	// Now test excess cap branch with live disk-backed pages (RAM-resident 1001 oldest, disk-only 5000.. oldest unresident).
+	notified = []u64{}
+	pt.disk_pages[u64(1001)] = ArchivedPage{ phash: u64(1001), tier: .disk, byte_len: 16, last_access: 1 }
+	for i := 0; i < pagetable_max_disk_pages_meta + 2; i++ {
+		k := u64(5000 + i)
+		dt.put_page(k, []u8{len: 8, init: u8(i & 0xff)}) or { panic(err) }
+		pt.disk_pages[k] = ArchivedPage{ phash: k, tier: .disk, byte_len: 8, last_access: u64(2 + i) }
+	}
+	pruned_excess := pt.prune_stale_disk_pages()
+	assert pruned_excess == 3
+	assert u64(1001) !in notified && dt.has_page(u64(1001)) && u64(1001) in pt.disk_pages
+	assert u64(5000) in notified && !dt.has_page(u64(5000)) && u64(5000) !in pt.disk_pages
+}
+
+fn test_radix_remove_portfolio_entry() {
+	mut rt := new_radix_tree()
+	rt.portfolio.entries << codecs.PortfolioEntry{
+		id:            11
+		prefix_tokens: 4
+		kv_bytes:      1024
+	}
+	rt.portfolio.entries << codecs.PortfolioEntry{
+		id:            22
+		prefix_tokens: 8
+		kv_bytes:      2048
+	}
+	rt.remove_portfolio_entry(11)
+	assert rt.portfolio.entries.len == 1 && rt.portfolio.entries[0].id == 22
+	rt.remove_portfolio_entry(999)
+	assert rt.portfolio.entries.len == 1 && rt.portfolio.entries[0].id == 22
+}

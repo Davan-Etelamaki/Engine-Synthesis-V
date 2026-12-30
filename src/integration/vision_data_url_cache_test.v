@@ -6,11 +6,13 @@ import config
 import contracts
 import crypto.sha256
 import encoding.base64
+import kv.core
 import model.qwen4
 import multimodal
-import kv.core
+import net.http as nhttp
 import server.http as server_http
 import server.infra
+import x.json2
 
 fn vdurl_vision_model(limit_mb int) multimodal.VisionEncoder {
 	return multimodal.VisionEncoder{
@@ -120,6 +122,27 @@ fn test_multimodal_data_url_cache_full_is_nonfatal_and_reusable() {
 	assert ids2 == ids
 	assert spans2.len == 1 && spans2[0].img_hash == img_hash
 	assert ve.cache.get_embeds_by_sha256(sha) != none
+
+	// Regression: VisionEncoderCache.len() locks c.mu internally; neither telemetry
+	// snapshot (on_vision_cache_len) nor /v1/runtime/multimodal (multimodal_snapshot_fn)
+	// may call it while already holding encoder_cache.mu (self-deadlock).
+	// prepare_multimodal_tokens promotes the cached embed into encoder_cache via
+	// ensure_image_tokens_resident, so refresh_telemetry_snapshot sees 1 + 1 == 2.
+	h.refresh_telemetry_snapshot()
+	tel_snap := h.get_telemetry_snapshot()
+	assert tel_snap.vision_cache_entries == 2
+	mm_resp := h.handle_route(nhttp.Request{
+		method: .get
+		url:    '/v1/runtime/multimodal'
+	}, '/v1/runtime/multimodal', map[string]string{})
+	assert mm_resp.status_code == 200
+	mm_obj := json2.decode[json2.Any](mm_resp.body) or {
+		assert false, 'invalid /v1/runtime/multimodal json: ${err}'
+		return
+	}.as_map()
+	assert (mm_obj['vision_attached'] or { json2.Any(false) }).bool() == true
+	assert (mm_obj['cached_embeds'] or { json2.Any(-1) }).int() == 1
+	assert (mm_obj['ve_entries'] or { json2.Any(-1) }).int() == 1
 }
 
 fn test_multimodal_data_url_raw_insert_does_not_evict_embeddings() {

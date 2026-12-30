@@ -1,7 +1,6 @@
 module multimodal
 
 import compress.deflate
-import compress.zlib
 import contracts
 import encoding.binary
 import math
@@ -890,17 +889,73 @@ pub fn check_zip_bomb(raw []u8, limits DocExtractLimits) ! {
 	}
 }
 
+const doc_bomb_ns_per_mib = i64(500 * 1_000_000)
+
+struct DocInflateBudget {
+mut:
+	out              []u8
+	total            u64
+	limit            u64
+	compressed_len   u64
+	max_ratio        f64
+	deadline_ns      i64
+	exceeded         bool
+	ratio_exceeded   bool
+	timeout_exceeded bool
+}
+
+fn doc_inflate_budget_cb(chunk []u8, userdata voidptr) int {
+	mut b := unsafe { &DocInflateBudget(userdata) }
+	if b.exceeded || b.ratio_exceeded || b.timeout_exceeded {
+		return 0
+	}
+	if b.deadline_ns > 0 && time.sys_mono_now() >= b.deadline_ns {
+		b.timeout_exceeded = true
+		return 0
+	}
+	chunk_len := u64(chunk.len)
+	if chunk_len > b.limit || b.total > b.limit - chunk_len {
+		b.exceeded = true
+		return 0
+	}
+	b.total += chunk_len
+	if b.max_ratio > 0.0 && b.total > 4096 {
+		denom := if b.compressed_len > 0 { f64(b.compressed_len) } else { 1.0 }
+		if f64(b.total) / denom > b.max_ratio {
+			b.ratio_exceeded = true
+			return 0
+		}
+	}
+	b.out << chunk
+	return chunk.len
+}
+
+fn ascii_starts_with_ci(src string, pos int, pat string) bool {
+	if pos < 0 || pos + pat.len > src.len {
+		return false
+	}
+	for k := 0; k < pat.len; k++ {
+		mut c := src[pos + k]
+		if c >= `A` && c <= `Z` {
+			c += 32
+		}
+		if c != pat[k] {
+			return false
+		}
+	}
+	return true
+}
+
 fn strip_markup_tags(src string) string {
 	mut sb := strings.new_builder(src.len)
 	mut in_tag := false
 	mut skip_block := false
 	mut i := 0
-	low := src.to_lower()
 	for i < src.len {
 		if !in_tag && src[i] == `<` {
-			if low[i..].starts_with('<script') || low[i..].starts_with('<style') {
+			if ascii_starts_with_ci(src, i, '<script') || ascii_starts_with_ci(src, i, '<style') {
 				skip_block = true
-			} else if low[i..].starts_with('</script') || low[i..].starts_with('</style') {
+			} else if ascii_starts_with_ci(src, i, '</script') || ascii_starts_with_ci(src, i, '</style') {
 				skip_block = false
 			}
 			in_tag = true
@@ -927,19 +982,75 @@ fn strip_markup_tags(src string) string {
 	return out.split_any(' \t\r\n').filter(it.len > 0).join(' ')
 }
 
-fn decode_zip_xml_entry(fname string, method u16, payload []u8, total_out u64, limits DocExtractLimits) !(string, u64) {
-	xml_bytes := if method == 0 {
-		payload.clone()
+fn doc_bomb_deadline_ns(max_uncompressed_bytes u64) i64 {
+	budget_mib := i64((max_uncompressed_bytes + 1024 * 1024 - 1) / (1024 * 1024))
+	return i64(time.sys_mono_now()) + (if budget_mib > 0 { budget_mib } else { i64(1) }) * doc_bomb_ns_per_mib
+}
+
+fn is_rfc1950_zlib_header(data []u8) bool {
+	if data.len < 6 {
+		return false
+	}
+	if data[0] == 0x1f && data[1] == 0x8b {
+		return false
+	}
+	return (data[0] & 0x0f) == 8 && (data[0] >> 4) <= 7 && (data[1] & 0x20) == 0
+		&& (u32(data[0]) * 256 + u32(data[1])) % 31 == 0
+}
+
+fn decode_zip_xml_entry(fname string, method u16, payload []u8, total_out u64, limits DocExtractLimits, deadline_ns i64) !(string, u64) {
+	max_total := u64(limits.max_uncompressed_bytes)
+	if total_out > max_total {
+		return error('ZIP bomb guard: decompressed XML size ${total_out} exceeds ${limits.max_uncompressed_bytes}')
+	}
+	rem := max_total - total_out
+	mut xml_bytes := []u8{}
+	if method == 0 {
+		if u64(payload.len) > rem {
+			return error('ZIP bomb guard: stored XML size ${total_out + u64(payload.len)} exceeds ${limits.max_uncompressed_bytes}')
+		}
+		xml_bytes = payload.clone()
 	} else if method == 8 {
-		deflate.decompress(payload) or {
+		if deadline_ns > 0 && time.sys_mono_now() >= deadline_ns {
+			return error('ZIP bomb guard: XML inflate exceeded cumulative CPU time budget for ${fname}')
+		}
+		mut budget := DocInflateBudget{
+			limit:          rem
+			compressed_len: u64(payload.len)
+			max_ratio:      limits.max_zip_ratio
+			deadline_ns:    deadline_ns
+		}
+		res := deflate.decompress_raw_with_callback(payload, doc_inflate_budget_cb, voidptr(&budget)) or {
+			if budget.timeout_exceeded {
+				return error('ZIP bomb guard: XML inflate exceeded cumulative CPU time budget for ${fname}')
+			}
+			if budget.ratio_exceeded {
+				return error('ZIP bomb guard: decompressed XML ratio exceeds ${limits.max_zip_ratio:.1f}x for ${fname}')
+			}
+			if budget.exceeded {
+				return error('ZIP bomb guard: decompressed XML size exceeds ${limits.max_uncompressed_bytes} for ${fname}')
+			}
 			return error('ZIP Deflate decompression failed for ${fname}: ${err}')
 		}
+		if budget.timeout_exceeded {
+			return error('ZIP bomb guard: XML inflate exceeded cumulative CPU time budget for ${fname}')
+		}
+		if budget.ratio_exceeded {
+			return error('ZIP bomb guard: decompressed XML ratio exceeds ${limits.max_zip_ratio:.1f}x for ${fname}')
+		}
+		if budget.exceeded {
+			return error('ZIP bomb guard: decompressed XML size exceeds ${limits.max_uncompressed_bytes} for ${fname}')
+		}
+		if res.consumed != payload.len {
+			return error('ZIP bomb guard: trailing garbage after DEFLATE stream for ${fname}')
+		}
+		xml_bytes = budget.out
 	} else {
 		return error('unsupported: ZIP compression method ${method} for ${fname}')
 	}
 	out_len := u64(xml_bytes.len)
 	new_total := total_out + out_len
-	if new_total > u64(limits.max_uncompressed_bytes) {
+	if new_total > max_total {
 		return error('ZIP bomb guard: decompressed XML size ${new_total} exceeds ${limits.max_uncompressed_bytes}')
 	}
 	denom := if payload.len > 0 { f64(payload.len) } else { 1.0 }
@@ -955,6 +1066,7 @@ fn decode_zip_xml_entry(fname string, method u16, payload []u8, total_out u64, l
 fn extract_zip_xml_text(raw []u8, limits DocExtractLimits) !string {
 	mut sb := strings.new_builder(512)
 	mut total_out := u64(0)
+	deadline_ns := doc_bomb_deadline_ns(u64(limits.max_uncompressed_bytes))
 	raw_len := u64(raw.len)
 	cd_entries, has_cd := parse_zip_central_directory(raw, limits)!
 	if has_cd {
@@ -969,7 +1081,7 @@ fn extract_zip_xml_text(raw []u8, limits DocExtractLimits) !string {
 			if data_start < e.lh_offset || data_start > raw_len || e.comp_sz > raw_len - data_start {
 				return error('ZIP entry data out of bounds for ${e.fname}')
 			}
-			clean, next_total := decode_zip_xml_entry(e.fname, e.method, raw[int(data_start)..int(data_start + e.comp_sz)], total_out, limits)!
+			clean, next_total := decode_zip_xml_entry(e.fname, e.method, raw[int(data_start)..int(data_start + e.comp_sz)], total_out, limits, deadline_ns)!
 			total_out = next_total
 			if clean.len > 0 {
 				if sb.len > 0 {
@@ -996,7 +1108,7 @@ fn extract_zip_xml_text(raw []u8, limits DocExtractLimits) !string {
 		}
 		fname := raw[p + 30..int(pos + 30 + fname_len)].bytestr()
 		if fname.to_lower().ends_with('.xml') && comp_sz > 0 {
-			clean, next_total := decode_zip_xml_entry(fname, method, raw[int(data_start)..int(data_start + comp_sz)], total_out, limits)!
+			clean, next_total := decode_zip_xml_entry(fname, method, raw[int(data_start)..int(data_start + comp_sz)], total_out, limits, deadline_ns)!
 			total_out = next_total
 			if clean.len > 0 {
 				if sb.len > 0 {
@@ -1045,6 +1157,51 @@ fn extract_pdf_bt_strings(src string, mut out_parts []string) {
 	}
 }
 
+fn parse_pdf_stream_length(dict string) ?int {
+	mut search := 0
+	for search < dict.len {
+		idx := dict.index_after('/Length', search) or { return none }
+		mut p := idx + 7
+		if p >= dict.len || (dict[p] != ` ` && dict[p] != `\t` && dict[p] != `\r` && dict[p] != `\n`) {
+			search = p
+			continue
+		}
+		for p < dict.len && (dict[p] == ` ` || dict[p] == `\t` || dict[p] == `\r` || dict[p] == `\n`) {
+			p++
+		}
+		start := p
+		for p < dict.len && dict[p] >= `0` && dict[p] <= `9` {
+			p++
+		}
+		if p == start || p - start > 9 {
+			search = p
+			continue
+		}
+		mut q := p
+		for q < dict.len && (dict[q] == ` ` || dict[q] == `\t`) {
+			q++
+		}
+		if q < dict.len && dict[q] >= `0` && dict[q] <= `9` {
+			return none
+		}
+		return dict[start..p].int()
+	}
+	return none
+}
+
+fn pdf_eol_only_span(raw []u8, from int, to int) bool {
+	if from == to {
+		return true
+	}
+	if to - from == 1 {
+		return raw[from] == `\n` || raw[from] == `\r`
+	}
+	if to - from == 2 {
+		return raw[from] == `\r` && raw[from + 1] == `\n`
+	}
+	return false
+}
+
 fn extract_pdf_text_and_scan_pages(raw []u8, limits DocExtractLimits) !DocExtractResult {
 	if raw.len < 5 || raw[0..5].bytestr() != '%PDF-' {
 		return error('invalid PDF header')
@@ -1062,6 +1219,7 @@ fn extract_pdf_text_and_scan_pages(raw []u8, limits DocExtractLimits) !DocExtrac
 	extract_pdf_bt_strings(s, mut out_parts)
 	// Decompress /FlateDecode PDF streams (with strict bomb caps) and scan for BT ... ET.
 	mut total_decomp := u64(0)
+	deadline_ns := doc_bomb_deadline_ns(u64(limits.max_uncompressed_bytes))
 	mut spos := 0
 	for {
 		st_idx := s.index_after('stream', spos) or { break }
@@ -1080,26 +1238,79 @@ fn extract_pdf_text_and_scan_pages(raw []u8, limits DocExtractLimits) !DocExtrac
 			continue
 		}
 		end_idx := s.index_after('endstream', data_start) or { break }
-		mut data_end := end_idx
-		if data_end > data_start && raw[data_end - 1] == `\n` {
-			data_end--
-		}
-		if data_end > data_start && raw[data_end - 1] == `\r` {
-			data_end--
-		}
 		dict_start := if st_idx > 512 { st_idx - 512 } else { 0 }
 		dict := s[dict_start..st_idx]
+		mut data_end := end_idx
+		if pdf_len := parse_pdf_stream_length(dict) {
+			if pdf_len >= 0 && data_start + pdf_len <= end_idx
+				&& pdf_eol_only_span(raw, data_start + pdf_len, end_idx) {
+				data_end = data_start + pdf_len
+			} else {
+				if data_end > data_start && raw[data_end - 1] == `\n` {
+					data_end--
+				}
+				if data_end > data_start && raw[data_end - 1] == `\r` {
+					data_end--
+				}
+			}
+		} else {
+			if data_end > data_start && raw[data_end - 1] == `\n` {
+				data_end--
+			}
+			if data_end > data_start && raw[data_end - 1] == `\r` {
+				data_end--
+			}
+		}
 		if dict.contains('/Filter') {
 			is_img_stream := dict.contains('/Subtype /Image') || dict.contains('/DCTDecode')
 				|| dict.contains('/JPXDecode') || dict.contains('/CCITTFaxDecode')
 				|| dict.contains('/JBIG2Decode')
 			if dict.contains('/FlateDecode') && !is_img_stream {
 				comp_slice := raw[data_start..data_end]
-				decomp := zlib.decompress(comp_slice) or {
+				max_total := u64(limits.max_uncompressed_bytes)
+				if total_decomp > max_total {
+					return error('PDF bomb guard: decompressed size ${total_decomp} exceeds ${limits.max_uncompressed_bytes}')
+				}
+				rem := max_total - total_decomp
+				if deadline_ns > 0 && time.sys_mono_now() >= deadline_ns {
+					return error('PDF bomb guard: FlateDecode exceeded cumulative CPU time budget')
+				}
+				if !is_rfc1950_zlib_header(comp_slice) {
+					return error('PDF FlateDecode decompression failed: invalid zlib header')
+				}
+				mut budget := DocInflateBudget{
+					limit:          rem
+					compressed_len: u64(comp_slice.len)
+					max_ratio:      limits.max_zip_ratio
+					deadline_ns:    deadline_ns
+				}
+				res := deflate.decompress_with_callback_and_consumed(comp_slice, doc_inflate_budget_cb, voidptr(&budget)) or {
+					if budget.timeout_exceeded {
+						return error('PDF bomb guard: FlateDecode exceeded cumulative CPU time budget')
+					}
+					if budget.ratio_exceeded {
+						return error('PDF bomb guard: stream ratio exceeds ${limits.max_zip_ratio:.1f}x')
+					}
+					if budget.exceeded {
+						return error('PDF bomb guard: decompressed size exceeds ${limits.max_uncompressed_bytes}')
+					}
 					return error('PDF FlateDecode decompression failed: ${err}')
 				}
+				if budget.timeout_exceeded {
+					return error('PDF bomb guard: FlateDecode exceeded cumulative CPU time budget')
+				}
+				if budget.ratio_exceeded {
+					return error('PDF bomb guard: stream ratio exceeds ${limits.max_zip_ratio:.1f}x')
+				}
+				if budget.exceeded {
+					return error('PDF bomb guard: decompressed size exceeds ${limits.max_uncompressed_bytes}')
+				}
+				if res.consumed != comp_slice.len {
+					return error('PDF bomb guard: trailing garbage after FlateDecode stream')
+				}
+				decomp := budget.out
 				total_decomp += u64(decomp.len)
-				if total_decomp > u64(limits.max_uncompressed_bytes) {
+				if total_decomp > max_total {
 					return error('PDF bomb guard: decompressed size ${total_decomp} exceeds ${limits.max_uncompressed_bytes}')
 				}
 				denom := if comp_slice.len > 0 { f64(comp_slice.len) } else { 1.0 }

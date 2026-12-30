@@ -110,11 +110,11 @@ Non-normative labels (`P1/P2`, `"Milestone 2"`, `"a few files"`, `"fast"`, `"thi
 
 ### Target Allowed-Edge Matrix (Exact Authority — Zero Range Grants)
 
-Live acyclic DAG snapshot: **`74` production packages, `433` exact single-edge grants, `0` SCC cycles** (bijection with `scripts/gates/data/allowed_edges.manifest`; all legacy `substrate` entries and `TEMP_PRESPLIT_COMPAT` sections retired).
+Live acyclic DAG snapshot: **`75` production packages, `436` exact single-edge grants, `0` SCC cycles** (bijection with `scripts/gates/data/allowed_edges.manifest`; all legacy `substrate` entries and `TEMP_PRESPLIT_COMPAT` sections retired).
 
 | Layer | Package / Subpackage | Explicitly Allowed Imports (exact list) |
 |---:|---|---|
-| **5** | `main` *(src/main*.v composition root)* | `cognition/parser`, `cognition/policy`, `config`, `contracts`, `cuda`, `diffusion/engine`, `draft/control`, `draft/store`, `kv/codecs`, `kv/core`, `loader/exlr8`, `loader/fitq`, `loader/manifest`, `loader/ple`, `loader/runtime`, `media`, `model/adapters`, `model/cpu`, `model/dflash`, `model/embed`, `model/qwen4`, `model/qwen4/infra`, `multimodal`, `planner`, `scheduler/core`, `scheduler/policy`, `server/admin`, `server/http`, `server/image_agent`, `server/image_routes`, `server/infra`, `server/prompt_assist`, `server/security`, `storage`, `sys`, `sys/telemetry`, `tokenizer`, `weight_reader` |
+| **5** | `main` *(src/main*.v composition root)* | `cognition/parser`, `cognition/policy`, `config`, `contracts`, `cuda`, `diffusion/engine`, `draft/control`, `draft/store`, `kv/codecs`, `kv/core`, `loader/exlr8`, `loader/fitq`, `loader/manifest`, `loader/ple`, `loader/runtime`, `media`, `model/adapters`, `model/cpu`, `model/dflash`, `model/embed`, `model/qwen4`, `model/qwen4/infra`, `multimodal`, `planner`, `scheduler/core`, `scheduler/policy`, `server/admin`, `server/http`, `server/image_agent`, `server/image_routes`, `server/infra`, `server/prompt_assist`, `server/security`, `storage`, `storage/csr_graph`, `sys`, `sys/telemetry`, `tokenizer`, `weight_reader` |
 | **5** | `server/admin` | `config`, `contracts`, `diffusion/engine`, `scheduler`, `server/image_routes`, `server/infra`, `sys`, `sys/telemetry`, `tokenizer` |
 | **5** | `server/http` | `cognition/consensus`, `config`, `contracts`, `diffusion/core`, `diffusion/engine`, `kv/codecs`, `scheduler`, `server/admin`, `server/image_agent`, `server/image_routes`, `server/infra`, `server/prompt_assist`, `server/protocols/anthropic`, `server/protocols/mcp`, `server/protocols/ollama`, `server/protocols/openai`, `server/security`, `server/web_tools`, `server/wire`, `sys`, `sys/telemetry`, `tokenizer` |
 | **5** | `server/image_agent` | `contracts`, `diffusion/core`, `diffusion/engine`, `diffusion/imaging`, `diffusion/ops`, `diffusion/preproc`, `media`, `server/image_agent/critic`, `server/infra`, `server/prompt_assist`, `server/web_tools`, `server/wire`, `sys` |
@@ -180,6 +180,7 @@ Live acyclic DAG snapshot: **`74` production packages, `433` exact single-edge g
 | **1** | `cuda` | `contracts`, `sys` |
 | **1** | `recovery` | `contracts`, `sys` |
 | **1** | `storage` | `contracts`, `sys` |
+| **1** | `storage/csr_graph` | `contracts`, `sys` |
 | **1** | `sys` | Standard library **only** *(0 internal package imports)* |
 | **1** | `sys/cpu_ops` | Standard library **only** *(0 internal package imports)* |
 | **1** | `sys/telemetry` | `sys` |
@@ -259,6 +260,7 @@ flowchart TD
   p_cuda["L1: cuda"]
   p_recovery["L1: recovery"]
   p_storage["L1: storage"]
+  p_storage_csr_graph["L1: storage/csr_graph"]
   p_sys["L1: sys"]
   p_sys_cpu_ops["L1: sys/cpu_ops"]
   p_sys_telemetry["L1: sys/telemetry"]
@@ -267,11 +269,11 @@ flowchart TD
   p_contracts["L0: contracts"]
   p_media["L0: media"]
   p_tokenizer["L0: tokenizer"]
-  p_main --> p_cognition_parser & p_cognition_policy & p_config & p_contracts & p_cuda & p_diffusion_engine & p_draft_control & p_draft_store & p_kv_codecs & p_kv_core & p_loader_exlr8 & p_loader_fitq & p_loader_manifest & p_loader_ple & p_loader_runtime & p_media & p_model_adapters & p_model_cpu & p_model_dflash & p_model_embed & p_model_qwen4 & p_model_qwen4_infra & p_multimodal & p_planner & p_scheduler_core & p_scheduler_policy & p_server_admin & p_server_http & p_server_image_agent & p_server_image_routes & p_server_infra & p_server_prompt_assist & p_server_security & p_storage & p_sys & p_sys_telemetry & p_tokenizer & p_weight_reader
+  p_main --> p_cognition_parser & p_cognition_policy & p_config & p_contracts & p_cuda & p_diffusion_engine & p_draft_control & p_draft_store & p_kv_codecs & p_kv_core & p_loader_exlr8 & p_loader_fitq & p_loader_manifest & p_loader_ple & p_loader_runtime & p_media & p_model_adapters & p_model_cpu & p_model_dflash & p_model_embed & p_model_qwen4 & p_model_qwen4_infra & p_multimodal & p_planner & p_scheduler_core & p_scheduler_policy & p_server_admin & p_server_http & p_server_image_agent & p_server_image_routes & p_server_infra & p_server_prompt_assist & p_server_security & p_storage & p_storage_csr_graph & p_sys & p_sys_telemetry & p_tokenizer & p_weight_reader
   p_server_admin --> p_config & p_contracts & p_diffusion_engine & p_scheduler & p_server_image_routes & p_server_infra & p_sys & p_sys_telemetry & p_tokenizer
   p_server_http --> p_cognition_consensus & p_config & p_contracts & p_diffusion_core & p_diffusion_engine & p_kv_codecs & p_scheduler & p_server_admin & p_server_image_agent & p_server_image_routes & p_server_infra & p_server_prompt_assist & p_server_protocols_anthropic & p_server_protocols_mcp & p_server_protocols_ollama & p_server_protocols_openai & p_server_security & p_server_web_tools & p_server_wire & p_sys & p_sys_telemetry & p_tokenizer
-  p_server_image_agent --> p_contracts & p_diffusion_core & p_diffusion_engine & p_diffusion_imaging & p_diffusion_ops & p_diffusion_preproc & p_media & p_server_infra & p_server_web_tools & p_server_wire & p_sys
-  p_server_image_agent_critic --> p_contracts & p_diffusion_core & p_diffusion_imaging & p_server_infra & p_server_web_tools & p_server_wire & p_sys
+  p_server_image_agent --> p_contracts & p_diffusion_core & p_diffusion_engine & p_diffusion_imaging & p_diffusion_ops & p_diffusion_preproc & p_media & p_server_image_agent_critic & p_server_infra & p_server_prompt_assist & p_server_web_tools & p_server_wire & p_sys
+  p_server_image_agent_critic --> p_contracts & p_diffusion_core & p_diffusion_imaging & p_server_infra & p_server_prompt_assist & p_server_web_tools & p_server_wire & p_sys
   p_server_image_routes --> p_diffusion_core & p_diffusion_engine & p_diffusion_imaging & p_diffusion_ops & p_diffusion_preproc & p_media & p_server_image_agent & p_server_infra & p_server_prompt_assist & p_server_wire
   p_server_infra --> p_config & p_contracts & p_server_security & p_server_wire & p_sys & p_sys_telemetry & p_tokenizer
   p_server_prompt_assist --> p_diffusion_core & p_diffusion_ops & p_diffusion_preproc & p_server_infra & p_server_wire
@@ -328,6 +330,7 @@ flowchart TD
   p_cuda --> p_contracts & p_sys
   p_recovery --> p_contracts & p_sys
   p_storage --> p_contracts & p_sys
+  p_storage_csr_graph --> p_contracts & p_sys
   p_sys_telemetry --> p_sys
   p_weight_reader --> p_contracts & p_sys
   p_config --> p_contracts
@@ -336,7 +339,7 @@ flowchart TD
 
 *Bijection invariants (every arrow above matches the Allowed-Edge Matrix and `scripts/gates/data/allowed_edges.manifest` verbatim):*
 - **Zero forbidden coupling:** `kv -> config`, `kv -> recovery`, `model -> cognition`, `model -> storage`, `draft -> cognition`, `server/* -> {model/*, kv/*, draft/*, cognition/*, cuda, multimodal, storage}`, `* -> substrate`, and `prod -> integration` are all absent (`edge_denylist.baseline` has `0` entries).
-- **Zero package cycles:** iterative Tarjan SCC count across all `74` production packages is `0`.
+- **Zero package cycles:** iterative Tarjan SCC count across all `75` production packages is `0`.
 - **Retired legacy package:** `src/substrate` is removed and all `TEMP_PRESPLIT_COMPAT` grants are retired.
 - **Current live boundary notes (tracked truthfully, zero unlisted edges):** `config -> contracts` (L0-to-L0 DTO types in `src/config/runtime_config*.v`), `media -> sys` (L0-to-L1 POSIX open-flag constants in `src/media/residency.v:5`), and `cuda -> sys` (L1-to-L1 forwarding shim in `src/cuda/hardware_resource_guard.v:7`) remain present in `src/` until their respective leaf-purity extractions land.
 - **Domain hexagonal purity (`LAY-HEX-01`):** `L0`, `L2` domain logic, and `L3` engines import zero transport frameworks, SQL/HTTP clients, third-party SDK types, or OS/GUI globals.

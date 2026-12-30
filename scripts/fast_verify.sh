@@ -531,7 +531,7 @@ run_verify() {
             echo "FAIL [tests] required mode selected ${test_count} tests but discovered ${discovered_count} src/tools *_test.v files" >&2
             tests_rc=1
         fi
-        local required_test_floor=494
+        local required_test_floor=555
         if [[ "${mode}" == "required" && "${selftest_fixture}" -eq 0 && "${discovered_count}" -lt "${required_test_floor}" ]]; then
             echo "FAIL [required_floor] discovered ${discovered_count} tests < floor ${required_test_floor} (possible missing/excluded test files)" >&2
             tests_rc=1
@@ -613,7 +613,7 @@ run_verify() {
                 local cpu_tools_chained=0 cpu_src_list="${WORK_TMP}/cpu_src.list" cpu_tools_list="${WORK_TMP}/cpu_tools.list"
                 local cpu_src_cnt=0 cpu_tools_cnt=0 cpu_lane_list="${cpu_list_file}"
                 local defer_full_cov=0 cpu_cov_trace=""
-                if [[ "${mode}" == "required" && "${ESV_NO_PASS_CACHE:-0}" -eq 1 && "${cpu_count}" -gt 0 && "${merge_cpu_into_vcov:-0}" -eq 0 ]]; then
+                if [[ "${mode}" == "required" && "${cpu_count}" -gt 0 && "${merge_cpu_into_vcov:-0}" -eq 0 ]]; then
                     defer_full_cov=1
                     cpu_cov_trace="${WORK_TMP}/cpu_cov_trace"
                 fi
@@ -632,44 +632,44 @@ run_verify() {
                     build_jobs=0
                 fi
                 if [[ "${mode}" == "required" && "${cpu_count}" -gt 0 && "${need_gpu_lane}" -eq 1 && -f "${comp_script}" ]]; then
-                    chain_cov_comp=1
-                    lane1_jobs=1
-                    gpu_jobs=1
-                    gpu_run_jobs=1
-                    if (( max_total_jobs >= 6 )); then
+                    if [[ "${selftest_fixture}" -eq 0 ]] && (( max_total_jobs >= 6 )); then
+                        # Overlap compliance (runs mutation_gate first + scales dynamically) with
+                        # (line_coverage -> spills -> cpu_tools), CPU, GPU, and optional build at T=0
+                        # within exact 6-slot budget so slow ccov/vcov never starves compliance.
+                        chain_cov_comp=0
+                        mut_pre_jobs=0
+                        comp_jobs=1
+                        cov_spills_jobs=1
+                        cov_jobs=1
+                        spills_jobs=1
+                        gpu_run_jobs=1
                         if [[ "${build_lane_mode}" == "v_bin" ]]; then
                             build_jobs=1
-                            if [[ "${selftest_fixture}" -eq 0 && -f "${root}/scripts/gates/release_integrity/mutation_gate.sh" ]]; then
-                                build_jobs=2
-                                mut_pre_jobs=2
-                                lane1_jobs=1
-                                cpu_jobs=2
-                            else
-                                mut_pre_jobs=0
-                                cpu_jobs=$(( max_total_jobs - build_jobs - lane1_jobs - gpu_jobs ))
-                            fi
+                            gpu_jobs=1
                         else
                             build_jobs=0
-                            if [[ "${selftest_fixture}" -eq 0 && -f "${root}/scripts/gates/release_integrity/mutation_gate.sh" ]]; then
-                                mut_pre_jobs=2
-                                gpu_jobs=2
-                                gpu_run_jobs=2
-                                cpu_jobs=$(( max_total_jobs - lane1_jobs - gpu_jobs ))
-                            else
-                                mut_pre_jobs=0
-                                lane1_jobs=2
-                                cpu_jobs=$(( max_total_jobs - lane1_jobs - mut_pre_jobs - gpu_jobs ))
-                            fi
+                            gpu_jobs=2
                         fi
+                        cpu_jobs=$(( max_total_jobs - build_jobs - comp_jobs - cov_spills_jobs - gpu_jobs ))
+                        if (( cpu_jobs < 1 )); then cpu_jobs=1; fi
                     else
+                        chain_cov_comp=1
+                        lane1_jobs=1
+                        gpu_jobs=1
+                        gpu_run_jobs=1
                         mut_pre_jobs=0
-                        if [[ "${build_lane_mode}" == "v_bin" ]]; then build_jobs=1; else build_jobs=0; fi
+                        if [[ "${build_lane_mode}" == "v_bin" ]]; then
+                            build_jobs=1
+                        else
+                            build_jobs=0
+                        fi
                         cpu_jobs=$(( max_total_jobs - build_jobs - lane1_jobs - gpu_jobs ))
+                        if (( cpu_jobs < 1 )); then cpu_jobs=1; fi
+                        comp_jobs="${lane1_jobs}"
+                        cov_spills_jobs="${lane1_jobs}"
+                        cov_jobs="${lane1_jobs}"
+                        spills_jobs="${lane1_jobs}"
                     fi
-                    comp_jobs="${lane1_jobs}"
-                    cov_spills_jobs="${lane1_jobs}"
-                    cov_jobs="${lane1_jobs}"
-                    spills_jobs="${lane1_jobs}"
                 elif [[ "${mode}" == "required" ]]; then
                     cov_spills_jobs=1
                     comp_jobs=1
@@ -679,10 +679,10 @@ run_verify() {
                             gpu_run_jobs=1
                         elif (( build_jobs == 1 )); then
                             gpu_jobs=2
-                            gpu_run_jobs=2
+                            gpu_run_jobs=1
                         else
                             gpu_jobs=3
-                            gpu_run_jobs=3
+                            gpu_run_jobs=1
                         fi
                     else
                         gpu_jobs=1
@@ -711,13 +711,12 @@ run_verify() {
                         cpu_jobs=0
                         gpu_jobs=$(( max_total_jobs - build_jobs - comp_jobs - cov_spills_jobs ))
                         if (( gpu_jobs < 1 )); then gpu_jobs=1; fi
-                        gpu_run_jobs="${gpu_jobs}"
-                        if (( gpu_run_jobs > 3 )); then gpu_run_jobs=3; fi
+                        gpu_run_jobs=1
                     else
                         cpu_jobs=$(( max_total_jobs - build_jobs - comp_jobs - cov_spills_jobs - gpu_jobs ))
                     fi
                 fi
-                if [[ "${chain_cov_comp}" -eq 1 && "${cpu_count}" -gt 0 && "${merge_cpu_into_vcov:-0}" -eq 0 ]]; then
+                if [[ "${mode}" == "required" && "${cpu_count}" -gt 0 && "${merge_cpu_into_vcov:-0}" -eq 0 ]]; then
                     local _ct_counts=""
                     if _ct_counts="$(_fv_partition_cpu_src_tools "${cpu_list_file}" "${cpu_src_list}" "${cpu_tools_list}" "${cpu_count}")"; then
                         read -r cpu_src_cnt cpu_tools_cnt <<< "${_ct_counts}"
@@ -828,12 +827,6 @@ run_verify() {
                     _fv_record_lane "${WORK_TMP}" "${build_pid}" "${build_jobs}"
                 fi
             fi
-            if (( mut_pre_jobs > 0 )) && [[ -f "${mutation_gate_script}" && ! -f "${fail_fast_file}" ]]; then
-                _fv_setsid_cmd bash -euo pipefail -c 'source "$1"; source "$2"; shift 2; _fv_run_mut_pre_lane "$@"' _ "${_fv_cpu_budget}" "${_fv_helpers}" "${root}" "${WORK_TMP}" "${mutation_gate_script}" "${mut_pre_jobs}" "${fail_fast_file}" </dev/null &
-                mut_pre_pid=$!
-                wave_pids+=("${mut_pre_pid}")
-                _fv_record_lane "${WORK_TMP}" "${mut_pre_pid}" "${mut_pre_jobs}"
-            fi
             if [[ "${chain_cov_comp}" -eq 1 ]]; then
                 if [[ ! -f "${fail_fast_file}" ]] && _fv_throttle_wave_slot "${max_total_jobs}" "${lane1_jobs}" "${fail_fast_file}" wave_pids; then
                     _fv_setsid_cmd bash -euo pipefail -c '
@@ -848,25 +841,27 @@ run_verify() {
                 if [[ -f "${comp_script}" && ! -f "${fail_fast_file}" ]] && _fv_throttle_wave_slot "${max_total_jobs}" "${comp_jobs}" "${fail_fast_file}" wave_pids; then
                     _fv_setsid_cmd bash -euo pipefail -c '
                         source "$1"; source "$2"
-                        root="$3"; work_tmp="$4"; comp_script="$5"; comp_out="$6"; cjobs="$7"; ff="$8"
+                        root="$3"; work_tmp="$4"; comp_script="$5"; comp_out="$6"; cjobs="$7"; ff="$8"; max_tot="$9"
+                        comp_lane_pid="${BASHPID:-$$}"
                         set +e
                         tc0="$(now_ms)"
-                        (cd "${root}" && ESV_MAX_TOTAL_JOBS="${cjobs}" ESV_COV_JOBS=1 esv_run_lowprio bash "${comp_script}" --strict) >"${comp_out}" 2>&1
+                        (cd "${root}" && ESV_FV_WORK_TMP="${work_tmp}" ESV_FV_LANE_PID="${comp_lane_pid}" ESV_FV_MAX_TOTAL="${max_tot}" ESV_MAX_TOTAL_JOBS="${cjobs}" ESV_COV_JOBS=1 esv_run_lowprio bash "${comp_script}" --strict) >"${comp_out}" 2>&1
                         crc=$?
                         tc1="$(now_ms)"
+                        echo "[lane] compliance done (rc=${crc}, ms=$((tc1 - tc0)))"
                         printf "%d\n" "$((tc1 - tc0))" > "${work_tmp}/comp.ms"
                         printf "%d\n" "${crc}" > "${work_tmp}/comp.rc"
                         if [[ "${crc}" -ne 0 && ! -f "${ff}" ]]; then
                             printf "compliance\n" > "${ff}"
                         fi
                         exit "${crc}"
-                    ' _ "${_fv_cpu_budget}" "${_fv_helpers}" "${root}" "${WORK_TMP}" "${comp_script}" "${comp_out}" "${comp_jobs}" "${fail_fast_file}" </dev/null &
+                    ' _ "${_fv_cpu_budget}" "${_fv_helpers}" "${root}" "${WORK_TMP}" "${comp_script}" "${comp_out}" "${comp_jobs}" "${fail_fast_file}" "${max_total_jobs}" </dev/null &
                     comp_pid=$!
                     wave_pids+=("${comp_pid}")
                     _fv_record_lane "${WORK_TMP}" "${comp_pid}" "${comp_jobs}"
                 fi
                 if _fv_throttle_wave_slot "${max_total_jobs}" "${cov_spills_jobs}" "${fail_fast_file}" wave_pids; then
-                    _fv_setsid_cmd bash -euo pipefail -c 'source "$1"; source "$2"; shift 2; _fv_run_cov_then_spills_lane "$@"' _ "${_fv_cpu_budget}" "${_fv_helpers}" "${root}" "${WORK_TMP}" "${mode}" "${cov_spills_jobs}" "${max_total_jobs}" "${kernel_spills_script}" "${kernel_spills_report}" "${fail_fast_file}" "${defer_full_cov}" </dev/null &
+                    _fv_setsid_cmd bash -euo pipefail -c 'source "$1"; source "$2"; shift 2; _fv_run_cov_then_spills_lane "$@"' _ "${_fv_cpu_budget}" "${_fv_helpers}" "${root}" "${WORK_TMP}" "${mode}" "${cov_spills_jobs}" "${max_total_jobs}" "${kernel_spills_script}" "${kernel_spills_report}" "${fail_fast_file}" "${defer_full_cov}" "${v_bin}" "${vcache}" "${cpu_tools_chained}" "${cpu_tools_list}" </dev/null &
                     lane_pid=$!
                     wave_pids+=("${lane_pid}")
                     _fv_record_lane "${WORK_TMP}" "${lane_pid}" "${cov_spills_jobs}"
@@ -922,6 +917,12 @@ run_verify() {
                 lane_pid=$!
                 wave_pids+=("${lane_pid}")
                 _fv_record_lane "${WORK_TMP}" "${lane_pid}" "${cpu_jobs:-${jobs}}"
+            fi
+            if (( mut_pre_jobs > 0 )) && [[ -f "${mutation_gate_script}" && ! -f "${fail_fast_file}" ]] && _fv_throttle_wave_slot "${max_total_jobs}" "${mut_pre_jobs}" "${fail_fast_file}" wave_pids; then
+                _fv_setsid_cmd bash -euo pipefail -c 'source "$1"; source "$2"; shift 2; _fv_run_mut_pre_lane "$@"' _ "${_fv_cpu_budget}" "${_fv_helpers}" "${root}" "${WORK_TMP}" "${mutation_gate_script}" "${mut_pre_jobs}" "${fail_fast_file}" </dev/null &
+                mut_pre_pid=$!
+                wave_pids+=("${mut_pre_pid}")
+                _fv_record_lane "${WORK_TMP}" "${mut_pre_pid}" "${mut_pre_jobs}"
             fi
             : > "${WORK_TMP}/lanes_recorded"
             while [[ "${#wave_pids[@]}" -gt 0 ]]; do
@@ -1091,7 +1092,7 @@ run_verify() {
                 pb_record_stage_ms "v_cuda_symbol_coverage" "0" "fail"
             fi
             if [[ "${defer_full_cov}" -eq 1 && "${line_cov_rc}" -eq 0 && "${cpu_rc}" -eq 0 && ! -f "${fail_fast_file}" ]]; then
-                _fv_run_deferred_full_cov_gate "${root}" "${WORK_TMP}" "${full_cov_script}" "${full_cov_report}" "${cpu_cov_trace}" "${fail_fast_file}" || :
+                _fv_run_deferred_full_cov_gate "${root}" "${WORK_TMP}" "${full_cov_script}" "${full_cov_report}" "${cpu_cov_trace}" "${fail_fast_file}" "${ESV_NO_PASS_CACHE:-0}" || :
             fi
             full_cov_ran="$(cat "${WORK_TMP}/full_cov.ran" 2>/dev/null || echo 0)"
             full_cov_ms="$(cat "${WORK_TMP}/full_cov.ms" 2>/dev/null || echo 0)"

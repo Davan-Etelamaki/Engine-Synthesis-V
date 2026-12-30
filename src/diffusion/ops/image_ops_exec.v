@@ -100,16 +100,79 @@ fn has_cuda_gpu() bool {
 	return false
 }
 
-fn cuda_upload_opt(host_ptr voidptr, bytes u64) !voidptr {
+fn ops_create_stream() !cuda.Stream {
+	$if cuda ? {
+		s := cuda.stream_create_non_blocking()
+		if s == unsafe { nil } {
+			return error('failed to create non-blocking CUDA stream for image ops')
+		}
+		return s
+	}
+	return unsafe { nil }
+}
+
+fn ops_cleanup_gpu(stream cuda.Stream, ptrs []voidptr) {
+	$if cuda ? {
+		if stream != unsafe { nil } {
+			rc := cuda.stream_synchronize(stream)
+			if rc != 0 {
+				eprintln('[image_ops] WARN: cuda.stream_synchronize during cleanup failed: rc=${rc}')
+			}
+		}
+		for p in ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(p)
+			}
+		}
+		if stream != unsafe { nil } {
+			cuda.stream_destroy(stream)
+		}
+	}
+}
+
+fn cuda_upload_on_stream(host_ptr voidptr, bytes u64, stream cuda.Stream) !voidptr {
 	if host_ptr == unsafe { nil } || bytes == 0 {
 		return unsafe { nil }
 	}
 	d_ptr := cuda.malloc_device(bytes)!
-	if cuda.memcpy_sync(d_ptr, host_ptr, bytes, cuda.cuda_memcpy_host_to_device) != 0 {
+	if cuda.memcpy_async(d_ptr, host_ptr, bytes, cuda.cuda_memcpy_host_to_device, stream) != 0 {
+		if stream != unsafe { nil } {
+			rc := cuda.stream_synchronize(stream)
+			if rc != 0 {
+				eprintln('[image_ops] WARN: cuda.stream_synchronize after H2D error failed: rc=${rc}')
+			}
+		}
 		cuda.free_device(d_ptr)
 		return error('cuda H2D copy failed (${bytes} bytes)')
 	}
 	return d_ptr
+}
+
+fn ops_upload_tracked(host_ptr voidptr, bytes u64, stream cuda.Stream, mut d_ptrs []voidptr) !voidptr {
+	if host_ptr == unsafe { nil } || bytes == 0 {
+		return unsafe { nil }
+	}
+	p := cuda_upload_on_stream(host_ptr, bytes, stream)!
+	d_ptrs << p
+	return p
+}
+
+fn ops_alloc_tracked(bytes u64, mut d_ptrs []voidptr) !voidptr {
+	if bytes == 0 {
+		return unsafe { nil }
+	}
+	p := cuda.malloc_device(bytes)!
+	d_ptrs << p
+	return p
+}
+
+fn ops_d2h_and_sync(dst_ptr voidptr, d_src voidptr, bytes u64, stream cuda.Stream, label string) ! {
+	if cuda.memcpy_async(dst_ptr, d_src, bytes, cuda.cuda_memcpy_device_to_host, stream) != 0 {
+		return error('${label} cuda D2H failed')
+	}
+	if cuda.stream_synchronize(stream) != 0 {
+		return error('${label} cuda stream sync failed')
+	}
 }
 
 fn run_tone_kernel(src []u8, mask []u8, w int, h int, params [24]f32, lut []u8) ![]u8 {
@@ -120,26 +183,22 @@ fn run_tone_kernel(src []u8, mask []u8, w int, h int, params [24]f32, lut []u8) 
 	has_lut := lut.len == 768
 	$if cuda ? {
 		if has_cuda_gpu() {
-			d_src := cuda_upload_opt(src.data, n_rgba)!
-			defer { cuda.free_device(d_src) }
-			d_dst := cuda.malloc_device(n_rgba)!
-			defer { cuda.free_device(d_dst) }
-			d_p := cuda_upload_opt(unsafe { &params[0] }, u64(96))!
-			defer { cuda.free_device(d_p) }
-			d_m := if has_mask { cuda_upload_opt(mask.data, n_mask)! } else { voidptr(unsafe { nil }) }
-			defer { cuda.free_device(d_m) }
-			d_l := if has_lut { cuda_upload_opt(lut.data, u64(768))! } else { voidptr(unsafe { nil }) }
-			defer { cuda.free_device(d_l) }
+			stream := ops_create_stream()!
+			mut d_ptrs := []voidptr{cap: 5}
+			defer { ops_cleanup_gpu(stream, d_ptrs) }
+			d_src := ops_upload_tracked(src.data, n_rgba, stream, mut d_ptrs)!
+			d_dst := ops_alloc_tracked(n_rgba, mut d_ptrs)!
+			d_p := ops_upload_tracked(unsafe { &params[0] }, u64(96), stream, mut d_ptrs)!
+			d_m := if has_mask { ops_upload_tracked(mask.data, n_mask, stream, mut d_ptrs)! } else { voidptr(unsafe { nil }) }
+			d_l := if has_lut { ops_upload_tracked(lut.data, u64(768), stream, mut d_ptrs)! } else { voidptr(unsafe { nil }) }
 			rc := unsafe {
 				cuda.diff_img_tone_rgba_u8(&u8(d_src), &u8(d_dst), &u8(d_m), w, h, &f32(d_p),
-					&u8(d_l), cuda.Stream(nil))
+					&u8(d_l), stream)
 			}
 			if rc != 0 {
 				return error('tone cuda kernel failed: rc=${rc}')
 			}
-			if cuda.memcpy_sync(dst.data, d_dst, n_rgba, cuda.cuda_memcpy_device_to_host) != 0 {
-				return error('tone cuda D2H failed')
-			}
+			ops_d2h_and_sync(dst.data, d_dst, n_rgba, stream, 'tone')!
 			return dst
 		}
 	}
@@ -160,22 +219,20 @@ fn run_blur_sharpen_kernel(src []u8, mask []u8, w int, h int, mode int, radius f
 	has_mask := mask.len == w * h
 	$if cuda ? {
 		if has_cuda_gpu() {
-			d_src := cuda_upload_opt(src.data, n_rgba)!
-			defer { cuda.free_device(d_src) }
-			d_dst := cuda.malloc_device(n_rgba)!
-			defer { cuda.free_device(d_dst) }
-			d_m := if has_mask { cuda_upload_opt(mask.data, n_mask)! } else { voidptr(unsafe { nil }) }
-			defer { cuda.free_device(d_m) }
+			stream := ops_create_stream()!
+			mut d_ptrs := []voidptr{cap: 3}
+			defer { ops_cleanup_gpu(stream, d_ptrs) }
+			d_src := ops_upload_tracked(src.data, n_rgba, stream, mut d_ptrs)!
+			d_dst := ops_alloc_tracked(n_rgba, mut d_ptrs)!
+			d_m := if has_mask { ops_upload_tracked(mask.data, n_mask, stream, mut d_ptrs)! } else { voidptr(unsafe { nil }) }
 			rc := unsafe {
 				cuda.diff_img_blur_sharpen_rgba_u8(&u8(d_src), &u8(d_dst), &u8(d_m), w, h, mode,
-					radius, amount, threshold, angle_deg, cuda.Stream(nil))
+					radius, amount, threshold, angle_deg, stream)
 			}
 			if rc != 0 {
 				return error('blur_sharpen cuda kernel failed: rc=${rc}')
 			}
-			if cuda.memcpy_sync(dst.data, d_dst, n_rgba, cuda.cuda_memcpy_device_to_host) != 0 {
-				return error('blur_sharpen cuda D2H failed')
-			}
+			ops_d2h_and_sync(dst.data, d_dst, n_rgba, stream, 'blur_sharpen')!
 			return dst
 		}
 	}
@@ -196,26 +253,22 @@ fn run_fx_kernel(src []u8, mask []u8, w int, h int, mode int, params [12]f32, lu
 	has_lut := lut.len == 768
 	$if cuda ? {
 		if has_cuda_gpu() {
-			d_src := cuda_upload_opt(src.data, n_rgba)!
-			defer { cuda.free_device(d_src) }
-			d_dst := cuda.malloc_device(n_rgba)!
-			defer { cuda.free_device(d_dst) }
-			d_p := cuda_upload_opt(unsafe { &params[0] }, u64(48))!
-			defer { cuda.free_device(d_p) }
-			d_m := if has_mask { cuda_upload_opt(mask.data, n_mask)! } else { voidptr(unsafe { nil }) }
-			defer { cuda.free_device(d_m) }
-			d_l := if has_lut { cuda_upload_opt(lut.data, u64(768))! } else { voidptr(unsafe { nil }) }
-			defer { cuda.free_device(d_l) }
+			stream := ops_create_stream()!
+			mut d_ptrs := []voidptr{cap: 5}
+			defer { ops_cleanup_gpu(stream, d_ptrs) }
+			d_src := ops_upload_tracked(src.data, n_rgba, stream, mut d_ptrs)!
+			d_dst := ops_alloc_tracked(n_rgba, mut d_ptrs)!
+			d_p := ops_upload_tracked(unsafe { &params[0] }, u64(48), stream, mut d_ptrs)!
+			d_m := if has_mask { ops_upload_tracked(mask.data, n_mask, stream, mut d_ptrs)! } else { voidptr(unsafe { nil }) }
+			d_l := if has_lut { ops_upload_tracked(lut.data, u64(768), stream, mut d_ptrs)! } else { voidptr(unsafe { nil }) }
 			rc := unsafe {
 				cuda.diff_img_fx_rgba_u8(&u8(d_src), &u8(d_dst), &u8(d_m), w, h, mode, &f32(d_p),
-					&u8(d_l), cuda.Stream(nil))
+					&u8(d_l), stream)
 			}
 			if rc != 0 {
 				return error('fx cuda kernel failed: rc=${rc}')
 			}
-			if cuda.memcpy_sync(dst.data, d_dst, n_rgba, cuda.cuda_memcpy_device_to_host) != 0 {
-				return error('fx cuda D2H failed')
-			}
+			ops_d2h_and_sync(dst.data, d_dst, n_rgba, stream, 'fx')!
 			return dst
 		}
 	}
@@ -235,28 +288,21 @@ fn run_warp_kernel(src []u8, w int, h int, mode int, inv_h [9]f32, strokes []f32
 	num_strokes := strokes.len / 7
 	$if cuda ? {
 		if has_cuda_gpu() {
-			d_src := cuda_upload_opt(src.data, n_rgba)!
-			defer { cuda.free_device(d_src) }
-			d_dst := cuda.malloc_device(n_rgba)!
-			defer { cuda.free_device(d_dst) }
-			d_h := cuda_upload_opt(unsafe { &inv_h[0] }, u64(36))!
-			defer { cuda.free_device(d_h) }
-			d_s := if num_strokes > 0 {
-				cuda_upload_opt(strokes.data, u64(num_strokes * 28))!
-			} else {
-				voidptr(unsafe { nil })
-			}
-			defer { cuda.free_device(d_s) }
+			stream := ops_create_stream()!
+			mut d_ptrs := []voidptr{cap: 4}
+			defer { ops_cleanup_gpu(stream, d_ptrs) }
+			d_src := ops_upload_tracked(src.data, n_rgba, stream, mut d_ptrs)!
+			d_dst := ops_alloc_tracked(n_rgba, mut d_ptrs)!
+			d_h := ops_upload_tracked(unsafe { &inv_h[0] }, u64(36), stream, mut d_ptrs)!
+			d_s := if num_strokes > 0 { ops_upload_tracked(strokes.data, u64(num_strokes * 28), stream, mut d_ptrs)! } else { voidptr(unsafe { nil }) }
 			rc := unsafe {
 				cuda.diff_img_warp_rgba_u8(&u8(d_src), &u8(d_dst), w, h, mode, &f32(d_h),
-					&f32(d_s), num_strokes, cuda.Stream(nil))
+					&f32(d_s), num_strokes, stream)
 			}
 			if rc != 0 {
 				return error('warp cuda kernel failed: rc=${rc}')
 			}
-			if cuda.memcpy_sync(dst.data, d_dst, n_rgba, cuda.cuda_memcpy_device_to_host) != 0 {
-				return error('warp cuda D2H failed')
-			}
+			ops_d2h_and_sync(dst.data, d_dst, n_rgba, stream, 'warp')!
 			return dst
 		}
 	}
@@ -278,26 +324,22 @@ fn run_select_morph_kernel(rgba []u8, mask_a []u8, mask_b []u8, w int, h int, mo
 	has_b := mask_b.len == w * h
 	$if cuda ? {
 		if has_cuda_gpu() {
-			d_r := if has_r { cuda_upload_opt(rgba.data, n_rgba)! } else { voidptr(unsafe { nil }) }
-			defer { cuda.free_device(d_r) }
-			d_a := if has_a { cuda_upload_opt(mask_a.data, n_mask)! } else { voidptr(unsafe { nil }) }
-			defer { cuda.free_device(d_a) }
-			d_b := if has_b { cuda_upload_opt(mask_b.data, n_mask)! } else { voidptr(unsafe { nil }) }
-			defer { cuda.free_device(d_b) }
-			d_dst := cuda.malloc_device(n_mask)!
-			defer { cuda.free_device(d_dst) }
-			d_p := cuda_upload_opt(unsafe { &params[0] }, u64(32))!
-			defer { cuda.free_device(d_p) }
+			stream := ops_create_stream()!
+			mut d_ptrs := []voidptr{cap: 5}
+			defer { ops_cleanup_gpu(stream, d_ptrs) }
+			d_r := if has_r { ops_upload_tracked(rgba.data, n_rgba, stream, mut d_ptrs)! } else { voidptr(unsafe { nil }) }
+			d_a := if has_a { ops_upload_tracked(mask_a.data, n_mask, stream, mut d_ptrs)! } else { voidptr(unsafe { nil }) }
+			d_b := if has_b { ops_upload_tracked(mask_b.data, n_mask, stream, mut d_ptrs)! } else { voidptr(unsafe { nil }) }
+			d_dst := ops_alloc_tracked(n_mask, mut d_ptrs)!
+			d_p := ops_upload_tracked(unsafe { &params[0] }, u64(32), stream, mut d_ptrs)!
 			rc := unsafe {
 				cuda.diff_img_select_morph_u8(&u8(d_r), &u8(d_a), &u8(d_b), &u8(d_dst), w, h, mode,
-					&f32(d_p), cuda.Stream(nil))
+					&f32(d_p), stream)
 			}
 			if rc != 0 {
 				return error('select_morph cuda kernel failed: rc=${rc}')
 			}
-			if cuda.memcpy_sync(dst.data, d_dst, n_mask, cuda.cuda_memcpy_device_to_host) != 0 {
-				return error('select_morph cuda D2H failed')
-			}
+			ops_d2h_and_sync(dst.data, d_dst, n_mask, stream, 'select_morph')!
 			return dst
 		}
 	}
@@ -320,30 +362,22 @@ fn run_retouch_kernel(src []u8, mask []u8, w int, h int, mode int, params [12]f3
 	num_pts := pts.len / 2
 	$if cuda ? {
 		if has_cuda_gpu() {
-			d_src := cuda_upload_opt(src.data, n_rgba)!
-			defer { cuda.free_device(d_src) }
-			d_dst := cuda.malloc_device(n_rgba)!
-			defer { cuda.free_device(d_dst) }
-			d_p := cuda_upload_opt(unsafe { &params[0] }, u64(48))!
-			defer { cuda.free_device(d_p) }
-			d_m := if has_mask { cuda_upload_opt(mask.data, n_mask)! } else { voidptr(unsafe { nil }) }
-			defer { cuda.free_device(d_m) }
-			d_pts := if num_pts > 0 {
-				cuda_upload_opt(pts.data, u64(num_pts * 8))!
-			} else {
-				voidptr(unsafe { nil })
-			}
-			defer { cuda.free_device(d_pts) }
+			stream := ops_create_stream()!
+			mut d_ptrs := []voidptr{cap: 5}
+			defer { ops_cleanup_gpu(stream, d_ptrs) }
+			d_src := ops_upload_tracked(src.data, n_rgba, stream, mut d_ptrs)!
+			d_dst := ops_alloc_tracked(n_rgba, mut d_ptrs)!
+			d_p := ops_upload_tracked(unsafe { &params[0] }, u64(48), stream, mut d_ptrs)!
+			d_m := if has_mask { ops_upload_tracked(mask.data, n_mask, stream, mut d_ptrs)! } else { voidptr(unsafe { nil }) }
+			d_pts := if num_pts > 0 { ops_upload_tracked(pts.data, u64(num_pts * 8), stream, mut d_ptrs)! } else { voidptr(unsafe { nil }) }
 			rc := unsafe {
 				cuda.diff_img_retouch_rgba_u8(&u8(d_src), &u8(d_dst), &u8(d_m), w, h, mode,
-					&f32(d_p), &f32(d_pts), num_pts, cuda.Stream(nil))
+					&f32(d_p), &f32(d_pts), num_pts, stream)
 			}
 			if rc != 0 {
 				return error('retouch cuda kernel failed: rc=${rc}')
 			}
-			if cuda.memcpy_sync(dst.data, d_dst, n_rgba, cuda.cuda_memcpy_device_to_host) != 0 {
-				return error('retouch cuda D2H failed')
-			}
+			ops_d2h_and_sync(dst.data, d_dst, n_rgba, stream, 'retouch')!
 			return dst
 		}
 	}
@@ -370,8 +404,8 @@ fn build_curve_lut_256(raw_pts []f32) [256]u8 {
 	mut max_c := 0.0
 	for i := 0; i < n_raw * 2; i++ {
 		v := f64(raw_pts[i])
-		if !math.is_nan(v) && !math.is_inf(v, 0) && v > max_c {
-			max_c = v
+		if !math.is_nan(v) && !math.is_inf(v, 0) {
+			max_c = math.max(max_c, v)
 		}
 	}
 	sc := if max_c > 1.5 { 1.0 / 255.0 } else { 1.0 }

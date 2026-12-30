@@ -2,8 +2,9 @@ module template
 
 import draft.replay
 
-// Canonical TTL for cross-turn lookup-session patterns (5 minutes).
+// Canonical TTL and per-ingest token cap for cross-turn lookup-session patterns.
 pub const lookup_session_default_ttl_ms = i64(300_000)
+pub const lookup_session_max_ingest_tokens = 512
 
 // D6-08: Cross-turn per-session pattern store (SessionPatternStore with TTL),
 // polynomial numeric progression drafter (degree 0..3), & Jacobi free-prediction
@@ -25,9 +26,13 @@ pub:
 	tree_depth   int = 12
 	tree_nodes   int = 8192
 pub mut:
-	sessions     map[string]SessionPatternEntry
-	evictions    u64
-	ttl_expiries u64
+	sessions            map[string]SessionPatternEntry
+	evictions           u64
+	ttl_expiries        u64
+	ingest_tokens_total u64
+	queries_total       u64
+	hits_total          u64
+	removals_total      u64
 }
 
 pub fn new_session_pattern_store(ttl_ms i64, max_sessions int, tree_depth int, tree_nodes int) SessionPatternStore {
@@ -97,11 +102,38 @@ pub fn (mut s SessionPatternStore) ingest_turn(session_id string, tokens []u32, 
 		}
 	}
 	mut entry := s.sessions[session_id]
-	entry.drafter.ingest(tokens)
+	if entry.drafter.nodes.len >= entry.drafter.max_nodes {
+		entry.drafter.reset()
+	}
+	toks := if tokens.len > lookup_session_max_ingest_tokens {
+		tokens[tokens.len - lookup_session_max_ingest_tokens..]
+	} else {
+		tokens
+	}
+	entry.drafter.ingest(toks)
 	entry.last_touch_ms = now_ms
 	entry.turns++
+	s.ingest_tokens_total += u64(toks.len)
 	s.sessions[session_id] = entry
 	return true
+}
+
+// remove deletes a single session entry from the store.
+pub fn (mut s SessionPatternStore) remove(session_id string) {
+	if session_id.len == 0 {
+		return
+	}
+	if session_id in s.sessions {
+		s.sessions.delete(session_id)
+		s.removals_total++
+	}
+}
+
+// clear removes all session entries by reassigning a fresh empty map.
+pub fn (mut s SessionPatternStore) clear() int {
+	n := s.sessions.len
+	s.sessions = map[string]SessionPatternEntry{}
+	return n
 }
 
 // query drafts continuation tokens strictly from `session_id`'s store, respecting TTL.
@@ -118,7 +150,11 @@ pub fn (mut s SessionPatternStore) query(session_id string, context []u32, max_l
 		s.ttl_expiries++
 		return []u32{}
 	}
+	s.queries_total++
 	out := entry.drafter.draft_with_eos(context, max_len, min_conf, eos_tokens, true)
+	if out.len > 0 {
+		s.hits_total++
+	}
 	entry.last_touch_ms = now_ms
 	s.sessions[session_id] = entry
 	return out

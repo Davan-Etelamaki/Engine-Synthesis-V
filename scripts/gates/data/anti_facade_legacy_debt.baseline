@@ -93,7 +93,6 @@ CHECK 11|RowDraftState.replay_streak
 CHECK 11|Scheduler.dry_run_accept_cap
 CHECK 11|Scheduler.on_dflash_prime
 CHECK 11|Scheduler.vmm_slabs_reclaimed
-CHECK 11|ServerGuardResult.audit_reasons
 CHECK 11|ServerGuardResult.healed_shell_val
 CHECK 11|ServerGuardResult.image_note
 CHECK 11|ServerGuardResult.image_ok

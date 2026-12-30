@@ -342,7 +342,7 @@ pub mut:
 	status_code    int
 	response_body  string
 	created_at_sec i64
-	byte_size      int
+	byte_size      i64
 }
 
 @[heap]
@@ -351,7 +351,7 @@ pub mut:
 	mu          sync.Mutex
 	entries     map[string]SystemOneIdemEntry
 	order       []string
-	total_bytes int
+	total_bytes i64
 }
 
 pub fn new_system_one_idem_store() &SystemOneIdemStore {
@@ -381,8 +381,9 @@ fn s1_canonical_body_hash(canonical_body string) string {
 	return sha256.hexhash(canonical_body)
 }
 
-fn s1_idem_entry_bytes(key string, e SystemOneIdemEntry) int {
-	return key.len + e.body_hash.len + e.response_body.len + e.request_id.len + 128
+fn s1_idem_entry_bytes(key string, e SystemOneIdemEntry) i64 {
+	return i64(key.len) + i64(e.body_hash.len) + i64(e.response_body.len) + i64(e.request_id.len)
+		+ i64(128)
 }
 
 fn (mut st SystemOneIdemStore) evict_unlocked(now_sec i64) {
@@ -404,12 +405,12 @@ fn (mut st SystemOneIdemStore) evict_unlocked(now_sec i64) {
 	}
 	st.order = kept
 	for st.entries.len > s1_idem_max_entries
-		|| (st.total_bytes > s1_idem_max_bytes && st.order.len > 1) {
+		|| (st.total_bytes > i64(s1_idem_max_bytes) && st.order.len > 0) {
 		if st.order.len == 0 {
 			break
 		}
 		oldest := st.order[0]
-		st.order = st.order[1..]
+		st.order = st.order[1..].clone()
 		if entry := st.entries[oldest] {
 			st.total_bytes -= entry.byte_size
 			if st.total_bytes < 0 {
@@ -472,6 +473,11 @@ pub fn (mut st SystemOneIdemStore) begin(key string, canonical_body string, req_
 		created_at_sec: now_sec
 	}
 	entry.byte_size = s1_idem_entry_bytes(key, entry)
+	if entry.byte_size > i64(s1_idem_max_bytes) {
+		return S1IdemBeginOutcome{
+			action: .proceed
+		}
+	}
 	st.entries[key] = entry
 	st.order << key
 	st.total_bytes += entry.byte_size
@@ -489,16 +495,21 @@ pub fn (mut st SystemOneIdemStore) complete(key string, status_code int, body st
 	}
 	if mut entry := st.entries[key] {
 		st.total_bytes -= entry.byte_size
+		if st.total_bytes < 0 {
+			st.total_bytes = 0
+		}
 		entry.state = .completed
 		entry.status_code = status_code
 		entry.response_body = body
 		entry.request_id = req_id
 		entry.byte_size = s1_idem_entry_bytes(key, entry)
+		if entry.byte_size > i64(s1_idem_max_bytes) {
+			st.entries.delete(key)
+			st.order = st.order.filter(it != key)
+			return
+		}
 		st.entries[key] = entry
 		st.total_bytes += entry.byte_size
-		if st.total_bytes < 0 {
-			st.total_bytes = 0
-		}
 		st.evict_unlocked(now_sec)
 	}
 }

@@ -37,7 +37,7 @@ pub fn (mut p HttpBytesPool) acquire(min_size int) []u8 {
 	want := if min_size > 0 { min_size } else { http_pool_tier_sizes[0] }
 	tier := http_pool_tier_for_size(want)
 	if tier < 0 {
-		return []u8{len: want}
+		return []u8{cap: want}
 	}
 	tier_cap := http_pool_tier_sizes[tier]
 	p.mu.@lock()

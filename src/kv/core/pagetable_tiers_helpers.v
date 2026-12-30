@@ -160,7 +160,7 @@ pub fn (mut r DoubleBufferedPrefixRing) release_slot(slot_id int) {
 		return
 	}
 	r.slots[slot_id].buf = []u8{}
-	r.slots[slot_id].descriptors.clear()
+	r.slots[slot_id].descriptors = []AllLayerScatterDesc{}
 	r.slots[slot_id].used_bytes = 0
 	r.slots[slot_id].digest_hi = 0
 	r.slots[slot_id].digest_lo = 0

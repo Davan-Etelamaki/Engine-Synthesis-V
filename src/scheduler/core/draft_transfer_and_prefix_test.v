@@ -9,7 +9,6 @@ import contracts
 import cuda
 import draft.store
 import kv.core as kv_core
-import scheduler.infra
 
 fn make_review_test_scheduler(num_pages int, page_size int) Scheduler {
 	mut pt := &kv_core.PageTable{}

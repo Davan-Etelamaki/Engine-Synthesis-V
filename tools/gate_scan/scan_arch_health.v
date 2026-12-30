@@ -378,7 +378,54 @@ fn arch_compute_health_score(cycle_cnt int, violation_cnt int, god_cnt int, max_
 }
 
 fn arch_json_escape(s string) string {
-	return s.replace('\\', '\\\\').replace('"', '\\"')
+	hex := '0123456789abcdef'
+	mut sb := []u8{cap: s.len + 16}
+	for i := 0; i < s.len; i++ {
+		c := s[i]
+		match c {
+			`\\` {
+				sb << `\\`
+				sb << `\\`
+			}
+			`"` {
+				sb << `\\`
+				sb << `"`
+			}
+			`\b` {
+				sb << `\\`
+				sb << `b`
+			}
+			`\f` {
+				sb << `\\`
+				sb << `f`
+			}
+			`\n` {
+				sb << `\\`
+				sb << `n`
+			}
+			`\r` {
+				sb << `\\`
+				sb << `r`
+			}
+			`\t` {
+				sb << `\\`
+				sb << `t`
+			}
+			else {
+				if c < 0x20 {
+					sb << `\\`
+					sb << `u`
+					sb << `0`
+					sb << `0`
+					sb << hex[(c >> 4) & 0x0f]
+					sb << hex[c & 0x0f]
+				} else {
+					sb << c
+				}
+			}
+		}
+	}
+	return sb.bytestr()
 }
 
 fn run_arch_health(repo_root string, json_out bool) int {

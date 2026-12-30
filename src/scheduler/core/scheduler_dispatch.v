@@ -5,6 +5,7 @@ import config
 import contracts
 import draft.control
 import draft.replay
+import draft.template
 import kv.core as kv_core
 import kv.gdn
 import scheduler.infra
@@ -232,10 +233,7 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 							ckpt_id := s.next_ckpt_id
 							s.next_ckpt_id++
 							if mut slab := s.gdn_milestones.alloc_slot(ckpt_id, v.seq_len, []i64{}, 0) {
-								if s.gdn_milestones.last_evicted_ckpt >= 0
-									&& !s.gdn_milestones.contains(s.gdn_milestones.last_evicted_ckpt) {
-									s.clear_gdn_checkpoint_and_ring(s.gdn_milestones.last_evicted_ckpt)
-								}
+								s.drain_evicted_milestone_ckpts()
 								if hist, plen := snap_fn(ev_slot, slab.gdn_ptr, slab.ple_ptr) {
 									slab.slot_id_hist = hist
 									slab.photon_coarse_len = plen
@@ -249,6 +247,7 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 									eprintln('[scheduler] WARN: slot eviction snapshot failed job=${v.id} slot=${ev_slot}: ${err}')
 								}
 							} else {
+								s.drain_evicted_milestone_ckpts()
 								can_free = false
 							}
 						} else {
@@ -617,11 +616,18 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 											}
 										}
 										if restored {
+											mut rest_pg_err := ''
 											if rest_pg_fn := s.on_restore_prefix_pages {
 												rest_pg_fn(gdn_slot, prefix_pids, ps) or {
 													restored = false
-													eprintln('[scheduler] WARN: prefix page restore failed job=${job_id} slot=${gdn_slot} skip_toks=${skip_toks} pages=${prefix_pids.len}: ${err.msg()}')
+													rest_pg_err = err.msg()
+													eprintln('[scheduler] WARN: prefix page restore failed job=${job_id} slot=${gdn_slot} skip_toks=${skip_toks} pages=${prefix_pids.len}: ${rest_pg_err}')
 												}
+											}
+											if rest_pg_err.len > 0
+												&& !is_transient_prefix_restore_error(rest_pg_err)
+												&& s.gdn_milestones.evict_slot_if_unpinned(m.gdn_checkpoint_id, true) {
+												s.clear_gdn_checkpoint_and_ring(m.gdn_checkpoint_id)
 											}
 										}
 										if restored && (m.gdn_checkpoint_id in s.prefix_ring_records) && !s.restore_prefix_ring_record(m.gdn_checkpoint_id, prefix_pids) {
@@ -999,19 +1005,15 @@ pub fn (mut s Scheduler) preempt_job(id int) ! {
 	for i := 0; i < s.jobs.len; i++ {
 		if s.jobs[i].id == id {
 			mut victim := s.jobs[i]
-			victim.gdn_state.stash_checkpoint(id)
-			victim.gdn_state.stage_discard()
 			if victim.gdn_slot >= 0 {
 				if snap_fn := s.on_snapshot_milestone {
 					ckpt_id := s.next_ckpt_id
 					s.next_ckpt_id++
 					mut slab := s.gdn_milestones.alloc_slot(ckpt_id, victim.seq_len, []i64{}, 0) or {
+						s.drain_evicted_milestone_ckpts()
 						return error('preempt_job id=${id}: failed to allocate GDN milestone slab')
 					}
-					if s.gdn_milestones.last_evicted_ckpt >= 0
-						&& !s.gdn_milestones.contains(s.gdn_milestones.last_evicted_ckpt) {
-						s.clear_gdn_checkpoint_and_ring(s.gdn_milestones.last_evicted_ckpt)
-					}
+					s.drain_evicted_milestone_ckpts()
 					hist, plen := snap_fn(victim.gdn_slot, slab.gdn_ptr, slab.ple_ptr) or {
 						s.evict_gdn_milestone_and_ring(ckpt_id)
 						return err
@@ -1033,6 +1035,8 @@ pub fn (mut s Scheduler) preempt_job(id int) ! {
 					eprintln('[scheduler] WARN: preempt_job id=${id} seq_len=${victim.seq_len} without on_snapshot_milestone or host GDN state — cannot snapshot live GDN state')
 				}
 			}
+			victim.gdn_state.stash_checkpoint(id)
+			victim.gdn_state.stage_discard()
 			for pid in victim.page_ids {
 				if pid >= 0 && pid < s.pt.pages.len && s.pt.pages[pid].ref_count == 1
 					&& s.pt.pages[pid].state != .fp16_sink {
@@ -1090,6 +1094,10 @@ pub fn (mut s Scheduler) preempt_job(id int) ! {
 			victim.checkpoint_positions = []int{}
 			victim.image_spans = []multimodal.ImageSpanMeta{}
 			victim.gdn_state = gdn.GdnSlotState{}
+			victim.sam = replay.ReplaySAM{}
+			victim.suffix_idx = replay.SuffixIndex{}
+			victim.tpl_extrap = template.TemplateExtrapolator{}
+			s.spec_ctrl.session_patterns.remove('job_' + victim.id.str())
 			victim.finished = true
 			victim.finish_reason = 'preempted'
 			if s.preempted_jobs.len >= 32 {
@@ -1105,6 +1113,11 @@ pub fn (mut s Scheduler) preempt_job(id int) ! {
 }
 
 fn (mut s Scheduler) release_job_resources(j &Job) {
+	// Remove bounded per-job session pattern entry immediately on retire.
+	s.spec_ctrl.session_patterns.remove('job_' + j.id.str())
+	mut jm_rel := unsafe { &Job(j) }
+	jm_rel.sam = replay.ReplaySAM{}
+	jm_rel.suffix_idx = replay.SuffixIndex{}
 	s.complete_in_flight_prefix(j.id, false)
 	s.recovery.clear_job_watchdog(j.id)
 	if mut rel_bmgr := s.active_braid_mgr() {

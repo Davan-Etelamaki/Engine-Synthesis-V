@@ -21,6 +21,12 @@ if [[ ! -f "${REPO_ROOT}/scripts/lib/verify_cov/mutation_suite_resolve.sh" ]]; t
 fi
 # shellcheck source=lib/verify_cov/mutation_suite_resolve.sh
 source "${REPO_ROOT}/scripts/lib/verify_cov/mutation_suite_resolve.sh"
+if [[ ! -f "${REPO_ROOT}/scripts/lib/verify_cov/mutation_discover.sh" ]]; then
+    echo "FATAL: missing ${REPO_ROOT}/scripts/lib/verify_cov/mutation_discover.sh" >&2
+    exit 2
+fi
+# shellcheck source=lib/verify_cov/mutation_discover.sh
+source "${REPO_ROOT}/scripts/lib/verify_cov/mutation_discover.sh"
 
 DEFAULT_DIRS="src/cognition,src/kv,src/scheduler,src/tokenizer,src/diffusion,src/server,src/loader,src/model,src/draft,src/weight_reader,src/cuda,src/multimodal"
 DIRS_RAW=()
@@ -545,238 +551,6 @@ trap cleanup EXIT INT TERM
 
 mkdir -p "${SNAP_ROOT}/repo" "${SNAP_ROOT}/workers" "${SNAP_ROOT}/results"
 
-# Discover single-line semantic mutants across a list of non-test .v files.
-# Output TSV: file \t line \t kind \t before \t after
-discover_mutants() {
-    local base_root="$1"
-    shift
-    local files=("$@")
-    if [[ "${#files[@]}" -eq 0 ]]; then
-        return 0
-    fi
-    (
-        cd "${base_root}"
-        LC_ALL=C awk '
-            function strip_strings_and_comments(raw, state,    n, i, ch, nxt, out, in_sq, in_dq, in_bc) {
-                n = length(raw)
-                out = ""
-                in_sq = 0
-                in_dq = 0
-                in_bc = state[1]
-                i = 1
-                while (i <= n) {
-                    ch = substr(raw, i, 1)
-                    nxt = (i < n) ? substr(raw, i + 1, 1) : ""
-                    if (in_bc) {
-                        if (ch == "*" && nxt == "/") {
-                            in_bc = 0
-                            i += 2
-                            out = out "  "
-                            continue
-                        }
-                        out = out " "
-                        i++
-                        continue
-                    }
-                    if (!in_sq && !in_dq && ch == "/" && nxt == "/") {
-                        break
-                    }
-                    if (!in_sq && !in_dq && ch == "/" && nxt == "*") {
-                        in_bc = 1
-                        i += 2
-                        out = out "  "
-                        continue
-                    }
-                    if (in_dq && ch == "\\" && i < n) {
-                        out = out "  "
-                        i += 2
-                        continue
-                    }
-                    if (!in_dq && ch == "'"'"'") {
-                        in_sq = !in_sq
-                        out = out " "
-                        i++
-                        continue
-                    }
-                    if (!in_sq && ch == "\"") {
-                        in_dq = !in_dq
-                        out = out " "
-                        i++
-                        continue
-                    }
-                    if (in_sq || in_dq) {
-                        out = out " "
-                    } else {
-                        out = out ch
-                    }
-                    i++
-                }
-                state[1] = in_bc
-                return out
-            }
-            function is_minmax_ternary_equiv(line, op,    t, pos, rest, br_open, cond, op_pos, lhs, rhs, after_open, br_close, then_v, after_close, after_else, el_close, else_v, tail) {
-                t = line
-                sub(/^[ \t]+/, "", t)
-                sub(/[ \t]+$/, "", t)
-                pos = index(t, "if ")
-                if (pos == 0) return 0
-                rest = substr(t, pos + 3)
-                if (index(rest, " && ") > 0 || index(rest, " || ") > 0) return 0
-                br_open = index(rest, "{")
-                if (br_open == 0) return 0
-                cond = substr(rest, 1, br_open - 1)
-                sub(/^[ \t]+/, "", cond)
-                sub(/[ \t]+$/, "", cond)
-                op_pos = index(cond, op)
-                if (op_pos == 0) return 0
-                if (index(substr(cond, op_pos + length(op)), op) > 0) return 0
-                lhs = substr(cond, 1, op_pos - 1)
-                rhs = substr(cond, op_pos + length(op))
-                sub(/[ \t]+$/, "", lhs)
-                sub(/^[ \t]+/, "", rhs)
-                if (lhs == "" || rhs == "") return 0
-                if (index(lhs, "(") > 0 || index(rhs, "(") > 0) return 0
-                after_open = substr(rest, br_open + 1)
-                br_close = index(after_open, "}")
-                if (br_close == 0) return 0
-                then_v = substr(after_open, 1, br_close - 1)
-                sub(/^[ \t]+/, "", then_v)
-                sub(/[ \t]+$/, "", then_v)
-                after_close = substr(after_open, br_close + 1)
-                sub(/^[ \t]+/, "", after_close)
-                if (substr(after_close, 1, 4) != "else") return 0
-                after_else = substr(after_close, 5)
-                sub(/^[ \t]+/, "", after_else)
-                if (substr(after_else, 1, 1) != "{") return 0
-                after_else = substr(after_else, 2)
-                el_close = index(after_else, "}")
-                if (el_close == 0) return 0
-                else_v = substr(after_else, 1, el_close - 1)
-                sub(/^[ \t]+/, "", else_v)
-                sub(/[ \t]+$/, "", else_v)
-                tail = substr(after_else, el_close + 1)
-                sub(/^[ \t]+/, "", tail)
-                if (tail != "") return 0
-                if ((then_v == lhs && else_v == rhs) || (then_v == rhs && else_v == lhs)) return 1
-                return 0
-            }
-            function trim_ws(s) {
-                sub(/^[ \t]+/, "", s)
-                sub(/[ \t]+$/, "", s)
-                return s
-            }
-            function is_minmax_multiline_equiv(idx, nlines, op,    t, l2, l3, l4, l5, pos, pref, rest, cond, op_pos, lhs, rhs, then_v, else_v) {
-                if (op != " > " && op != " >= " && op != " < " && op != " <= ") return 0
-                if (idx + 4 > nlines) return 0
-                t = trim_ws(clean_lines[idx])
-                if (substr(t, length(t), 1) != "{") return 0
-                pos = index(t, "if ")
-                if (pos == 0) return 0
-                if (pos > 1) {
-                    pref = substr(t, 1, pos - 1)
-                    if (pref != "} else " && pref != "return " && pref !~ /^[A-Za-z_][A-Za-z0-9_]*[ \t]*:=[ \t]*$/) return 0
-                }
-                rest = substr(t, pos + 3)
-                if (index(rest, " && ") > 0 || index(rest, " || ") > 0) return 0
-                cond = trim_ws(substr(rest, 1, length(rest) - 1))
-                op_pos = index(cond, op)
-                if (op_pos == 0 || index(substr(cond, op_pos + length(op)), op) > 0) return 0
-                lhs = trim_ws(substr(cond, 1, op_pos - 1))
-                rhs = trim_ws(substr(cond, op_pos + length(op)))
-                if (lhs == "" || rhs == "") return 0
-                if (index(lhs, "(") > 0 || index(rhs, "(") > 0 || index(lhs, "{") > 0 || index(rhs, "{") > 0) return 0
-                then_v = trim_ws(clean_lines[idx + 1])
-                l3 = trim_ws(clean_lines[idx + 2])
-                else_v = trim_ws(clean_lines[idx + 3])
-                l5 = trim_ws(clean_lines[idx + 4])
-                if (l3 != "} else {" || l5 != "}") return 0
-                if ((then_v == rhs && else_v == lhs) || (then_v == lhs && else_v == rhs)) return 1
-                return 0
-            }
-            function emit_at(fname, lnum, kind, btok, atok) {
-                # Skip anything containing tabs/newlines to preserve TSV framing.
-                if (index(btok, "\t") > 0 || index(atok, "\t") > 0) return
-                printf "%s\t%d\t%s\t%s\t%s\n", fname, lnum, kind, btok, atok
-            }
-            function flush_file(    i, raw, clean, trimmed, tok, sub_if, brace_pos, cond_part, mstr, lastc) {
-                for (i = 1; i <= nlines; i++) {
-                    raw = raw_lines[i]
-                    clean = clean_lines[i]
-                    trimmed = trim_ws(clean)
-                    if (trimmed == "") continue
-
-                    # Skip non-executable declarations and attribute lines.
-                    if (trimmed ~ /^(import |module |const |struct |enum |interface |type |fn |pub fn |@\[|assert )/) continue
-
-                    # 1. Relational flips.
-                    if (index(clean, " == ") > 0) emit_at(cur_file, i, "rel_eq", " == ", " != ")
-                    if (index(clean, " != ") > 0) emit_at(cur_file, i, "rel_ne", " != ", " == ")
-                    if (index(clean, " >= ") > 0 && !is_minmax_ternary_equiv(clean, " >= ") && !is_minmax_multiline_equiv(i, nlines, " >= ")) emit_at(cur_file, i, "rel_ge", " >= ", " > ")
-                    if (index(clean, " <= ") > 0 && !is_minmax_ternary_equiv(clean, " <= ") && !is_minmax_multiline_equiv(i, nlines, " <= ")) emit_at(cur_file, i, "rel_le", " <= ", " < ")
-                    if (index(clean, " > ") > 0 && trimmed !~ /^(for |if .* chan )/ && !is_minmax_ternary_equiv(clean, " > ") && !is_minmax_multiline_equiv(i, nlines, " > ")) emit_at(cur_file, i, "rel_gt", " > ", " >= ")
-                    if (index(clean, " < ") > 0 && trimmed !~ /^(for |if .* chan )/ && !is_minmax_ternary_equiv(clean, " < ") && !is_minmax_multiline_equiv(i, nlines, " < ")) emit_at(cur_file, i, "rel_lt", " < ", " <= ")
-
-                    # 2. Logical flips.
-                    if (index(clean, " && ") > 0) emit_at(cur_file, i, "log_and", " && ", " || ")
-                    if (index(clean, " || ") > 0) emit_at(cur_file, i, "log_or", " || ", " && ")
-
-                    # 3. Guard / NaN drops.
-                    if (match(clean, /math\.is_nan\([^()]*\)[ \t]*\|\|/)) {
-                        tok = substr(raw, RSTART, RLENGTH)
-                        emit_at(cur_file, i, "nan_guard_isnan", tok, "false ||")
-                    }
-                    if (match(clean, /!is_finite_f64\([^()]*\)/)) {
-                        tok = substr(raw, RSTART, RLENGTH)
-                        emit_at(cur_file, i, "nan_guard_isfinite", tok, "false")
-                    }
-
-                    # 4. Silent-failure flips (guard lines with return error()).
-                    if (index(clean, "return error(") > 0) {
-                        if (match(clean, /if[ \t]+[^{;]+[{][ \t]*return error\(/)) {
-                            sub_if = substr(clean, RSTART, RLENGTH)
-                            brace_pos = index(sub_if, "{")
-                            cond_part = substr(raw, RSTART, brace_pos - 1)
-                            emit_at(cur_file, i, "silent_err_drop", cond_part, "if false ")
-                        } else if (trimmed ~ /^return error\(/) {
-                            emit_at(cur_file, i, "silent_err_flip", "return error(", "return // err_mut(")
-                        }
-                    }
-
-                    # 5. Checksum / bounds zero checks.
-                    if (match(clean, /if[ \t]+[a-zA-Z_][a-zA-Z0-9_.]*[ \t]*==[ \t]*0([^0-9]|$)/)) {
-                        mstr = substr(clean, RSTART, RLENGTH)
-                        lastc = substr(mstr, length(mstr), 1)
-                        if (lastc !~ /[0-9]/) {
-                            tok = substr(raw, RSTART, RLENGTH - 1)
-                        } else {
-                            tok = substr(raw, RSTART, RLENGTH)
-                        }
-                        emit_at(cur_file, i, "bounds_zero", tok, "if false")
-                    }
-                }
-            }
-            FNR == 1 {
-                if (NR > 1) flush_file()
-                cur_file = FILENAME
-                nlines = 0
-                st[1] = 0
-                delete raw_lines
-                delete clean_lines
-            }
-            {
-                raw = $0
-                sub(/\r$/, "", raw)
-                nlines++
-                raw_lines[nlines] = raw
-                clean_lines[nlines] = strip_strings_and_comments(raw, st)
-            }
-            END {
-                if (nlines > 0) flush_file()
-            }
-        ' "${files[@]}"
-    )
-}
-
 # Deterministic Fisher-Yates shuffle + limit in pure awk.
 select_mutants() {
     local in_tsv="$1"
@@ -1109,6 +883,154 @@ EOF
     if ! grep -qE $'\t21\trel_eq\t' "${mm_tsv}" || ! grep -qE $'\t26\tlog_and\t' "${mm_tsv}" || ! grep -qE $'\t26\trel_gt\t' "${mm_tsv}"; then
         echo "SELF-TEST FAIL: sabotage rel_eq (line 21) or compound log_and/rel_gt (line 26) was skipped" >&2
         cat "${mm_tsv}" >&2
+        exit 1
+    fi
+
+    # Verify void-Result (`!`) function/closure scope tracking and persistent V lexer.
+    mkdir -p "${st_repo}/src/mut_probe"
+    cat > "${st_repo}/src/mut_probe/void_result_probe.v" <<'EOF'
+module mut_probe
+
+fn C.probe_extern_fn(x int) int
+
+fn C.reg_cb(
+	fn (int) !
+) int
+
+type ProbeCbAlias = fn (int) !
+
+type MultiAny =
+	fn (int) !
+	| fn (int) int
+
+type AnyFn = fn (int) int | fn (int) !
+
+struct Foo {}
+
+const top_void_closure = fn (x int) ! {
+	if x < 0 {
+		return error('top const void closure')
+	}
+}
+
+pub fn void_with_tricky_lex(m map[string]string, v AnyFn) ! {
+	multi := 'line1
+}
+line3'
+	raw_s := r'a\' // }
+	interp := 'val=${m['k'] or { '}' }}'
+	/* /* nested block comment */ } */
+	ch := `{`
+	_ = ch // }
+	_ = multi
+	_ = raw_s
+	_ = interp
+	non_void_cb := fn (a int) !int {
+		if a < 0 {
+			return error('nested non-void closure inside void fn')
+		}
+		return a
+	}
+	_ = non_void_cb(1) or { 0 }
+	if v is fn (int) int {
+		return error('inside is fn (int) int branch')
+	}
+	match v {
+		fn (int) int {
+			return error('inside match fn (int) int arm')
+		}
+		else {}
+	}
+	my_fn := 1
+	fn_name := 2
+	_ = my_fn + fn_name
+	if my_fn < 0 {
+		return error('multiline line1
+line2')
+	}
+	return error('after tricky lex in void fn')
+}
+
+pub fn non_void_with_traps(v AnyFn, x int) !int {
+	if v is fn (int) ! {
+		return error('non-void after is fn (int) !')
+	}
+	_ = v as fn (int) !
+	_ = []fn (int) !{}
+	_ = map[string]fn (int) !{}
+	match v {
+		fn (int) ! {
+			return error('non-void inside match fn (int) ! arm')
+		}
+		int, fn (int) ! {
+			return error('non-void inside multi-type match arm')
+		}
+		else {}
+	}
+	if v ==
+		fn (int) ! {
+		return error('non-void inside multiline eq comparison')
+	}
+	inner_void_cb := fn [x] (y int) ! {
+		if x + y < 0 {
+			return error('capture-list void closure inside !int fn')
+		}
+	}
+	inner_void_cb(1)!
+	if x == 99 { return error('inline guard drop still works in !int') }
+	return error('outer !int fn must not emit silent_err_flip')
+}
+
+pub fn make_void_closure() fn (int) ! {
+	return
+		fn (x int) ! {
+			if x < 0 {
+				return error('newline return void closure')
+			}
+		}
+}
+
+pub fn (mut f Foo) bar() ! {
+	return error('method receiver void result')
+}
+
+pub fn Foo.create() ! {
+	return error('static type method void result')
+}
+
+pub fn g[T](x T) ! {
+	_ = x
+	return error('generic void result')
+}
+
+// Synthetic parser-only probes: one-line void fn must pop its scope on the same line
+// so the immediately following non-void `!int` function `baz` does not inherit void state.
+fn void_one_liner() ! { _ = 1 }
+
+fn baz() !int {
+	return error('baz is !int after void_one_liner')
+}
+EOF
+    local vr_tsv="${SNAP_ROOT}/void_result_disc.tsv"
+    discover_mutants "${st_repo}" "src/mut_probe/void_result_probe.v" > "${vr_tsv}"
+    local vr_line
+    for vr_line in 21 45 49 60 85 97 103 107 112; do
+        if ! grep -qE $'\t'"${vr_line}"$'\tsilent_err_flip\t' "${vr_tsv}"; then
+            echo "SELF-TEST FAIL: expected silent_err_flip on void_result_probe.v:${vr_line}" >&2
+            cat "${vr_tsv}" >&2
+            exit 1
+        fi
+    done
+    for vr_line in 39 57 65 72 75 81 89 90 120; do
+        if grep -qE $'\t'"${vr_line}"$'\tsilent_err_flip\t' "${vr_tsv}"; then
+            echo "SELF-TEST FAIL: unexpected silent_err_flip on void_result_probe.v:${vr_line}" >&2
+            cat "${vr_tsv}" >&2
+            exit 1
+        fi
+    done
+    if ! grep -qE $'\t89\tsilent_err_drop\t' "${vr_tsv}"; then
+        echo "SELF-TEST FAIL: expected silent_err_drop on void_result_probe.v:89" >&2
+        cat "${vr_tsv}" >&2
         exit 1
     fi
 

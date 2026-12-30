@@ -687,30 +687,122 @@ fn test_gdn_milestone_cache_lazy_slabs_and_pressure_evict() {
 	mc.pin_slot(22)
 	assert mc.slabs[2].gdn_ptr == unsafe { nil }
 
-	// evict_unpinned_slabs_for_pressure frees only unpinned slot 11 (96 B) and clears its index.
+	// M3: evict_unpinned_slabs_for_pressure never frees active in_use checkpoints (11 or 22).
+	freed_active, bytes_active, ids_active := mc.evict_unpinned_slabs_for_pressure()
+	assert freed_active == 0 && bytes_active == 0 && ids_active.len == 0
+	assert mc.slabs[0].gdn_ptr != unsafe { nil } && mc.slabs[0].in_use
+	assert mc.slabs[1].gdn_ptr != unsafe { nil } && mc.slabs[1].in_use
+
+	// Once slot 11 is evicted (idle, !in_use), pressure eviction frees its 96 B backing.
+	mc.evict_slot(11)
+	assert 11 !in mc.slab_id_to_idx
 	freed_slots, freed_bytes, evicted_ids := mc.evict_unpinned_slabs_for_pressure()
 	assert freed_slots == 1
 	assert freed_bytes == u64(96)
-	assert evicted_ids == [11]
-	assert 11 !in mc.slab_id_to_idx
+	assert evicted_ids.len == 0
 	assert mc.slabs[0].gdn_ptr == unsafe { nil }
 	assert mc.slabs[0].ple_ptr == unsafe { nil }
 	assert 22 in mc.slab_id_to_idx
 	assert mc.slabs[1].gdn_ptr != unsafe { nil }
 	assert mc.slabs[1].pin_count == 1
 
-	// ensure_slab_backing fails closed on mismatched live buffer size metadata.
-	assert !ensure_slab_backing(mut mc.slabs[1], 128, 32)
-	assert !ensure_slab_backing(mut mc.slabs[1], 64, 64)
+	// ensure_slab_backing_status fails closed (-1) on mismatched live buffer size metadata.
+	assert ensure_slab_backing_status(mut mc.slabs[1], 128, 32, true) == -1
+	assert ensure_slab_backing_status(mut mc.slabs[1], 64, 64, true) == -1
 	assert mc.slabs[1].gdn_bytes == 64 && mc.slabs[1].ple_bytes == 32
 
-	// Second call with only pinned slot left frees nothing.
+	// M2: evict_slot refuses clearing a pinned slab (pin_count == 1 stays intact).
+	mc.evict_slot(22)
+	assert 22 in mc.slab_id_to_idx && mc.slabs[1].pin_count == 1 && mc.slabs[1].in_use
 	freed2, bytes2, ids2 := mc.evict_unpinned_slabs_for_pressure()
 	assert freed2 == 0 && bytes2 == 0 && ids2.len == 0
 
-	// Unpinning and calling again frees remaining slot 22.
+	// Unpinning, evicting, and reclaiming frees remaining slot 22 backing.
 	mc.unpin_slot(22)
+	mc.evict_slot(22)
 	freed3, bytes3, ids3 := mc.evict_unpinned_slabs_for_pressure()
-	assert freed3 == 1 && bytes3 == u64(96) && ids3 == [22]
+	assert freed3 == 1 && bytes3 == u64(96) && ids3.len == 0
 	assert mc.slab_id_to_idx.len == 0
+}
+
+fn test_gdn_milestone_two_in_use_slabs_denied_ram_guard_preserved() {
+	mut mc := new_gdn_milestone_cache(4)
+	mc.configure_slabs(3, 64, 32)
+	defer {
+		mc.slab_gdn_bytes = 64
+		mc.free_slabs()
+	}
+	s1 := mc.alloc_slot(1, 4, [i64(1)], 1) or { panic('alloc_slot 1 failed') }
+	s2 := mc.alloc_slot(2, 4, [i64(2)], 1) or { panic('alloc_slot 2 failed') }
+	p1_gdn := s1.gdn_ptr
+	p1_ple := s1.ple_ptr
+	p2_gdn := s2.gdn_ptr
+	p2_ple := s2.ple_ptr
+	// Force host RAM guard denial for the 3rd slot without modifying live slabs.
+	mc.slab_gdn_bytes = u64(1) << 50
+	assert mc.alloc_slot(3, 4, [i64(3)], 1) == none
+	assert mc.slabs[0].in_use && mc.slabs[0].gdn_ptr == p1_gdn && mc.slabs[0].ple_ptr == p1_ple
+	assert mc.slabs[1].in_use && mc.slabs[1].gdn_ptr == p2_gdn && mc.slabs[1].ple_ptr == p2_ple
+	assert mc.drain_evicted_ckpts().len == 0
+}
+
+fn test_gdn_milestone_pressure_evict_idle_retains_and_drains_ids() {
+	mut mc := new_gdn_milestone_cache(4)
+	mc.configure_slabs(2, 64, 32)
+	defer {
+		mc.free_slabs()
+	}
+	_ = mc.alloc_slot(31, 4, [i64(31)], 1) or { panic('alloc_slot 31 failed') }
+	_ = mc.alloc_slot(42, 4, [i64(42)], 1) or { panic('alloc_slot 42 failed') }
+	mc.pin_slot(42)
+	// Mark slot 31 idle (!in_use) while retaining id=31 and heap backing.
+	mc.slabs[0].in_use = false
+	freed, bytes, evicted_ids := mc.evict_unpinned_slabs_for_pressure()
+	assert freed == 1 && bytes == u64(96) && evicted_ids == [31]
+	assert mc.slabs[0].gdn_ptr == unsafe { nil } && mc.slabs[0].ple_ptr == unsafe { nil }
+	assert mc.slabs[0].id == -1 && 31 !in mc.slab_id_to_idx
+	assert mc.drain_evicted_ckpts() == [31]
+	assert mc.drain_evicted_ckpts().len == 0
+	assert mc.slabs[1].in_use && mc.slabs[1].gdn_ptr != unsafe { nil }
+	mc.unpin_slot(42)
+}
+
+fn test_loop_swa_pool_pass1_in_place_ring_steady_state() {
+	mut pool := new_loop_swa_pool(2, 4, 4) or { panic(err) }
+	pool.pass1_cap_tokens = 8
+	for t := 0; t < 8; t++ {
+		pool.append_kv(0, t, [f32(t), 1.0, 2.0, 3.0], [f32(-t), 0.5, 1.5, 2.5]) or { panic(err) }
+	}
+	assert pool.pass1_count == 8 && pool.pass1_global_keys.len == 8
+	k0_ptr := voidptr(pool.pass1_global_keys[0].data)
+	v0_ptr := voidptr(pool.pass1_global_values[0].data)
+	for t := 8; t < 200; t++ {
+		pool.append_kv(0, t, [f32(t), 1.0, 2.0, 3.0], [f32(-t), 0.5, 1.5, 2.5]) or { panic(err) }
+	}
+	assert pool.pass1_count == 8 && pool.pass1_global_keys.len == 8
+	assert pool.pass1_head == 200 % 8
+	// Confirm in-place reuse (zero per-token slice reallocation on full ring).
+	assert voidptr(pool.pass1_global_keys[0].data) == k0_ptr
+	assert voidptr(pool.pass1_global_values[0].data) == v0_ptr
+	mut seen := map[int]bool{}
+	for i := 0; i < 8; i++ {
+		pos := pool.pass1_global_positions[i]
+		assert pos >= 192 && pos <= 199 && !seen[pos]
+		seen[pos] = true
+		assert pool.pass1_global_keys[i][0] == f32(pos)
+		assert pool.pass1_global_values[i][0] == f32(-pos)
+	}
+	// Populate Pass-2 SWA ring as well, then reset() and verify full reclamation + clean reuse.
+	pool.append_kv(1, 50, [f32(5.0), 6.0, 7.0, 8.0], [f32(1.0), 2.0, 3.0, 4.0]) or { panic(err) }
+	assert (pool.kv_entry_count(1) or { panic(err) }) == 1
+	pool.reset()
+	assert pool.pass1_head == 0 && pool.pass1_count == 0
+	assert pool.pass1_global_keys.len == 0 && pool.pass1_global_keys.cap == 0
+	assert pool.pass1_global_values.len == 0 && pool.pass1_global_values.cap == 0
+	assert pool.pass1_global_positions.len == 0 && pool.pass1_global_positions.cap == 0
+	assert (pool.kv_entry_count(0) or { panic(err) }) == 0
+	assert (pool.kv_entry_count(1) or { panic(err) }) == 0
+	assert pool.extra_pass_rings[0].write_cursor == 0 && pool.extra_pass_rings[0].total_writes == 0
+	pool.append_kv(0, 7, [f32(7.0), 1.0, 2.0, 3.0], [f32(-7.0), 0.5, 1.5, 2.5]) or { panic(err) }
+	assert pool.pass1_count == 1 && pool.pass1_global_positions == [7]
 }

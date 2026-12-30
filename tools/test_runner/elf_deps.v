@@ -5,6 +5,8 @@ module main
 import crypto.sha256
 import os
 import strings
+import sync
+import time
 
 fn parse_nm_undef_es_syms(out string) []string {
 	mut seen := map[string]bool{}
@@ -174,6 +176,10 @@ fn save_timings(cache_dir string, mode string, prev map[string]TimingRecord, res
 			continue
 		}
 		key := '${mode}:${r.tfile}'
+		// Never overwrite previously measured run_ms with 0 on pass-cache/promoted hits.
+		if r.pass_hit && key in prev {
+			continue
+		}
 		mut next_tier := r.cc_tier
 		if allow_promote && has_gcc && allow_o2_for_target(mode, r.tfile)
 			&& r.run_ms >= auto_o2_threshold_ms && next_tier != 'gcc_o2' {
@@ -243,43 +249,372 @@ fn order_lpt(files []string, mode string, excl_map map[string]bool, timings map[
 	return out
 }
 
-// dynamic_runner_jobs mirrors tools/prod_pcc dynamic_pool_jobs to reclaim idle
-// worker slots freed by finished/zombie sibling lanes inside [base_jobs, max_jobs].
+struct DynSlotBox {
+mut:
+	val int
+}
+
+// dynamic_runner_jobs atomically claims freed worker slots inside [base_jobs, max_jobs]
+// under an exclusive flock on lane_slots.lock and persists the updated slot count
+// so concurrent lanes can never overshoot max_total_jobs.
 fn dynamic_runner_jobs(base_jobs int, max_jobs int, work_tmp string, lane_pid int) int {
 	if work_tmp == '' || max_jobs <= base_jobs
 		|| !os.is_file(os.join_path(work_tmp, 'lanes_recorded')) {
 		return base_jobs
 	}
-	raw := os.read_file(os.join_path(work_tmp, 'lane_slots')) or { return base_jobs }
-	mut active_other := 0
-	for line in raw.split_into_lines() {
-		trimmed := line.trim_space()
-		if trimmed == '' {
-			continue
-		}
-		parts := trimmed.fields()
-		if parts.len < 2 {
-			continue
-		}
-		lp := parts[0].int()
-		ls := parts[1].int()
-		if lp <= 0 || ls <= 0 || lp == lane_pid {
-			continue
-		}
-		stat := os.read_file('/proc/${lp}/stat') or { '' }
-		if stat.len > 0 && !stat.contains(') Z ') {
-			active_other += ls
-		}
+	slots_path := os.join_path(work_tmp, 'lane_slots')
+	lock_path := os.join_path(work_tmp, 'lane_slots.lock')
+	mut box := &DynSlotBox{
+		val: base_jobs
 	}
-	mut avail := max_jobs - active_other
-	if avail < base_jobs {
-		avail = base_jobs
+	with_file_lock(lock_path, fn [slots_path, base_jobs, max_jobs, lane_pid, mut box] () ! {
+		raw := os.read_file(slots_path) or { return }
+		mut active_other := 0
+		mut kept := []string{}
+		for line in raw.split_into_lines() {
+			trimmed := line.trim_space()
+			if trimmed == '' {
+				continue
+			}
+			parts := trimmed.fields()
+			if parts.len < 2 {
+				continue
+			}
+			lp := parts[0].int()
+			ls := parts[1].int()
+			if lp <= 0 || ls <= 0 {
+				continue
+			}
+			if lp == lane_pid {
+				continue
+			}
+			stat := os.read_file('/proc/${lp}/stat') or { '' }
+			if stat.len > 0 && !stat.contains(') Z ') {
+				active_other += ls
+				kept << '${lp} ${ls}'
+			}
+		}
+		mut avail := max_jobs - active_other
+		if avail < base_jobs {
+			avail = base_jobs
+		}
+		if avail > max_jobs {
+			avail = max_jobs
+		}
+		if avail < 1 {
+			avail = 1
+		}
+		box.val = avail
+		if lane_pid > 0 {
+			kept << '${lane_pid} ${avail}'
+			tmp := '${slots_path}.tmp.${os.getpid()}'
+			os.write_file(tmp, kept.join('\n') + '\n') or { return }
+			if C.rename(&char(tmp.str), &char(slots_path.str)) != 0 {
+				os.rm(tmp) or {}
+			}
+		}
+	}) or { return base_jobs }
+	return box.val
+}
+
+// release_lane_slots restores this lane's slot count in lane_slots back to base_jobs
+// under flock when a sub-invocation finishes so sibling lanes can reclaim slots immediately.
+fn release_lane_slots(base_jobs int, work_tmp string, lane_pid int) {
+	if work_tmp == '' || lane_pid <= 0 || !os.is_file(os.join_path(work_tmp, 'lanes_recorded')) {
+		return
 	}
-	if avail > max_jobs {
-		avail = max_jobs
+	slots_path := os.join_path(work_tmp, 'lane_slots')
+	lock_path := os.join_path(work_tmp, 'lane_slots.lock')
+	with_file_lock(lock_path, fn [slots_path, base_jobs, lane_pid] () ! {
+		raw := os.read_file(slots_path) or { return }
+		mut kept := []string{}
+		for line in raw.split_into_lines() {
+			trimmed := line.trim_space()
+			if trimmed == '' {
+				continue
+			}
+			parts := trimmed.fields()
+			if parts.len < 2 {
+				continue
+			}
+			lp := parts[0].int()
+			ls := parts[1].int()
+			if lp <= 0 || ls <= 0 || lp == lane_pid {
+				continue
+			}
+			stat := os.read_file('/proc/${lp}/stat') or { '' }
+			if stat.len > 0 && !stat.contains(') Z ') {
+				kept << '${lp} ${ls}'
+			}
+		}
+		kept << '${lane_pid} ${if base_jobs > 0 { base_jobs } else { 1 }}'
+		tmp := '${slots_path}.tmp.${os.getpid()}'
+		os.write_file(tmp, kept.join('\n') + '\n') or { return }
+		if C.rename(&char(tmp.str), &char(slots_path.str)) != 0 {
+			os.rm(tmp) or {}
+		}
+	}) or {}
+}
+
+struct ReadyGpuJob {
+	idx      int
+	hit      bool
+	comp_ms  i64
+	pass_key string
+}
+
+// gpu_pipe_can_start_compile enforces active_compiles + run_reserved < avail,
+// reserving 1 slot whenever a GPU binary is executing OR queued in ready_q.
+fn gpu_pipe_can_start_compile(active_compiles int, active_runs int, ready_len int, avail int) bool {
+	run_reserved := if active_runs > 0 || ready_len > 0 { 1 } else { 0 }
+	comp_cap := if avail > run_reserved {
+		avail - run_reserved
+	} else if run_reserved == 0 {
+		1
+	} else {
+		0
 	}
-	if avail < 1 {
-		avail = 1
+	return active_compiles < comp_cap
+}
+
+// gpu_pipe_can_start_exec enforces active_compiles + 1 <= avail (allowing forward
+// progress if active_compiles == 0) so active_compiles + active_runs never overshoots avail.
+fn gpu_pipe_can_start_exec(active_compiles int, avail int) bool {
+	return active_compiles == 0 || active_compiles + 1 <= avail
+}
+
+// cached_gpu_avail coalesces dynamic_runner_jobs() flock polls across all GPU
+// pipeline workers to at most once every 150ms (unless forced on completion).
+fn (mut st RunnerState) cached_gpu_avail(force bool) int {
+	now_ms := time.now().unix_milli()
+	st.q_mu.lock()
+	if !force && st.pipe_last_avail > 0 && now_ms - st.pipe_last_poll_ms < 150 {
+		v := st.pipe_last_avail
+		st.q_mu.unlock()
+		return v
 	}
+	st.q_mu.unlock()
+	avail := dynamic_runner_jobs(st.base_jobs, st.dyn_max_jobs, st.fv_work_tmp, st.fv_lane_pid)
+	st.q_mu.lock()
+	st.pipe_last_avail = avail
+	st.pipe_last_poll_ms = now_ms
+	st.q_mu.unlock()
 	return avail
+}
+
+fn (mut st RunnerState) run_gpu_compile_worker(worker_id int) {
+	for {
+		if st.is_failed() {
+			return
+		}
+		mut idx := -1
+		for {
+			if st.is_failed() {
+				return
+			}
+			avail := st.cached_gpu_avail(false)
+			st.q_mu.lock()
+			if st.failed || st.next_idx >= st.jobs_list.len {
+				st.q_mu.unlock()
+				return
+			}
+			if gpu_pipe_can_start_compile(st.active_compiles, st.active_runs, st.ready_q.len,
+				avail) {
+				idx = st.next_idx
+				st.next_idx++
+				st.active_compiles++
+				st.q_mu.unlock()
+				break
+			}
+			st.q_mu.unlock()
+			time.sleep(25 * time.millisecond)
+		}
+		job := st.jobs_list[idx]
+		if !st.no_pass_reads && job.legacy_mega_verified {
+			st.q_mu.lock()
+			st.active_compiles--
+			st.pipe_last_poll_ms = 0
+			st.q_mu.unlock()
+			st.out_mu.lock()
+			print_job_pass_lines(st.cfg.mode, job)
+			st.results[idx] = TestResult{
+				tfile:      job.tfile
+				cc_tier:    job.cc_tier
+				hit:        true
+				pass_hit:   true
+				compile_ms: 0
+				run_ms:     0
+				ok:         true
+			}
+			st.hits++
+			st.pass_hits++
+			st.out_mu.unlock()
+			continue
+		}
+		mut hit := resolve_or_promote_job_bin(job)
+		mut comp_ms := i64(0)
+		if !hit {
+			ok_c, cms, cout := st.compile_test(job, worker_id)
+			comp_ms = cms
+			if !ok_c {
+				st.q_mu.lock()
+				st.active_compiles--
+				st.pipe_last_poll_ms = 0
+				st.q_mu.unlock()
+				st.record_failure('${st.cfg.mode}_compile:${job.tfile}', 'FAIL [test] ${job.tfile} (compile failed)',
+					cout)
+				st.ready_sem.post()
+				return
+			}
+		}
+		pass_key, _ := st.compute_job_pass_key(job)
+		pr_path := pass_receipt_path(st.pass_dir, job.tfile, pass_key)
+		pass_ok := !st.no_pass_reads && pass_receipt_read_ok(pr_path, pass_key)
+		st.q_mu.lock()
+		st.active_compiles--
+		st.pipe_last_poll_ms = 0
+		if pass_ok {
+			st.q_mu.unlock()
+			st.out_mu.lock()
+			print_job_pass_lines(st.cfg.mode, job)
+			st.results[idx] = TestResult{
+				tfile:      job.tfile
+				cc_tier:    job.cc_tier
+				hit:        true
+				pass_hit:   true
+				compile_ms: comp_ms
+				run_ms:     0
+				ok:         true
+			}
+			st.hits++
+			st.pass_hits++
+			st.sum_comp_ms += comp_ms
+			st.out_mu.unlock()
+			continue
+		}
+		st.ready_q << ReadyGpuJob{
+			idx:      idx
+			hit:      hit
+			comp_ms:  comp_ms
+			pass_key: pass_key
+		}
+		st.q_mu.unlock()
+		st.ready_sem.post()
+	}
+}
+
+fn (mut st RunnerState) run_gpu_exec_worker() {
+	for {
+		st.ready_sem.wait()
+		if st.is_failed() {
+			return
+		}
+		mut rjob := ReadyGpuJob{}
+		mut have_job := false
+		for {
+			if st.is_failed() {
+				return
+			}
+			avail := st.cached_gpu_avail(false)
+			st.q_mu.lock()
+			if st.ready_q.len == 0 {
+				done := st.compiles_done || st.failed
+				st.q_mu.unlock()
+				if done {
+					return
+				}
+				break
+			}
+			if !gpu_pipe_can_start_exec(st.active_compiles, avail) {
+				st.q_mu.unlock()
+				time.sleep(20 * time.millisecond)
+				continue
+			}
+			mut pick := 0
+			for i, rj in st.ready_q {
+				if !st.jobs_list[rj.idx].exclusive_gpu {
+					pick = i
+					break
+				}
+			}
+			rjob = st.ready_q[pick]
+			st.ready_q.delete(pick)
+			st.active_runs++
+			st.q_mu.unlock()
+			have_job = true
+			break
+		}
+		if !have_job {
+			continue
+		}
+
+		job := st.jobs_list[rjob.idx]
+		run_sw := time.new_stopwatch()
+		run_env := build_gpu_env(st.base_env, st.cfg.local_cuda_dir, '', '')
+		mut exec_args := []string{}
+		if st.cfg.mode == 'cuda_proofs' {
+			exec_args << '--quick'
+		}
+		mut rc := 0
+		mut rout := ''
+		if st.timeout_b.len > 0 && st.cfg.timeout_sec > 0 {
+			mut t_args := ['${st.cfg.timeout_sec}', job.bin_path]
+			t_args << exec_args
+			rc, rout = run_proc_capture_abortable(st.timeout_b, t_args, st.cfg.repo, run_env, fn [mut st] () bool {
+				return st.is_failed()
+			})
+		} else {
+			rc, rout = run_proc_capture_abortable(job.bin_path, exec_args, st.cfg.repo, run_env, fn [mut st] () bool {
+				return st.is_failed()
+			})
+		}
+		run_ms := run_sw.elapsed().milliseconds()
+		st.q_mu.lock()
+		st.active_runs--
+		st.pipe_last_poll_ms = 0
+		st.q_mu.unlock()
+		if rc != 0 {
+			st.record_failure('${st.cfg.mode}_run:${job.tfile}', 'FAIL [test] ${job.tfile} (rc=${rc})',
+				rout)
+			return
+		}
+		pr_path := pass_receipt_path(st.pass_dir, job.tfile, rjob.pass_key)
+		pass_receipt_write_ok(pr_path, rjob.pass_key, run_ms)
+		st.out_mu.lock()
+		print_job_pass_lines(st.cfg.mode, job)
+		st.results[rjob.idx] = TestResult{
+			tfile:      job.tfile
+			cc_tier:    job.cc_tier
+			hit:        rjob.hit
+			compile_ms: rjob.comp_ms
+			run_ms:     run_ms
+			ok:         true
+		}
+		if rjob.hit {
+			st.hits++
+		} else {
+			st.misses++
+		}
+		st.sum_comp_ms += rjob.comp_ms
+		st.sum_run_ms += run_ms
+		st.out_mu.unlock()
+	}
+}
+
+// run_gpu_pipelined decouples GPU test compilation from serialized GPU execution
+// (run_jobs == 1) so compile workers keep compiling while a binary runs on GPU,
+// while strictly capping active_compiles + active_runs <= dynamic avail <= max_total.
+fn run_gpu_pipelined(mut st RunnerState, worker_count int) {
+	st.ready_sem = sync.new_semaphore_init(0)
+	mut exec_thr := spawn st.run_gpu_exec_worker()
+	mut comp_thrs := []thread{cap: worker_count}
+	for wid := 0; wid < worker_count; wid++ {
+		comp_thrs << spawn st.run_gpu_compile_worker(wid)
+	}
+	comp_thrs.wait()
+	st.q_mu.lock()
+	st.compiles_done = true
+	st.q_mu.unlock()
+	st.ready_sem.post()
+	exec_thr.wait()
 }

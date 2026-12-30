@@ -43,8 +43,9 @@ mut:
 }
 
 pub fn estimate_stored_response_bytes(rec &StoredResponse) int {
-	mut sz := rec.id.len + rec.model.len + rec.output_json.len + rec.output_text.len +
-		rec.usage_json.len + rec.instructions.len + rec.previous_response_id.len + 256
+	mut sz := rec.id.len + rec.model.len + rec.status.len + rec.incomplete_reason.len +
+		rec.output_json.len + rec.output_text.len + rec.usage_json.len + rec.instructions.len +
+		rec.previous_response_id.len + rec.owner_key_hash.len + 256
 	for m in rec.messages {
 		sz += m.role.len + m.content.len + m.reasoning_content.len + m.tool_call_id.len + m.name.len + 64
 		for tc in m.tool_calls {
@@ -52,7 +53,7 @@ pub fn estimate_stored_response_bytes(rec &StoredResponse) int {
 		}
 	}
 	for att in rec.media {
-		sz += att.kind.len + att.url.len + 32
+		sz += att.kind.len + att.url.len + att.detail.len + 32
 		for fu in att.frame_urls {
 			sz += fu.len + 16
 		}
@@ -140,7 +141,7 @@ fn (mut s ResponseStateStore) evict_unlocked(now_sec i64) {
 	}
 	limit := s.max_entries
 	max_b := if s.max_bytes > 0 { s.max_bytes } else { resp_store_default_max_bytes }
-	for s.entries.len > limit || (s.total_bytes > max_b && s.entries.len > 1) {
+	for s.entries.len > limit || (s.total_bytes > max_b && s.entries.len > 0) {
 		if s.order_head >= s.order.len {
 			break
 		}
@@ -166,20 +167,41 @@ pub fn (mut s ResponseStateStore) put(rec &StoredResponse) {
 		return
 	}
 	now_sec := time.now().unix()
+	eff_rec := if rec.created_at <= 0 {
+		StoredResponse{
+			...(*rec)
+			created_at: now_sec
+		}
+	} else {
+		*rec
+	}
+	rec_bytes := estimate_stored_response_bytes(&eff_rec)
 	s.mu.@lock()
 	defer {
 		s.mu.unlock()
 	}
-	if old := s.entries[rec.id] {
+	max_b := if s.max_bytes > 0 { s.max_bytes } else { resp_store_default_max_bytes }
+	if rec_bytes > max_b {
+		if old := s.entries[eff_rec.id] {
+			s.total_bytes -= estimate_stored_response_bytes(&old)
+			if s.total_bytes < 0 {
+				s.total_bytes = 0
+			}
+			s.entries.delete(eff_rec.id)
+			s.remove_order_unlocked(eff_rec.id)
+		}
+		eprintln('[response_store] warn=entry_exceeds_max_bytes id=${eff_rec.id} bytes=${rec_bytes} max_bytes=${max_b}')
+		return
+	}
+	if old := s.entries[eff_rec.id] {
 		s.total_bytes -= estimate_stored_response_bytes(&old)
 		if s.total_bytes < 0 {
 			s.total_bytes = 0
 		}
-		s.remove_order_unlocked(rec.id)
+		s.remove_order_unlocked(eff_rec.id)
 	}
-	s.entries[rec.id] = *rec
-	s.total_bytes += estimate_stored_response_bytes(rec)
-	s.evict_unlocked(now_sec)
+	s.entries[eff_rec.id] = eff_rec
+	s.total_bytes += rec_bytes
 	if s.max_entries <= 0 {
 		s.max_entries = 2048
 	}
@@ -187,8 +209,8 @@ pub fn (mut s ResponseStateStore) put(rec &StoredResponse) {
 	if s.order.len >= limit * 2 {
 		s.compact_order_force_unlocked()
 	}
-	s.order_pos[rec.id] = s.order.len
-	s.order << rec.id
+	s.order_pos[eff_rec.id] = s.order.len
+	s.order << eff_rec.id
 	s.evict_unlocked(now_sec)
 }
 

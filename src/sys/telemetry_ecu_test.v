@@ -94,6 +94,21 @@ fn test_adaptive_ecu_thermal_thresholds() {
 	e_hot := ecu_eco.evaluate(76, 6, false)
 	assert e_hot.throttle_level == 2
 	assert e_hot.target_max_batch == 3
+
+	// Hot mode switching via evaluate_with_mode updates mode and enforces policy immediately.
+	mut ecu_dyn := AdaptiveEcu{
+		mode: .auto_mode
+	}
+	d_eco := ecu_dyn.evaluate_with_mode(.eco, 80, 6, true)
+	assert ecu_dyn.mode == .eco
+	assert d_eco.throttle_level == 2
+	assert d_eco.target_max_batch == 3
+	assert d_eco.inter_step_yield
+	d_full := ecu_dyn.evaluate_with_mode(.full, 90, 6, true)
+	assert ecu_dyn.mode == .full
+	assert d_full.throttle_level == 0
+	assert d_full.chunk_size_scale == 1.0
+	assert !d_full.inter_step_yield
 }
 
 fn test_expert_heat_tracker_and_entropy() {

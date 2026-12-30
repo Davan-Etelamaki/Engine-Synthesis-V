@@ -12,6 +12,8 @@ import net.http
 import server.infra
 import server.wire
 import sync
+import sync.stdatomic
+import sys
 import time
 
 const ws_magic_guid = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
@@ -55,6 +57,7 @@ mut:
 	local_bytes    int
 	active_streams int
 	closed         bool
+	closed_flag    i64
 }
 
 fn ws_parse_max_unfragmented_message_bytes(req http.Request) !int {
@@ -119,12 +122,53 @@ pub fn ws_inject_stream_id(payload string, stream_id string) string {
 }
 
 pub fn ws_read_exact(mut reader io.BufferedReader, n int) ![]u8 {
+	if n < 0 || n > ws_max_frame_bytes {
+		return error('message_too_big: invalid websocket frame read length')
+	}
 	if n == 0 {
 		return []u8{}
 	}
 	mut buf := []u8{len: n}
 	mut got := 0
 	for got < n {
+		r := reader.read(mut buf[got..])!
+		if r <= 0 {
+			return error('unexpected EOF reading websocket frame')
+		}
+		got += r
+	}
+	return buf
+}
+
+fn ws_read_exact_bounded(mut reader io.BufferedReader, n int, deadline_ns i64, set_timeout fn (time.Duration)) ![]u8 {
+	if n < 0 || n > ws_max_frame_bytes {
+		return error('message_too_big: invalid websocket frame read length')
+	}
+	if n == 0 {
+		return []u8{}
+	}
+	if deadline_ns > 0 {
+		now_ns := i64(time.sys_mono_now())
+		if now_ns < 0 || now_ns >= deadline_ns {
+			return error('connection_limit: websocket connection deadline exceeded')
+		}
+	}
+	// Fast-path: when bytes are already buffered or no deadline is active, delegate
+	// directly to ws_read_exact without extra timeout syscalls.
+	if deadline_ns <= 0 || reader.buffered() >= n {
+		return ws_read_exact(mut reader, n)
+	}
+	mut buf := []u8{len: n}
+	mut got := 0
+	for got < n {
+		now_ns := i64(time.sys_mono_now())
+		if now_ns < 0 || now_ns >= deadline_ns {
+			return error('connection_limit: websocket connection deadline exceeded')
+		}
+		rem := time.Duration(deadline_ns - now_ns)
+		if set_timeout != unsafe { nil } {
+			set_timeout(if rem < ws_idle_read_timeout { rem } else { ws_idle_read_timeout })
+		}
 		r := reader.read(mut buf[got..])!
 		if r <= 0 {
 			return error('unexpected EOF reading websocket frame')
@@ -158,7 +202,11 @@ fn ws_unmask_payload_u64(mut payload []u8, mask []u8) {
 }
 
 pub fn ws_read_frame(mut reader io.BufferedReader) !WsFrame {
-	hdr := ws_read_exact(mut reader, 2)!
+	return ws_read_frame_bounded(mut reader, i64(0), unsafe { nil })
+}
+
+fn ws_read_frame_bounded(mut reader io.BufferedReader, deadline_ns i64, set_timeout fn (time.Duration)) !WsFrame {
+	hdr := ws_read_exact_bounded(mut reader, 2, deadline_ns, set_timeout)!
 	b0 := hdr[0]
 	b1 := hdr[1]
 	if (b0 & 0x70) != 0 {
@@ -184,13 +232,13 @@ pub fn ws_read_frame(mut reader io.BufferedReader) !WsFrame {
 		return error('protocol_error: unknown data opcode')
 	}
 	if len_code == 126 {
-		ext := ws_read_exact(mut reader, 2)!
+		ext := ws_read_exact_bounded(mut reader, 2, deadline_ns, set_timeout)!
 		payload_len = (u64(ext[0]) << 8) | u64(ext[1])
 		if payload_len < 126 {
 			return error('protocol_error: non-minimal 16-bit frame length')
 		}
 	} else if len_code == 127 {
-		ext := ws_read_exact(mut reader, 8)!
+		ext := ws_read_exact_bounded(mut reader, 8, deadline_ns, set_timeout)!
 		if (ext[0] & 0x80) != 0 {
 			return error('protocol_error: invalid 64-bit payload length')
 		}
@@ -204,8 +252,8 @@ pub fn ws_read_frame(mut reader io.BufferedReader) !WsFrame {
 	if payload_len > u64(ws_max_frame_bytes) {
 		return error('message_too_big: websocket frame exceeds 16 MiB limit')
 	}
-	mask := ws_read_exact(mut reader, 4)!
-	mut payload := ws_read_exact(mut reader, int(payload_len))!
+	mask := ws_read_exact_bounded(mut reader, 4, deadline_ns, set_timeout)!
+	mut payload := ws_read_exact_bounded(mut reader, int(payload_len), deadline_ns, set_timeout)!
 	ws_unmask_payload_u64(mut payload, mask)
 	return WsFrame{
 		opcode:  opcode
@@ -229,6 +277,41 @@ struct WsLoopMessage {
 	stop  bool
 	code  u16
 	err_m string
+}
+
+fn ws_has_complete_buffered_frame(mut reader io.BufferedReader) bool {
+	avail := reader.buffered()
+	if avail < 6 {
+		return false
+	}
+	peek_n := if avail < 10 { avail } else { 10 }
+	hdr := reader.peek(peek_n) or {
+		eprintln('[ws] WARN: buffered frame peek(${peek_n}) failed (avail=${avail}): ${err}')
+		return false
+	}
+	if hdr.len < 2 {
+		return false
+	}
+	len_code := hdr[1] & 0x7f
+	mut total := u64(6) + u64(len_code)
+	if len_code == 126 {
+		if avail < 8 || hdr.len < 4 {
+			return false
+		}
+		total = u64(8) + ((u64(hdr[2]) << 8) | u64(hdr[3]))
+	} else if len_code == 127 {
+		if avail < 14 || hdr.len < 10 || (hdr[2] & 0x80) != 0 {
+			return false
+		}
+		plen := (u64(hdr[2]) << 56) | (u64(hdr[3]) << 48) | (u64(hdr[4]) << 40)
+			| (u64(hdr[5]) << 32) | (u64(hdr[6]) << 24) | (u64(hdr[7]) << 16)
+			| (u64(hdr[8]) << 8) | u64(hdr[9])
+		if plen > u64(ws_max_frame_bytes) {
+			return false
+		}
+		total = u64(14) + plen
+	}
+	return u64(avail) >= total
 }
 
 // Unified RFC 6455 frame loop shared by /v1/responses and /v1/ws/prefill.
@@ -266,8 +349,49 @@ fn ws_next_data_message(mut sess WsResponsesSession, mut reader io.BufferedReade
 			}
 		}
 		rem := ws_max_conn_duration - elapsed
-		conn.set_read_timeout(if rem < ws_idle_read_timeout { rem } else { ws_idle_read_timeout })
-		frame := ws_read_frame(mut reader) or {
+		rem_ns := i64(rem)
+		if rem_ns <= 0 {
+			sess.send_error_checked(mut conn, 400, 'websocket_connection_limit_reached', limit_msg, '')
+			return WsLoopMessage{
+				stop: true
+				code: 1000
+			}
+		}
+		now_i64 := i64(now_ns)
+		started_i64 := i64(sess.started_mono_ns)
+		deadline_ns := if started_i64 > 0 {
+			started_i64 + i64(ws_max_conn_duration)
+		} else {
+			now_i64 + rem_ns
+		}
+		if now_i64 < 0 || deadline_ns <= 0 || now_i64 >= deadline_ns {
+			sess.send_error_checked(mut conn, 400, 'websocket_connection_limit_reached', limit_msg, '')
+			return WsLoopMessage{
+				stop: true
+				code: 1000
+			}
+		}
+		if conn.handle >= 0 {
+			conn.set_read_timeout(if rem < ws_idle_read_timeout { rem } else { ws_idle_read_timeout })
+		}
+		mut conn_ptr := &conn
+		set_to := fn [mut conn_ptr] (d time.Duration) {
+			if conn_ptr.handle >= 0 {
+				conn_ptr.set_read_timeout(d)
+			}
+		}
+		frame := (if ws_has_complete_buffered_frame(mut reader) {
+			ws_read_frame(mut reader)
+		} else {
+			ws_read_frame_bounded(mut reader, deadline_ns, set_to)
+		}) or {
+			if err.msg().starts_with('connection_limit:') {
+				sess.send_error_checked(mut conn, 400, 'websocket_connection_limit_reached', limit_msg, '')
+				return WsLoopMessage{
+					stop: true
+					code: 1000
+				}
+			}
 			if err.msg().starts_with('message_too_big:') {
 				return WsLoopMessage{
 					stop:  true
@@ -349,7 +473,7 @@ fn ws_next_data_message(mut sess WsResponsesSession, mut reader io.BufferedReade
 				st.ping_abuse_count = 0
 				if frame.fin {
 					st.in_frag = false
-					st.frag_buf.clear()
+					st.frag_buf = []u8{}
 					if frame.payload.len > max_unfrag {
 						return WsLoopMessage{
 							stop:  true
@@ -392,14 +516,14 @@ fn ws_next_data_message(mut sess WsResponsesSession, mut reader io.BufferedReade
 				}
 				st.in_frag = false
 				if st.frag_is_text && !utf8.validate(st.frag_buf.data, st.frag_buf.len) {
-					st.frag_buf.clear()
+					st.frag_buf = []u8{}
 					return WsLoopMessage{
 						stop: true
 						code: 1007
 					}
 				}
 				s := st.frag_buf.bytestr()
-				st.frag_buf.clear()
+				st.frag_buf = []u8{}
 				return WsLoopMessage{
 					text: s
 				}
@@ -447,6 +571,7 @@ fn (mut sess WsResponsesSession) write_frame(mut conn net.TcpConn, opcode u8, pa
 		}
 		_ = infra.writev_all_fd(conn.sock.handle, chunks) or {
 			sess.closed = true
+			stdatomic.store_i64(&sess.closed_flag, 1)
 			return false
 		}
 		return true
@@ -458,6 +583,7 @@ fn (mut sess WsResponsesSession) write_frame(mut conn net.TcpConn, opcode u8, pa
 	}
 	conn.write(combined) or {
 		sess.closed = true
+		stdatomic.store_i64(&sess.closed_flag, 1)
 		return false
 	}
 	return true
@@ -696,7 +822,7 @@ pub fn ws_handle_response_create(mut ctx OpenAiProtocolState, mut sess WsRespons
 			else {}
 		}
 	}
-	prep := prepare_responses_prompt_for_req(mut ctx, sess.req, req_map, local_snap, false) or {
+	mut prep := prepare_responses_prompt_for_req(mut ctx, sess.req, req_map, local_snap, false) or {
 		if store_false {
 			sess.evict_lane_state(stream_id)
 		}
@@ -730,6 +856,10 @@ pub fn ws_handle_response_create(mut ctx OpenAiProtocolState, mut sess WsRespons
 		return
 	}
 	created := time.now().unix()
+	mut sess_disc := &sess
+	prep.fwd_extras.is_disconnected = fn [sess_disc] () bool {
+		return stdatomic.load_i64(&sess_disc.closed_flag) != 0
+	}
 
 	if !generate {
 		prompt_ids := ctx.encode_prompt_tokens(prep.prompt)
@@ -828,13 +958,20 @@ pub fn serve_responses_websocket(mut ctx OpenAiProtocolState, req http.Request, 
 		started_at:             time.now()
 	}
 	defer {
-		// Mark closed and close TCP socket BEFORE wg.wait() so active GPU streams
-		// immediately fail send and cancel their scheduler jobs.
+		// Mark closed and shut down TCP socket BEFORE wg.wait() so active GPU streams
+		// immediately abort; serve_tcp_conn owns the single close(fd) lifetime.
+		stdatomic.store_i64(&sess.closed_flag, 1)
 		sess.write_mu.@lock()
 		sess.closed = true
 		sess.write_mu.unlock()
-		conn.close() or {
-			eprintln('[ws_responses] warn=conn_close_failed err=${err}')
+		if conn.handle >= 0 {
+			rc := sys.shutdown_fd(conn.handle, sys.shut_rdwr)
+			if rc < 0 {
+				err_no := sys.last_errno()
+				if err_no != sys.enotconn && err_no != sys.ebadf {
+					eprintln('[ws_responses] warn=shutdown_failed fd=${conn.handle} errno=${err_no}')
+				}
+			}
 		}
 		sess.wg.wait()
 		sess.state_mu.@lock()

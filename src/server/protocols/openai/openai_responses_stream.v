@@ -24,6 +24,7 @@ pub mut:
 	has_message_or_tool         bool
 	started                     bool
 	write_ok                    bool = true
+	aborted_code                string
 	include_encrypted_reasoning bool
 	compaction_secret           []u8
 	tc_streaming                bool
@@ -33,13 +34,7 @@ pub mut:
 	tc_call_id                  string
 	tc_name                     string
 	tc_is_custom                bool
-	tc_param_idx                int
-	tc_cur_key                  string
-	tc_cur_val                  string
-	tc_cur_args                 string
-	tc_cur_is_raw               bool
-	tc_ignore_cur               bool
-	tc_seen_keys                map[string]bool = map[string]bool{}
+	tc_arg_st                   infra.StreamedToolArgState
 	tc_cur_schema               string
 	tc_args_sb                  strings.Builder = strings.new_builder(128)
 	tool_parser_hooks           infra.ToolParserHooks
@@ -212,16 +207,8 @@ fn (mut st ResponsesStreamState) close_active_tool_item(send_event fn (string, s
 		}
 		st.completed_items << ctc_item
 	} else {
-		mut cur_args := st.tc_args_sb.str()
-		close_frag := infra.closing_tool_args_fragment_with_hooks(st.tool_parser_hooks, &infra.StreamedToolArgState{
-			cur_key:      st.tc_cur_key
-			cur_val:      st.tc_cur_val
-			cur_args:     cur_args
-			cur_is_raw:   st.tc_cur_is_raw
-			ignore_cur:   st.tc_ignore_cur
-			seen_keys:    st.tc_seen_keys
-			emitted_keys: st.tc_param_idx
-		}, st.tc_cur_schema)
+		cur_args := st.tc_args_sb.str()
+		close_frag := infra.closing_tool_args_fragment_with_hooks(st.tool_parser_hooks, &st.tc_arg_st, st.tc_cur_schema)
 		final_args := cur_args + close_frag
 		if !st.emit(send_event, 'response.function_call_arguments.delta', '"item_id":${wire.jstr(st.tc_id)},"output_index":${idx},"delta":${wire.jstr(close_frag)}') {
 			return false
@@ -244,13 +231,7 @@ fn (mut st ResponsesStreamState) close_active_tool_item(send_event fn (string, s
 	st.tc_call_id = ''
 	st.tc_name = ''
 	st.tc_is_custom = false
-	st.tc_param_idx = 0
-	st.tc_cur_key = ''
-	st.tc_cur_val = ''
-	st.tc_cur_args = ''
-	st.tc_cur_is_raw = false
-	st.tc_ignore_cur = false
-	st.tc_seen_keys = map[string]bool{}
+	st.tc_arg_st.reset()
 	st.tc_cur_schema = ''
 	st.tc_args_sb = strings.new_builder(128)
 	return true

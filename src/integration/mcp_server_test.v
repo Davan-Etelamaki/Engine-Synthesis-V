@@ -12,7 +12,7 @@ import net.http
 import os
 import server.http as srv_http
 import server.infra
-import storage
+import storage.csr_graph
 import strings
 import tokenizer
 import x.json2
@@ -121,15 +121,15 @@ fn new_mcp_test_handler(api_key string, tag string) (srv_http.Handler, string) {
 					levels: [nbs]
 				}
 			}
-			raw_graph := storage.build_pruned_csr_graph(nodes, 0, dim)!
-			graph, relayout := storage.ldg_partition_and_relayout(&raw_graph, contracts.LdgPartitionConfig{})!
+			raw_graph := csr_graph.build_pruned_csr_graph(nodes, 0, dim)!
+			graph, relayout := csr_graph.ldg_partition_and_relayout(&raw_graph, contracts.LdgPartitionConfig{})!
 			mut relayout_passages := [][]u8{cap: raw_passages.len}
 			for new_id in 0 .. raw_passages.len {
 				orig_id := if new_id < relayout.new_to_old.len { relayout.new_to_old[new_id] } else { new_id }
 				relayout_passages << raw_passages[orig_id]
 			}
-			pmap := storage.build_passage_offset_map(relayout_passages)
-			hits, stats := storage.beam_search_on_demand(&graph, &pmap, query_vec, contracts.BeamSearchConfig{
+			pmap := csr_graph.build_passage_offset_map(relayout_passages)
+			hits, stats := csr_graph.beam_search_on_demand(&graph, &pmap, query_vec, contracts.BeamSearchConfig{
 				top_k:     top_k
 				ef_search: if top_k * 2 > 8 { top_k * 2 } else { 8 }
 			}, embed_fn)!

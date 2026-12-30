@@ -378,9 +378,19 @@ fn test_web_ui_memory_map_monitor_and_agent_launcher() {
 	assert ring.records[0].headers['Content-Type'] == 'application/json'
 	ring.record(telemetry.ApiMonitorRecord{ request_id: 'r2', method: 'GET', path: '/health', status: 200 })
 	ring.record(telemetry.ApiMonitorRecord{ request_id: 'r3', method: 'GET', path: '/v1/models', status: 200 })
-	assert ring.records.len == 2 && ring.dropped == 1 && ring.records[0].request_id == 'r2'
+	assert ring.records.len == 2 && ring.dropped == 1
 	rj := ring.to_json()
 	assert rj.contains('"dropped":1') && !rj.contains('super-secret-token')
+	r2_idx := rj.index('"id":"r2"') or { -1 }
+	r3_idx := rj.index('"id":"r3"') or { -1 }
+	assert r2_idx >= 0 && r3_idx > r2_idx && !rj.contains('"id":"r1"')
+	ring.record(telemetry.ApiMonitorRecord{ request_id: 'r4', method: 'GET', path: '/metrics', status: 200 })
+	assert ring.records.len == 2 && ring.dropped == 2
+	rj2 := ring.to_json()
+	assert rj2.contains('"dropped":2')
+	r3_idx2 := rj2.index('"id":"r3"') or { -1 }
+	r4_idx2 := rj2.index('"id":"r4"') or { -1 }
+	assert r3_idx2 >= 0 && r4_idx2 > r3_idx2 && !rj2.contains('"id":"r2"') && !rj2.contains('"id":"r1"')
 
 	// 4. i18n fallback + Playground/Tauri manifest + Agent launcher injection sabotage guard
 	assert es_cli.i18n_lookup('es', 'ui.memmap') == 'Mapa de Memoria'

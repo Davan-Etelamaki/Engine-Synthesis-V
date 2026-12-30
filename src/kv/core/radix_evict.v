@@ -171,7 +171,7 @@ fn (mut rt RadixTree) rebuild_lru_heap() {
 			}
 		}
 	}
-	rt.lru_heap.clear()
+	rt.lru_heap = []EvictHeapEntry{}
 	rt.lru_heap_pos = map[int]int{}
 	for i := 1; i < n_nodes; i++ {
 		n := rt.nodes[i]
@@ -418,8 +418,8 @@ fn (mut rt RadixTree) prune_empty_interior_ancestors(start_idx int) {
 		}
 		rt.nodes[cur].alive = false
 		rt.nodes[cur].chained_hash = 0
-		rt.nodes[cur].tokens.clear()
-		rt.nodes[cur].keys_u64.clear()
+		rt.nodes[cur].tokens = []u32{}
+		rt.nodes[cur].keys_u64 = []u64{}
 		rt.nodes[cur].photon_coarse_len = 0
 		rt.nodes[cur].access_count = 0
 		rt.nodes[cur].reuse_hits = 0
@@ -564,7 +564,7 @@ fn (rt &RadixTree) should_preserve_tap_node(node_idx int) bool {
 	return false
 }
 
-fn (mut rt RadixTree) remove_portfolio_entry(node_idx int) {
+pub fn (mut rt RadixTree) remove_portfolio_entry(node_idx int) {
 	for i := rt.portfolio.entries.len - 1; i >= 0; i-- {
 		if rt.portfolio.entries[i].id == node_idx {
 			last := rt.portfolio.entries.len - 1
@@ -912,8 +912,8 @@ fn (mut rt RadixTree) evict_vram_gdsf_core(need_pages int, cfg GdsfEvictConfig, 
 				}
 			}
 		}
-		rt.nodes[best_idx].compacted_page_ids.clear()
-		rt.nodes[best_idx].compacted_offloaded_phashes.clear()
+		rt.nodes[best_idx].compacted_page_ids = []int{}
+		rt.nodes[best_idx].compacted_offloaded_phashes = []u64{}
 		victims << RadixEvictVictim{
 			node_idx:          best_idx
 			page_id:           pid
@@ -940,8 +940,8 @@ fn (mut rt RadixTree) evict_vram_gdsf_core(need_pages int, cfg GdsfEvictConfig, 
 			}
 			rt.nodes[best_idx].alive = false
 			rt.nodes[best_idx].chained_hash = 0
-			rt.nodes[best_idx].tokens.clear()
-			rt.nodes[best_idx].keys_u64.clear()
+			rt.nodes[best_idx].tokens = []u32{}
+			rt.nodes[best_idx].keys_u64 = []u64{}
 			rt.nodes[best_idx].access_count = 0
 			rt.nodes[best_idx].reuse_hits = 0
 			rt.nodes[best_idx].disk_persisted = false
@@ -1080,11 +1080,11 @@ pub fn (mut rt RadixTree) compact_interior_checkpoints() InteriorCompactionResul
 				}
 			}
 			rt.nodes[i].alive = false
-			rt.nodes[i].children.clear()
-			rt.nodes[i].tokens.clear()
-			rt.nodes[i].keys_u64.clear()
-			rt.nodes[i].compacted_page_ids.clear()
-			rt.nodes[i].compacted_offloaded_phashes.clear()
+			rt.nodes[i].children = map[u64]int{}
+			rt.nodes[i].tokens = []u32{}
+			rt.nodes[i].keys_u64 = []u64{}
+			rt.nodes[i].compacted_page_ids = []int{}
+			rt.nodes[i].compacted_offloaded_phashes = []u64{}
 			rt.nodes[i].page_id = -1
 			rt.nodes[i].offloaded_phash = 0
 			rt.nodes[i].offloaded_to_ram = false
@@ -1162,6 +1162,15 @@ pub fn new_response_cache(capacity int) ResponseCache {
 		entries:  map[u64]ResponseCacheEntry{}
 		order:    []u64{}
 	}
+}
+
+pub fn (mut c ResponseCache) clear() int {
+	evicted := c.entries.len
+	c.entries = map[u64]ResponseCacheEntry{}
+	c.order = []u64{}
+	c.total_bytes = 0
+	c.tick = 0
+	return evicted
 }
 
 pub fn is_deterministic_greedy(params GreedyResponseParams) bool {

@@ -518,6 +518,144 @@ strip_sh_cmt() {
     return "${rc}"
 }
 
+check_orchestrator_governance() {
+    local repo="$1" failed=0
+    local repo_abs=""
+    repo_abs="$(cd "${repo}" && pwd -P)" || {
+        echo "FAIL [process-efficiency:governance] cannot resolve repo path: ${repo}" >&2
+        return 1
+    }
+    local agents="${repo_abs}/AGENTS.md"
+    local orch_rev="${repo_abs}/.agents/rules/orchestrator-review.md"
+    local hooks_dir="${repo_abs}/.agents"
+    local hooks_json="${hooks_dir}/hooks.json"
+    local ro_hook="${repo_abs}/scripts/gates/release_integrity/orchestrator_readonly_hook.sh"
+    local ro_gate="${repo_abs}/scripts/gates/release_integrity/orchestrator_readonly_gate.sh"
+    local cc="${repo_abs}/scripts/check_compliance.sh"
+    local doc="" doc_label="" cc_c=""
+
+    for doc in "${agents}" "${orch_rev}"; do
+        doc_label="${doc#"${repo_abs}/"}"
+        if [[ ! -f "${doc}" || ! -r "${doc}" ]]; then
+            echo "FAIL [process-efficiency:governance] missing or unreadable ${doc_label}" >&2
+            failed=1
+            continue
+        fi
+        if ! _peg_contains_icase_fixed_file "${doc}" 'overlapped per-lane validation' \
+            || ! _peg_contains_icase_fixed_file "${doc}" 'immediately as it finishes'; then
+            echo "FAIL [process-efficiency:governance] ${doc_label} must enforce immediate overlapped per-lane validation" >&2
+            failed=1
+        fi
+        if ! _peg_contains_icase_fixed_file "${doc}" 'orchestrator read-only' \
+            || ! _peg_contains_icase_fixed_file "${doc}" '.agents/hooks.json' \
+            || ! _peg_contains_icase_fixed_file "${doc}" 'orchestrator_readonly_hook.sh' \
+            || ! _peg_contains_icase_fixed_file "${doc}" 'orchestrator_readonly_gate.sh'; then
+            echo "FAIL [process-efficiency:governance] ${doc_label} must enforce strict orchestrator read-only discipline" >&2
+            failed=1
+        fi
+    done
+
+    local _s_path="" _s_rel=""
+    for _s_path in "${ro_hook}" "${ro_gate}"; do
+        _s_rel="${_s_path#"${repo_abs}/"}"
+        if [[ -L "${_s_path}" ]]; then
+            echo "FAIL [process-efficiency:governance] ${_s_rel} must not be a symlink" >&2
+            failed=1
+        elif [[ ! -f "${_s_path}" || ! -s "${_s_path}" ]]; then
+            echo "FAIL [process-efficiency:governance] missing or empty ${_s_rel}" >&2
+            failed=1
+        elif [[ ! -x "${_s_path}" ]]; then
+            echo "FAIL [process-efficiency:governance] ${_s_rel} must be executable" >&2
+            failed=1
+        fi
+    done
+
+    if [[ -L "${hooks_json}" ]]; then
+        echo "FAIL [process-efficiency:governance] .agents/hooks.json must not be a symlink" >&2
+        failed=1
+    elif [[ ! -f "${hooks_json}" || ! -s "${hooks_json}" || ! -r "${hooks_json}" ]]; then
+        echo "FAIL [process-efficiency:governance] missing, empty, or unreadable .agents/hooks.json" >&2
+        failed=1
+    elif ! command -v jq >/dev/null 2>&1 || ! command -v realpath >/dev/null 2>&1; then
+        echo "FAIL [process-efficiency:governance] jq and realpath are required to validate .agents/hooks.json" >&2
+        failed=1
+    else
+        local jq_rc=0
+        jq -e '
+            def matches_tool($tool):
+                (.matcher // "") as $m |
+                ($m == "*" or $m == "" or ($tool | test("^(" + $m + ")$")));
+            def valid_handler:
+                (.type == "command") and
+                (.timeout | type == "number" and . > 0) and
+                (.command | type == "string" and length > 0) and
+                ((.command | test("[ \t\r\n;|&$`<>()\u0027\"\\\\*?\\[\\]{}!]")) | not);
+            (."orchestrator-readonly" | type == "object") and
+            (."orchestrator-readonly".enabled == true) and
+            (."orchestrator-readonly".PreToolUse | type == "array" and length > 0) and
+            (all(."orchestrator-readonly".PreToolUse[]; ((.hooks | type == "array" and length > 0) and all(.hooks[]; valid_handler)))) and
+            (any(."orchestrator-readonly".PreToolUse[]; matches_tool("write_file"))) and
+            (any(."orchestrator-readonly".PreToolUse[]; matches_tool("edit_file"))) and
+            (any(."orchestrator-readonly".PreToolUse[]; matches_tool("replace_file_content"))) and
+            (any(."orchestrator-readonly".PreToolUse[]; matches_tool("multi_replace_file_content"))) and
+            (any(."orchestrator-readonly".PreToolUse[]; matches_tool("run_command")))
+        ' "${hooks_json}" >/dev/null 2>&1 || jq_rc=$?
+        if (( jq_rc != 0 )); then
+            echo "FAIL [process-efficiency:governance] .agents/hooks.json must enable orchestrator-readonly PreToolUse for all 5 tools with valid command handlers" >&2
+            failed=1
+        else
+            local cmds="" cmd_rc=0 cmd_line="" resolved="" canon="" can_rc=0 seen_cmd=0
+            cmds="$(jq -r '."orchestrator-readonly".PreToolUse[] | .hooks[] | .command' "${hooks_json}")" || cmd_rc=$?
+            if (( cmd_rc != 0 )) || [[ -z "${cmds}" ]]; then
+                echo "FAIL [process-efficiency:governance] .agents/hooks.json has no configured hook command" >&2
+                failed=1
+            else
+                while IFS= read -r cmd_line || [[ -n "${cmd_line}" ]]; do
+                    [[ -n "${cmd_line}" ]] || continue
+                    seen_cmd=$((seen_cmd + 1))
+                    if [[ "${cmd_line}" == /* ]]; then
+                        resolved="${cmd_line}"
+                    else
+                        resolved="${hooks_dir}/${cmd_line}"
+                    fi
+                    if [[ -L "${resolved}" ]]; then
+                        echo "FAIL [process-efficiency:governance] .agents/hooks.json command target must not be a symlink: ${cmd_line}" >&2
+                        failed=1
+                        continue
+                    fi
+                    can_rc=0
+                    canon="$(realpath -m -- "${resolved}" 2>/dev/null)" || can_rc=$?
+                    if (( can_rc != 0 )) || [[ "${canon}" != "${ro_hook}" || -L "${canon}" ]]; then
+                        echo "FAIL [process-efficiency:governance] .agents/hooks.json command '${cmd_line}' resolves to '${canon}', expected '${ro_hook}'" >&2
+                        failed=1
+                    fi
+                done <<< "${cmds}"
+                if (( seen_cmd == 0 )); then
+                    echo "FAIL [process-efficiency:governance] .agents/hooks.json has empty hook command list" >&2
+                    failed=1
+                fi
+            fi
+        fi
+    fi
+
+    if [[ ! -f "${cc}" || ! -r "${cc}" ]]; then
+        echo "FAIL [process-efficiency:governance] missing or unreadable scripts/check_compliance.sh" >&2
+        failed=1
+    else
+        cc_c="$(strip_sh_cmt "${cc}")"
+        local re_sib='^[[:space:]]*"sib[0-9]+:orchestrator_readonly_gate:scripts/gates/release_integrity/orchestrator_readonly_gate\.sh"[[:space:]]*$'
+        local re_exec='^[[:space:]]*bash[[:space:]]+["'\'']?(\$\{?[A-Za-z0-9_]+\}?/)?scripts/gates/release_integrity/orchestrator_readonly_gate\.sh["'\'']?[[:space:]]*$'
+        if ! _peg_contains_ere "${cc_c}" "${re_sib}" \
+            && ! _peg_contains_ere "${cc_c}" "${re_exec}"; then
+            echo "FAIL [process-efficiency:governance] scripts/check_compliance.sh must wire active orchestrator_readonly_gate.sh execution (sib_specs or bash invocation)" >&2
+            failed=1
+        fi
+    fi
+
+    [[ "${failed}" -eq 0 ]] || return 1
+    echo "[PASS] orchestrator governance (overlapped per-lane validation + read-only enforcement) GREEN"
+}
+
 check_structural_efficiency() {
     local repo="$1" failed=0
     local fv="$1/scripts/fast_verify.sh" agents="$1/AGENTS.md"
@@ -608,6 +746,7 @@ check_structural_efficiency() {
             failed=1
         fi
     fi
+    check_orchestrator_governance "${repo}" || failed=1
     [[ "${failed}" -eq 0 ]] || return 1
     echo "[PASS] anti-serial & orchestration structural invariants GREEN"
 }
@@ -827,15 +966,53 @@ xargs -0 -r -P 1 -n 1 bash -c "${gpu_run_cmd}"
 EOF
     cat > "${dir}/scripts/check_compliance.sh" <<'EOF'
 #!/usr/bin/env bash
-echo "ok"
+sib_specs=(
+    "sib22:orchestrator_readonly_gate:scripts/gates/release_integrity/orchestrator_readonly_gate.sh"
+)
+printf '%s\n' "${sib_specs[@]}" >/dev/null
 EOF
-    mkdir -p "${dir}/scripts/lib/verify_cov" "${dir}/tools/test_runner"
+    mkdir -p "${dir}/scripts/lib/verify_cov" "${dir}/scripts/lib/gate_helpers" "${dir}/scripts/gates/release_integrity" "${dir}/tools/test_runner" "${dir}/.agents/rules"
     printf 'gpu_run_jobs=2\n' > "${dir}/scripts/lib/verify_cov/fast_verify_helpers.sh"
     printf 'V3CACHE="${v_vcache}"\n' > "${dir}/scripts/check_line_coverage.sh"
     printf 'fn ok() {}\n' > "${dir}/tools/test_runner/main.v"
+    rm -f "${dir}/.agents/hooks.json" \
+        "${dir}/scripts/gates/release_integrity/orchestrator_readonly_hook.sh" \
+        "${dir}/scripts/gates/release_integrity/orchestrator_readonly_gate.sh"
+    cat > "${dir}/.agents/hooks.json" <<'EOF'
+{
+  "orchestrator-readonly": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file|replace_file_content|multi_replace_file_content",
+        "hooks": [{"type": "command", "command": "../scripts/gates/release_integrity/orchestrator_readonly_hook.sh", "timeout": 5}]
+      },
+      {
+        "matcher": "run_command",
+        "hooks": [{"type": "command", "command": "../scripts/gates/release_integrity/orchestrator_readonly_hook.sh", "timeout": 5}]
+      }
+    ]
+  }
+}
+EOF
+    cat > "${dir}/scripts/gates/release_integrity/orchestrator_readonly_hook.sh" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    cat > "${dir}/scripts/gates/release_integrity/orchestrator_readonly_gate.sh" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    chmod +x "${dir}/scripts/gates/release_integrity/orchestrator_readonly_hook.sh" \
+        "${dir}/scripts/gates/release_integrity/orchestrator_readonly_gate.sh"
     cat > "${dir}/AGENTS.md" <<'EOF'
+- Rule 20: IMMEDIATE OVERLAPPED PER-LANE VALIDATION — review and validate each lane immediately as it finishes while sibling parallel lanes run.
 - Rule 24: single-invocation release runner overlapping build + verify, reusing latest_verify_receipt.json.
-- Rule 34: ZERO BLIND TRUST — orchestrator directly reviews every subagent diff and calls send_message for fixes.
+- Rule 34: ZERO BLIND TRUST — orchestrator directly reviews every subagent diff and calls send_message for fixes. STRICT ORCHESTRATOR READ-ONLY (P0) via .agents/hooks.json + orchestrator_readonly_hook.sh + orchestrator_readonly_gate.sh.
+EOF
+    cat > "${dir}/.agents/rules/orchestrator-review.md" <<'EOF'
+- IMMEDIATE OVERLAPPED PER-LANE VALIDATION: review and validate each lane immediately as it finishes while sibling parallel lanes run.
+- STRICT ORCHESTRATOR READ-ONLY (P0): enforced by .agents/hooks.json + orchestrator_readonly_hook.sh + orchestrator_readonly_gate.sh.
 EOF
 }
 
@@ -920,7 +1097,7 @@ parse_args "$@"
 if (( SELF_TEST == 1 )); then
     run_self_test
     _peg_st_tmp="$(mktemp -d "${TMPDIR:-/tmp}/es_peg_fvmax.XXXXXX")"
-    trap 'rm -rf "${_peg_st_tmp:-}"' EXIT
+    trap 'rm -rf "${_PEG_SELF_TEST_TMP:-}" "${_peg_st_tmp:-}"' EXIT
     populate_structural_fixture "${_peg_st_tmp}"
     _peg_ok_val="30"
     _peg_bad_val="45"
@@ -957,6 +1134,71 @@ if (( SELF_TEST == 1 )); then
         exit 1
     fi
     echo "SELF-TEST PASS [fast-verify-max-sec-env-and-multi-token]: ${_peg_var}/${_peg_flag} multi-token same-line 30+45 -> RED"
+
+    # Positive + sabotage proofs for check_orchestrator_governance
+    _peg_gov_tmp="$(mktemp -d "${TMPDIR:-/tmp}/es_peg_gov.XXXXXX")"
+    trap 'rm -rf "${_PEG_SELF_TEST_TMP:-}" "${_peg_st_tmp:-}" "${_peg_gov_tmp:-}"' EXIT
+    populate_structural_fixture "${_peg_gov_tmp}"
+    if ! check_orchestrator_governance "${_peg_gov_tmp}" >/dev/null 2>&1; then
+        echo "SELF-TEST FAIL [governance-pos]: clean governance fixture rejected" >&2
+        exit 1
+    fi
+    _peg_gov_expect_red() {
+        local label="$1" expected="$2" out="" rc=0
+        if out="$(check_orchestrator_governance "${_peg_gov_tmp}" 2>&1)"; then
+            rc=0
+        else
+            rc=$?
+        fi
+        if (( rc == 0 )) || [[ "${out}" != *"${expected}"* ]]; then
+            echo "SELF-TEST FAIL [${label}]: expected RED containing '${expected}' (rc=${rc}): ${out}" >&2
+            exit 1
+        fi
+        populate_structural_fixture "${_peg_gov_tmp}"
+    }
+
+    # Sabotage 1-4: policy docs missing overlapped validation or orchestrator read-only rules
+    _peg_delete_lines_fixed "${_peg_gov_tmp}/AGENTS.md" 'OVERLAPPED PER-LANE VALIDATION'
+    _peg_gov_expect_red "governance-sab-1" "AGENTS.md must enforce immediate overlapped per-lane validation"
+    _peg_replace_all_fixed "${_peg_gov_tmp}/AGENTS.md" 'ORCHESTRATOR READ-ONLY' 'RELAXED'
+    _peg_gov_expect_red "governance-sab-2" "AGENTS.md must enforce strict orchestrator read-only discipline"
+    _peg_delete_lines_fixed "${_peg_gov_tmp}/.agents/rules/orchestrator-review.md" 'OVERLAPPED PER-LANE VALIDATION'
+    _peg_gov_expect_red "governance-sab-3" "orchestrator-review.md must enforce immediate overlapped per-lane validation"
+    _peg_delete_lines_fixed "${_peg_gov_tmp}/.agents/rules/orchestrator-review.md" 'ORCHESTRATOR READ-ONLY'
+    _peg_gov_expect_red "governance-sab-4" "orchestrator-review.md must enforce strict orchestrator read-only discipline"
+
+    # Sabotage 5-8: .agents/hooks.json missing, disabled, narrowed matcher, or /bin/true command
+    rm -f "${_peg_gov_tmp}/.agents/hooks.json"
+    _peg_gov_expect_red "governance-sab-5" "missing, empty, or unreadable .agents/hooks.json"
+    _peg_replace_all_fixed "${_peg_gov_tmp}/.agents/hooks.json" '"enabled": true' '"enabled": false'
+    _peg_gov_expect_red "governance-sab-6" "must enable orchestrator-readonly PreToolUse for all 5 tools"
+    _peg_replace_all_fixed "${_peg_gov_tmp}/.agents/hooks.json" '"run_command"' '"other_tool"'
+    _peg_gov_expect_red "governance-sab-7" "must enable orchestrator-readonly PreToolUse for all 5 tools"
+    _peg_replace_all_fixed "${_peg_gov_tmp}/.agents/hooks.json" '../scripts/gates/release_integrity/orchestrator_readonly_hook.sh' '/bin/true'
+    _peg_gov_expect_red "governance-sab-8" "command '/bin/true' resolves to"
+
+    # Sabotage 9-13: hook/gate scripts missing, symlinked, or non-executable
+    rm -f "${_peg_gov_tmp}/scripts/gates/release_integrity/orchestrator_readonly_hook.sh"
+    _peg_gov_expect_red "governance-sab-9" "missing or empty scripts/gates/release_integrity/orchestrator_readonly_hook.sh"
+    rm -f "${_peg_gov_tmp}/scripts/gates/release_integrity/orchestrator_readonly_hook.sh"
+    ln -s "/bin/true" "${_peg_gov_tmp}/scripts/gates/release_integrity/orchestrator_readonly_hook.sh"
+    _peg_gov_expect_red "governance-sab-10" "orchestrator_readonly_hook.sh must not be a symlink"
+    chmod -x "${_peg_gov_tmp}/scripts/gates/release_integrity/orchestrator_readonly_hook.sh"
+    _peg_gov_expect_red "governance-sab-11" "orchestrator_readonly_hook.sh must be executable"
+    rm -f "${_peg_gov_tmp}/scripts/gates/release_integrity/orchestrator_readonly_gate.sh"
+    _peg_gov_expect_red "governance-sab-12" "missing or empty scripts/gates/release_integrity/orchestrator_readonly_gate.sh"
+    chmod -x "${_peg_gov_tmp}/scripts/gates/release_integrity/orchestrator_readonly_gate.sh"
+    _peg_gov_expect_red "governance-sab-13" "orchestrator_readonly_gate.sh must be executable"
+
+    # Sabotage 14-16: check_compliance.sh commented out, trailing # comment, or dead echo string
+    printf '#!/usr/bin/env bash\n# "sib22:orchestrator_readonly_gate:scripts/gates/release_integrity/orchestrator_readonly_gate.sh"\necho "ok"\n' > "${_peg_gov_tmp}/scripts/check_compliance.sh"
+    _peg_gov_expect_red "governance-sab-14" "scripts/check_compliance.sh must wire active orchestrator_readonly_gate.sh execution"
+    printf '#!/usr/bin/env bash\necho "ok" # "sib22:orchestrator_readonly_gate:scripts/gates/release_integrity/orchestrator_readonly_gate.sh"\n' > "${_peg_gov_tmp}/scripts/check_compliance.sh"
+    _peg_gov_expect_red "governance-sab-15" "scripts/check_compliance.sh must wire active orchestrator_readonly_gate.sh execution"
+    printf '#!/usr/bin/env bash\necho "sib22:orchestrator_readonly_gate:scripts/gates/release_integrity/orchestrator_readonly_gate.sh"\n' > "${_peg_gov_tmp}/scripts/check_compliance.sh"
+    _peg_gov_expect_red "governance-sab-16" "scripts/check_compliance.sh must wire active orchestrator_readonly_gate.sh execution"
+
+    echo "SELF-TEST PASS [orchestrator-governance]: 1 GREEN + 16 RED sabotage arms verified"
     exit 0
 fi
 
@@ -1019,11 +1261,29 @@ if [[ -d "${REPO_ROOT}" && -f "${DEFAULT_REPO_ROOT}/scripts/lib/gate_helpers/gat
         "${peg_bl_path}" \
         "${LOG_PATH}" \
         "${peg_scripts[@]}")" || peg_core_hash=""
+    _peg_meta_salt="peg_inspected_v3"
+    _mf=""
+    _mf_abs=""
+    _mf_stat=""
+    for _mf in \
+        ".agents/hooks.json" \
+        "scripts/gates/release_integrity/orchestrator_readonly_hook.sh" \
+        "scripts/gates/release_integrity/orchestrator_readonly_gate.sh"; do
+        _mf_abs="${peg_root_abs}/${_mf}"
+        if [[ -L "${_mf_abs}" ]]; then
+            _peg_meta_salt+=":${_mf}=L"
+        elif [[ -e "${_mf_abs}" ]]; then
+            _mf_stat="$(stat -c '%F:%a' "${_mf_abs}" 2>/dev/null)" || _mf_stat="err"
+            _peg_meta_salt+=":${_mf}=${_mf_stat}"
+        else
+            _peg_meta_salt+=":${_mf}=missing"
+        fi
+    done
     peg_inspected_hash="$(
         (
             cd "${peg_root_abs}"
             for _pf in \
-                Makefile AGENTS.md \
+                Makefile AGENTS.md .agents/rules/orchestrator-review.md .agents/hooks.json \
                 tools/cuda_inspect/sass.v tools/gate_scan/corpus/mmap_corpus.v \
                 scripts/fast_verify.sh scripts/check_compliance.sh scripts/check_line_coverage.sh \
                 scripts/mutation_campaign.sh scripts/promote_prod.sh \
@@ -1037,7 +1297,7 @@ if [[ -d "${REPO_ROOT}" && -f "${DEFAULT_REPO_ROOT}/scripts/lib/gate_helpers/gat
             if [[ -d scripts ]]; then
                 find scripts -type f -name '*.sh' ! -name '*selftest*' ! -name '*self_test*' -print0
             fi
-        ) | gate_cache_hash_nul_stdin "${peg_root_abs}" "peg_inspected_v1"
+        ) | gate_cache_hash_nul_stdin "${peg_root_abs}" "${_peg_meta_salt}"
     )" || peg_inspected_hash=""
     peg_cache_hash=""
     if [[ -n "${peg_core_hash}" && -n "${peg_inspected_hash}" ]]; then

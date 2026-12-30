@@ -1113,12 +1113,16 @@ fn (mut m Qwen4ExpModel) run_moe_exl3_block(lw &infra.LayerRuntimeWeights, layer
 	if m.act.normed == unsafe { nil } || m.act.moe_out == unsafe { nil } {
 		return
 	}
+	if !is_prefill && rows > 1 && m.cfg.moe_spec_budget > 0 && bsz > 1 && rows % bsz != 0 {
+		return error('${layer_label} moe_spec_budget_f32 requires rows(${rows}) divisible by bsz(${bsz})')
+	}
 	moe_root_stride := if bsz <= 1 {
 		rows
-	} else if rows % bsz == 0 {
-		rows / bsz
 	} else {
-		0
+		rows / bsz
+	}
+	if !is_prefill && rows > 1 && m.cfg.moe_spec_budget > 0 && moe_root_stride <= 0 {
+		return error('${layer_label} moe_spec_budget_f32 computed invalid root_stride=${moe_root_stride} (rows=${rows}, bsz=${bsz})')
 	}
 	if lw.d_gate_trellis != unsafe { nil } && lw.moe_router != unsafe { nil } && m.act.d_expert_ids != unsafe { nil } && m.act.d_expert_weights != unsafe { nil } {
 		t_mr0 := m.prof_mark()

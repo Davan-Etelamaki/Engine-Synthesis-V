@@ -6,7 +6,7 @@ module integration
 import kv.codecs
 import loader.ple
 import math
-import storage
+import storage.csr_graph
 
 fn approx_eq_f64(a f64, b f64, tol f64) bool {
 	return math.abs(a - b) <= tol
@@ -19,32 +19,32 @@ fn approx_eq_f64(a f64, b f64, tol f64) bool {
 fn test_proof_pruned_csr_graph_and_serialization() {
 	// Build a 6-node 2-level graph with -1 padding slots and duplicate/self-loop entries.
 	specs := [
-		storage.CsrGraphNodeSpec{
+		csr_graph.CsrGraphNodeSpec{
 			id:     0
 			levels: [[1, 2, -1, 0, 1], [3, -1]]
 		},
-		storage.CsrGraphNodeSpec{
+		csr_graph.CsrGraphNodeSpec{
 			id:     1
 			levels: [[0, 2, 3, -1], []int{}]
 		},
-		storage.CsrGraphNodeSpec{
+		csr_graph.CsrGraphNodeSpec{
 			id:     2
 			levels: [[0, 1, 4, -1], []int{}]
 		},
-		storage.CsrGraphNodeSpec{
+		csr_graph.CsrGraphNodeSpec{
 			id:     3
 			levels: [[1, 4, 5, -1], [0, -1]]
 		},
-		storage.CsrGraphNodeSpec{
+		csr_graph.CsrGraphNodeSpec{
 			id:     4
 			levels: [[2, 3, 5, -1], []int{}]
 		},
-		storage.CsrGraphNodeSpec{
+		csr_graph.CsrGraphNodeSpec{
 			id:     5
 			levels: [[3, 4, -1], []int{}]
 		},
 	]
-	g := storage.build_pruned_csr_graph(specs, 0, 768) or { panic(err) }
+	g := csr_graph.build_pruned_csr_graph(specs, 0, 768) or { panic(err) }
 	assert g.num_nodes == 6
 	assert g.max_level == 1
 	assert g.entry_node == 0
@@ -60,9 +60,9 @@ fn test_proof_pruned_csr_graph_and_serialization() {
 
 	// Serialize with NULL FourCC and deserialize back identically.
 	raw := g.serialize_pruned_bytes()
-	assert raw[0..8].bytestr() == storage.csr_graph_magic
-	assert raw[8..12].bytestr() == storage.csr_embedding_null_fourcc
-	g2 := storage.deserialize_pruned_csr_graph(raw) or { panic(err) }
+	assert raw[0..8].bytestr() == csr_graph.csr_graph_magic
+	assert raw[8..12].bytestr() == csr_graph.csr_embedding_null_fourcc
+	g2 := csr_graph.deserialize_pruned_csr_graph(raw) or { panic(err) }
 	assert g2.num_nodes == g.num_nodes
 	assert g2.node_offsets == g.node_offsets
 	assert g2.level_ptr == g.level_ptr
@@ -76,7 +76,7 @@ fn test_proof_pruned_csr_graph_and_serialization() {
 	mut bad_crc := raw.clone()
 	bad_crc[raw.len - 8] ^= u8(0x01)
 	mut crc_rejected := false
-	storage.deserialize_pruned_csr_graph(bad_crc) or { crc_rejected = true }
+	csr_graph.deserialize_pruned_csr_graph(bad_crc) or { crc_rejected = true }
 	assert crc_rejected
 
 	// Negative-control sabotage arm 2: replace NULL FourCC with DENS -> must reject.
@@ -86,12 +86,12 @@ fn test_proof_pruned_csr_graph_and_serialization() {
 	bad_fourcc[10] = `N`
 	bad_fourcc[11] = `S`
 	mut fourcc_rejected := false
-	storage.deserialize_pruned_csr_graph(bad_fourcc) or { fourcc_rejected = true }
+	csr_graph.deserialize_pruned_csr_graph(bad_fourcc) or { fourcc_rejected = true }
 	assert fourcc_rejected
 
 	// Negative-control sabotage arm 3: invalid entry_node or out-of-range neighbor.
 	mut bad_entry := false
-	storage.build_pruned_csr_graph(specs, 99, 768) or { bad_entry = true }
+	csr_graph.build_pruned_csr_graph(specs, 99, 768) or { bad_entry = true }
 	assert bad_entry
 
 	mut bad_nb_lookup := false
@@ -109,54 +109,54 @@ fn test_proof_ldg_partition_and_block_relayout() {
 	// With 4 nodes per block (block_size=256, node_record=64), initial blocks {0,1,2,3} and {4,5,6,7}
 	// split every clique in half (high cross-block cut). LDG relayout must co-locate cliques -> 0 cuts.
 	specs := [
-		storage.CsrGraphNodeSpec{
+		csr_graph.CsrGraphNodeSpec{
 			id:     0
 			levels: [[2, 4, 6]]
 		},
-		storage.CsrGraphNodeSpec{
+		csr_graph.CsrGraphNodeSpec{
 			id:     1
 			levels: [[3, 5, 7]]
 		},
-		storage.CsrGraphNodeSpec{
+		csr_graph.CsrGraphNodeSpec{
 			id:     2
 			levels: [[0, 4, 6]]
 		},
-		storage.CsrGraphNodeSpec{
+		csr_graph.CsrGraphNodeSpec{
 			id:     3
 			levels: [[1, 5, 7]]
 		},
-		storage.CsrGraphNodeSpec{
+		csr_graph.CsrGraphNodeSpec{
 			id:     4
 			levels: [[0, 2, 6]]
 		},
-		storage.CsrGraphNodeSpec{
+		csr_graph.CsrGraphNodeSpec{
 			id:     5
 			levels: [[1, 3, 7]]
 		},
-		storage.CsrGraphNodeSpec{
+		csr_graph.CsrGraphNodeSpec{
 			id:     6
 			levels: [[0, 2, 4]]
 		},
-		storage.CsrGraphNodeSpec{
+		csr_graph.CsrGraphNodeSpec{
 			id:     7
 			levels: [[1, 3, 5]]
 		},
 	]
-	g := storage.build_pruned_csr_graph(specs, 0, 16) or { panic(err) }
+	g := csr_graph.build_pruned_csr_graph(specs, 0, 16) or { panic(err) }
 
 	// Baseline identity cut count > 0.
-	ident_cut := storage.count_cross_block_edges(&g, 4, [0, 1, 2, 3, 4, 5, 6, 7]) or {
+	ident_cut := csr_graph.count_cross_block_edges(&g, 4, [0, 1, 2, 3, 4, 5, 6, 7]) or {
 		panic(err)
 	}
 	assert ident_cut == 16
 
-	cfg := storage.LdgPartitionConfig{
+	cfg := csr_graph.LdgPartitionConfig{
 		block_size_bytes:  256
 		node_record_bytes: 64
 		passes:            10
 		balance_penalty:   1.0
 	}
-	relayout_g, res := storage.ldg_partition_and_relayout(&g, cfg) or { panic(err) }
+	relayout_g, res := csr_graph.ldg_partition_and_relayout(&g, cfg) or { panic(err) }
 	assert res.nodes_per_block == 4
 	assert res.num_blocks == 2
 	assert res.cut_edges_before == 16
@@ -164,14 +164,14 @@ fn test_proof_ldg_partition_and_block_relayout() {
 	assert relayout_g.num_nodes == g.num_nodes
 
 	// Verify relayout graph itself has 0 cross-block edges under identity order.
-	relayout_cut := storage.count_cross_block_edges(&relayout_g, 4, [0, 1, 2, 3, 4, 5, 6, 7]) or {
+	relayout_cut := csr_graph.count_cross_block_edges(&relayout_g, 4, [0, 1, 2, 3, 4, 5, 6, 7]) or {
 		panic(err)
 	}
 	assert relayout_cut == 0
 
 	// Negative-control sabotage arm: node_record_bytes > block_size_bytes must fail.
 	mut bad_cfg := false
-	storage.ldg_partition_and_relayout(&g, storage.LdgPartitionConfig{
+	csr_graph.ldg_partition_and_relayout(&g, csr_graph.LdgPartitionConfig{
 		block_size_bytes:  32
 		node_record_bytes: 64
 		passes:            4
@@ -191,7 +191,7 @@ fn test_proof_passage_offset_map_and_ondemand_beam_search() {
 		'p3:delta'.bytes(),
 		'p4:epsilon'.bytes(),
 	]
-	pmap := storage.build_passage_offset_map(passages)
+	pmap := csr_graph.build_passage_offset_map(passages)
 	assert (pmap.read_passage_bytes(2) or { panic(err) }).bytestr() == 'p2:gamma'
 	assert (pmap.read_passage_bytes(4) or { panic(err) }).bytestr() == 'p4:epsilon'
 
@@ -201,38 +201,38 @@ fn test_proof_passage_offset_map_and_ondemand_beam_search() {
 	assert missing_passage
 
 	// Verify L2 normalization parity and negative control on zero-norm vector.
-	normed := storage.l2_normalize_vec([f32(3.0), 4.0, 0.0, 0.0]) or { panic(err) }
+	normed := csr_graph.l2_normalize_vec([f32(3.0), 4.0, 0.0, 0.0]) or { panic(err) }
 	assert approx_eq_f64(f64(normed[0]), 0.6, 1e-6)
 	assert approx_eq_f64(f64(normed[1]), 0.8, 1e-6)
 
 	mut zero_norm_err := false
-	storage.l2_normalize_vec([f32(0.0), 0.0, 0.0, 0.0]) or { zero_norm_err = true }
+	csr_graph.l2_normalize_vec([f32(0.0), 0.0, 0.0, 0.0]) or { zero_norm_err = true }
 	assert zero_norm_err
 
 	// Build a 5-node 2-level proximity graph.
 	specs := [
-		storage.CsrGraphNodeSpec{
+		csr_graph.CsrGraphNodeSpec{
 			id:     0
 			levels: [[1, 2], [3]]
 		},
-		storage.CsrGraphNodeSpec{
+		csr_graph.CsrGraphNodeSpec{
 			id:     1
 			levels: [[0, 2, 3], []int{}]
 		},
-		storage.CsrGraphNodeSpec{
+		csr_graph.CsrGraphNodeSpec{
 			id:     2
 			levels: [[0, 1, 4], []int{}]
 		},
-		storage.CsrGraphNodeSpec{
+		csr_graph.CsrGraphNodeSpec{
 			id:     3
 			levels: [[1, 4], [0]]
 		},
-		storage.CsrGraphNodeSpec{
+		csr_graph.CsrGraphNodeSpec{
 			id:     4
 			levels: [[2, 3], []int{}]
 		},
 	]
-	g := storage.build_pruned_csr_graph(specs, 0, 4) or { panic(err) }
+	g := csr_graph.build_pruned_csr_graph(specs, 0, 4) or { panic(err) }
 
 	// Unnormalized deterministic passage embeddings (embed_fn reads raw passage bytes).
 	// Target query points strongly along axis 3 -> passage 4 should win (cosine distance ~ 0).
@@ -252,7 +252,7 @@ fn test_proof_passage_offset_map_and_ondemand_beam_search() {
 		return out
 	}
 
-	hits, stats := storage.beam_search_on_demand(&g, &pmap, [f32(0.0), 0.0, 0.0, 3.0], storage.BeamSearchConfig{
+	hits, stats := csr_graph.beam_search_on_demand(&g, &pmap, [f32(0.0), 0.0, 0.0, 3.0], csr_graph.BeamSearchConfig{
 		top_k:           2
 		ef_search:       4
 		batch_size:      2
@@ -269,7 +269,7 @@ fn test_proof_passage_offset_map_and_ondemand_beam_search() {
 	timeout_fn := fn (ids []int, raw_passages [][]u8) ![][]f32 {
 		return error('rpc timeout')
 	}
-	t_hits, t_stats := storage.beam_search_on_demand(&g, &pmap, [f32(0.0), 0.0, 0.0, 1.0], storage.BeamSearchConfig{
+	t_hits, t_stats := csr_graph.beam_search_on_demand(&g, &pmap, [f32(0.0), 0.0, 0.0, 1.0], csr_graph.BeamSearchConfig{
 		top_k:                 2
 		ef_search:             4
 		batch_size:            2

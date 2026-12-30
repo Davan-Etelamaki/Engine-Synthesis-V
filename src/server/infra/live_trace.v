@@ -58,6 +58,7 @@ mut:
 	state     u64
 	write_idx u64
 	committed u64
+	reserved  u64
 	events    []TraceEncounter
 }
 
@@ -156,14 +157,14 @@ pub fn new_live_trace_collector_with_caps(max_symbols int, num_chunks int, chunk
 
 fn live_trace_fnv1a_pair(k string, n string) u64 {
 	mut h := u64(14695981039346656037)
-	for b in k.bytes() {
-		h ^= u64(b)
+	for i := 0; i < k.len; i++ {
+		h ^= u64(k[i])
 		h *= u64(1099511628211)
 	}
 	h ^= u64(0x1f)
 	h *= u64(1099511628211)
-	for b in n.bytes() {
-		h ^= u64(b)
+	for i := 0; i < n.len; i++ {
+		h ^= u64(n[i])
 		h *= u64(1099511628211)
 	}
 	return h
@@ -312,17 +313,21 @@ fn (mut c LiveTraceCollector) drain_chunks_locked() {
 		if st == live_trace_chunk_empty {
 			continue
 		}
-		mut reserved := ch.cap
-		for {
-			cur_w := stdatomic.load_u64(&ch.write_idx)
-			if cur_w >= u64(ch.cap) {
-				reserved = ch.cap
-				break
+		prev_res := stdatomic.load_u64(&ch.reserved)
+		mut reserved := int(prev_res)
+		if st != live_trace_chunk_full || prev_res == 0 {
+			for {
+				cur_w := stdatomic.load_u64(&ch.write_idx)
+				if cur_w >= u64(ch.cap) {
+					reserved = ch.cap
+					break
+				}
+				if stdatomic.compare_and_swap_u64(&ch.write_idx, cur_w, u64(ch.cap)) {
+					reserved = int(cur_w)
+					break
+				}
 			}
-			if stdatomic.compare_and_swap_u64(&ch.write_idx, cur_w, u64(ch.cap)) {
-				reserved = int(cur_w)
-				break
-			}
+			stdatomic.store_u64(&ch.reserved, u64(reserved))
 		}
 		stdatomic.store_u64(&ch.state, live_trace_chunk_full)
 		if num_chunks > 1 {
@@ -335,8 +340,8 @@ fn (mut c LiveTraceCollector) drain_chunks_locked() {
 		}
 		avail := int(stdatomic.load_u64(&ch.committed))
 		if avail < reserved {
-			// Leave the chunk in full state so writers skip it and the next drain
-			// completes once all in-flight writers commit (prevents chunk reset race).
+			// Leave the chunk in full state with reserved intact so writers skip it and
+			// the next drain waits for the original reserved count instead of ch.cap.
 			continue
 		}
 		for i := 0; i < reserved; i++ {
@@ -352,6 +357,7 @@ fn (mut c LiveTraceCollector) drain_chunks_locked() {
 				}
 			}
 		}
+		stdatomic.store_u64(&ch.reserved, 0)
 		stdatomic.store_u64(&ch.committed, 0)
 		stdatomic.store_u64(&ch.write_idx, 0)
 		stdatomic.store_u64(&ch.state, live_trace_chunk_empty)

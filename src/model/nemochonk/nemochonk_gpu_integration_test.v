@@ -1420,14 +1420,19 @@ fn test_nemochonk_mtp_seed_and_draft_guards_gpu() {
 	mdl.ensure_nc_scratch(4) or { panic(err) }
 	toks := [u32(1), 5, 9, 2]
 
-	// seed_nemochonk_mtp_kv: inactive, n<=0, start_pos bounds are no-ops; bad slot errors.
+	// seed_nemochonk_mtp_kv: inactive and n<=0 are no-ops; bad slot and OOB ranges fail closed.
 	mdl.nc.weights.mtp.active = false
 	mdl.seed_nemochonk_mtp_kv(h_seed_dev, toks, 0, 0, 2, mdl.streams.compute) or { panic(err) }
 	assert mdl.nc.dsa.mtp_dsa_kv_lens[0] == 0
 	mdl.nc.weights.mtp.active = true
 	mdl.seed_nemochonk_mtp_kv(h_seed_dev, toks, 0, 0, 0, mdl.streams.compute) or { panic(err) }
-	mdl.seed_nemochonk_mtp_kv(h_seed_dev, toks, 0, -1, 2, mdl.streams.compute) or { panic(err) }
-	mdl.seed_nemochonk_mtp_kv(h_seed_dev, toks, 0, 16, 2, mdl.streams.compute) or { panic(err) }
+	for rng in [[-1, 2], [16, 2]] {
+		mut oob := false
+		mdl.seed_nemochonk_mtp_kv(h_seed_dev, toks, 0, rng[0], rng[1], mdl.streams.compute) or {
+			oob = err.msg().contains('exceeds dsa_kv_cap')
+		}
+		assert oob
+	}
 	assert mdl.nc.dsa.mtp_dsa_kv_lens[0] == 0
 	mut seed_oob := false
 	mdl.seed_nemochonk_mtp_kv(h_seed_dev, toks, 1, 0, 2, mdl.streams.compute) or {
@@ -1436,10 +1441,15 @@ fn test_nemochonk_mtp_seed_and_draft_guards_gpu() {
 	}
 	assert seed_oob
 
-	// seed_nemochonk_mtp_kv happy path and dsa_kv_cap clamping advance mtp_dsa_kv_lens to start_pos + n_eff.
+	// seed_nemochonk_mtp_kv happy path, overflow rejection, and exact dsa_kv_cap boundary.
 	mdl.seed_nemochonk_mtp_kv(h_seed_dev, toks, 0, 0, 3, mdl.streams.compute) or { panic(err) }
 	assert mdl.nc.dsa.mtp_dsa_kv_lens[0] == 3 && mdl.nc.dsa.mtp_dsa_k_cache[0] != unsafe { nil }
-	mdl.seed_nemochonk_mtp_kv(h_seed_dev, toks, 0, 14, 4, mdl.streams.compute) or { panic(err) }
+	mut seed_ovr := false
+	mdl.seed_nemochonk_mtp_kv(h_seed_dev, toks, 0, 14, 4, mdl.streams.compute) or {
+		seed_ovr = err.msg().contains('exceeds dsa_kv_cap')
+	}
+	assert seed_ovr && mdl.nc.dsa.mtp_dsa_kv_lens[0] == 3
+	mdl.seed_nemochonk_mtp_kv(h_seed_dev, toks, 0, 14, 2, mdl.streams.compute) or { panic(err) }
 	assert mdl.nc.dsa.mtp_dsa_kv_lens[0] == 16
 
 	// propose_nemochonk_mtp_draft: out-of-range slot errors; num_drafts<=0 and desync return empty.

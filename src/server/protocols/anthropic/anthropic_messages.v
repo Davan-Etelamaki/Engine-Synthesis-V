@@ -234,40 +234,10 @@ pub fn handle_anthropic_messages(mut ctx AnthropicCtx, req http.Request) http.Re
 	}
 	if ckpt_positions.len > 0 || media.len > 0 {
 		fwd_extras = infra.RequestForwardExtras{
-			logit_bias:             fwd_extras.logit_bias
-			want_logprobs:          fwd_extras.want_logprobs
-			top_logprobs:           fwd_extras.top_logprobs
-			prompt_logprobs_n:      fwd_extras.prompt_logprobs_n
-			candidate_token_ids:    fwd_extras.candidate_token_ids
-			min_tokens:             fwd_extras.min_tokens
-			n_branches:             fwd_extras.n_branches
-			best_of:                fwd_extras.best_of
-			thinking_budget_tokens: fwd_extras.thinking_budget_tokens
-			reasoning_effort:       fwd_extras.reasoning_effort
-			is_decision_only:       fwd_extras.is_decision_only
-			is_extraction:          fwd_extras.is_extraction
-			extraction_fields:      fwd_extras.extraction_fields
-			prefilled_tpl_prefix:   fwd_extras.prefilled_tpl_prefix
-			grammar_src:            fwd_extras.grammar_src
-			checkpoint_positions:   ckpt_positions
-			image_spans:            mm_spans
-			override_prompt_ids:    mm_ids
-			has_loopcd_omega:       fwd_extras.has_loopcd_omega
-			loopcd_omega:           fwd_extras.loopcd_omega
-			has_loopcd_ref:         fwd_extras.has_loopcd_ref
-			loopcd_ref:             fwd_extras.loopcd_ref
-			return_progress:        fwd_extras.return_progress
-			return_timings:         fwd_extras.return_timings
-			cancel_epoch:           fwd_extras.cancel_epoch
-			request_id:             fwd_extras.request_id
-			capture:                fwd_extras.capture
-			weight_edits:           fwd_extras.weight_edits
-			guest_request:          fwd_extras.guest_request
-			sys_stash_key:          fwd_extras.sys_stash_key
-			sys_prompt_tokens:      fwd_extras.sys_prompt_tokens
-			is_disconnected:        fwd_extras.is_disconnected
-			on_keepalive:           fwd_extras.on_keepalive
-			on_progress:            fwd_extras.on_progress
+			...fwd_extras
+			checkpoint_positions: ckpt_positions
+			image_spans:          mm_spans
+			override_prompt_ids:  mm_ids
 		}
 	}
 	if ctx.run_scheduled_request_with_cache_fn == unsafe { nil } {
@@ -277,6 +247,9 @@ pub fn handle_anthropic_messages(mut ctx AnthropicCtx, req http.Request) http.Re
 		&params, loop_dec, false, tools_json, response_format_json, &fwd_extras)
 	if finish_reason == 'overloaded' {
 		return anthropic_err_resp(.service_unavailable, 'overloaded_error', 'Scheduler queue/batch capacity exceeded')
+	}
+	if finish_reason in ['error', 'fault', 'cancelled'] {
+		return anthropic_err_resp(.internal_server_error, 'api_error', 'Generation failed: ${finish_reason}')
 	}
 
 	if ctx.next_hex_id_fn == unsafe { nil } {
@@ -465,17 +438,12 @@ pub fn handle_anthropic_messages(mut ctx AnthropicCtx, req http.Request) http.Re
 	if ctx.maybe_run_anthropic_server_tools_fn != unsafe { nil } {
 		anth_text, anth_reason, stop_reason, prompt_toks, comp_toks = ctx.maybe_run_anthropic_server_tools_fn(msgs, tools, enable_think, &params, loop_dec, tools_json, response_format_json, msg_id, anth_text, anth_reason, mut anth_parsed_tcs, stop_reason, prompt_toks, comp_toks)
 	}
-	guarded_anth_text, anth_guard_ok := if ctx.apply_output_security_guards_fn != unsafe { nil } {
-		ctx.apply_output_security_guards_fn(req_map, '/v1/messages', prompt, anth_text, anth_parsed_tcs, stop_reason)
-	} else {
-		anth_text, true
+	if ctx.apply_output_security_guards_fn == unsafe { nil } {
+		return anthropic_err_resp(.service_unavailable, 'api_error', 'Output security guard callback is not wired')
 	}
+	guarded_anth_text, anth_guard_ok := ctx.apply_output_security_guards_fn(req_map, '/v1/messages', prompt, anth_text, anth_parsed_tcs, stop_reason)
 	anth_text = guarded_anth_text
-	guarded_anth_reason, anth_reason_guard_ok := if ctx.apply_output_security_guards_fn != unsafe { nil } {
-		ctx.apply_output_security_guards_fn(req_map, '/v1/messages', prompt, anth_reason, []contracts.ParsedToolCall{}, stop_reason)
-	} else {
-		anth_reason, true
-	}
+	guarded_anth_reason, anth_reason_guard_ok := ctx.apply_output_security_guards_fn(req_map, '/v1/messages', prompt, anth_reason, []contracts.ParsedToolCall{}, stop_reason)
 	anth_reason = guarded_anth_reason
 	if anth_reason.len > 0 {
 		sig_sec := anthropic_sig_secret(mut ctx.sig_state, ctx.sig_cfg) or {
@@ -522,6 +490,10 @@ pub fn handle_anthropic_messages(mut ctx AnthropicCtx, req http.Request) http.Re
 	}
 	anth_audit := ctx.cognition_ops.audit_before_submit(anth_text, anth_parsed_tcs, false)
 	anth_audit_ok := anth_audit.passed && anth_guard_ok && anth_reason_guard_ok
+	// Fail closed only on unwired guard/audit callbacks (above); heuristic
+	// audit_before_submit and wired guard findings return sanitized HTTP 200
+	// with X-ESV-Audit-Passed: false so truncated code fences / finish_reason=length
+	// never hard-fail with HTTP 503.
 	body := '{"id":${wire.jstr(msg_id)},"type":"message","role":"assistant","content":[${content_blocks.join(',')}],"model":${wire.jstr(model_name)},"stop_reason":${wire.jstr(stop_reason)},"stop_sequence":${stop_seq_json},"usage":{"input_tokens":${prompt_toks},"cache_read_input_tokens":${cache_read_toks},"cache_creation_input_tokens":${cache_create_toks}${cache_create_ext},"output_tokens":${comp_toks}}}'
 	budget := if ctx.compute_budget_for_request_fn != unsafe { nil } {
 		ctx.compute_budget_for_request_fn(prompt_toks, &params, enable_think)
@@ -673,40 +645,10 @@ pub fn stream_anthropic_messages_map(mut ctx AnthropicCtx, raw_map map[string]js
 	}
 	if ckpt_positions.len > 0 || media.len > 0 {
 		fwd_extras = infra.RequestForwardExtras{
-			logit_bias:             fwd_extras.logit_bias
-			want_logprobs:          fwd_extras.want_logprobs
-			top_logprobs:           fwd_extras.top_logprobs
-			prompt_logprobs_n:      fwd_extras.prompt_logprobs_n
-			candidate_token_ids:    fwd_extras.candidate_token_ids
-			min_tokens:             fwd_extras.min_tokens
-			n_branches:             fwd_extras.n_branches
-			best_of:                fwd_extras.best_of
-			thinking_budget_tokens: fwd_extras.thinking_budget_tokens
-			reasoning_effort:       fwd_extras.reasoning_effort
-			is_decision_only:       fwd_extras.is_decision_only
-			is_extraction:          fwd_extras.is_extraction
-			extraction_fields:      fwd_extras.extraction_fields
-			prefilled_tpl_prefix:   fwd_extras.prefilled_tpl_prefix
-			grammar_src:            fwd_extras.grammar_src
-			checkpoint_positions:   ckpt_positions
-			image_spans:            mm_spans
-			override_prompt_ids:    mm_ids
-			has_loopcd_omega:       fwd_extras.has_loopcd_omega
-			loopcd_omega:           fwd_extras.loopcd_omega
-			has_loopcd_ref:         fwd_extras.has_loopcd_ref
-			loopcd_ref:             fwd_extras.loopcd_ref
-			return_progress:        fwd_extras.return_progress
-			return_timings:         fwd_extras.return_timings
-			cancel_epoch:           fwd_extras.cancel_epoch
-			request_id:             fwd_extras.request_id
-			capture:                fwd_extras.capture
-			weight_edits:           fwd_extras.weight_edits
-			guest_request:          fwd_extras.guest_request
-			sys_stash_key:          fwd_extras.sys_stash_key
-			sys_prompt_tokens:      fwd_extras.sys_prompt_tokens
-			is_disconnected:        fwd_extras.is_disconnected
-			on_keepalive:           fwd_extras.on_keepalive
-			on_progress:            fwd_extras.on_progress
+			...fwd_extras
+			checkpoint_positions: ckpt_positions
+			image_spans:          mm_spans
+			override_prompt_ids:  mm_ids
 		}
 	}
 	pre_ids := if mm_ids.len > 0 {
@@ -800,11 +742,11 @@ pub fn stream_anthropic_messages_map(mut ctx AnthropicCtx, raw_map map[string]js
 		}
 		return
 	}
-	if finish_reason == 'fault' {
+	if finish_reason in ['error', 'fault', 'cancelled'] {
 		if !emit.headers_sent {
-			infra.write_http_response_logged(mut conn, anthropic_err_resp(.internal_server_error, 'api_error', 'Inference engine fault'), false, '/v1/messages')
+			infra.write_http_response_logged(mut conn, anthropic_err_resp(.internal_server_error, 'api_error', 'Generation failed: ${finish_reason}'), false, '/v1/messages')
 		} else {
-			if !infra.write_sse_chunk_logged(mut conn, 'event: error\ndata: {"type":"error","error":{"type":"api_error","message":"Inference engine fault"}}\n\n', '/v1/messages') {
+			if !infra.write_sse_chunk_logged(mut conn, 'event: error\ndata: {"type":"error","error":{"type":"api_error","message":${wire.jstr('Generation failed: ${finish_reason}')}}}\n\n', '/v1/messages') {
 				emit.write_ok = false
 			}
 			infra.finalize_sse_stream(mut conn, mut emit)
@@ -894,6 +836,7 @@ pub fn stream_anthropic_messages_map(mut ctx AnthropicCtx, raw_map map[string]js
 		eprintln('[anthropic] warn=json_schema_validation_failed msg_id=${msg_id}')
 		infra.sse_named_event(mut sb, 'error', '{"type":"error","error":{"type":"invalid_request_error","message":"Structured output failed json_schema validation"}}')
 		if !infra.write_sse_chunk_logged(mut conn, sb.str(), '/v1/messages') {
+			emit.write_ok = false
 			return
 		}
 		infra.finalize_sse_stream(mut conn, mut emit)
@@ -902,6 +845,7 @@ pub fn stream_anthropic_messages_map(mut ctx AnthropicCtx, raw_map map[string]js
 	infra.sse_named_event(mut sb, 'message_delta', '{"type":"message_delta","delta":{"stop_reason":${wire.jstr(stop_reason)},"stop_sequence":${stop_seq_json}},"usage":{"output_tokens":${comp_toks}}}')
 	infra.sse_named_event(mut sb, 'message_stop', '{"type":"message_stop"}')
 	if !infra.write_sse_chunk_logged(mut conn, sb.str(), '/v1/messages') {
+		emit.write_ok = false
 		return
 	}
 	infra.finalize_sse_stream(mut conn, mut emit)
@@ -997,10 +941,22 @@ pub fn emit_anthropic_stream_delta_with_sig(hooks infra.ToolParserHooks, d contr
 				}
 			}
 			if st.tc_live && td.arg_key.len > 0 {
-				schema := infra.find_tool_schema_json(tools, st.tc_name)
-				frag := infra.advance_streamed_tool_arg_with_hooks(hooks, mut st.tc_arg_st, &td, schema)
-				if frag.len > 0 {
-					infra.sse_named_event(mut emit.out_sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"input_json_delta","partial_json":${wire.jstr(frag)}}}')
+				is_new_key := td.arg_key != st.tc_arg_st.cur_key && td.arg_key !in st.tc_arg_st.seen_keys
+				active_key := if st.tc_arg_st.cur_key.len > 0 && !st.tc_arg_st.ignore_cur && st.tc_arg_st.cur_key !in st.tc_arg_st.seen_keys { 1 } else { 0 }
+				limit_hit := is_new_key && (st.tc_arg_st.seen_keys.len + active_key >= 512)
+				if !limit_hit {
+					schema := infra.find_tool_schema_json(tools, st.tc_name)
+					frag := infra.advance_streamed_tool_arg_with_hooks(hooks, mut st.tc_arg_st, &td, schema)
+					if frag.len > 0 {
+						infra.sse_named_event(mut emit.out_sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"input_json_delta","partial_json":${wire.jstr(frag)}}}')
+					}
+				} else {
+					infra.sse_named_event(mut emit.out_sb, 'error', '{"type":"error","error":{"type":"invalid_request_error","message":"Tool call argument key limit exceeded (max 512)"}}')
+					infra.write_sse_chunk_sb(req_id_state, mut conn, mut emit.out_sb) or {
+						eprintln('[anthropic] warn=write_tool_key_limit_error_failed msg_id=${msg_id}')
+					}
+					emit.write_ok = false
+					return false
 				}
 			}
 			if td.is_end && st.tc_live {
@@ -1022,7 +978,9 @@ pub fn emit_anthropic_stream_delta_with_sig(hooks infra.ToolParserHooks, d contr
 	}
 	if tc := d.tool_call {
 		if srv_tools_on && security.is_server_tool(tc.name) {
-			srv_buf.tcs << tc
+			if srv_buf.tcs.len < 64 {
+				srv_buf.tcs << tc
+			}
 			if emit.out_sb.len > 0 {
 				infra.write_sse_chunk_sb(req_id_state, mut conn, mut emit.out_sb) or {
 					emit.write_ok = false

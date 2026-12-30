@@ -81,10 +81,7 @@ fn (mut s Scheduler) finish_prefill_job(mut j Job, cfg &config.RuntimeConfig, ps
 							s.next_ckpt_id++
 							if mut slab := s.gdn_milestones.alloc_slot(ckpt_id, snap_toks,
 								[]i64{}, 0) {
-								if s.gdn_milestones.last_evicted_ckpt >= 0
-									&& !s.gdn_milestones.contains(s.gdn_milestones.last_evicted_ckpt) {
-									s.clear_gdn_checkpoint_and_ring(s.gdn_milestones.last_evicted_ckpt)
-								}
+								s.drain_evicted_milestone_ckpts()
 								if hist, plen := snap_fn(j.gdn_slot, slab.gdn_ptr, slab.ple_ptr) {
 									prefix_pages := unsafe { j.page_ids[..aligned_pages] }
 									mut pages_ok := true
@@ -129,7 +126,9 @@ fn (mut s Scheduler) finish_prefill_job(mut j Job, cfg &config.RuntimeConfig, ps
 											s.pt.pin_pages(newly_inserted)
 										}
 										if ins_node < 0 {
-											s.evict_gdn_milestone_and_ring(ckpt_id)
+											if s.gdn_milestones.evict_slot_if_unpinned(ckpt_id, false) {
+												s.release_prefix_ring_record(ckpt_id)
+											}
 										} else if s.radix_tree.last_replaced_ckpt >= 0
 											&& s.radix_tree.last_replaced_ckpt != ckpt_id {
 											s.evict_gdn_milestone_and_ring(s.radix_tree.last_replaced_ckpt)
@@ -161,6 +160,8 @@ fn (mut s Scheduler) finish_prefill_job(mut j Job, cfg &config.RuntimeConfig, ps
 									eprintln('[scheduler] WARN: milestone snapshot failed job=${j.id} slot=${j.gdn_slot} ckpt=${ckpt_id}: ${err}')
 									s.evict_gdn_milestone_and_ring(ckpt_id)
 								}
+							} else {
+								s.drain_evicted_milestone_ckpts()
 							}
 						}
 					}
@@ -433,7 +434,7 @@ fn (mut s Scheduler) enqueue_post_done_snapshot(j &Job, reason string, empty_int
 		decoded_tokens:  j.tokens.len
 		min_keep_tokens: 1
 	}
-	_ = s.deferred_copies.enqueue_post_done_copy(alloc.PostDecodeSnapshot{
+	verdict := s.deferred_copies.enqueue_post_done_copy(alloc.PostDecodeSnapshot{
 		chat_id:         'job_' + j.id.str()
 		full_tokens:     j.tokens.clone()
 		page_ids:        empty_int
@@ -441,6 +442,9 @@ fn (mut s Scheduler) enqueue_post_done_snapshot(j &Job, reason string, empty_int
 		indexer_bytes:   empty_u8
 		hygiene:         hygiene
 	})
+	if s.deferred_copies.last_drop_delta > 0 {
+		eprintln('[scheduler] WARN: deferred post-done copy dropped ${s.deferred_copies.last_drop_delta} snapshot(s) for job_${j.id} reason=${verdict.reason} cap_evictions=${s.deferred_copies.dropped_cap_evictions} oversized=${s.deferred_copies.dropped_oversized}')
+	}
 }
 
 fn replace_u32_slice(mut dst []u32, src []u32) {

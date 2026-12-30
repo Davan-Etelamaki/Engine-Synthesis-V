@@ -10,11 +10,18 @@ import time
 
 struct C.statvfs {
 mut:
-	f_bsize  u64
-	f_frsize u64
-	f_blocks u64
-	f_bfree  u64
-	f_bavail u64
+	f_bsize   u64
+	f_frsize  u64
+	f_blocks  u64
+	f_bfree   u64
+	f_bavail  u64
+	f_files   u64
+	f_ffree   u64
+	f_favail  u64
+	f_fsid    u64
+	f_flag    u64
+	f_namemax u64
+	__f_spare [6]i32
 }
 
 @[nonnull: 'path, buf']
@@ -22,7 +29,7 @@ mut:
 fn C.statvfs(path &char, buf &C.statvfs) int
 
 @[c_extern]
-fn C.GC_gcollect_and_unmap()
+fn C.GC_gcollect()
 
 @[c_extern]
 fn C.GC_set_free_space_divisor(uint)
@@ -62,6 +69,7 @@ pub:
 pub struct PsiPressure {
 pub:
 	some_avg10 f64
+	some_avg60 f64
 	full_avg10 f64
 	available  bool
 }
@@ -125,15 +133,18 @@ pub:
 
 pub struct CgroupMemReading {
 pub:
-	limit_bytes      u64
-	high_bytes       u64
-	max_bytes        u64
-	level_high_bytes u64
-	level_max_bytes  u64
-	swap_limit_bytes u64
-	current_bytes    u64
-	available_bytes  u64
-	active           bool
+	limit_bytes          u64
+	high_bytes           u64
+	max_bytes            u64
+	level_high_bytes     u64
+	level_max_bytes      u64
+	swap_limit_bytes     u64
+	current_bytes        u64
+	available_bytes      u64
+	hard_available_bytes u64
+	has_hard_limit       bool
+	leaf_dir             string
+	active               bool
 }
 
 const default_host_ram_reserve_bytes = u64(2048) * 1024 * 1024
@@ -344,7 +355,7 @@ fn parse_cgroup_stat_u64(raw string, key string) (u64, bool) {
 	return 0, false
 }
 
-fn read_cgroup_inactive_file_bytes(dir string, v1 bool) u64 {
+fn read_cgroup_reclaimable_bytes(dir string, v1 bool) u64 {
 	stat_path := os.join_path(dir, 'memory.stat')
 	if !os.exists(stat_path) {
 		return 0
@@ -358,21 +369,31 @@ fn read_cgroup_inactive_file_bytes(dir string, v1 bool) u64 {
 		if v1_ok {
 			return v1_val
 		}
+		v, ok := parse_cgroup_stat_u64(raw, 'inactive_file')
+		return if ok { v } else { u64(0) }
 	}
-	v, ok := parse_cgroup_stat_u64(raw, 'inactive_file')
-	return if ok { v } else { u64(0) }
+	inact, inact_ok := parse_cgroup_stat_u64(raw, 'inactive_file')
+	slab, slab_ok := parse_cgroup_stat_u64(raw, 'slab_reclaimable')
+	mut total := if inact_ok { inact } else { u64(0) }
+	if slab_ok {
+		total = saturating_add_u64(total, slab)
+	}
+	return total
 }
 
 // read_cgroup_mem_for_root resolves cgroup v2 (walking nested parent slices to find the
 // tightest finite memory.high / memory.max and optional memory.swap.max, crediting
-// reclaimable inactive_file without adding swap to available_bytes) and falls back to
-// cgroup v1 memory controller limits (walking parents for memory.soft_limit_in_bytes and
-// memory.limit_in_bytes, crediting total_inactive_file / inactive_file).
+// reclaimable inactive_file + slab_reclaimable without adding swap to available_bytes)
+// and falls back to cgroup v1 memory controller limits (walking parents for
+// memory.soft_limit_in_bytes and memory.limit_in_bytes, crediting total_inactive_file /
+// inactive_file). Fails closed when memory.current / memory.usage_in_bytes is unreadable.
 pub fn read_cgroup_mem_for_root(proc_self_cgroup string, cgroup_root string) CgroupMemReading {
 	v2_rel := parse_cgroup_v2_path(proc_self_cgroup)
 	v2_leaf := if v2_rel.len > 0 { os.join_path(cgroup_root, v2_rel) } else { cgroup_root }
 	if os.is_dir(v2_leaf) {
 		mut tightest_avail := max_u64_val
+		mut tightest_hard_avail := max_u64_val
+		mut has_hard_limit := false
 		mut tightest_limit := u64(0)
 		mut tightest_high := u64(0)
 		mut tightest_max := u64(0)
@@ -401,19 +422,37 @@ pub fn read_cgroup_mem_for_root(proc_self_cgroup string, cgroup_root string) Cgr
 				found_swap = true
 			}
 			eff_lim := min_nonzero_u64(high_lim, max_lim)
-			if eff_lim > 0 {
+			if eff_lim > 0 || max_lim > 0 {
 				cur, cur_ok := parse_cgroup_u64_file(os.join_path(dir, 'memory.current'))
-				eff_cur := if cur_ok { cur } else { u64(0) }
-				reclaimable := read_cgroup_inactive_file_bytes(dir, false)
-				eff_used := saturating_sub_u64(eff_cur, reclaimable)
-				avail := saturating_sub_u64(eff_lim, eff_used)
-				if !found_limit || avail < tightest_avail {
-					tightest_avail = avail
-					tightest_limit = eff_lim
-					tightest_level_high = high_lim
-					tightest_level_max = max_lim
-					tightest_cur = eff_cur
-					found_limit = true
+				reclaimable := read_cgroup_reclaimable_bytes(dir, false)
+				if eff_lim > 0 {
+					eff_cur := if cur_ok { cur } else { eff_lim }
+					eff_used := if cur_ok {
+						saturating_sub_u64(eff_cur, reclaimable)
+					} else {
+						eff_lim
+					}
+					avail := saturating_sub_u64(eff_lim, eff_used)
+					if !found_limit || avail < tightest_avail {
+						tightest_avail = avail
+						tightest_limit = eff_lim
+						tightest_level_high = high_lim
+						tightest_level_max = max_lim
+						tightest_cur = eff_cur
+						found_limit = true
+					}
+				}
+				if max_lim > 0 {
+					hard_used := if cur_ok {
+						saturating_sub_u64(cur, reclaimable)
+					} else {
+						max_lim
+					}
+					hard_avail := saturating_sub_u64(max_lim, hard_used)
+					if !has_hard_limit || hard_avail < tightest_hard_avail {
+						tightest_hard_avail = hard_avail
+						has_hard_limit = true
+					}
 				}
 			}
 			if cur_rel.len == 0 {
@@ -427,15 +466,18 @@ pub fn read_cgroup_mem_for_root(proc_self_cgroup string, cgroup_root string) Cgr
 		}
 		if found_limit {
 			return CgroupMemReading{
-				limit_bytes:      tightest_limit
-				high_bytes:       tightest_high
-				max_bytes:        tightest_max
-				level_high_bytes: tightest_level_high
-				level_max_bytes:  tightest_level_max
-				swap_limit_bytes: tightest_swap
-				current_bytes:    tightest_cur
-				available_bytes:  tightest_avail
-				active:           true
+				limit_bytes:          tightest_limit
+				high_bytes:           tightest_high
+				max_bytes:            tightest_max
+				level_high_bytes:     tightest_level_high
+				level_max_bytes:      tightest_level_max
+				swap_limit_bytes:     tightest_swap
+				current_bytes:        tightest_cur
+				available_bytes:      tightest_avail
+				hard_available_bytes: if has_hard_limit { tightest_hard_avail } else { u64(0) }
+				has_hard_limit:       has_hard_limit
+				leaf_dir:             v2_leaf
+				active:               true
 			}
 		}
 	}
@@ -444,6 +486,8 @@ pub fn read_cgroup_mem_for_root(proc_self_cgroup string, cgroup_root string) Cgr
 	v1_leaf := if v1_rel.len > 0 { os.join_path(v1_base, v1_rel) } else { v1_base }
 	if os.is_dir(v1_leaf) {
 		mut tightest_avail := max_u64_val
+		mut tightest_hard_avail := max_u64_val
+		mut has_hard_limit := false
 		mut tightest_limit := u64(0)
 		mut tightest_high := u64(0)
 		mut tightest_max := u64(0)
@@ -483,19 +527,37 @@ pub fn read_cgroup_mem_for_root(proc_self_cgroup string, cgroup_root string) Cgr
 				}
 			}
 			eff_lim := min_nonzero_u64(soft_lim, hard_lim)
-			if eff_lim > 0 {
+			if eff_lim > 0 || hard_lim > 0 {
 				cur, cur_ok := parse_cgroup_u64_file(os.join_path(dir, 'memory.usage_in_bytes'))
-				eff_cur := if cur_ok { cur } else { u64(0) }
-				reclaimable := read_cgroup_inactive_file_bytes(dir, true)
-				eff_used := saturating_sub_u64(eff_cur, reclaimable)
-				avail := saturating_sub_u64(eff_lim, eff_used)
-				if !found_limit || avail < tightest_avail {
-					tightest_avail = avail
-					tightest_limit = eff_lim
-					tightest_level_high = soft_lim
-					tightest_level_max = hard_lim
-					tightest_cur = eff_cur
-					found_limit = true
+				reclaimable := read_cgroup_reclaimable_bytes(dir, true)
+				if eff_lim > 0 {
+					eff_cur := if cur_ok { cur } else { eff_lim }
+					eff_used := if cur_ok {
+						saturating_sub_u64(eff_cur, reclaimable)
+					} else {
+						eff_lim
+					}
+					avail := saturating_sub_u64(eff_lim, eff_used)
+					if !found_limit || avail < tightest_avail {
+						tightest_avail = avail
+						tightest_limit = eff_lim
+						tightest_level_high = soft_lim
+						tightest_level_max = hard_lim
+						tightest_cur = eff_cur
+						found_limit = true
+					}
+				}
+				if hard_lim > 0 {
+					hard_used := if cur_ok {
+						saturating_sub_u64(cur, reclaimable)
+					} else {
+						hard_lim
+					}
+					hard_avail := saturating_sub_u64(hard_lim, hard_used)
+					if !has_hard_limit || hard_avail < tightest_hard_avail {
+						tightest_hard_avail = hard_avail
+						has_hard_limit = true
+					}
 				}
 			}
 			if cur_rel.len == 0 {
@@ -509,15 +571,18 @@ pub fn read_cgroup_mem_for_root(proc_self_cgroup string, cgroup_root string) Cgr
 		}
 		if found_limit {
 			return CgroupMemReading{
-				limit_bytes:      tightest_limit
-				high_bytes:       tightest_high
-				max_bytes:        tightest_max
-				level_high_bytes: tightest_level_high
-				level_max_bytes:  tightest_level_max
-				swap_limit_bytes: tightest_swap
-				current_bytes:    tightest_cur
-				available_bytes:  tightest_avail
-				active:           true
+				limit_bytes:          tightest_limit
+				high_bytes:           tightest_high
+				max_bytes:            tightest_max
+				level_high_bytes:     tightest_level_high
+				level_max_bytes:      tightest_level_max
+				swap_limit_bytes:     tightest_swap
+				current_bytes:        tightest_cur
+				available_bytes:      tightest_avail
+				hard_available_bytes: if has_hard_limit { tightest_hard_avail } else { u64(0) }
+				has_hard_limit:       has_hard_limit
+				leaf_dir:             v1_leaf
+				active:               true
 			}
 		}
 	}
@@ -531,6 +596,7 @@ fn read_live_cgroup_mem() CgroupMemReading {
 
 pub fn parse_psi_line(raw string) PsiPressure {
 	mut some10 := 0.0
+	mut some60 := 0.0
 	mut full10 := 0.0
 	mut saw_any := false
 	for line in raw.split_into_lines() {
@@ -555,11 +621,18 @@ pub fn parse_psi_line(raw string) PsiPressure {
 					full10 = val
 				}
 				saw_any = true
+			} else if is_some && tok.starts_with('avg60=') {
+				val := strconv.atof64(tok.all_after('avg60=')) or {
+					eprintln('[hardware_resource_guard] WARN: parse_psi_line invalid avg60 token: ${err}')
+					continue
+				}
+				some60 = val
 			}
 		}
 	}
 	return PsiPressure{
 		some_avg10: some10
+		some_avg60: some60
 		full_avg10: full10
 		available:  saw_any
 	}
@@ -610,16 +683,25 @@ pub fn read_process_rss_bytes() u64 {
 pub fn configure_host_gc_hygiene() {
 	mut g := g_host_ram_guard
 	g.mu.lock()
-	already := g.gc_hygiene_configured
-	g.gc_hygiene_configured = true
-	g.mu.unlock()
-	if already {
+	defer {
+		g.mu.unlock()
+	}
+	if g.gc_hygiene_configured {
 		return
 	}
 	$if gcboehm ? {
-		C.GC_set_free_space_divisor(uint(5))
+		// Keep Boehm's safe default free_space_divisor=3: larger divisors shrink
+		// the proportional expansion term
+		// `(GC_heapsize - GC_heapsize_at_forced_unmap) / (HBLKSIZE * GC_free_space_divisor)`
+		// in GC_collect_or_expand, leaving `blocks_to_get` too small to clear
+		// BL_LIMIT under conservative blacklisting on multi-MiB allocations.
+		// Enabling GC_force_unmap_on_gcollect(1) returns free pages to the OS on
+		// explicit GC_gcollect() (unless the user disables unmapping via
+		// GC_UNMAP_THRESHOLD=0) without clamping GC_heapsize_at_forced_unmap.
+		C.GC_set_free_space_divisor(uint(3))
 		C.GC_set_force_unmap_on_gcollect(1)
 	}
+	g.gc_hygiene_configured = true
 }
 
 pub fn read_host_gc_usage() HostGcUsage {
@@ -644,7 +726,17 @@ pub fn read_host_gc_usage() HostGcUsage {
 
 pub fn trigger_host_gc_unmap() u64 {
 	$if gcboehm ? {
-		C.GC_gcollect_and_unmap()
+		// Use GC_set_force_unmap_on_gcollect(1) + GC_gcollect() instead of
+		// GC_gcollect_and_unmap(): both temporarily set GC_unmap_threshold=1
+		// (when unmapping is enabled, i.e. GC_UNMAP_THRESHOLD > 0) to return
+		// free heap pages to the OS, while GC_gcollect() avoids clamping
+		// GC_heapsize_at_forced_unmap = GC_heapsize, which otherwise zeroes
+		// `(GC_heapsize - GC_heapsize_at_forced_unmap) / (HBLKSIZE * GC_free_space_divisor)`
+		// leaving `blocks_to_get = needed_blocks <= maxincr` (zero black-list
+		// slop) and triggering SIGABRT ("Too many retries in GC_alloc_large")
+		// on subsequent multi-MiB allocations.
+		C.GC_set_force_unmap_on_gcollect(1)
+		C.GC_gcollect()
 	}
 	return read_live_vm_rss_bytes()
 }
@@ -704,8 +796,11 @@ pub fn classify_hardware_bottleneck(snap &HardwareResourceSnapshot) HardwareBott
 		|| (snap.host_ram_total_bytes > 0 && snap.host_ram_headroom_ratio < 0.08) {
 		return .host_ram
 	}
-	if snap.psi_memory.available
-		&& (snap.psi_memory.full_avg10 >= 10.0 || snap.psi_memory.some_avg10 >= 25.0) {
+	double_reserve := saturating_add_u64(snap.reserve_headroom_bytes, snap.reserve_headroom_bytes)
+	sustained_mem_psi := snap.psi_memory.full_avg10 >= 20.0
+		|| (snap.psi_memory.some_avg10 >= 35.0
+			&& (snap.allocatable_bytes < double_reserve || snap.psi_memory.some_avg60 >= 20.0))
+	if snap.psi_memory.available && sustained_mem_psi {
 		return .memory_pressure
 	}
 	if snap.gpu_vram_total_bytes > 0 && snap.gpu_vram_headroom_ratio < 0.08 {
@@ -860,7 +955,12 @@ pub fn probe_hardware_resources_with_gpu(disk_path string, gpu_devices []GpuDevi
 		''
 	}
 	load_1m := parse_loadavg_1m(load_raw)
-	psi_mem := read_psi_file('/proc/pressure/memory')
+	cg_psi_mem := if cg.active && cg.leaf_dir.len > 0 {
+		read_psi_file(os.join_path(cg.leaf_dir, 'memory.pressure'))
+	} else {
+		PsiPressure{}
+	}
+	psi_mem := if cg_psi_mem.available { cg_psi_mem } else { read_psi_file('/proc/pressure/memory') }
 	psi_cpu := read_psi_file('/proc/pressure/cpu')
 	psi_io := read_psi_file('/proc/pressure/io')
 
@@ -923,13 +1023,23 @@ fn check_host_ram_alloc_locked(mut g HostRamGuardState, mem ProcMemInfo, cg Cgro
 		g.denials_total++
 		return error('host RAM guard denied ${purpose} (requested=${bytes}): /proc/meminfo unreadable or MemAvailable=0')
 	}
-	eff_avail := compute_effective_available(mem.available_bytes, cg, g.configured_limit_bytes,
+	// Hard admission enforces cgroup memory.max (not soft memory.high throttling).
+	hard_cg := if cg.active {
+		CgroupMemReading{
+			...cg
+			active:          cg.has_hard_limit
+			available_bytes: cg.hard_available_bytes
+		}
+	} else {
+		cg
+	}
+	eff_avail := compute_effective_available(mem.available_bytes, hard_cg, g.configured_limit_bytes,
 		rss_b, g.pinned_live_bytes)
 	allocatable := saturating_sub_u64(saturating_sub_u64(eff_avail, g.reserve_headroom_bytes),
 		g.inflight_reserved_bytes)
 	if bytes > allocatable {
 		g.denials_total++
-		return error('host RAM guard denied ${purpose}: requested=${bytes} > allocatable=${allocatable} (effective_avail=${eff_avail}, reserve_headroom=${g.reserve_headroom_bytes}, inflight_reserved=${g.inflight_reserved_bytes}, cgroup_active=${cg.active})')
+		return error('host RAM guard denied ${purpose}: requested=${bytes} > allocatable=${allocatable} (effective_avail=${eff_avail}, reserve_headroom=${g.reserve_headroom_bytes}, inflight_reserved=${g.inflight_reserved_bytes}, cgroup_hard_active=${hard_cg.active})')
 	}
 	return eff_avail, allocatable
 }

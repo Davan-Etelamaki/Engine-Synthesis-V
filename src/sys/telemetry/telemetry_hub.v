@@ -4,6 +4,7 @@ import math
 import os
 import strings
 import sync
+import sys
 
 // D10-05: Multi-node telemetry/replay/alert hub, OTLP JSON exporter, Grafana bundle,
 // RAPL+NVML /power efficiency, live /experts MoE heatmap, ptrace-free stack_sampler,
@@ -44,6 +45,8 @@ pub:
 pub const telemetry_hub_default_max_alerts = 1024
 
 pub struct TelemetryHub {
+mut:
+	mu &sync.Mutex = sync.new_mutex()
 pub mut:
 	max_samples int = 1024
 	max_alerts  int = telemetry_hub_default_max_alerts
@@ -56,6 +59,7 @@ pub mut:
 pub fn new_telemetry_hub(max_samples int, rules []AlertRule) TelemetryHub {
 	cap := if max_samples > 0 { max_samples } else { 1024 }
 	return TelemetryHub{
+		mu:          sync.new_mutex()
 		max_samples: cap
 		max_alerts:  telemetry_hub_default_max_alerts
 		samples:     []NodeTelemetrySample{cap: cap}
@@ -66,6 +70,11 @@ pub fn new_telemetry_hub(max_samples int, rules []AlertRule) TelemetryHub {
 }
 
 pub fn (mut h TelemetryHub) ingest(s NodeTelemetrySample) []AlertEvent {
+	mut mu := h.mu
+	mu.@lock()
+	defer {
+		mu.unlock()
+	}
 	if h.samples.len >= h.max_samples {
 		h.samples.delete(0)
 	}
@@ -126,6 +135,11 @@ fn evaluate_alert_rule(rule AlertRule, s NodeTelemetrySample) (f64, bool) {
 }
 
 pub fn (h &TelemetryHub) replay_node(node_id string, since_ts i64) []NodeTelemetrySample {
+	mut mu := h.mu
+	mu.@lock()
+	defer {
+		mu.unlock()
+	}
 	mut out := []NodeTelemetrySample{}
 	for s in h.samples {
 		if s.node_id == node_id && s.ts_unix >= since_ts {
@@ -333,12 +347,7 @@ pub fn persist_usage_json(path string, u UsageLedger) ! {
 		return error('empty usage.json path')
 	}
 	payload := '{"prompt_tokens":${u.prompt_tokens},"completion_tokens":${u.completion_tokens},"cached_tokens":${u.cached_tokens},"requests":${u.requests},"uptime_s":${u.uptime_s}}\n'
-	tmp_path := '${path}.tmp.${os.getpid()}'
-	os.write_file(tmp_path, payload)!
-	os.mv(tmp_path, path) or {
-		os.rm(tmp_path) or {}
-		return err
-	}
+	sys.write_atomic_exclusive(path, payload.bytes(), 'telemetry_hub.usage_json')!
 }
 
 pub fn load_usage_json(path string) !UsageLedger {

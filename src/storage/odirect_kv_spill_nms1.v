@@ -2,6 +2,7 @@ module storage
 
 import math
 import os
+import sync
 import sys
 
 // ---- 1. O_DIRECT Unlinked NVMe KV Spill Store ----
@@ -9,12 +10,16 @@ import sys
 pub const kv_spill_page_align_bytes = u64(4096)
 pub const kv_spill_default_crc_window_bytes = u64(16 * 1024 * 1024)
 pub const kv_spill_default_free_floor_bytes = u64(2) * u64(1024) * u64(1024) * u64(1024)
+pub const kv_spill_default_segment_max_bytes = u64(64 * 1024 * 1024)
+pub const kv_spill_default_max_segments = 64
+pub const kv_spill_default_max_records = 65536
 
 pub struct UnlinkedKvSpillConfig {
 pub:
-	dir              string
-	min_free_bytes   u64 = kv_spill_default_free_floor_bytes
-	crc_window_bytes u64 = kv_spill_default_crc_window_bytes
+	dir               string
+	min_free_bytes    u64 = kv_spill_default_free_floor_bytes
+	crc_window_bytes  u64 = kv_spill_default_crc_window_bytes
+	segment_max_bytes u64 = kv_spill_default_segment_max_bytes
 }
 
 pub struct KvPageRun {
@@ -45,18 +50,47 @@ pub mut:
 	poisoned        bool
 }
 
+struct UnlinkedKvSpillSegment {
+mut:
+	id            u64
+	generation    u64
+	fd            int = -1
+	using_direct  bool
+	next_offset   u64
+	live_records  int
+	live_bytes    u64
+	in_flight     int
+	pending_close bool
+}
+
+struct EvictedPrefixSlot {
+	prefix_id u64
+	gen       u64
+}
+
 pub struct UnlinkedKvSpillStore {
 pub:
-	dir              string
-	min_free_bytes   u64
-	crc_window_bytes u64
-	using_o_direct   bool
+	dir               string
+	min_free_bytes    u64
+	crc_window_bytes  u64
+	using_o_direct    bool
+	segment_max_bytes u64 = kv_spill_default_segment_max_bytes
 pub mut:
-	fd             int = -1
-	next_offset    u64
-	records        map[u64]KvSpillPrefixHandle
-	poisoned_count int
-	closed         bool
+	fd               int = -1
+	next_offset      u64
+	records          map[u64]KvSpillPrefixHandle
+	poisoned_count   int
+	closed           bool
+	active_seg_id    u64
+	next_seg_id      u64 = 1
+	segments         map[u64]UnlinkedKvSpillSegment
+	record_seg_ids   map[u64]u64
+	reclaimed_segs   u64
+	mu               &sync.Mutex = sync.new_mutex()
+	evicted_prefixes map[u64]u64
+	evicted_order    []EvictedPrefixSlot
+	evicted_head     int
+	evict_gen        u64
 }
 
 fn query_available_disk_bytes(dir string) !u64 {
@@ -140,34 +174,12 @@ pub fn coalesce_aligned_page_runs(page_offsets []u64, page_size u64) ![]KvPageRu
 	return runs
 }
 
-// Opens an unlinked O_DIRECT (with buffered fallback on tmpfs/non-direct FS) NVMe KV spill store.
-// The backing file is unlinked immediately after creation so crash/SIGKILL leaves zero orphan files.
-pub fn open_unlinked_kv_spill_store(cfg UnlinkedKvSpillConfig) !&UnlinkedKvSpillStore {
-	if cfg.dir.len == 0 || !os.is_dir(cfg.dir) {
-		return error('open_unlinked_kv_spill_store: dir must be an existing directory')
-	}
-	win := if cfg.crc_window_bytes == 0 {
-		kv_spill_default_crc_window_bytes
-	} else {
-		cfg.crc_window_bytes
-	}
-	if win % kv_spill_page_align_bytes != 0 || win > u64(0x7fffffff) {
-		return error('open_unlinked_kv_spill_store: crc_window_bytes ${win} must be a 4 KiB-aligned positive <= 2 GiB value')
-	}
-	floor := if cfg.min_free_bytes == 0 {
-		kv_spill_default_free_floor_bytes
-	} else {
-		cfg.min_free_bytes
-	}
-	avail := query_available_disk_bytes(cfg.dir)!
-	if avail < floor {
-		return error('open_unlinked_kv_spill_store: free disk ${avail} B below floor ${floor} B')
-	}
+fn open_unlinked_segment(dir string, seg_id u64) !UnlinkedKvSpillSegment {
 	mut fd := -1
 	mut using_direct := false
 	pid := os.getpid()
 	for attempt := 0; attempt < 32; attempt++ {
-		path := os.join_path(cfg.dir, '.es_kv_spill_unlinked_${pid}_${random_hex_12()}_${attempt}.bin')
+		path := os.join_path(dir, '.es_kv_spill_unlinked_${pid}_${seg_id}_${random_hex_12()}_${attempt}.bin')
 		fd = sys.open_mode(path,
 			sys.o_rdwr | sys.o_creat | sys.o_excl | disk_open_safe_flags | disk_o_direct, u32(0o600))
 		if fd >= 0 {
@@ -200,34 +212,248 @@ pub fn open_unlinked_kv_spill_store(cfg UnlinkedKvSpillConfig) !&UnlinkedKvSpill
 			open_err = sys.last_errno()
 		}
 		if open_err != sys.eexist {
-			return error('open_unlinked_kv_spill_store: open failed in ${cfg.dir} (errno=${open_err})')
+			return error('open_unlinked_kv_spill_store: open failed in ${dir} (errno=${open_err})')
 		}
 	}
 	if fd < 0 {
-		return error('open_unlinked_kv_spill_store: failed to create unique unlinked file in ${cfg.dir}')
+		return error('open_unlinked_kv_spill_store: failed to create unique unlinked file in ${dir}')
 	}
+	return UnlinkedKvSpillSegment{
+		id:           seg_id
+		generation:   seg_id + 1
+		fd:           fd
+		using_direct: using_direct
+	}
+}
+
+fn (mut s UnlinkedKvSpillStore) mark_prefix_evicted_locked(prefix_id u64) {
+	if prefix_id in s.evicted_prefixes {
+		return
+	}
+	s.evict_gen++
+	gen := s.evict_gen
+	slot := EvictedPrefixSlot{
+		prefix_id: prefix_id
+		gen:       gen
+	}
+	if s.evicted_order.len < kv_spill_default_max_records {
+		s.evicted_order << slot
+	} else {
+		old_slot := s.evicted_order[s.evicted_head]
+		if cur_gen := s.evicted_prefixes[old_slot.prefix_id] {
+			if cur_gen == old_slot.gen {
+				s.evicted_prefixes.delete(old_slot.prefix_id)
+			}
+		}
+		s.evicted_order[s.evicted_head] = slot
+		s.evicted_head = (s.evicted_head + 1) % s.evicted_order.len
+	}
+	s.evicted_prefixes[prefix_id] = gen
+}
+
+fn (mut s UnlinkedKvSpillStore) close_segment_fd_locked(seg_id u64) {
+	if mut seg := s.segments[seg_id] {
+		if seg.in_flight > 0 {
+			seg.pending_close = true
+			s.segments[seg_id] = seg
+			return
+		}
+		if seg.fd >= 0 {
+			if sys.close(seg.fd) != 0 {
+				eprintln('[odirect_kv_spill] WARN: close failed for segment ${seg_id} (errno=${sys.last_errno()})')
+			}
+		}
+		s.segments.delete(seg_id)
+		s.reclaimed_segs++
+	}
+}
+
+fn (mut s UnlinkedKvSpillStore) release_segment_read_locked(seg_id u64, seg_gen u64) {
+	if mut seg := s.segments[seg_id] {
+		if seg.generation != seg_gen {
+			return
+		}
+		if seg.in_flight > 0 {
+			seg.in_flight--
+		}
+		s.segments[seg_id] = seg
+		if seg.pending_close && seg.in_flight == 0 {
+			s.close_segment_fd_locked(seg_id)
+		}
+	}
+}
+
+fn (mut s UnlinkedKvSpillStore) release_record_ref_locked(prefix_id u64, mark_evicted bool) {
+	rec := s.records[prefix_id] or { return }
+	seg_id := s.record_seg_ids[prefix_id] or { u64(0xffffffffffffffff) }
+	s.records.delete(prefix_id)
+	s.record_seg_ids.delete(prefix_id)
+	if mark_evicted {
+		s.mark_prefix_evicted_locked(prefix_id)
+	}
+	if mut seg := s.segments[seg_id] {
+		if seg.live_records > 0 {
+			seg.live_records--
+		}
+		if seg.live_bytes >= rec.aligned_bytes {
+			seg.live_bytes -= rec.aligned_bytes
+		} else {
+			seg.live_bytes = 0
+		}
+		s.segments[seg_id] = seg
+		if seg_id != s.active_seg_id && seg.live_records == 0 {
+			s.close_segment_fd_locked(seg_id)
+		}
+	}
+}
+
+fn (mut s UnlinkedKvSpillStore) reclaim_empty_sealed_segments_locked() {
+	mut dead_ids := []u64{}
+	for sid, seg in s.segments {
+		if sid != s.active_seg_id && seg.live_records == 0 && !seg.pending_close {
+			dead_ids << sid
+		}
+	}
+	for sid in dead_ids {
+		s.close_segment_fd_locked(sid)
+	}
+}
+
+fn (mut s UnlinkedKvSpillStore) evict_oldest_sealed_segment_locked() bool {
+	mut oldest_id := u64(0)
+	mut found := false
+	for sid, seg in s.segments {
+		if sid == s.active_seg_id || seg.pending_close {
+			continue
+		}
+		if !found || sid < oldest_id {
+			oldest_id = sid
+			found = true
+		}
+	}
+	if !found {
+		return false
+	}
+	mut drop_pids := []u64{}
+	for pid, sid in s.record_seg_ids {
+		if sid == oldest_id {
+			drop_pids << pid
+		}
+	}
+	for pid in drop_pids {
+		s.records.delete(pid)
+		s.record_seg_ids.delete(pid)
+		s.mark_prefix_evicted_locked(pid)
+	}
+	s.close_segment_fd_locked(oldest_id)
+	return true
+}
+
+fn (mut s UnlinkedKvSpillStore) evict_oldest_record_locked() bool {
+	mut evict_id := u64(0)
+	mut evict_seg := u64(0xffffffffffffffff)
+	mut evict_off := u64(0xffffffffffffffff)
+	mut found := false
+	for pid, rec in s.records {
+		sid := s.record_seg_ids[pid] or { u64(0xffffffffffffffff) }
+		if rec.poisoned || !found || sid < evict_seg || (sid == evict_seg && rec.file_offset < evict_off) {
+			evict_id = pid
+			evict_seg = sid
+			evict_off = rec.file_offset
+			found = true
+			if rec.poisoned {
+				break
+			}
+		}
+	}
+	if !found {
+		return false
+	}
+	s.release_record_ref_locked(evict_id, true)
+	return true
+}
+
+// Opens an unlinked O_DIRECT (with buffered fallback on tmpfs/non-direct FS) NVMe KV spill store.
+// Backing segments are unlinked immediately after creation so crash/SIGKILL leaves zero orphan files,
+// and sealed segments are closed upon overwrite/eviction so disk space is reclaimed promptly.
+pub fn open_unlinked_kv_spill_store(cfg UnlinkedKvSpillConfig) !&UnlinkedKvSpillStore {
+	if cfg.dir.len == 0 || !os.is_dir(cfg.dir) {
+		return error('open_unlinked_kv_spill_store: dir must be an existing directory')
+	}
+	win := if cfg.crc_window_bytes == 0 {
+		kv_spill_default_crc_window_bytes
+	} else {
+		cfg.crc_window_bytes
+	}
+	if win % kv_spill_page_align_bytes != 0 || win > u64(0x7fffffff) {
+		return error('open_unlinked_kv_spill_store: crc_window_bytes ${win} must be a 4 KiB-aligned positive <= 2 GiB value')
+	}
+	floor := if cfg.min_free_bytes == 0 {
+		kv_spill_default_free_floor_bytes
+	} else {
+		cfg.min_free_bytes
+	}
+	if cfg.segment_max_bytes > max_u64 - (kv_spill_page_align_bytes - 1) {
+		return error('open_unlinked_kv_spill_store: segment_max_bytes ${cfg.segment_max_bytes} overflows 4 KiB alignment')
+	}
+	seg_max := if cfg.segment_max_bytes == 0 {
+		kv_spill_default_segment_max_bytes
+	} else {
+		align4k(cfg.segment_max_bytes)
+	}
+	avail := query_available_disk_bytes(cfg.dir)!
+	if avail < floor {
+		return error('open_unlinked_kv_spill_store: free disk ${avail} B below floor ${floor} B')
+	}
+	seg0 := open_unlinked_segment(cfg.dir, 0)!
+	mut segments := map[u64]UnlinkedKvSpillSegment{}
+	segments[0] = seg0
 	return &UnlinkedKvSpillStore{
-		dir:              cfg.dir
-		min_free_bytes:   floor
-		crc_window_bytes: win
-		using_o_direct:   using_direct
-		fd:               fd
-		records:          map[u64]KvSpillPrefixHandle{}
+		dir:               cfg.dir
+		min_free_bytes:    floor
+		crc_window_bytes:  win
+		using_o_direct:    seg0.using_direct
+		segment_max_bytes: seg_max
+		fd:                seg0.fd
+		records:           map[u64]KvSpillPrefixHandle{}
+		active_seg_id:     0
+		next_seg_id:       1
+		segments:          segments
+		record_seg_ids:    map[u64]u64{}
+		evicted_prefixes:  map[u64]u64{}
+		evicted_order:     []EvictedPrefixSlot{}
 	}
 }
 
 pub fn (mut s UnlinkedKvSpillStore) close() {
-	if !s.closed && s.fd >= 0 {
-		_ = sys.close(s.fd)
+	s.mu.@lock()
+	defer {
+		s.mu.unlock()
+	}
+	if !s.closed {
+		mut seg_ids := s.segments.keys()
+		for sid in seg_ids {
+			s.close_segment_fd_locked(sid)
+		}
 		s.fd = -1
 		s.closed = true
 	}
+	s.record_seg_ids.clear()
 	s.records.clear()
+	s.evicted_prefixes.clear()
+	s.evicted_order.clear()
+	s.evicted_head = 0
+	s.evict_gen = 0
 }
 
 // Writes all layers of a prefix as a single 4 KiB-aligned coalesced run with whole-record
-// and per-window CRC-32C checksums, refusing writes if free disk space would drop below the floor.
+// and per-window CRC-32C checksums, rotating bounded unlinked segments to reclaim space
+// on eviction/overwrite and refusing writes if free disk space would drop below the floor.
 pub fn (mut s UnlinkedKvSpillStore) spill_prefix_layers(prefix_id u64, layers [][]u8) !KvSpillPrefixHandle {
+	s.mu.@lock()
+	defer {
+		s.mu.unlock()
+	}
 	if s.closed || s.fd < 0 {
 		return error('spill_prefix_layers: spill store is closed')
 	}
@@ -252,14 +478,38 @@ pub fn (mut s UnlinkedKvSpillStore) spill_prefix_layers(prefix_id u64, layers []
 		raw_total += u64(layer.len)
 	}
 	aligned_total := align4k(raw_total)
-	avail := query_available_disk_bytes(s.dir)!
-	if avail < s.min_free_bytes || avail - s.min_free_bytes < aligned_total {
-		return error('spill_prefix_layers: refusing spill of ${aligned_total} B (avail=${avail} B, floor=${s.min_free_bytes} B)')
+	s.reclaim_empty_sealed_segments_locked()
+	prev_active_seg_id := s.active_seg_id
+	mut force_rotate := false
+	if s.records.len == 0 && s.next_offset > 0 {
+		mut active_busy := false
+		if active := s.segments[s.active_seg_id] {
+			active_busy = active.in_flight > 0
+		}
+		if active_busy {
+			force_rotate = true
+		} else if sys.ftruncate(s.fd, 0) == 0 {
+			s.next_offset = 0
+			if mut active := s.segments[s.active_seg_id] {
+				active.next_offset = 0
+				active.live_records = 0
+				active.live_bytes = 0
+				s.segments[s.active_seg_id] = active
+			}
+		} else {
+			eprintln('[odirect_kv_spill] WARN: ftruncate(0) failed on active segment ${s.active_seg_id} (errno=${sys.last_errno()})')
+		}
 	}
-	// Verify coalesced 4 KiB page run layout for the write window.
+	cur_off := align4k(s.next_offset)
+	seg_max := if s.segment_max_bytes > 0 { s.segment_max_bytes } else { kv_spill_default_segment_max_bytes }
+	need_rotate := force_rotate || (cur_off > 0 && (cur_off > (~u64(0)) - aligned_total || cur_off + aligned_total > seg_max))
+	mut target_seg_id := s.active_seg_id
+	mut target_fd := s.fd
+	mut target_using_direct := s.using_o_direct
+	file_off := if need_rotate { u64(0) } else { cur_off }
+	// Validate coalesced layout and allocate/fill staging buffer before opening or evicting live segments.
 	n_pages := int(aligned_total / kv_spill_page_align_bytes)
 	mut page_offs := []u64{len: n_pages}
-	file_off := align4k(s.next_offset)
 	for p := 0; p < n_pages; p++ {
 		page_offs[p] = file_off + u64(p) * kv_spill_page_align_bytes
 	}
@@ -280,20 +530,80 @@ pub fn (mut s UnlinkedKvSpillStore) spill_prefix_layers(prefix_id u64, layers []
 		}
 	}
 	rec_crc := crc32c_ptr(unsafe { &u8(abuf) }, int(raw_total))
+	mut rotated_seg := UnlinkedKvSpillSegment{}
+	mut rotated_committed := false
+	if need_rotate {
+		rotated_seg = open_unlinked_segment(s.dir, s.next_seg_id)!
+		target_seg_id = rotated_seg.id
+		target_fd = rotated_seg.fd
+		target_using_direct = rotated_seg.using_direct
+	} else if active := s.segments[s.active_seg_id] {
+		target_fd = active.fd
+		target_using_direct = active.using_direct
+	}
+	defer {
+		if need_rotate && !rotated_committed && rotated_seg.fd >= 0 {
+			if sys.close(rotated_seg.fd) != 0 {
+				eprintln('[odirect_kv_spill] WARN: close failed on aborted segment ${rotated_seg.id} (errno=${sys.last_errno()})')
+			}
+		}
+	}
+	mut avail := query_available_disk_bytes(s.dir)!
+	for avail < s.min_free_bytes || avail - s.min_free_bytes < aligned_total {
+		if !s.evict_oldest_sealed_segment_locked() {
+			return error('spill_prefix_layers: refusing spill of ${aligned_total} B (avail=${avail} B, floor=${s.min_free_bytes} B)')
+		}
+		avail = query_available_disk_bytes(s.dir)!
+	}
+	if need_rotate {
+		for s.segments.len >= kv_spill_default_max_segments {
+			if !s.evict_oldest_sealed_segment_locked() {
+				break
+			}
+		}
+	}
 	mut written := u64(0)
 	for written < aligned_total {
 		rem := aligned_total - written
 		chunk := if rem > s.crc_window_bytes { s.crc_window_bytes } else { rem }
-		nw := pwrite_all(s.fd, unsafe { voidptr(u64(abuf) + written) }, int(chunk), file_off + written)
+		nw := pwrite_all(target_fd, unsafe { voidptr(u64(abuf) + written) }, int(chunk), file_off + written)
 		if nw != int(chunk) {
+			if !need_rotate && sys.ftruncate(target_fd, i64(file_off)) != 0 {
+				eprintln('[odirect_kv_spill] WARN: ftruncate rollback failed at ${file_off} (errno=${sys.last_errno()})')
+			}
 			return error('spill_prefix_layers: short pwrite at offset ${file_off + written} (${nw}/${chunk})')
 		}
 		written += u64(nw)
 	}
-	if !s.using_o_direct {
-		advise_dontneed(s.fd, i64(file_off), i64(aligned_total), 'unlinked_kv_spill')
+	if !target_using_direct {
+		advise_dontneed(target_fd, i64(file_off), i64(aligned_total), 'unlinked_kv_spill')
+	}
+	if need_rotate {
+		s.segments[target_seg_id] = rotated_seg
+		rotated_committed = true
+		s.next_seg_id++
+		s.active_seg_id = target_seg_id
+		s.fd = target_fd
+		if force_rotate {
+			s.close_segment_fd_locked(prev_active_seg_id)
+		}
+	}
+	if prefix_id in s.records {
+		s.release_record_ref_locked(prefix_id, false)
+	}
+	s.evicted_prefixes.delete(prefix_id)
+	for s.records.len >= kv_spill_default_max_records {
+		if !s.evict_oldest_record_locked() {
+			break
+		}
 	}
 	s.next_offset = file_off + aligned_total
+	if mut seg := s.segments[target_seg_id] {
+		seg.next_offset = s.next_offset
+		seg.live_records++
+		seg.live_bytes += aligned_total
+		s.segments[target_seg_id] = seg
+	}
 	handle := KvSpillPrefixHandle{
 		prefix_id:      prefix_id
 		file_offset:    file_off
@@ -304,31 +614,22 @@ pub fn (mut s UnlinkedKvSpillStore) spill_prefix_layers(prefix_id u64, layers []
 		coalesced_runs: runs.len
 		poisoned:       false
 	}
-	if prefix_id !in s.records && s.records.len >= 65536 {
-		mut evict_id := u64(0)
-		mut evict_off := u64(0xffffffffffffffff)
-		mut found := false
-		for pid, rec in s.records {
-			if rec.poisoned || !found || rec.file_offset < evict_off {
-				evict_id = pid
-				evict_off = rec.file_offset
-				found = true
-				if rec.poisoned {
-					break
-				}
-			}
-		}
-		if found {
-			s.records.delete(evict_id)
-		}
-	}
 	s.records[prefix_id] = handle
+	s.record_seg_ids[prefix_id] = target_seg_id
 	return handle
 }
 
-fn (mut s UnlinkedKvSpillStore) poison_prefix(prefix_id u64) {
+fn (mut s UnlinkedKvSpillStore) poison_prefix_if_match(prefix_id u64, seg_id u64, file_off u64, rec_crc u32) {
+	s.mu.@lock()
+	defer {
+		s.mu.unlock()
+	}
+	cur_seg := s.record_seg_ids[prefix_id] or { return }
+	if cur_seg != seg_id {
+		return
+	}
 	if mut rec := s.records[prefix_id] {
-		if !rec.poisoned {
+		if rec.file_offset == file_off && rec.record_crc32 == rec_crc && !rec.poisoned {
 			rec.poisoned = true
 			s.records[prefix_id] = rec
 			s.poisoned_count++
@@ -337,16 +638,48 @@ fn (mut s UnlinkedKvSpillStore) poison_prefix(prefix_id u64) {
 }
 
 // Restores all layers of a spilled prefix atomically (all-or-nothing).
-// If whole-record CRC or any per-window/layer CRC fails, poisons the prefix handle and returns an error.
+// Pins the backing segment generation/refcount across unlocked pread so concurrent eviction or
+// close defers closing the fd until all in-flight readers complete.
 pub fn (mut s UnlinkedKvSpillStore) restore_prefix_layers(prefix_id u64) ![][]u8 {
+	s.mu.@lock()
 	if s.closed || s.fd < 0 {
+		s.mu.unlock()
 		return error('restore_prefix_layers: spill store is closed')
 	}
 	rec := s.records[prefix_id] or {
+		was_evicted := prefix_id in s.evicted_prefixes
+		s.mu.unlock()
+		if was_evicted {
+			return error('restore_prefix_layers: prefix 0x${prefix_id:016x} was evicted')
+		}
 		return error('restore_prefix_layers: unknown prefix_id 0x${prefix_id:016x}')
 	}
 	if rec.poisoned {
+		s.mu.unlock()
 		return error('restore_prefix_layers: prefix 0x${prefix_id:016x} handle is poisoned')
+	}
+	seg_id := s.record_seg_ids[prefix_id] or {
+		s.mu.unlock()
+		return error('restore_prefix_layers: prefix 0x${prefix_id:016x} was evicted (missing segment)')
+	}
+	mut seg := s.segments[seg_id] or {
+		s.mu.unlock()
+		return error('restore_prefix_layers: prefix 0x${prefix_id:016x} was evicted (segment ${seg_id} closed)')
+	}
+	if seg.pending_close || seg.fd < 0 {
+		s.mu.unlock()
+		return error('restore_prefix_layers: prefix 0x${prefix_id:016x} was evicted (segment ${seg_id} closing)')
+	}
+	seg_fd := seg.fd
+	seg_gen := seg.generation
+	crc_win := s.crc_window_bytes
+	seg.in_flight++
+	s.segments[seg_id] = seg
+	s.mu.unlock()
+	defer {
+		s.mu.@lock()
+		s.release_segment_read_locked(seg_id, seg_gen)
+		s.mu.unlock()
 	}
 	pm_rc, abuf := sys.posix_memalign(kv_spill_page_align_bytes, rec.aligned_bytes)
 	if pm_rc != 0 || abuf == unsafe { nil } {
@@ -358,17 +691,17 @@ pub fn (mut s UnlinkedKvSpillStore) restore_prefix_layers(prefix_id u64) ![][]u8
 	mut total_read := u64(0)
 	for total_read < rec.aligned_bytes {
 		rem := rec.aligned_bytes - total_read
-		chunk := if rem > s.crc_window_bytes { s.crc_window_bytes } else { rem }
-		nr := pread_all(s.fd, unsafe { voidptr(u64(abuf) + total_read) }, int(chunk), rec.file_offset + total_read)
+		chunk := if rem > crc_win { crc_win } else { rem }
+		nr := pread_all(seg_fd, unsafe { voidptr(u64(abuf) + total_read) }, int(chunk), rec.file_offset + total_read)
 		if nr != int(chunk) {
-			s.poison_prefix(prefix_id)
+			s.poison_prefix_if_match(prefix_id, seg_id, rec.file_offset, rec.record_crc32)
 			return error('restore_prefix_layers: short pread on prefix 0x${prefix_id:016x} (${nr}/${chunk})')
 		}
 		total_read += u64(nr)
 	}
 	got_rec_crc := crc32c_ptr(unsafe { &u8(abuf) }, int(rec.raw_bytes))
 	if got_rec_crc != rec.record_crc32 {
-		s.poison_prefix(prefix_id)
+		s.poison_prefix_if_match(prefix_id, seg_id, rec.file_offset, rec.record_crc32)
 		return error('restore_prefix_layers: whole-record CRC mismatch on prefix 0x${prefix_id:016x}')
 	}
 	// Stage every layer and verify both per-window and whole-layer CRCs before returning anything.
@@ -378,19 +711,19 @@ pub fn (mut s UnlinkedKvSpillStore) restore_prefix_layers(prefix_id u64) ![][]u8
 		unsafe {
 			sys.c_memcpy(layer.data, voidptr(u64(abuf) + span.rel_offset), span.byte_len)
 		}
-		got_wins := compute_windowed_crcs(layer, s.crc_window_bytes)
+		got_wins := compute_windowed_crcs(layer, crc_win)
 		if got_wins.len != span.window_crcs.len {
-			s.poison_prefix(prefix_id)
+			s.poison_prefix_if_match(prefix_id, seg_id, rec.file_offset, rec.record_crc32)
 			return error('restore_prefix_layers: layer ${i} window count mismatch on prefix 0x${prefix_id:016x}')
 		}
 		for w := 0; w < got_wins.len; w++ {
 			if got_wins[w] != span.window_crcs[w] {
-				s.poison_prefix(prefix_id)
+				s.poison_prefix_if_match(prefix_id, seg_id, rec.file_offset, rec.record_crc32)
 				return error('restore_prefix_layers: layer ${i} window ${w} CRC mismatch on prefix 0x${prefix_id:016x}')
 			}
 		}
 		if crc32c(layer) != span.whole_crc32 {
-			s.poison_prefix(prefix_id)
+			s.poison_prefix_if_match(prefix_id, seg_id, rec.file_offset, rec.record_crc32)
 			return error('restore_prefix_layers: layer ${i} whole CRC mismatch on prefix 0x${prefix_id:016x}')
 		}
 		staged << layer

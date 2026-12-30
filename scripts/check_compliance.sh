@@ -23,8 +23,11 @@ STRICT=1
 STATIC_ONLY=0
 SELF_TEST=0
 COMPLIANCE_TMP_PATHS=()
+CC_CAP_ACTIVE=0
+CC_CAP_FILE=""
 
 cleanup_compliance_tmp() {
+    compliance_restore_cap_if_active
     local p
     for p in "${COMPLIANCE_TMP_PATHS[@]:-}"; do
         if [[ -n "${p}" && -e "${p}" ]]; then
@@ -426,6 +429,25 @@ run_scorecard() {
     fi
     target_repo="$(cd "${target_repo}" && pwd)"
     pb_init "check_compliance" 30
+    local cc_top_hash="" cc_cap_file="" cc_err_file=""
+    if [[ "${SELF_TEST:-0}" -eq 0 && "${repo_override}" -eq 0 && "${strict_mode}" -eq 1 && "${STATIC_ONLY:-0}" -eq 0 ]] \
+        && declare -F compliance_top_cache_compute_hash >/dev/null 2>&1 \
+        && declare -F gate_cache_try_hit >/dev/null 2>&1; then
+        cc_top_hash="$(compliance_top_cache_compute_hash "${target_repo}")" || cc_top_hash=""
+        if compliance_top_cache_try_replay "${target_repo}" "${cc_top_hash}"; then
+            return 0
+        fi
+    fi
+    if [[ -n "${cc_top_hash}" ]]; then
+        cc_cap_file="$(mktemp "${TMPDIR:-/tmp}/es_cc_top.XXXXXX")"
+        cc_err_file="${cc_cap_file}.err"
+        : > "${cc_err_file}"
+        COMPLIANCE_TMP_PATHS+=("${cc_cap_file}" "${cc_err_file}")
+        CC_CAP_FILE="${cc_cap_file}"
+        CC_CAP_ACTIVE=1
+        exec 3>&1
+        exec > "${cc_cap_file}"
+    fi
     echo "=== check_compliance.sh ==="
     echo "Repo: ${target_repo}"
     if [[ "${strict_mode}" -eq 1 ]]; then
@@ -440,10 +462,17 @@ run_scorecard() {
     COMPLIANCE_TMP_PATHS+=("${work_dir}")
     # Run gpu_contracts_gate, sibling gates, V line coverage, and scorecard scan
     # throttled to <= max_total_jobs (hard < 50% prod CPU ceiling).
-    local max_total_jobs active_sc_jobs=0
+    local max_total_jobs base_sc_jobs active_sc_jobs=0
     max_total_jobs="$(esv_max_cpu_jobs)"
+    base_sc_jobs="${max_total_jobs}"
     local -a _wait_pids=()
     local -A _sc_pid_w=()
+    _refresh_sc_budget() {
+        local _av=""
+        if _av="$(compliance_refresh_sc_budget "${base_sc_jobs}" "${active_sc_jobs}")"; then
+            max_total_jobs="${_av}"
+        fi
+    }
     _reap_sc() {
         local _rp="" _rw=1
         local -a _keep=()
@@ -461,10 +490,14 @@ run_scorecard() {
     }
     _throttle_sc() {
         local _need="${1:-1}"
+        _reap_sc
+        _refresh_sc_budget
         if (( _need > max_total_jobs )); then _need="${max_total_jobs}"; fi
         while (( active_sc_jobs + _need > max_total_jobs && ${#_wait_pids[@]} > 0 )); do
             wait -n "${_wait_pids[@]}" 2>/dev/null || :
             _reap_sc
+            _refresh_sc_budget
+            if (( _need > max_total_jobs )); then _need="${max_total_jobs}"; fi
         done
     }
     echo "coverage_gate: execution-backed verification runs via scripts/check_full_coverage_gate.sh in Makefile build:"
@@ -472,12 +505,15 @@ run_scorecard() {
     local vcov_pid=""
     if [[ -f "${vcov_script}" && -d "${target_repo}/kernels/cpu" ]]; then
         local _vcov_jobs=1
-        _throttle_sc 1
+        if [[ -z "${ESV_FV_WORK_TMP:-}" ]] && (( max_total_jobs >= 4 )); then
+            _vcov_jobs=2
+        fi
+        _throttle_sc "${_vcov_jobs}"
         (
             local _vrc=0 _vt0
             _vt0="$(_pb_now_ms)"
             set +e
-            ESV_COV_JOBS="${_vcov_jobs}" ESV_MAX_TOTAL_JOBS="${_vcov_jobs}" esv_run_lowprio bash "${vcov_script}" --target none --v-target derived --min-v-pct 1.0 > "${work_dir}/vcov.out" 2>&1
+            esv_run_lowprio env -u ESV_FV_WORK_TMP -u ESV_FV_LANE_PID -u ESV_FV_MAX_TOTAL ESV_COV_JOBS="${_vcov_jobs}" ESV_MAX_TOTAL_JOBS="${_vcov_jobs}" bash "${vcov_script}" --target none --v-target derived --min-v-pct 1.0 > "${work_dir}/vcov.out" 2>&1
             _vrc=$?
             set -e
             printf '%d\n' "$(( $(_pb_now_ms) - _vt0 ))" > "${work_dir}/vcov.ms"
@@ -485,8 +521,8 @@ run_scorecard() {
         ) &
         vcov_pid=$!
         _wait_pids+=("${vcov_pid}")
-        _sc_pid_w["${vcov_pid}"]=1
-        active_sc_jobs=$((active_sc_jobs + 1))
+        _sc_pid_w["${vcov_pid}"]="${_vcov_jobs}"
+        active_sc_jobs=$((active_sc_jobs + _vcov_jobs))
     fi
     local gate_script="${target_repo}/scripts/check_gpu_contracts.sh"
     _throttle_sc 1
@@ -572,7 +608,7 @@ run_scorecard() {
         _sc_pid_w["${pid_impure}"]=1
         active_sc_jobs=$((active_sc_jobs + 1))
     fi
-    # Run the 17 non-receipt-consuming gates first; run the 3 receipt-consuming gates last
+    # Run the 18 non-receipt-consuming gates first; run the 4 receipt-consuming gates last
     # so concurrent cpu_src has maximal time to publish rbg_pkg_* + rbg_knob_shared_*.
     local sib_specs=(
         "sib13:mutation_gate:scripts/gates/release_integrity/mutation_gate.sh"
@@ -591,6 +627,8 @@ run_scorecard() {
         "sib19:make_autodep_gate:scripts/gates/cuda/make_autodep_gate.sh"
         "sib20:kernel_include_boundary_gate:scripts/gates/cuda/kernel_include_boundary_gate.sh"
         "sib21:test_manifest_partition_gate:scripts/gates/release_integrity/test_manifest_partition_gate.sh"
+        "sib22:orchestrator_readonly_gate:scripts/gates/release_integrity/orchestrator_readonly_gate.sh"
+        "sib23:single_compile_budget_gate:scripts/gates/release_integrity/single_compile_budget_gate.sh"
         "sib15:runtime_behavioral_gate:scripts/gates/parity_runtime/runtime_behavioral_gate.sh"
         "sib2:symbol_coverage_gate:scripts/check_symbol_coverage.sh"
         "sib1:zero_unwired_gate:scripts/check_zero_unwired.sh"
@@ -635,7 +673,7 @@ run_scorecard() {
         _sc_pid_w["${_spid}"]="${_sib_w}"
         active_sc_jobs=$((active_sc_jobs + _sib_w))
     done
-    # Wait for ALL 24 sibling compliance gates (incl. vcov, zw, sib1..sib21, gate, scan)
+    # Wait for ALL 27 sibling compliance gates (incl. vcov, zw, sib1..sib23, gate, scan)
     # before computing _cc_live_ms and launching process_efficiency_gate so slow siblings
     # can never be laundered under an early elapsed timestamp.
     set +e
@@ -723,19 +761,19 @@ run_scorecard() {
     local j
     for j in gate "${sib_keys[@]}" scan; do
         [[ -s "${work_dir}/${j}.out" ]] && cat "${work_dir}/${j}.out"
-        [[ -s "${work_dir}/${j}.err" ]] && cat "${work_dir}/${j}.err" >&2
+        compliance_emit_err_file "${work_dir}/${j}.err" "${cc_err_file}"
     done
     local zw_rc=0 impure_rc=0
     if [[ -n "${pid_zw}" ]]; then
         [[ -s "${work_dir}/zw.out" ]] && cat "${work_dir}/zw.out"
-        [[ -s "${work_dir}/zw.err" ]] && cat "${work_dir}/zw.err" >&2
+        compliance_emit_err_file "${work_dir}/zw.err" "${cc_err_file}"
         zw_rc="$(cat "${work_dir}/zw.rc" 2>/dev/null || echo 1)"
         _ms="$(cat "${work_dir}/zw.ms" 2>/dev/null || echo 0)"
         pb_record_stage_ms "zero_compiler_warnings_gate" "${_ms}" "$([[ "${zw_rc}" -eq 0 ]] && echo ok || echo fail)"
     fi
     if [[ -n "${pid_impure}" ]]; then
         [[ -s "${work_dir}/impure.out" ]] && cat "${work_dir}/impure.out"
-        [[ -s "${work_dir}/impure.err" ]] && cat "${work_dir}/impure.err" >&2
+        compliance_emit_err_file "${work_dir}/impure.err" "${cc_err_file}"
         impure_rc="$(cat "${work_dir}/impure.rc" 2>/dev/null || echo 1)"
         _ms="$(cat "${work_dir}/impure.ms" 2>/dev/null || echo 0)"
         pb_record_stage_ms "impure_ffi_gate" "${_ms}" "$([[ "${impure_rc}" -eq 0 ]] && echo ok || echo fail)"
@@ -775,6 +813,7 @@ run_scorecard() {
         [[ -s "${work_dir}/vcov.out" ]] && tail -n 20 "${work_dir}/vcov.out" >&2
     fi
     rm -rf "${work_dir}"
+    compliance_restore_cap_if_active
     [[ -n "${first_fail}" ]] && pb_set_defect_origin "${first_fail}"
     if [[ "${strict_mode}" -eq 0 && "${scan_rc}" -ne 0 ]]; then
         pb_finish "RED"
@@ -790,6 +829,9 @@ run_scorecard() {
         pb_finish "WARN"
         echo "VERDICT: WARN (warn-only; gate_rc=${gate_rc}, sibling_rc=${sibling_rc}, strict_rc=${scan_rc}, v_line_coverage_rc=${vcov_rc}, zero_warn_rc=${zw_rc}, impure_ffi_rc=${impure_rc})"
         return 0
+    fi
+    if [[ -n "${cc_top_hash}" && -n "${cc_cap_file}" && -s "${cc_cap_file}" ]]; then
+        compliance_top_cache_store "${target_repo}" "${cc_top_hash}" "${cc_cap_file}" "${cc_err_file}"
     fi
     pb_finish "GREEN"
     if [[ "${strict_mode}" -eq 1 ]]; then
@@ -1190,68 +1232,34 @@ EOF
         fi
     fi
 
-    # Rule 28 gate self-tests (live-model matrix gate + plateau scorecard validator)
-    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/parity_runtime/verify_live_models_gate.sh" --self-test >/dev/null 2>&1; then
-        echo "SELF-TEST FAIL: verify_live_models_gate.sh --self-test failed" >&2
-        set +e; bash "${DEFAULT_REPO_ROOT}/scripts/gates/parity_runtime/verify_live_models_gate.sh" --self-test; set -e
-        return 1
-    fi
-    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/parity_runtime/check_plateau_scorecard.sh" --self-test >/dev/null 2>&1; then
-        echo "SELF-TEST FAIL: check_plateau_scorecard.sh --self-test failed" >&2
-        set +e; bash "${DEFAULT_REPO_ROOT}/scripts/gates/parity_runtime/check_plateau_scorecard.sh" --self-test; set -e
-        return 1
-    fi
-    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/cuda/check_lifetime_and_handles.sh" --self-test >/dev/null 2>&1; then
-        echo "SELF-TEST FAIL: check_lifetime_and_handles.sh --self-test failed" >&2
-        set +e; bash "${DEFAULT_REPO_ROOT}/scripts/gates/cuda/check_lifetime_and_handles.sh" --self-test; set -e
-        return 1
-    fi
-
-    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/safety/security_and_tool_gates.sh" --self-test >/dev/null 2>&1; then
-        echo "SELF-TEST FAIL: security_and_tool_gates.sh --self-test failed" >&2
-        return 1
-    fi
-    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/safety/agentic_safety_gates.sh" --self-test >/dev/null 2>&1; then
-        echo "SELF-TEST FAIL: agentic_safety_gates.sh --self-test failed" >&2
-        return 1
-    fi
-    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/release_integrity/escape_rca_gates.sh" --self-test >/dev/null 2>&1; then
-        echo "SELF-TEST FAIL: escape_rca_gates.sh --self-test failed" >&2; return 1
-    fi
-    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/release_integrity/review_receipt_gate.sh" --self-test >/dev/null 2>&1; then
-        echo "SELF-TEST FAIL: review_receipt_gate.sh --self-test failed" >&2; return 1
-    fi
-    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/parity_runtime/test_integrity_gate.sh" --self-test >/dev/null 2>&1; then
-        echo "SELF-TEST FAIL: test_integrity_gate.sh --self-test failed" >&2; return 1
-    fi
-    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/safety/anti_facade_gate.sh" --self-test >/dev/null 2>&1; then
-        echo "SELF-TEST FAIL: anti_facade_gate.sh --self-test failed" >&2
-        return 1
-    fi
-    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/release_integrity/mutation_gate.sh" --self-test >/dev/null 2>&1; then
-        echo "SELF-TEST FAIL: mutation_gate.sh --self-test failed" >&2
-        return 1
-    fi
-    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/parity_runtime/fitq_exlr8_format_gate.sh" --self-test >/dev/null 2>&1; then
-        echo "SELF-TEST FAIL: fitq_exlr8_format_gate.sh --self-test failed" >&2
-        set +e; bash "${DEFAULT_REPO_ROOT}/scripts/gates/parity_runtime/fitq_exlr8_format_gate.sh" --self-test; set -e
-        return 1
-    fi
-    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/parity_runtime/runtime_behavioral_gate.sh" --self-test >/dev/null 2>&1; then
-        echo "SELF-TEST FAIL: runtime_behavioral_gate.sh --self-test failed" >&2
-        set +e; bash "${DEFAULT_REPO_ROOT}/scripts/gates/parity_runtime/runtime_behavioral_gate.sh" --self-test; set -e
-        return 1
-    fi
-    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/release_integrity/solution_graph_gate.sh" --self-test >/dev/null 2>&1; then
-        echo "SELF-TEST FAIL: solution_graph_gate.sh --self-test failed" >&2
-        set +e; bash "${DEFAULT_REPO_ROOT}/scripts/gates/release_integrity/solution_graph_gate.sh" --self-test; set -e
-        return 1
-    fi
-    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/parity_runtime/admin_ui_runtime_gate.sh" --self-test >/dev/null 2>&1; then
-        echo "SELF-TEST FAIL: admin_ui_runtime_gate.sh --self-test failed" >&2
-        set +e; bash "${DEFAULT_REPO_ROOT}/scripts/gates/parity_runtime/admin_ui_runtime_gate.sh" --self-test; set -e
-        return 1
-    fi
+    # Sibling gate self-tests (Rule 28/22/49/20b + parity/safety/integrity)
+    local _st_rel=""
+    for _st_rel in \
+        parity_runtime/verify_live_models_gate.sh \
+        parity_runtime/check_plateau_scorecard.sh \
+        cuda/check_lifetime_and_handles.sh \
+        safety/security_and_tool_gates.sh \
+        safety/agentic_safety_gates.sh \
+        release_integrity/escape_rca_gates.sh \
+        release_integrity/review_receipt_gate.sh \
+        parity_runtime/test_integrity_gate.sh \
+        safety/anti_facade_gate.sh \
+        release_integrity/mutation_gate.sh \
+        parity_runtime/fitq_exlr8_format_gate.sh \
+        parity_runtime/runtime_behavioral_gate.sh \
+        release_integrity/solution_graph_gate.sh \
+        parity_runtime/admin_ui_runtime_gate.sh \
+        cuda/make_autodep_gate.sh \
+        release_integrity/orchestrator_readonly_gate.sh \
+        release_integrity/single_compile_budget_gate.sh; do
+        if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/${_st_rel}" --self-test >/dev/null 2>&1; then
+            echo "SELF-TEST FAIL: ${_st_rel##*/} --self-test failed" >&2
+            set +e
+            bash "${DEFAULT_REPO_ROOT}/scripts/gates/${_st_rel}" --self-test
+            set -e
+            return 1
+        fi
+    done
     # C4 sabotage: comment-only 5-pillar markers must fail RED
     local sab_c4="${tmp_dir}/sab_c4"; cp -r "${clean}" "${sab_c4}"
     printf '// NaN poison + OOB canary + sabotage\n// bytes = 2 * n;\nint main(){return es_nc_clean_op_f16(1)+es_vision_clean_op_f16(1)+es_ops_clean_op_f16(1)==3?0:1;}\n' > "${sab_c4}/tests/cuda/ops/test_clean_ops.cu"
@@ -1300,6 +1308,9 @@ EOF
     echo "  [PASS] Rule 28/22 gates (verify_live_models_gate.sh, check_plateau_scorecard.sh, check_lifetime_and_handles.sh --self-test): GREEN"
     echo "  [PASS] FITQ/EXLR8 format gate (fitq_exlr8_format_gate.sh clean + 6 sabotage fixtures --self-test): GREEN"
     echo "  [PASS] Runtime behavioral receipt gate (runtime_behavioral_gate.sh --self-test): GREEN"
+    echo "  [PASS] Makefile autodep gate (make_autodep_gate.sh --self-test): GREEN"
+    echo "  [PASS] Orchestrator read-only gate (orchestrator_readonly_gate.sh --self-test): GREEN"
+    echo "  [PASS] Single-compile budget gate (single_compile_budget_gate.sh --self-test): GREEN"
     echo "  [PASS] Scope control (src/tokenizer/bpe.v at 1777 LOC): 0 in nemochonk_tekken_monoliths_gt_1500, 1 in monoliths_gt_1500_loc (default RED, --warn-only exit 0)"
     echo "VERDICT: SELF-TEST GREEN"
     return 0

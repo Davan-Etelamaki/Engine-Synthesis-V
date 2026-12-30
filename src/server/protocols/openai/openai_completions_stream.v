@@ -24,6 +24,9 @@ fn parse_completions_prompts(req_map map[string]json2.Any) ![]string {
 			if p_any.len == 0 {
 				return error('prompt array must be non-empty')
 			}
+			if p_any.len > 16 {
+				return error('prompt array must contain at most 16 items')
+			}
 			mut out := []string{cap: p_any.len}
 			for item in p_any {
 				match item {
@@ -131,6 +134,12 @@ pub fn handle_completions(mut ctx OpenAiProtocolState, req http.Request) http.Re
 	n_choices := if fwd_extras.n_branches > 1 { fwd_extras.n_branches } else { 1 }
 	if n_choices > 16 {
 		return wire.err_resp(.bad_request, 'n must be in 1..16', 'invalid_n')
+	}
+	if prompts.len * n_choices > 16 {
+		return wire.err_resp(.bad_request, 'prompt count * n must be <= 16', 'invalid_n')
+	}
+	if fwd_extras.best_of > 16 {
+		return wire.err_resp(.bad_request, 'best_of must be in 1..16', 'invalid_best_of')
 	}
 	if fwd_extras.best_of > 1 && stream {
 		return wire.err_resp(.bad_request, 'best_of > 1 is not supported with stream=true', 'invalid_request_error')
@@ -801,6 +810,7 @@ pub fn stream_chat_completions_map(mut ctx OpenAiProtocolState, raw_map map[stri
 			emit.tool_idx++
 			evt := '${choice_pfx}{"tool_calls":[{"index":${idx},"function":{"arguments":${wire.jstr(close_frag)}}}]},"finish_reason":null}]}\n\n'
 			if !infra.write_sse_chunk_logged(mut conn, evt, '/v1/chat/completions') {
+				emit.write_ok = false
 				return
 			}
 		} else if capture_stream_content && emit.tool_idx == 0 && stream_content.len() > 0 {
@@ -820,6 +830,7 @@ pub fn stream_chat_completions_map(mut ctx OpenAiProtocolState, raw_map map[stri
 				emit.tool_idx++
 				evt := '${choice_pfx}{"tool_calls":[${tc_json}]},"finish_reason":null}]}\n\n'
 				if !infra.write_sse_chunk_logged(mut conn, evt, '/v1/chat/completions') {
+					emit.write_ok = false
 					return
 				}
 			}
@@ -833,23 +844,27 @@ pub fn stream_chat_completions_map(mut ctx OpenAiProtocolState, raw_map map[stri
 		}
 		fin_evt := '${choice_pfx}{},"finish_reason":${wire.jstr(eff_finish)}}]}\n\n'
 		if !infra.write_sse_chunk_logged(mut conn, fin_evt, '/v1/chat/completions') {
+			emit.write_ok = false
 			return
 		}
 		if ci == n_choices - 1 && include_usage {
 			total_toks := total_prompt_toks + total_comp_toks
 			usage_evt := '${chunk_pfx}],"usage":{"prompt_tokens":${total_prompt_toks},"prompt_tokens_details":{"cached_tokens":${total_cached_prefix}},"completion_tokens":${total_comp_toks},"total_tokens":${total_toks},"accepted_prediction_tokens":${total_acc_pred},"rejected_prediction_tokens":${total_rej_pred},"loop_passes":${loop_dec.passes}},"timings":${lp_cap.timings_json()}}\n\n'
 			if !infra.write_sse_chunk_logged(mut conn, usage_evt, '/v1/chat/completions') {
+				emit.write_ok = false
 				return
 			}
 		}
 	}
 	if !emit.headers_sent {
 		if !infra.write_sse_headers_logged(mut conn, '/v1/chat/completions') {
+			emit.write_ok = false
 			return
 		}
 		emit.headers_sent = true
 	}
 	if !infra.write_sse_chunk_logged(mut conn, 'data: [DONE]\n\n', '/v1/chat/completions') {
+		emit.write_ok = false
 		return
 	}
 	infra.finalize_sse_stream(mut conn, mut emit)
@@ -1055,8 +1070,8 @@ pub fn stream_completions_map(mut ctx OpenAiProtocolState, raw_map map[string]js
 		return
 	}
 	n_choices := if fwd_extras.n_branches > 1 { fwd_extras.n_branches } else { 1 }
-	if n_choices > 16 {
-		infra.write_http_response(ctx.req_id_state, mut conn, wire.err_resp(.bad_request, 'n must be in 1..16', 'invalid_n'), false) or {
+	if n_choices > 16 || prompts.len * n_choices > 16 {
+		infra.write_http_response(ctx.req_id_state, mut conn, wire.err_resp(.bad_request, 'prompt count * n must be in 1..16', 'invalid_n'), false) or {
 			eprintln('[server] stream_completions invalid_n write failed: ${err}')
 		}
 		return
@@ -1301,11 +1316,13 @@ pub fn stream_completions_map(mut ctx OpenAiProtocolState, raw_map map[string]js
 	}
 	if !emit.headers_sent {
 		if !infra.write_sse_headers_logged(mut conn, '/v1/completions') {
+			emit.write_ok = false
 			return
 		}
 		emit.headers_sent = true
 	}
 	if !infra.write_sse_chunk_logged(mut conn, 'data: [DONE]\n\n', '/v1/completions') {
+		emit.write_ok = false
 		return
 	}
 	infra.finalize_sse_stream(mut conn, mut emit)

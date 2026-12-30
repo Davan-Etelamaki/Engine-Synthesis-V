@@ -221,6 +221,19 @@ pub fn (mut m Qwen4Arenas) close() {
 		m.kv_bufs.d_uniprefill_scores = unsafe { nil }
 		m.kv_bufs.uniprefill_scores_cap = 0
 	}
+	if m.kv_bufs.mrope_pos_t != unsafe { nil } {
+		cuda.free_device(voidptr(m.kv_bufs.mrope_pos_t))
+		m.kv_bufs.mrope_pos_t = unsafe { nil }
+	}
+	if m.kv_bufs.mrope_pos_h != unsafe { nil } {
+		cuda.free_device(voidptr(m.kv_bufs.mrope_pos_h))
+		m.kv_bufs.mrope_pos_h = unsafe { nil }
+	}
+	if m.kv_bufs.mrope_pos_w != unsafe { nil } {
+		cuda.free_device(voidptr(m.kv_bufs.mrope_pos_w))
+		m.kv_bufs.mrope_pos_w = unsafe { nil }
+	}
+	m.kv_bufs.mrope_cap = 0
 	m.kv_bufs.flat_kv_cap = 0
 	m.kv_bufs.photon_coarse_cap = 0
 	m.kv_bufs.photon_coarse_stride = 0

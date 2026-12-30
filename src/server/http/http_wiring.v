@@ -16,11 +16,13 @@ import server.image_routes
 import server.infra
 import server.prompt_assist
 import server.protocols.anthropic
+import server.protocols.mcp
 import server.protocols.openai
 import server.security
 import server.web_tools
 import server.wire
 import strconv
+import sync.stdatomic
 import time
 import tokenizer
 
@@ -208,12 +210,9 @@ fn bind_heap_component_callbacks(mut sec_st security.AuthSecurityState, mut infr
 		}
 	}
 	admin_st.recent_reqs_fn = fn [mut infra_ref] () []admin.AdminRecentReq {
-		infra_ref.mu.@lock()
-		defer {
-			infra_ref.mu.unlock()
-		}
-		mut out := []admin.AdminRecentReq{cap: infra_ref.recent_reqs.len}
-		for r in infra_ref.recent_reqs {
+		recent := infra_ref.snapshot_recent_requests()
+		mut out := []admin.AdminRecentReq{cap: recent.len}
+		for r in recent {
 			out << admin.AdminRecentReq{
 				timestamp_ms:      r.timestamp_ms
 				prompt_tokens:     r.prompt_tokens
@@ -249,17 +248,48 @@ fn bind_heap_component_callbacks(mut sec_st security.AuthSecurityState, mut infr
 				return snap
 			}
 		}
-		return collect_telemetry_snapshot_from_refs(sched_ref, cs_ref)
+		if sched_ref == unsafe { nil } && cs_ref == unsafe { nil } {
+			eprintln('[http_wiring] warn=telemetry_snapshot_refs_unavailable')
+			return infra.TelemetrySnapshot{
+				expert_heat_mode: 'unavailable'
+			}
+		}
+		infra_ref.tel_snap_mu.@lock()
+		defer {
+			infra_ref.tel_snap_mu.unlock()
+		}
+		return admin.collect_telemetry_snapshot_from_refs(sched_ref, cs_ref)
+	}
+	if sched_ref != unsafe { nil } {
+		mut mdl_vis := opts.model
+		sched_ref.on_expert_heat_mode = fn [admin_ref] () string {
+			if admin_ref.expert_heat != unsafe { nil } && admin_ref.expert_heat.num_layers > 0
+				&& admin_ref.expert_heat.num_experts > 0 {
+				return 'sampled'
+			}
+			return 'unavailable'
+		}
+		sched_ref.on_vision_cache_len = fn [mdl_vis] () int {
+			if mdl_vis == unsafe { nil } || mdl_vis.vision_enc == unsafe { nil } {
+				return 0
+			}
+			mut ve := mdl_vis.vision_enc
+			enc_n := ve.encoder_cache.len()
+			ve.cache.mu.@lock()
+			mm_n := ve.cache.cached_embeds.len
+			ve.cache.mu.unlock()
+			return enc_n + mm_n
+		}
 	}
 
 	// Infra heap-safe bindings.
 	infra_st.cognition_ops = scheduler.build_cognition_protocol_hooks()
 	infra_st.canonicalize_tools_fn = scheduler.canonicalize_tools
 	infra_st.runtime_cognition_fn = fn [mut infra_ref, vocab_trie_ref] (req nhttp.Request) nhttp.Response {
-		return run_runtime_cognition_probe(mut infra_ref, vocab_trie_ref, req)
+		return admin.run_runtime_cognition_probe(mut infra_ref, vocab_trie_ref, req)
 	}
 	infra_st.runtime_parser_splade_fn = fn [mut infra_ref] (req nhttp.Request) nhttp.Response {
-		return run_runtime_parser_splade_probe(mut infra_ref, req)
+		return admin.run_runtime_parser_splade_probe(mut infra_ref, req)
 	}
 	infra_st.live_cidr_rules_fn = fn [mut sec_ref] () []security.CidrRule {
 		return sec_ref.cidr_rules.clone()
@@ -286,7 +316,7 @@ fn bind_heap_component_callbacks(mut sec_st security.AuthSecurityState, mut infr
 		sm := sched_ref.metrics()
 		return infra.InfraSchedSnapshot{
 			attached:            true
-			metrics:             sched_metrics_to_infra(sm)
+			metrics:             admin.sched_metrics_to_infra(sm)
 			eager_fallback:      sched_ref.recovery.is_eager_fallback()
 			radix_prefix_tokens: sched_ref.radix_prefix_tokens_atomic()
 		}
@@ -435,12 +465,12 @@ fn bind_heap_component_callbacks(mut sec_st security.AuthSecurityState, mut infr
 	oai_st.fwd_unlock_fn = fn [mut fs_ref] () {
 		fs_ref.mu.unlock()
 	}
-	oai_st.get_telemetry_snapshot_fn = fn [mut infra_ref, sched_ref, cs_ref] () openai.OpenAiTelemetrySnapshot {
-		snap := if infra_ref.tel_bus != unsafe { nil } {
-			infra_ref.tel_bus.read() or { collect_telemetry_snapshot_from_refs(sched_ref, cs_ref) }
-		} else {
-			collect_telemetry_snapshot_from_refs(sched_ref, cs_ref)
+	oai_st.get_telemetry_snapshot_fn = fn [admin_ref] () openai.OpenAiTelemetrySnapshot {
+		if admin_ref.get_telemetry_snapshot_fn == unsafe { nil } {
+			eprintln('[http_wiring] warn=openai_telemetry_snapshot_fn_unwired')
+			return openai.OpenAiTelemetrySnapshot{}
 		}
+		snap := admin_ref.get_telemetry_snapshot_fn()
 		return telemetry_snap_to_openai(&snap)
 	}
 	oai_st.encode_prompt_tokens_fn = fn [mut infra_ref] (prompt string) []u32 {
@@ -523,16 +553,23 @@ fn bind_heap_component_callbacks(mut sec_st security.AuthSecurityState, mut infr
 // address (or pre-bound before serving), this is a single pointer compare.
 pub fn (mut h Handler) ensure_callbacks_bound() {
 	cur := voidptr(&h)
-	if h.callbacks_bound_ptr != cur {
+	if unsafe { voidptr(stdatomic.load_u64(&u64(&h.callbacks_bound_ptr))) } != cur {
 		h.bind_handler_callbacks()
-		h.callbacks_bound_ptr = cur
 	}
 }
 
 // bind_handler_callbacks binds callbacks that invoke Handler methods once the
 // Handler lives on the heap (e.g. immediately inside start_server_with_opts).
 pub fn (mut h Handler) bind_handler_callbacks() {
-	mut h_ref := h
+	cur := voidptr(&h)
+	h.bind_mu.@lock()
+	defer {
+		h.bind_mu.unlock()
+	}
+	if unsafe { voidptr(stdatomic.load_u64(&u64(&h.callbacks_bound_ptr))) } == cur {
+		return
+	}
+	mut h_ref := unsafe { &h }
 	h.security_st.caller_can_access_response_fn = fn [mut h_ref] (req nhttp.Request, owner_hash string) bool {
 		if owner_hash.len == 0 {
 			return false
@@ -570,6 +607,17 @@ pub fn (mut h Handler) bind_handler_callbacks() {
 	}
 	h.infra_st.check_loopback_fn = fn [h_ref] (req nhttp.Request, path string) bool {
 		return h_ref.check_loopback_dns_rebinding(req, path)
+	}
+	h.infra_st.live_cidr_rules_fn = fn [mut h_ref] () []security.CidrRule {
+		return h_ref.live_cidr_rules()
+	}
+	h.admin_st.get_telemetry_snapshot_fn = fn [mut h_ref] () infra.TelemetrySnapshot {
+		return h_ref.get_telemetry_snapshot()
+	}
+	h.infra_st.get_telemetry_snapshot_fn = h.admin_st.get_telemetry_snapshot_fn
+	h.openai_st.get_telemetry_snapshot_fn = fn [mut h_ref] () openai.OpenAiTelemetrySnapshot {
+		snap := h_ref.get_telemetry_snapshot()
+		return telemetry_snap_to_openai(&snap)
 	}
 	h.infra_st.check_scoped_auth_fn = fn [mut h_ref] (req nhttp.Request, path string) (bool, nhttp.Status, string) {
 		return h_ref.check_scoped_auth(req, path)
@@ -810,5 +858,64 @@ pub fn (mut h Handler) bind_handler_callbacks() {
 			}, on_start, on_delta)
 		return pt, ct, acc, rej, fin
 	}
-	h.callbacks_bound_ptr = voidptr(&h)
+	h.mcp_ctx_tmpl = mcp.McpCtx{
+		authorize_scope:   fn [mut h_ref] (r nhttp.Request, scope string) (bool, string) {
+			ok, _, err_msg := h_ref.check_scoped_auth(r, scope)
+			return ok, err_msg
+		}
+		props_status:      fn [mut h_ref] (r nhttp.Request) nhttp.Response {
+			return openai.handle_props_status(mut h_ref.openai_st, r)
+		}
+		telemetry_json_fn: fn [mut h_ref] () (string, bool) {
+			resp := h_ref.admin_st.handle_telemetry(nhttp.Request{
+				method: .get
+				url:    '/v1/telemetry'
+			})
+			return resp.body, resp.status_code >= 400
+		}
+		knobs_get_fn:      fn [mut h_ref] () string {
+			return h_ref.cfg_store.snapshot().knobs_json(true)
+		}
+		knobs_set_fn:      fn [mut h_ref] (updates map[string]string) !u64 {
+			return h_ref.apply_knobs_and_sync(updates)
+		}
+		benchmark_fn:      fn [mut h_ref] () nhttp.Response {
+			return h_ref.handle_route(nhttp.Request{
+				method: .get
+				url:    '/admin/benchmark'
+			}, '/admin/benchmark', map[string]string{})
+		}
+		prewarm_fn:        fn [mut h_ref] (prompt string) (int, bool, string) {
+			toks := h_ref.encode_prompt(prompt)
+			if h_ref.opts.model != unsafe { nil } || h_ref.opts.forward_fn != none
+				|| h_ref.opts.infer_fn != none {
+				params := contracts.normalize_sampler_params(contracts.SamplerParams{
+					temperature: 0.0
+					max_tokens:  1
+				})
+				loop_dec := contracts.LoopDecision{
+					enable_thinking: false
+					passes:          1
+				}
+				_, _, _, _, _, fin, _ := h_ref.run_scheduled_request_opts(prompt, &params, loop_dec,
+					false, '', '', &infra.RequestForwardExtras{
+						request_id: h_ref.next_req_id('mcp')
+					})
+				if fin == 'overloaded' {
+					return toks.len, false, 'Scheduler queue/batch capacity exceeded'
+				}
+				return toks.len, true, ''
+			}
+			return toks.len, false, ''
+		}
+		csr_search_fn:     fn [mut h_ref] (query string, passages []string, top_k int, dim int) (string, bool) {
+			return h_ref.run_mcp_csr_search(query, passages, top_k, dim)
+		}
+		scrubber_factory:  fn (max_s int, min_l int) contracts.SecretScrubberPort {
+			mut sc := security.new_secret_scrubber(max_s, min_l)
+			return &sc
+		}
+	}
+	// Publish bound pointer only after all closures and mcp_ctx_tmpl are populated.
+	stdatomic.store_u64(unsafe { &u64(&h.callbacks_bound_ptr) }, u64(cur))
 }

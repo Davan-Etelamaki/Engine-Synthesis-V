@@ -291,8 +291,17 @@ fn pretokenize_tekken_v15_spans(text string) []ByteSpan {
 	return spans
 }
 
-// pretokenize_tekken_spans dispatches exact pretokenization based on tekken.json config.pattern.
-fn pretokenize_tekken_spans(text string, pattern string) []ByteSpan {
+fn is_supported_tekken_pattern(pattern string) bool {
+	return pattern.len == 0 || pattern == r'[^\r\n]+' || pattern == '[^\r\n]+'
+		|| pattern == tekken_v15_pattern
+}
+
+// pretokenize_tekken_spans_checked dispatches exact pretokenization based on tekken.json config.pattern
+// and returns an error instead of panicking on unsupported patterns.
+fn pretokenize_tekken_spans_checked(text string, pattern string) ![]ByteSpan {
+	if !is_supported_tekken_pattern(pattern) {
+		return error('tekken_pretokenize: unsupported pretokenize pattern: ${pattern}')
+	}
 	if text.len == 0 {
 		return []ByteSpan{}
 	}
@@ -305,8 +314,10 @@ fn pretokenize_tekken_spans(text string, pattern string) []ByteSpan {
 	if pattern == r'[^\r\n]+' || pattern == '[^\r\n]+' {
 		return pretokenize_non_crlf_spans(text)
 	}
-	if pattern != tekken_v15_pattern {
-		panic('tekken_pretokenize: unsupported pretokenize pattern: ${pattern}')
-	}
 	return pretokenize_tekken_v15_spans(text)
+}
+
+// pretokenize_tekken_spans dispatches exact pretokenization based on tekken.json config.pattern.
+fn pretokenize_tekken_spans(text string, pattern string) ![]ByteSpan {
+	return pretokenize_tekken_spans_checked(text, pattern)
 }

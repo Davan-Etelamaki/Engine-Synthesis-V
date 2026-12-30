@@ -83,6 +83,15 @@ fn (mut pt PageTable) ram_delete_page(phash u64) {
 		pt.ram_pages.delete(phash)
 	}
 	pt.ram_lru_remove(phash)
+	if pt.ram_pages.len == 0 {
+		pt.ram_pages = map[u64]ArchivedPage{}
+		pt.ram_lru_prev = map[u64]u64{}
+		pt.ram_lru_next = map[u64]u64{}
+		pt.ram_lru_head = 0
+		pt.ram_lru_tail = 0
+		pt.ram_lru_len = 0
+		pt.ram_bytes_used = 0
+	}
 }
 
 fn (pt &PageTable) ram_lru_contains(phash u64) bool {
@@ -99,13 +108,20 @@ fn (mut pt PageTable) notify_offloaded_evicted(phash u64) {
 	}
 }
 
+const pagetable_max_disk_pages_meta = 4096
+
+struct DiskMetaOrder {
+	phash       u64
+	last_access u64
+}
+
 fn (mut pt PageTable) prune_stale_disk_pages() int {
 	if pt.disk_pages.len == 0 {
 		return 0
 	}
 	if pt.disk_tier == unsafe { nil } {
 		keys := pt.disk_pages.keys()
-		pt.disk_pages.clear()
+		pt.disk_pages = map[u64]ArchivedPage{}
 		for k in keys {
 			if k !in pt.ram_pages {
 				pt.notify_offloaded_evicted(k)
@@ -114,7 +130,8 @@ fn (mut pt PageTable) prune_stale_disk_pages() int {
 		return keys.len
 	}
 	live_disk := pt.disk_tier.stats().total_pages
-	if pt.disk_pages.len <= live_disk && pt.disk_pages.len <= 4096 {
+	// Skip full-map metadata trim on non-evicting hot spills when disk_pages <= live_disk.
+	if pt.disk_pages.len <= pagetable_max_disk_pages_meta && pt.disk_pages.len <= live_disk {
 		return 0
 	}
 	mut pruned := 0
@@ -126,6 +143,39 @@ fn (mut pt PageTable) prune_stale_disk_pages() int {
 			if k !in pt.ram_pages {
 				pt.notify_offloaded_evicted(k)
 			}
+		}
+	}
+	if pt.disk_pages.len > pagetable_max_disk_pages_meta {
+		mut entries := []DiskMetaOrder{cap: pt.disk_pages.len}
+		for k, dp in pt.disk_pages {
+			// Skip RAM-resident entries so later RAM eviction never loses their disk backing.
+			if k in pt.ram_pages {
+				continue
+			}
+			entries << DiskMetaOrder{
+				phash:       k
+				last_access: dp.last_access
+			}
+		}
+		entries.sort_with_compare(fn (a &DiskMetaOrder, b &DiskMetaOrder) int {
+			if a.last_access < b.last_access { return -1 }
+			if a.last_access > b.last_access { return 1 }
+			if a.phash < b.phash { return -1 }
+			if a.phash > b.phash { return 1 }
+			return 0
+		})
+		excess := pt.disk_pages.len - pagetable_max_disk_pages_meta
+		mut dt := unsafe { pt.disk_tier }
+		mut deleted := 0
+		for i := 0; i < entries.len && deleted < excess; i++ {
+			k := entries[i].phash
+			if dt.has_page(k) {
+				_ = dt.delete_page(k)
+			}
+			pt.disk_pages.delete(k)
+			pruned++
+			deleted++
+			pt.notify_offloaded_evicted(k)
 		}
 	}
 	return pruned
@@ -162,7 +212,7 @@ pub fn (mut pt PageTable) drain_pending_ram_demotions(max_items int) int {
 		}
 	}
 	if drained >= pt.pending_ram_demotions.len {
-		pt.pending_ram_demotions.clear()
+		pt.pending_ram_demotions = []u64{}
 	} else {
 		pt.pending_ram_demotions = pt.pending_ram_demotions[drained..].clone()
 	}
@@ -311,6 +361,26 @@ fn (mut pt PageTable) store_offloaded_prefix_page_inner(phash u64, data []u8, de
 	if !stored_in_pool && data.len > 0 {
 		// Evict before cloning onto V heap and guard host RAM allocation.
 		pt.evict_ram_for_incoming_bytes(phash, u64(data.len), defer_disk_demote)
+		old_sz := if old_rp := pt.ram_pages[phash] {
+			u64(if old_rp.byte_len > 0 { old_rp.byte_len } else { old_rp.data.len })
+		} else {
+			u64(0)
+		}
+		base_bytes := if pt.ram_bytes_used >= old_sz { pt.ram_bytes_used - old_sz } else { 0 }
+		pend_bytes := if defer_disk_demote && pt.pending_ram_demotions.len > 0 {
+			pt.pending_ram_demotion_bytes()
+		} else {
+			u64(0)
+		}
+		live_ram := if base_bytes > pend_bytes { base_bytes - pend_bytes } else { u64(0) }
+		if pt.max_ram_bytes > 0
+			&& (u64(data.len) > pt.max_ram_bytes || live_ram > pt.max_ram_bytes - u64(data.len)) {
+			if pt.disk_tier != unsafe { nil } {
+				pt.spill_offloaded_prefix_to_disk(phash, data)!
+				return
+			}
+			return error('RAM tier full (${live_ram} + ${data.len} > ${pt.max_ram_bytes}); refusing V-heap clone for phash ${phash}')
+		}
 		cuda.guard_host_ram_alloc(u64(data.len), 'kv.pagetable.ram_tier')!
 	}
 	pt.ram_insert_page(phash, &ArchivedPage{

@@ -121,11 +121,17 @@ pub fn set_conn_request_context(box &RequestIdStateBox, fd int, req_id string, r
 		return
 	}
 	mut b := unsafe { box }
+	slim_req := http.Request{
+		...req
+		data: ''
+	}
 	b.st.mu.@lock()
 	if req_id.len > 0 {
 		b.st.conn_ids[fd] = req_id
+	} else {
+		b.st.conn_ids.delete(fd)
 	}
-	b.st.conn_reqs[fd] = req
+	b.st.conn_reqs[fd] = slim_req
 	b.st.conn_sse_status[fd] = 0
 	b.st.conn_sse_detail.delete(fd)
 	b.st.mu.unlock()

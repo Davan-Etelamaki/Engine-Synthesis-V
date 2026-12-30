@@ -134,7 +134,8 @@ static GroupedDetScratch* find_grouped_dn_slot(
 static bool grouped_dn_ensure_buf(
     void** slot_ptr, size_t* slot_cap, bool* slot_pinned,
     size_t need_bytes, size_t alloc_bytes, bool zero_init,
-    cudaStream_t stream, bool capturing, int dev, es_internal::EsRetiredBuf** retired)
+    cudaStream_t stream, bool capturing, int dev, es_internal::EsRetiredBuf** retired,
+    std::unique_lock<std::mutex>& lock)
 {
     if (*slot_ptr != nullptr && *slot_cap >= need_bytes) {
         if (capturing) *slot_pinned = true;
@@ -147,8 +148,17 @@ static bool grouped_dn_ensure_buf(
         return false;
     }
     if (zero_init && cudaMemsetAsync(new_ptr, 0, alloc_bytes, stream) != cudaSuccess) {
+        lock.unlock();
         (void)cudaGetLastError();
-        (void)cudaFree(new_ptr);
+        if (!es_internal::es_is_stream_capturing(stream) &&
+            cudaStreamSynchronize(stream) == cudaSuccess) {
+            (void)cudaFree(new_ptr);
+        } else {
+            lock.lock();
+            es_internal::moe_retire_or_free_ptr(new_ptr, dev, retired, true);
+            lock.unlock();
+        }
+        (void)cudaGetLastError();
         return false;
     }
     if (*slot_ptr != nullptr) {
@@ -172,7 +182,7 @@ static bool get_grouped_det_scratch(
     es_internal::es_register_stream_graph_unpin_cb(&grouped_dn_on_unpin);
     es_internal::es_register_stream_release_cb(&grouped_dn_on_release);
     GroupedDnScratchTable& tbl = grouped_dn_table();
-    std::lock_guard<std::mutex> lock(tbl.mu);
+    std::unique_lock<std::mutex> lock(tbl.mu);
     GroupedDetScratch* bp = find_grouped_dn_slot(tbl, dev, stream, !capturing);
     if (!bp) return false;
     GroupedDetScratch& b = *bp;
@@ -185,7 +195,7 @@ static bool get_grouped_det_scratch(
     if (!grouped_dn_ensure_buf(
             reinterpret_cast<void**>(&b.det_f32), &cap_f32_bytes, &b.det_f32_pinned,
             need_f32_bytes, need_f32_bytes, false,
-            stream, capturing, dev, &tbl.retired[dev])) {
+            stream, capturing, dev, &tbl.retired[dev], lock)) {
         return false;
     }
     b.cap_f32 = cap_f32_bytes / sizeof(float);
@@ -193,7 +203,7 @@ static bool get_grouped_det_scratch(
     const size_t alloc_p = need_pairs < 1024u ? 1024u : need_pairs;
     if (!grouped_dn_ensure_buf(
             reinterpret_cast<void**>(&b.pair_written), &b.cap_pairs, &b.pair_written_pinned,
-            need_pairs, alloc_p, false, stream, capturing, dev, &tbl.retired[dev])) {
+            need_pairs, alloc_p, false, stream, capturing, dev, &tbl.retired[dev], lock)) {
         return false;
     }
 
@@ -201,7 +211,7 @@ static bool get_grouped_det_scratch(
     if (!grouped_dn_ensure_buf(
             reinterpret_cast<void**>(&b.d_max_row), &max_row_bytes, &b.max_row_pinned,
             sizeof(int32_t), sizeof(int32_t), false,
-            stream, capturing, dev, &tbl.retired[dev])) {
+            stream, capturing, dev, &tbl.retired[dev], lock)) {
         return false;
     }
     *out_f32 = b.det_f32;
@@ -221,7 +231,7 @@ static bool get_dn_splitk_scratch(
     es_internal::es_register_stream_graph_unpin_cb(&grouped_dn_on_unpin);
     es_internal::es_register_stream_release_cb(&grouped_dn_on_release);
     GroupedDnScratchTable& tbl = grouped_dn_table();
-    std::lock_guard<std::mutex> lock(tbl.mu);
+    std::unique_lock<std::mutex> lock(tbl.mu);
     GroupedDetScratch* bp = find_grouped_dn_slot(tbl, dev, stream, !capturing);
     if (!bp) return false;
     GroupedDetScratch& b = *bp;
@@ -245,7 +255,7 @@ static bool get_dn_splitk_scratch(
             if (!grouped_dn_ensure_buf(
                     reinterpret_cast<void**>(&b.dec_sk_partials), &dec_sk_bytes, &b.dec_sk_pinned,
                     alloc_floats_bytes, alloc_floats_bytes, false,
-                    stream, capturing, dev, &tbl.retired[dev])) {
+                    stream, capturing, dev, &tbl.retired[dev], lock)) {
                 return false;
             }
             b.dec_cap_sk = dec_sk_bytes / sizeof(float);
@@ -255,7 +265,7 @@ static bool get_dn_splitk_scratch(
             if (!grouped_dn_ensure_buf(
                     reinterpret_cast<void**>(&b.dec_sk_done), &dec_done_bytes, &b.dec_sk_done_pinned,
                     alloc_done_bytes, alloc_done_bytes, true,
-                    stream, capturing, dev, &tbl.retired[dev])) {
+                    stream, capturing, dev, &tbl.retired[dev], lock)) {
                 return false;
             }
             b.dec_cap_sk_done = dec_done_bytes / sizeof(int32_t);
@@ -274,7 +284,7 @@ static bool get_dn_splitk_scratch(
     if (!grouped_dn_ensure_buf(
             reinterpret_cast<void**>(&b.sk_partials), &sk_bytes, &b.sk_pinned,
             need_floats_bytes, alloc_floats_bytes, false,
-            stream, capturing, dev, &tbl.retired[dev])) {
+            stream, capturing, dev, &tbl.retired[dev], lock)) {
         return false;
     }
     b.cap_sk = sk_bytes / sizeof(float);
@@ -283,7 +293,7 @@ static bool get_dn_splitk_scratch(
     if (!grouped_dn_ensure_buf(
             reinterpret_cast<void**>(&b.sk_done), &sk_done_bytes, &b.sk_done_pinned,
             need_done_bytes, alloc_done_bytes, true,
-            stream, capturing, dev, &tbl.retired[dev])) {
+            stream, capturing, dev, &tbl.retired[dev], lock)) {
         return false;
     }
     b.cap_sk_done = sk_done_bytes / sizeof(int32_t);

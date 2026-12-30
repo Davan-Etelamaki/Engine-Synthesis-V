@@ -8,6 +8,7 @@ import server.infra
 import server.wire
 import strings
 import sync
+import sync.stdatomic
 import tokenizer
 
 const oai_dec_max_questions = 400
@@ -680,6 +681,68 @@ fn eval_oai_decision_question_uncached(mut ctx OpenAiProtocolState, shared_prefi
 	}
 }
 
+fn format_oai_decisions_inputs(inputs_arr []json2.Any) !string {
+	mut sb := strings.new_builder(256)
+	for i, inp in inputs_arr {
+		if sb.len > 0 {
+			sb.write_string('\n\n')
+		}
+		match inp {
+			string {
+				sb.write_string(format_oai_decisions_input(inp)!)
+			}
+			[]json2.Any {
+				for j, m_any in inp {
+					mm := match m_any {
+						map[string]json2.Any { m_any }
+						else { return error('`inputs[${i}][${j}]` must be an object') }
+					}
+					role := (mm['role'] or { json2.Any('user') }).str()
+					c_any := mm['content'] or { return error('`inputs[${i}][${j}]` missing `content`') }
+					mut c_txt := ''
+					match c_any {
+						string {
+							c_txt = c_any
+						}
+						[]json2.Any {
+							mut psb := strings.new_builder(64)
+							for p_any in c_any {
+								pm := p_any.as_map()
+								pt := (pm['type'] or { json2.Any('') }).str()
+								if psb.len > 0 {
+									psb.write_u8(`\n`)
+								}
+								if pt == 'refusal' {
+									psb.write_string((pm['refusal'] or { json2.Any('') }).str())
+								} else {
+									psb.write_string((pm['text'] or { json2.Any('') }).str())
+								}
+							}
+							c_txt = psb.str()
+						}
+						else {
+							return error('`inputs[${i}][${j}].content` must be a string or array')
+						}
+					}
+					if j > 0 {
+						sb.write_u8(`\n`)
+					}
+					sb.write_string('[${role}]\n')
+					sb.write_string(c_txt)
+				}
+			}
+			else {
+				return error('`inputs[${i}]` must be a string or message array')
+			}
+		}
+	}
+	res := sb.str()
+	if res.trim_space().len == 0 {
+		return error('`inputs` rendered to empty text')
+	}
+	return res
+}
+
 pub fn handle_openai_decisions(mut ctx OpenAiProtocolState, req http.Request) http.Response {
 	if req.method != .post {
 		return oai_dec_err(.method_not_allowed, 'POST required on /v1/decisions', 'invalid_request_error',
@@ -698,7 +761,13 @@ pub fn handle_openai_decisions(mut ctx OpenAiProtocolState, req http.Request) ht
 	}
 	// Strict payload validation: enforce unknown-field rejection, field-length caps,
 	// and cross-product amplification limits before dispatching any inference work.
-	if 'inputs' in req_map {
+	has_inputs := 'inputs' in req_map
+	has_input := 'input' in req_map
+	if has_inputs && has_input {
+		return oai_dec_err(.bad_request, 'Provide either `input` or `inputs`, not both',
+			'invalid_request_error', 'inputs', 'invalid_value')
+	}
+	if has_inputs {
 		_, verr_opt := infra.validate_decisions_payload_strict(req.data)
 		if verr := verr_opt {
 			return oai_dec_err(.bad_request, verr.message, verr.err_type, verr.param, verr.code)
@@ -736,12 +805,28 @@ pub fn handle_openai_decisions(mut ctx OpenAiProtocolState, req http.Request) ht
 		}
 	}
 
-	in_any := req_map['input'] or {
-		return oai_dec_err(.bad_request, 'Missing required parameter: `input`', 'invalid_request_error',
-			'input', 'missing_required_parameter')
-	}
-	formatted_input := format_oai_decisions_input(in_any) or {
-		return oai_dec_err(.bad_request, '${err}', 'invalid_request_error', 'input', 'invalid_value')
+	formatted_input := if has_inputs {
+		inputs_any := req_map['inputs'] or { json2.Any([]json2.Any{}) }
+		inputs_arr := match inputs_any {
+			[]json2.Any { inputs_any }
+			else {
+				return oai_dec_err(.bad_request, '`inputs` must be an array',
+					'invalid_request_error', 'inputs', 'invalid_type')
+			}
+		}
+		format_oai_decisions_inputs(inputs_arr) or {
+			return oai_dec_err(.bad_request, '${err}', 'invalid_request_error', 'inputs',
+				'invalid_value')
+		}
+	} else {
+		in_any := req_map['input'] or {
+			return oai_dec_err(.bad_request, 'Missing required parameter: `input`',
+				'invalid_request_error', 'input', 'missing_required_parameter')
+		}
+		format_oai_decisions_input(in_any) or {
+			return oai_dec_err(.bad_request, '${err}', 'invalid_request_error', 'input',
+				'invalid_value')
+		}
 	}
 
 	q_any := req_map['questions'] or {
@@ -766,7 +851,7 @@ pub fn handle_openai_decisions(mut ctx OpenAiProtocolState, req http.Request) ht
 	results[0] = eval_oai_decision_question(mut ctx, shared_prefix, questions[0])
 
 	// Bounded worker pool for questions[1..]: spawn at most min(max_batch_size, 32) workers once.
-	if questions.len > 1 {
+	if questions.len > 1 && results[0].err_msg.len == 0 {
 		mut batch_cap := cfg.max_batch_size
 		if batch_cap <= 0 || batch_cap > oai_dec_max_parallel {
 			batch_cap = oai_dec_max_parallel
@@ -778,17 +863,29 @@ pub fn handle_openai_decisions(mut ctx OpenAiProtocolState, req http.Request) ht
 			jobs <- i
 		}
 		jobs.close()
+		mut abort_box := &WorkerAbortFlag{}
 		mut wg := sync.new_waitgroup()
 		wg.add(n_workers)
 		mut ctx_ptr := &ctx
 		for _ in 0 .. n_workers {
-			spawn fn [mut ctx_ptr, shared_prefix, questions] (job_ch chan int, mut out_arr []OaiDecisionEvalResult, mut w &sync.WaitGroup) {
+			spawn fn [mut ctx_ptr, shared_prefix, questions, mut abort_box] (job_ch chan int, mut out_arr []OaiDecisionEvalResult, mut w &sync.WaitGroup) {
 				defer {
 					w.done()
 				}
 				for {
+					if stdatomic.load_i64(&abort_box.flag) != 0 {
+						break
+					}
 					idx := <-job_ch or { break }
-					out_arr[idx] = eval_oai_decision_question(mut ctx_ptr, shared_prefix, questions[idx])
+					if stdatomic.load_i64(&abort_box.flag) != 0 {
+						break
+					}
+					r := eval_oai_decision_question(mut ctx_ptr, shared_prefix, questions[idx])
+					out_arr[idx] = r
+					if r.err_msg.len > 0 {
+						stdatomic.store_i64(&abort_box.flag, 1)
+						break
+					}
 				}
 			}(jobs, mut results, mut wg)
 		}

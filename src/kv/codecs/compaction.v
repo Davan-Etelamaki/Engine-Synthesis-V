@@ -211,35 +211,112 @@ pub fn summarize_turns_fallback(turns []CompactionTurn, start_idx int, end_idx i
 
 pub type PreparedCompactSummary = contracts.PreparedCompactSummary
 
+pub const idle_compact_default_max_entries = 512
+pub const idle_compact_default_max_bytes = u64(4) * 1024 * 1024
+pub const idle_compact_default_ttl_ns = i64(10) * 60 * 1_000_000_000
+
 @[heap]
 pub struct IdleCompactContinuation {
 pub mut:
-	mu        sync.Mutex
-	summaries map[string]PreparedCompactSummary
-	hits      u64
-	misses    u64
+	mu          sync.Mutex
+	summaries   map[string]PreparedCompactSummary
+	total_bytes u64
+	max_entries int = idle_compact_default_max_entries
+	max_bytes   u64 = idle_compact_default_max_bytes
+	ttl_ns      i64 = idle_compact_default_ttl_ns
+	hits        u64
+	misses      u64
 }
 
 pub fn new_idle_compact_continuation() IdleCompactContinuation {
 	return IdleCompactContinuation{
-		summaries: map[string]PreparedCompactSummary{}
+		summaries:   map[string]PreparedCompactSummary{}
+		max_entries: idle_compact_default_max_entries
+		max_bytes:   idle_compact_default_max_bytes
+		ttl_ns:      idle_compact_default_ttl_ns
+	}
+}
+
+@[inline]
+fn idle_compact_entry_bytes(s &PreparedCompactSummary) u64 {
+	return u64(s.session_id.len) + u64(s.summary.len)
+}
+
+fn (mut c IdleCompactContinuation) sweep_expired_locked(now_ns i64) {
+	if c.summaries.len == 0 {
+		c.total_bytes = 0
+		return
+	}
+	ttl := if c.ttl_ns > 0 { c.ttl_ns } else { idle_compact_default_ttl_ns }
+	mut expired := []string{}
+	for k, s in c.summaries {
+		if now_ns > s.prepared_at_ns && now_ns - s.prepared_at_ns >= ttl {
+			expired << k
+		}
+	}
+	for k in expired {
+		if old := c.summaries[k] {
+			ob := idle_compact_entry_bytes(&old)
+			c.total_bytes = if c.total_bytes >= ob { c.total_bytes - ob } else { 0 }
+		}
+		c.summaries.delete(k)
+	}
+	if c.summaries.len == 0 {
+		c.summaries = map[string]PreparedCompactSummary{}
+		c.total_bytes = 0
 	}
 }
 
 pub fn (mut c IdleCompactContinuation) prepare_idle_summary(session_id string, watermark_tokens int, summary string, summary_tokens int) {
-	if session_id.len == 0 || summary.trim_space().len == 0 {
+	trimmed := summary.trim_space()
+	if session_id.len == 0 || trimmed.len == 0 {
 		return
 	}
+	now_ns := i64(time.sys_mono_now())
+	new_b := u64(session_id.len) + u64(trimmed.len)
 	c.mu.@lock()
+	defer {
+		c.mu.unlock()
+	}
+	max_e := if c.max_entries > 0 { c.max_entries } else { idle_compact_default_max_entries }
+	max_b := if c.max_bytes > 0 { c.max_bytes } else { idle_compact_default_max_bytes }
+	if new_b > max_b {
+		return
+	}
+	c.sweep_expired_locked(now_ns)
+	if old := c.summaries[session_id] {
+		ob := idle_compact_entry_bytes(&old)
+		c.total_bytes = if c.total_bytes >= ob { c.total_bytes - ob } else { 0 }
+		c.summaries.delete(session_id)
+	}
+	for c.summaries.len > 0 && (c.summaries.len >= max_e || c.total_bytes > max_b - new_b) {
+		mut oldest_k := ''
+		mut oldest_ts := i64(0x7fffffffffffffff)
+		for k, s in c.summaries {
+			if oldest_k.len == 0 || s.prepared_at_ns < oldest_ts
+				|| (s.prepared_at_ns == oldest_ts && k < oldest_k) {
+				oldest_ts = s.prepared_at_ns
+				oldest_k = k
+			}
+		}
+		if oldest_k.len == 0 {
+			break
+		}
+		if old := c.summaries[oldest_k] {
+			ob := idle_compact_entry_bytes(&old)
+			c.total_bytes = if c.total_bytes >= ob { c.total_bytes - ob } else { 0 }
+		}
+		c.summaries.delete(oldest_k)
+	}
 	c.summaries[session_id] = PreparedCompactSummary{
 		session_id:       session_id
 		watermark_tokens: watermark_tokens
-		summary:          summary.trim_space()
-		summary_tokens:   if summary_tokens > 0 { summary_tokens } else { (summary.len + 3) / 4 }
-		prepared_at_ns:   i64(time.sys_mono_now())
+		summary:          trimmed
+		summary_tokens:   if summary_tokens > 0 { summary_tokens } else { (trimmed.len + 3) / 4 }
+		prepared_at_ns:   now_ns
 		consumed:         false
 	}
-	c.mu.unlock()
+	c.total_bytes += new_b
 }
 
 pub fn (mut c IdleCompactContinuation) has_prepared(session_id string) bool {
@@ -247,6 +324,7 @@ pub fn (mut c IdleCompactContinuation) has_prepared(session_id string) bool {
 	defer {
 		c.mu.unlock()
 	}
+	c.sweep_expired_locked(i64(time.sys_mono_now()))
 	if s := c.summaries[session_id] {
 		return !s.consumed && s.summary.len > 0
 	}
@@ -258,11 +336,18 @@ pub fn (mut c IdleCompactContinuation) consume_for_continuation(session_id strin
 	defer {
 		c.mu.unlock()
 	}
+	c.sweep_expired_locked(i64(time.sys_mono_now()))
 	s := c.summaries[session_id] or {
 		c.misses++
 		return none
 	}
+	sb := idle_compact_entry_bytes(&s)
+	c.total_bytes = if c.total_bytes >= sb { c.total_bytes - sb } else { 0 }
 	c.summaries.delete(session_id)
+	if c.summaries.len == 0 {
+		c.summaries = map[string]PreparedCompactSummary{}
+		c.total_bytes = 0
+	}
 	c.hits++
 	return PreparedCompactSummary{
 		session_id:       s.session_id
@@ -276,20 +361,31 @@ pub fn (mut c IdleCompactContinuation) consume_for_continuation(session_id strin
 
 pub fn (mut c IdleCompactContinuation) invalidate(session_id string) {
 	c.mu.@lock()
+	defer {
+		c.mu.unlock()
+	}
+	if old := c.summaries[session_id] {
+		ob := idle_compact_entry_bytes(&old)
+		c.total_bytes = if c.total_bytes >= ob { c.total_bytes - ob } else { 0 }
+	}
 	c.summaries.delete(session_id)
-	c.mu.unlock()
+	if c.summaries.len == 0 {
+		c.summaries = map[string]PreparedCompactSummary{}
+		c.total_bytes = 0
+	}
 }
 
 // invalidate_all drops every prepared idle summary (server cache-clear path) and
 // returns the number of distinct sessions invalidated.
 pub fn (mut c IdleCompactContinuation) invalidate_all() int {
 	c.mu.@lock()
-	keys := c.summaries.keys()
-	c.mu.unlock()
-	for k in keys {
-		c.invalidate(k)
+	defer {
+		c.mu.unlock()
 	}
-	return keys.len
+	cnt := c.summaries.len
+	c.summaries = map[string]PreparedCompactSummary{}
+	c.total_bytes = 0
+	return cnt
 }
 
 // ---- D1-12: HTTP 400 Reply-Token Clamp-Before-Compact Guard ----

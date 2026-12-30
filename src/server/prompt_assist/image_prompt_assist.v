@@ -1035,45 +1035,11 @@ fn parse_http_response_status_and_body(raw string) !(int, string) {
 	return error('malformed upstream HTTP response')
 }
 
-struct DialTcpResult {
-	conn &net.TcpConn = unsafe { nil }
-	err  string
-}
-
 pub fn dial_tcp_with_timeout(addr string, timeout time.Duration) !&net.TcpConn {
-	ch := chan DialTcpResult{cap: 1}
-	spawn fn (a string, out chan DialTcpResult) {
-		c := net.dial_tcp(a) or {
-			out <- DialTcpResult{
-				err: err.msg()
-			}
-			return
-		}
-		out <- DialTcpResult{
-			conn: c
-		}
-	}(addr, ch)
-	select {
-		res := <-ch {
-			if res.err.len > 0 || res.conn == unsafe { nil } {
-				return error('upstream connect failed: ${res.err}')
-			}
-			return res.conn
-		}
-		timeout {
-			spawn fn (out chan DialTcpResult) {
-				late := <-out
-				if late.conn != unsafe { nil } {
-					mut c := late.conn
-					c.close() or {
-						eprintln('[prompt_assist] warning: late upstream TCP close failed: ${err}')
-					}
-				}
-			}(ch)
-			return error('upstream connect timed out')
-		}
+	if timeout <= 0 {
+		return error('upstream connect timed out')
 	}
-	return error('upstream connect timed out')
+	return net.dial_tcp_with_deadline(addr, time.now().add(timeout))
 }
 
 fn call_prompt_assist_upstream_with_deadline(target PromptAssistUrl, api_key string, body string, deadline_ns i64) !(int, string) {

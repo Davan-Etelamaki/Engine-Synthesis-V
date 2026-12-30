@@ -8,9 +8,13 @@ import strings
 import time
 
 #include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
 struct C.addrinfo {
 	ai_flags     int
@@ -33,6 +37,13 @@ fn C.freeaddrinfo(res &C.addrinfo)
 @[nonnull: 'sa, host']
 @[noescape: 'sa, host, serv']
 fn C.getnameinfo(sa voidptr, salen u32, host &char, hostlen u32, serv &char, servlen u32, flags i32) i32
+fn C.socket(domain i32, typ i32, protocol i32) i32
+@[nonnull: 'addr']
+@[noescape: 'addr']
+fn C.connect(sockfd i32, addr voidptr, addrlen u32) i32
+@[nonnull: 'optval, optlen']
+@[noescape: 'optval, optlen']
+fn C.getsockopt(sockfd i32, level i32, optname i32, optval voidptr, optlen &u32) i32
 
 // has_control_or_unsafe_url_bytes_swar scans 8 bytes per word for any control,
 // whitespace, DEL, or non-ASCII byte (b <= 0x20 || b >= 0x7f) without heap allocs.
@@ -415,7 +426,10 @@ pub fn parse_outbound_url_parts(raw_url string) !OutboundUrlParts {
 // percent/zoneid in authority, disallowed service ports, SWAR control-byte safety,
 // host/port validity, obfuscated IP rejection, and request URI safety.
 pub fn validate_outbound_url(raw_url string) ! {
-	_ = parse_outbound_url_parts(raw_url)!
+	parts := parse_outbound_url_parts(raw_url)!
+	if parts.host.len == 0 || parts.port <= 0 {
+		return error('invalid outbound URL parts (${redact_url_for_log(raw_url)})')
+	}
 }
 
 fn is_loopback_ip_str(ip_str string) bool {
@@ -747,6 +761,113 @@ fn read_pinned_http_response_capped(mut r io.Reader, max_body_bytes int, deadlin
 	}
 }
 
+// dial_tcp_pinned_timeout performs a non-blocking TCP connect bounded by deadline_ns
+// using O_NONBLOCK + poll(POLLOUT) + SO_ERROR verification instead of blocking ~127s.
+fn dial_tcp_pinned_timeout(ip string, port int, is_v6 bool, deadline_ns i64) !&net.TcpConn {
+	mut hints := C.addrinfo{
+		ai_flags:    C.AI_NUMERICHOST | C.AI_NUMERICSERV
+		ai_family:   if is_v6 { C.AF_INET6 } else { C.AF_INET }
+		ai_socktype: C.SOCK_STREAM
+	}
+	port_str := '${port}'
+	mut res := &C.addrinfo(unsafe { nil })
+	gai_rc := C.getaddrinfo(&char(ip.str), &char(port_str.str), &hints, &res)
+	if gai_rc != 0 || res == unsafe { nil } {
+		return error('outbound TCP address parse failed (rc=${gai_rc})')
+	}
+	defer {
+		C.freeaddrinfo(res)
+	}
+	sock_type := $if linux {
+		res.ai_socktype | C.SOCK_CLOEXEC
+	} $else {
+		res.ai_socktype
+	}
+	fd := int(C.socket(res.ai_family, sock_type, res.ai_protocol))
+	if fd < 0 {
+		return error('outbound TCP socket creation failed (errno=${last_errno()})')
+	}
+	mut committed := false
+	defer {
+		if !committed {
+			if close(fd) < 0 {
+				eprintln('[sys/http_pinned] WARN: dial_tcp_pinned_timeout close(fd=${fd}) failed (errno=${last_errno()})')
+			}
+		}
+	}
+	$if !linux {
+		fd_flags := fcntl_getfd(fd)
+		if fd_flags < 0 || fcntl_setfd(fd, fd_flags | C.FD_CLOEXEC) < 0 {
+			err_no := last_errno()
+			return error('outbound TCP failed to set FD_CLOEXEC (errno=${err_no})')
+		}
+	}
+	orig_flags := fcntl_getfl(fd)
+	if orig_flags < 0 || fcntl_setfl(fd, orig_flags | C.O_NONBLOCK) < 0 {
+		err_no := last_errno()
+		return error('outbound TCP failed to set O_NONBLOCK (errno=${err_no})')
+	}
+	rc := int(C.connect(i32(fd), res.ai_addr, res.ai_addrlen))
+	if rc != 0 {
+		err_no := last_errno()
+		if err_no != C.EINPROGRESS && err_no != C.EINTR {
+			return error('outbound TCP connect failed (errno=${err_no})')
+		}
+		for {
+			rem_ns := deadline_ns - time.sys_mono_now()
+			if rem_ns <= 0 {
+				return error('outbound TCP connect timed out')
+			}
+			mut rem_ms_i64 := (rem_ns + 999_999) / 1_000_000
+			if rem_ms_i64 < 1 {
+				rem_ms_i64 = 1
+			} else if rem_ms_i64 > i64(0x7fffffff) {
+				rem_ms_i64 = i64(0x7fffffff)
+			}
+			rem_ms := int(rem_ms_i64)
+			prc, revents := poll_single(fd, i16(C.POLLOUT), rem_ms)
+			if prc < 0 {
+				if last_errno() == eintr {
+					continue
+				}
+				poll_err := last_errno()
+				return error('outbound TCP connect poll failed (errno=${poll_err})')
+			}
+			if prc == 0 {
+				return error('outbound TCP connect timed out')
+			}
+			if (revents & i16(C.POLLNVAL)) != 0 {
+				return error('outbound TCP connect socket invalid')
+			}
+			mut so_err := i32(0)
+			mut so_len := u32(sizeof(i32))
+			if C.getsockopt(i32(fd), C.SOL_SOCKET, C.SO_ERROR, &so_err, &so_len) != 0 {
+				gs_err := last_errno()
+				return error('outbound TCP connect SO_ERROR check failed (errno=${gs_err})')
+			}
+			if so_err != 0 {
+				return error('outbound TCP connect failed (so_error=${so_err})')
+			}
+			break
+		}
+	}
+	$if !net_nonblocking_sockets ? {
+		if fcntl_setfl(fd, orig_flags & ~C.O_NONBLOCK) < 0 {
+			err_no := last_errno()
+			return error('outbound TCP failed to restore blocking mode (errno=${err_no})')
+		}
+	}
+	mut conn := &net.TcpConn{
+		sock:   net.tcp_socket_from_handle_raw(fd)
+		handle: fd
+	}
+	$if net_nonblocking_sockets ? {
+		conn.is_blocking = false
+	}
+	committed = true
+	return conn
+}
+
 // http_post_json_pinned_capped validates the target URL, resolves DNS once, pins the
 // TCP dial to the validated IP literal, enforces TLS verification with SNI, rejects
 // unexpected Content-Encoding/Transfer-Encoding, and enforces hard response-byte and
@@ -759,13 +880,8 @@ pub fn http_post_json_pinned_capped(raw_url string, json_body string, opts Outbo
 		return error('timeout must be positive')
 	}
 	target := resolve_and_pin_outbound_target(raw_url, opts.allow_loopback)!
-	dial_addr := if target.is_v6 {
-		'[${target.pinned_ip}]:${target.port}'
-	} else {
-		'${target.pinned_ip}:${target.port}'
-	}
 	deadline_ns := time.sys_mono_now() + i64(opts.timeout)
-	mut conn := net.dial_tcp(dial_addr)!
+	mut conn := dial_tcp_pinned_timeout(target.pinned_ip, target.port, target.is_v6, deadline_ns)!
 	defer {
 		conn.close() or {
 			eprintln('[sys/http_pinned] WARN: conn.close failed: ${err}')

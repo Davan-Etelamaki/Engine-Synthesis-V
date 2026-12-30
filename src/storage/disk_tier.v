@@ -373,6 +373,7 @@ pub mut:
 	aligned_ring          AlignedRingAllocator
 	aligned_pool          []AlignedBounceBuf
 	io_prio_mu            &sync.Mutex = sync.new_mutex()
+	index_persist_mu      &sync.Mutex = sync.new_mutex()
 	mu                    &sync.RwMutex = sync.new_rwmutex()
 }
 
@@ -654,8 +655,15 @@ fn (mut dt DiskTier) release_aligned_buf(ptr voidptr, cap int) {
 }
 
 fn (mut dt DiskTier) clear_aligned_pool() {
+	dt.uring.q_mu.@lock()
+	has_q_abufs := dt.uring.quarantined_abufs.len > 0 || dt.uring.reserved_q > 0
+	dt.uring.q_mu.unlock()
 	dt.aligned_pool_mu.@lock()
-	dt.aligned_ring.clear()
+	if has_q_abufs {
+		eprintln('[disk_tier] WARN: keeping aligned ring mapped due to quarantined or in-flight reserved DMA buffers')
+	} else {
+		dt.aligned_ring.clear()
+	}
 	for b in dt.aligned_pool {
 		if b.ptr != unsafe { nil } {
 			sys.c_free(b.ptr)
@@ -816,9 +824,6 @@ pub fn (mut dt DiskTier) release_process_lock() {
 
 pub fn (mut dt DiskTier) set_namespace_hash(h u64) {
 	dt.mu.@lock()
-	defer {
-		dt.mu.unlock()
-	}
 	if h != 0 && dt.namespace_hash != 0 && dt.namespace_hash != h {
 		dt.page_index = map[u64]PageLoc{}
 		dt.live_page_count = map[int]int{}
@@ -830,13 +835,15 @@ pub fn (mut dt DiskTier) set_namespace_hash(h u64) {
 		dt.cur_seg_id++
 		dt.cur_seg_off = 0
 		dt.namespace_hash = h
-		dt.persist_index_locked() or {
-			eprintln('[disk_tier] set_namespace_hash persist_index failed: ${err}')
-		}
 		active_gen := 'gen_${h:016x}'
 		dt.update_generation_pin_locked(active_gen)
-		_ = gc_stale_generations(dt.dir, active_gen) or {
-			eprintln('[disk_tier] WARN: stale gen GC failed in ${dt.dir}: ${err}')
+		dir_copy := dt.dir
+		dt.mu.unlock()
+		dt.persist_index_serialized() or {
+			eprintln('[disk_tier] set_namespace_hash persist_index failed: ${err}')
+		}
+		_ = gc_stale_generations(dir_copy, active_gen) or {
+			eprintln('[disk_tier] WARN: stale gen GC failed in ${dir_copy}: ${err}')
 			0
 		}
 		return
@@ -845,6 +852,7 @@ pub fn (mut dt DiskTier) set_namespace_hash(h u64) {
 	if h != 0 && dt.dir.len > 0 && os.is_dir(dt.dir) {
 		dt.update_generation_pin_locked('gen_${h:016x}')
 	}
+	dt.mu.unlock()
 }
 
 fn (dt &DiskTier) snapshot_index_bytes_locked() []u8 {
@@ -1361,6 +1369,7 @@ fn (mut dt DiskTier) release_seg_ref_locked(seg_id int) {
 	}
 	dt.in_flight_reads.delete(seg_id)
 	if dfd := dt.deferred_close_fds[seg_id] {
+		dt.fd_pool.remove_without_close(seg_id)
 		if dfd >= 0 {
 			if sys.close(dfd) != 0 {
 				eprintln('[disk_tier] WARN: deferred close failed for seg ${seg_id} (errno=${sys.last_errno()})')
@@ -1377,9 +1386,18 @@ fn (mut dt DiskTier) release_seg_ref_locked(seg_id int) {
 }
 
 pub fn (mut dt DiskTier) close_all() {
+	dt.index_persist_mu.@lock()
+	defer {
+		dt.index_persist_mu.unlock()
+	}
 	dt.mu.@lock()
 	defer {
 		dt.mu.unlock()
+	}
+	if dt.dir.len > 0 && dt.page_index.len > 0 && os.is_dir(dt.dir) {
+		dt.persist_index_locked() or {
+			eprintln('[disk_tier] WARN: close_all persist_index_locked failed: ${err}')
+		}
 	}
 	for seg_id, fd in dt.seg_fds {
 		if fd < 0 {

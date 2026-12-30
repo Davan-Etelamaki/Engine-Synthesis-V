@@ -279,17 +279,17 @@ pub fn (mut r MultiKeyQuotaRegistry) register_key(q TenantKeyQuota) {
 		mut evict_key := ''
 		mut oldest_refill := i64(0x7fffffffffffffff)
 		for k, st in r.tenants {
-			if st.in_flight == 0 && st.last_refill < oldest_refill {
+			if st.in_flight == 0 && (evict_key.len == 0 || st.last_refill < oldest_refill) {
 				oldest_refill = st.last_refill
 				evict_key = k
 			}
 		}
-		if evict_key.len == 0 && r.tenants.len > 0 {
-			evict_key = r.tenants.keys()[0]
+		if evict_key.len == 0 {
+			r.mu.unlock()
+			eprintln('[auth] WARN: multi-key quota registry full with all tenants active; refusing eviction')
+			return
 		}
-		if evict_key.len > 0 {
-			r.tenants.delete(evict_key)
-		}
+		r.tenants.delete(evict_key)
 	}
 	r.tenants[key_hash] = TenantQuotaState{
 		quota:       sanitized

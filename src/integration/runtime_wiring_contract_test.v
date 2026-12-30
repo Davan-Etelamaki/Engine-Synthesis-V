@@ -260,7 +260,7 @@ fn test_draft_window_forward_tap_recording_stamps_all_prompt_rows() {
 	// Restoring the page-rounded full-prompt prefix needs rows 4..7, all interior prompt
 	// rows that the old single-last-row tap left unstamped.
 	assert rt.restore_for_prefix(0, 8, prompt, 4)
-	restored := rt.windows[0]
+	restored := rt.pool.read_window(0, i64(4), 4)!
 	assert restored.len == 4 * hidden
 	for i in 0 .. 4 {
 		pos := 4 + i
@@ -336,7 +336,7 @@ fn test_draft_window_pool_capture_restore_recycles_across_many_slots() {
 	for slot in 0 .. 20 {
 		prompt := [u32(slot + 1), u32(slot + 2), u32(slot + 3), u32(slot + 4)]
 		assert rt.restore_for_prefix(slot, 4, prompt, 2)
-		restored := rt.windows[slot]
+		restored := rt.pool.read_window(slot, i64(0), 4)!
 		assert restored.len == 4 * hidden
 		// Window ending at cached prefix 4 with draft_window 4 holds positions 0..3.
 		for pos in 0 .. 4 {

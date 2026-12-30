@@ -9,6 +9,7 @@ import loader.runtime as loader_rt
 import model.qwen4.infra
 import model.qwen4.runtime as q4rt
 import multimodal
+import sync
 
 pub struct NcWeightsState {
 pub mut:
@@ -83,6 +84,11 @@ pub mut:
 	dsa_slot_caps              []int
 	dsa_kv_lens                []int
 	dsa_page_cache             map[int][]u8
+	dsa_cache_mu               sync.Mutex
+	dsa_cache_bytes            u64
+	dsa_cache_lru              map[int]u64
+	dsa_cache_seq              u64
+	dsa_cache_max_bytes        u64
 	mtp_dsa_k_cache            []voidptr
 	mtp_dsa_v_cache            []voidptr
 	mtp_dsa_idx_k_cache        []voidptr

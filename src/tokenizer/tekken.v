@@ -212,6 +212,10 @@ fn parse_tekken_json(txt string) !TekkenTokenizer {
 		}
 	}
 
+	if !is_supported_tekken_pattern(cfg.pattern) {
+		return error('tekken.json unsupported pretokenize pattern: ${cfg.pattern}')
+	}
+
 	mut special_to_id := map[string]u32{}
 	mut id_to_special := tekken_v15_default_specials()
 	if 'special_tokens' in root {
@@ -511,13 +515,12 @@ fn (t &TekkenTokenizer) encode_slice_bpe(s string, mut out []u32) {
 	}
 }
 
-// encode_plain pretokenizes text with config.pattern and encodes each chunk via direct byte-rank BPE
-// without special-token matching or NFC normalization.
-pub fn (t &TekkenTokenizer) encode_plain(text string) []u32 {
+// encode_plain_checked pretokenizes text with config.pattern and returns an error on unsupported patterns.
+pub fn (t &TekkenTokenizer) encode_plain_checked(text string) ![]u32 {
 	if text.len == 0 {
 		return []u32{}
 	}
-	spans := pretokenize_tekken_spans(text, t.config.pattern)
+	spans := pretokenize_tekken_spans(text, t.config.pattern)!
 	mut out := []u32{cap: spans.len}
 	mut chunk_cache := map[string]TekkenChunkSpan{}
 	for sp in spans {
@@ -542,6 +545,12 @@ pub fn (t &TekkenTokenizer) encode_plain(text string) []u32 {
 		}
 	}
 	return out
+}
+
+// encode_plain pretokenizes text with config.pattern and encodes each chunk via direct byte-rank BPE
+// without special-token matching or NFC normalization.
+pub fn (t &TekkenTokenizer) encode_plain(text string) []u32 {
+	return t.encode_plain_checked(text) or { panic('tekken encode_plain: ${err}') }
 }
 
 pub fn (t &TekkenTokenizer) encode(text string) []u32 {

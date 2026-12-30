@@ -288,15 +288,15 @@ fn test_sse_finalizer_emits_terminal_chunk_once() {
 		infra.clear_conn_request_id(req_id_box, srv.handle)
 	}
 
+	// Case A (healthy stream): calling finalize_sse_stream twice emits 0\r\n\r\n once.
 	mut emit := &infra.SseEmitState{}
 	infra.write_sse_headers(req_id_box, mut srv) or { panic(err) }
 	emit.headers_sent = true
+	emit.write_ok = true
 	infra.write_sse_chunk(req_id_box, mut srv, 'data: test\n\n') or { panic(err) }
-	// Simulate an early return after a failed write: the deferred finalizer must
-	// still emit exactly one terminal chunk.
-	emit.write_ok = false
 	infra.finalize_sse_stream(mut srv, mut emit)
 	infra.finalize_sse_stream(mut srv, mut emit)
+	infra.clear_conn_request_id(req_id_box, srv.handle)
 	srv.close() or {}
 
 	mut wire := []u8{}
@@ -312,6 +312,48 @@ fn test_sse_finalizer_emits_terminal_chunk_once() {
 	assert text.contains('Transfer-Encoding: chunked\r\n')
 	assert text.ends_with('0\r\n\r\n')
 	assert text.count('0\r\n\r\n') == 1
+	assert emit.ended == true
+
+	// Case B (failed-write stream): finalize_sse_stream must NOT emit 0\r\n\r\n so
+	// RFC 9112 chunked clients detect premature truncation instead of a forged clean EOF.
+	mut cli2 := net.dial_tcp('127.0.0.1:${port}') or { panic(err) }
+	defer {
+		cli2.close() or {}
+	}
+	mut srv2 := ln.accept() or { panic(err) }
+	defer {
+		srv2.close() or {}
+	}
+	cli2.set_read_timeout(2 * time.second)
+	infra.set_conn_request_context(req_id_box, srv2.handle, 'sse-finalizer-2', http.Request{
+		method: .post
+		url:    '/v1/chat/completions'
+	})
+	defer {
+		infra.clear_conn_request_id(req_id_box, srv2.handle)
+	}
+
+	mut emit2 := &infra.SseEmitState{}
+	infra.write_sse_headers(req_id_box, mut srv2) or { panic(err) }
+	emit2.headers_sent = true
+	infra.write_sse_chunk(req_id_box, mut srv2, 'data: partial\n\n') or { panic(err) }
+	emit2.write_ok = false
+	infra.finalize_sse_stream(mut srv2, mut emit2)
+	srv2.close() or {}
+
+	mut wire2 := []u8{}
+	for {
+		n := cli2.read(mut buf) or { 0 }
+		if n <= 0 {
+			break
+		}
+		wire2 << buf[..n]
+	}
+	text2 := wire2.bytestr()
+	assert text2.contains('Transfer-Encoding: chunked\r\n')
+	assert !text2.ends_with('0\r\n\r\n')
+	assert text2.count('0\r\n\r\n') == 0
+	assert !emit2.ended
 }
 
 fn test_area9_slowloris_absolute_request_head_deadline() {

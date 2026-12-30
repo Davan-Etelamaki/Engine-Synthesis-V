@@ -53,14 +53,10 @@ pub fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params
 	h.metrics.mu.@lock()
 	h.metrics.requests_total++
 	h.metrics.active_jobs++
-	active_now := h.metrics.active_jobs
-	mut gh_ptr := h.metrics.gpu_health
 	h.metrics.prompt_tokens_total += u64(prompt_ids.len)
 	h.metrics.publish_snapshot_locked()
 	h.metrics.mu.unlock()
-	if gh_ptr != unsafe { nil } {
-		gh_ptr.set_active_requests(active_now)
-	}
+	h.metrics.sync_gpu_health_active_requests()
 
 	defer {
 		h.metrics.mu.@lock()
@@ -68,12 +64,9 @@ pub fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params
 			h.metrics.active_jobs--
 		}
 		active_after := h.metrics.active_jobs
-		mut gh_after_ptr := h.metrics.gpu_health
 		h.metrics.publish_snapshot_locked()
 		h.metrics.mu.unlock()
-		if gh_after_ptr != unsafe { nil } {
-			gh_after_ptr.set_active_requests(active_after)
-		}
+		h.metrics.sync_gpu_health_active_requests()
 		if active_after == 0 {
 			h.notify_active_jobs_drained()
 		}
@@ -321,9 +314,10 @@ pub fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params
 	}
 
 	mut cancel_epoch := extras.cancel_epoch
-	if job_id >= 0 && h.infra_st.cancel_pipe != unsafe { nil } {
+	if job_id >= 0 {
+		mut cp := h.infra_st.ensure_cancel_pipe('stream_scheduled_request_with_cache')
 		if cancel_epoch <= 0 {
-			cancel_epoch = h.infra_st.cancel_pipe.register_job(job_id)
+			cancel_epoch = cp.register_job(job_id)
 		}
 		h.fwd_state.mu.@lock()
 		if mut jst := h.fwd_state.jobs[job_id] {
@@ -1000,6 +994,16 @@ pub fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params
 			}
 			for !prefill_done {
 				if !write_ok || (params.max_tokens > 0 && emitted_cnt >= params.max_tokens) {
+					break
+				}
+				if (h.infra_st.cancel_pipe != unsafe { nil } && cancel_epoch > 0
+					&& h.infra_st.cancel_pipe.is_cancelled(job_id, cancel_epoch))
+					|| h.check_request_disconnected(extras) {
+					write_ok = false
+					fin_reason = 'cancelled'
+					if h.infra_st.cancel_pipe != unsafe { nil } && cancel_epoch > 0 {
+						h.infra_st.cancel_pipe.signal_cancel(job_id, cancel_epoch)
+					}
 					break
 				}
 				mut step_err := ''

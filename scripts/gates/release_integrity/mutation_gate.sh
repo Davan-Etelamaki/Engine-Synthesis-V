@@ -684,7 +684,7 @@ run_gate_for_repo() {
     local mut_top_hash="" mut_top_out=""
     local mut_script_hash=""
     if [[ "${SELF_TEST}" -eq 0 && -f "${root}/scripts/lib/gate_helpers/gate_cache.sh" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
-        mut_script_hash="$(gate_cache_hash_files "${root}" "scripts/gates/release_integrity/mutation_gate.sh" "scripts/mutation_campaign.sh" "scripts/lib/verify_cov/mutation_suite_resolve.sh" "scripts/lib/gate_helpers/gate_cache.sh")" || mut_script_hash=""
+        mut_script_hash="$(gate_cache_hash_files "${root}" "scripts/gates/release_integrity/mutation_gate.sh" "scripts/mutation_campaign.sh" "scripts/lib/verify_cov/mutation_suite_resolve.sh" "scripts/lib/verify_cov/mutation_discover.sh" "scripts/lib/gate_helpers/gate_cache.sh")" || mut_script_hash=""
         if [[ -n "${mut_script_hash}" ]]; then
             local _mg_status="" _mg_head="" _mg_meta="" _mg_git_rc=0
             _mg_status="$(git -C "${root}" status --porcelain -- src kernels 2>/dev/null)" || _mg_git_rc=$?
@@ -753,6 +753,7 @@ make_fixture_repo() {
     mkdir -p "${dir}/scripts/gates/release_integrity" "${dir}/scripts/lib/verify_cov" "${dir}/src/mutgate" "${dir}/src/second"
     cp -f "${DEFAULT_REPO_ROOT}/scripts/mutation_campaign.sh" "${dir}/scripts/mutation_campaign.sh"
     cp -f "${DEFAULT_REPO_ROOT}/scripts/lib/verify_cov/mutation_suite_resolve.sh" "${dir}/scripts/lib/verify_cov/mutation_suite_resolve.sh"
+    cp -f "${DEFAULT_REPO_ROOT}/scripts/lib/verify_cov/mutation_discover.sh" "${dir}/scripts/lib/verify_cov/mutation_discover.sh"
     cp -f "${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")" "${dir}/scripts/gates/release_integrity/mutation_gate.sh"
     chmod +x "${dir}/scripts/mutation_campaign.sh" "${dir}/scripts/gates/release_integrity/mutation_gate.sh"
     cat > "${dir}/v.mod" <<'VMOD'
@@ -924,6 +925,7 @@ VTEST
     mkdir -p "${notest}/scripts/gates/release_integrity" "${notest}/scripts/lib/verify_cov" "${notest}/src/lone"
     cp -f "${DEFAULT_REPO_ROOT}/scripts/mutation_campaign.sh" "${notest}/scripts/mutation_campaign.sh"
     cp -f "${DEFAULT_REPO_ROOT}/scripts/lib/verify_cov/mutation_suite_resolve.sh" "${notest}/scripts/lib/verify_cov/mutation_suite_resolve.sh"
+    cp -f "${DEFAULT_REPO_ROOT}/scripts/lib/verify_cov/mutation_discover.sh" "${notest}/scripts/lib/verify_cov/mutation_discover.sh"
     cp -f "${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")" "${notest}/scripts/gates/release_integrity/mutation_gate.sh"
     chmod +x "${notest}/scripts/mutation_campaign.sh" "${notest}/scripts/gates/release_integrity/mutation_gate.sh"
     cat > "${notest}/v.mod" <<'VMOD'

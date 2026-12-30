@@ -46,29 +46,34 @@ __device__ __forceinline__ float dl_fast_expf(float x) {
     return r;
 }
 
+// Non-finite contract for exp(g_end - g_j) and exp(g):
+// - Finite inputs with finite difference/value return true dl_fast_expf (no 1.0 or [-104, 0] clamps).
+// - Any NaN input, non-finite difference, or +Inf returns qNaN (0x7fc00000).
+// - g_end == -Inf (or g == -Inf) returns 0.0f for complete cumulative decay reset.
 __device__ __forceinline__ float dl_safe_exp_diff(float g_end, float g_j) {
-    if (!isfinite(g_end) || !isfinite(g_j)) return 0.0f;
-    if (g_end >= g_j) return 1.0f;
+    if (isnan(g_end) || isnan(g_j)) return __int_as_float(0x7fc00000);
+    if (!isfinite(g_end) || !isfinite(g_j)) {
+        return (isinf(g_end) && g_end < 0.0f) ? 0.0f : __int_as_float(0x7fc00000);
+    }
     const float d = g_end - g_j;
-    if (!isfinite(d)) return 0.0f;
-    return fminf(fmaxf(dl_fast_expf(d), 0.0f), 1.0f);
+    if (!isfinite(d)) return __int_as_float(0x7fc00000);
+    return dl_fast_expf(d);
 }
 
 __device__ __forceinline__ float dl_safe_exp_decay(float g) {
-    if (!isfinite(g)) return 0.0f;
-    if (g >= 0.0f) return 1.0f;
-    return fminf(fmaxf(dl_fast_expf(g), 0.0f), 1.0f);
+    if (isnan(g)) return __int_as_float(0x7fc00000);
+    if (isinf(g)) return (g < 0.0f) ? 0.0f : __int_as_float(0x7fc00000);
+    return dl_fast_expf(g);
 }
 
 __device__ __forceinline__ float dl_safe_g_step(float a_log_v, float a_in, float dt_bias_v) {
-    if (!isfinite(a_log_v)) return 0.0f;
     const float sp_in = a_in + dt_bias_v;
-    const float sp = isfinite(sp_in) ? softplus_f(sp_in) : (sp_in > 0.0f ? 104.0f : 0.0f);
-    if (!isfinite(sp) || sp <= 0.0f) return 0.0f;
-    const float a_log_c = fminf(fmaxf(a_log_v, -88.0f), 88.0f);
-    const float g = -dl_fast_expf(a_log_c) * sp;
-    if (!isfinite(g) || g < -104.0f) return -104.0f;
-    return (g > 0.0f) ? 0.0f : g;
+    if (!isfinite(a_log_v) || !isfinite(sp_in)) return __int_as_float(0x7fc00000);
+    const float sp = softplus_f(sp_in);
+    if (!isfinite(sp)) return __int_as_float(0x7fc00000);
+    const float g = -dl_fast_expf(a_log_v) * sp;
+    if (!isfinite(g)) return __int_as_float(0x7fc00000);
+    return g;
 }
 
 __device__ __forceinline__ void dl_load_conv4_h2(const half* ptr, half2& h0, half2& h1) {

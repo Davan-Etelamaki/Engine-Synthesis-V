@@ -17,6 +17,7 @@ import server.image_routes
 import server.infra
 import server.prompt_assist
 import server.protocols.anthropic
+import server.protocols.mcp
 import server.protocols.openai
 import server.security
 import server.web_tools
@@ -428,6 +429,7 @@ pub fn verify_batch_spec_lane(res_tokens []i32, lane_idx int, stride int, drafts
 
 pub type HttpRouter = Handler
 
+@[heap]
 pub struct Handler {
 pub mut:
 	cfg_store      &config.ConfigStore
@@ -473,6 +475,8 @@ pub mut:
 	loop_breaker   contracts.LoopBreakerPort
 	answer_now     &infra.AnswerNowRegistry = infra.new_answer_now_registry(infra.default_answer_now_max_entries)
 	branch_memo    &infra.BranchReadoutMemo = infra.new_branch_readout_memo(infra.default_branch_memo_cap)
+	mcp_ctx_tmpl   mcp.McpCtx
+	bind_mu        sync.Mutex
 	callbacks_bound_ptr voidptr
 }
 
@@ -821,11 +825,12 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt scheduler.PageTable,
 						mdl_pg.restore_nc_prefix_pages(slot, page_ids, page_size)!
 					}
 					sched.set_prefix_page_hooks(cap_pg_fn, rest_pg_fn)
-					if pt != unsafe { nil } {
-						pt.on_free_page = fn [mut mdl_pg] (pid int) {
-							mdl_pg.evict_nc_kv_page(pid)
-						}
-					}
+				}
+			}
+			if mdl_ms.active_arch.family == .nemochonk && pt != unsafe { nil } {
+				mut mdl_pg := opts.model
+				pt.on_free_page = fn [mut mdl_pg] (pid int) {
+					mdl_pg.evict_nc_kv_page(pid)
 				}
 			}
 			mut mdl_io := opts.model
@@ -876,7 +881,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt scheduler.PageTable,
 		sched.set_forward_fn(f)
 	} else if opts.model != unsafe { nil } {
 		mut mdl := opts.model
-		mut pt_ref := pt
+		mut pt_ref := &pt
 		is_dry := opts.dry_run
 		// R-9: the forward path reads the LIVE config instead of the boot-time copy.
 		// Capturing the store by reference (not the snapshot) keeps every knob change
@@ -1018,10 +1023,10 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt scheduler.PageTable,
 	if opts.gpu_health != unsafe { nil } {
 		metrics_ptr.gpu_health = opts.gpu_health
 	}
-	// Configure Boehm GC heap hygiene (free_space_divisor=3) once at startup.
+	// Configure Boehm GC heap hygiene (free_space_divisor=3, force_unmap_on_gcollect=1) once at startup.
 	sys.configure_host_gc_hygiene()
-	// Prime the telemetry snapshot bus immediately at handler init.
-	h_ret.refresh_telemetry_snapshot()
+	// Prime the telemetry snapshot bus without binding closures to local h_ret.
+	h_ret.prime_telemetry_snapshot()
 	// R-3 §7.2 seam — the single scheduler-owner thread is constructed and
 	// started ONLY when ESV_SCHED_OWNER arms it. Unset (the spine default and
 	// the flip-build default until the go packet signs it off) leaves this
@@ -1038,7 +1043,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt scheduler.PageTable,
 			fs_retire.mu.@lock()
 			fs_retire.jobs.delete(retired_id)
 			fs_retire.mu.unlock()
-			refresh_telemetry_bus_from_refs(mut tel_retire, sched_retire, cs_retire)
+			admin.refresh_telemetry_bus_from_refs(mut tel_retire, sched_retire, cs_retire)
 		})
 		lp.start()
 		h_ret.owner = lp

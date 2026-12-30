@@ -164,11 +164,15 @@ fn gct_tensor_as_bf16(buf &gpu_weights.GpuTensorBuf, expected_elems u64, label s
 
 struct GctBufSlot {
 mut:
-	ptr voidptr
-	cap u64
+	ptr    voidptr
+	cap    u64
+	stream cuda.Stream
 }
 
-fn (mut s GctBufSlot) ensure(bytes u64) !voidptr {
+fn (mut s GctBufSlot) ensure_on_stream(bytes u64, stream cuda.Stream) !voidptr {
+	if stream != unsafe { nil } {
+		s.stream = stream
+	}
 	if bytes == 0 {
 		return unsafe { nil }
 	}
@@ -176,6 +180,9 @@ fn (mut s GctBufSlot) ensure(bytes u64) !voidptr {
 		return s.ptr
 	}
 	if s.ptr != unsafe { nil } {
+		if s.stream != unsafe { nil } {
+			core.sync_stream_log(s.stream, 'GctBufSlot.ensure')
+		}
 		cuda.free_device(s.ptr)
 		s.ptr = unsafe { nil }
 		s.cap = 0
@@ -188,6 +195,9 @@ fn (mut s GctBufSlot) ensure(bytes u64) !voidptr {
 
 fn (mut s GctBufSlot) free() {
 	if s.ptr != unsafe { nil } {
+		if s.stream != unsafe { nil } {
+			core.sync_stream_log(s.stream, 'GctBufSlot.free')
+		}
 		cuda.free_device(s.ptr)
 		s.ptr = unsafe { nil }
 		s.cap = 0
@@ -200,6 +210,13 @@ mut:
 	cast_b    GctBufSlot
 	cast_ln_w GctBufSlot
 	cast_ln_b GctBufSlot
+}
+
+fn (mut sc GctCastScratch) set_stream(stream cuda.Stream) {
+	sc.cast_w.stream = stream
+	sc.cast_b.stream = stream
+	sc.cast_ln_w.stream = stream
+	sc.cast_ln_b.stream = stream
 }
 
 fn (mut sc GctCastScratch) free() {
@@ -231,7 +248,7 @@ fn gct_tensor_as_bf16_into(buf &gpu_weights.GpuTensorBuf, expected_elems u64, la
 		return buf.dev_ptr
 	}
 	out_bytes := core.checked_mul_u64(expected_elems, u64(2))!
-	d_bf16 := slot.ensure(out_bytes)!
+	d_bf16 := slot.ensure_on_stream(out_bytes, stream)!
 	if dt == 'F16' || dt == 'FP16' || dt == 'FLOAT16' {
 		rc := cuda.diff_cast_bf16_f16(buf.dev_ptr, d_bf16, i64(expected_elems), 1, stream)
 		if rc != 0 {
@@ -655,6 +672,7 @@ pub fn gpu_clip_encode_prompt_ext(mut w gpu_weights.GpuModelWeights, cfg &cpu_ar
 	}
 
 	mut cast_sc := GctCastScratch{}
+	cast_sc.set_stream(stream)
 	defer {
 		cast_sc.free()
 	}
@@ -1200,6 +1218,7 @@ pub fn gpu_t5_encode_prompt(mut w gpu_weights.GpuModelWeights, cfg &cpu_arch_te.
 	}
 
 	mut cast_sc := GctCastScratch{}
+	cast_sc.set_stream(stream)
 	defer {
 		cast_sc.free()
 	}

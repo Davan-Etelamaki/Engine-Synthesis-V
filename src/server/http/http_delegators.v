@@ -86,69 +86,12 @@ pub fn (mut h Handler) handle_mcp(req nhttp.Request) nhttp.Response {
 		return infra.err_resp(status, msg, 'unauthorized')
 	}
 	cfg := h.cfg_store.snapshot()
-	mut h_ref := h
-	mut ctx := mcp.McpCtx{
-		served_name:       cfg.served_name
-		max_seq_len:       cfg.max_seq_len
-		auth_ok:           true
-		active_key:        h.active_api_key()
-		session_nonce:     security.generate_content_boundary_nonce()
-		authorize_scope:   fn [mut h_ref] (r nhttp.Request, scope string) (bool, string) {
-			ok, _, err_msg := h_ref.check_scoped_auth(r, scope)
-			return ok, err_msg
-		}
-		props_status:      fn [mut h_ref] (r nhttp.Request) nhttp.Response {
-			return openai.handle_props_status(mut h_ref.openai_st, r)
-		}
-		telemetry_json_fn: fn [mut h_ref] () (string, bool) {
-			resp := h_ref.admin_st.handle_telemetry(nhttp.Request{
-				method: .get
-				url:    '/v1/telemetry'
-			})
-			return resp.body, resp.status_code >= 400
-		}
-		knobs_get_fn:      fn [mut h_ref] () string {
-			return h_ref.cfg_store.snapshot().knobs_json(true)
-		}
-		knobs_set_fn:      fn [mut h_ref] (updates map[string]string) !u64 {
-			return h_ref.apply_knobs_and_sync(updates)
-		}
-		benchmark_fn:      fn [mut h_ref] () nhttp.Response {
-			return h_ref.handle_route(nhttp.Request{
-				method: .get
-				url:    '/admin/benchmark'
-			}, '/admin/benchmark', map[string]string{})
-		}
-		prewarm_fn:        fn [mut h_ref] (prompt string) (int, bool, string) {
-			toks := h_ref.encode_prompt(prompt)
-			if h_ref.opts.model != unsafe { nil } || h_ref.opts.forward_fn != none || h_ref.opts.infer_fn != none {
-				params := contracts.normalize_sampler_params(contracts.SamplerParams{
-					temperature: 0.0
-					max_tokens:  1
-				})
-				loop_dec := contracts.LoopDecision{
-					enable_thinking: false
-					passes:          1
-				}
-				_, _, _, _, _, fin, _ := h_ref.run_scheduled_request_opts(prompt, &params, loop_dec, false,
-					'', '', &infra.RequestForwardExtras{
-						request_id: h_ref.next_req_id('mcp')
-					})
-				if fin == 'overloaded' {
-					return toks.len, false, 'Scheduler queue/batch capacity exceeded'
-				}
-				return toks.len, true, ''
-			}
-			return toks.len, false, ''
-		}
-		csr_search_fn:     fn [mut h_ref] (query string, passages []string, top_k int, dim int) (string, bool) {
-			return h_ref.run_mcp_csr_search(query, passages, top_k, dim)
-		}
-		scrubber_factory:  fn (max_s int, min_l int) contracts.SecretScrubberPort {
-			mut sc := security.new_secret_scrubber(max_s, min_l)
-			return &sc
-		}
-	}
+	mut ctx := h.mcp_ctx_tmpl
+	ctx.served_name = cfg.served_name
+	ctx.max_seq_len = cfg.max_seq_len
+	ctx.auth_ok = true
+	ctx.active_key = h.active_api_key()
+	ctx.session_nonce = security.generate_content_boundary_nonce()
 	return mcp.handle_mcp(mut ctx, req)
 }
 

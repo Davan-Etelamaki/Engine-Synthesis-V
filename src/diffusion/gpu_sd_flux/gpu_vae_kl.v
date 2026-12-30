@@ -23,8 +23,9 @@ fn gvk_bf16_to_f32(b u16) f32 {
 
 struct GvkBufSlot {
 mut:
-	ptr voidptr
-	cap u64
+	ptr    voidptr
+	cap    u64
+	stream cuda.Stream
 }
 
 fn (mut s GvkBufSlot) ensure(bytes u64) !voidptr {
@@ -35,6 +36,9 @@ fn (mut s GvkBufSlot) ensure(bytes u64) !voidptr {
 		return s.ptr
 	}
 	if s.ptr != unsafe { nil } {
+		if s.stream != unsafe { nil } {
+			core.sync_stream_log(s.stream, 'GvkBufSlot.ensure')
+		}
 		cuda.free_device(s.ptr)
 		s.ptr = unsafe { nil }
 		s.cap = 0
@@ -57,6 +61,9 @@ fn (mut s GvkBufSlot) ensure_nchw(c int, h int, w int) !(voidptr, u64) {
 
 fn (mut s GvkBufSlot) free() {
 	if s.ptr != unsafe { nil } {
+		if s.stream != unsafe { nil } {
+			core.sync_stream_log(s.stream, 'GvkBufSlot.free')
+		}
 		cuda.free_device(s.ptr)
 		s.ptr = unsafe { nil }
 		s.cap = 0
@@ -92,6 +99,14 @@ pub fn (mut sc GvkScratch) slot_ptr(idx int) voidptr {
 		return sc.ping.ptr
 	}
 	return sc.pong.ptr
+}
+
+fn (mut sc GvkScratch) set_stream(stream cuda.Stream) {
+	mut slots := [&sc.ping, &sc.pong, &sc.n1, &sc.c1, &sc.n2, &sc.sc, &sc.mean, &sc.std,
+		&sc.attn_q, &sc.attn_k, &sc.attn_v, &sc.attn_o, &sc.attn_s]
+	for mut s in slots {
+		s.stream = stream
+	}
 }
 
 pub fn (mut sc GvkScratch) free() {
@@ -765,6 +780,7 @@ pub fn gpu_vae_kl_decode(mut w gpu_weights.GpuModelWeights, cfg &cpu_arch.VaeKlC
 		}
 	}
 	mut sc := GvkScratch{}
+	sc.set_stream(stream)
 	defer {
 		sc.free()
 	}
@@ -992,6 +1008,7 @@ pub fn gpu_vae_kl_encode(mut w gpu_weights.GpuModelWeights, cfg &cpu_arch.VaeKlC
 		}
 	}
 	mut sc := GvkScratch{}
+	sc.set_stream(stream)
 	defer {
 		sc.free()
 	}

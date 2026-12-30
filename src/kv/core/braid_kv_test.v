@@ -668,3 +668,18 @@ fn test_braid_rls_singular_covariance_bounds_and_struct_literal_compat() {
 	assert lay0.hbm_blocks == 16 && lay0.dram_blocks == 0 && lay0.ssd_blocks == 0
 	assert mc0.predict_us(0, 0) >= 0.0
 }
+
+fn test_braid_decay_and_record_rejects_nan_and_prunes_poisoned() {
+	mut hist := map[int]f64{}
+	hist[1] = 2.0
+	hist[2] = math.nan()
+	hist[3] = math.inf(1)
+	tot := decay_and_record(mut hist, 4, math.nan())
+	assert braid_is_finite(tot) && tot > 2.9 && tot < 3.0
+	assert 2 !in hist && 3 !in hist
+	assert hist[4] == 1.0 && math.abs(hist[1] - 1.96) < 1e-12
+	mut pred := new_tool_demand_predictor(64)
+	pred.decay_factor = math.nan()
+	pred.observe_turn('read_file', 128)
+	assert braid_is_finite(pred.global_total) && pred.global_total == 1.0
+}

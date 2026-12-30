@@ -381,7 +381,7 @@ es_status_t es_graph_registry_select_profile(
     int32_t sm_count,
     es_graph_registry_profile_t* out_profile)
 {
-    if (!out_profile || sm_major <= 0 || sm_count <= 0) return ES_ERR_INVALID_ARG;
+    if (!out_profile || sm_major <= 0 || sm_minor < 0 || sm_count <= 0 || sm_count > 4096) return ES_ERR_INVALID_ARG;
     const int32_t sm_arch = sm_major * 10 + sm_minor;
     out_profile->sm_arch = sm_arch;
     out_profile->supports_pdl = (sm_major >= 9) ? 1 : 0;
@@ -413,16 +413,27 @@ es_status_t es_graph_registry_select_profile(
         // yields 1 MiB on 4 MiB AGX Orin and 0 MiB on <=2 MiB Orin Nano (avoids WARN-skip).
         size_t l2_bytes = (sm_count >= 16) ? (size_t)(4u * 1024u * 1024u) : (size_t)(2u * 1024u * 1024u);
         int dev = -1;
-        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0) {
-            int dmaj = 0, dmin = 0, dsm = 0, dl2 = 0;
-            if (cudaDeviceGetAttribute(&dmaj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                cudaDeviceGetAttribute(&dmin, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                cudaDeviceGetAttribute(&dsm, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
-                cudaDeviceGetAttribute(&dl2, cudaDevAttrL2CacheSize, dev) == cudaSuccess &&
-                dmaj == sm_major && dmin == sm_minor && dsm == sm_count && dl2 > 0) {
-                l2_bytes = (size_t)dl2;
+        bool probe_err = false;
+        if (cudaGetDevice(&dev) == cudaSuccess) {
+            if (dev >= 0) {
+                int dmaj = 0, dmin = 0, dsm = 0, dl2 = 0;
+                const bool attr_ok =
+                    (cudaDeviceGetAttribute(&dmaj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) &&
+                    (cudaDeviceGetAttribute(&dmin, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) &&
+                    (cudaDeviceGetAttribute(&dsm, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess) &&
+                    (cudaDeviceGetAttribute(&dl2, cudaDevAttrL2CacheSize, dev) == cudaSuccess);
+                if (!attr_ok) {
+                    probe_err = true;
+                } else if (dmaj == sm_major && dmin == sm_minor && dsm == sm_count &&
+                           dsm > 0 && dsm <= 4096 &&
+                           dl2 > 0 && (size_t)dl2 <= (size_t)(256u * 1024u * 1024u)) {
+                    l2_bytes = (size_t)dl2;
+                }
             }
         } else {
+            probe_err = true;
+        }
+        if (probe_err) {
             (void)cudaGetLastError();
         }
         out_profile->max_graph_batch = (sm_count >= 16) ? 16 : 8;

@@ -298,7 +298,8 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_deltalog_step_kernel(
                 float a_in = __half2float(a_proj[tok * vh + h]);
                 float b_in = __half2float(b_proj[tok * vh + h]);
                 sh_g_step[t] = dl_safe_g_step(a_log[h], a_in, dt_bias[h]);
-                sh_beta[t]   = isfinite(b_in) ? sigmoid_f(b_in) : (b_in > 0.0f ? 1.0f : 0.0f);
+                sh_beta[t]   = isnan(b_in) ? __int_as_float(0x7fc00000)
+                                           : (isinf(b_in) ? (b_in > 0.0f ? 1.0f : 0.0f) : sigmoid_f(b_in));
             }
             __syncthreads();
 

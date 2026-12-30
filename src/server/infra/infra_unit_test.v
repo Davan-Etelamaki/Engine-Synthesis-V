@@ -264,3 +264,240 @@ fn test_infra_codec_pool_log_and_route_helpers() {
 	n_read := cli.read(mut wire_buf) or { panic(err) }
 	assert wire_buf[..n_read].bytestr().contains('0\r\n\r\n')
 }
+
+fn test_lane_b_pool_trace_store_log_and_tool_delta_fixes() {
+	// 1. HttpBytesPool.acquire(>131072) returns empty slice with cap >= want (no leading NULs).
+	mut hp := new_http_bytes_pool()
+	mut big := hp.acquire(200_000)
+	assert big.len == 0 && big.cap >= 200_000
+	big << 'GET'.bytes()
+	assert big.len == 3 && big.bytestr() == 'GET'
+
+	// 2. TraceChunk.reserved prevents permanent 50k-spin wedge on retry drain.
+	mut ltc := new_live_trace_collector_with_caps(8, 2, 4)
+	sym_id := ltc.intern_symbol('route', '/health')
+	assert sym_id >= 0
+	mut ch := ltc.chunks[0]
+	ch.events[0] = TraceEncounter{
+		sym_id: sym_id
+		ts_ms:  1234
+	}
+	ch.state = live_trace_chunk_full
+	ch.write_idx = u64(ch.cap)
+	ch.reserved = 1
+	ch.committed = 1
+	snap := ltc.snapshot_activity_at('all', 60_000, 2000)
+	assert snap.total_hits == 1
+	assert ch.state == live_trace_chunk_empty
+	assert ch.reserved == 0 && ch.write_idx == 0 && ch.committed == 0
+	assert live_trace_fnv1a_pair('route', '/health') == live_trace_fnv1a_pair('route', '/health')
+
+	// 3. ResponseStateStore rejects entries > max_bytes, defaults created_at, counts all fields.
+	mut rs := new_response_state_store()
+	rs.max_bytes = 600
+	ok_rec := StoredResponse{
+		id:          'r_ok'
+		model:       'm'
+		status:      'completed'
+		output_text: 'hi'
+		created_at:  0
+	}
+	rs.put(&ok_rec)
+	got_ok := rs.get('r_ok') or { panic('expected r_ok stored') }
+	assert got_ok.created_at > 0
+	big_rec := StoredResponse{
+		id:                'r_big'
+		status:            'incomplete'
+		incomplete_reason: 'x'.repeat(700)
+		owner_key_hash:    'h'.repeat(16)
+		media:             [MediaAttachment{ kind: 'image', url: 'u', detail: 'high' }]
+	}
+	assert estimate_stored_response_bytes(&big_rec) > 700 + 256
+	rs.put(&big_rec)
+	assert rs.get('r_big') == none
+	assert rs.get('r_ok') != none
+	// Replacing an existing entry with an oversized payload removes the stale entry.
+	big_replace := StoredResponse{
+		id:                'r_ok'
+		incomplete_reason: 'y'.repeat(700)
+	}
+	rs.put(&big_replace)
+	assert rs.get('r_ok') == none
+	assert rs.total_bytes == 0
+
+	// 4. set_conn_request_context strips req.data and deletes conn_ids when req_id empty.
+	mut box := new_request_id_state_box()
+	set_conn_request_context(box, 12, 'req-12', http.Request{
+		url:  '/v1/chat/completions'
+		data: 'large-request-body'
+	})
+	id1, rq1 := get_conn_request_context(box, 12)
+	assert id1 == 'req-12' && rq1.url == '/v1/chat/completions' && rq1.data == ''
+	set_conn_request_context(box, 12, '', http.Request{
+		url:  '/v1/models'
+		data: 'ignored-body'
+	})
+	id2, rq2 := get_conn_request_context(box, 12)
+	assert id2 == '' && rq2.url == '/v1/models' && rq2.data == ''
+	assert 12 !in box.st.conn_ids
+
+	// 5. StreamedToolArgState tracks raw blank/non-blank, split backslashes, and scalar coercion.
+	hooks := ToolParserHooks{
+		normalize_tool_args_json_fn: fn (args map[string]string, _ string) string {
+			v := args['count'] or { '0' }
+			return '{"count":${v}}'
+		}
+	}
+	mut sas := StreamedToolArgState{}
+	mut out_sb := strings.new_builder(128)
+	out_sb.write_u8(`{`)
+	out_sb.write_string(advance_streamed_tool_arg_with_hooks(hooks, mut sas, &contracts.ToolCallDelta{
+		arg_key:   'path'
+		arg_delta: 'C:'
+	}, ''))
+	out_sb.write_string(advance_streamed_tool_arg_with_hooks(hooks, mut sas, &contracts.ToolCallDelta{
+		arg_key:   'path'
+		arg_delta: '\\'
+	}, ''))
+	out_sb.write_string(advance_streamed_tool_arg_with_hooks(hooks, mut sas, &contracts.ToolCallDelta{
+		arg_key:   'raw'
+		arg_delta: '   '
+		is_raw_json: true
+	}, ''))
+	out_sb.write_string(advance_streamed_tool_arg_with_hooks(hooks, mut sas, &contracts.ToolCallDelta{
+		arg_key:   'raw'
+		arg_delta: ' '
+		is_raw_json: true
+	}, ''))
+	out_sb.write_string(advance_streamed_tool_arg_with_hooks(hooks, mut sas, &contracts.ToolCallDelta{
+		arg_key:   'count'
+		arg_delta: '4'
+	}, '{"properties":{"count":{"type":"integer"}}}'))
+	out_sb.write_string(advance_streamed_tool_arg_with_hooks(hooks, mut sas, &contracts.ToolCallDelta{
+		arg_key:   'count'
+		arg_delta: '2'
+	}, '{"properties":{"count":{"type":"integer"}}}'))
+	out_sb.write_string(closing_tool_args_fragment_with_hooks(hooks, &sas, '{"properties":{"count":{"type":"integer"}}}'))
+	built_args := out_sb.str()
+	assert built_args == '{"path":"C:\\\\","raw":    null,"count":42}', 'got ${built_args}'
+	mut raw_odd := StreamedToolArgState{
+		cur_key:  's'
+		cur_val:  '\x00STREAM'
+		cur_args: 'abc\\'
+	}
+	assert closing_tool_args_fragment_with_hooks(hooks, &raw_odd, '') == '\\"}'
+
+	// 6. ServerInfraState default does not allocate a cancel pipe; RobotsTxtCache caps disallowed at 256.
+	def_st := ServerInfraState{}
+	assert def_st.cancel_pipe == unsafe { nil }
+	mut st := new_server_infra_state(LogConfig{}, TransportConfig{}, ServerToolConfig{}, unsafe { nil })
+	assert st.cancel_pipe == unsafe { nil }
+	st.close_all()
+	mut rc := RobotsTxtCache{}
+	mut rob_sb := strings.new_builder(4096)
+	rob_sb.write_string('User-agent: *\n')
+	for i in 0 .. 300 {
+		rob_sb.write_string('Disallow: /p${i}\n')
+	}
+	rc.put('https://example.com', rob_sb.str(), 10)
+	assert rc.entries['https://example.com'].disallowed.len == 256
+
+	// 7. SSE detection checks non-POST and extra_body.stream; finalize_sse_stream honors !write_ok.
+	is_get_sse, _ := detect_streaming_sse_request(http.Request{
+		method: .get
+		data:   '{"stream":true}'
+	}, '/v1/chat/completions')
+	assert !is_get_sse
+	is_eb_sse, _ := detect_streaming_sse_request(http.Request{
+		method: .post
+		data:   '{"extra_body":{"stream":true}}'
+	}, '/v1/chat/completions')
+	assert is_eb_sse
+	mut emit := SseEmitState{
+		headers_sent: true
+		ended:        false
+		write_ok:     false
+	}
+	mut dummy_conn := net.TcpConn{}
+	finalize_sse_stream(mut dummy_conn, mut emit)
+	assert !emit.ended
+
+	// 8. Admin event diff + publish stays atomic with monotonic seq.
+	st.admin_events.last_state_sig = ''
+	observe_live_admin_events(mut st, 1, 'm1', 0, 0, 0, 0, 0, 0)
+	observe_live_admin_events(mut st, 1, 'm1', 1, 0, 5, 2, 0, 0)
+	observe_live_admin_events(mut st, 1, 'm2', 1, 0, 5, 2, 0, 0)
+	cur_seq, _, _, evs := admin_events_since(mut st, 0, false)
+	assert cur_seq == 2 && evs.len == 2 && evs[0].kind == 'changed' && evs[1].kind == 'index'
+}
+
+fn test_serve_tcp_conn_status() {
+	mut st := new_server_infra_state(LogConfig{}, TransportConfig{
+		read_deadline_sec: 2
+		write_timeout_sec: 2
+	}, ServerToolConfig{}, unsafe { nil })
+	defer {
+		st.close_all()
+	}
+	st.check_loopback_fn = fn (req http.Request, path string) bool {
+		_ = req
+		_ = path
+		return true
+	}
+	st.check_scoped_auth_fn = fn (req http.Request, path string) (bool, http.Status, string) {
+		_ = req
+		_ = path
+		return true, .ok, ''
+	}
+	st.handle_request_fn = fn (req http.Request, peer_ip string, already_admitted bool) http.Response {
+		_ = peer_ip
+		_ = already_admitted
+		if req.url == '/health' {
+			return json_resp(.ok, '{"ok":true}')
+		}
+		return json_resp(.not_found, '{"error":"not_found"}')
+	}
+
+	mut listener := net.listen_tcp(.ip, '127.0.0.1:0')!
+	defer {
+		listener.close() or {}
+	}
+	port := listener.addr()!.port()!
+	addr := '127.0.0.1:${port}'
+
+	// Valid keep-alive pair exercises req_count == 0 and req_count > 0 read paths.
+	mut cli1 := net.dial_tcp(addr)!
+	defer {
+		cli1.close() or {}
+	}
+	mut srv1 := listener.accept()!
+	cli1.write_string('GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\nGET /missing HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n')!
+	status1 := serve_tcp_conn_status(mut st, mut srv1)
+	assert status1 == 404
+	mut buf1 := []u8{len: 2048}
+	mut resp1_sb := strings.new_builder(512)
+	for {
+		n1 := cli1.read(mut buf1) or { break }
+		if n1 <= 0 {
+			break
+		}
+		resp1_sb.write_string(buf1[..n1].bytestr())
+	}
+	resp1 := resp1_sb.str()
+	assert resp1.contains('200 OK') && resp1.contains('{"ok":true}')
+	assert resp1.contains('404 Not Found') && resp1.contains('{"error":"not_found"}')
+
+	// Malformed request returns 400 and exercises drain_before_close_checked -> drain_before_close.
+	mut cli2 := net.dial_tcp(addr)!
+	defer {
+		cli2.close() or {}
+	}
+	mut srv2 := listener.accept()!
+	cli2.write_string('BAD\r\n\r\n')!
+	status2 := serve_tcp_conn_status(mut st, mut srv2)
+	assert status2 == 400
+	mut buf2 := []u8{len: 1024}
+	n2 := cli2.read(mut buf2) or { 0 }
+	resp2 := buf2[..n2].bytestr()
+	assert resp2.contains('400 Bad Request')
+}

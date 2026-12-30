@@ -7,8 +7,10 @@ import server.infra
 import server.wire
 
 import diffusion.core
+import diffusion.engine
 import diffusion.imaging
 import diffusion.ops
+import diffusion.preproc
 import encoding.base64
 import json2
 import net.http
@@ -44,6 +46,65 @@ pub fn parse_image_op_item(raw json2.Any, img_w int, img_h int) !ops.ImageOpItem
 	return image_agent.parse_image_op_item(raw, img_w, img_h)
 }
 
+fn clear_preproc_cache_locked(mut st ImageServerState) {
+	if st.preproc_cache != unsafe { nil } {
+		st.preproc_cache.clear()
+		st.preproc_cache = unsafe { nil }
+	}
+}
+
+// run_image_preprocess_outside_mu holds st.mu only briefly to snapshot engine refs
+// and update counters/health snapshots, running decode/preprocess/PNG-encode under preproc_mu.
+fn (mut irh ImageRoutesHandler) run_image_preprocess_outside_mu(img_b64 string, kind core.PreprocessorKind, params core.PreprocParams, entry_epoch i64) (core.EncodedImage, string, string) {
+	mut st := irh.image_state
+	// Global lock order: st.preproc_mu -> st.mu.
+	st.preproc_mu.@lock()
+	defer {
+		st.preproc_mu.unlock()
+	}
+	st.mu.@lock()
+	if get_image_interrupt_epoch(mut irh) != entry_epoch {
+		st.mu.unlock()
+		return core.EncodedImage{}, 'cancelled', 'image generation cancelled'
+	}
+	if !st.enabled || st.engine == unsafe { nil } {
+		st.mu.unlock()
+		return core.EncodedImage{}, 'unavailable', 'Image engine not configured'
+	}
+	eng_ptr := st.engine
+	cn_dir := st.engine.cfg.controlnet_dir
+	st.mu.unlock()
+
+	if st.preproc_cache == unsafe { nil } {
+		st.preproc_cache = &preproc.NeuralPreprocCache{}
+	}
+	cancel_cb := fn [mut irh, entry_epoch] () bool {
+		return get_image_interrupt_epoch(mut irh) != entry_epoch
+	}
+	mut failed := false
+	mut fail_msg := ''
+	enc := engine.preprocess_image_b64(mut st.preproc_cache, cn_dir, cancel_cb, img_b64, kind,
+		params) or {
+		failed = true
+		fail_msg = err.msg()
+		core.EncodedImage{}
+	}
+	st.mu.@lock()
+	if st.enabled && st.engine == eng_ptr {
+		if failed {
+			st.engine.errors_total++
+		} else {
+			st.engine.preproc_total++
+		}
+		update_image_health_snapshot_locked(st)
+	}
+	st.mu.unlock()
+	if failed {
+		return core.EncodedImage{}, 'preprocess_failed', fail_msg
+	}
+	return enc, '', ''
+}
+
 fn try_neural_subject_mask_with_ctx(mut irh ImageRoutesHandler, rgba []u8, w int, h int, deadline_ns i64, entry_epoch i64) ![]u8 {
 	if get_image_interrupt_epoch(mut irh) != entry_epoch {
 		return error('image_ops cancelled before subject mask')
@@ -51,7 +112,21 @@ fn try_neural_subject_mask_with_ctx(mut irh ImageRoutesHandler, rgba []u8, w int
 	if deadline_ns > 0 && time.sys_mono_now() >= deadline_ns {
 		return error('image_ops deadline exceeded before subject mask')
 	}
+	if w <= 0 || h <= 0 || i64(w) * i64(h) > image_ops_max_pixels || rgba.len != w * h * 4 {
+		return error('invalid RGBA buffer for subject mask: ${w}x${h}')
+	}
+	mut rgb := []u8{len: w * h * 3}
+	for i := 0; i < w * h; i++ {
+		rgb[i * 3] = rgba[i * 4]
+		rgb[i * 3 + 1] = rgba[i * 4 + 1]
+		rgb[i * 3 + 2] = rgba[i * 4 + 2]
+	}
 	mut st := irh.image_state
+	// Global lock order: st.preproc_mu -> st.mu.
+	st.preproc_mu.@lock()
+	defer {
+		st.preproc_mu.unlock()
+	}
 	st.mu.@lock()
 	if get_image_interrupt_epoch(mut irh) != entry_epoch {
 		st.mu.unlock()
@@ -65,35 +140,51 @@ fn try_neural_subject_mask_with_ctx(mut irh ImageRoutesHandler, rgba []u8, w int
 		st.mu.unlock()
 		return error('engine unavailable')
 	}
-	ready := st.engine.ready_neural_preprocessors()
+	eng_ptr := st.engine
+	cn_dir := st.engine.cfg.controlnet_dir
+	st.mu.unlock()
+
+	if st.preproc_cache == unsafe { nil } {
+		st.preproc_cache = &preproc.NeuralPreprocCache{}
+	}
+	ready := st.preproc_cache.ready_neural_preprocessors(cn_dir)
 	// Never threshold colorized ADE20K seg RGB palette luminance (bright sky/walls/floor
 	// would falsely become foreground). Use depth only when ready; otherwise fail cleanly
 	// so execute_image_ops_batch falls back to the classical border-flood-fill path.
 	if 'depth' !in ready {
-		st.mu.unlock()
 		return error('neural_subject_mask_unavailable: raw class-id seg mask unavailable and depth not ready')
 	}
-	kind := core.PreprocessorKind.depth
-	mut rgb := []u8{len: w * h * 3}
-	for i := 0; i < w * h; i++ {
-		rgb[i * 3] = rgba[i * 4]
-		rgb[i * 3 + 1] = rgba[i * 4 + 1]
-		rgb[i * 3 + 2] = rgba[i * 4 + 2]
+	cancel_cb := fn [mut irh, entry_epoch, deadline_ns] () bool {
+		if get_image_interrupt_epoch(mut irh) != entry_epoch {
+			return true
+		}
+		return deadline_ns > 0 && time.sys_mono_now() >= deadline_ns
 	}
-	png := imaging.encode_png(rgb, w, h, 3) or {
-		st.mu.unlock()
-		return err
+	mut failed := false
+	mut fail_msg := ''
+	depth_rgb := st.preproc_cache.run_preproc_rgb(cn_dir, cancel_cb, .depth, rgb, h, w,
+		&core.PreprocParams{}) or {
+		failed = true
+		fail_msg = err.msg()
+		[]u8{}
 	}
-	enc := st.engine.preprocess_image(base64.encode(png), kind, core.PreprocParams{}) or {
-		st.mu.unlock()
-		return err
+	st.mu.@lock()
+	if st.enabled && st.engine == eng_ptr {
+		if failed {
+			st.engine.errors_total++
+		} else {
+			st.engine.preproc_total++
+		}
+		update_image_health_snapshot_locked(st)
 	}
 	st.mu.unlock()
-	dec := imaging.decode_image(enc.data)!
-	if dec.width != w || dec.height != h {
+	if failed {
+		return error(fail_msg)
+	}
+	if depth_rgb.len != w * h * 3 {
 		return error('neural preprocessor returned mismatched dimensions')
 	}
-	mask := depth_map_to_subject_mask(dec.pixels, dec.channels, w, h)
+	mask := depth_map_to_subject_mask(depth_rgb, 3, w, h)
 	if mask.len != w * h || !mask.any(it > 0) {
 		return error('neural_subject_mask_flat: depth map produced empty mask')
 	}

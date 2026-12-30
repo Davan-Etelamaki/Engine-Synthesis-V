@@ -481,7 +481,9 @@ const svgConsts = [
   extractConst("ESV_SSE_MAX_SETTLE_MS"),
   extractConst("ESV_SSE_KEEPALIVE_MS"),
 ].filter(Boolean).join("\n");
+const linkedAbortSrc = extractFn("createLinkedAbortTimeout");
 const reqRawSrc = extractFn("reqRaw");
+const reqJsonSrc = extractFn("reqJson");
 const nearBottomSrc = extractFn("isNearBottom");
 const sseBackoffSrc = extractFn("esvComputeSseBackoffMs");
 const sseHeadersSrc = extractFn("esvBuildSseHeaders");
@@ -519,7 +521,7 @@ const sandbox = {
   XMLSerializer: RealXMLSerializer,
 };
 vm.createContext(sandbox);
-const harnessCode = [svgConsts, sanSrc, snippetSrc, reqRawSrc, nearBottomSrc, sseBackoffSrc, sseHeadersSrc, sseParserSrc, periodicPollSrc, surfaceVisSrc, countCrossSrc, layoutDagSrc, leafPathSrc, splitMdSrc, copyStatusSrc].filter(Boolean).join("\n");
+const harnessCode = [svgConsts, sanSrc, snippetSrc, linkedAbortSrc, reqRawSrc, nearBottomSrc, sseBackoffSrc, sseHeadersSrc, sseParserSrc, periodicPollSrc, surfaceVisSrc, countCrossSrc, layoutDagSrc, leafPathSrc, splitMdSrc, copyStatusSrc].filter(Boolean).join("\n");
 vm.runInContext(harnessCode, sandbox, { filename: "admin_vm_harness" });
 
 const badInputs = [
@@ -654,20 +656,45 @@ assert(src.includes("prompt_tokens_details") && src.includes("asstTurn.cachedTok
 const syncPollerSrc = extractFn("esvSyncFallbackPoller");
 assert(syncPollerSrc, "missing esvSyncFallbackPoller");
 let pollTimerFired = 0;
+let pollTimerId = 100;
+let pollAsyncMode = false;
+const pendingPollResolves = [];
+const pollActiveTimers = new Map();
 const pollSimBox = {
   timer: 0,
   POLL_MS: 2000,
   paused: false,
-  state: { timer: 0, POLL_MS: 2000, paused: false },
+  state: { timer: 0, POLL_MS: 2000, paused: false, pollGen: 0 },
   document: { hidden: false },
   esvSseState: { connected: false, persistentStream: false, usingFallback: false, lastEpoch: 1 },
-  pollAll: () => { pollTimerFired++; },
-  clearInterval: () => {},
-  setInterval: (fn, ms) => { assert.strictEqual(ms, 2000); fn(); return 123; },
+  pollAll: () => {
+    pollTimerFired++;
+    if (pollAsyncMode) {
+      return new Promise((res) => { pendingPollResolves.push(res); });
+    }
+  },
+  clearInterval: (id) => { pollActiveTimers.delete(id); },
+  clearTimeout: (id) => { pollActiveTimers.delete(id); },
+  setInterval: (fn, ms) => {
+    assert.strictEqual(ms, 2000, "pollSimBox setInterval must use POLL_MS=2000");
+    const id = ++pollTimerId;
+    pollActiveTimers.set(id, { fn, ms, kind: "interval" });
+    assert(pollActiveTimers.size <= 1, "pollSimBox activeTimers.size exceeded 1 on setInterval: " + pollActiveTimers.size);
+    return id;
+  },
+  setTimeout: (fn, ms) => {
+    assert.strictEqual(ms, 2000, "pollSimBox setTimeout must use POLL_MS=2000");
+    const id = ++pollTimerId;
+    pollActiveTimers.set(id, { fn, ms, kind: "timeout" });
+    assert(pollActiveTimers.size <= 1, "pollSimBox activeTimers.size exceeded 1 on setTimeout: " + pollActiveTimers.size);
+    return id;
+  },
 };
 vm.createContext(pollSimBox);
 vm.runInContext(periodicPollSrc + "\n" + syncPollerSrc + "\nesvSyncFallbackPoller();", pollSimBox, { filename: "poll_sim" });
-assert.strictEqual(pollTimerFired, 1, "expected periodic REST pollAll() to fire after finite hello/keep-alive snapshot");
+assert.strictEqual(pollActiveTimers.size, 1, "expected exactly 1 active poll timer after esvSyncFallbackPoller()");
+vm.runInContext("esvSyncFallbackPoller();", pollSimBox, { filename: "poll_sim_resync" });
+assert.strictEqual(pollActiveTimers.size, 1, "re-syncing fallback poller must clear prior timer and keep activeTimers.size === 1");
 
 // Verify WP-11b helpers: A1-#85 leaf path, A1-#86 streaming split, A1-#87 queued cap/clipboard/viewport overflow, A1-#76 preview timeout.
 assert(typeof sandbox.esvFormatLeafPath === "function", "missing esvFormatLeafPath");
@@ -820,20 +847,38 @@ visBox.document.hidden = true;
 assert.strictEqual(visBox.esvIsSurfaceVisible(mkPanel(true, "", false, null)), false, "document.hidden must pause polling");
 
 let noSurfPollCalls = 0;
+let noSurfTimerId = 90;
+const noSurfActiveTimers = new Map();
 const noSurfBox = {
   timer: 0,
   POLL_MS: 2000,
   paused: false,
-  state: { timer: 0, POLL_MS: 2000, paused: false },
+  state: { timer: 0, POLL_MS: 2000, paused: false, pollGen: 0 },
   document: { hidden: false, querySelector: () => mkPanel(false, "", false, null) },
   esvSseState: { connected: false, persistentStream: false },
   pollAll: () => { noSurfPollCalls++; },
-  clearInterval: () => {},
-  setInterval: (fn) => { fn(); return 99; },
+  clearInterval: (id) => { noSurfActiveTimers.delete(id); },
+  clearTimeout: (id) => { noSurfActiveTimers.delete(id); },
+  setInterval: (fn, ms) => {
+    assert.strictEqual(ms, 2000, "noSurfBox setInterval must use POLL_MS=2000");
+    const id = ++noSurfTimerId;
+    noSurfActiveTimers.set(id, { fn, ms, kind: "interval" });
+    assert(noSurfActiveTimers.size <= 1, "noSurfBox activeTimers.size exceeded 1 on setInterval: " + noSurfActiveTimers.size);
+    return id;
+  },
+  setTimeout: (fn, ms) => {
+    assert.strictEqual(ms, 2000, "noSurfBox setTimeout must use POLL_MS=2000");
+    const id = ++noSurfTimerId;
+    noSurfActiveTimers.set(id, { fn, ms, kind: "timeout" });
+    assert(noSurfActiveTimers.size <= 1, "noSurfBox activeTimers.size exceeded 1 on setTimeout: " + noSurfActiveTimers.size);
+    return id;
+  },
 };
 vm.createContext(noSurfBox);
 vm.runInContext(periodicPollSrc + "\n" + surfaceVisSrc + "\n" + syncPollerSrc + "\nesvSyncFallbackPoller();", noSurfBox, { filename: "nosurf_sim" });
-assert.strictEqual(noSurfPollCalls, 0, "no-surface poll tick must NOT invoke pollAll() when active panel is inactive/hidden");
+assert.strictEqual(noSurfActiveTimers.size, 1, "noSurfBox expected exactly 1 active timer after schedule");
+vm.runInContext("esvSyncFallbackPoller();", noSurfBox, { filename: "nosurf_resync" });
+assert.strictEqual(noSurfActiveTimers.size, 1, "noSurfBox expected exactly 1 active timer after re-sync");
 
 let edgeTimerId = 0;
 let edgeClears = 0;
@@ -991,5 +1036,258 @@ const iouNeg = checkLayoutBoundsParity(
 assert.strictEqual(iouNeg.ok, false, "shifted a11y box must fail layout-bounds IoU parity");
 assert.strictEqual(iouNeg.failures.length, 1, "expected 1 IoU failure for shifted box");
 
-console.log("PASS [admin_ui_runtime_gate]: node --check + real DOM/SVG VM harness (12 attacks + local url(#g) + WP-11b + WP-11c A1-#77/#89 + A2-N2 IoU) + action DOM IDs=" + checkedIds + " GREEN (" + jsLabel + ")");
+async function runAsyncVmChecks() {
+  // 1. Non-overlapping fallback poller + generation token re-sync verification.
+  const [[firstPollId, firstPollEntry]] = Array.from(pollActiveTimers.entries());
+  assert.strictEqual(firstPollEntry.kind, "timeout", "esvSyncFallbackPoller must use non-overlapping setTimeout, not setInterval");
+  pollAsyncMode = true;
+  pollActiveTimers.delete(firstPollId);
+  const tick1 = firstPollEntry.fn();
+  assert.strictEqual(pollTimerFired, 1, "expected periodic REST pollAll() to fire after finite hello/keep-alive snapshot");
+  assert.strictEqual(pendingPollResolves.length, 1, "expected deferred pollAll promise");
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.strictEqual(pollActiveTimers.size, 0, "no second poll timer may be armed while pollAll() is in flight");
+  pendingPollResolves.shift()();
+  await tick1;
+  await Promise.resolve();
+  assert.strictEqual(pollActiveTimers.size, 1, "expected exactly 1 next poll timer after pollAll() resolves");
+  const [[secondPollId, secondPollEntry]] = Array.from(pollActiveTimers.entries());
+  assert.strictEqual(secondPollEntry.kind, "timeout", "rescheduled poll timer must use setTimeout");
+  assert.strictEqual(secondPollEntry.ms, 2000, "rescheduled poll timer must use POLL_MS=2000");
+
+  // Re-sync while pollAll() is in flight must invalidate stale tick via pollGen even when new generation has state.timer === 0.
+  pollActiveTimers.delete(secondPollId);
+  const tick2 = secondPollEntry.fn();
+  assert.strictEqual(pollTimerFired, 2, "expected second pollAll() invocation");
+  assert.strictEqual(pollActiveTimers.size, 0, "no timer armed while second pollAll() is in flight");
+  const resolve2 = pendingPollResolves.shift();
+  vm.runInContext("esvSyncFallbackPoller();", pollSimBox, { filename: "poll_sim_inflight_resync" });
+  assert.strictEqual(pollActiveTimers.size, 1, "in-flight re-sync must arm exactly 1 new generation timer");
+  const [[genPollId, genPollEntry]] = Array.from(pollActiveTimers.entries());
+  assert.strictEqual(genPollEntry.kind, "timeout", "re-synced poll timer must use setTimeout");
+  pollActiveTimers.delete(genPollId);
+  const tNew = genPollEntry.fn();
+  assert.strictEqual(pollTimerFired, 3, "expected new generation pollAll() invocation");
+  assert.strictEqual(pollSimBox.state.timer, 0, "new generation tick must clear state.timer to 0 while in flight");
+  assert.strictEqual(pollActiveTimers.size, 0, "no timer armed while new generation pollAll() is in flight");
+  const resolveNew = pendingPollResolves.shift();
+  resolve2();
+  await tick2;
+  await Promise.resolve();
+  assert.strictEqual(pollActiveTimers.size, 0, "stale in-flight tick must bail out via pollGen and NOT reschedule while new generation pollAll() has state.timer === 0");
+  resolveNew();
+  await tNew;
+  await Promise.resolve();
+  assert.strictEqual(pollActiveTimers.size, 1, "active generation tick must reschedule exactly 1 timer after resolving");
+  pollSimBox.paused = true;
+  pollSimBox.state.paused = true;
+  vm.runInContext("esvSyncFallbackPoller();", pollSimBox, { filename: "poll_sim_pause" });
+  assert.strictEqual(pollActiveTimers.size, 0, "pausing fallback poller must clear active timer");
+
+  // 2. Hidden/inactive surface poll tick must not invoke pollAll() and must keep <= 1 active timer.
+  const [[noSurfId, noSurfEntry]] = Array.from(noSurfActiveTimers.entries());
+  assert.strictEqual(noSurfEntry.kind, "timeout", "noSurfBox must use non-overlapping setTimeout, not setInterval");
+  noSurfActiveTimers.delete(noSurfId);
+  await noSurfEntry.fn();
+  await Promise.resolve();
+  assert.strictEqual(noSurfPollCalls, 0, "no-surface poll tick must NOT invoke pollAll() when active panel is inactive/hidden");
+  assert(noSurfActiveTimers.size <= 1, "noSurfBox must keep activeTimers.size <= 1 after tick");
+
+  // 3. reqJson VM runtime tests: abort forwarding, timeout during r.text(), double-abort safety, and non-2xx formatting.
+  if (src.includes("function reqJson(")) {
+    assert(reqJsonSrc, "missing reqJson in " + jsPath);
+    let rjTimerId = 500;
+    let rjTimersScheduled = 0;
+    const rjTimers = new Map();
+    let rjFetchHandler = null;
+    const rjBox = {
+      AbortController,
+      Error,
+      JSON,
+      Number,
+      String,
+      apiKey: () => "sk-test-123456",
+      setTimeout: (fn, ms) => {
+        rjTimersScheduled++;
+        const id = ++rjTimerId;
+        rjTimers.set(id, { fn, ms });
+        return id;
+      },
+      clearTimeout: (id) => { rjTimers.delete(id); },
+      fetch: (url, opts) => rjFetchHandler(url, opts),
+    };
+    vm.createContext(rjBox);
+    vm.runInContext([linkedAbortSrc, reqRawSrc, reqJsonSrc].filter(Boolean).join("\n"), rjBox, { filename: "reqjson_sim" });
+
+    // 3a. Live caller signal abort forwarding + listener & timer cleanup.
+    let forwardedSig = null;
+    rjFetchHandler = (_url, opts) => {
+      forwardedSig = opts.signal;
+      return new Promise((_res, rej) => {
+        opts.signal.addEventListener("abort", () => {
+          const e = new Error("aborted");
+          e.name = "AbortError";
+          rej(e);
+        }, { once: true });
+      });
+    };
+    const callerAc = new AbortController();
+    let addedAbortListeners = 0;
+    let removedAbortListeners = 0;
+    const origAdd = callerAc.signal.addEventListener.bind(callerAc.signal);
+    const origRem = callerAc.signal.removeEventListener.bind(callerAc.signal);
+    callerAc.signal.addEventListener = (ev, fn, opt) => { if (ev === "abort") addedAbortListeners++; return origAdd(ev, fn, opt); };
+    callerAc.signal.removeEventListener = (ev, fn, opt) => { if (ev === "abort") removedAbortListeners++; return origRem(ev, fn, opt); };
+    const pAbort = rjBox.reqJson("/v1/abort-test", "GET", undefined, callerAc.signal, 5000);
+    assert(forwardedSig && forwardedSig.aborted === false, "reqJson must forward live abort signal to fetch");
+    assert.strictEqual(rjTimers.size, 1, "reqJson must arm 1 timeout for explicit timeoutMs");
+    callerAc.abort("caller-cancel");
+    assert.strictEqual(forwardedSig.aborted, true, "caller signal abort must propagate to reqRaw/fetch signal");
+    let abortErr = null;
+    try { await pAbort; } catch (e) { abortErr = e; }
+    assert(abortErr && abortErr.name === "AbortError", "expected AbortError from caller-aborted reqJson");
+    assert.strictEqual(rjTimers.size, 0, "reqJson must clear timeout on caller abort");
+    assert.strictEqual(removedAbortListeners, addedAbortListeners, "reqJson must remove caller abort listener on cleanup");
+
+    // 3b. Already-aborted caller signal skips setTimeout and forwards aborted signal.
+    const preAc = new AbortController();
+    preAc.abort("already-aborted");
+    const schedBeforePre = rjTimersScheduled;
+    let preSig = null;
+    rjFetchHandler = (_url, opts) => {
+      preSig = opts.signal;
+      const e = new Error("pre-aborted");
+      e.name = "AbortError";
+      return Promise.reject(e);
+    };
+    let preErr = null;
+    try { await rjBox.reqJson("/v1/pre-abort", "GET", undefined, preAc.signal, 5000); } catch (e) { preErr = e; }
+    assert(preErr && preErr.name === "AbortError", "expected AbortError for pre-aborted signal");
+    assert(preSig && preSig.aborted === true, "pre-aborted signal must reach fetch already aborted");
+    assert.strictEqual(rjTimersScheduled, schedBeforePre, "already-aborted signal must skip arming setTimeout");
+
+    // 3c. Timeout firing during r.text() (after response headers resolve) aborts body read.
+    let bodySig = null;
+    let textEntered = false;
+    let markTextStarted = null;
+    const textStarted = new Promise((res) => { markTextStarted = res; });
+    rjFetchHandler = (_url, opts) => {
+      bodySig = opts.signal;
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        text: () => new Promise((_res, rej) => {
+          textEntered = true;
+          if (markTextStarted) markTextStarted();
+          if (opts.signal.aborted) {
+            const e = new Error("body-read-timeout");
+            e.name = "AbortError";
+            rej(e);
+            return;
+          }
+          opts.signal.addEventListener("abort", () => {
+            const e = new Error("body-read-timeout");
+            e.name = "AbortError";
+            rej(e);
+          }, { once: true });
+        }),
+      });
+    };
+    const pBodyTimeout = rjBox.reqJson("/v1/slow-body", "GET", undefined, undefined, 250);
+    await textStarted;
+    assert.strictEqual(textEntered, true, "expected reqJson to enter r.text() before firing body timeout");
+    assert.strictEqual(rjTimers.size, 1, "reqJson timeout must stay armed while awaiting r.text()");
+    const [[bodyTimerId, bodyTimerEntry]] = Array.from(rjTimers.entries());
+    assert.strictEqual(bodyTimerEntry.ms, 250, "reqJson body timeout delay mismatch");
+    rjTimers.delete(bodyTimerId);
+    bodyTimerEntry.fn();
+    assert(bodySig && bodySig.aborted === true, "timeout during r.text() must abort linked signal");
+    let bodyErr = null;
+    try { await pBodyTimeout; } catch (e) { bodyErr = e; }
+    assert(bodyErr && bodyErr.message === "body-read-timeout", "expected r.text() abort error on body timeout");
+    assert.strictEqual(rjTimers.size, 0, "reqJson must clear body timeout in finally");
+
+    // 3d. Double-abort safety (caller abort + timeout callback both firing without uncaught errors).
+    let dblSig = null;
+    rjFetchHandler = (_url, opts) => {
+      dblSig = opts.signal;
+      return new Promise((_res, rej) => {
+        opts.signal.addEventListener("abort", () => {
+          const e = new Error("double-aborted");
+          e.name = "AbortError";
+          rej(e);
+        }, { once: true });
+      });
+    };
+    const dblAc = new AbortController();
+    const pDbl = rjBox.reqJson("/v1/dbl-abort", "GET", undefined, dblAc.signal, 1000);
+    assert.strictEqual(rjTimers.size, 1, "expected 1 timer for double-abort test");
+    const [[dblTimerId, dblTimerEntry]] = Array.from(rjTimers.entries());
+    dblAc.abort("first-abort");
+    rjTimers.delete(dblTimerId);
+    dblTimerEntry.fn();
+    dblAc.abort("second-abort");
+    let dblErr = null;
+    try { await pDbl; } catch (e) { dblErr = e; }
+    assert(dblSig && dblSig.aborted === true, "double-abort test signal must be aborted");
+    assert(dblErr && dblErr.name === "AbortError", "expected clean AbortError on double-abort");
+    assert.strictEqual(rjTimers.size, 0, "timers must be empty after double-abort cleanup");
+
+    // 3e. Non-2xx [code] message error formatting (err.status) + 2xx JSON parse.
+    rjFetchHandler = () => Promise.resolve({
+      ok: false,
+      status: 503,
+      text: () => Promise.resolve(JSON.stringify({ error: { code: "model_busy", message: "GPU queue full" } })),
+    });
+    let httpErr = null;
+    try { await rjBox.reqJson("/v1/gen", "POST", "{}", undefined, 0); } catch (e) { httpErr = e; }
+    assert(httpErr, "expected non-2xx reqJson to throw");
+    assert.strictEqual(httpErr.status, 503, "err.status must match HTTP status 503");
+    assert.strictEqual(httpErr.message, "/v1/gen -> HTTP 503: [model_busy] GPU queue full", "unexpected non-2xx [code] message formatting: " + httpErr.message);
+
+    rjFetchHandler = () => Promise.resolve({
+      ok: true,
+      status: 200,
+      text: () => Promise.resolve(JSON.stringify({ ok: true, count: 42 })),
+    });
+    const okJson = await rjBox.reqJson("/v1/ok", "GET", undefined, undefined, 1000);
+    assert.strictEqual(okJson.ok, true, "2xx reqJson parse ok mismatch");
+    assert.strictEqual(okJson.count, 42, "2xx reqJson parse count mismatch");
+    assert.strictEqual(rjTimers.size, 0, "timers must be cleaned up after 2xx reqJson");
+
+    // 3f. setTimeout throwing inside createLinkedAbortTimeout must clean up caller abort listener.
+    const throwAc = new AbortController();
+    let throwAdded = 0;
+    let throwRemoved = 0;
+    const origTAdd = throwAc.signal.addEventListener.bind(throwAc.signal);
+    const origTRem = throwAc.signal.removeEventListener.bind(throwAc.signal);
+    throwAc.signal.addEventListener = (ev, fn, opt) => { if (ev === "abort") throwAdded++; return origTAdd(ev, fn, opt); };
+    throwAc.signal.removeEventListener = (ev, fn, opt) => { if (ev === "abort") throwRemoved++; return origTRem(ev, fn, opt); };
+    const origSetTimeout = rjBox.setTimeout;
+    rjBox.setTimeout = () => { throw new Error("timer-quota-exceeded"); };
+    let timerThrowErr = null;
+    try { await rjBox.reqJson("/v1/throw-timer", "GET", undefined, throwAc.signal, 500); } catch (e) { timerThrowErr = e; }
+    rjBox.setTimeout = origSetTimeout;
+    assert(timerThrowErr && timerThrowErr.message === "timer-quota-exceeded", "expected setTimeout error to propagate");
+    assert(throwAdded === 1 && throwRemoved === 1, "expected caller abort listener cleanup when setTimeout throws (added=" + throwAdded + ", removed=" + throwRemoved + ")");
+  }
+}
+
+let asyncChecksCompleted = false;
+process.on("beforeExit", () => {
+  if (!asyncChecksCompleted) {
+    console.error("FAIL [admin_ui_runtime_gate]: async VM checks exited before completion (unresolved promise)");
+    process.exit(1);
+  }
+});
+
+runAsyncVmChecks().then(() => {
+  asyncChecksCompleted = true;
+  console.log("PASS [admin_ui_runtime_gate]: node --check + real DOM/SVG VM harness (12 attacks + local url(#g) + WP-11b + WP-11c A1-#77/#89 + A2-N2 IoU + poller/reqJson async) + action DOM IDs=" + checkedIds + " GREEN (" + jsLabel + ")");
+}).catch((err) => {
+  asyncChecksCompleted = true;
+  console.error(err);
+  process.exit(1);
+});
 '

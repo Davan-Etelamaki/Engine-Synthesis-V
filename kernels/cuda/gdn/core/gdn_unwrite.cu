@@ -6,21 +6,18 @@ namespace {
 
 constexpr int UNW_TRACK_THREADS = 128; // 4 warps, covers dk <= 128
 constexpr int UNW_TRACK_WARPS = UNW_TRACK_THREADS / 32;
+static_assert(UNW_TRACK_WARPS >= 1 && UNW_TRACK_WARPS * 32 == UNW_TRACK_THREADS,
+    "UNW_TRACK_THREADS must be an exact positive multiple of warp size");
+static_assert(UNW_TRACK_THREADS >= GDN_MAX_D,
+    "UNW_TRACK_THREADS must cover GDN_MAX_D");
 constexpr int UNW_APPLY_K_TILE = 8;
 constexpr int UNW_APPLY_R_TILE = 8;
 
-__device__ __forceinline__ half unw_clamp_f16_rn(float v) {
-    constexpr float FP16_MAX = 65504.0f;
-    if (isnan(v)) return __float2half_rn(0.0f);
-    if (v > FP16_MAX) return __float2half_rn(FP16_MAX);
-    if (v < -FP16_MAX) return __float2half_rn(-FP16_MAX);
-    return __float2half_rn(v);
-}
-
 // arXiv:2612.04321 (Unwrite): Track low-rank excision factor U[nh_v, dk, rank]
 // across subsequent tokens: U <- alpha * (U - beta * k * (k^T U)).
-// Enforces alpha in [0, 1], exact alpha == 0 fast-zero, non-finite k/U guards,
-// and spectral contraction 0 <= beta_eff * ||k||^2 <= 2.
+// Host validates finite alpha in [0, 1] and beta >= 0 fail-closed.
+// Enforces spectral contraction 0 <= beta_eff * ||k||^2 <= 2 on finite keys;
+// propagates qNaN/Inf without masking on non-finite k or U.
 // grid = (nh_v), block = (128).
 __global__ void gdn_unwrite_track_delta_f16_kernel(
     float* __restrict__ u_buf_f32,
@@ -33,7 +30,9 @@ __global__ void gdn_unwrite_track_delta_f16_kernel(
     int32_t rank)
 {
     es_internal::es_pdl_wait();
-    __shared__ float sh_warp[UNW_TRACK_WARPS][5];
+    __shared__ float sh_warp[UNW_TRACK_WARPS][4];
+    __shared__ float sh_k_sq[UNW_TRACK_WARPS];
+    __shared__ uint8_t sh_k_ok[UNW_TRACK_WARPS];
 
     const int h = blockIdx.x;
     const int kg = h / group_factor;
@@ -44,22 +43,8 @@ __global__ void gdn_unwrite_track_delta_f16_kernel(
 
     float* u_head = u_buf_f32 + (int64_t)h * dk * rank;
 
-    // Exact alpha == 0 (or invalid non-finite/out-of-range alpha) fast-zero branch
-    // so 0.0f * Inf = NaN can never occur on stale/poisoned U rows.
-    const bool alpha_valid = isfinite(alpha) && alpha >= 0.0f && alpha <= 1.0f;
-    if (!alpha_valid || alpha == 0.0f) {
-        if (active) {
-            for (int r = 0; r < rank; ++r) {
-                u_head[(int64_t)i * rank + r] = 0.0f;
-            }
-        }
-        gdn_pdl_trigger();
-        return;
-    }
-
-    const float k_raw = active ? __half2float(k_f16[(int64_t)kg * dk + i]) : 0.0f;
-    const bool k_ok = isfinite(k_raw);
-    const float ki = k_ok ? k_raw : 0.0f;
+    const float ki = active ? __half2float(k_f16[(int64_t)kg * dk + i]) : 0.0f;
+    const bool k_ok = !active || isfinite(ki);
     float beta_eff = 0.0f;
 
     for (int r_base = 0; r_base < rank; r_base += 4) {
@@ -97,19 +82,23 @@ __global__ void gdn_unwrite_track_delta_f16_kernel(
                 ks += __shfl_xor_sync(0xFFFFFFFFu, ks, mask);
             }
             if (lane == 0) {
-                sh_warp[warp_id][4] = warp_k_ok ? ks : -1.0f;
+                sh_k_sq[warp_id] = ks;
+                sh_k_ok[warp_id] = warp_k_ok ? 1u : 0u;
             }
         }
         __syncthreads();
 
         if (r_base == 0) {
-            const float w0 = sh_warp[0][4];
-            const float w1 = sh_warp[1][4];
-            const float w2 = sh_warp[2][4];
-            const float w3 = sh_warp[3][4];
-            const bool all_k_ok = (w0 >= 0.0f) && (w1 >= 0.0f) && (w2 >= 0.0f) && (w3 >= 0.0f);
-            const float k_norm_sq = (w0 + w1) + (w2 + w3);
-            if (all_k_ok && isfinite(k_norm_sq) && k_norm_sq > 0.0f && isfinite(beta) && beta > 0.0f) {
+            bool all_k_ok = true;
+            float k_norm_sq = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < UNW_TRACK_WARPS; ++w) {
+                all_k_ok = all_k_ok && (sh_k_ok[w] != 0u);
+                k_norm_sq += sh_k_sq[w];
+            }
+            if (!all_k_ok || !isfinite(k_norm_sq)) {
+                beta_eff = __int_as_float(0x7fc00000);
+            } else if (k_norm_sq > 0.0f && beta > 0.0f) {
                 beta_eff = (beta * k_norm_sq > 2.0f) ? (2.0f / k_norm_sq) : beta;
             } else {
                 beta_eff = 0.0f;
@@ -119,18 +108,21 @@ __global__ void gdn_unwrite_track_delta_f16_kernel(
         if (active) {
             float* u_row = u_head + (int64_t)i * rank + r_base;
             const float neg_beta_ki = -beta_eff * ki;
+            const bool k_bad = isnan(beta_eff);
             #pragma unroll
             for (int c = 0; c < 4; ++c) {
                 if (c < r_len) {
-                    if (beta_eff == 0.0f) {
-                        u_row[c] = isfinite(u_val[c]) ? (alpha * u_val[c]) : 0.0f;
+                    if (k_bad) {
+                        u_row[c] = __int_as_float(0x7fc00000);
+                    } else if (beta_eff == 0.0f) {
+                        u_row[c] = alpha * u_val[c];
                     } else {
-                        const float dot = (sh_warp[0][c] + sh_warp[1][c])
-                                        + (sh_warp[2][c] + sh_warp[3][c]);
-                        const float next_u = (isfinite(dot) && isfinite(u_val[c]))
-                            ? (alpha * fmaf(neg_beta_ki, dot, u_val[c]))
-                            : 0.0f;
-                        u_row[c] = isfinite(next_u) ? next_u : 0.0f;
+                        float dot = 0.0f;
+                        #pragma unroll
+                        for (int w = 0; w < UNW_TRACK_WARPS; ++w) {
+                            dot += sh_warp[w][c];
+                        }
+                        u_row[c] = alpha * fmaf(neg_beta_ki, dot, u_val[c]);
                     }
                 }
             }
@@ -209,7 +201,7 @@ __global__ void gdn_unwrite_apply_f16_kernel(
             int i = i_base + m;
             if (i < dk) {
                 int64_t idx = (int64_t)i * dv + j;
-                s_head[idx] = unw_clamp_f16_rn(__half2float(s_head[idx]) + acc[m]);
+                s_head[idx] = __float2half_rn(__half2float(s_head[idx]) + acc[m]);
             }
         }
     }

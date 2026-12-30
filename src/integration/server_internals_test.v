@@ -899,11 +899,16 @@ fn test_r8_w1_responses_gbnf_numeric_strings_and_eof_fc_closure() {
 
 	// Streaming /v1/responses closes active function_call item on EOF.
 	mut st := openai.ResponsesStreamState{
-		tc_streaming: true
-		tc_id:        'fc_1'
-		tc_call_id:   'call_1'
-		tc_name:      'lookup'
-		tc_cur_key:   'q'
+		tc_streaming:      true
+		tc_id:             'fc_1'
+		tc_call_id:        'call_1'
+		tc_name:           'lookup'
+		tool_parser_hooks: si_tool_parser_hooks()
+		tc_arg_st:         infra.StreamedToolArgState{
+			cur_key:  'q'
+			cur_val:  '\x00STREAM'
+			cur_args: 'abc'
+		}
 	}
 	st.tc_args_sb.write_string('{"q":"abc')
 	mut ev_box := &infra.SseEmitState{}
@@ -915,9 +920,13 @@ fn test_r8_w1_responses_gbnf_numeric_strings_and_eof_fc_closure() {
 	assert !st.tc_streaming
 	ev_out := ev_box.text_sb.str()
 	assert ev_out.contains('response.function_call_arguments.delta|')
+	assert ev_out.contains('"delta":"\\"}"')
 	assert ev_out.contains('response.function_call_arguments.done|')
+	assert ev_out.contains('"arguments":"{\\"q\\":\\"abc\\"}"')
 	assert ev_out.contains('response.output_item.done|')
+	assert st.tool_calls.len == 1 && st.tool_calls[0].arguments == '{"q":"abc"}'
 	assert st.completed_items.len == 1 && st.completed_items[0].contains('"status":"incomplete"')
+	assert st.completed_items[0].contains('"arguments":"{\\"q\\":\\"abc\\"}"')
 
 	// Streamed chat tool arg pair applies normalize_tool_args_json schema coercion.
 	schema := '{"type":"object","properties":{"limit":{"type":"integer"},"exact":{"type":"boolean"}}}'

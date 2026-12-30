@@ -625,6 +625,7 @@ fn test_multimodal_cache_raw_registration_best_effort_preserves_embeds() {
 	assert c.insert_owned_image('raw:reuse', 7, reuse_raw)
 	assert (c.get_image_tokens('raw:reuse') or { -1 }) == 7
 	assert c.get_image_ptr('raw:reuse') != none
+	c.release_image_ptr('raw:reuse')
 	assert c.get_embeds_by_sha256(sha) != none
 }
 

@@ -411,3 +411,57 @@ fn test_replay_sam_ingest_amortization_long_context() {
 	assert sam.dirty_steps == 0
 	assert !sam.stats_dirty
 }
+
+fn test_dual_hash_suffix_index_tokens_bounded_at_max() {
+	mut idx := DualHashSuffixIndex{}
+	chunk := []u32{len: 2048, init: u32(index + 1)}
+	for _ in 0 .. 24 {
+		idx.ingest(chunk)
+		assert idx.tokens.len <= suffix_dh_max_tokens, 'DualHashSuffixIndex.tokens exceeded cap: ${idx.tokens.len} > ${suffix_dh_max_tokens}'
+	}
+	assert idx.tokens.len > 0 && idx.tokens.len <= suffix_dh_max_tokens
+	// Post-trim probe_bucket lookup & sentinel-boundary checks (disjoint token ranges).
+	mut trim_idx := DualHashSuffixIndex{}
+	evicted_head := [u32(90001), 90002, 90003, 90004, 90005, 90006, 90007, 90008, 90009, 90010]
+	trim_idx.ingest(evicted_head)
+	filler := []u32{len: suffix_dh_max_tokens - 20, init: u32(index + 100)}
+	trim_idx.ingest(filler)
+	tail_a := [u32(70001), 70002, 70003, 70004, 70005, 70006, 70007, 70008, 70009, 70010]
+	tail_b := [u32(80001), 80002, 80003, 80004, 80005, 80006, 80007, 80008, 80009, 80010]
+	trim_idx.ingest(tail_a)
+	trim_idx.ingest(tail_b)
+	assert trim_idx.tokens.len <= suffix_dh_max_tokens
+	assert trim_idx.probe_bucket(evicted_head[..8], 8, 4, 0.5).len == 0, 'evicted head must not remain probeable after trim'
+	assert trim_idx.probe_bucket(tail_a[..8], 8, 4, 0.5) == [u32(70009), 70010], 'retained trailing 8-gram must still match after trim'
+	assert trim_idx.probe_bucket(tail_b[..3], 3, 2, 0.5) == [u32(80004), 80005], 'retained trailing 3-gram must still match after trim'
+	cross_sent := [u32(70008), 70009, 70010, 80001, 80002, 80003, 80004, 80005]
+	assert trim_idx.probe_bucket(cross_sent, 8, 2, 0.5).len == 0, 'probe_bucket must never match across sentinel boundary'
+	// Single ingest larger than suffix_dh_max_tokens keeps trailing window only.
+	huge := []u32{len: suffix_dh_max_tokens + 1024, init: u32(index + 100)}
+	idx.ingest(huge)
+	assert idx.tokens.len == suffix_dh_max_tokens
+	assert idx.tokens[idx.tokens.len - 1] == huge[huge.len - 1]
+	// SuffixIndex uses two-generation atomic epoch rotation (<= 65536 total keys per table)
+	// so recent keys stay searchable across rotation without mid-update full-table wipes.
+	mut si := new_suffix_index(8)
+	mut uniq := []u32{cap: 70000}
+	for i := 0; i < 70000; i++ {
+		uniq << u32(i + 1)
+	}
+	si.update(uniq)
+	assert si.epoch > 0, 'expected epoch rotation past suffix_index_gen_max_keys'
+	assert si.short_table.len + si.prev_short.len <= suffix_index_max_keys, 'short tables exceeded cap'
+	assert si.long_table.len + si.prev_long.len <= suffix_index_max_keys, 'long tables exceeded cap'
+	assert si.short_table.len <= suffix_index_gen_max_keys
+	assert si.long_table.len <= suffix_index_gen_max_keys
+	latest_h3 := hash_slice(uniq, uniq.len - 2, suffix_short_k)
+	latest_h8 := hash_slice(uniq, uniq.len - 2, suffix_long_k)
+	assert latest_h3 in si.short_table, 'short_table must retain newest key after epoch rotation'
+	assert latest_h8 in si.long_table, 'long_table must retain newest key after epoch rotation'
+	// Verify a key from the previous generation (prior to last rotation) remains searchable in prev_*.
+	assert si.prev_short.len > 0 && si.prev_long.len > 0, 'previous generation must retain keys across rotation'
+	mut probe := uniq.clone()
+	probe << uniq[uniq.len - 20..uniq.len - 10]
+	pm := si.match_fast(probe, 4)
+	assert pm.matched >= 8 && pm.draft.len == 4, 'recent key must remain matchable after rotation'
+}

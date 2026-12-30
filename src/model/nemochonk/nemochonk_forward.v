@@ -301,6 +301,23 @@ pub fn (mut m NemoChonkEngine) run_nemochonk_forward(batch &infra.ForwardBatch) 
 	for sid in slot_ids {
 		prev_kv_lens << m.nc.dsa.dsa_kv_lens[sid]
 	}
+	mut kv_lens_dirty := false
+	mut kv_lens_needs_sync := false
+	defer {
+		if kv_lens_dirty {
+			if kv_lens_needs_sync && stream != unsafe { nil } {
+				rc_rb := cuda.stream_synchronize(stream)
+				if rc_rb != 0 {
+					eprintln('[nemochonk_forward] WARN: rollback stream_synchronize rc=${rc_rb}')
+				}
+			}
+			for b, sid in slot_ids {
+				if sid >= 0 && sid < m.nc.dsa.dsa_kv_lens.len && b < prev_kv_lens.len {
+					m.nc.dsa.dsa_kv_lens[sid] = prev_kv_lens[b]
+				}
+			}
+		}
+	}
 
 	// Flush pending post-prefill or skipped-MTP hidden states for every slot
 	// BEFORE snapshot_nemochonk_slot so both stride==1 decode and stride>=2
@@ -459,6 +476,8 @@ pub fn (mut m NemoChonkEngine) run_nemochonk_forward(batch &infra.ForwardBatch) 
 		for sid in slot_ids {
 			m.nc.dsa.dsa_kv_lens[sid] += 1
 		}
+		kv_lens_dirty = true
+		kv_lens_needs_sync = true
 		if m.nc.dsa.dsa_use_fp8 {
 			nc_check(cuda.nc_dsa_kv_append_batched_dpos_fp8(unsafe { nil }, unsafe { nil },
 				unsafe { nil }, unsafe { &voidptr(nil) }, unsafe { &voidptr(nil) },
@@ -537,6 +556,8 @@ pub fn (mut m NemoChonkEngine) run_nemochonk_forward(batch &infra.ForwardBatch) 
 		graph_replayed = m.nc.graphs.verify_graph.launch_entry(mut entry, key, stride, 0, &m.streams)!
 		// Advance KV length immediately after the graph launch commits KV writes on stream.
 		m.nc.dsa.dsa_kv_lens[sid] += stride
+		kv_lens_dirty = true
+		kv_lens_needs_sync = true
 		if m.nc.dsa.dsa_use_fp8 {
 			nc_check(cuda.nc_dsa_kv_append_batched_dpos_fp8(unsafe { nil }, unsafe { nil },
 				unsafe { nil }, unsafe { &voidptr(nil) }, unsafe { &voidptr(nil) },
@@ -663,6 +684,8 @@ pub fn (mut m NemoChonkEngine) run_nemochonk_forward(batch &infra.ForwardBatch) 
 		for sid in slot_ids {
 			m.nc.dsa.dsa_kv_lens[sid] += stride
 		}
+		kv_lens_dirty = true
+		kv_lens_needs_sync = true
 
 		nc_check(cuda.nc_wide_res_read_rmsnorm_f16(m.nc.scratch.wide_res_state, m.nc.weights.wide_res_readout_logit,
 			m.nc.weights.final_norm, m.nc.scratch.norm_buf, rows, num_res, h, rms_eps, stream),
@@ -991,6 +1014,8 @@ pub fn (mut m NemoChonkEngine) run_nemochonk_forward(batch &infra.ForwardBatch) 
 			m.nc.telemetry.prof.active = false
 		}
 	}
+	kv_lens_dirty = false
+	kv_lens_needs_sync = false
 	// Drafting is the caller's job: propose_nemochonk_mtp_draft is the single
 	// guarded path (desync check + alarm counter) after prefill/commit.
 	return infra.ForwardResult{

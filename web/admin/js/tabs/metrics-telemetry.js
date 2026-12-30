@@ -1,4 +1,4 @@
-import { apiKey, BENCH_DVR_KEY, BENCH_DVR_MAX, clampPct, el, esvConnectSseStream, esvFormatLeafPath, esvRecordHealthMeta, esvRecordPollError, esvRecordPollSuccess, ESV_SSE_KEEPALIVE_MS, esvSseState, esvStopSseStream, esvSyncFallbackPoller, fmtCompact, fmtNum, logLine, reqJson, reqRaw, STAGE_DEFS } from '../core/api-sse.js';
+import { apiKey, BENCH_DVR_KEY, BENCH_DVR_MAX, clampPct, el, esvConnectSseStream, esvFormatLeafPath, esvIsSurfaceVisible, esvRecordHealthMeta, esvRecordPollError, esvRecordPollSuccess, ESV_SSE_KEEPALIVE_MS, esvSseState, esvStopSseStream, esvSyncFallbackPoller, fmtCompact, fmtNum, logLine, reqJson, reqRaw, STAGE_DEFS } from '../core/api-sse.js';
 import { Actions, dispatch, state } from '../store/state.js';
 import { pushSpark, sparkDecode, sparkItl, sparkKvPct, sparkPfxHits, sparkSlots, updateHeaderIdentity, updateOverview } from './overview.js';
 
@@ -75,6 +75,10 @@ export function showPollStatus() {
     }
 }
 export function renderMetricsTable(cur, prevMap, dt) {
+    const tab = document.getElementById('tab-metrics');
+    if (tab !== null && !esvIsSurfaceVisible(tab)) {
+        return;
+    }
     const tbody = el('stats');
     const filter = el('metrics_search').value.trim().toLowerCase();
     tbody.textContent = '';
@@ -319,6 +323,7 @@ export async function loadBenchmark() {
     try {
         const b = await reqJson('/admin/benchmark', 'GET');
         state.lastBench = b;
+        benchInitialAttempted = true;
         const alarmEl = document.getElementById('wiring_alarm_banner');
         if (alarmEl) {
             const alarms = Array.isArray(b.wiring_alarms) ? b.wiring_alarms : [];
@@ -521,24 +526,54 @@ export function parseCudaVramFromTelemetry(data) {
     return null;
 }
 let cudaVramFallbackInFlight = null;
-export async function loadCudaVramFallback() {
+let cachedHealthAt = 0;
+let cachedHealthVram = null;
+let benchInitialAttempted = false;
+let benchLastAttemptAt = 0;
+export async function loadCudaVramFallback(opts) {
     if (cudaVramFallbackInFlight !== null) {
         return cudaVramFallbackInFlight;
     }
+    const skipTelemetry = !!(opts && opts.skipTelemetry === true);
     cudaVramFallbackInFlight = (async () => {
-        try {
-            const rh = await reqRaw('/health', 'GET');
-            if (rh.ok) {
-                const hData = JSON.parse(await rh.text());
-                esvRecordHealthMeta(hData);
-                const parsed = parseCudaVramFromHealth(hData);
-                if (parsed !== null) {
-                    dispatch(Actions.SET_CUDA_VRAM, parsed);
-                    return parsed;
+        if (!skipTelemetry) {
+            try {
+                const rt = await reqRaw('/v1/telemetry', 'GET');
+                if (rt.ok) {
+                    const tData = JSON.parse(await rt.text());
+                    const parsedTel = parseCudaVramFromTelemetry(tData);
+                    if (parsedTel !== null) {
+                        dispatch(Actions.SET_CUDA_VRAM, parsedTel);
+                        return parsedTel;
+                    }
                 }
             }
+            catch (_e) { /* fall through to cached /health or /v1/vram */ }
         }
-        catch (_e) { /* fall through to /v1/vram */ }
+        const now = Date.now();
+        if (cachedHealthAt > 0 && (now - cachedHealthAt) < 10000) {
+            if (cachedHealthVram !== null) {
+                dispatch(Actions.SET_CUDA_VRAM, cachedHealthVram);
+                return cachedHealthVram;
+            }
+        }
+        else {
+            try {
+                const rh = await reqRaw('/health', 'GET');
+                if (rh.ok) {
+                    const hData = JSON.parse(await rh.text());
+                    esvRecordHealthMeta(hData);
+                    const parsed = parseCudaVramFromHealth(hData);
+                    if (parsed !== null) {
+                        cachedHealthAt = Date.now();
+                        cachedHealthVram = parsed;
+                        dispatch(Actions.SET_CUDA_VRAM, parsed);
+                        return parsed;
+                    }
+                }
+            }
+            catch (_e) { /* fall through to /v1/vram */ }
+        }
         try {
             const rv = await reqRaw('/v1/vram', 'GET');
             if (rv.ok) {
@@ -864,7 +899,7 @@ export async function loadTelemetry() {
         const r = await reqRaw('/v1/telemetry', 'GET');
         if (!r.ok) {
             dispatch(Actions.SET_NVML, null);
-            await loadCudaVramFallback();
+            await loadCudaVramFallback({ skipTelemetry: true });
             if (state.smCount <= 0) {
                 void loadSmCountFallback();
             }
@@ -895,7 +930,7 @@ export async function loadTelemetry() {
             dispatch(Actions.SET_CUDA_VRAM, vramFromTel);
         }
         else if (state.lastNvml === null || !state.lastNvml.available) {
-            await loadCudaVramFallback();
+            await loadCudaVramFallback({ skipTelemetry: true });
         }
         updateSiliconStrip(state.lastNvml);
         const slots = Array.isArray(data.active_slots)
@@ -914,7 +949,7 @@ export async function loadTelemetry() {
     }
     catch (_e) {
         dispatch(Actions.SET_NVML, null);
-        await loadCudaVramFallback();
+        await loadCudaVramFallback({ skipTelemetry: true });
         updateSiliconStrip(null);
         stateEl.textContent = 'unavailable';
         slotsBox.innerHTML = '<span class="meta">/v1/telemetry unreachable.</span>';
@@ -996,7 +1031,8 @@ export async function pollAll() {
             pollMetrics().then((res) => { metricsRes = res && typeof res === 'object' ? res : { ok: res === true, status: 0 }; }),
             loadStatus({ skipCudaVramFallback: true }).then((res) => { statusRes = res && typeof res === 'object' ? res : { ok: res === true, status: 0 }; }),
         ];
-        if (activeId === 'tab-overview' || state.lastBench === null) {
+        if (activeId === 'tab-overview' || (!benchInitialAttempted && (Date.now() - benchLastAttemptAt) >= 30000)) {
+            benchLastAttemptAt = Date.now();
             fetches.push(loadBenchmark(), loadTelemetry(), loadExpertHeat());
         }
         await Promise.all(fetches);

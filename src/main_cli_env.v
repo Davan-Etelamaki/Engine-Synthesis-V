@@ -12,13 +12,11 @@ import loader.runtime
 import math
 import model.qwen4
 import model.qwen4.infra
-import net
 import os
 import planner
 import server.http as srv_http
 import server.security
 import strconv
-import sync
 import sys
 import sys.telemetry
 import time
@@ -162,13 +160,6 @@ fn check_serve_watchdogs(mut gpu_health cuda.GpuHealthProbe, mut lifeline es_cli
 	return true
 }
 
-fn serve_tcp_conn_bounded_wg(mut h srv_http.Handler, mut conn net.TcpConn, sem chan bool, mut wg sync.WaitGroup) {
-	defer {
-		_ = <-sem
-		wg.done()
-	}
-	h.serve_tcp_conn(mut conn)
-}
 fn apply_security_env_overrides(mut store security.HotTokenStore, api_rot_csv string, write_keys_csv string, read_keys_csv string, sock_family_raw string) ! {
 	rot_trimmed := api_rot_csv.trim_space()
 	if rot_trimmed.len > 0 {
@@ -258,17 +249,18 @@ fn apply_env_overrides(mut cfg config.RuntimeConfig, mut opts srv_http.ServerOpt
 		xdg_cache_home:  os.getenv('XDG_CACHE_HOME')
 		home:            os.getenv('HOME')
 	})
+	if v := env_first(['EXL3_GDN_STATE_INT8']) {
+		cfg.gdn_state_int8 = parse_env_bool(v)
+	}
+	if v := env_first(['EXL3_GDN_DELTALOG_WINDOW']) {
+		cfg.gdn_deltalog_window = config.parse_gdn_deltalog_window_env(v) or {
+			eprintln('[engine-synthesis] EXL3_GDN_DELTALOG_WINDOW error: ${err}')
+			exit(2)
+		}
+	}
 	runtime.set_gdn_loader_env_options(runtime.GdnLoaderEnvOptions{
-		gdn_state_int8:  if v := os.getenv_opt('EXL3_GDN_STATE_INT8') {
-			v.trim_space().to_lower() in ['1', 'true']
-		} else {
-			false
-		}
-		deltalog_window: if v := os.getenv_opt('EXL3_GDN_DELTALOG_WINDOW') {
-			if v.trim_space().len > 0 { v.trim_space().int() } else { 16 }
-		} else {
-			16
-		}
+		gdn_state_int8:  cfg.gdn_state_int8
+		deltalog_window: cfg.gdn_deltalog_window
 	})
 	if v := env_first(['ESV_MODEL_PATH', 'EXL3_MODEL_PATH', 'MODEL_PATH', 'EXL3_MODEL_DIR']) {
 		cfg.model_dir = v

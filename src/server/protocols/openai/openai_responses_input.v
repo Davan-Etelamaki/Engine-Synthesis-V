@@ -1064,37 +1064,36 @@ pub fn prepare_responses_prompt_for_req(mut ctx OpenAiProtocolState, req http.Re
 		}
 	}
 
-	truncation, service_tier, stream_opt_usage, safety_id, cache_retention := parse_responses_request_options(m)!
+	truncation, service_tier, _, safety_id, cache_retention := parse_responses_request_options(m)!
 	return PreparedResponsesRequest{
-		model_name:                   model_name
-		sys_instructions:             sys_instructions
-		previous_response_id:         prev_id
-		owner_key_hash:               request_owner_principal_hash(mut ctx, req)
-		store_flag:                   store_flag
-		stream:                       stream
-		msgs:                         msgs
-		media:                        all_media
-		tools:                        canon_tools
-		custom_tool_names:            custom_tool_names
-		tool_choice_none:             tool_choice_none
-		parallel_tool_calls:          parallel_tool_calls
-		include_encrypted_reasoning:  include_encrypted_reasoning
-		return_progress:              return_progress
-		params:                       params
-		enable_think:                 enable_think
-		preserve_think:               preserve_think
-		custom_tpl:                   custom_tpl
-		tools_json:                   tools_json
-		response_format_json:         response_format_json
-		prompt:                       prompt
-		loop_dec:                     loop_dec
-		metadata_json:                metadata_json
-		truncation:                   truncation
-		service_tier:                 service_tier
-		stream_options_include_usage: stream_opt_usage
-		safety_identifier:            safety_id
-		prompt_cache_retention:       cache_retention
-		fwd_extras:                   fwd_extras
+		model_name:                  model_name
+		sys_instructions:            sys_instructions
+		previous_response_id:        prev_id
+		owner_key_hash:              request_owner_principal_hash(mut ctx, req)
+		store_flag:                  store_flag
+		stream:                      stream
+		msgs:                        msgs
+		media:                       all_media
+		tools:                       canon_tools
+		custom_tool_names:           custom_tool_names
+		tool_choice_none:            tool_choice_none
+		parallel_tool_calls:         parallel_tool_calls
+		include_encrypted_reasoning: include_encrypted_reasoning
+		return_progress:             return_progress
+		params:                      params
+		enable_think:                enable_think
+		preserve_think:              preserve_think
+		custom_tpl:                  custom_tpl
+		tools_json:                  tools_json
+		response_format_json:        response_format_json
+		prompt:                      prompt
+		loop_dec:                    loop_dec
+		metadata_json:               metadata_json
+		truncation:                  truncation
+		service_tier:                service_tier
+		safety_identifier:           safety_id
+		prompt_cache_retention:      cache_retention
+		fwd_extras:                  fwd_extras
 	}
 }
 

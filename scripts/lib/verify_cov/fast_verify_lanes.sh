@@ -87,28 +87,7 @@ _fv_kill_lane_pids() {
 
 _fv_dynamic_spills_jobs() {
     local work_tmp="$1" my_pid="$2" base_jobs="$3" max_total="$4" max_spills="${5:-4}"
-    local slots_file="${work_tmp}/lane_slots"
-    if [[ ! -f "${work_tmp}/lanes_recorded" ]]; then
-        printf '%s\n' "${base_jobs}"
-        return 0
-    fi
-    local active_other=0 lpid="" lslots=""
-    if [[ -f "${slots_file}" ]]; then
-        while read -r lpid lslots; do
-            [[ -n "${lpid}" && "${lpid}" =~ ^[0-9]+$ && "${lslots}" =~ ^[0-9]+$ ]] || continue
-            if [[ "${lpid}" == "${my_pid}" ]]; then
-                continue
-            fi
-            if kill -0 "${lpid}" >/dev/null 2>&1; then
-                active_other=$((active_other + lslots))
-            fi
-        done < "${slots_file}"
-    fi
-    local avail=$((max_total - active_other))
-    if (( avail < base_jobs )); then avail="${base_jobs}"; fi
-    if (( avail > max_spills )); then avail="${max_spills}"; fi
-    if (( avail < 1 )); then avail=1; fi
-    printf '%s\n' "${avail}"
+    esv_claim_lane_slots "${work_tmp}" "${my_pid}" "${base_jobs}" "${max_total}" "${max_spills}"
 }
 
 _fv_record_lane() {
@@ -1166,21 +1145,30 @@ _fv_throttle_wave_slot() {
 }
 
 _fv_run_deferred_full_cov_gate() {
-    local root="$1" work_tmp="$2" full_cov_script="$3" full_cov_report="$4" trace_file="$5" ff="$6"
+    local root="$1" work_tmp="$2" full_cov_script="$3" full_cov_report="$4" trace_file="$5" ff="$6" strict_trace="${7:-1}"
     printf '1\n' > "${work_tmp}/full_cov.ran"
-    if [[ ! -f "${trace_file}" || ! -s "${trace_file}" ]]; then
-        printf 'FAIL [full_coverage_gate] missing or empty live CPU coverage trace: %s\n' "${trace_file}" > "${full_cov_report}"
-        printf '0\n' > "${work_tmp}/full_cov.ms"
-        printf '1\n' > "${work_tmp}/full_cov.rc"
-        if [[ ! -f "${ff}" ]]; then
-            printf 'full_coverage_gate\n' > "${ff}"
+    local -a fc_trace_args=()
+    if [[ "${strict_trace}" -eq 1 ]]; then
+        if [[ ! -f "${trace_file}" || ! -s "${trace_file}" ]]; then
+            printf 'FAIL [full_coverage_gate] missing or empty live CPU coverage trace: %s\n' "${trace_file}" > "${full_cov_report}"
+            printf '0\n' > "${work_tmp}/full_cov.ms"
+            printf '1\n' > "${work_tmp}/full_cov.rc"
+            if [[ ! -f "${ff}" ]]; then
+                printf 'full_coverage_gate\n' > "${ff}"
+            fi
+            return 1
         fi
-        return 1
+        fc_trace_args=(--trace-file "${trace_file}")
+    elif [[ -f "${trace_file}" ]]; then
+        fc_trace_args=(--live-trace-file "${trace_file}")
     fi
-    local t_fc0 t_fc1 frc=0
+    local t_fc0 t_fc1 frc=0 fresh_live_env=0
+    if [[ "${strict_trace}" -eq 0 && -f "${trace_file}" ]]; then
+        fresh_live_env=1
+    fi
     t_fc0="$(now_ms)"
     set +e
-    bash "${full_cov_script}" --coverage-report "${root}/.reviews/latest_cpu_line_coverage_report.txt" --trace-file "${trace_file}" > "${full_cov_report}" 2>&1
+    ESV_FV_FRESH_LIVE_TRACE="${fresh_live_env}" bash "${full_cov_script}" --coverage-report "${root}/.reviews/latest_cpu_line_coverage_report.txt" "${fc_trace_args[@]}" > "${full_cov_report}" 2>&1
     frc=$?
     set -e
     t_fc1="$(now_ms)"
@@ -1213,7 +1201,11 @@ _fv_emit_wave_banner() {
     if [[ "${chain_cov_comp}" -eq 1 ]]; then
         echo "[tests] Running ${test_count} test file(s) (mode=${mode}, max_total=${max_total_jobs}, wave=[${_bld_lbl}${_mut_lbl}${chain_lbl}@-P${lane1_jobs},cpu=${_cpu_lbl}@-P${cpu_jobs},gpu=${gpu_count}+proofs=${do_cuda_proofs}@-P${gpu_jobs}/run@-P${gpu_run_jobs}], merge_cpu_vcov=${merge_cpu_into_vcov}, cuda=${include_cuda})"
     else
-        echo "[tests] Running ${test_count} test file(s) (mode=${mode}, max_total=${max_total_jobs}, wave=[build@-P${build_jobs},comp@-P${comp_jobs},cov_then_spills@-P${cov_spills_jobs}(cov=${cov_jobs},spills=${spills_jobs}),cpu=${cpu_count}@-P${cpu_jobs},gpu=${gpu_count}+proofs=${do_cuda_proofs}@-P${gpu_jobs}/run@-P${gpu_run_jobs}], merge_cpu_vcov=${merge_cpu_into_vcov}, cuda=${include_cuda})"
+        local _cs_lbl="cov_then_spills"
+        if [[ "${cpu_tools_chained}" -eq 1 ]]; then
+            _cs_lbl="cov_spills_tools(${cpu_tools_cnt})"
+        fi
+        echo "[tests] Running ${test_count} test file(s) (mode=${mode}, max_total=${max_total_jobs}, wave=[build@-P${build_jobs},comp@-P${comp_jobs},${_cs_lbl}@-P${cov_spills_jobs}(cov=${cov_jobs},spills=${spills_jobs}),cpu=${_cpu_lbl}@-P${cpu_jobs},gpu=${gpu_count}+proofs=${do_cuda_proofs}@-P${gpu_jobs}/run@-P${gpu_run_jobs}], merge_cpu_vcov=${merge_cpu_into_vcov}, cuda=${include_cuda})"
     fi
 }
 
@@ -1336,10 +1328,13 @@ _fv_reuse_comp_gates() {
 _fv_run_cov_then_spills_lane() {
     local root="$1" work_tmp="$2" mode="$3" cs_jobs="$4" max_tot="$5"
     local ks_script="$6" ks_report="$7" ff="$8" defer_fc="${9:-0}"
-    local cov_rc=0 sp_rc=0 spills_eff my_lane_pid="${BASHPID:-$$}"
+    local v_bin="${10:-}" vcache="${11:-}" ct_chained="${12:-0}" ct_list="${13:-}"
+    local cov_rc=0 sp_rc=0 ct_rc=0 lc0 sp0 ct0 ct_ms spills_eff ct_eff my_lane_pid="${BASHPID:-$$}"
     set +e
+    lc0="$(now_ms)"
     ESV_COV_JOBS="${cs_jobs}" ESV_FV_WORK_TMP="${work_tmp}" ESV_FV_LANE_PID="${my_lane_pid}" ESV_FV_MAX_TOTAL="${max_tot}" _fv_run_coverage_lane "${root}" "${work_tmp}" "${mode}" "" "${defer_fc}"
     cov_rc=$?
+    echo "[lane] line_coverage done (rc=${cov_rc}, ms=$(( $(now_ms) - lc0 )))"
     if [[ "${cov_rc}" -ne 0 ]]; then
         if [[ ! -f "${ff}" ]]; then
             printf 'line_coverage\n' > "${ff}"
@@ -1351,8 +1346,32 @@ _fv_run_cov_then_spills_lane() {
             return 1
         fi
         spills_eff="$(_fv_dynamic_spills_jobs "${work_tmp}" "${my_lane_pid}" "${cs_jobs}" "${max_tot}" "${max_tot}")"
+        sp0="$(now_ms)"
         ESV_SPILLS_JOBS="${spills_eff}" _fv_run_script_stage_lane "${work_tmp}" "kernel_spills" "kernel_spills" "${ks_script}" "${ks_report}"
         sp_rc=$?
+        echo "[lane] kernel_spills done (rc=${sp_rc}, ms=$(( $(now_ms) - sp0 )))"
+        if [[ "${sp_rc}" -ne 0 ]]; then
+            return "${sp_rc}"
+        fi
+        if [[ "${ct_chained}" -eq 1 && -n "${ct_list}" ]]; then
+            if [[ -f "${ff}" ]]; then
+                return 1
+            fi
+            mkdir -p "${work_tmp}/cpu_tools_tmp"
+            ct_eff="$(_fv_dynamic_spills_jobs "${work_tmp}" "${my_lane_pid}" "${cs_jobs}" "${max_tot}" "${max_tot}")"
+            ct0="$(now_ms)"
+            ESV_FV_WORK_TMP="${work_tmp}" ESV_FV_LANE_PID="${my_lane_pid}" ESV_FV_MAX_TOTAL="${max_tot}" \
+                _fv_run_cpu_tests_fast "${root}" "${v_bin}" "${vcache}" "${work_tmp}/cpu_tools_tmp" "${ct_eff}" "${ct_list}"
+            ct_rc=$?
+            ct_ms=$(( $(now_ms) - ct0 ))
+            printf '%d\n' "${ct_ms}" > "${work_tmp}/cpu_tools.ms"
+            printf '%d\n' "${ct_rc}" > "${work_tmp}/cpu_tools.rc"
+            echo "[lane] cpu_tools done (rc=${ct_rc}, ms=${ct_ms})"
+            if [[ "${ct_rc}" -ne 0 && ! -f "${ff}" ]]; then
+                printf 'cpu_tools\n' > "${ff}"
+            fi
+            return "${ct_rc}"
+        fi
         return "${sp_rc}"
     fi
     return 0

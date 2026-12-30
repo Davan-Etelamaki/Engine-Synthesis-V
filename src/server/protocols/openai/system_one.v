@@ -9,6 +9,7 @@ import server.infra
 import server.wire
 import strings
 import sync
+import sync.stdatomic
 import time
 import tokenizer
 
@@ -985,7 +986,16 @@ pub fn coerce_s1_extracted_fields(raw_text string, fields []S1ParsedField) strin
 
 pub fn handle_system_one(mut ctx OpenAiProtocolState, req http.Request) http.Response {
 	incoming_req_id := infra.header_get_custom_opt(req.header, 'X-Request-Id').trim_space()
-	req_id := if incoming_req_id.len > 0 {
+	mut valid_req_id := incoming_req_id.len > 0 && incoming_req_id.len <= 128
+	if valid_req_id {
+		for b in incoming_req_id.bytes() {
+			if b <= 0x20 || b > 0x7e {
+				valid_req_id = false
+				break
+			}
+		}
+	}
+	req_id := if valid_req_id {
 		incoming_req_id
 	} else {
 		next_hex_id(mut ctx, 's1') or {
@@ -1180,7 +1190,7 @@ pub fn handle_system_one(mut ctx OpenAiProtocolState, req http.Request) http.Res
 		// Evaluate question 0 first so RadixTree caches the shared `state` prefix.
 		results[0] = eval_s1_question(mut ctx, state, &questions[0])
 		// Bounded worker pool matching openai_decisions.v: spawn at most min(max_batch_size, 32) workers once.
-		if questions.len > 1 {
+		if questions.len > 1 && results[0].err_msg.len == 0 {
 			mut batch_cap := cfg.max_batch_size
 			if batch_cap <= 0 || batch_cap > oai_dec_max_parallel {
 				batch_cap = oai_dec_max_parallel
@@ -1192,17 +1202,29 @@ pub fn handle_system_one(mut ctx OpenAiProtocolState, req http.Request) http.Res
 				jobs <- i
 			}
 			jobs.close()
+			mut abort_box := &WorkerAbortFlag{}
 			mut wg := sync.new_waitgroup()
 			wg.add(n_workers)
 			mut ctx_ptr := &ctx
 			for _ in 0 .. n_workers {
-				spawn fn [mut ctx_ptr, state, questions] (job_ch chan int, mut out_arr []S1QuestionEvalResult, mut w &sync.WaitGroup) {
+				spawn fn [mut ctx_ptr, state, questions, mut abort_box] (job_ch chan int, mut out_arr []S1QuestionEvalResult, mut w &sync.WaitGroup) {
 					defer {
 						w.done()
 					}
 					for {
+						if stdatomic.load_i64(&abort_box.flag) != 0 {
+							break
+						}
 						idx := <-job_ch or { break }
-						out_arr[idx] = eval_s1_question(mut ctx_ptr, state, &questions[idx])
+						if stdatomic.load_i64(&abort_box.flag) != 0 {
+							break
+						}
+						r := eval_s1_question(mut ctx_ptr, state, &questions[idx])
+						out_arr[idx] = r
+						if r.err_msg.len > 0 {
+							stdatomic.store_i64(&abort_box.flag, 1)
+							break
+						}
 					}
 				}(jobs, mut results, mut wg)
 			}
@@ -1213,11 +1235,13 @@ pub fn handle_system_one(mut ctx OpenAiProtocolState, req http.Request) http.Res
 		ans_sb.write_string('{')
 		for i, r in results {
 			if r.err_msg.len > 0 {
+				is_transient := r.err_msg.contains('overloaded') || r.err_msg.contains('error')
+					|| r.err_msg.contains('fault') || r.err_msg.contains('cancelled')
+				if is_transient && has_idem && ctx.s1_idem != unsafe { nil } {
+					ctx.s1_idem.release(idem_key)
+					idem_finalized = true
+				}
 				if r.err_msg.contains('overloaded') {
-					if has_idem && ctx.s1_idem != unsafe { nil } {
-						ctx.s1_idem.release(idem_key)
-						idem_finalized = true
-					}
 					return s1_err_resp(.service_unavailable, 'overloaded', 'Scheduler capacity exceeded',
 						req_id)
 				}
@@ -1327,6 +1351,14 @@ pub fn handle_system_one(mut ctx OpenAiProtocolState, req http.Request) http.Res
 		return s1_err_resp(.service_unavailable, 'overloaded', 'Scheduler capacity exceeded',
 			req_id)
 	}
+	if finish_reason in ['error', 'fault', 'cancelled'] {
+		if has_idem && ctx.s1_idem != unsafe { nil } {
+			ctx.s1_idem.release(idem_key)
+			idem_finalized = true
+		}
+		return s1_err_resp(.internal_server_error, 'internal_error', 'Extraction generation failed: ${finish_reason}',
+			req_id)
+	}
 	mut out_sb := strings.new_builder(256)
 	if init_prefix.len > 0 {
 		out_sb.write_string(init_prefix)
@@ -1336,7 +1368,25 @@ pub fn handle_system_one(mut ctx OpenAiProtocolState, req http.Request) http.Res
 			out_sb.write_string(d.content)
 		}
 	}
-	extracted_json := coerce_s1_extracted_fields(out_sb.str(), fields)
+	raw_ext := out_sb.str()
+	json_txt := extract_json_object_text(raw_ext)
+	ext_dec := json2.decode[json2.Any](json_txt) or {
+		if has_idem && ctx.s1_idem != unsafe { nil } {
+			ctx.s1_idem.release(idem_key)
+			idem_finalized = true
+		}
+		return s1_err_resp(.bad_gateway, 'invalid_model_output', 'Model output was not valid JSON',
+			req_id)
+	}
+	if ext_dec !is map[string]json2.Any {
+		if has_idem && ctx.s1_idem != unsafe { nil } {
+			ctx.s1_idem.release(idem_key)
+			idem_finalized = true
+		}
+		return s1_err_resp(.bad_gateway, 'invalid_model_output', 'Model output was not a JSON object',
+			req_id)
+	}
+	extracted_json := coerce_s1_extracted_fields(raw_ext, fields)
 	body := '{"model":${wire.jstr(actual_model)},"fields":${extracted_json},"usage":{"input_tokens":${prompt_toks},"output_tokens":${comp_toks}}}'
 	if has_idem && ctx.s1_idem != unsafe { nil } {
 		ctx.s1_idem.complete(idem_key, 200, body, req_id)

@@ -747,8 +747,17 @@ fn stream_agent_turn_http_once(target prompt_assist.PromptAssistUrl, api_key str
 			eprintln('[image_agent] warning: upstream TCP close failed: ${err}')
 		}
 	}
-	up_conn.set_read_timeout(1000 * time.millisecond)
-	up_conn.set_write_timeout(10 * time.second)
+	rem_hs_ns := deadline_ns - time.sys_mono_now()
+	if rem_hs_ns <= 0 {
+		return outcome, 'turn_deadline_exceeded'
+	}
+	hs_timeout := if time.Duration(rem_hs_ns) < 10 * time.second {
+		time.Duration(rem_hs_ns)
+	} else {
+		10 * time.second
+	}
+	up_conn.set_read_timeout(hs_timeout)
+	up_conn.set_write_timeout(hs_timeout)
 
 	mut use_ssl := false
 	mut ssl_conn := &ssl.SSLConn(unsafe { nil })
@@ -761,6 +770,7 @@ fn stream_agent_turn_http_once(target prompt_assist.PromptAssistUrl, api_key str
 	} else {
 		up_conn.write_string(req_wire) or { return outcome, 'upstream_write_failed' }
 	}
+	up_conn.set_read_timeout(1000 * time.millisecond)
 	defer {
 		if use_ssl && ssl_conn != unsafe { nil } {
 			ssl_conn.shutdown() or {
@@ -776,8 +786,10 @@ fn stream_agent_turn_http_once(target prompt_assist.PromptAssistUrl, api_key str
 	mut expected_content_len := i64(0)
 	mut body_bytes_read := i64(0)
 	mut retry_after_ms := i64(0)
-	mut pending := ''
-	mut line_buf := ''
+	mut pending_buf := []u8{}
+	mut line_buf := []u8{}
+	mut line_off := 0
+	mut line_scan_off := 0
 	mut sse_data_lines := []string{}
 	mut sse_event_id := ''
 	mut cursor := SseSequenceCursor{
@@ -792,7 +804,9 @@ fn stream_agent_turn_http_once(target prompt_assist.PromptAssistUrl, api_key str
 	mut finish_reason_out := []string{}
 	mut emitted_flag := [false]
 	mut chunk_rem := 0
-	mut chunk_raw := ''
+	mut chunk_buf := []u8{}
+	mut chunk_off := 0
+	mut chunk_scan_off := 0
 	mut chunk_eof := false
 	mut total_read := i64(0)
 	mut last_data_ns := time.sys_mono_now()
@@ -857,10 +871,11 @@ fn stream_agent_turn_http_once(target prompt_assist.PromptAssistUrl, api_key str
 				last_event_seq: cursor.last_seq
 			}, 'upstream_stream_too_large'
 		}
-		pending += buf[..n].bytestr()
+		pending_buf << buf[..n]
 		if !hdr_done {
-			hdr_end := pending.index('\r\n\r\n') or {
-				if pending.len > upstream_max_header_bytes {
+			pending_str := pending_buf.bytestr()
+			hdr_end := pending_str.index('\r\n\r\n') or {
+				if pending_buf.len > upstream_max_header_bytes {
 					return outcome, err_invalid_stream_bad_framing
 				}
 				continue
@@ -868,8 +883,13 @@ fn stream_agent_turn_http_once(target prompt_assist.PromptAssistUrl, api_key str
 			if hdr_end > upstream_max_header_bytes {
 				return outcome, err_invalid_stream_bad_framing
 			}
-			hdr := pending[..hdr_end]
-			pending = pending[hdr_end + 4..]
+			hdr := pending_str[..hdr_end]
+			rem_start := hdr_end + 4
+			if rem_start < pending_buf.len {
+				pending_buf = pending_buf[rem_start..].clone()
+			} else {
+				pending_buf.clear()
+			}
 			status_code, is_chunked, has_content_len, expected_content_len, retry_after_ms = parse_upstream_response_headers(hdr,
 				time.now().unix()) or { return outcome, err.msg() }
 			if status_code < 200 || status_code >= 300 {
@@ -882,37 +902,50 @@ fn stream_agent_turn_http_once(target prompt_assist.PromptAssistUrl, api_key str
 				}, info.code
 			}
 			hdr_done = true
-			body_bytes_read = i64(pending.len)
+			body_bytes_read = i64(pending_buf.len)
 		} else {
 			body_bytes_read += i64(n)
 		}
-		mut decoded_piece := ''
 		if is_chunked {
-			chunk_raw += pending
-			pending = ''
-			if i64(chunk_raw.len) > upstream_max_chunk_raw_bytes {
+			chunk_buf << pending_buf
+			pending_buf.clear()
+			if i64(chunk_buf.len - chunk_off) > upstream_max_chunk_raw_bytes {
 				return UpstreamAttemptOutcome{
 					emitted_output: emitted_flag[0]
 					last_event_seq: cursor.last_seq
 				}, err_invalid_stream_bad_framing
 			}
 			for {
+				avail := chunk_buf.len - chunk_off
 				if chunk_rem > 0 {
-					if chunk_raw.len < chunk_rem + 2 {
+					if avail < chunk_rem + 2 {
 						break
 					}
-					if chunk_raw[chunk_rem] != `\r` || chunk_raw[chunk_rem + 1] != `\n` {
+					if chunk_buf[chunk_off + chunk_rem] != `\r`
+						|| chunk_buf[chunk_off + chunk_rem + 1] != `\n` {
 						return UpstreamAttemptOutcome{
 							emitted_output: emitted_flag[0]
 							last_event_seq: cursor.last_seq
 						}, err_invalid_stream_bad_framing
 					}
-					decoded_piece += chunk_raw[..chunk_rem]
-					chunk_raw = chunk_raw[chunk_rem + 2..]
+					line_buf << chunk_buf[chunk_off..chunk_off + chunk_rem]
+					chunk_off += chunk_rem + 2
+					chunk_scan_off = chunk_off
 					chunk_rem = 0
 				} else {
-					nl := chunk_raw.index('\r\n') or { break }
-					sz_str := chunk_raw[..nl].all_before(';').trim_space()
+					mut nl := -1
+					c_start := if chunk_scan_off > chunk_off { chunk_scan_off } else { chunk_off }
+					for k := c_start; k + 1 < chunk_buf.len; k++ {
+						if chunk_buf[k] == `\r` && chunk_buf[k + 1] == `\n` {
+							nl = k
+							break
+						}
+					}
+					if nl < 0 {
+						chunk_scan_off = if chunk_buf.len > 1 { chunk_buf.len - 1 } else { chunk_off }
+						break
+					}
+					sz_str := chunk_buf[chunk_off..nl].bytestr().all_before(';').trim_space()
 					if sz_str.len == 0 {
 						return UpstreamAttemptOutcome{
 							emitted_output: emitted_flag[0]
@@ -939,24 +972,45 @@ fn stream_agent_turn_http_once(target prompt_assist.PromptAssistUrl, api_key str
 							}, err_invalid_stream_bad_framing
 						}
 					}
-					chunk_raw = chunk_raw[nl + 2..]
+					chunk_off = nl + 2
+					chunk_scan_off = chunk_off
 					if sz == 0 {
 						chunk_eof = true
-						pending = ''
+						pending_buf.clear()
 						break
 					}
 					chunk_rem = sz
 				}
 			}
+			if chunk_off >= chunk_buf.len {
+				chunk_buf.clear()
+				chunk_off = 0
+				chunk_scan_off = 0
+			} else if chunk_off >= 4096 && chunk_off * 2 >= chunk_buf.len {
+				chunk_buf = chunk_buf[chunk_off..].clone()
+				chunk_off = 0
+				chunk_scan_off = 0
+			}
 		} else {
-			decoded_piece = pending
-			pending = ''
+			line_buf << pending_buf
+			pending_buf.clear()
 		}
-		line_buf += decoded_piece
 		for {
-			nl := line_buf.index('\n') or { break }
-			raw_line := line_buf[..nl].trim_right('\r')
-			line_buf = line_buf[nl + 1..]
+			mut nl := -1
+			l_start := if line_scan_off > line_off { line_scan_off } else { line_off }
+			for k := l_start; k < line_buf.len; k++ {
+				if line_buf[k] == `\n` {
+					nl = k
+					break
+				}
+			}
+			if nl < 0 {
+				line_scan_off = line_buf.len
+				break
+			}
+			raw_line := line_buf[line_off..nl].bytestr().trim_right('\r')
+			line_off = nl + 1
+			line_scan_off = line_off
 			if raw_line.len == 0 {
 				if sse_data_lines.len > 0 {
 					data_val := sse_data_lines.join('\n')
@@ -988,6 +1042,15 @@ fn stream_agent_turn_http_once(target prompt_assist.PromptAssistUrl, api_key str
 				sse_data_lines << raw_line[5..].trim_space()
 			}
 		}
+		if line_off >= line_buf.len {
+			line_buf.clear()
+			line_off = 0
+			line_scan_off = 0
+		} else if line_off >= 4096 && line_off * 2 >= line_buf.len {
+			line_buf = line_buf[line_off..].clone()
+			line_off = 0
+			line_scan_off = 0
+		}
 		if chunk_eof || (has_content_len && !is_chunked && body_bytes_read >= expected_content_len) {
 			break
 		}
@@ -1004,8 +1067,9 @@ fn stream_agent_turn_http_once(target prompt_assist.PromptAssistUrl, api_key str
 			last_event_seq: cursor.last_seq
 		}, err_invalid_stream_unexpected_eof
 	}
-	if line_buf.trim_space().starts_with('data:') {
-		sse_data_lines << line_buf.trim_space()[5..].trim_space()
+	tail_line := if line_off < line_buf.len { line_buf[line_off..].bytestr().trim_space() } else { '' }
+	if tail_line.starts_with('data:') {
+		sse_data_lines << tail_line[5..].trim_space()
 	}
 	if sse_data_lines.len > 0 {
 		data_val := sse_data_lines.join('\n')

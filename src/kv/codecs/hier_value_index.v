@@ -7,7 +7,9 @@ import math
 // O(log N) binary-search restore to the nearest prior verified milestone.
 
 pub const value_block_index_max_entries = 4096
+pub const value_block_index_max_bytes = u64(64 * 1024 * 1024)
 pub const gdn_milestone_max_checkpoints = 1024
+pub const gdn_milestone_max_bytes = u64(256 * 1024 * 1024)
 
 pub struct ValueBlockIndexConfig {
 pub:
@@ -35,12 +37,15 @@ pub struct ValueBlockIndex {
 pub:
 	cfg ValueBlockIndexConfig
 pub mut:
-	entries      []ValueBlockEntry
-	count        int
-	mean         [][]f64
-	m2           [][]f64
-	inv_sd       [][]f64
-	max_block_id int = -1
+	entries           []ValueBlockEntry
+	entries_head      int
+	entries_cap       int
+	max_entries_bytes u64 = value_block_index_max_bytes
+	count             int
+	mean              [][]f64
+	m2                [][]f64
+	inv_sd            [][]f64
+	max_block_id      int = -1
 }
 
 pub struct GdnMilestoneCheckpoint {
@@ -59,6 +64,7 @@ pub:
 	milestone_stride int
 pub mut:
 	checkpoints []GdnMilestoneCheckpoint
+	max_bytes   u64 = gdn_milestone_max_bytes
 }
 
 pub struct GdnSeekResult {
@@ -70,6 +76,26 @@ pub:
 	checkpoint          GdnMilestoneCheckpoint
 }
 
+fn value_block_entry_cap(num_layers int, head_dim int, max_bytes u64) !int {
+	if num_layers <= 0 || head_dim <= 0 {
+		return error('num_layers and head_dim must be > 0')
+	}
+	eff_max := if max_bytes > 0 { max_bytes } else { value_block_index_max_bytes }
+	if u64(num_layers) > (~u64(0)) / 4 / u64(head_dim) {
+		return error('ValueBlockIndex entry byte size overflows u64')
+	}
+	entry_bytes := u64(num_layers) * u64(head_dim) * 4
+	if entry_bytes == 0 || entry_bytes > eff_max {
+		return error('ValueBlockIndex entry size ${entry_bytes} B exceeds byte cap ${eff_max} B')
+	}
+	max_by_bytes := eff_max / entry_bytes
+	return if max_by_bytes < u64(value_block_index_max_entries) {
+		int(max_by_bytes)
+	} else {
+		value_block_index_max_entries
+	}
+}
+
 // Create a new standardized cross-layer ValueBlockIndex.
 pub fn new_value_block_index(cfg ValueBlockIndexConfig) !ValueBlockIndex {
 	if cfg.num_layers <= 0 || cfg.head_dim <= 0 || cfg.block_size <= 0 {
@@ -78,6 +104,7 @@ pub fn new_value_block_index(cfg ValueBlockIndexConfig) !ValueBlockIndex {
 	if cfg.eps <= 0.0 || math.is_nan(cfg.eps) || math.is_inf(cfg.eps, 0) {
 		return error('eps must be finite and > 0')
 	}
+	cap_n := value_block_entry_cap(cfg.num_layers, cfg.head_dim, value_block_index_max_bytes)!
 	mut mean := [][]f64{len: cfg.num_layers}
 	mut m2 := [][]f64{len: cfg.num_layers}
 	mut inv_sd := [][]f64{len: cfg.num_layers}
@@ -87,13 +114,16 @@ pub fn new_value_block_index(cfg ValueBlockIndexConfig) !ValueBlockIndex {
 		inv_sd[l] = []f64{len: cfg.head_dim, init: 1.0}
 	}
 	return ValueBlockIndex{
-		cfg:          cfg
-		entries:      []ValueBlockEntry{}
-		count:        0
-		mean:         mean
-		m2:           m2
-		inv_sd:       inv_sd
-		max_block_id: -1
+		cfg:               cfg
+		entries:           []ValueBlockEntry{}
+		entries_head:      0
+		entries_cap:       cap_n
+		max_entries_bytes: value_block_index_max_bytes
+		count:             0
+		mean:              mean
+		m2:                m2
+		inv_sd:            inv_sd
+		max_block_id:      -1
 	}
 }
 
@@ -140,14 +170,27 @@ pub fn (mut idx ValueBlockIndex) add_token_values(token_pos int, layer_v [][]f32
 	for l := 0; l < idx.cfg.num_layers; l++ {
 		copied << layer_v[l].clone()
 	}
-	if idx.entries.len >= value_block_index_max_entries {
-		drop := idx.entries.len - value_block_index_max_entries + 1
-		idx.entries.delete_many(0, drop)
+	cap_n := if idx.entries_cap > 0 {
+		idx.entries_cap
+	} else {
+		value_block_entry_cap(idx.cfg.num_layers, idx.cfg.head_dim, idx.max_entries_bytes)!
 	}
-	idx.entries << ValueBlockEntry{
+	idx.entries_cap = cap_n
+	new_entry := ValueBlockEntry{
 		block_id:  bid
 		token_pos: token_pos
 		layer_v:   copied
+	}
+	if idx.entries.len > cap_n {
+		idx.entries = idx.entries[idx.entries.len - cap_n..].clone()
+		idx.entries_head = 0
+	}
+	if idx.entries.len < cap_n {
+		idx.entries << new_entry
+	} else {
+		slot := idx.entries_head % idx.entries.len
+		idx.entries[slot] = new_entry
+		idx.entries_head = (slot + 1) % idx.entries.len
 	}
 }
 
@@ -207,69 +250,63 @@ pub fn (idx &ValueBlockIndex) query_blocks(query_tokens [][][]f32, top_k int, ex
 		}
 	}
 
-	num_blocks := idx.max_block_id + 1
-	mut has_block := []bool{len: num_blocks}
+	mut block_ids := []int{}
+	mut block_to_slot := map[int]int{}
 	for e in idx.entries {
-		has_block[e.block_id] = true
+		if e.block_id !in block_to_slot {
+			block_to_slot[e.block_id] = block_ids.len
+			block_ids << e.block_id
+		}
 	}
-
-	mut acc_score := []f64{len: num_blocks}
-	mut best_per_block := []f64{len: num_blocks}
+	num_active := block_ids.len
+	mut acc_score := []f64{len: num_active}
+	mut best_per_block := []f64{len: num_active}
 	for qt in query_tokens {
-		for b := 0; b < num_blocks; b++ {
-			best_per_block[b] = -1e30
+		for s := 0; s < num_active; s++ {
+			best_per_block[s] = -1e30
 		}
 		for e in idx.entries {
+			slot := block_to_slot[e.block_id]
 			mut sim := f64(0.0)
 			for l := 0; l < idx.cfg.num_layers; l++ {
 				sim += standardized_cosine(qt[l], e.layer_v[l], idx.mean[l], idx.inv_sd[l])
 			}
-			if sim > best_per_block[e.block_id] {
-				best_per_block[e.block_id] = sim
+			if sim > best_per_block[slot] {
+				best_per_block[slot] = sim
 			}
 		}
 
 		// Compute mean and std across active blocks for z-score normalization.
-		mut active_n := 0
-		mut mu := f64(0.0)
-		for b := 0; b < num_blocks; b++ {
-			if has_block[b] {
-				mu += best_per_block[b]
-				active_n++
-			}
-		}
-		if active_n == 0 {
+		if num_active == 0 {
 			continue
 		}
-		mu /= f64(active_n)
-		mut var_sum := f64(0.0)
-		for b := 0; b < num_blocks; b++ {
-			if has_block[b] {
-				d := best_per_block[b] - mu
-				var_sum += d * d
-			}
+		mut mu := f64(0.0)
+		for s := 0; s < num_active; s++ {
+			mu += best_per_block[s]
 		}
-		sd := math.sqrt(var_sum / f64(active_n))
+		mu /= f64(num_active)
+		mut var_sum := f64(0.0)
+		for s := 0; s < num_active; s++ {
+			d := best_per_block[s] - mu
+			var_sum += d * d
+		}
+		sd := math.sqrt(var_sum / f64(num_active))
 		if sd > 1e-12 {
-			for b := 0; b < num_blocks; b++ {
-				if has_block[b] {
-					z := (best_per_block[b] - mu) / sd
-					if z > 0.0 {
-						acc_score[b] += z
-					}
+			for s := 0; s < num_active; s++ {
+				z := (best_per_block[s] - mu) / sd
+				if z > 0.0 {
+					acc_score[s] += z
 				}
 			}
 		}
 	}
 
-	mut ranked := []ValueBlockScore{}
-	for b := 0; b < num_blocks; b++ {
-		if has_block[b] {
-			ranked << ValueBlockScore{
-				block_id:          b
-				score:             acc_score[b]
-				is_right_neighbor: false
-			}
+	mut ranked := []ValueBlockScore{cap: num_active}
+	for s, bid in block_ids {
+		ranked << ValueBlockScore{
+			block_id:          bid
+			score:             acc_score[s]
+			is_right_neighbor: false
 		}
 	}
 	ranked.sort_with_compare(fn (a &ValueBlockScore, b &ValueBlockScore) int {
@@ -302,11 +339,11 @@ pub fn (idx &ValueBlockIndex) query_blocks(query_tokens [][][]f32, top_k int, ex
 	mut expanded := selected.clone()
 	for s in selected {
 		rn := s.block_id + 1
-		if rn < num_blocks && has_block[rn] && !included[rn] {
+		if rn in block_to_slot && !included[rn] {
 			included[rn] = true
 			expanded << ValueBlockScore{
 				block_id:          rn
-				score:             acc_score[rn]
+				score:             acc_score[block_to_slot[rn]]
 				is_right_neighbor: true
 			}
 		}
@@ -348,16 +385,46 @@ pub fn gdn_checkpoint_checksum(conv_state []f32, recurrent_state []f32) u32 {
 	return ~crc
 }
 
+fn gdn_milestone_cap(conv_len int, recurrent_len int, max_bytes u64) !int {
+	if conv_len <= 0 || recurrent_len <= 0 {
+		return error('conv_len and recurrent_len must be > 0')
+	}
+	eff_max := if max_bytes > 0 { max_bytes } else { gdn_milestone_max_bytes }
+	total_elems := u64(conv_len) + u64(recurrent_len)
+	if total_elems > (~u64(0)) / 4 {
+		return error('GdnRadixMilestoneTable checkpoint byte size overflows u64')
+	}
+	cp_bytes := total_elems * 4
+	if cp_bytes == 0 || cp_bytes > eff_max {
+		return error('GdnRadixMilestoneTable checkpoint size ${cp_bytes} B exceeds byte cap ${eff_max} B')
+	}
+	max_by_bytes := eff_max / cp_bytes
+	return if max_by_bytes < u64(gdn_milestone_max_checkpoints) {
+		int(max_by_bytes)
+	} else {
+		gdn_milestone_max_checkpoints
+	}
+}
+
+fn (mut tbl GdnRadixMilestoneTable) trim_to_cap(cap_n int) {
+	if tbl.checkpoints.len > cap_n {
+		drop := tbl.checkpoints.len - cap_n
+		tbl.checkpoints = tbl.checkpoints[drop..].clone()
+	}
+}
+
 // Create a seekable GDN radix milestone checkpoint table.
 pub fn new_gdn_radix_milestone_table(conv_len int, recurrent_len int, milestone_stride int) !GdnRadixMilestoneTable {
 	if conv_len <= 0 || recurrent_len <= 0 || milestone_stride <= 0 {
 		return error('conv_len, recurrent_len, and milestone_stride must be > 0')
 	}
+	_ = gdn_milestone_cap(conv_len, recurrent_len, gdn_milestone_max_bytes)!
 	return GdnRadixMilestoneTable{
 		conv_len:         conv_len
 		recurrent_len:    recurrent_len
 		milestone_stride: milestone_stride
 		checkpoints:      []GdnMilestoneCheckpoint{}
+		max_bytes:        gdn_milestone_max_bytes
 	}
 }
 
@@ -394,11 +461,11 @@ pub fn (mut tbl GdnRadixMilestoneTable) record_milestone(token_pos int, prefix_h
 		state_checksum:  gdn_checkpoint_checksum(conv_state, recurrent_state)
 	}
 
+	cap_n := gdn_milestone_cap(tbl.conv_len, tbl.recurrent_len, tbl.max_bytes)!
 	// Fast-path append when monotonic.
 	if tbl.checkpoints.len == 0 || token_pos > tbl.checkpoints[tbl.checkpoints.len - 1].token_pos {
-		if tbl.checkpoints.len >= gdn_milestone_max_checkpoints {
-			drop := tbl.checkpoints.len - gdn_milestone_max_checkpoints + 1
-			tbl.checkpoints.delete_many(0, drop)
+		if tbl.checkpoints.len >= cap_n {
+			tbl.trim_to_cap(cap_n - 1)
 		}
 		tbl.checkpoints << cp
 		return
@@ -420,6 +487,7 @@ pub fn (mut tbl GdnRadixMilestoneTable) record_milestone(token_pos int, prefix_h
 		}
 	}
 	tbl.checkpoints.insert(lo, cp)
+	tbl.trim_to_cap(cap_n)
 }
 
 // O(log N) binary-search restore to the nearest prior milestone with token_pos <= target_pos.

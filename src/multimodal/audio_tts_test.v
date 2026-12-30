@@ -415,3 +415,15 @@ fn test_audio_config_builders_and_video_subprocess_env_allowlist() {
 	_ = configure_tts_backend(TtsBackendConfig{}) or { panic(err) }
 	_ = configure_asr_backend(AsrBackendConfig{}) or { panic(err) }
 }
+
+fn test_wait_status_decoding_ignores_stopped_and_continued() {
+	assert !wait_status_is_stopped_or_continued(0)
+	assert wait_status_exit_code(0) == 0
+	assert wait_status_exit_code(42 << 8) == 42
+	assert wait_status_exit_code(9) == 137
+	assert wait_status_exit_code(15) == 143
+	assert wait_status_is_stopped_or_continued((19 << 8) | 0x7F)
+	assert wait_status_exit_code((19 << 8) | 0x7F) == -1
+	assert wait_status_is_stopped_or_continued(0xFFFF)
+	assert wait_status_exit_code(0xFFFF) == -1
+}

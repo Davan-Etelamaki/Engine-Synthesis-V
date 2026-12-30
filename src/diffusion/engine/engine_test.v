@@ -11,6 +11,7 @@ import diffusion.core
 import diffusion.gpu_pipeline
 import diffusion.gpu_weights
 import diffusion.imaging
+import diffusion.preproc
 import sync.stdatomic
 
 struct TinyTestTE {
@@ -1439,5 +1440,45 @@ fn test_engine_wave5_pub_fn_coverage() {
 	mut rt := gpu_pipeline.GpuQwenImageRuntime{}
 	if _ := run_qwen_wired_generate(mut eng_mut, mut rt, '', .qwen_image_21, &core.WorkflowPlan{}, 1, none, none, []core.EncodedImage{}) {
 		assert false, 'uninitialized qwen wired generate must fail'
+	}
+
+	// Verify preprocess_image_b64 normalizes RGBA PNG -> RGB, runs canny, and fails on bad input.
+	mut rgba := []u8{len: 16 * 16 * 4, init: u8(255)}
+	for y in 4 .. 12 {
+		for x in 4 .. 12 {
+			off := (y * 16 + x) * 4
+			rgba[off] = 20
+			rgba[off + 1] = 20
+			rgba[off + 2] = 20
+		}
+	}
+	rgba_b64 := base64.encode(imaging.encode_png(rgba, 16, 16, 4) or { panic(err) })
+	mut cache := preproc.NeuralPreprocCache{}
+	enc := preprocess_image_b64(mut cache, '', unsafe { nil }, rgba_b64, .canny,
+		core.PreprocParams{}) or { panic(err) }
+	assert enc.mime_type == 'image/png'
+	dec := imaging.decode_image(enc.data) or { panic(err) }
+	assert dec.width == 16 && dec.height == 16 && dec.channels == 3
+	// Verify real canny edges on the dark square boundary, with dark background and interior.
+	mut boundary_edges := 0
+	for y in 0 .. 16 {
+		for x in 0 .. 16 {
+			v := dec.pixels[(y * 16 + x) * 3]
+			on_edge_band := ((x == 3 || x == 4 || x == 11 || x == 12) && y >= 3 && y <= 12)
+				|| ((y == 3 || y == 4 || y == 11 || y == 12) && x >= 3 && x <= 12)
+			if on_edge_band && v > 0 {
+				boundary_edges++
+			}
+		}
+	}
+	assert boundary_edges > 0, 'canny output must contain non-zero boundary edge pixels'
+	assert dec.pixels[0] == 0 && dec.pixels[(8 * 16 + 8) * 3] == 0, 'canny background and square interior must stay dark'
+	mut eng_cmp := DiffusionEngine{}
+	eng_enc := eng_cmp.preprocess_image(rgba_b64, .canny, core.PreprocParams{}) or { panic(err) }
+	assert enc.mime_type == eng_enc.mime_type && enc.width == eng_enc.width
+		&& enc.height == eng_enc.height && enc.data == eng_enc.data
+	if _ := preprocess_image_b64(mut cache, '', unsafe { nil }, 'not-valid-png', .canny,
+		core.PreprocParams{}) {
+		assert false, 'invalid base64 image must fail preprocess_image_b64'
 	}
 }

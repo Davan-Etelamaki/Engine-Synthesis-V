@@ -467,6 +467,20 @@ pub fn total_context_tokens(cfg RuntimeConfig) i64 {
 	return i64(ctx) * i64(cfg.max_seq_len)
 }
 
+pub fn parse_gdn_deltalog_window_env(raw string) !int {
+	s := raw.trim_space()
+	if s.len == 0 {
+		return 16
+	}
+	v := strconv.atoi(s) or {
+		return error('gdn_deltalog_window must be an integer (0, 8, or 16), got "${raw}"')
+	}
+	if v !in [0, 8, 16] {
+		return error('gdn_deltalog_window must be 0, 8, or 16, got ${v}')
+	}
+	return v
+}
+
 pub fn validate_config(cfg RuntimeConfig) ! {
 	if cfg.port <= 0 || cfg.port > 65535 {
 		return error('invalid port: ${cfg.port}')
@@ -576,6 +590,7 @@ pub fn validate_config(cfg RuntimeConfig) ! {
 		|| cfg.uniprefill_keep_ratio < 0.25 || cfg.uniprefill_keep_ratio > 1.0 {
 		return error('uniprefill_keep_ratio must be a finite value in 0.25..1.0, got ${cfg.uniprefill_keep_ratio}')
 	}
+	descs := knob_descriptors()
 	for name, fv in {
 		'dflash_block2_thresh':     f64(cfg.dflash_block2_thresh)
 		'dflash_confidence_thresh': f64(cfg.dflash_confidence_thresh)
@@ -584,6 +599,11 @@ pub fn validate_config(cfg RuntimeConfig) ! {
 	} {
 		if math.is_nan(fv) || math.is_inf(fv, 0) {
 			return error('${name} must be finite, got ${fv}')
+		}
+		if d := descs[name] {
+			if fv < d.min_v || fv > d.max_v {
+				return error('${name} must be a finite value in ${fmt_num(d.min_v)}..${fmt_num(d.max_v)}, got ${fv}')
+			}
 		}
 	}
 	if cfg.async_attn_max_splits < 0 || cfg.async_attn_max_splits > 128 {
@@ -877,9 +897,17 @@ pub fn (mut s ConfigStore) update_knobs(updates map[string]string) !u64 {
 	}
 	mut next := s.cfg
 	next.graph_buckets = s.cfg.graph_buckets.clone()
+	// Apply prefill_profile before explicit chunk_size/shared_chunk_size overrides.
+	if 'prefill_profile' in updates {
+		apply_knob_locked(mut next, 'prefill_profile', updates['prefill_profile'], s.cidr_validator,
+			s.prefill_fp4_disabled)!
+	}
 	mut keys := updates.keys()
 	keys.sort()
 	for k in keys {
+		if k == 'prefill_profile' {
+			continue
+		}
 		apply_knob_locked(mut next, k, updates[k], s.cidr_validator, s.prefill_fp4_disabled)!
 	}
 	validate_config(next)!

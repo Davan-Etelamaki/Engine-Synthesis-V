@@ -6,6 +6,8 @@ import math
 import model.qwen4.infra
 import tokenizer
 
+const eg2_steady_state_cap_bytes = u64(64 * 1024 * 1024)
+
 // Validate and apply Matryoshka Representation Learning (MRL) truncation
 // followed by L2 renormalization. Supported dims: 128, 256, 512, 768 (0 => 768).
 pub fn eg2_mrl_truncate_and_norm(vec []f32, dimensions int) ![]f32 {
@@ -281,13 +283,24 @@ fn (e &EmbeddingGemma2Engine) encode_embeddings_gpu(texts []string, dimensions i
 	exl3_dequant_bytes := eg2_align256(u64(eg2_intermediate) * u64(eg2_hidden_size) * 4)
 	scratch_bytes := hidden_bytes_max * 2 + normed_bytes_max + q_bytes_max + kv_bytes_max * 2 + attn_bytes_max + act_bytes_max + mask_bytes_max * 2 + exl3_dequant_bytes
 
+	mut eng := unsafe { e }
+	eng.gpu_rt_mu.@lock()
+	defer {
+		eng.gpu_rt_mu.unlock()
+	}
+	if !eng.gpu_ready || eng.d_weight_slab == unsafe { nil } {
+		return error('EG2 GPU runtime is not ready')
+	}
 	mut local_rt := Eg2GpuRuntime{}
-	mut rt := if e.gpu_rt != unsafe { nil } {
-		unsafe { e.gpu_rt }
+	is_cached_rt := eng.gpu_rt != unsafe { nil }
+	mut rt := if is_cached_rt {
+		unsafe { eng.gpu_rt }
 	} else {
 		&local_rt
 	}
-	is_cached_rt := e.gpu_rt != unsafe { nil }
+	if is_cached_rt && eng.gpu_rt != rt {
+		return error('EG2 GPU runtime changed concurrently')
+	}
 	if !rt.streams_init {
 		rt.streams = cuda.new_stream_pair()
 		rt.streams_init = true
@@ -315,6 +328,24 @@ fn (e &EmbeddingGemma2Engine) encode_embeddings_gpu(texts []string, dimensions i
 			}
 			if rt.streams_init {
 				rt.streams.destroy()
+			}
+		} else {
+			if rt.scratch_cap > eg2_steady_state_cap_bytes && rt.d_scratch != unsafe { nil } {
+				cuda.free_device(rt.d_scratch)
+				rt.d_scratch = unsafe { nil }
+				rt.scratch_cap = 0
+			}
+			if rt.stage_cap > eg2_steady_state_cap_bytes {
+				if rt.using_mapped && rt.h_stage != unsafe { nil } {
+					cuda.host_free_mapped(rt.h_stage)
+					rt.h_stage = unsafe { nil }
+					rt.d_stage_mapped = unsafe { nil }
+				} else if rt.d_stage_fallback != unsafe { nil } {
+					cuda.free_device(rt.d_stage_fallback)
+					rt.d_stage_fallback = unsafe { nil }
+				}
+				rt.stage_cap = 0
+				rt.using_mapped = false
 			}
 		}
 	}
@@ -434,6 +465,16 @@ fn (e &EmbeddingGemma2Engine) encode_embeddings_gpu(texts []string, dimensions i
 	mut host_pool_mask_fb := if using_mapped { []u8{} } else { []u8{len: max_seq_len, init: u8(1)} }
 
 	st := rt.streams.compute
+	mut gpu_synced := true
+	defer {
+		if !gpu_synced && st != unsafe { nil } {
+			rc_err_sync := cuda.stream_synchronize(st)
+			if rc_err_sync != 0 {
+				rt.sync_failures++
+				eprintln('[eg2] WARN: stream_synchronize on exit failed: rc=${rc_err_sync}')
+			}
+		}
+	}
 	embed_scale := f32(math.sqrt(f64(eg2_hidden_size)))
 	eps := f32(eg2_rms_norm_eps)
 	proj_w_ptr := e.d_embedding_projection
@@ -485,6 +526,7 @@ fn (e &EmbeddingGemma2Engine) encode_embeddings_gpu(texts []string, dimensions i
 					}
 				}
 			}
+			gpu_synced = false
 			rc_h2d := cuda.memcpy_async(d_hidden, h_hidden_io, hidden_bytes, cuda.cuda_memcpy_host_to_device, st)
 			if rc_h2d != 0 {
 				return error('EG2 hidden H2D failed: rc=${rc_h2d}')
@@ -532,6 +574,7 @@ fn (e &EmbeddingGemma2Engine) encode_embeddings_gpu(texts []string, dimensions i
 					}
 				}
 			}
+			gpu_synced = false
 			rc_h2d := cuda.memcpy_async(d_hidden, host_hidden_fb.data, hidden_bytes, cuda.cuda_memcpy_host_to_device, st)
 			if rc_h2d != 0 {
 				return error('EG2 hidden H2D failed: rc=${rc_h2d}')
@@ -697,6 +740,7 @@ fn (e &EmbeddingGemma2Engine) encode_embeddings_gpu(texts []string, dimensions i
 			if rc_sync != 0 {
 				return error('EG2 stream_synchronize failed: rc=${rc_sync}')
 			}
+			gpu_synced = true
 			unsafe {
 				h_out := &f32(h_out768_io)
 				for i := 0; i < eg2_embedding_dim; i++ {
@@ -712,6 +756,7 @@ fn (e &EmbeddingGemma2Engine) encode_embeddings_gpu(texts []string, dimensions i
 			if rc_sync != 0 {
 				return error('EG2 stream_synchronize failed: rc=${rc_sync}')
 			}
+			gpu_synced = true
 		}
 
 		results << eg2_mrl_truncate_and_norm(emb768, dimensions)!

@@ -554,6 +554,9 @@ pub fn parse_anthropic_messages_full_with_ttls_in(mut sig_state security.Anthrop
 				content: sys_txt
 			}
 			if sys_has_cc {
+				if ckpt_msg_idxs.len >= 4 {
+					return error('at most 4 cache_control breakpoints are allowed per request')
+				}
 				ckpt_msg_idxs << msgs.len
 				ckpt_ttls << if sys_ttl.len > 0 { sys_ttl } else { '5m' }
 			}
@@ -749,6 +752,9 @@ pub fn parse_anthropic_messages_full_with_ttls_in(mut sig_state security.Anthrop
 			}
 		}
 		if msg_has_cc {
+			if ckpt_msg_idxs.len >= 4 {
+				return error('at most 4 cache_control breakpoints are allowed per request')
+			}
 			ckpt_msg_idxs << msgs.len
 			ckpt_ttls << if msg_ttl.len > 0 { msg_ttl } else { '5m' }
 		}

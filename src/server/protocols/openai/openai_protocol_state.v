@@ -12,9 +12,18 @@ import server.infra
 import server.security
 import sync
 import sync.stdatomic
+import time
 import tokenizer
 
 pub const responses_meta_max_entries = 2048
+pub const responses_meta_max_bytes = 64 * 1024 * 1024
+pub const responses_meta_ttl_sec = i64(86400)
+
+@[heap]
+struct WorkerAbortFlag {
+mut:
+	flag i64
+}
 
 pub struct OpenAiOptionsView {
 pub mut:
@@ -123,9 +132,11 @@ pub fn (c OpenAiJobCaptureHandle) prompt_logprobs() []infra.TokenLogprob {
 @[heap]
 pub struct ResponsesMetadataStore {
 mut:
-	mu    sync.Mutex
-	meta  map[string]string
-	order []string
+	mu          sync.Mutex
+	meta        map[string]string
+	created_at  map[string]i64
+	order       []string
+	total_bytes i64
 }
 
 @[heap]
@@ -576,17 +587,41 @@ fn (mut ctx OpenAiProtocolState) stream_scheduled_request_with_cache(prompt stri
 	return 0, 0, 0, 0, 'overloaded', -1, '', 0
 }
 
-fn responses_meta_touch_locked(mut st ResponsesMetadataStore, id string) {
-	mut idx := -1
-	for i, k in st.order {
-		if k == id {
-			idx = i
+fn responses_meta_entry_bytes(id string, val string) i64 {
+	return i64(id.len) + i64(val.len) + i64(64)
+}
+
+fn responses_meta_evict_locked(mut st ResponsesMetadataStore, now_sec i64) {
+	mut kept := []string{cap: st.order.len}
+	for k in st.order {
+		if val := st.meta[k] {
+			ts := st.created_at[k] or { now_sec }
+			if now_sec - ts >= responses_meta_ttl_sec {
+				st.total_bytes -= responses_meta_entry_bytes(k, val)
+				if st.total_bytes < 0 {
+					st.total_bytes = 0
+				}
+				st.meta.delete(k)
+				st.created_at.delete(k)
+				continue
+			}
+			kept << k
+		}
+	}
+	st.order = kept
+}
+
+fn responses_meta_remove_order_locked(mut st ResponsesMetadataStore, id string) {
+	for i := 0; i < st.order.len; i++ {
+		if st.order[i] == id {
+			st.order.delete(i)
 			break
 		}
 	}
-	if idx >= 0 {
-		st.order.delete(idx)
-	}
+}
+
+fn responses_meta_touch_locked(mut st ResponsesMetadataStore, id string) {
+	responses_meta_remove_order_locked(mut st, id)
 	st.order << id
 }
 
@@ -594,38 +629,79 @@ pub fn responses_meta_put_in(mut st ResponsesMetadataStore, id string, meta_json
 	if id.len == 0 {
 		return
 	}
+	val := if meta_json.len > 0 { meta_json } else { '{}' }
+	entry_sz := responses_meta_entry_bytes(id, val)
+	now_sec := time.now().unix()
 	st.mu.@lock()
-	if id !in st.meta {
-		for st.meta.len >= responses_meta_max_entries && st.order.len > 0 {
-			oldest := st.order[0]
-			st.order.delete(0)
+	defer {
+		st.mu.unlock()
+	}
+	responses_meta_evict_locked(mut st, now_sec)
+	if old := st.meta[id] {
+		st.total_bytes -= responses_meta_entry_bytes(id, old)
+		if st.total_bytes < 0 {
+			st.total_bytes = 0
+		}
+		st.meta.delete(id)
+		st.created_at.delete(id)
+		responses_meta_remove_order_locked(mut st, id)
+	}
+	if entry_sz > i64(responses_meta_max_bytes) {
+		return
+	}
+	for (st.meta.len >= responses_meta_max_entries
+		|| st.total_bytes + entry_sz > i64(responses_meta_max_bytes)) && st.order.len > 0 {
+		oldest := st.order[0]
+		st.order.delete(0)
+		if old := st.meta[oldest] {
+			st.total_bytes -= responses_meta_entry_bytes(oldest, old)
+			if st.total_bytes < 0 {
+				st.total_bytes = 0
+			}
 			st.meta.delete(oldest)
 		}
+		st.created_at.delete(oldest)
 	}
-	st.meta[id] = if meta_json.len > 0 { meta_json } else { '{}' }
+	st.meta[id] = val
+	st.created_at[id] = now_sec
+	st.total_bytes += entry_sz
 	responses_meta_touch_locked(mut st, id)
-	st.mu.unlock()
 }
 
 pub fn responses_meta_get_in(mut st ResponsesMetadataStore, id string) string {
+	now_sec := time.now().unix()
 	st.mu.@lock()
-	v := st.meta[id] or {
+	defer {
 		st.mu.unlock()
+	}
+	v := st.meta[id] or { return '{}' }
+	ts := st.created_at[id] or { now_sec }
+	if now_sec - ts >= responses_meta_ttl_sec {
+		st.total_bytes -= responses_meta_entry_bytes(id, v)
+		if st.total_bytes < 0 {
+			st.total_bytes = 0
+		}
+		st.meta.delete(id)
+		st.created_at.delete(id)
+		responses_meta_remove_order_locked(mut st, id)
 		return '{}'
 	}
 	responses_meta_touch_locked(mut st, id)
-	st.mu.unlock()
 	return v
 }
 
 pub fn responses_meta_delete_in(mut st ResponsesMetadataStore, id string) {
 	st.mu.@lock()
-	st.meta.delete(id)
-	for i := 0; i < st.order.len; i++ {
-		if st.order[i] == id {
-			st.order.delete(i)
-			break
-		}
+	defer {
+		st.mu.unlock()
 	}
-	st.mu.unlock()
+	if old := st.meta[id] {
+		st.total_bytes -= responses_meta_entry_bytes(id, old)
+		if st.total_bytes < 0 {
+			st.total_bytes = 0
+		}
+		st.meta.delete(id)
+	}
+	st.created_at.delete(id)
+	responses_meta_remove_order_locked(mut st, id)
 }

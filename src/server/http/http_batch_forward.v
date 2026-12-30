@@ -3,11 +3,25 @@ import contracts
 
 import config
 import scheduler
+import server.admin
 import server.infra
 import server.web_tools
 import sys
 import sys.telemetry
+import sync
+import time
 import tokenizer
+
+@[heap]
+struct BatchVramThrottle {
+mut:
+	mu            sync.Mutex
+	last_probe_ns i64
+	used_bytes    u64
+	total_bytes   u64
+}
+
+const batch_vram_probe_interval_ns = i64(2_000_000_000)
 
 pub fn check_nemochonk_prefill_sync(mdl &scheduler.Qwen4ExpModel, inp &scheduler.ForwardVerifyInput) ! {
 	if mdl.active_arch.family == .nemochonk && (inp.gdn_slot < 0
@@ -27,34 +41,71 @@ pub fn batch_lane_eligible_for_multi(st &JobForwardState) bool {
 }
 
 fn apply_host_candidate_logit_guards(mut job_cands []f32, prefix []u32, st &JobForwardState, dry_multiplier f32) {
-	if job_cands.len == 0 || prefix.len < 2 {
+	if job_cands.len == 0 || job_cands.len != st.candidate_token_ids.len {
 		return
 	}
-	mut hist := []int{cap: prefix.len}
-	for t in prefix {
-		hist << int(t)
+	mut slots_by_tid := map[u32][]int{}
+	for ci, tid in st.candidate_token_ids {
+		slots_by_tid[tid] << ci
 	}
-	if dry_multiplier > 0.0 {
-		dry_n := scheduler.apply_dry_penalty(mut job_cands, hist, contracts.DrySamplerConfig{
-			multiplier: dry_multiplier
+	if dry_multiplier > 0.0 && prefix.len >= 2 {
+		// Remap only candidate IDs to slot indices; non-candidate IDs become -1 breakers.
+		mut slot_hist := []int{cap: prefix.len}
+		for t in prefix {
+			if slots := slots_by_tid[t] {
+				slot_hist << slots[0]
+			} else {
+				slot_hist << -1
+			}
+		}
+		dry_n := scheduler.apply_dry_penalty(mut job_cands, slot_hist, contracts.DrySamplerConfig{
+			multiplier:        dry_multiplier
+			sequence_breakers: [-1]
 		})
 		if dry_n < 0 {
 			eprintln('[server] WARN: apply_dry_penalty returned negative count=${dry_n}')
 		}
+		for _, slots in slots_by_tid {
+			for k := 1; k < slots.len; k++ {
+				job_cands[slots[k]] = job_cands[slots[0]]
+			}
+		}
 	}
-	if st.params.repetition_penalty != 1.0 && st.params.repetition_penalty > 0.0 && !st.want_logprobs {
-		penalized_n := scheduler.apply_windowed_penalties(mut job_cands, hist, 64,
+	has_pen := (st.params.repetition_penalty > 0.0 && st.params.repetition_penalty != 1.0)
+		|| st.params.frequency_penalty != 0.0 || st.params.presence_penalty != 0.0
+	if has_pen && !st.want_logprobs && prefix.len > 0 {
+		mut slot_hist := []int{cap: prefix.len}
+		for t in prefix {
+			if slots := slots_by_tid[t] {
+				slot_hist << slots[0]
+			} else {
+				slot_hist << -1
+			}
+		}
+		penalized_n := scheduler.apply_windowed_penalties(mut job_cands, slot_hist, 64,
 			st.params.repetition_penalty, st.params.frequency_penalty, st.params.presence_penalty)
 		if penalized_n < 0 {
 			eprintln('[server] WARN: apply_windowed_penalties returned negative count=${penalized_n}')
 		}
+		for _, slots in slots_by_tid {
+			for k := 1; k < slots.len; k++ {
+				job_cands[slots[k]] = job_cands[slots[0]]
+			}
+		}
 	}
 	if st.logit_bias.len > 0 {
-		mut biases := []contracts.ResolvedLogitBias{cap: st.logit_bias.len}
+		mut biases := []contracts.ResolvedLogitBias{}
 		for tid, bias in st.logit_bias {
-			biases << contracts.ResolvedLogitBias{
-				token_id: tid
-				bias:     bias
+			if tid < 0 {
+				continue
+			}
+			if slots := slots_by_tid[u32(tid)] {
+				for ci in slots {
+					biases << contracts.ResolvedLogitBias{
+						token_id: ci
+						bias:     bias
+					}
+				}
 			}
 		}
 		scheduler.apply_resolved_logit_bias(mut job_cands, biases)
@@ -77,13 +128,29 @@ pub fn build_batch_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref schedu
 		?tokenizer.BpeTokenizer(none)
 	}
 	tok_ptr := if tk := tok_opt { tk } else { unsafe { &tokenizer.BpeTokenizer(nil) } }
-	return fn [mut mdl, mut pt_ref, mut sched_ref_batch, mut fwd_state, mut kernel_watchdog, mut expert_heat, mut expert_heat_map, mut metrics_ptr, mut tel_bus_ref, cancel_in, cs_ref, is_dry, stop_ids, tok_opt, tok_val, tok_ptr, fwd] (inputs []scheduler.ForwardVerifyInput) ![]scheduler.ForwardVerifyOutput {
+	mut vram_throttle := &BatchVramThrottle{}
+	return fn [mut mdl, mut pt_ref, mut sched_ref_batch, mut fwd_state, mut kernel_watchdog, mut expert_heat, mut expert_heat_map, mut metrics_ptr, mut tel_bus_ref, mut vram_throttle, cancel_in, cs_ref, is_dry, stop_ids, tok_opt, tok_val, tok_ptr, fwd] (inputs []scheduler.ForwardVerifyInput) ![]scheduler.ForwardVerifyOutput {
 		mut cancel_pipe := unsafe { cancel_in }
 		if inputs.len == 0 {
 			return []scheduler.ForwardVerifyOutput{}
 		}
 		defer {
-			refresh_telemetry_bus_from_refs(mut tel_bus_ref, sched_ref_batch, cs_ref)
+			now_ns := time.sys_mono_now()
+			vram_throttle.mu.@lock()
+			need_probe := vram_throttle.last_probe_ns == 0
+				|| now_ns - vram_throttle.last_probe_ns >= batch_vram_probe_interval_ns
+			prev_used := vram_throttle.used_bytes
+			prev_total := vram_throttle.total_bytes
+			vram_throttle.mu.unlock()
+			next_used, next_total := admin.refresh_telemetry_bus_from_refs_ex(mut tel_bus_ref,
+				sched_ref_batch, cs_ref, need_probe, prev_used, prev_total)
+			if need_probe {
+				vram_throttle.mu.@lock()
+				vram_throttle.last_probe_ns = now_ns
+				vram_throttle.used_bytes = next_used
+				vram_throttle.total_bytes = next_total
+				vram_throttle.mu.unlock()
+			}
 		}
 		cfg := cs_ref.snapshot()
 		prev_draft_mode := mdl.cfg.draft_mode
@@ -292,6 +359,17 @@ pub fn build_batch_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref schedu
 		mut elig_pages := [][]int{cap: cand_idx.len}
 		mut elig_draft_lens := []int{cap: cand_idx.len}
 		for ci, orig_i in cand_idx {
+			if cand_states[ci].candidate_token_ids.len > 0 {
+				validate_candidate_token_ids(cand_states[ci].candidate_token_ids,
+					mdl.manifest.cfg.vocab_size) or {
+					eprintln('[engine-synthesis] job=${inputs[orig_i].job_id} invalid candidate_token_ids: ${err.msg()}')
+					kernel_watchdog.record_faulted_job()
+					results[orig_i] = scheduler.ForwardVerifyOutput{
+						finished: true
+					}
+					continue
+				}
+			}
 			has_d := inputs[orig_i].draft_tokens.len > 0
 			take := if use_draft_batch {
 				has_d && elig_orig_idx.len < 8
@@ -639,13 +717,16 @@ pub fn build_batch_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref schedu
 			cand_row := b * stride + accepted_b
 			if st.candidate_token_ids.len > 0 && cand_row < res.batch_candidate_logits.len {
 				row_logits := res.batch_candidate_logits[cand_row]
-				mut job_cands := []f32{len: st.candidate_token_ids.len, init: f32(-1e30)}
-				for ci, tid in st.candidate_token_ids {
-					if uidx := cand_idx_map[tid] {
-						if uidx >= 0 && uidx < row_logits.len {
-							job_cands[ci] = row_logits[uidx]
-						}
+				mut job_cands := extract_candidate_logits_for_ids(row_logits, st.candidate_token_ids,
+					cand_idx_map, union_cands.len, false) or {
+					eprintln('[engine-synthesis] job=${inp.job_id} batch candidate logits extraction failed: ${err.msg()}')
+					kernel_watchdog.record_faulted_job()
+					st.candidate_logits = []f32{}
+					elig_states[b] = st
+					results[orig_i] = scheduler.ForwardVerifyOutput{
+						finished: true
 					}
+					continue
 				}
 				apply_host_candidate_logit_guards(mut job_cands, inp.prefix, &st, f32(0.0))
 				st.candidate_logits = job_cands

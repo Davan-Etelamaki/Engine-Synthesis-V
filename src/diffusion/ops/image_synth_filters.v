@@ -431,31 +431,24 @@ fn try_lindeberg_gaussian_blur_gpu(data []f32, width int, height int, channels i
 			return none
 		}
 		bytes := u64(data.len) * 4
-		d_src := cuda.malloc_device(bytes) or {
-			eprintln('[diffusion] lindeberg_blur malloc d_src (${bytes}) failed: ${err}')
+		stream := ops_create_stream() or {
+			eprintln('[diffusion] lindeberg_blur stream create failed: ${err}')
 			return none
 		}
-		defer {
-			cuda.free_device(d_src)
+		mut d_ptrs := []voidptr{cap: 3}
+		defer { ops_cleanup_gpu(stream, d_ptrs) }
+		d_src := ops_upload_tracked(data.data, bytes, stream, mut d_ptrs) or {
+			eprintln('[diffusion] lindeberg_blur upload d_src (${bytes}) failed: ${err}')
+			return none
 		}
-		d_tmp := cuda.malloc_device(bytes) or {
+		d_tmp := ops_alloc_tracked(bytes, mut d_ptrs) or {
 			eprintln('[diffusion] lindeberg_blur malloc d_tmp (${bytes}) failed: ${err}')
 			return none
 		}
-		defer {
-			cuda.free_device(d_tmp)
-		}
-		d_dst := cuda.malloc_device(bytes) or {
+		d_dst := ops_alloc_tracked(bytes, mut d_ptrs) or {
 			eprintln('[diffusion] lindeberg_blur malloc d_dst (${bytes}) failed: ${err}')
 			return none
 		}
-		defer {
-			cuda.free_device(d_dst)
-		}
-		if cuda.memcpy_sync(d_src, data.data, bytes, cuda.cuda_memcpy_host_to_device) != 0 {
-			return none
-		}
-		stream := cuda.Stream(unsafe { nil })
 		rc := unsafe {
 			cuda.lindeberg_gauss_sep_f32(&f32(d_src), &f32(d_tmp), &f32(d_dst), width,
 				height, channels, f32(sigma), radius, stream)
@@ -463,11 +456,11 @@ fn try_lindeberg_gaussian_blur_gpu(data []f32, width int, height int, channels i
 		if rc != 0 {
 			return none
 		}
-		if cuda.stream_synchronize(stream) != 0 {
+		mut out := []f32{len: data.len}
+		if cuda.memcpy_async(out.data, d_dst, bytes, cuda.cuda_memcpy_device_to_host, stream) != 0 {
 			return none
 		}
-		mut out := []f32{len: data.len}
-		if cuda.memcpy_sync(out.data, d_dst, bytes, cuda.cuda_memcpy_device_to_host) != 0 {
+		if cuda.stream_synchronize(stream) != 0 {
 			return none
 		}
 		return out
@@ -636,24 +629,20 @@ fn try_downscale_area_premul_rgba_gpu(pixels []u8, src_w int, src_h int, dst_w i
 		}
 		src_bytes := u64(pixels.len)
 		dst_bytes := u64(dst_w) * u64(dst_h) * 4
-		d_src := cuda.malloc_device(src_bytes) or {
-			eprintln('[diffusion] downscale_area malloc d_src (${src_bytes}) failed: ${err}')
+		stream := ops_create_stream() or {
+			eprintln('[diffusion] downscale_area stream create failed: ${err}')
 			return none
 		}
-		defer {
-			cuda.free_device(d_src)
+		mut d_ptrs := []voidptr{cap: 2}
+		defer { ops_cleanup_gpu(stream, d_ptrs) }
+		d_src := ops_upload_tracked(pixels.data, src_bytes, stream, mut d_ptrs) or {
+			eprintln('[diffusion] downscale_area upload d_src (${src_bytes}) failed: ${err}')
+			return none
 		}
-		d_dst := cuda.malloc_device(dst_bytes) or {
+		d_dst := ops_alloc_tracked(dst_bytes, mut d_ptrs) or {
 			eprintln('[diffusion] downscale_area malloc d_dst (${dst_bytes}) failed: ${err}')
 			return none
 		}
-		defer {
-			cuda.free_device(d_dst)
-		}
-		if cuda.memcpy_sync(d_src, pixels.data, src_bytes, cuda.cuda_memcpy_host_to_device) != 0 {
-			return none
-		}
-		stream := cuda.Stream(unsafe { nil })
 		rc := unsafe {
 			cuda.premul_area_downscale_u8(&u8(d_src), &u8(d_dst), src_w, src_h, dst_w,
 				dst_h, stream)
@@ -661,11 +650,11 @@ fn try_downscale_area_premul_rgba_gpu(pixels []u8, src_w int, src_h int, dst_w i
 		if rc != 0 {
 			return none
 		}
-		if cuda.stream_synchronize(stream) != 0 {
+		mut out := []u8{len: dst_w * dst_h * 4}
+		if cuda.memcpy_async(out.data, d_dst, dst_bytes, cuda.cuda_memcpy_device_to_host, stream) != 0 {
 			return none
 		}
-		mut out := []u8{len: dst_w * dst_h * 4}
-		if cuda.memcpy_sync(out.data, d_dst, dst_bytes, cuda.cuda_memcpy_device_to_host) != 0 {
+		if cuda.stream_synchronize(stream) != 0 {
 			return none
 		}
 		return out
@@ -791,44 +780,28 @@ fn try_geodesic_feather_dist_gpu(mask []f32, guide_rgb []u8, width int, height i
 		dist_bytes := u64(n) * 4
 		guide_bytes := u64(n) * 3 * 4
 		seed_bytes := u64(n)
-		d_a := cuda.malloc_device(dist_bytes) or {
-			eprintln('[diffusion] geodesic_dist malloc d_a (${dist_bytes}) failed: ${err}')
+		stream := ops_create_stream() or {
+			eprintln('[diffusion] geodesic_dist stream create failed: ${err}')
 			return none
 		}
-		defer {
-			cuda.free_device(d_a)
+		mut d_ptrs := []voidptr{cap: 4}
+		defer { ops_cleanup_gpu(stream, d_ptrs) }
+		d_a := ops_upload_tracked(dist_init.data, dist_bytes, stream, mut d_ptrs) or {
+			eprintln('[diffusion] geodesic_dist upload d_a (${dist_bytes}) failed: ${err}')
+			return none
 		}
-		d_b := cuda.malloc_device(dist_bytes) or {
+		d_b := ops_alloc_tracked(dist_bytes, mut d_ptrs) or {
 			eprintln('[diffusion] geodesic_dist malloc d_b (${dist_bytes}) failed: ${err}')
 			return none
 		}
-		defer {
-			cuda.free_device(d_b)
-		}
-		d_guide := cuda.malloc_device(guide_bytes) or {
-			eprintln('[diffusion] geodesic_dist malloc d_guide (${guide_bytes}) failed: ${err}')
+		d_guide := ops_upload_tracked(guide_f32.data, guide_bytes, stream, mut d_ptrs) or {
+			eprintln('[diffusion] geodesic_dist upload d_guide (${guide_bytes}) failed: ${err}')
 			return none
 		}
-		defer {
-			cuda.free_device(d_guide)
-		}
-		d_seed := cuda.malloc_device(seed_bytes) or {
-			eprintln('[diffusion] geodesic_dist malloc d_seed (${seed_bytes}) failed: ${err}')
+		d_seed := ops_upload_tracked(seed_mask.data, seed_bytes, stream, mut d_ptrs) or {
+			eprintln('[diffusion] geodesic_dist upload d_seed (${seed_bytes}) failed: ${err}')
 			return none
 		}
-		defer {
-			cuda.free_device(d_seed)
-		}
-		if cuda.memcpy_sync(d_a, dist_init.data, dist_bytes, cuda.cuda_memcpy_host_to_device) != 0 {
-			return none
-		}
-		if cuda.memcpy_sync(d_guide, guide_f32.data, guide_bytes, cuda.cuda_memcpy_host_to_device) != 0 {
-			return none
-		}
-		if cuda.memcpy_sync(d_seed, seed_mask.data, seed_bytes, cuda.cuda_memcpy_host_to_device) != 0 {
-			return none
-		}
-		stream := cuda.Stream(unsafe { nil })
 		steps := core.clamp_i(int(math.ceil(f64(radius))) + 2, 2, 64)
 		// CPU color_grad_norm uses RMS sqrt((dr^2+dg^2+db^2)/3); CUDA kernel uses Euclidean
 		// sqrt(dr^2+dg^2+db^2), so scale edge_weight by 1/sqrt(3) for exact GPU/CPU parity.
@@ -851,12 +824,12 @@ fn try_geodesic_feather_dist_gpu(mask []f32, guide_rgb []u8, width int, height i
 			}
 			use_a_as_in = !use_a_as_in
 		}
-		if cuda.stream_synchronize(stream) != 0 {
-			return none
-		}
 		mut dist_out := []f32{len: n}
 		final_ptr := if use_a_as_in { d_a } else { d_b }
-		if cuda.memcpy_sync(dist_out.data, final_ptr, dist_bytes, cuda.cuda_memcpy_device_to_host) != 0 {
+		if cuda.memcpy_async(dist_out.data, final_ptr, dist_bytes, cuda.cuda_memcpy_device_to_host, stream) != 0 {
+			return none
+		}
+		if cuda.stream_synchronize(stream) != 0 {
 			return none
 		}
 		return dist_out

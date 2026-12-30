@@ -5,6 +5,23 @@ import kv.core as kv_core
 import sync.stdatomic
 import time
 
+fn is_transient_prefix_restore_error(msg string) bool {
+	low := msg.to_lower()
+	return low.contains('oom') || low.contains('out of memory') || low.contains('no free')
+		|| low.contains('slot busy') || low.contains('slot exhausted')
+		|| low.contains('temporar') || low.contains('retry') || low.contains('busy')
+		|| low.contains('device busy') || low.contains('stream_synchronize')
+		|| low.contains('alloc') || low.contains('capacity') || low.contains('pool full')
+}
+
+fn (mut s Scheduler) drain_evicted_milestone_ckpts() {
+	for cid in s.gdn_milestones.drain_evicted_ckpts() {
+		if cid >= 0 && !s.gdn_milestones.contains(cid) {
+			s.clear_gdn_checkpoint_and_ring(cid)
+		}
+	}
+}
+
 fn (mut s Scheduler) try_attach_cached_prefix_to_waiter(job_idx int, ps int) bool {
 	if job_idx < 0 || job_idx >= s.jobs.len || ps <= 0 {
 		return false
@@ -42,12 +59,21 @@ fn (mut s Scheduler) try_attach_cached_prefix_to_waiter(job_idx int, ps int) boo
 	}
 	mut prefix_pids := m.page_ids[..num_pages].clone()
 	mut restored_pids := []int{}
+	mut imported_pids := []int{}
 	// Release the temporary allocation ref acquired by restore_host_kv_page on every
 	// exit path: on failure paths this frees the restored VRAM page back to free_list
 	// (0 leaks); on success attach_prefix_pages holds the sequence's live ref.
 	defer {
 		for rpid in restored_pids {
+			was_live := rpid >= 0 && rpid < s.pt.pages.len && s.pt.pages[rpid].state != .free_page
 			s.pt.free_page(rpid)
+			// When was_live is true and free_page drops ref_count 1->0, reset_page_to_free
+			// already invokes pt.on_free_page(rpid) once (pagetable_ops.v:232-233).
+			// Only invoke manually here if the page was already .free_page before free_page.
+			if !was_live && rpid in imported_pids && rpid >= 0 && rpid < s.pt.pages.len
+				&& s.pt.pages[rpid].ref_count == 0 && s.pt.on_free_page != unsafe { nil } {
+				s.pt.on_free_page(rpid)
+			}
 		}
 	}
 	for i in 0 .. num_pages {
@@ -62,6 +88,27 @@ fn (mut s Scheduler) try_attach_cached_prefix_to_waiter(job_idx int, ps int) boo
 					return false
 				}
 				restored_pids << restored_pid
+				if imp_fn := s.on_import_kv_page {
+					mut page_bytes := []u8{}
+					if restored_pid >= 0 && restored_pid < s.pt.pages.len
+						&& s.pt.pages[restored_pid].data.len > 0 {
+						page_bytes = s.pt.pages[restored_pid].data
+					} else {
+						payloads, _, _ := s.pt.load_offloaded_prefix_pages_batch([phash])
+						if payloads.len == 1 && payloads[0].len > 0 {
+							page_bytes = payloads[0]
+						}
+					}
+					if page_bytes.len == 0 {
+						eprintln('[scheduler] WARN: waiter prefix page bytes missing after restore job=${j.id} nidx=${nidx} pid=${restored_pid} phash=${phash}')
+						return false
+					}
+					imp_fn(restored_pid, page_bytes) or {
+						eprintln('[scheduler] WARN: waiter prefix page import failed job=${j.id} nidx=${nidx} pid=${restored_pid} phash=${phash}: ${err.msg()}')
+						return false
+					}
+					imported_pids << restored_pid
+				}
 				prefix_pids[i] = restored_pid
 			} else {
 				eprintln('[scheduler] WARN: prefix page unavailable without offloaded phash job=${j.id} pid=${pid} i=${i} nidx=${nidx}')
@@ -122,6 +169,10 @@ fn (mut s Scheduler) try_attach_cached_prefix_to_waiter(job_idx int, ps int) boo
 		if rest_pg_fn := s.on_restore_prefix_pages {
 			rest_pg_fn(j.gdn_slot, prefix_pids, ps) or {
 				s.pt.free_sequence(j.id)
+				if !is_transient_prefix_restore_error(err.msg())
+					&& s.gdn_milestones.evict_slot_if_unpinned(m.gdn_checkpoint_id, true) {
+					s.clear_gdn_checkpoint_and_ring(m.gdn_checkpoint_id)
+				}
 				eprintln('[scheduler] ERROR: waiter prefix page restore failed; rolled back prefix pages job=${j.id} slot=${j.gdn_slot} skip_toks=${skip_toks} pages=${prefix_pids.len}: ${err.msg()}')
 				return false
 			}

@@ -151,6 +151,15 @@ pub fn (mut sc QvaeScratch) slot_ptr(idx int) voidptr {
 	return sc.pong.ptr
 }
 
+fn (mut sc QvaeScratch) set_stream(stream cuda.Stream) {
+	mut slots := [&sc.ping, &sc.pong, &sc.n1, &sc.c1, &sc.n2, &sc.c2, &sc.skip, &sc.tc,
+		&sc.attn_qkv, &sc.attn_q, &sc.attn_k, &sc.attn_v, &sc.attn_q_hwc, &sc.attn_k_hwc,
+		&sc.attn_v_hwc, &sc.attn_hwc, &sc.attn_chw, &sc.attn_scores, &sc.attn_probs]
+	for mut s in slots {
+		s.stream = stream
+	}
+}
+
 pub fn (mut sc QvaeScratch) free() {
 	sc.ping.free()
 	sc.pong.free()
@@ -960,6 +969,7 @@ pub fn gpu_qwen_vae_decode_nchw_device(mut vae_weights gpu_weights.GpuModelWeigh
 	}
 
 	mut sc := QvaeScratch{}
+	sc.set_stream(stream)
 	defer {
 		core.sync_stream_log(stream, 'gpu_qwen_vae_decode.sc')
 		sc.free()
@@ -1266,7 +1276,9 @@ pub fn gpu_qwen_vae_encode_device(mut vae_weights gpu_weights.GpuModelWeights, c
 	gpu_weights.reset_nonfinite_count(d_nonfinite, stream)!
 
 	mut sc := QvaeScratch{}
+	sc.set_stream(stream)
 	defer {
+		core.sync_stream_log(stream, 'gpu_qwen_vae_encode.sc')
 		sc.free()
 	}
 	mut cur_slot := 0

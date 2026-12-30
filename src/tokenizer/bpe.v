@@ -46,11 +46,87 @@ const bpe_cache_shards = 16
 const bpe_segment_cache_max = 4096
 const bpe_segment_cache_max_bytes = 32 * 1024 * 1024
 const bpe_segment_cache_max_item_bytes = 16384
+const bpe_word_cache_max_item_bytes = 256
+const bpe_word_cache_max_bytes = 8 * 1024 * 1024
+const bpe_word_cache_max_items = 65536
+const bpe_word_cache_shard_max_bytes = 1 * 1024 * 1024
+const bpe_word_cache_shard_max_items = 4096
 
 struct BpeWordCacheShard {
 mut:
 	mu    sync.RwMutex
 	items map[string][]u32
+	order []string
+	head  int
+	bytes int
+}
+
+fn bpe_word_map_put(mut items map[string][]u32, mut order []string, head_in int, bytes_in int, w string, ids []u32, max_items int, max_bytes int) (int, int) {
+	mut head := head_in
+	mut bytes := bytes_in
+	if w.len == 0 || w.len > bpe_word_cache_max_item_bytes || max_items <= 0 || max_bytes <= 0 {
+		return head, bytes
+	}
+	entry_bytes := w.len + ids.len * 4
+	if entry_bytes > max_bytes {
+		return head, bytes
+	}
+	if items.len == 0 && bytes != 0 {
+		bytes = 0
+		order.clear()
+		head = 0
+	}
+	mut existed := false
+	if old := items[w] {
+		existed = true
+		old_bytes := w.len + old.len * 4
+		if bytes >= old_bytes {
+			bytes -= old_bytes
+		} else {
+			bytes = 0
+		}
+	}
+	mut over_items := if existed { items.len > max_items } else { items.len >= max_items }
+	for over_items || (bytes + entry_bytes > max_bytes && items.len > 0) {
+		if head >= order.len {
+			break
+		}
+		ev := order[head]
+		head++
+		if ev == w && existed {
+			existed = false
+			items.delete(w)
+			over_items = items.len >= max_items
+			continue
+		}
+		if ev_ids := items[ev] {
+			ev_bytes := ev.len + ev_ids.len * 4
+			if bytes >= ev_bytes {
+				bytes -= ev_bytes
+			} else {
+				bytes = 0
+			}
+			items.delete(ev)
+		}
+		over_items = if existed { items.len > max_items } else { items.len >= max_items }
+	}
+	if head >= 512 && head * 2 >= order.len {
+		order = order[head..].clone()
+		head = 0
+	}
+	over_items = if existed { items.len > max_items } else { items.len >= max_items }
+	if over_items || bytes + entry_bytes > max_bytes {
+		if existed {
+			items.delete(w)
+		}
+		return head, bytes
+	}
+	items[w] = ids
+	bytes += entry_bytes
+	if !existed {
+		order << w
+	}
+	return head, bytes
 }
 
 pub struct BpeWordCache {
@@ -72,11 +148,16 @@ fn new_bpe_word_cache() &BpeWordCache {
 }
 
 fn (mut c BpeWordCache) put_word(w string, ids []u32) {
+	if w.len == 0 || w.len > bpe_word_cache_max_item_bytes {
+		return
+	}
+	entry_bytes := w.len + ids.len * 4
+	if entry_bytes > bpe_word_cache_shard_max_bytes {
+		return
+	}
 	sh_idx := int(bpe_word_hash(w) & u64(bpe_cache_shards - 1))
 	c.shards[sh_idx].mu.@lock()
-	if c.shards[sh_idx].items.len < 4096 {
-		c.shards[sh_idx].items[w] = ids
-	}
+	c.shards[sh_idx].head, c.shards[sh_idx].bytes = bpe_word_map_put(mut c.shards[sh_idx].items, mut c.shards[sh_idx].order, c.shards[sh_idx].head, c.shards[sh_idx].bytes, w, ids, bpe_word_cache_shard_max_items, bpe_word_cache_shard_max_bytes)
 	c.shards[sh_idx].mu.unlock()
 }
 
@@ -165,6 +246,9 @@ pub mut:
 	byte_to_rune        map[u8]rune
 	rune_to_byte        map[rune]u8
 	word_cache          map[string][]u32
+	word_cache_order    []string
+	word_cache_head     int
+	word_cache_bytes    int
 	segment_cache       map[string][]u32
 	segment_order       []string
 	segment_order_head  int
@@ -712,7 +796,7 @@ pub fn new_bpe_tokenizer(vocab map[string]u32, merge_list []string, added_tokens
 		'object', 'array', 'type', 'name', 'description', 'properties', 'required']
 	for w in warm_words {
 		ids := tok.encode_word_uncached(w)
-		tok.word_cache[w] = ids
+		tok.word_cache_head, tok.word_cache_bytes = bpe_word_map_put(mut tok.word_cache, mut tok.word_cache_order, tok.word_cache_head, tok.word_cache_bytes, w, ids, bpe_word_cache_max_items, bpe_word_cache_max_bytes)
 		tok.shared_cache.put_word(w, ids)
 		if w.len > 0 && w.len <= short_pretoken_max_bytes {
 			tok.short_cache.put_str(w, ids)

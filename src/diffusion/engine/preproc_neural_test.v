@@ -1315,13 +1315,68 @@ fn test_preproc_kernels_nhwc_helpers_and_guards() {
 				scores[j] = e
 				es += e
 			}
-			for d in 0 .. hd_dim {
-				mut acc := 0.0
-				for j in 0 .. n_kv {
-					acc += (scores[j] / es) * f64(v[j * dim + ho + d])
-				}
-				assert math.abs(f64(got[ho + d]) - acc) < 1e-5, 'mhsa heap hd=${hd} d=${d} got=${got[ho + d]} ref=${acc}'
+		for d in 0 .. hd_dim {
+			mut acc := 0.0
+			for j in 0 .. n_kv {
+				acc += (scores[j] / es) * f64(v[j * dim + ho + d])
 			}
+			assert math.abs(f64(got[ho + d]) - acc) < 1e-5, 'mhsa heap hd=${hd} d=${d} got=${got[ho + d]} ref=${acc}'
+		}
 		}
 	}
+}
+
+fn test_pn_gpu_scratch_reuse_free_and_groups_guard() {
+	// Zero/negative groups must return an error cleanly instead of dividing by zero.
+	if _, _, _ := preproc.pn_conv2d_nchw([]f32{len: 4}, 1, 2, 2, []f32{len: 1}, []f32{}, 1, 1, 1,
+		1, 0, 0) {
+		assert false, 'groups=0 must fail cleanly'
+	}
+	if _, _, _ := preproc.pn_conv2d_nchw([]f32{len: 4}, 1, 2, 2, []f32{len: 1}, []f32{}, 1, 1, 1,
+		1, 0, -2) {
+		assert false, 'groups<0 must fail cleanly'
+	}
+
+	// External caller can pass a reusable PnGpuScratch and explicitly free() it.
+	mut sc := preproc.PnGpuScratch{}
+	defer {
+		sc.free()
+	}
+	x_lin := []f32{len: 64 * 64, init: f32((index % 13) - 6) * 0.05}
+	w_lin := []f32{len: 64 * 64, init: f32((index % 11) - 5) * 0.03}
+	b_lin := []f32{len: 64, init: f32(index) * 0.01}
+	y1 := preproc.pn_linear_rows(x_lin, 64, 64, w_lin, b_lin, 64, scratch: &sc) or { panic(err) }
+	y2 := preproc.pn_linear_rows(x_lin, 64, 64, w_lin, b_lin, 64) or { panic(err) }
+	assert y1.len == y2.len
+	for i in 0 .. y1.len {
+		assert math.abs(f64(y1[i] - y2[i])) < 1e-4, 'pn_linear_rows scratch mismatch at ${i}'
+	}
+
+	xc := []f32{len: 16 * 16 * 16, init: f32((index % 7) - 3) * 0.1}
+	wc := []f32{len: 16 * 16 * 9, init: f32((index % 5) - 2) * 0.05}
+	bc := []f32{len: 16, init: 0.02}
+	c1, oh1, ow1 := preproc.pn_conv2d_nchw(xc, 16, 16, 16, wc, bc, 16, 3, 3, 1, 1, 1,
+		scratch: &sc) or { panic(err) }
+	c2, oh2, ow2 := preproc.pn_conv2d_nchw(xc, 16, 16, 16, wc, bc, 16, 3, 3, 1, 1, 1) or {
+		panic(err)
+	}
+	assert oh1 == oh2 && ow1 == ow2 && c1.len == c2.len
+	for i in 0 .. c1.len {
+		assert math.abs(f64(c1[i] - c2[i])) < 1e-4, 'pn_conv2d_nchw scratch mismatch at ${i}'
+	}
+
+	xt := []f32{len: 16 * 12 * 12, init: f32((index % 9) - 4) * 0.07}
+	wt := []f32{len: 16 * 16 * 16, init: f32((index % 7) - 3) * 0.04}
+	bt := []f32{len: 16, init: -0.01}
+	t1, th1, tw1 := preproc.pn_conv_transpose2d_nchw(xt, 16, 12, 12, wt, bt, 16, 4, 4, 4, 0,
+		scratch: &sc) or { panic(err) }
+	t2, th2, tw2 := preproc.pn_conv_transpose2d_nchw(xt, 16, 12, 12, wt, bt, 16, 4, 4, 4, 0) or {
+		panic(err)
+	}
+	assert th1 == th2 && tw1 == tw2 && t1.len == t2.len
+	for i in 0 .. t1.len {
+		assert math.abs(f64(t1[i] - t2[i])) < 1e-4, 'pn_conv_transpose2d_nchw scratch mismatch at ${i}'
+	}
+	// Explicit free() + idempotent second free() via defer must succeed cleanly.
+	sc.free()
 }

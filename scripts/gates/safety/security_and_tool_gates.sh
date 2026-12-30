@@ -8,8 +8,8 @@
 #   3. TLS verification: any SSLConnectConfig{ in src/server/ must set validate: true.
 #   4. Inpaint crop stride alignment: compute_inpaint_crop_box must delegate to
 #      compute_inpaint_crop_box_aligned with stride > 0 (or enforce alignment explicitly).
-#   5. Admin-UI stale-source guard: tools/admin-ui/build.sh must refuse overwriting web/admin.js
-#      without explicit --force-stale-admin-ts.
+#   5. Admin-UI ADR-0002 retirement guard: tools/admin-ui/admin.ts must stay removed and
+#      tools/admin-ui/build.sh must fail closed pointing to gen_assets.sh (no tsc rebuild).
 set -euo pipefail
 
 trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]}:${LINENO}: command failed (rc=${rc}): ${BASH_COMMAND}" >&2; exit ${rc}' ERR
@@ -211,11 +211,19 @@ check_repo() {
         fi
     fi
 
-    # 5. tools/admin-ui/build.sh stale-source guard
+    # 5. ADR-0002 retirement guard (no admin.ts or dangling symlink; build.sh fails closed to gen_assets.sh)
+    if [[ -e "${root}/tools/admin-ui/admin.ts" || -L "${root}/tools/admin-ui/admin.ts" ]]; then
+        errs+="    tools/admin-ui/admin.ts: retired per ADR-0002 and must not exist"$'\n'
+    fi
     local admin_build="${root}/tools/admin-ui/build.sh"
     if [[ -f "${admin_build}" ]]; then
-        if ! strip_sh_comments "${admin_build}" | grep -q -- '--force-stale-admin-ts'; then
-            errs+="    tools/admin-ui/build.sh: missing stale-source guard (--force-stale-admin-ts)"$'\n'
+        local admin_build_code=""
+        admin_build_code="$(strip_sh_comments "${admin_build}")"
+        if printf '%s\n' "${admin_build_code}" | grep -qE '(^|[^A-Za-z0-9_])(tsc|force-stale-admin-ts)([^A-Za-z0-9_]|$)'; then
+            errs+="    tools/admin-ui/build.sh: must not invoke tsc or reference retired admin-ts flag"$'\n'
+        fi
+        if ! printf '%s\n' "${admin_build_code}" | grep -q 'gen_assets.sh' || ! printf '%s\n' "${admin_build_code}" | grep -qE 'exit[[:space:]]+1'; then
+            errs+="    tools/admin-ui/build.sh: must fail closed (exit 1) and direct callers to gen_assets.sh"$'\n'
         fi
     fi
 
@@ -258,7 +266,8 @@ pub fn compute_inpaint_crop_box(mask int, pad int, w int, h int) !int {
 EOF
     cat > "${pos}/tools/admin-ui/build.sh" <<'EOF'
 #!/usr/bin/env bash
-if [[ "${1:-}" != "--force-stale-admin-ts" ]]; then exit 1; fi
+echo "Use gen_assets.sh" >&2
+exit 1
 EOF
 
     check_repo "${pos}" >/dev/null || { echo "SELF-TEST FAIL: positive control failed" >&2; return 1; }
@@ -296,11 +305,21 @@ EOF
         echo "SELF-TEST FAIL: unaligned compute_inpaint_crop_box sabotage did not fire RED" >&2; return 1
     fi
 
-    # Sabotage 5: unguarded tools/admin-ui/build.sh
+    # Sabotage 5: unguarded tools/admin-ui/build.sh and re-introduced admin.ts
     local s5="${td}/s5"; cp -r "${pos}" "${s5}"
-    printf '#!/usr/bin/env bash\necho overwrite\n' > "${s5}/tools/admin-ui/build.sh"
+    printf '#!/usr/bin/env bash\nnpx tsc admin.ts\n' > "${s5}/tools/admin-ui/build.sh"
     if check_repo "${s5}" >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: unguarded admin-ui/build.sh sabotage did not fire RED" >&2; return 1
+    fi
+    local s5b="${td}/s5b"; cp -r "${pos}" "${s5b}"
+    printf '// legacy\n' > "${s5b}/tools/admin-ui/admin.ts"
+    if check_repo "${s5b}" >/dev/null 2>&1; then
+        echo "SELF-TEST FAIL: re-introduced admin.ts sabotage did not fire RED" >&2; return 1
+    fi
+    local s5c="${td}/s5c"; cp -r "${pos}" "${s5c}"
+    ln -s /nonexistent_adr0002_target "${s5c}/tools/admin-ui/admin.ts"
+    if check_repo "${s5c}" >/dev/null 2>&1; then
+        echo "SELF-TEST FAIL: dangling admin.ts symlink sabotage did not fire RED" >&2; return 1
     fi
 
     # Sabotage 1b: stale split tool binary (tools/*_src/*.v)
@@ -318,7 +337,7 @@ EOF
         echo "SELF-TEST FAIL: fresh split tool binary positive control failed" >&2; return 1
     fi
 
-    echo "VERDICT: SELF-TEST GREEN (2 positives + 6 sabotages = RED)"
+    echo "VERDICT: SELF-TEST GREEN (2 positives + 8 sabotages = RED)"
     return 0
 }
 

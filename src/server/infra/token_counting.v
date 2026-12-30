@@ -336,37 +336,80 @@ pub fn count_trailing_backslashes(s string) int {
 // StreamedToolArgState tracks incremental JSON argument streaming for a single tool call.
 pub struct StreamedToolArgState {
 pub mut:
-	cur_key      string
-	cur_val      string
-	cur_args     string
-	cur_args_sb  strings.Builder = strings.new_builder(64)
-	cur_is_raw   bool
-	ignore_cur   bool
-	emitted_keys int
-	seen_keys    map[string]bool
+	cur_key          string
+	cur_val          string
+	cur_val_sb       strings.Builder = strings.new_builder(32)
+	cur_args         string
+	cur_args_sb      strings.Builder = strings.new_builder(64)
+	cur_is_raw       bool
+	cur_has_non_ws   bool
+	cur_trail_bs_odd bool
+	ignore_cur       bool
+	emitted_keys     int
+	seen_keys        map[string]bool
 }
 
 pub fn (mut s StreamedToolArgState) reset() {
 	s.cur_key = ''
 	s.cur_val = ''
+	s.cur_val_sb = strings.new_builder(32)
 	s.cur_args = ''
 	s.cur_args_sb = strings.new_builder(64)
 	s.cur_is_raw = false
+	s.cur_has_non_ws = false
+	s.cur_trail_bs_odd = false
 	s.ignore_cur = false
 	s.emitted_keys = 0
 	s.seen_keys = map[string]bool{}
 }
 
-fn (s &StreamedToolArgState) cur_args_str() string {
-	sb_s := s.cur_args_sb.after(0)
-	if sb_s.len > 0 {
-		return sb_s
+fn (s &StreamedToolArgState) cur_val_str() string {
+	if s.cur_val_sb.len > 0 {
+		return s.cur_val_sb.after(0)
 	}
-	return s.cur_args
+	return s.cur_val
 }
 
 fn (mut s StreamedToolArgState) cur_v_clear() {
 	s.cur_val = ''
+	s.cur_val_sb = strings.new_builder(32)
+}
+
+fn update_streamed_arg_tracking(mut s StreamedToolArgState, chunk string) {
+	if chunk.len == 0 {
+		return
+	}
+	if !s.cur_has_non_ws {
+		for i := 0; i < chunk.len; i++ {
+			b := chunk[i]
+			if b != ` ` && b != `\t` && b != `\r` && b != `\n` {
+				s.cur_has_non_ws = true
+				break
+			}
+		}
+	}
+	bs := count_trailing_backslashes(chunk)
+	if bs == chunk.len {
+		if (bs & 1) == 1 {
+			s.cur_trail_bs_odd = !s.cur_trail_bs_odd
+		}
+	} else {
+		s.cur_trail_bs_odd = (bs & 1) == 1
+	}
+}
+
+fn streamed_arg_is_blank(s &StreamedToolArgState) bool {
+	if s.cur_args_sb.len > 0 {
+		return !s.cur_has_non_ws
+	}
+	return s.cur_args.trim_space().len == 0
+}
+
+fn streamed_arg_has_odd_trailing_bs(s &StreamedToolArgState) bool {
+	if s.cur_args_sb.len > 0 {
+		return s.cur_trail_bs_odd
+	}
+	return count_trailing_backslashes(s.cur_args) % 2 == 1
 }
 
 pub fn advance_streamed_tool_arg_with_hooks(hooks ToolParserHooks, mut s StreamedToolArgState, td &contracts.ToolCallDelta, schema string) string {
@@ -376,16 +419,15 @@ pub fn advance_streamed_tool_arg_with_hooks(hooks ToolParserHooks, mut s Streame
 	mut sb := strings.new_builder(64)
 	if td.arg_key != s.cur_key {
 		if s.cur_key.len > 0 && !s.ignore_cur {
-			cur_a := s.cur_args_str()
 			if s.cur_is_raw {
 				// Raw JSON literal was emitted unquoted; emit null if empty so JSON stays valid.
-				if cur_a.trim_space().len == 0 {
+				if streamed_arg_is_blank(s) {
 					sb.write_string('null')
 				}
 			} else if s.cur_val == '\x00STREAM' {
-				sb.write_string(if count_trailing_backslashes(cur_a) % 2 == 1 { '\\"' } else { '"' })
+				sb.write_string(if streamed_arg_has_odd_trailing_bs(s) { '\\"' } else { '"' })
 			} else {
-				sb.write_string(format_streamed_tool_arg_pair_with_hooks(hooks, s.cur_key, s.cur_val, schema, s.emitted_keys > 0))
+				sb.write_string(format_streamed_tool_arg_pair_with_hooks(hooks, s.cur_key, s.cur_val_str(), schema, s.emitted_keys > 0))
 			}
 			s.seen_keys[s.cur_key] = true
 			s.emitted_keys++
@@ -393,6 +435,8 @@ pub fn advance_streamed_tool_arg_with_hooks(hooks ToolParserHooks, mut s Streame
 		s.cur_key = td.arg_key
 		s.cur_args = ''
 		s.cur_args_sb = strings.new_builder(64)
+		s.cur_has_non_ws = false
+		s.cur_trail_bs_odd = false
 		// Drop duplicate keys already emitted for this tool call to avoid corrupting JSON objects.
 		if td.arg_key in s.seen_keys {
 			s.ignore_cur = true
@@ -405,7 +449,7 @@ pub fn advance_streamed_tool_arg_with_hooks(hooks ToolParserHooks, mut s Streame
 			s.cur_is_raw = true
 			s.cur_v_clear()
 			s.cur_args_sb.write_string(td.arg_delta)
-			s.cur_args = td.arg_delta
+			update_streamed_arg_tracking(mut s, td.arg_delta)
 			if s.emitted_keys > 0 {
 				sb.write_u8(`,`)
 			}
@@ -414,13 +458,16 @@ pub fn advance_streamed_tool_arg_with_hooks(hooks ToolParserHooks, mut s Streame
 			sb.write_string(td.arg_delta)
 		} else if tool_param_needs_scalar_coercion(schema, td.arg_key) {
 			s.cur_is_raw = false
-			s.cur_val = td.arg_delta
+			s.cur_val = ''
+			s.cur_val_sb = strings.new_builder(32)
+			s.cur_val_sb.write_string(td.arg_delta)
 		} else {
 			s.cur_is_raw = false
 			s.cur_val = '\x00STREAM'
+			s.cur_val_sb = strings.new_builder(32)
 			esc := json_escape_inner(td.arg_delta)
 			s.cur_args_sb.write_string(esc)
-			s.cur_args = esc
+			update_streamed_arg_tracking(mut s, esc)
 			if s.emitted_keys > 0 {
 				sb.write_u8(`,`)
 			}
@@ -436,21 +483,29 @@ pub fn advance_streamed_tool_arg_with_hooks(hooks ToolParserHooks, mut s Streame
 	if s.cur_is_raw {
 		if s.cur_args_sb.len == 0 && s.cur_args.len > 0 {
 			s.cur_args_sb.write_string(s.cur_args)
+			update_streamed_arg_tracking(mut s, s.cur_args)
+			s.cur_args = ''
 		}
 		s.cur_args_sb.write_string(td.arg_delta)
-		s.cur_args = s.cur_args_sb.after(0)
+		update_streamed_arg_tracking(mut s, td.arg_delta)
 		return td.arg_delta
 	}
 	if s.cur_val == '\x00STREAM' {
 		esc := json_escape_inner(td.arg_delta)
 		if s.cur_args_sb.len == 0 && s.cur_args.len > 0 {
 			s.cur_args_sb.write_string(s.cur_args)
+			update_streamed_arg_tracking(mut s, s.cur_args)
+			s.cur_args = ''
 		}
 		s.cur_args_sb.write_string(esc)
-		s.cur_args = s.cur_args_sb.after(0)
+		update_streamed_arg_tracking(mut s, esc)
 		return esc
 	}
-	s.cur_val += td.arg_delta
+	if s.cur_val_sb.len == 0 && s.cur_val.len > 0 {
+		s.cur_val_sb.write_string(s.cur_val)
+		s.cur_val = ''
+	}
+	s.cur_val_sb.write_string(td.arg_delta)
 	return ''
 }
 
@@ -458,17 +513,16 @@ pub fn closing_tool_args_fragment_with_hooks(hooks ToolParserHooks, s &StreamedT
 	if s.cur_key.len == 0 || s.ignore_cur {
 		return '}'
 	}
-	cur_a := s.cur_args_str()
 	if s.cur_is_raw {
-		if cur_a.trim_space().len == 0 {
+		if streamed_arg_is_blank(s) {
 			return 'null}'
 		}
 		return '}'
 	}
 	if s.cur_val == '\x00STREAM' {
-		return if count_trailing_backslashes(cur_a) % 2 == 1 { '\\"}' } else { '"}' }
+		return if streamed_arg_has_odd_trailing_bs(s) { '\\"}' } else { '"}' }
 	}
-	return format_streamed_tool_arg_pair_with_hooks(hooks, s.cur_key, s.cur_val, schema, s.emitted_keys > 0) + '}'
+	return format_streamed_tool_arg_pair_with_hooks(hooks, s.cur_key, s.cur_val_str(), schema, s.emitted_keys > 0) + '}'
 }
 
 // with_budget_headers attaches context-budget response headers when computed.

@@ -5,9 +5,9 @@ import cuda
 
 // clear_nemochonk_slot_verify_state drops every host-side verify/proj-keep/pending/saved
 // marker for a slot. It is the single canonical boundary helper for transitions that
-// invalidate or replace a slot's KV/verify context (reset, snapshot restore, prefix
-// restore, milestone restore) so no stale verify metadata can survive into a new
-// sequence and desync the MTP DSA KV length invariant.
+// invalidate or replace a slot's KV/verify context (reset, prefix restore, milestone
+// restore) so no stale verify metadata can survive into a new sequence and desync the
+// MTP DSA KV length invariant.
 fn (mut m NemoChonkEngine) clear_nemochonk_slot_verify_state(sid int) {
 	if sid < 0 || sid >= m.nc.gdp.max_slots {
 		return
@@ -171,7 +171,14 @@ fn (mut m NemoChonkEngine) ensure_nemochonk_dsa_slot_cap(sid int, needed_pos int
 		}
 	}
 	dsa_use_fp8 := m.cfg.kv_codec != 'fp16'
+	m.nc.dsa.dsa_cache_mu.@lock()
+	if dsa_use_fp8 != m.nc.dsa.dsa_use_fp8 && m.nc.dsa.dsa_page_cache.len > 0 {
+		cache_len := m.nc.dsa.dsa_page_cache.len
+		m.nc.dsa.dsa_cache_mu.unlock()
+		return error('ensure_nemochonk_dsa_slot_cap: refusing dsa_use_fp8 change (${m.nc.dsa.dsa_use_fp8} -> ${dsa_use_fp8}) while dsa_page_cache has ${cache_len} entries')
+	}
 	m.nc.dsa.dsa_use_fp8 = dsa_use_fp8
+	m.nc.dsa.dsa_cache_mu.unlock()
 	kv_row_bytes := if dsa_use_fp8 { u64(kv_heads * hd) } else { u64(kv_heads * hd) * 2 }
 	idx_k_row_bytes := if dsa_use_fp8 { u64(dsa_hd) } else { u64(dsa_hd) * 2 }
 	kv_scale_row_bytes := u64(kv_heads) * 4

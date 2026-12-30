@@ -756,9 +756,6 @@ fn nc_mm_mxfp4_verify_pooled_regime(
 		moe_weights[rk] = f32(0.2 + 0.08 * f32(rk % 7))
 	}
 
-	fp4_lut := [f32(0.0), 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0,
-		-3.0, -4.0, -6.0]
-
 	mut w1_w_pool := [][]u8{len: pool_experts}
 	mut w1_sc_pool := [][]u8{len: pool_experts}
 	mut w2_w_pool := [][]u8{len: pool_experts}
@@ -825,59 +822,106 @@ fn nc_mm_mxfp4_verify_pooled_regime(
 	}
 
 	// Exact CPU reference (FP64 accumulation)
+	fp4_lut_f64 := [f64(0.0), 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0,
+		-3.0, -4.0, -6.0]
+	mut ue8m0_f64 := []f64{len: 256}
+	for s_i in 0 .. 256 {
+		ue8m0_f64[s_i] = f64(math.f32_from_bits(u32(s_i) << 23))
+	}
+	mut latent_f64 := []f64{len: latent_f32.len}
+	for i in 0 .. latent_f32.len {
+		latent_f64[i] = f64(latent_f32[i])
+	}
 	mut ref_act := []f32{len: total_rk * moe_inter}
-	mut ref_act_f16 := []f32{len: total_rk * moe_inter}
-	for rk in 0 .. total_rk {
-		r := rk / top_k
-		pi := int(moe_ids[rk]) % pool_experts
-		for n in 0 .. moe_inter {
-			mut acc := f64(0.0)
-			for g in 0 .. w1_sc_per_row {
-				sc_u8 := w1_sc_pool[pi][n * w1_sc_per_row + g]
-				sc := f64(math.f32_from_bits(u32(sc_u8) << 23))
-				mut gsum := f64(0.0)
-				for j in 0 .. 16 {
-					b := w1_w_pool[pi][n * w1_bytes_per_row + g * 16 + j]
-					w0 := f64(fp4_lut[b & 15])
-					w1 := f64(fp4_lut[(b >> 4) & 15])
-					x0 := f64(latent_f32[r * latent_dim + g * 32 + j * 2])
-					x1 := f64(latent_f32[r * latent_dim + g * 32 + j * 2 + 1])
-					gsum += w0 * x0 + w1 * x1
+	mut ref_act_f16_f64 := []f64{len: total_rk * moe_inter}
+	unsafe {
+		lutp := &f64(fp4_lut_f64.data)
+		scp_lut := &f64(ue8m0_f64.data)
+		latp := &f64(latent_f64.data)
+		actp := &f32(ref_act.data)
+		act64p := &f64(ref_act_f16_f64.data)
+		for rk in 0 .. total_rk {
+			r := rk / top_k
+			pi := int(moe_ids[rk]) % pool_experts
+			w1wp := &u8(w1_w_pool[pi].data)
+			w1sp := &u8(w1_sc_pool[pi].data)
+			xr := latp + r * latent_dim
+			rk_off := rk * moe_inter
+			for n in 0 .. moe_inter {
+				mut acc := f64(0.0)
+				wn := w1wp + n * w1_bytes_per_row
+				sn := w1sp + n * w1_sc_per_row
+				for g in 0 .. w1_sc_per_row {
+					sc := scp_lut[sn[g]]
+					mut gsum := f64(0.0)
+					wg := wn + g * 16
+					xg := xr + g * 32
+					mut j := 0
+					for j < 16 {
+						b0 := wg[j]
+						b1 := wg[j + 1]
+						b2 := wg[j + 2]
+						b3 := wg[j + 3]
+						xoff := xg + j * 2
+						gsum += lutp[b0 & 15] * xoff[0] + lutp[b0 >> 4] * xoff[1]
+						gsum += lutp[b1 & 15] * xoff[2] + lutp[b1 >> 4] * xoff[3]
+						gsum += lutp[b2 & 15] * xoff[4] + lutp[b2 >> 4] * xoff[5]
+						gsum += lutp[b3 & 15] * xoff[6] + lutp[b3 >> 4] * xoff[7]
+						j += 4
+					}
+					acc += gsum * sc
 				}
-				acc += gsum * sc
+				mut y := f32(0.0)
+				if acc > 0.0 {
+					v := f64(clamp_scale) * math.tanh(acc / f64(clamp_scale))
+					y = f32(v * v)
+				}
+				actp[rk_off + n] = y
+				act64p[rk_off + n] = f64(nc_mm_f16_to_f32(nc_mm_f32_to_f16(y)))
 			}
-			mut y := f32(0.0)
-			if acc > 0.0 {
-				v := f64(clamp_scale) * math.tanh(acc / f64(clamp_scale))
-				y = f32(v * v)
-			}
-			ref_act[rk * moe_inter + n] = y
-			ref_act_f16[rk * moe_inter + n] = nc_mm_f16_to_f32(nc_mm_f32_to_f16(y))
 		}
 	}
 
 	mut ref_sum := []f32{len: rows * latent_dim}
-	for rk in 0 .. total_rk {
-		r := rk / top_k
-		pi := int(moe_ids[rk]) % pool_experts
-		wt := f64(moe_weights[rk])
-		for n in 0 .. latent_dim {
-			mut acc := f64(0.0)
-			for g in 0 .. w2_sc_per_row {
-				sc_u8 := w2_sc_pool[pi][n * w2_sc_per_row + g]
-				sc := f64(math.f32_from_bits(u32(sc_u8) << 23))
-				mut gsum := f64(0.0)
-				for j in 0 .. 16 {
-					b := w2_w_pool[pi][n * w2_bytes_per_row + g * 16 + j]
-					w0 := f64(fp4_lut[b & 15])
-					w1 := f64(fp4_lut[(b >> 4) & 15])
-					x0 := f64(ref_act_f16[rk * moe_inter + g * 32 + j * 2])
-					x1 := f64(ref_act_f16[rk * moe_inter + g * 32 + j * 2 + 1])
-					gsum += w0 * x0 + w1 * x1
+	unsafe {
+		lutp := &f64(fp4_lut_f64.data)
+		scp_lut := &f64(ue8m0_f64.data)
+		act64p := &f64(ref_act_f16_f64.data)
+		sump := &f32(ref_sum.data)
+		for rk in 0 .. total_rk {
+			r := rk / top_k
+			pi := int(moe_ids[rk]) % pool_experts
+			wt := f64(moe_weights[rk])
+			w2wp := &u8(w2_w_pool[pi].data)
+			w2sp := &u8(w2_sc_pool[pi].data)
+			xr := act64p + rk * moe_inter
+			sr := sump + r * latent_dim
+			for n in 0 .. latent_dim {
+				mut acc := f64(0.0)
+				wn := w2wp + n * w2_bytes_per_row
+				sn := w2sp + n * w2_sc_per_row
+				for g in 0 .. w2_sc_per_row {
+					sc := scp_lut[sn[g]]
+					mut gsum := f64(0.0)
+					wg := wn + g * 16
+					xg := xr + g * 32
+					mut j := 0
+					for j < 16 {
+						b0 := wg[j]
+						b1 := wg[j + 1]
+						b2 := wg[j + 2]
+						b3 := wg[j + 3]
+						xoff := xg + j * 2
+						gsum += lutp[b0 & 15] * xoff[0] + lutp[b0 >> 4] * xoff[1]
+						gsum += lutp[b1 & 15] * xoff[2] + lutp[b1 >> 4] * xoff[3]
+						gsum += lutp[b2 & 15] * xoff[4] + lutp[b2 >> 4] * xoff[5]
+						gsum += lutp[b3 & 15] * xoff[6] + lutp[b3 >> 4] * xoff[7]
+						j += 4
+					}
+					acc += gsum * sc
 				}
-				acc += gsum * sc
+				sr[n] += f32(acc * wt)
 			}
-			ref_sum[r * latent_dim + n] += f32(acc * wt)
 		}
 	}
 
@@ -1005,9 +1049,6 @@ fn test_nemochonk_moe_mxfp4_w4a16_outlier_and_clamp_stress_gpu() {
 	canary_n := 16
 	canary_u16 := u16(0x5a5a)
 
-	fp4_lut := [f32(0.0), 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0,
-		-3.0, -4.0, -6.0]
-
 	// Inject 10x activation outliers (up to +/-12.0 vs normal ~0.3) that destroy W4A4 activations!
 	mut latent_f16 := []u16{len: rows * latent_dim}
 	mut latent_f32 := []f32{len: rows * latent_dim}
@@ -1089,66 +1130,115 @@ fn test_nemochonk_moe_mxfp4_w4a16_outlier_and_clamp_stress_gpu() {
 		}
 	}
 
+	fp4_lut_f64 := [f64(0.0), 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0,
+		-3.0, -4.0, -6.0]
+	mut ue8m0_f64 := []f64{len: 256}
+	for s_i in 0 .. 256 {
+		ue8m0_f64[s_i] = f64(math.f32_from_bits(u32(s_i) << 23))
+	}
+	mut latent_f64 := []f64{len: latent_f32.len}
+	for i in 0 .. latent_f32.len {
+		latent_f64[i] = f64(latent_f32[i])
+	}
 	mut ref_act := []f32{len: total_rk * moe_inter}
-	mut ref_act_f16 := []f32{len: total_rk * moe_inter}
+	mut ref_act_f16_f64 := []f64{len: total_rk * moe_inter}
 	mut count_zero := 0
 	mut count_sat := 0
-	for rk in 0 .. total_rk {
-		r := rk / top_k
-		eid := int(moe_ids[rk])
-		for n in 0 .. moe_inter {
-			mut acc := f64(0.0)
-			for g in 0 .. w1_sc_per_row {
-				sc := f64(math.f32_from_bits(u32(w1_sc_host[eid][n * w1_sc_per_row + g]) << 23))
-				mut gsum := f64(0.0)
-				for j in 0 .. 16 {
-					b := w1_w_host[eid][n * w1_bytes_per_row + g * 16 + j]
-					w0 := f64(fp4_lut[b & 15])
-					w1 := f64(fp4_lut[(b >> 4) & 15])
-					x0 := f64(latent_f32[r * latent_dim + g * 32 + j * 2])
-					x1 := f64(latent_f32[r * latent_dim + g * 32 + j * 2 + 1])
-					gsum += w0 * x0 + w1 * x1
+	unsafe {
+		lutp := &f64(fp4_lut_f64.data)
+		scp_lut := &f64(ue8m0_f64.data)
+		latp := &f64(latent_f64.data)
+		actp := &f32(ref_act.data)
+		act64p := &f64(ref_act_f16_f64.data)
+		for rk in 0 .. total_rk {
+			r := rk / top_k
+			eid := int(moe_ids[rk])
+			w1wp := &u8(w1_w_host[eid].data)
+			w1sp := &u8(w1_sc_host[eid].data)
+			xr := latp + r * latent_dim
+			rk_off := rk * moe_inter
+			for n in 0 .. moe_inter {
+				mut acc := f64(0.0)
+				wn := w1wp + n * w1_bytes_per_row
+				sn := w1sp + n * w1_sc_per_row
+				for g in 0 .. w1_sc_per_row {
+					sc := scp_lut[sn[g]]
+					mut gsum := f64(0.0)
+					wg := wn + g * 16
+					xg := xr + g * 32
+					mut j := 0
+					for j < 16 {
+						b0 := wg[j]
+						b1 := wg[j + 1]
+						b2 := wg[j + 2]
+						b3 := wg[j + 3]
+						xoff := xg + j * 2
+						gsum += lutp[b0 & 15] * xoff[0] + lutp[b0 >> 4] * xoff[1]
+						gsum += lutp[b1 & 15] * xoff[2] + lutp[b1 >> 4] * xoff[3]
+						gsum += lutp[b2 & 15] * xoff[4] + lutp[b2 >> 4] * xoff[5]
+						gsum += lutp[b3 & 15] * xoff[6] + lutp[b3 >> 4] * xoff[7]
+						j += 4
+					}
+					acc += gsum * sc
 				}
-				acc += gsum * sc
-			}
-			mut y := f32(0.0)
-			if acc <= 0.0 {
-				count_zero++
-			} else {
-				v := f64(clamp_scale) * math.tanh(acc / f64(clamp_scale))
-				y = f32(v * v)
-				if y > clamp_scale * clamp_scale * f32(0.95) {
-					count_sat++
+				mut y := f32(0.0)
+				if acc <= 0.0 {
+					count_zero++
+				} else {
+					v := f64(clamp_scale) * math.tanh(acc / f64(clamp_scale))
+					y = f32(v * v)
+					if y > clamp_scale * clamp_scale * f32(0.95) {
+						count_sat++
+					}
 				}
+				actp[rk_off + n] = y
+				act64p[rk_off + n] = f64(nc_mm_f16_to_f32(nc_mm_f32_to_f16(y)))
 			}
-			ref_act[rk * moe_inter + n] = y
-			ref_act_f16[rk * moe_inter + n] = nc_mm_f16_to_f32(nc_mm_f32_to_f16(y))
 		}
 	}
 	assert count_zero > 0, 'positive control: stress test must exercise negative clamped_squared_relu branch'
 	assert count_sat > 0, 'positive control: stress test must exercise saturating clamped_squared_relu branch'
 
 	mut ref_sum := []f32{len: rows * latent_dim}
-	for rk in 0 .. total_rk {
-		r := rk / top_k
-		eid := int(moe_ids[rk])
-		wt := f64(moe_weights[rk])
-		for n in 0 .. latent_dim {
-			mut acc := f64(0.0)
-			for g in 0 .. w2_sc_per_row {
-				sc := f64(math.f32_from_bits(u32(w2_sc_host[eid][n * w2_sc_per_row + g]) << 23))
-				mut gsum := f64(0.0)
-				for j in 0 .. 16 {
-					b := w2_w_host[eid][n * w2_bytes_per_row + g * 16 + j]
-					w0 := f64(fp4_lut[b & 15])
-					w1 := f64(fp4_lut[(b >> 4) & 15])
-					x0 := f64(ref_act_f16[rk * moe_inter + g * 32 + j * 2])
-					x1 := f64(ref_act_f16[rk * moe_inter + g * 32 + j * 2 + 1])
-					gsum += w0 * x0 + w1 * x1
+	unsafe {
+		lutp := &f64(fp4_lut_f64.data)
+		scp_lut := &f64(ue8m0_f64.data)
+		act64p := &f64(ref_act_f16_f64.data)
+		sump := &f32(ref_sum.data)
+		for rk in 0 .. total_rk {
+			r := rk / top_k
+			eid := int(moe_ids[rk])
+			wt := f64(moe_weights[rk])
+			w2wp := &u8(w2_w_host[eid].data)
+			w2sp := &u8(w2_sc_host[eid].data)
+			xr := act64p + rk * moe_inter
+			sr := sump + r * latent_dim
+			for n in 0 .. latent_dim {
+				mut acc := f64(0.0)
+				wn := w2wp + n * w2_bytes_per_row
+				sn := w2sp + n * w2_sc_per_row
+				for g in 0 .. w2_sc_per_row {
+					sc := scp_lut[sn[g]]
+					mut gsum := f64(0.0)
+					wg := wn + g * 16
+					xg := xr + g * 32
+					mut j := 0
+					for j < 16 {
+						b0 := wg[j]
+						b1 := wg[j + 1]
+						b2 := wg[j + 2]
+						b3 := wg[j + 3]
+						xoff := xg + j * 2
+						gsum += lutp[b0 & 15] * xoff[0] + lutp[b0 >> 4] * xoff[1]
+						gsum += lutp[b1 & 15] * xoff[2] + lutp[b1 >> 4] * xoff[3]
+						gsum += lutp[b2 & 15] * xoff[4] + lutp[b2 >> 4] * xoff[5]
+						gsum += lutp[b3 & 15] * xoff[6] + lutp[b3 >> 4] * xoff[7]
+						j += 4
+					}
+					acc += gsum * sc
 				}
-				acc += gsum * sc
+				sr[n] += f32(acc * wt)
 			}
-			ref_sum[r * latent_dim + n] += f32(acc * wt)
 		}
 	}
 

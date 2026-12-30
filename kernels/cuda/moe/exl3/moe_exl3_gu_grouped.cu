@@ -27,7 +27,7 @@ static bool get_gu_splitk_scratch(
     es_internal::es_register_stream_graph_unpin_cb(&gu_splitk_on_unpin);
     es_internal::es_register_stream_release_cb(&gu_splitk_on_release);
     auto& t = gu_splitk_table();
-    std::lock_guard<std::mutex> lock(t.mu);
+    std::unique_lock<std::mutex> lock(t.mu);
     GuSplitKSlot* sp = gu_find_slot(t.slots, dev, stream, !capturing);
     if (!sp) return false;
     GuSplitKScratch& dec = sp->dec;
@@ -43,13 +43,13 @@ static bool get_gu_splitk_scratch(
         size_t dec_fb = dec.cap_floats * sizeof(float);
         if (!dec.partials) {
             if (!gu_ensure_buf(reinterpret_cast<void**>(&dec.partials), &dec_fb, &dec.p_pinned,
-                               af_b, af_b, false, stream, capturing, dev, &t.retired[dev])) return false;
+                               af_b, af_b, false, stream, capturing, dev, &t.retired[dev], lock)) return false;
             dec.cap_floats = dec_fb / sizeof(float);
         }
         size_t dec_db = dec.cap_done * sizeof(int32_t);
         if (!dec.done) {
             if (!gu_ensure_buf(reinterpret_cast<void**>(&dec.done), &dec_db, &dec.d_pinned,
-                               ad_b, ad_b, true, stream, capturing, dev, &t.retired[dev])) return false;
+                               ad_b, ad_b, true, stream, capturing, dev, &t.retired[dev], lock)) return false;
             dec.cap_done = dec_db / sizeof(int32_t);
         }
     }
@@ -65,9 +65,9 @@ static bool get_gu_splitk_scratch(
     GuSplitKScratch& b = sp->prefill;
     size_t fb = b.cap_floats * sizeof(float);
     size_t db = b.cap_done * sizeof(int32_t);
-    if (!gu_ensure_buf(reinterpret_cast<void**>(&b.partials), &fb, &b.p_pinned, nf_b, af_b, false, stream, capturing, dev, &t.retired[dev])) return false;
+    if (!gu_ensure_buf(reinterpret_cast<void**>(&b.partials), &fb, &b.p_pinned, nf_b, af_b, false, stream, capturing, dev, &t.retired[dev], lock)) return false;
     b.cap_floats = fb / sizeof(float);
-    if (!gu_ensure_buf(reinterpret_cast<void**>(&b.done), &db, &b.d_pinned, nd_b, ad_b, true, stream, capturing, dev, &t.retired[dev])) return false;
+    if (!gu_ensure_buf(reinterpret_cast<void**>(&b.done), &db, &b.d_pinned, nd_b, ad_b, true, stream, capturing, dev, &t.retired[dev], lock)) return false;
     b.cap_done = db / sizeof(int32_t);
     *out_partials = b.partials;
     *out_done = b.done;
@@ -84,7 +84,7 @@ static bool get_gu_rot_x_scratch(
     es_internal::es_register_stream_graph_unpin_cb(&gu_rot_x_on_unpin);
     es_internal::es_register_stream_release_cb(&gu_rot_x_on_release);
     auto& t = gu_rot_x_table();
-    std::lock_guard<std::mutex> lock(t.mu);
+    std::unique_lock<std::mutex> lock(t.mu);
     GuRotXScratch* sp = gu_find_slot(t.slots, dev, stream, !capturing);
     if (!sp) return false;
     size_t alloc_halfs = need_halfs < (2ULL << 20) ? (2ULL << 20) : need_halfs;
@@ -93,7 +93,7 @@ static bool get_gu_rot_x_scratch(
         !es_internal::moe_checked_mul_sz(alloc_halfs, sizeof(half), &alloc_b)) return false;
     size_t cap_bytes = sp->cap_halfs * sizeof(half);
     if (!gu_ensure_buf(reinterpret_cast<void**>(&sp->x_rot), &cap_bytes, &sp->pinned,
-                       need_b, alloc_b, false, stream, capturing, dev, &t.retired[dev])) return false;
+                       need_b, alloc_b, false, stream, capturing, dev, &t.retired[dev], lock)) return false;
     sp->cap_halfs = cap_bytes / sizeof(half);
     *out_x_rot = sp->x_rot;
     return true;

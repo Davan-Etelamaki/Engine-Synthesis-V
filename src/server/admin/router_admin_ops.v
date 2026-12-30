@@ -601,13 +601,13 @@ pub fn (mut a AdminHandler) handle_telemetry(req http.Request) http.Response {
 		'{"available":false,"gated_reason":${infra.jstr(reason)},"gpu_util_pct":0,"mem_util_pct":0,"temp_c":0,"power_w":0.0,"power_limit_w":0.0,"sm_clock_mhz":0,"vram_used_mib":${tel.cuda_vram_used_bytes / (1024 * 1024)},"vram_total_mib":${tel.cuda_vram_total_bytes / (1024 * 1024)},"throttle_mask":0,"cuda_vram_used_bytes":${tel.cuda_vram_used_bytes},"cuda_vram_total_bytes":${tel.cuda_vram_total_bytes}}'
 	}
 	a.mu.@lock()
-	ecu_act := if a.ecu != unsafe { nil } {
-		a.ecu.mode = sys.parse_power_mode(cfg.power_mode)
-		a.ecu.evaluate(nvml_s.temp_c, active, false)
+	mut ecu_ptr := a.ecu
+	a.mu.unlock()
+	ecu_act := if ecu_ptr != unsafe { nil } {
+		ecu_ptr.evaluate_with_mode(sys.parse_power_mode(cfg.power_mode), nvml_s.temp_c, active, false)
 	} else {
 		sys.EcuAction{ reason: 'unavailable' }
 	}
-	a.mu.unlock()
 	mut recent_sb := strings.new_builder(256)
 	recent_sb.write_u8(`[`)
 	for i, r in recent {
@@ -652,27 +652,36 @@ pub fn (mut a AdminHandler) handle_telemetry(req http.Request) http.Response {
 	} else {
 		0
 	}
-	a.mu.@lock()
 	mut nvtx_events := []sys.NvtxTraceEvent{}
 	if a.sched != unsafe { nil } {
-		nvtx_events = a.sched.stage_prof.nvtx.events.clone()
+		mut sched_ref := a.sched
+		mut ev_ptr := &nvtx_events
+		a.run_serialized(fn [mut sched_ref, mut ev_ptr] () {
+			unsafe {
+				*ev_ptr = sched_ref.stage_prof.nvtx.events.clone()
+			}
+		})
 	}
-	a.mu.unlock()
-	mut nvtx_stack := []string{}
+	mut nvtx_paths := []string{}
 	mut nvtx_samples := []telemetry.StackFrameSample{cap: nvtx_events.len}
 	for ev in nvtx_events {
 		if ev.is_pop {
-			if nvtx_stack.len > 0 {
-				nvtx_stack.pop()
+			if nvtx_paths.len > 0 {
+				nvtx_paths.pop()
 			}
 			continue
 		}
 		if ev.name.len > 0 {
-			nvtx_stack << ev.name
+			next_path := if nvtx_paths.len == 0 {
+				ev.name
+			} else {
+				'${nvtx_paths.last()};${ev.name}'
+			}
+			nvtx_paths << next_path
 		}
-		if nvtx_stack.len > 0 {
+		if nvtx_paths.len > 0 {
 			nvtx_samples << telemetry.StackFrameSample{
-				frames: nvtx_stack.clone()
+				frames: [nvtx_paths.last()]
 				weight: 1
 			}
 		}

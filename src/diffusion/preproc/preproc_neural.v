@@ -19,7 +19,7 @@ fn pn_check_cancelled(cancel_check fn () bool, stage string) ! {
 	}
 }
 
-struct PnGpuScratch {
+pub struct PnGpuScratch {
 mut:
 	stream cuda.Stream
 	d_x    voidptr
@@ -30,21 +30,29 @@ mut:
 	y_cap  u64
 }
 
-fn pn_gpu_scratch_init() PnGpuScratch {
+@[params]
+pub struct PnGpuScratchOpt {
+pub mut:
+	scratch &PnGpuScratch = unsafe { nil }
+}
+
+fn (mut sc PnGpuScratch) ensure_stream() bool {
 	$if cuda ? {
+		if sc.stream != unsafe { nil } {
+			return true
+		}
 		if cuda.device_count() > 0 {
 			s := cuda.stream_create_non_blocking()
 			if s != unsafe { nil } {
-				return PnGpuScratch{
-					stream: s
-				}
+				sc.stream = s
+				return true
 			}
 		}
 	}
-	return PnGpuScratch{}
+	return false
 }
 
-fn (mut sc PnGpuScratch) free() {
+pub fn (mut sc PnGpuScratch) free() {
 	$if cuda ? {
 		if sc.stream != unsafe { nil } {
 			rc := cuda.stream_synchronize(sc.stream)
@@ -104,8 +112,9 @@ fn (mut sc PnGpuScratch) ensure_buf(mut ptr &voidptr, mut cap &u64, need u64) bo
 
 fn (mut sc PnGpuScratch) sgemm_nt(x []f32, rows int, in_dim int, w []f32, out_dim int, upload_w bool, mut out []f32) bool {
 	$if cuda ? {
-		if sc.stream == unsafe { nil } || rows <= 0 || in_dim <= 0 || out_dim <= 0
-			|| i64(rows) * i64(in_dim) * i64(out_dim) < 65536 || cuda.device_count() <= 0 {
+		if rows <= 0 || in_dim <= 0 || out_dim <= 0
+			|| i64(rows) * i64(in_dim) * i64(out_dim) < 65536 || cuda.device_count() <= 0
+			|| !sc.ensure_stream() {
 			return false
 		}
 		x_bytes := u64(rows) * u64(in_dim) * 4
@@ -150,46 +159,13 @@ fn (mut sc PnGpuScratch) sgemm_nt(x []f32, rows int, in_dim int, w []f32, out_di
 	return false
 }
 
-fn pn_gpu_sgemm_nt(x []f32, rows int, in_dim int, w []f32, out_dim int, mut out []f32) bool {
-	$if cuda ? {
-		if rows <= 0 || in_dim <= 0 || out_dim <= 0
-			|| i64(rows) * i64(in_dim) * i64(out_dim) < 65536 || cuda.device_count() <= 0 {
-			return false
-		}
-		mut sc := pn_gpu_scratch_init()
-		defer {
-			sc.free()
-		}
-		return sc.sgemm_nt(x, rows, in_dim, w, out_dim, true, mut out)
+pub fn pn_conv2d_nchw(x []f32, c_in int, h int, w int, w_buf []f32, b_buf []f32, c_out int, kh int, kw int, stride int, pad int, groups int, opt PnGpuScratchOpt) !([]f32, int, int) {
+	if groups <= 0 || c_in <= 0 || c_out <= 0 || h <= 0 || w <= 0 || kh <= 0 || kw <= 0
+		|| c_in % groups != 0 || c_out % groups != 0 || stride <= 0 || pad < 0 {
+		return error('pn_conv2d_nchw: invalid shape/params')
 	}
-	_ = x
-	_ = rows
-	_ = in_dim
-	_ = w
-	_ = out_dim
-	_ = out
-	return false
-}
-
-fn pn_check_finite(buf []f32, label string) ! {
-	for i, v in buf {
-		if !core.is_finite_f32(v) { return error('${label}: non-finite ${v} at ${i}') }
-	}
-}
-
-fn pn_load_tensor(hdr &core.SafetensorsHeader, name string, expected []i64) ![]f32 {
-	vals, shape := core.read_safetensors_tensor_f32(hdr, name)!
-	if shape != expected {
-		return error('tensor ${name}: shape mismatch got=${shape} expected=${expected}')
-	}
-	pn_check_finite(vals, name)!
-	return vals
-}
-
-pub fn pn_conv2d_nchw(x []f32, c_in int, h int, w int, w_buf []f32, b_buf []f32, c_out int, kh int, kw int, stride int, pad int, groups int) !([]f32, int, int) {
 	in_g, out_g, nh, nw := c_in / groups, c_out / groups, h + 2 * pad - kh, w + 2 * pad - kw
-	if groups <= 0 || c_in % groups != 0 || c_out % groups != 0 || stride <= 0 || pad < 0
-		|| nh < 0 || nw < 0 || x.len != c_in * h * w || w_buf.len != c_out * in_g * kh * kw
+	if nh < 0 || nw < 0 || x.len != c_in * h * w || w_buf.len != c_out * in_g * kh * kw
 		|| (b_buf.len != 0 && b_buf.len != c_out) {
 		return error('pn_conv2d_nchw: invalid shape/params')
 	}
@@ -200,6 +176,17 @@ pub fn pn_conv2d_nchw(x []f32, c_in int, h int, w int, w_buf []f32, b_buf []f32,
 		is_dw := groups == c_in && groups == c_out && !(kh == 1 && kw == 1 && stride == 1 && pad == 0)
 		k_dim := in_g * kh * kw
 		if !is_dw && i64(c_out) * i64(out_hw) * i64(k_dim) >= 262144 && cuda.device_count() > 0 {
+			mut owned_sc := PnGpuScratch{}
+			mut sc := if opt.scratch != unsafe { nil } {
+				unsafe { opt.scratch }
+			} else {
+				&owned_sc
+			}
+			defer {
+				if opt.scratch == unsafe { nil } {
+					owned_sc.free()
+				}
+			}
 			mut n_chunk := (2 * 1024 * 1024) / (if k_dim > 0 { k_dim } else { 1 })
 			if n_chunk < 64 {
 				n_chunk = 64
@@ -209,11 +196,7 @@ pub fn pn_conv2d_nchw(x []f32, c_in int, h int, w int, w_buf []f32, b_buf []f32,
 			}
 			mut col_t := []f32{len: n_chunk * k_dim}
 			mut y_t := []f32{len: n_chunk * out_g}
-			mut sc := pn_gpu_scratch_init()
-			defer {
-				sc.free()
-			}
-			mut gpu_ok := sc.stream != unsafe { nil }
+			mut gpu_ok := sc.ensure_stream()
 			in_hw := h * w
 			for g in 0 .. groups {
 				if !gpu_ok {
@@ -255,8 +238,12 @@ pub fn pn_conv2d_nchw(x []f32, c_in int, h int, w int, w_buf []f32, b_buf []f32,
 			if gpu_ok {
 				return out, oh, ow
 			}
+			if opt.scratch == unsafe { nil } {
+				owned_sc.free()
+			}
 		}
 	}
+	_ = opt
 	b_ptr := if b_buf.len > 0 { &f32(b_buf.data) } else { unsafe { &f32(nil) } }
 	rc := cpu_ops.preproc_conv2d_nchw_f32(&f32(x.data), i32(c_in), i32(h), i32(w), &f32(w_buf.data),
 		b_ptr, i32(c_out), i32(kh), i32(kw), i32(stride), i32(pad), i32(groups), &f32(out.data))
@@ -266,7 +253,7 @@ pub fn pn_conv2d_nchw(x []f32, c_in int, h int, w int, w_buf []f32, b_buf []f32,
 	return out, oh, ow
 }
 
-pub fn pn_conv_transpose2d_nchw(x []f32, c_in int, h int, w int, w_buf []f32, b_buf []f32, c_out int, kh int, kw int, stride int, pad int) !([]f32, int, int) {
+pub fn pn_conv_transpose2d_nchw(x []f32, c_in int, h int, w int, w_buf []f32, b_buf []f32, c_out int, kh int, kw int, stride int, pad int, opt PnGpuScratchOpt) !([]f32, int, int) {
 	oh, ow := (h - 1) * stride - 2 * pad + kh, (w - 1) * stride - 2 * pad + kw
 	if stride <= 0 || pad < 0 || kh <= 0 || kw <= 0 || oh <= 0 || ow <= 0 || x.len != c_in * h * w
 		|| w_buf.len != c_in * c_out * kh * kw || (b_buf.len != 0 && b_buf.len != c_out) {
@@ -278,6 +265,17 @@ pub fn pn_conv_transpose2d_nchw(x []f32, c_in int, h int, w int, w_buf []f32, b_
 		m_dim := c_out * kh * kw
 		in_hw := h * w
 		if i64(m_dim) * i64(in_hw) * i64(c_in) >= 262144 && cuda.device_count() > 0 {
+			mut owned_sc := PnGpuScratch{}
+			mut sc := if opt.scratch != unsafe { nil } {
+				unsafe { opt.scratch }
+			} else {
+				&owned_sc
+			}
+			defer {
+				if opt.scratch == unsafe { nil } {
+					owned_sc.free()
+				}
+			}
 			mut x_t := []f32{len: in_hw * c_in}
 			for ic in 0 .. c_in {
 				base := ic * in_hw
@@ -293,15 +291,19 @@ pub fn pn_conv_transpose2d_nchw(x []f32, c_in int, h int, w int, w_buf []f32, b_
 				}
 			}
 			mut col_t := []f32{len: in_hw * m_dim}
-			if pn_gpu_sgemm_nt(x_t, in_hw, c_in, w_t, m_dim, mut col_t) {
+			if sc.sgemm_nt(x_t, in_hw, c_in, w_t, m_dim, true, mut col_t) {
 				if cpu_ops.preproc_col2im_nhwc_f32(&f32(col_t.data), i32(h), i32(w), i32(c_out),
 					i32(oh), i32(ow), i32(kh), i32(kw), i32(stride), i32(pad), b_ptr,
 					&f32(out.data)) == 0 {
 					return out, oh, ow
 				}
 			}
+			if opt.scratch == unsafe { nil } {
+				owned_sc.free()
+			}
 		}
 	}
+	_ = opt
 	rc := cpu_ops.preproc_conv_transpose2d_nchw_f32(&f32(x.data), i32(c_in), i32(h), i32(w),
 		&f32(w_buf.data), b_ptr, i32(c_out), i32(kh), i32(kw), i32(stride), i32(pad),
 		&f32(out.data))
@@ -477,14 +479,40 @@ fn pn_batchnorm2d(x []f32, c int, hw int, gamma []f32, beta []f32, mean []f32, v
 	return out
 }
 
-pub fn pn_linear_rows(x []f32, rows int, in_dim int, w_buf []f32, b_buf []f32, out_dim int) ![]f32 {
+fn pn_check_finite(buf []f32, label string) ! {
+	for i, v in buf {
+		if !core.is_finite_f32(v) { return error('${label}: non-finite ${v} at ${i}') }
+	}
+}
+
+fn pn_load_tensor(hdr &core.SafetensorsHeader, name string, expected []i64) ![]f32 {
+	vals, shape := core.read_safetensors_tensor_f32(hdr, name)!
+	if shape != expected {
+		return error('tensor ${name}: shape mismatch got=${shape} expected=${expected}')
+	}
+	pn_check_finite(vals, name)!
+	return vals
+}
+
+pub fn pn_linear_rows(x []f32, rows int, in_dim int, w_buf []f32, b_buf []f32, out_dim int, opt PnGpuScratchOpt) ![]f32 {
 	if rows <= 0 || in_dim <= 0 || out_dim <= 0 || x.len != rows * in_dim
 		|| w_buf.len != out_dim * in_dim || (b_buf.len != 0 && b_buf.len != out_dim) {
 		return error('pn_linear_rows: invalid shape')
 	}
 	mut out := []f32{len: rows * out_dim}
 	$if cuda ? {
-		if pn_gpu_sgemm_nt(x, rows, in_dim, w_buf, out_dim, mut out) {
+		mut owned_sc := PnGpuScratch{}
+		mut sc := if opt.scratch != unsafe { nil } {
+			unsafe { opt.scratch }
+		} else {
+			&owned_sc
+		}
+		defer {
+			if opt.scratch == unsafe { nil } {
+				owned_sc.free()
+			}
+		}
+		if sc.sgemm_nt(x, rows, in_dim, w_buf, out_dim, true, mut out) {
 			if b_buf.len > 0 {
 				for r in 0 .. rows {
 					off := r * out_dim
@@ -495,7 +523,11 @@ pub fn pn_linear_rows(x []f32, rows int, in_dim int, w_buf []f32, b_buf []f32, o
 			}
 			return out
 		}
+		if opt.scratch == unsafe { nil } {
+			owned_sc.free()
+		}
 	}
+	_ = opt
 	b_ptr := if b_buf.len > 0 { &f32(b_buf.data) } else { unsafe { &f32(nil) } }
 	rc := cpu_ops.preproc_linear_f32(&f32(x.data), i32(rows), i32(in_dim), &f32(w_buf.data), b_ptr,
 		i32(out_dim), &f32(out.data))
@@ -572,6 +604,15 @@ fn pn_load_conv(hdr &core.SafetensorsHeader, prefix string, c_in int, c_out int,
 		groups:    groups
 		transpose: transpose
 	}
+}
+
+fn (l &PnConvLayer) forward_sc(x []f32, h int, w int, mut sc PnGpuScratch) !([]f32, int, int) {
+	if l.transpose {
+		return pn_conv_transpose2d_nchw(x, l.c_in, h, w, l.weight, l.bias, l.c_out, l.k, l.k,
+			l.stride, l.pad, scratch: &sc)
+	}
+	return pn_conv2d_nchw(x, l.c_in, h, w, l.weight, l.bias, l.c_out, l.k, l.k, l.stride, l.pad,
+		l.groups, scratch: &sc)
 }
 
 fn (l &PnConvLayer) forward(x []f32, h int, w int) !([]f32, int, int) {
@@ -693,12 +734,20 @@ fn pn_load_pair(hdr &core.SafetensorsHeader, p string, w_shape []i64, b_len int)
 	return PnPair{pn_load_tensor(hdr, '${p}.weight', w_shape)!, pn_load_tensor(hdr, '${p}.bias', [i64(b_len)])!}
 }
 
-fn pn_run_3conv(x []f32, h int, w int, c1 &PnConvLayer, c2 &PnConvLayer, c3 &PnConvLayer) !([]f32, int, int) {
-	mut y1, h1, w1 := c1.forward(x, h, w)!
+fn pn_run_3conv_sc(x []f32, h int, w int, c1 &PnConvLayer, c2 &PnConvLayer, c3 &PnConvLayer, mut sc PnGpuScratch) !([]f32, int, int) {
+	mut y1, h1, w1 := c1.forward_sc(x, h, w, mut sc)!
 	pn_relu_inplace(mut y1)
-	mut y2, h2, w2 := c2.forward(y1, h1, w1)!
+	mut y2, h2, w2 := c2.forward_sc(y1, h1, w1, mut sc)!
 	pn_relu_inplace(mut y2)
-	return c3.forward(y2, h2, w2)
+	return c3.forward_sc(y2, h2, w2, mut sc)
+}
+
+fn pn_run_3conv(x []f32, h int, w int, c1 &PnConvLayer, c2 &PnConvLayer, c3 &PnConvLayer) !([]f32, int, int) {
+	mut sc := PnGpuScratch{}
+	defer {
+		sc.free()
+	}
+	return pn_run_3conv_sc(x, h, w, c1, c2, c3, mut sc)
 }
 
 pub struct DepthVitBlock {
@@ -836,8 +885,8 @@ pub fn load_depth_weights(path string, cfg &DepthVitConfig) !DepthModelWeights {
 	}
 }
 
-fn depth_vit_block_forward(tokens []f32, n_tok int, dim int, num_heads int, blk &DepthVitBlock, eps f32) ![]f32 {
-	qkv := pn_linear_rows(pn_layernorm_rows(tokens, n_tok, dim, blk.ln1.w, blk.ln1.b, eps)!, n_tok, dim, blk.qkv.w, blk.qkv.b, 3 * dim)!
+fn depth_vit_block_forward(tokens []f32, n_tok int, dim int, num_heads int, blk &DepthVitBlock, eps f32, mut sc PnGpuScratch) ![]f32 {
+	qkv := pn_linear_rows(pn_layernorm_rows(tokens, n_tok, dim, blk.ln1.w, blk.ln1.b, eps)!, n_tok, dim, blk.qkv.w, blk.qkv.b, 3 * dim, scratch: &sc)!
 	mut attn := []f32{len: n_tok * dim}
 	q_ptr := &f32(qkv.data)
 	k_ptr := unsafe { q_ptr + dim }
@@ -848,7 +897,7 @@ fn depth_vit_block_forward(tokens []f32, n_tok int, dim int, num_heads int, blk 
 		return error('depth_vit_block_forward: mhsa failed rc=${rc}')
 	}
 	mut x := tokens.clone()
-	mut attn_out := pn_linear_rows(attn, n_tok, dim, blk.proj.w, blk.proj.b, dim)!
+	mut attn_out := pn_linear_rows(attn, n_tok, dim, blk.proj.w, blk.proj.b, dim, scratch: &sc)!
 	if blk.ls1.len == dim {
 		for r in 0 .. n_tok {
 			for c in 0 .. dim {
@@ -858,9 +907,9 @@ fn depth_vit_block_forward(tokens []f32, n_tok int, dim int, num_heads int, blk 
 	}
 	pn_add_inplace(mut x, attn_out)!
 	mlp_d := blk.fc1.w.len / dim
-	mut hid := pn_linear_rows(pn_layernorm_rows(x, n_tok, dim, blk.ln2.w, blk.ln2.b, eps)!, n_tok, dim, blk.fc1.w, blk.fc1.b, mlp_d)!
+	mut hid := pn_linear_rows(pn_layernorm_rows(x, n_tok, dim, blk.ln2.w, blk.ln2.b, eps)!, n_tok, dim, blk.fc1.w, blk.fc1.b, mlp_d, scratch: &sc)!
 	pn_gelu_inplace(mut hid)
-	mut mlp_out := pn_linear_rows(hid, n_tok, mlp_d, blk.fc2.w, blk.fc2.b, dim)!
+	mut mlp_out := pn_linear_rows(hid, n_tok, mlp_d, blk.fc2.w, blk.fc2.b, dim, scratch: &sc)!
 	if blk.ls2.len == dim {
 		for r in 0 .. n_tok {
 			for c in 0 .. dim {
@@ -872,24 +921,24 @@ fn depth_vit_block_forward(tokens []f32, n_tok int, dim int, num_heads int, blk 
 	return x
 }
 
-fn pn_res_unit(x []f32, h int, w int, c1 &PnConvLayer, c2 &PnConvLayer) ![]f32 {
+fn pn_res_unit(x []f32, h int, w int, c1 &PnConvLayer, c2 &PnConvLayer, mut sc PnGpuScratch) ![]f32 {
 	mut a := x.clone()
 	pn_relu_inplace(mut a)
-	mut y, h1, w1 := c1.forward(a, h, w)!
+	mut y, h1, w1 := c1.forward_sc(a, h, w, mut sc)!
 	pn_relu_inplace(mut y)
 	mut out := x.clone()
-	z, _, _ := c2.forward(y, h1, w1)!
+	z, _, _ := c2.forward_sc(y, h1, w1, mut sc)!
 	pn_add_inplace(mut out, z)!
 	return out
 }
 
-fn depth_fusion_forward(blk &DepthFusionBlock, feat []f32, skip []f32, c int, h int, w int, th int, tw int) !([]f32, int, int) {
+fn depth_fusion_forward(blk &DepthFusionBlock, feat []f32, skip []f32, c int, h int, w int, th int, tw int, mut sc PnGpuScratch) !([]f32, int, int) {
 	mut cur := feat.clone()
 	if skip.len > 0 {
-		pn_add_inplace(mut cur, pn_res_unit(skip, h, w, &blk.res[0], &blk.res[1])!)!
+		pn_add_inplace(mut cur, pn_res_unit(skip, h, w, &blk.res[0], &blk.res[1], mut sc)!)!
 	}
-	cur = pn_res_unit(cur, h, w, &blk.res[2], &blk.res[3])!
-	return blk.out_conv.forward(pn_bilinear_resize_nchw(cur, c, h, w, th, tw, true)!, th, tw)
+	cur = pn_res_unit(cur, h, w, &blk.res[2], &blk.res[3], mut sc)!
+	return blk.out_conv.forward_sc(pn_bilinear_resize_nchw(cur, c, h, w, th, tw, true)!, th, tw, mut sc)
 }
 
 fn pn_pad_edge_nchw(x []f32, c int, h int, w int, pad_h int, pad_w int) []f32 {
@@ -919,12 +968,16 @@ pub fn depth_forward_nchw(model &DepthModelWeights, nchw []f32, h int, w int, op
 	}
 	pn_check_cancelled(cancel_check, 'depth_forward_nchw:init')!
 	pn_check_finite(nchw, 'depth_forward_nchw: input')!
+	mut sc := PnGpuScratch{}
+	defer {
+		sc.free()
+	}
 	ps := cfg.patch_size
 	pad_h := ((h + ps - 1) / ps) * ps
 	pad_w := ((w + ps - 1) / ps) * ps
 	padded := pn_pad_edge_nchw(nchw, 3, h, w, pad_h, pad_w)
 	d := cfg.embed_dim
-	patches, gh, gw := model.patch_embed.forward(padded, pad_h, pad_w)!
+	patches, gh, gw := model.patch_embed.forward_sc(padded, pad_h, pad_w, mut sc)!
 	np := gh * gw
 	mut tokens := []f32{len: (1 + np) * d}
 	for k in 0 .. d {
@@ -941,7 +994,7 @@ pub fn depth_forward_nchw(model &DepthModelWeights, nchw []f32, h int, w int, op
 	mut hooked := [][]f32{len: 4, init: []f32{len: tokens.len}}
 	for li in 0 .. cfg.num_layers {
 		pn_check_cancelled(cancel_check, 'depth_forward_nchw:vit_block')!
-		tokens = depth_vit_block_forward(tokens, 1 + np, d, cfg.num_heads, &model.blocks[li], cfg.eps)!
+		tokens = depth_vit_block_forward(tokens, 1 + np, d, cfg.num_heads, &model.blocks[li], cfg.eps, mut sc)!
 		for hi in 0 .. 4 {
 			if cfg.hook_layers[hi] == li {
 				copy(mut hooked[hi], tokens)
@@ -964,7 +1017,7 @@ pub fn depth_forward_nchw(model &DepthModelWeights, nchw []f32, h int, w int, op
 				p, k := idx / d, idx % d
 				cat[p * 2 * d + k], cat[p * 2 * d + d + k] = tk[d + idx], tk[k]
 			}
-			mut proj := pn_linear_rows(cat, np, 2 * d, model.reasm_readout[i].w, model.reasm_readout[i].b, d)!
+			mut proj := pn_linear_rows(cat, np, 2 * d, model.reasm_readout[i].w, model.reasm_readout[i].b, d, scratch: &sc)!
 			pn_gelu_inplace(mut proj)
 			for idx in 0 .. np * d {
 				grid[(idx % d) * np + idx / d] = proj[idx]
@@ -975,22 +1028,22 @@ pub fn depth_forward_nchw(model &DepthModelWeights, nchw []f32, h int, w int, op
 				grid[(idx % d) * np + idx / d] = tk[d + idx] + cls_scale * tk[idx % d]
 			}
 		}
-		p1, ph1, pw1 := model.reasm_proj[i].forward(grid, gh, gw)!
-		p2, ph2, pw2 := model.reasm_resize[i].forward(p1, ph1, pw1)!
-		rn_f[i], rn_h[i], rn_w[i] = model.layer_rn[i].forward(p2, ph2, pw2)!
+		p1, ph1, pw1 := model.reasm_proj[i].forward_sc(grid, gh, gw, mut sc)!
+		p2, ph2, pw2 := model.reasm_resize[i].forward_sc(p1, ph1, pw1, mut sc)!
+		rn_f[i], rn_h[i], rn_w[i] = model.layer_rn[i].forward_sc(p2, ph2, pw2, mut sc)!
 	}
 	pn_check_cancelled(cancel_check, 'depth_forward_nchw:fusion_3')!
-	mut cur, mut ch, mut cw := depth_fusion_forward(&model.fusions[3], rn_f[3], []f32{}, cfg.fusion_dim, rn_h[3], rn_w[3], rn_h[2], rn_w[2])!
+	mut cur, mut ch, mut cw := depth_fusion_forward(&model.fusions[3], rn_f[3], []f32{}, cfg.fusion_dim, rn_h[3], rn_w[3], rn_h[2], rn_w[2], mut sc)!
 	for i in [2, 1, 0] {
 		pn_check_cancelled(cancel_check, 'depth_forward_nchw:fusion')!
 		th, tw := if i > 0 { rn_h[i - 1] } else { ch * 2 }, if i > 0 { rn_w[i - 1] } else { cw * 2 }
-		cur, ch, cw = depth_fusion_forward(&model.fusions[i], cur, rn_f[i], cfg.fusion_dim, ch, cw, th, tw)!
+		cur, ch, cw = depth_fusion_forward(&model.fusions[i], cur, rn_f[i], cfg.fusion_dim, ch, cw, th, tw, mut sc)!
 	}
 	pn_check_cancelled(cancel_check, 'depth_forward_nchw:head')!
-	h1, hh1, hw1 := model.head_c1.forward(cur, ch, cw)!
-	mut h2, hh2, hw2 := model.head_c2.forward(pn_bilinear_resize_nchw(h1, model.head_c1.c_out, hh1, hw1, h, w, true)!, h, w)!
+	h1, hh1, hw1 := model.head_c1.forward_sc(cur, ch, cw, mut sc)!
+	mut h2, hh2, hw2 := model.head_c2.forward_sc(pn_bilinear_resize_nchw(h1, model.head_c1.c_out, hh1, hw1, h, w, true)!, h, w, mut sc)!
 	pn_relu_inplace(mut h2)
-	mut out, _, _ := model.head_c3.forward(h2, hh2, hw2)!
+	mut out, _, _ := model.head_c3.forward_sc(h2, hh2, hw2, mut sc)!
 	pn_relu_inplace(mut out)
 	pn_check_finite(out, 'depth_forward_nchw: output')!
 	return out
@@ -1145,7 +1198,11 @@ pub fn load_normal_head_weights(path string, cfg NormalHeadConfig) !NormalHeadWe
 // normal_head_forward_rgb_with_convention predicts unit surface normals with explicit Y handedness.
 pub fn normal_head_forward_rgb_with_convention(model &NormalHeadWeights, feat_nchw []f32, h int, w int, conv NormalConvention) ![]u8 {
 	pn_check_finite(feat_nchw, 'normal_head_forward_rgb: input')!
-	y3, oh, ow := pn_run_3conv(feat_nchw, h, w, &model.c1, &model.c2, &model.c3)!
+	mut sc := PnGpuScratch{}
+	defer {
+		sc.free()
+	}
+	y3, oh, ow := pn_run_3conv_sc(feat_nchw, h, w, &model.c1, &model.c2, &model.c3, mut sc)!
 	pn_check_finite(y3, 'normal_head_forward_rgb: output')!
 	hw, y_sign := oh * ow, if conv == .directx { -1.0 } else { 1.0 }
 	mut out := []u8{len: hw * 3}

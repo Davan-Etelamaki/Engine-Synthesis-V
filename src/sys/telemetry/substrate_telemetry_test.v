@@ -126,3 +126,67 @@ fn test_telemetry_hub_alerts_bounded_across_1500_events() {
 	assert hub.alerts[0].ts_unix == i64((total - telemetry_hub_default_max_alerts) * 2 + 10)
 	assert hub.alerts[hub.alerts.len - 1].ts_unix == i64((total - 1) * 2 + 10)
 }
+
+fn test_api_monitor_and_telemetry_hub_copy_share_mutex() {
+	mut r_def := ApiMonitorRing{}
+	assert r_def.mu != unsafe { nil }
+	mut h_def := TelemetryHub{}
+	assert h_def.mu != unsafe { nil }
+
+	mut r1 := new_api_monitor_ring(4)
+	mut r2 := r1
+	assert r1.mu != unsafe { nil }
+	assert voidptr(r1.mu) == voidptr(r2.mu)
+	r1.record(ApiMonitorRecord{
+		request_id: 'm1'
+		method:     'GET'
+		path:       '/health'
+		status:     200
+	})
+	rt := spawn fn (mut r ApiMonitorRing) {
+		for i in 0 .. 50 {
+			r.record(ApiMonitorRecord{
+				request_id: 'r${i}'
+				method:     'GET'
+				path:       '/health'
+				status:     200
+			})
+		}
+	}(mut r2)
+	rt.wait()
+	assert r2.to_json().contains('"dropped":46')
+
+	mut h1 := new_telemetry_hub(8, [
+		AlertRule{
+			name:       'hot'
+			metric:     'gpu_temp_c'
+			threshold:  80.0
+			cooldown_s: 1
+		},
+	])
+	mut h2 := h1
+	assert h1.mu != unsafe { nil }
+	assert voidptr(h1.mu) == voidptr(h2.mu)
+	ht1 := spawn fn (mut h TelemetryHub) {
+		for i in 0 .. 50 {
+			_ = h.ingest(NodeTelemetrySample{
+				node_id:    'n1_${i}'
+				ts_unix:    i64(i * 2 + 1)
+				gpu_temp_c: 90
+			})
+		}
+	}(mut h1)
+	ht2 := spawn fn (mut h TelemetryHub) {
+		for i in 0 .. 50 {
+			_ = h.ingest(NodeTelemetrySample{
+				node_id:    'n2_${i}'
+				ts_unix:    i64(i * 2 + 1)
+				gpu_temp_c: 90
+			})
+		}
+	}(mut h2)
+	ht1.wait()
+	ht2.wait()
+	assert h1.last_fired.len == 100
+	assert h2.last_fired.len == 100
+}

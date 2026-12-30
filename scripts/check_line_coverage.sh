@@ -33,20 +33,10 @@ esv_cov_jobs() {
     if declare -F esv_max_cpu_jobs >/dev/null 2>&1; then
         cap="$(esv_max_cpu_jobs)"
     fi
-    if [[ -n "${ESV_FV_WORK_TMP:-}" && -f "${ESV_FV_WORK_TMP}/lanes_recorded" && -f "${ESV_FV_WORK_TMP}/lane_slots" ]]; then
+    if [[ -n "${ESV_FV_WORK_TMP:-}" ]] && declare -F esv_claim_lane_slots >/dev/null 2>&1; then
         local maxt="${ESV_FV_MAX_TOTAL:-${cap}}"
         if [[ ! "${maxt}" =~ ^[0-9]+$ || "${maxt}" -gt "${cap}" ]]; then maxt="${cap}"; fi
-        local my="${ESV_FV_LANE_PID:-0}" ao=0 lp="" ls=""
-        while read -r lp ls; do
-            [[ "${lp}" =~ ^[0-9]+$ && "${ls}" =~ ^[0-9]+$ ]] || continue
-            [[ "${lp}" == "${my}" ]] && continue
-            if kill -0 "${lp}" >/dev/null 2>&1; then
-                ao=$((ao + ls))
-            fi
-        done < "${ESV_FV_WORK_TMP}/lane_slots"
-        local av=$((maxt - ao))
-        if (( av > j )); then j="${av}"; fi
-        if (( j > maxt )); then j="${maxt}"; fi
+        j="$(esv_claim_lane_slots "${ESV_FV_WORK_TMP}" "${ESV_FV_LANE_PID:-0}" "${j}" "${maxt}" "${cap}")"
     fi
     if (( j > cap )); then j="${cap}"; fi
     if (( j < 1 )); then j=1; fi
@@ -745,16 +735,20 @@ measure_targets_bundled() {
         [[ -x "${v_bin}" ]] || { echo "FATAL: V compiler not found" >&2; return 1; }
         local runner_bin="${REPO_ROOT}/build/bin/es_test_runner"
         if [[ -x "${runner_bin}" ]]; then
-            local r_out="${b_dir}/runner.out" r_rc=0
+            local r_out="${b_dir}/runner.out" r_rc=0 base_cc_jobs="${cc_jobs}"
+            if [[ -n "${ESV_FV_WORK_TMP:-}" ]]; then
+                base_cc_jobs="${ESV_COV_JOBS:-1}"
+                [[ "${base_cc_jobs}" =~ ^[1-9][0-9]*$ ]] || base_cc_jobs=1
+            fi
             set +e
             ES_COV_LINK_CC="${COV_LINK_CC}" \
             ES_COV_GCOV_LINK_ARG="${COV_GCOV_LINK_ARG}" \
-            _clc_run_lowprio timeout --foreground -k 5 30 env -u ESV_FV_WORK_TMP -u ESV_FV_LANE_PID -u ESV_FV_MAX_TOTAL "${runner_bin}" \
+            _clc_run_lowprio timeout --foreground -k 5 30 "${runner_bin}" \
                 --repo "${REPO_ROOT}" --mode ccov --list "${ccov_list}" \
                 --v-bin "${v_bin}" --vcache "${c_vcache}" --cc-wrap "${cov_wrap}" \
                 --cov-target-map "${tmap}" --cov-linked-dir "${linked_dir}" \
                 --cov-gcda-dir "${shared_gcda_prefix}" \
-                --jobs "${cc_jobs}" --run-jobs "${cc_jobs}" --timeout 30 > "${r_out}" 2>&1
+                --jobs "${base_cc_jobs}" --run-jobs "${base_cc_jobs}" --timeout 30 > "${r_out}" 2>&1
             r_rc=$?
             set -e
             if [[ "${r_rc}" -ne 0 ]]; then
@@ -934,6 +928,10 @@ if (( _clc_tjobs < 1 )); then _clc_tjobs=1; fi
 _clc_per_target_jobs=$(( _clc_cov_budget / _clc_tjobs ))
 if (( _clc_per_target_jobs < 1 )); then _clc_per_target_jobs=1; fi
 _clc_v_budget="${_clc_cov_budget}"
+if [[ -n "${ESV_FV_WORK_TMP:-}" ]]; then
+    _clc_v_budget="${ESV_COV_JOBS:-1}"
+    [[ "${_clc_v_budget}" =~ ^[1-9][0-9]*$ ]] || _clc_v_budget=1
+fi
 if (( _clc_v_budget < 1 )); then _clc_v_budget=1; fi
 
 if [[ "${#TARGET_RELS[@]}" -eq 1 ]]; then

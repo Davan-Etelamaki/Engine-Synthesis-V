@@ -1,0 +1,816 @@
+# mutation_discover.sh — Semantic mutant discovery for mutation_campaign.sh.
+# Pure bash + POSIX awk (zero dynamic scripting interpreters).
+#
+# Tracks persistent multi-line V strings, raw strings, backtick runes,
+# nested `${...}` interpolations, nested `/* ... */` block comments, and
+# function/closure void-Result (`!`) scopes so `silent_err_flip` is emitted
+# only where bare `return` is valid in V.
+set -o pipefail
+
+# Discover single-line semantic mutants across a list of non-test .v files.
+# Output TSV: file \t line \t kind \t before \t after
+discover_mutants() {
+    local base_root="$1"
+    shift
+    local files=("$@")
+    if [[ "${#files[@]}" -eq 0 ]]; then
+        return 0
+    fi
+    (
+        cd "${base_root}"
+        LC_ALL=C awk '
+            function trim_ws(s) {
+                sub(/^[ \t]+/, "", s)
+                sub(/[ \t]+$/, "", s)
+                return s
+            }
+
+            function skip_ws(s, pos,    n) {
+                n = length(s)
+                while (pos <= n && substr(s, pos, 1) ~ /[ \t\r\n]/) {
+                    pos++
+                }
+                return pos
+            }
+
+            function skip_ident(s, pos,    n) {
+                n = length(s)
+                if (pos > n || substr(s, pos, 1) !~ /[A-Za-z_]/) {
+                    return 0
+                }
+                pos++
+                while (pos <= n && substr(s, pos, 1) ~ /[A-Za-z0-9_]/) {
+                    pos++
+                }
+                return pos
+            }
+
+            function skip_balanced(s, pos, open_ch, close_ch,    n, depth, ch) {
+                n = length(s)
+                if (pos < 1 || pos > n || substr(s, pos, 1) != open_ch) {
+                    return 0
+                }
+                depth = 0
+                while (pos <= n) {
+                    ch = substr(s, pos, 1)
+                    if (ch == open_ch) {
+                        depth++
+                    } else if (ch == close_ch) {
+                        depth--
+                        if (depth == 0) {
+                            return pos + 1
+                        }
+                    }
+                    pos++
+                }
+                return 0
+            }
+
+            function strip_strings_and_comments(raw, state,    n, i, ch, nxt, prev_ch, out, bc, qch, is_raw, isp) {
+                n = length(raw)
+                out = ""
+                bc = state["bc"] + 0
+                qch = state["qch"]
+                is_raw = state["raw"] + 0
+                isp = state["isp"] + 0
+                i = 1
+                while (i <= n) {
+                    ch = substr(raw, i, 1)
+                    nxt = (i < n) ? substr(raw, i + 1, 1) : ""
+
+                    if (bc > 0) {
+                        if (ch == "/" && nxt == "*") {
+                            bc++
+                            out = out "  "
+                            i += 2
+                            continue
+                        }
+                        if (ch == "*" && nxt == "/") {
+                            bc--
+                            out = out "  "
+                            i += 2
+                            continue
+                        }
+                        out = out " "
+                        i++
+                        continue
+                    }
+
+                    if (qch != "") {
+                        if (is_raw) {
+                            if (ch == qch) {
+                                qch = ""
+                                is_raw = 0
+                            }
+                            out = out " "
+                            i++
+                            continue
+                        }
+                        if (ch == "\\" && i < n) {
+                            out = out "  "
+                            i += 2
+                            continue
+                        }
+                        if (ch == "$" && nxt == "{") {
+                            isp++
+                            state["iq", isp] = qch
+                            state["ib", isp] = 1
+                            qch = ""
+                            is_raw = 0
+                            out = out "  "
+                            i += 2
+                            continue
+                        }
+                        if (ch == qch) {
+                            qch = ""
+                            is_raw = 0
+                        }
+                        out = out " "
+                        i++
+                        continue
+                    }
+
+                    if (ch == "/" && nxt == "/") {
+                        break
+                    }
+                    if (ch == "/" && nxt == "*") {
+                        bc = 1
+                        out = out "  "
+                        i += 2
+                        continue
+                    }
+                    if (ch == "`") {
+                        out = out " "
+                        i++
+                        while (i <= n) {
+                            ch = substr(raw, i, 1)
+                            if (ch == "\\" && i < n) {
+                                out = out "  "
+                                i += 2
+                                continue
+                            }
+                            if (ch == "`") {
+                                out = out " "
+                                i++
+                                break
+                            }
+                            out = out " "
+                            i++
+                        }
+                        continue
+                    }
+                    if (ch == "r" && (nxt == "'"'"'" || nxt == "\"")) {
+                        prev_ch = (i > 1) ? substr(raw, i - 1, 1) : ""
+                        if (prev_ch == "" || prev_ch !~ /[A-Za-z0-9_]/) {
+                            qch = nxt
+                            is_raw = 1
+                            out = out "  "
+                            i += 2
+                            continue
+                        }
+                    }
+                    if (ch == "'"'"'" || ch == "\"") {
+                        qch = ch
+                        is_raw = 0
+                        out = out " "
+                        i++
+                        continue
+                    }
+
+                    if (isp > 0) {
+                        if (ch == "{") {
+                            state["ib", isp]++
+                        } else if (ch == "}") {
+                            state["ib", isp]--
+                            if (state["ib", isp] == 0) {
+                                qch = state["iq", isp]
+                                is_raw = 0
+                                isp--
+                            }
+                        }
+                        out = out " "
+                        i++
+                        continue
+                    }
+
+                    out = out ch
+                    i++
+                }
+                state["bc"] = bc
+                state["qch"] = qch
+                state["raw"] = is_raw
+                state["isp"] = isp
+                return out
+            }
+
+            function has_closure_prefix_text(text, in_delim,    last_ch) {
+                if (text == "") {
+                    return 0
+                }
+                if (text ~ /(^|[^=!<>])=$/) {
+                    return 1
+                }
+                last_ch = substr(text, length(text), 1)
+                if (last_ch == "(" || last_ch == "[" || last_ch == ":") {
+                    return 1
+                }
+                if (last_ch == "," && in_delim) {
+                    return 1
+                }
+                if (length(text) >= 2 && substr(text, length(text) - 1, 2) == "<<") {
+                    return 1
+                }
+                if (text ~ /(^|[^A-Za-z0-9_])(return|spawn|go)$/) {
+                    return 1
+                }
+                return 0
+            }
+
+            function is_closure_prefix(clean, p, prev_tail, in_delim,    before) {
+                before = trim_ws(substr(clean, 1, p - 1))
+                if (before == "") {
+                    return has_closure_prefix_text(prev_tail, in_delim)
+                }
+                return has_closure_prefix_text(before, in_delim)
+            }
+
+            function is_void_result_sig(sig,    s, pos, n, p2, p3, mname, ret) {
+                s = trim_ws(sig)
+                if (substr(s, 1, 4) == "pub ") {
+                    s = trim_ws(substr(s, 5))
+                }
+                if (substr(s, 1, 2) != "fn") {
+                    return 0
+                }
+                if (length(s) < 3 || substr(s, 3, 1) !~ /[ \t(\[]/) {
+                    return 0
+                }
+                pos = skip_ws(s, 3)
+                n = length(s)
+                if (pos > n) {
+                    return 0
+                }
+                if (substr(s, pos, 1) == "[") {
+                    pos = skip_balanced(s, pos, "[", "]")
+                    if (pos == 0) {
+                        return 0
+                    }
+                    pos = skip_ws(s, pos)
+                }
+                if (pos > n) {
+                    return 0
+                }
+                if (substr(s, pos, 1) == "(") {
+                    pos = skip_balanced(s, pos, "(", ")")
+                    if (pos == 0) {
+                        return 0
+                    }
+                    pos = skip_ws(s, pos)
+                    p2 = skip_ident(s, pos)
+                    if (p2 > 0) {
+                        mname = substr(s, pos, p2 - pos)
+                        if (mname != "fn") {
+                            p3 = skip_ws(s, p2)
+                            if (p3 <= n && substr(s, p3, 1) == "[") {
+                                p3 = skip_balanced(s, p3, "[", "]")
+                                if (p3 > 0) {
+                                    p3 = skip_ws(s, p3)
+                                }
+                            }
+                            if (p3 > 0 && p3 <= n && substr(s, p3, 1) == "(") {
+                                pos = skip_balanced(s, p3, "(", ")")
+                                if (pos == 0) {
+                                    return 0
+                                }
+                            }
+                        }
+                    }
+                } else if (substr(s, pos, 1) ~ /[A-Za-z_]/) {
+                    if (substr(s, pos) ~ /^(C|JS|WASM)\./) {
+                        return 0
+                    }
+                    pos = skip_ident(s, pos)
+                    if (pos == 0) {
+                        return 0
+                    }
+                    pos = skip_ws(s, pos)
+                    if (pos <= n && substr(s, pos, 1) == "[") {
+                        pos = skip_balanced(s, pos, "[", "]")
+                        if (pos == 0) {
+                            return 0
+                        }
+                        pos = skip_ws(s, pos)
+                    }
+                    if (pos <= n && substr(s, pos, 1) == ".") {
+                        pos = skip_ws(s, pos + 1)
+                        pos = skip_ident(s, pos)
+                        if (pos == 0) {
+                            return 0
+                        }
+                        pos = skip_ws(s, pos)
+                        if (pos <= n && substr(s, pos, 1) == "[") {
+                            pos = skip_balanced(s, pos, "[", "]")
+                            if (pos == 0) {
+                                return 0
+                            }
+                            pos = skip_ws(s, pos)
+                        }
+                    }
+                    if (pos > n || substr(s, pos, 1) != "(") {
+                        return 0
+                    }
+                    pos = skip_balanced(s, pos, "(", ")")
+                    if (pos == 0) {
+                        return 0
+                    }
+                } else {
+                    return 0
+                }
+                ret = trim_ws(substr(s, pos))
+                sub(/[ \t]*\{.*$/, "", ret)
+                sub(/[ \t]+(requires|ensures)[ \t].*$/, "", ret)
+                ret = trim_ws(ret)
+                return (ret == "!") ? 1 : 0
+            }
+
+            function is_minmax_ternary_equiv(line, op,    t, pos, rest, br_open, cond, op_pos, lhs, rhs, after_open, br_close, then_v, after_close, after_else, el_close, else_v, tail) {
+                t = trim_ws(line)
+                pos = index(t, "if ")
+                if (pos == 0) {
+                    return 0
+                }
+                rest = substr(t, pos + 3)
+                if (index(rest, " && ") > 0 || index(rest, " || ") > 0) {
+                    return 0
+                }
+                br_open = index(rest, "{")
+                if (br_open == 0) {
+                    return 0
+                }
+                cond = trim_ws(substr(rest, 1, br_open - 1))
+                op_pos = index(cond, op)
+                if (op_pos == 0) {
+                    return 0
+                }
+                if (index(substr(cond, op_pos + length(op)), op) > 0) {
+                    return 0
+                }
+                lhs = trim_ws(substr(cond, 1, op_pos - 1))
+                rhs = trim_ws(substr(cond, op_pos + length(op)))
+                if (lhs == "" || rhs == "") {
+                    return 0
+                }
+                if (index(lhs, "(") > 0 || index(rhs, "(") > 0) {
+                    return 0
+                }
+                after_open = substr(rest, br_open + 1)
+                br_close = index(after_open, "}")
+                if (br_close == 0) {
+                    return 0
+                }
+                then_v = trim_ws(substr(after_open, 1, br_close - 1))
+                after_close = trim_ws(substr(after_open, br_close + 1))
+                if (substr(after_close, 1, 4) != "else") {
+                    return 0
+                }
+                after_else = trim_ws(substr(after_close, 5))
+                if (substr(after_else, 1, 1) != "{") {
+                    return 0
+                }
+                after_else = substr(after_else, 2)
+                el_close = index(after_else, "}")
+                if (el_close == 0) {
+                    return 0
+                }
+                else_v = trim_ws(substr(after_else, 1, el_close - 1))
+                tail = trim_ws(substr(after_else, el_close + 1))
+                if (tail != "") {
+                    return 0
+                }
+                if ((then_v == lhs && else_v == rhs) || (then_v == rhs && else_v == lhs)) {
+                    return 1
+                }
+                return 0
+            }
+
+            function is_minmax_multiline_equiv(idx, nlines, op,    t, l3, l5, pos, pref, rest, cond, op_pos, lhs, rhs, then_v, else_v) {
+                if (op != " > " && op != " >= " && op != " < " && op != " <= ") {
+                    return 0
+                }
+                if (idx + 4 > nlines) {
+                    return 0
+                }
+                t = trim_ws(clean_lines[idx])
+                if (substr(t, length(t), 1) != "{") {
+                    return 0
+                }
+                pos = index(t, "if ")
+                if (pos == 0) {
+                    return 0
+                }
+                if (pos > 1) {
+                    pref = substr(t, 1, pos - 1)
+                    if (pref != "} else " && pref != "return " && pref !~ /^[A-Za-z_][A-Za-z0-9_]*[ \t]*:=[ \t]*$/) {
+                        return 0
+                    }
+                }
+                rest = substr(t, pos + 3)
+                if (index(rest, " && ") > 0 || index(rest, " || ") > 0) {
+                    return 0
+                }
+                cond = trim_ws(substr(rest, 1, length(rest) - 1))
+                op_pos = index(cond, op)
+                if (op_pos == 0 || index(substr(cond, op_pos + length(op)), op) > 0) {
+                    return 0
+                }
+                lhs = trim_ws(substr(cond, 1, op_pos - 1))
+                rhs = trim_ws(substr(cond, op_pos + length(op)))
+                if (lhs == "" || rhs == "") {
+                    return 0
+                }
+                if (index(lhs, "(") > 0 || index(rhs, "(") > 0 || index(lhs, "{") > 0 || index(rhs, "{") > 0) {
+                    return 0
+                }
+                then_v = trim_ws(clean_lines[idx + 1])
+                l3 = trim_ws(clean_lines[idx + 2])
+                else_v = trim_ws(clean_lines[idx + 3])
+                l5 = trim_ws(clean_lines[idx + 4])
+                if (l3 != "} else {" || l5 != "}") {
+                    return 0
+                }
+                if ((then_v == rhs && else_v == lhs) || (then_v == lhs && else_v == rhs)) {
+                    return 1
+                }
+                return 0
+            }
+
+            function emit_at(fname, lnum, kind, btok, atok) {
+                # Skip anything containing tabs/newlines to preserve TSV framing.
+                if (index(btok, "\t") > 0 || index(atok, "\t") > 0) {
+                    return
+                }
+                printf "%s\t%d\t%s\t%s\t%s\n", fname, lnum, kind, btok, atok
+            }
+
+            function flush_file(    i, raw, clean, trimmed, tok, sub_if, brace_pos, cond_part, mstr, lastc, brace_depth, fn_sp, fn_depth, fn_is_void, pending_fn, pending_is_closure, pending_sig, sig_paren, sig_brack, prev_tail, in_void_result_fn, in_type_decl, type_paren, type_brack, in_extern_decl, extern_paren, expr_paren, expr_brack, saved_ep, saved_eb, in_delim, n, p, ch, prev_ok, next_ch, next_ok, before_fn) {
+                brace_depth = 0
+                fn_sp = 0
+                pending_fn = 0
+                pending_is_closure = 0
+                pending_sig = ""
+                sig_paren = 0
+                sig_brack = 0
+                prev_tail = ""
+                in_type_decl = 0
+                type_paren = 0
+                type_brack = 0
+                in_extern_decl = 0
+                extern_paren = 0
+                expr_paren = 0
+                expr_brack = 0
+                delete saved_ep
+                delete saved_eb
+
+                for (i = 1; i <= nlines; i++) {
+                    raw = raw_lines[i]
+                    clean = clean_lines[i]
+                    trimmed = trim_ws(clean)
+                    in_void_result_fn = (fn_sp > 0 && fn_is_void[fn_sp] == 1) ? 1 : 0
+
+                    if (in_type_decl && brace_depth == 0 && trimmed != "") {
+                        if (type_paren == 0 && type_brack == 0 && trimmed !~ /^\|/ && prev_tail !~ /(=|\|)$/) {
+                            in_type_decl = 0
+                        }
+                    }
+                    if (brace_depth == 0 && !in_type_decl && !in_extern_decl && !pending_fn) {
+                        if (trimmed ~ /^(pub[ \t]+)?type[ \t]/) {
+                            in_type_decl = 1
+                            type_paren = 0
+                            type_brack = 0
+                        } else if (trimmed ~ /^(pub[ \t]+)?fn[ \t]+(C|JS|WASM)\./) {
+                            in_extern_decl = 1
+                            extern_paren = 0
+                        }
+                    }
+
+                    n = length(clean)
+                    p = 1
+                    while (p <= n) {
+                        ch = substr(clean, p, 1)
+                        if (in_type_decl) {
+                            if (ch == "(") {
+                                type_paren++
+                            } else if (ch == ")" && type_paren > 0) {
+                                type_paren--
+                            } else if (ch == "[") {
+                                type_brack++
+                            } else if (ch == "]" && type_brack > 0) {
+                                type_brack--
+                            } else if (ch == "{") {
+                                saved_ep[brace_depth] = expr_paren
+                                saved_eb[brace_depth] = expr_brack
+                                brace_depth++
+                                expr_paren = 0
+                                expr_brack = 0
+                            } else if (ch == "}") {
+                                if (fn_sp > 0 && brace_depth == fn_depth[fn_sp]) {
+                                    fn_sp--
+                                }
+                                if (brace_depth > 0) {
+                                    brace_depth--
+                                    expr_paren = saved_ep[brace_depth] + 0
+                                    expr_brack = saved_eb[brace_depth] + 0
+                                }
+                            }
+                            p++
+                            continue
+                        }
+                        if (in_extern_decl) {
+                            if (ch == "(") {
+                                extern_paren++
+                            } else if (ch == ")" && extern_paren > 0) {
+                                extern_paren--
+                            } else if (ch == "{") {
+                                saved_ep[brace_depth] = expr_paren
+                                saved_eb[brace_depth] = expr_brack
+                                brace_depth++
+                                expr_paren = 0
+                                expr_brack = 0
+                            } else if (ch == "}") {
+                                if (fn_sp > 0 && brace_depth == fn_depth[fn_sp]) {
+                                    fn_sp--
+                                }
+                                if (brace_depth > 0) {
+                                    brace_depth--
+                                    expr_paren = saved_ep[brace_depth] + 0
+                                    expr_brack = saved_eb[brace_depth] + 0
+                                }
+                            }
+                            p++
+                            continue
+                        }
+                        if (pending_fn) {
+                            if (ch == "(") {
+                                sig_paren++
+                                pending_sig = pending_sig ch
+                            } else if (ch == ")") {
+                                if (sig_paren > 0) {
+                                    sig_paren--
+                                    pending_sig = pending_sig ch
+                                } else if (pending_is_closure && sig_brack == 0) {
+                                    pending_fn = 0
+                                    pending_is_closure = 0
+                                    pending_sig = ""
+                                    if (expr_paren > 0) {
+                                        expr_paren--
+                                    }
+                                }
+                            } else if (ch == "[") {
+                                sig_brack++
+                                pending_sig = pending_sig ch
+                            } else if (ch == "]") {
+                                if (sig_brack > 0) {
+                                    sig_brack--
+                                    pending_sig = pending_sig ch
+                                } else if (pending_is_closure && sig_paren == 0) {
+                                    pending_fn = 0
+                                    pending_is_closure = 0
+                                    pending_sig = ""
+                                    if (expr_brack > 0) {
+                                        expr_brack--
+                                    }
+                                }
+                            } else if (ch == "{" && sig_paren == 0 && sig_brack == 0) {
+                                saved_ep[brace_depth] = expr_paren
+                                saved_eb[brace_depth] = expr_brack
+                                brace_depth++
+                                expr_paren = 0
+                                expr_brack = 0
+                                fn_sp++
+                                fn_depth[fn_sp] = brace_depth
+                                fn_is_void[fn_sp] = is_void_result_sig(pending_sig)
+                                pending_fn = 0
+                                pending_is_closure = 0
+                                pending_sig = ""
+                            } else if (ch == "{") {
+                                saved_ep[brace_depth] = expr_paren
+                                saved_eb[brace_depth] = expr_brack
+                                brace_depth++
+                                expr_paren = 0
+                                expr_brack = 0
+                                pending_sig = pending_sig ch
+                            } else if (ch == "}") {
+                                if (fn_sp > 0 && brace_depth == fn_depth[fn_sp]) {
+                                    fn_sp--
+                                }
+                                if (brace_depth > 0) {
+                                    brace_depth--
+                                    expr_paren = saved_ep[brace_depth] + 0
+                                    expr_brack = saved_eb[brace_depth] + 0
+                                }
+                                if (pending_is_closure && sig_paren == 0 && sig_brack == 0) {
+                                    pending_fn = 0
+                                    pending_is_closure = 0
+                                    pending_sig = ""
+                                }
+                            } else if (pending_is_closure && sig_paren == 0 && sig_brack == 0 && (ch == "," || ch == ";")) {
+                                pending_fn = 0
+                                pending_is_closure = 0
+                                pending_sig = ""
+                            } else {
+                                pending_sig = pending_sig ch
+                            }
+                            p++
+                            continue
+                        }
+
+                        if (ch == "(") {
+                            expr_paren++
+                            p++
+                            continue
+                        }
+                        if (ch == ")") {
+                            if (expr_paren > 0) {
+                                expr_paren--
+                            }
+                            p++
+                            continue
+                        }
+                        if (ch == "[") {
+                            expr_brack++
+                            p++
+                            continue
+                        }
+                        if (ch == "]") {
+                            if (expr_brack > 0) {
+                                expr_brack--
+                            }
+                            p++
+                            continue
+                        }
+                        if (ch == "{") {
+                            saved_ep[brace_depth] = expr_paren
+                            saved_eb[brace_depth] = expr_brack
+                            brace_depth++
+                            expr_paren = 0
+                            expr_brack = 0
+                            p++
+                            continue
+                        }
+                        if (ch == "}") {
+                            if (fn_sp > 0 && brace_depth == fn_depth[fn_sp]) {
+                                fn_sp--
+                            }
+                            if (brace_depth > 0) {
+                                brace_depth--
+                                expr_paren = saved_ep[brace_depth] + 0
+                                expr_brack = saved_eb[brace_depth] + 0
+                            }
+                            p++
+                            continue
+                        }
+                        if (ch == "f" && p + 1 <= n && substr(clean, p + 1, 1) == "n") {
+                            prev_ok = (p == 1 || substr(clean, p - 1, 1) !~ /[A-Za-z0-9_]/) ? 1 : 0
+                            next_ch = (p + 2 <= n) ? substr(clean, p + 2, 1) : ""
+                            next_ok = (next_ch != "" && next_ch ~ /[ \t(\[]/) ? 1 : 0
+                            if (prev_ok && next_ok) {
+                                before_fn = trim_ws(substr(clean, 1, p - 1))
+                                in_delim = (expr_paren > 0 || expr_brack > 0) ? 1 : 0
+                                if (brace_depth == 0 && (before_fn == "" || before_fn == "pub") && !is_closure_prefix(clean, p, prev_tail, in_delim)) {
+                                    pending_fn = 1
+                                    pending_is_closure = 0
+                                    pending_sig = "fn"
+                                    sig_paren = 0
+                                    sig_brack = 0
+                                    p += 2
+                                    continue
+                                } else if (is_closure_prefix(clean, p, prev_tail, in_delim)) {
+                                    pending_fn = 1
+                                    pending_is_closure = 1
+                                    pending_sig = "fn"
+                                    sig_paren = 0
+                                    sig_brack = 0
+                                    p += 2
+                                    continue
+                                }
+                            }
+                        }
+                        p++
+                    }
+
+                    if (in_extern_decl && extern_paren == 0) {
+                        in_extern_decl = 0
+                    }
+                    if (pending_fn) {
+                        pending_sig = pending_sig " "
+                    }
+                    if (trimmed != "") {
+                        prev_tail = trimmed
+                    }
+
+                    if (trimmed == "") {
+                        continue
+                    }
+
+                    # Skip non-executable declarations and attribute lines.
+                    if (trimmed ~ /^(import |module |const |struct |enum |interface |type |fn |pub fn |@\[|assert )/) {
+                        continue
+                    }
+
+                    # 1. Relational flips.
+                    if (index(clean, " == ") > 0) {
+                        emit_at(cur_file, i, "rel_eq", " == ", " != ")
+                    }
+                    if (index(clean, " != ") > 0) {
+                        emit_at(cur_file, i, "rel_ne", " != ", " == ")
+                    }
+                    if (index(clean, " >= ") > 0 && !is_minmax_ternary_equiv(clean, " >= ") && !is_minmax_multiline_equiv(i, nlines, " >= ")) {
+                        emit_at(cur_file, i, "rel_ge", " >= ", " > ")
+                    }
+                    if (index(clean, " <= ") > 0 && !is_minmax_ternary_equiv(clean, " <= ") && !is_minmax_multiline_equiv(i, nlines, " <= ")) {
+                        emit_at(cur_file, i, "rel_le", " <= ", " < ")
+                    }
+                    if (index(clean, " > ") > 0 && trimmed !~ /^(for |if .* chan )/ && !is_minmax_ternary_equiv(clean, " > ") && !is_minmax_multiline_equiv(i, nlines, " > ")) {
+                        emit_at(cur_file, i, "rel_gt", " > ", " >= ")
+                    }
+                    if (index(clean, " < ") > 0 && trimmed !~ /^(for |if .* chan )/ && !is_minmax_ternary_equiv(clean, " < ") && !is_minmax_multiline_equiv(i, nlines, " < ")) {
+                        emit_at(cur_file, i, "rel_lt", " < ", " <= ")
+                    }
+
+                    # 2. Logical flips.
+                    if (index(clean, " && ") > 0) {
+                        emit_at(cur_file, i, "log_and", " && ", " || ")
+                    }
+                    if (index(clean, " || ") > 0) {
+                        emit_at(cur_file, i, "log_or", " || ", " && ")
+                    }
+
+                    # 3. Guard / NaN drops.
+                    if (match(clean, /math\.is_nan\([^()]*\)[ \t]*\|\|/)) {
+                        tok = substr(raw, RSTART, RLENGTH)
+                        emit_at(cur_file, i, "nan_guard_isnan", tok, "false ||")
+                    }
+                    if (match(clean, /!is_finite_f64\([^()]*\)/)) {
+                        tok = substr(raw, RSTART, RLENGTH)
+                        emit_at(cur_file, i, "nan_guard_isfinite", tok, "false")
+                    }
+
+                    # 4. Silent-failure flips (guard lines with return error()).
+                    if (index(clean, "return error(") > 0) {
+                        if (match(clean, /if[ \t]+[^{;]+[{][ \t]*return error\(/)) {
+                            sub_if = substr(clean, RSTART, RLENGTH)
+                            brace_pos = index(sub_if, "{")
+                            cond_part = substr(raw, RSTART, brace_pos - 1)
+                            emit_at(cur_file, i, "silent_err_drop", cond_part, "if false ")
+                        } else if (trimmed ~ /^return error\(/ && in_void_result_fn && !ends_in_str[i]) {
+                            emit_at(cur_file, i, "silent_err_flip", "return error(", "return // err_mut(")
+                        }
+                    }
+
+                    # 5. Checksum / bounds zero checks.
+                    if (match(clean, /if[ \t]+[a-zA-Z_][a-zA-Z0-9_.]*[ \t]*==[ \t]*0([^0-9]|$)/)) {
+                        mstr = substr(clean, RSTART, RLENGTH)
+                        lastc = substr(mstr, length(mstr), 1)
+                        if (lastc !~ /[0-9]/) {
+                            tok = substr(raw, RSTART, RLENGTH - 1)
+                        } else {
+                            tok = substr(raw, RSTART, RLENGTH)
+                        }
+                        emit_at(cur_file, i, "bounds_zero", tok, "if false")
+                    }
+                }
+            }
+
+            FNR == 1 {
+                if (NR > 1) {
+                    flush_file()
+                }
+                cur_file = FILENAME
+                nlines = 0
+                delete st
+                st["bc"] = 0
+                st["qch"] = ""
+                st["raw"] = 0
+                st["isp"] = 0
+                delete raw_lines
+                delete clean_lines
+                delete ends_in_str
+            }
+
+            {
+                raw = $0
+                sub(/\r$/, "", raw)
+                nlines++
+                raw_lines[nlines] = raw
+                clean_lines[nlines] = strip_strings_and_comments(raw, st)
+                ends_in_str[nlines] = (st["qch"] != "" || st["isp"] > 0) ? 1 : 0
+            }
+
+            END {
+                if (nlines > 0) {
+                    flush_file()
+                }
+            }
+        ' "${files[@]}"
+    )
+}

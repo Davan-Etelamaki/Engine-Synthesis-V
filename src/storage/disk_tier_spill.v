@@ -128,18 +128,7 @@ pub mut:
 
 pub fn new_session_spill_vault(dir string) SessionSpillVault {
 	return SessionSpillVault{
-		dir:             dir
-		default_format:  .q4state
-		block_store:     map[u64][]u8{}
-		block_sha:       map[u64][32]u8{}
-		block_lens:      map[u64]int{}
-		pinned_blocks:   map[u64]int{}
-		sessions:        map[string]SessionSpillRecord{}
-		max_sessions:    spill_vault_default_max_sessions
-		max_blocks:      spill_vault_default_max_blocks
-		max_block_bytes: spill_vault_default_max_block_bytes
-		session_order:   []string{}
-		block_order:     []u64{}
+		dir: dir
 	}
 }
 
@@ -218,6 +207,18 @@ fn (mut v SessionSpillVault) enforce_block_caps(incoming_bytes u64) ! {
 	}
 }
 
+fn unlink_evicted_session_files(dir string, sid string) {
+	if dir.len == 0 || !is_safe_spill_id(sid) {
+		return
+	}
+	for ext in ['.bf16kv', '.ckpt', '.cdc', '.q4state'] {
+		p := os.join_path(dir, '${sid}${ext}')
+		if os.is_file(p) {
+			remove_tmp_checked(p, 'session_spill_evict')
+		}
+	}
+}
+
 fn (mut v SessionSpillVault) record_session_bounded(sid string, rec SessionSpillRecord) {
 	eff_max_sessions := if v.max_sessions > 0 {
 		v.max_sessions
@@ -230,6 +231,7 @@ fn (mut v SessionSpillVault) record_session_bounded(sid string, rec SessionSpill
 			old_sid := v.session_order[drop_n]
 			drop_n++
 			v.sessions.delete(old_sid)
+			unlink_evicted_session_files(v.dir, old_sid)
 		}
 		if drop_n >= v.session_order.len {
 			v.session_order.clear()
@@ -246,6 +248,7 @@ fn (mut v SessionSpillVault) record_session_bounded(sid string, rec SessionSpill
 				break
 			}
 			v.sessions.delete(victim)
+			unlink_evicted_session_files(v.dir, victim)
 		}
 		v.session_order << sid
 	}
@@ -580,21 +583,13 @@ pub fn (mut v SessionSpillVault) spill_session(inp SessionSpillInput) !SessionSp
 						data:  blk
 					}
 				}
-				mut meter := new_archive_meter(cdc_cfg) or {
-					return error('session_spill cdc meter init failed for ${inp.session_id}: ${err}')
-				}
-				for e in cdc_entries {
-					meter.add(e) or {
-						return error('session_spill cdc meter add failed for ${inp.session_id}: ${err}')
-					}
-				}
-				est := meter.estimate() or {
-					return error('session_spill cdc meter estimate failed for ${inp.session_id}: ${err}')
-				}
-				cdc_path := os.join_path(v.dir, '${inp.session_id}.cdc')
-				cdc_stats := write_cdc_archive_atomic(cdc_path, cdc_entries, cdc_cfg) or {
-					return error('session_spill persist .cdc failed for ${inp.session_id}: ${err}')
-				}
+	mut meter := new_archive_meter(cdc_cfg) or { return error('session_spill cdc meter init failed for ${inp.session_id}: ${err}') }
+	for e in cdc_entries {
+		meter.add(e) or { return error('session_spill cdc meter add failed for ${inp.session_id}: ${err}') }
+	}
+	est := meter.estimate() or { return error('session_spill cdc meter estimate failed for ${inp.session_id}: ${err}') }
+	cdc_path := os.join_path(v.dir, '${inp.session_id}.cdc')
+	cdc_stats := write_cdc_archive_atomic(cdc_path, cdc_entries, cdc_cfg) or { return error('session_spill persist .cdc failed for ${inp.session_id}: ${err}') }
 				if cdc_stats.dedup_saved == est.dedup_saved_bytes && cdc_stats.dedup_saved > 0 {
 					v.dedup_saved += cdc_stats.dedup_saved
 				}
@@ -610,6 +605,20 @@ pub fn (mut v SessionSpillVault) spill_session(inp SessionSpillInput) !SessionSp
 	return rec
 }
 
+fn (mut v SessionSpillVault) close_ephemeral_spill() {
+	v.mu.@lock()
+	if v.ephemeral_spill != unsafe { nil } {
+		v.ephemeral_spill.close()
+		v.ephemeral_spill = unsafe { nil }
+	}
+	v.mu.unlock()
+}
+
+// close explicitly closes any active ephemeral spill backing store under lock.
+pub fn (mut v SessionSpillVault) close() {
+	v.close_ephemeral_spill()
+}
+
 // SIGTERM drain: spills all active live sessions atomically before shutdown.
 pub fn (mut v SessionSpillVault) drain_on_sigterm(active_sessions []SessionSpillInput) !int {
 	mut count := 0
@@ -617,12 +626,7 @@ pub fn (mut v SessionSpillVault) drain_on_sigterm(active_sessions []SessionSpill
 		v.spill_session(s)!
 		count++
 	}
-	v.mu.@lock()
-	if v.ephemeral_spill != unsafe { nil } {
-		v.ephemeral_spill.close()
-		v.ephemeral_spill = unsafe { nil }
-	}
-	v.mu.unlock()
+	v.close_ephemeral_spill()
 	return count
 }
 
@@ -1142,6 +1146,19 @@ fn read_q4state_v3_checked(raw []u8, expected_model_fp string, expected_tool_fp 
 	return eff_magic, toks, payload
 }
 
+fn read_q4state_lp_field(raw []u8, pos u64, raw_len u64, label string, expected string) !u64 {
+	len_u64 := u64(read_u32_le(raw, int(pos)))
+	next := pos + 4
+	if len_u64 > raw_len - next || raw_len - next - len_u64 < 4 {
+		return error('truncated .q4state ${label}')
+	}
+	got := raw[int(next)..int(next + len_u64)].bytestr()
+	if got != expected {
+		return error('.q4state ${label} mismatch: got ${got}, expected ${expected}')
+	}
+	return next + len_u64
+}
+
 fn read_q4state_raw_checked(path string, expected_model_fp string, expected_tool_fp string, expected_release string) !(string, []u32, []u8) {
 	raw := read_bytes_safe_nofollow(path)!
 	raw_len := u64(raw.len)
@@ -1158,37 +1175,9 @@ fn read_q4state_raw_checked(path string, expected_model_fp string, expected_tool
 	if magic != q4state_magic && magic != q4state_v2_magic {
 		return error('invalid .q4state magic')
 	}
-	mut pos := u64(8)
-	mlen_u64 := u64(read_u32_le(raw, int(pos)))
-	pos += 4
-	if mlen_u64 > raw_len - pos || raw_len - pos - mlen_u64 < 4 {
-		return error('truncated .q4state model_fp')
-	}
-	model_fp := raw[int(pos)..int(pos + mlen_u64)].bytestr()
-	pos += mlen_u64
-	if model_fp != expected_model_fp {
-		return error('.q4state model fingerprint mismatch: got ${model_fp}, expected ${expected_model_fp}')
-	}
-	tlen_u64 := u64(read_u32_le(raw, int(pos)))
-	pos += 4
-	if tlen_u64 > raw_len - pos || raw_len - pos - tlen_u64 < 4 {
-		return error('truncated .q4state tool_fp')
-	}
-	tool_fp := raw[int(pos)..int(pos + tlen_u64)].bytestr()
-	pos += tlen_u64
-	if tool_fp != expected_tool_fp {
-		return error('.q4state tool schema fingerprint mismatch: got ${tool_fp}, expected ${expected_tool_fp}')
-	}
-	rlen_u64 := u64(read_u32_le(raw, int(pos)))
-	pos += 4
-	if rlen_u64 > raw_len - pos || raw_len - pos - rlen_u64 < 4 {
-		return error('truncated .q4state release_tag')
-	}
-	rel := raw[int(pos)..int(pos + rlen_u64)].bytestr()
-	pos += rlen_u64
-	if rel != expected_release {
-		return error('.q4state release tag mismatch: got ${rel}, expected ${expected_release}')
-	}
+	mut pos := read_q4state_lp_field(raw, 8, raw_len, 'model_fp', expected_model_fp)!
+	pos = read_q4state_lp_field(raw, pos, raw_len, 'tool schema fingerprint', expected_tool_fp)!
+	pos = read_q4state_lp_field(raw, pos, raw_len, 'release tag', expected_release)!
 	ntoks_u64 := u64(read_u32_le(raw, int(pos)))
 	pos += 4
 	if raw_len - pos < 44 || ntoks_u64 > (raw_len - pos - 44) / 4 {
@@ -1333,19 +1322,9 @@ pub fn write_o_direct_snapshot_checked(path string, payload []u8) !u32 {
 	return crc
 }
 
+const max_o_direct_snapshot_bytes = u64(256 * 1024 * 1024)
+
 pub fn read_o_direct_snapshot_checked(path string) ![]u8 {
-	fsize := os.file_size(path)
-	if fsize < 52 {
-		return error('O_DIRECT snapshot too small (${fsize} B): ${path}')
-	}
-	aligned_sz := align4k(fsize)
-	pm_rc, buf := sys.posix_memalign(u64(4096), aligned_sz)
-	if pm_rc != 0 || buf == unsafe { nil } {
-		return error('posix_memalign failed for O_DIRECT snapshot read (${aligned_sz} B)')
-	}
-	defer {
-		sys.c_free(buf)
-	}
 	mut fd := sys.open(path, sys.o_rdonly | disk_open_safe_flags | disk_o_direct)
 	if fd < 0 && (sys.last_errno() == sys.einval || sys.last_errno() == sys.eopnotsupp) {
 		fd = sys.open(path, sys.o_rdonly | disk_open_safe_flags)
@@ -1355,6 +1334,22 @@ pub fn read_o_direct_snapshot_checked(path string) ![]u8 {
 	}
 	defer {
 		sys.close(fd)
+	}
+	rc_st, st := sys.fstat(fd)
+	if rc_st != 0 || !st.is_reg() {
+		return error('O_DIRECT snapshot is not a regular file: ${path}')
+	}
+	if st.size < 52 || u64(st.size) > max_o_direct_snapshot_bytes {
+		return error('O_DIRECT snapshot size out of bounds (${st.size} B): ${path}')
+	}
+	fsize := u64(st.size)
+	aligned_sz := align4k(fsize)
+	pm_rc, buf := sys.posix_memalign(u64(4096), aligned_sz)
+	if pm_rc != 0 || buf == unsafe { nil } {
+		return error('posix_memalign failed for O_DIRECT snapshot read (${aligned_sz} B)')
+	}
+	defer {
+		sys.c_free(buf)
 	}
 	mut total_read := u64(0)
 	for total_read < aligned_sz {

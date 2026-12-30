@@ -580,23 +580,74 @@ fn convolve_distributions(a []SuffixBucket, b []SuffixBucket, width int) []Suffi
 }
 
 fn decay_and_record(mut hist map[int]f64, bidx int, decay f64) f64 {
-	mut new_total := 0.0
-	for k, v in hist {
-		nv := v * decay
-		hist[k] = nv
-		new_total += nv
+	eff_decay := if math.is_nan(decay) || math.is_inf(decay, 0) || decay < 0.0 || decay > 1.0 {
+		0.98
+	} else {
+		decay
 	}
-	hist[bidx] = hist[bidx] + 1.0
+	mut new_total := 0.0
+	mut prune_keys := []int{}
+	for k, v in hist {
+		if math.is_nan(v) || math.is_inf(v, 0) {
+			prune_keys << k
+			continue
+		}
+		nv := v * eff_decay
+		if nv < tool_demand_prune_eps {
+			prune_keys << k
+		} else {
+			hist[k] = nv
+			new_total += nv
+		}
+	}
+	for k in prune_keys {
+		hist.delete(k)
+	}
+	prev_b := hist[bidx] or { 0.0 }
+	hist[bidx] = prev_b + 1.0
 	new_total += 1.0
+	if hist.len > tool_demand_max_hist_buckets {
+		for hist.len > tool_demand_max_hist_buckets {
+			mut evict_k := 0
+			mut min_v := 1e308
+			mut found := false
+			for k, v in hist {
+				if k == bidx {
+					continue
+				}
+				if !found || v < min_v {
+					evict_k = k
+					min_v = v
+					found = true
+				}
+			}
+			if !found {
+				break
+			}
+			new_total -= min_v
+			hist.delete(evict_k)
+		}
+	}
+	if new_total < 0.0 || math.is_nan(new_total) || math.is_inf(new_total, 0) {
+		new_total = 0.0
+	}
 	return new_total
 }
 
 const tool_demand_max_keys = 1024
+const tool_demand_max_hist_buckets = 256
+const tool_demand_prune_eps = 1e-6
+const braid_kv_max_requests = 4096
 
 pub fn (mut p ToolDemandPredictor) observe_turn(tool_key string, suffix_tokens int) {
 	toks := if suffix_tokens >= 0 { suffix_tokens } else { 0 }
 	bidx := toks / p.bucket_width
-	decay := if p.decay_factor > 0.0 && p.decay_factor <= 1.0 { p.decay_factor } else { 0.98 }
+	decay := if !math.is_nan(p.decay_factor) && !math.is_inf(p.decay_factor, 0)
+		&& p.decay_factor > 0.0 && p.decay_factor <= 1.0 {
+		p.decay_factor
+	} else {
+		0.98
+	}
 	p.global_total = decay_and_record(mut p.global_hist, bidx, decay)
 
 	if tool_key.contains('+') {
@@ -958,17 +1009,18 @@ pub:
 
 pub struct BraidKvManager {
 pub mut:
-	mc                  BraidComputeModel
-	ml                  BraidTierBandwidthModel
-	predictor           ToolDemandPredictor
-	requests            map[string]BraidRequestEntry
-	clock               u64
-	reserve_chunk_pages int = 16
-	lru_util_threshold  f64 = 0.95
-	lru_evict_fraction  f64 = 0.10
-	total_hbm_blocks    int
-	total_dram_blocks   int
-	total_ssd_blocks    int
+	mc                    BraidComputeModel
+	ml                    BraidTierBandwidthModel
+	predictor             ToolDemandPredictor
+	requests              map[string]BraidRequestEntry
+	clock                 u64
+	reserve_chunk_pages   int = 16
+	lru_util_threshold    f64 = 0.95
+	lru_evict_fraction    f64 = 0.10
+	max_requests          int = braid_kv_max_requests
+	total_hbm_blocks      int
+	total_dram_blocks     int
+	total_ssd_blocks      int
 	observed_hbm_capacity int
 }
 
@@ -982,12 +1034,33 @@ pub fn new_braid_kv_manager(mc BraidComputeModel, ml BraidTierBandwidthModel) &B
 		reserve_chunk_pages: 16
 		lru_util_threshold:  0.95
 		lru_evict_fraction:  0.10
+		max_requests:        braid_kv_max_requests
 	}
 }
 
 pub fn (mut mgr BraidKvManager) register_request(req_id string, prefix_toks int, num_blocks int, tool_keys []string, rho f64) BraidLayout {
 	if req_id in mgr.requests {
-		_ = mgr.unregister_request(req_id)
+		if !mgr.unregister_request(req_id) {
+			eprintln('[braid_kv] WARN: unregister_request failed for existing req_id=${req_id}')
+		}
+	}
+	max_reqs := if mgr.max_requests > 0 { mgr.max_requests } else { braid_kv_max_requests }
+	for mgr.requests.len >= max_reqs {
+		mut oldest_id := ''
+		mut oldest_ts := max_u64
+		for rid, existing in mgr.requests {
+			if oldest_id.len == 0 || existing.last_access < oldest_ts {
+				oldest_id = rid
+				oldest_ts = existing.last_access
+			}
+		}
+		if oldest_id.len == 0 {
+			break
+		}
+		if !mgr.unregister_request(oldest_id) {
+			eprintln('[braid_kv] WARN: unregister_request failed for oldest_id=${oldest_id}')
+			break
+		}
 	}
 	mgr.clock++
 	budget_us, s_star := mgr.predictor.predict_budget_us(prefix_toks, tool_keys, rho, mgr.mc)

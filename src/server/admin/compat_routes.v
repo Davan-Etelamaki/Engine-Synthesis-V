@@ -433,8 +433,15 @@ pub fn (mut s P3CompatState) record_live_request(method string, path string, sta
 // ---- D1-26: Supervisor Watchdog Gate ----
 
 pub fn (mut s P3CompatState) check_supervisor_inference_gate(path string) ?http.Response {
-	is_infer := path in ['/v1/chat/completions', '/v1/completions', '/v1/responses', '/v1/messages',
-		'/v1/v1/messages', '/v1/embeddings', '/v1/rerank']
+	is_infer := match path {
+		'/v1/chat/completions', '/v1/completions', '/v1/responses', '/v1/messages',
+		'/v1/v1/messages', '/v1/embeddings', '/v1/rerank' {
+			true
+		}
+		else {
+			false
+		}
+	}
 	if !is_infer {
 		return none
 	}
@@ -626,6 +633,9 @@ fn (mut a AdminHandler) handle_p3_deep_sleep_ckpt(_req http.Request, _wake bool)
 }
 
 pub fn (mut a AdminHandler) handle_p3_vram(req http.Request) http.Response {
+	if req.method != .get && req.method != .post {
+		return infra.err_resp(.method_not_allowed, 'GET or POST required on /v1/vram', 'method_not_allowed')
+	}
 	mut st := p3_compat_state(mut a)
 	ok_vram, live_used, live_total, unavail_reason := a.sample_measured_vram_mb()
 	if req.method == .post {
@@ -652,7 +662,10 @@ pub fn (mut a AdminHandler) handle_p3_vram(req http.Request) http.Response {
 				}
 				cur_cfg = next_cfg
 				if a.set_model_cfg_fn != unsafe { nil } {
-					a.set_model_cfg_fn(next_cfg)
+					set_fn := a.set_model_cfg_fn
+					a.run_serialized(fn [set_fn, next_cfg] () {
+						set_fn(next_cfg)
+					})
 				}
 				applied_reserve = true
 			}
@@ -676,16 +689,9 @@ pub fn (mut a AdminHandler) handle_p3_vram(req http.Request) http.Response {
 			f64(tot) / 1024.0)
 		return infra.json_resp(.ok, '{"ok":true,"non_draining":true,"vram_measured":${ok_vram},"vram_total_mb":${tot},"vram_used_mb":${used},"vram_free_mb":${free_mb},"expert_cache_mb":${ec_mb},"elastic_vision_state":${infra.jstr(ev_state)},"vram_reserve_gib":${cur_cfg.vram_reserve_gib:.2f},"effective_vram_reserve_gib":${eff_res_gib:.2f},"epoch":${cur_cfg.epoch},"applied":{"vram_reserve_gib":${applied_reserve},"vram_total_mb":false,"expert_cache_mb":false}}')
 	}
-	if req.method != .get {
-		return infra.err_resp(.method_not_allowed, 'GET or POST required on /v1/vram', 'method_not_allowed')
-	}
 	st.mu.@lock()
-	if ok_vram {
-		st.vram_total_mb = live_total
-		st.vram_used_mb = live_used
-	}
-	tot := st.vram_total_mb
-	used := st.vram_used_mb
+	tot := if ok_vram { live_total } else { st.vram_total_mb }
+	used := if ok_vram { live_used } else { st.vram_used_mb }
 	res := st.residency.str()
 	ec_mb := st.elastic_vision_ctrl.expert_cache_mb
 	lent := st.elastic_vision_ctrl.lent_vram_mb

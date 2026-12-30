@@ -178,12 +178,18 @@ pub mut:
 	entries      []LoopSwaRingEntry
 }
 
+pub const loop_swa_max_global_bytes = u64(64 * 1024 * 1024)
+
 pub struct LoopSwaPool {
 pub:
 	max_passes  int
 	window_size int
 	head_dim    int
 pub mut:
+	pass1_head             int
+	pass1_count            int
+	pass1_cap_tokens       int
+	pass1_max_bytes        u64 = loop_swa_max_global_bytes
 	pass1_global_keys      [][]f32
 	pass1_global_values    [][]f32
 	pass1_global_positions []int
@@ -196,6 +202,27 @@ pub:
 	lse f64
 }
 
+fn loop_swa_global_cap_tokens(head_dim int, max_bytes u64) !int {
+	if head_dim <= 0 {
+		return error('loop_swa_global_cap_tokens requires head_dim > 0, got ${head_dim}')
+	}
+	eff_max := if max_bytes > 0 { max_bytes } else { loop_swa_max_global_bytes }
+	hdr_bytes := u64(2) * u64(sizeof([]f32)) + u64(sizeof(int))
+	if u64(head_dim) > (~u64(0) - hdr_bytes) / 8 {
+		return error('loop_swa_global_cap_tokens overflow for head_dim ${head_dim}')
+	}
+	bytes_per_tok := u64(head_dim) * 8 + hdr_bytes
+	if bytes_per_tok > eff_max {
+		return error('loop_swa_global_cap_tokens: token size ${bytes_per_tok} B exceeds byte cap ${eff_max} B')
+	}
+	max_by_bytes := eff_max / bytes_per_tok
+	return if max_by_bytes < u64(loop_swa_max_global_tokens) {
+		int(max_by_bytes)
+	} else {
+		loop_swa_max_global_tokens
+	}
+}
+
 pub fn new_loop_swa_pool(max_passes int, head_dim int, swa_window int) !LoopSwaPool {
 	if max_passes < 1 {
 		return error('new_loop_swa_pool requires max_passes >= 1, got ${max_passes}')
@@ -203,6 +230,7 @@ pub fn new_loop_swa_pool(max_passes int, head_dim int, swa_window int) !LoopSwaP
 	if head_dim <= 0 {
 		return error('new_loop_swa_pool requires head_dim > 0, got ${head_dim}')
 	}
+	cap_toks := loop_swa_global_cap_tokens(head_dim, loop_swa_max_global_bytes)!
 	win := if swa_window > 0 { swa_window } else { loop_default_swa_window }
 	mut rings := []LoopSwaPassRing{cap: if max_passes > 1 { max_passes - 1 } else { 0 }}
 	for p := 1; p < max_passes; p++ {
@@ -220,14 +248,17 @@ pub fn new_loop_swa_pool(max_passes int, head_dim int, swa_window int) !LoopSwaP
 		max_passes:       max_passes
 		window_size:      win
 		head_dim:         head_dim
+		pass1_cap_tokens: cap_toks
+		pass1_max_bytes:  loop_swa_max_global_bytes
 		extra_pass_rings: rings
 	}
 }
 
 const loop_swa_max_global_tokens = 131072
 
-// append_kv writes a (key, value) vector into Pass-1's global KV history (pass_idx == 0)
-// or into Pass-p's bounded sliding-window ring buffer (pass_idx >= 1).
+// append_kv writes a (key, value) vector into Pass-1's fixed-capacity in-place
+// global KV ring (pass_idx == 0; zero per-token heap allocation once full and
+// zero interior-slice views) or into Pass-p's bounded SWA ring (pass_idx >= 1).
 pub fn (mut p LoopSwaPool) append_kv(pass_idx int, token_pos int, key []f32, value []f32) ! {
 	if pass_idx < 0 || pass_idx >= p.max_passes {
 		return error('pass_idx ${pass_idx} out of range [0, ${p.max_passes})')
@@ -236,14 +267,37 @@ pub fn (mut p LoopSwaPool) append_kv(pass_idx int, token_pos int, key []f32, val
 		return error('key/value dim mismatch: got (${key.len}, ${value.len}), expected ${p.head_dim}')
 	}
 	if pass_idx == 0 {
-		if p.pass1_global_keys.len >= loop_swa_max_global_tokens {
-			p.pass1_global_keys.delete(0)
-			p.pass1_global_values.delete(0)
-			p.pass1_global_positions.delete(0)
+		dim := p.head_dim
+		cap_toks := if p.pass1_cap_tokens > 0 {
+			p.pass1_cap_tokens
+		} else {
+			loop_swa_global_cap_tokens(dim, p.pass1_max_bytes)!
 		}
-		p.pass1_global_keys << key.clone()
-		p.pass1_global_values << value.clone()
-		p.pass1_global_positions << token_pos
+		if cap_toks <= 0 {
+			return error('append_kv: pass1_cap_tokens must be > 0, got ${cap_toks}')
+		}
+		p.pass1_cap_tokens = cap_toks
+		if p.pass1_count < cap_toks {
+			p.pass1_global_keys << key.clone()
+			p.pass1_global_values << value.clone()
+			p.pass1_global_positions << token_pos
+			p.pass1_count++
+			return
+		}
+		// Full ring: overwrite oldest slot in place with zero per-token heap allocation.
+		slot := if p.pass1_head >= 0 { p.pass1_head % cap_toks } else { 0 }
+		if p.pass1_global_keys[slot].len == dim {
+			copy(mut p.pass1_global_keys[slot], key)
+		} else {
+			p.pass1_global_keys[slot] = key.clone()
+		}
+		if p.pass1_global_values[slot].len == dim {
+			copy(mut p.pass1_global_values[slot], value)
+		} else {
+			p.pass1_global_values[slot] = value.clone()
+		}
+		p.pass1_global_positions[slot] = token_pos
+		p.pass1_head = (slot + 1) % cap_toks
 		return
 	}
 	ridx := pass_idx - 1
@@ -284,9 +338,25 @@ pub fn (p &LoopSwaPool) kv_entry_count(pass_idx int) !int {
 		return error('pass_idx ${pass_idx} out of range [0, ${p.max_passes})')
 	}
 	if pass_idx == 0 {
-		return p.pass1_global_keys.len
+		return p.pass1_count
 	}
 	return p.extra_pass_rings[pass_idx - 1].valid_count
+}
+
+// reset releases Pass-1 global KV arrays and resets all Pass-2+ SWA rings so pooled
+// backing buffers and inner slice references are reclaimed between generations or on teardown.
+pub fn (mut p LoopSwaPool) reset() {
+	p.pass1_head = 0
+	p.pass1_count = 0
+	p.pass1_global_keys = [][]f32{}
+	p.pass1_global_values = [][]f32{}
+	p.pass1_global_positions = []int{}
+	for i := 0; i < p.extra_pass_rings.len; i++ {
+		p.extra_pass_rings[i].write_cursor = 0
+		p.extra_pass_rings[i].valid_count = 0
+		p.extra_pass_rings[i].total_writes = 0
+		p.extra_pass_rings[i].entries = []LoopSwaRingEntry{len: p.extra_pass_rings[i].window_size}
+	}
 }
 
 // logaddexp_f64 computes log(exp(a) + exp(b)) without overflow/underflow.

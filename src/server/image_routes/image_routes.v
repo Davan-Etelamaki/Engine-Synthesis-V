@@ -6,6 +6,7 @@ import diffusion.core
 import diffusion.engine
 import diffusion.imaging
 import diffusion.ops
+import diffusion.preproc
 import encoding.base64
 import json2
 import math
@@ -19,6 +20,8 @@ import time
 pub struct ImageServerState {
 pub mut:
 	mu               sync.Mutex
+	preproc_mu       sync.Mutex
+	preproc_cache    &preproc.NeuralPreprocCache = unsafe { nil }
 	upload_mu        sync.Mutex
 	health_mu        sync.Mutex
 	health_snap      ImageHealthSnapshot
@@ -82,19 +85,24 @@ pub fn configure_image_engine_with_opts(mut st ImageServerState, mut eng engine.
 	eng.set_preview_callback(fn [mut cb_irh] (b64 string) {
 		set_image_preview_b64(mut cb_irh, b64)
 	})
+	st.preproc_mu.@lock()
 	st.mu.@lock()
+	clear_preproc_cache_locked(mut st)
 	st.engine = eng
 	st.enabled = true
 	sync_image_pipeline_registry_locked(mut st)
 	update_image_health_snapshot_locked(st)
 	update_image_catalog_snapshot_locked(st)
 	st.mu.unlock()
+	st.preproc_mu.unlock()
 	_ = reap_stale_upload_tmps_on(mut st)
 }
 
 pub fn clear_image_engine(mut irh ImageRoutesHandler) {
 	mut st := irh.image_state
+	st.preproc_mu.@lock()
 	st.mu.@lock()
+	clear_preproc_cache_locked(mut st)
 	st.engine = unsafe { nil }
 	st.pipelines = media.new_pipeline_registry()
 	st.enabled = false
@@ -105,6 +113,7 @@ pub fn clear_image_engine(mut irh ImageRoutesHandler) {
 	update_image_health_snapshot_locked(st)
 	update_image_catalog_snapshot_locked(st)
 	st.mu.unlock()
+	st.preproc_mu.unlock()
 	reset_image_runtime_options(mut irh)
 }
 
@@ -1269,23 +1278,16 @@ fn (mut irh ImageRoutesHandler) handle_image_preprocess(req http.Request) http.R
 		mlsd_angle_tol:    mlsd_angle_tol
 	}
 	entry_epoch := get_image_interrupt_epoch(mut irh)
-	mut st := irh.image_state
-	st.mu.@lock()
-	if get_image_interrupt_epoch(mut irh) != entry_epoch {
-		st.mu.unlock()
-		return infra.image_err_resp(.conflict, 'image generation cancelled', 'image_generation_cancelled')
+	enc, err_kind, err_msg := irh.run_image_preprocess_outside_mu(img_b64, kind, params, entry_epoch)
+	if err_kind == 'cancelled' {
+		return infra.image_err_resp(.conflict, err_msg, 'image_generation_cancelled')
 	}
-	if !st.enabled || st.engine == unsafe { nil } {
-		st.mu.unlock()
-		return infra.image_err_resp(.service_unavailable, 'Image engine not configured', 'image_engine_unavailable')
+	if err_kind == 'unavailable' {
+		return infra.image_err_resp(.service_unavailable, err_msg, 'image_engine_unavailable')
 	}
-	enc := st.engine.preprocess_image(img_b64, kind, params) or {
-		update_image_health_snapshot_locked(st)
-		st.mu.unlock()
-		return infra.image_err_resp(.bad_request, err.msg(), 'preprocess_failed')
+	if err_kind.len > 0 {
+		return infra.image_err_resp(.bad_request, err_msg, err_kind)
 	}
-	update_image_health_snapshot_locked(st)
-	st.mu.unlock()
 	return infra.image_json_resp(.ok, '{"image_b64":${wire.jstr(base64.encode(enc.data))},"mime_type":${wire.jstr(enc.mime_type)},"width":${enc.width},"height":${enc.height},"stateless":true}')
 }
 
@@ -1294,6 +1296,16 @@ fn (mut irh ImageRoutesHandler) handle_image_control(req http.Request, path stri
 		return infra.image_err_resp(.method_not_allowed, 'POST required on ${path}', 'method_not_allowed')
 	}
 	mut st := irh.image_state
+	// Global lock order: st.preproc_mu -> st.mu (prevents deadlock with preprocess routes).
+	clear_preproc := path == '/v1/image/models/unload'
+	if clear_preproc {
+		st.preproc_mu.@lock()
+	}
+	defer {
+		if clear_preproc {
+			st.preproc_mu.unlock()
+		}
+	}
 	st.mu.@lock()
 	defer {
 		st.mu.unlock()
@@ -1325,10 +1337,14 @@ fn (mut irh ImageRoutesHandler) handle_image_control(req http.Request, path stri
 				model_name = if v := m['model'] { v.str() } else { '' }
 			}
 			st.engine.unload_model(model_name) or {
+				if err.msg().contains('no model is currently loaded') {
+					clear_preproc_cache_locked(mut st)
+				}
 				update_image_health_snapshot_locked(st)
 				update_image_catalog_snapshot_locked(st)
 				return infra.image_err_resp(.bad_request, err.msg(), 'model_unload_failed')
 			}
+			clear_preproc_cache_locked(mut st)
 			update_image_health_snapshot_locked(st)
 			update_image_catalog_snapshot_locked(st)
 			return infra.image_json_resp(.ok, '{"ok":true,"unloaded":${wire.jstr(model_name)}}')

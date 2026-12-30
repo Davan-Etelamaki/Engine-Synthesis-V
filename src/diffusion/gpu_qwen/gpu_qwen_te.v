@@ -45,41 +45,49 @@ fn qte_tensor_elem_count(buf &gpu_weights.GpuTensorBuf) !i64 {
 
 struct QteBufSlot {
 mut:
-	ptr voidptr
-	cap u64
+	ptr    voidptr
+	cap    u64
+	stream cuda.Stream
 }
 
 fn (mut s QteBufSlot) ensure_on_stream(bytes u64, stream cuda.Stream) !voidptr {
 	if bytes == 0 {
 		return unsafe { nil }
 	}
+	prev := s.stream
 	if s.ptr != unsafe { nil } && s.cap >= bytes {
+		if prev != unsafe { nil } && stream != prev {
+			core.sync_stream_log(prev, 'QteBufSlot.ensure_on_stream')
+		}
+		s.stream = stream
 		return s.ptr
 	}
 	if s.ptr != unsafe { nil } {
-		if stream != unsafe { nil } {
-			core.sync_stream_log(stream, 'QteBufSlot.ensure')
+		if prev != unsafe { nil } {
+			core.sync_stream_log(prev, 'QteBufSlot.ensure_on_stream')
+		}
+		cuda.free_device(s.ptr)
+		s.ptr = unsafe { nil }
+		s.cap = 0
+		s.stream = unsafe { nil }
+	}
+	p := cuda.malloc_device(bytes)!
+	s.ptr = p
+	s.cap = bytes
+	s.stream = stream
+	return p
+}
+
+fn (mut s QteBufSlot) free() {
+	if s.ptr != unsafe { nil } {
+		if s.stream != unsafe { nil } {
+			core.sync_stream_log(s.stream, 'QteBufSlot.free')
 		}
 		cuda.free_device(s.ptr)
 		s.ptr = unsafe { nil }
 		s.cap = 0
 	}
-	p := cuda.malloc_device(bytes)!
-	s.ptr = p
-	s.cap = bytes
-	return p
-}
-
-fn (mut s QteBufSlot) ensure(bytes u64) !voidptr {
-	return s.ensure_on_stream(bytes, unsafe { nil })
-}
-
-fn (mut s QteBufSlot) free() {
-	if s.ptr != unsafe { nil } {
-		cuda.free_device(s.ptr)
-		s.ptr = unsafe { nil }
-		s.cap = 0
-	}
+	s.stream = unsafe { nil }
 }
 
 struct QteScratch {
@@ -125,7 +133,7 @@ fn qte_to_bf16_into(buf &gpu_weights.GpuTensorBuf, mut slot QteBufSlot, stream c
 	}
 	elems := qte_tensor_elem_count(buf)!
 	bf16_bytes := core.checked_mul_u64(u64(elems), u64(2))!
-	d_out := slot.ensure(bf16_bytes)!
+	d_out := slot.ensure_on_stream(bf16_bytes, stream)!
 	match dt {
 		'F16', 'FP16', 'FLOAT16' {
 			rc := cuda.diff_cast_bf16_f16(buf.dev_ptr, d_out, elems, 1, stream)
@@ -638,15 +646,15 @@ fn gpu_qwen_encode_tokens_impl(mut te_weights gpu_weights.GpuModelWeights, te_cf
 		core.sync_stream_log(stream, 'gpu_qwen_encode_tokens_impl.sc')
 		sc.free()
 	}
-	d_norm := sc.norm.ensure(hidden_bytes)!
-	d_q := sc.q.ensure(q_bytes)!
-	d_k := sc.k.ensure(kv_bytes)!
-	d_v := sc.v.ensure(kv_bytes)!
-	d_attn := sc.attn.ensure(q_bytes)!
-	d_proj := sc.proj.ensure(hidden_bytes)!
-	d_gate := sc.gate.ensure(inter_bytes)!
-	d_up := sc.up.ensure(inter_bytes)!
-	d_act := sc.act.ensure(inter_bytes)!
+	d_norm := sc.norm.ensure_on_stream(hidden_bytes, stream)!
+	d_q := sc.q.ensure_on_stream(q_bytes, stream)!
+	d_k := sc.k.ensure_on_stream(kv_bytes, stream)!
+	d_v := sc.v.ensure_on_stream(kv_bytes, stream)!
+	d_attn := sc.attn.ensure_on_stream(q_bytes, stream)!
+	d_proj := sc.proj.ensure_on_stream(hidden_bytes, stream)!
+	d_gate := sc.gate.ensure_on_stream(inter_bytes, stream)!
+	d_up := sc.up.ensure_on_stream(inter_bytes, stream)!
+	d_act := sc.act.ensure_on_stream(inter_bytes, stream)!
 
 	for l := 0; l < te_cfg.num_hidden_layers; l++ {
 		lbase := '${prefix}.layers.${l}'

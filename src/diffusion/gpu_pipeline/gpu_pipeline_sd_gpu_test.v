@@ -13,9 +13,38 @@ import diffusion.cpu_arch_te
 import diffusion.gpu_sd_flux
 import diffusion.gpu_weights
 
-fn gsd_vram_free() u64 {
-	free_b, _ := cuda.mem_info_bytes() or { panic('mem_info_bytes failed: ${err}') }
-	return free_b
+// Process-local tracked device allocation counters (immune to shared-GPU
+// concurrent VRAM allocations from other processes that jitter cudaMemGetInfo).
+fn C.cuda_host_live_device_bytes() u64
+fn C.cuda_host_live_device_count() u64
+
+struct GsdVramBaseline {
+	device_bytes u64
+	device_count u64
+	workspace    u64
+	lt_handles   u32
+}
+
+fn gsd_vram_baseline() GsdVramBaseline {
+	return GsdVramBaseline{
+		device_bytes: C.cuda_host_live_device_bytes()
+		device_count: C.cuda_host_live_device_count()
+		workspace:    cuda.es_diff_live_workspace_bytes(unsafe { nil })
+		lt_handles:   cuda.es_diff_live_lt_handle_count(unsafe { nil })
+	}
+}
+
+fn gsd_assert_zero_vram_leak(label string, base GsdVramBaseline, peak_bytes u64, peak_count u64, stream cuda.Stream) {
+	assert peak_bytes > base.device_bytes && peak_count > base.device_count, '${label}: positive control failed (base=${base.device_bytes}/${base.device_count} peak=${peak_bytes}/${peak_count})'
+	cur_bytes := C.cuda_host_live_device_bytes()
+	cur_count := C.cuda_host_live_device_count()
+	ws_stream := cuda.es_diff_live_workspace_bytes(stream)
+	lt_stream := cuda.es_diff_live_lt_handle_count(stream)
+	cur_ws := cuda.es_diff_live_workspace_bytes(unsafe { nil })
+	cur_lt := cuda.es_diff_live_lt_handle_count(unsafe { nil })
+	assert cur_bytes == base.device_bytes && cur_count == base.device_count, '${label}: tracked device alloc leak: bytes ${base.device_bytes}->${cur_bytes}, count ${base.device_count}->${cur_count}'
+	assert ws_stream == 0 && lt_stream == 0, '${label}: residual stream workspace=${ws_stream} handles=${lt_stream}'
+	assert cur_ws == base.workspace && cur_lt == base.lt_handles, '${label}: diffusion workspace/handle leak: ws ${base.workspace}->${cur_ws}, lt ${base.lt_handles}->${cur_lt}'
 }
 
 fn gsd_warmup_cuda() {
@@ -1325,7 +1354,7 @@ fn test_gpu_t5_large_activation_prescale_and_exl3_parity() {
 	t_ref := t_enc.forward_ids(tok_ids_u32, unsafe { &core.PromptEmbeddingPatch(nil) }) or {
 		panic(err)
 	}
-	mut free_steady := u64(0)
+	vram_base := gsd_vram_baseline()
 	for iter in 0 .. 3 {
 		t5_stream := cuda.stream_create_non_blocking()
 		mut tgw := gpu_weights.GpuModelWeights{
@@ -1383,11 +1412,11 @@ fn test_gpu_t5_large_activation_prescale_and_exl3_parity() {
 		if iter == 0 {
 			gsd_assert_parity(t_got, t_ref.hidden_states, 0.03, 0.2, 't5_xxl_large_act_padded')
 		}
+		peak_bytes := C.cuda_host_live_device_bytes()
+		peak_count := C.cuda_host_live_device_count()
 		gpu_weights.free_gpu_weights(mut tgw)
 		release_diffusion_stream(t5_stream)
-		if iter == 0 {
-			free_steady = gsd_vram_free()
-		}
+		gsd_assert_zero_vram_leak('t5_xxl iter=${iter}', vram_base, peak_bytes, peak_count,
+			t5_stream)
 	}
-	assert gsd_vram_free() + 1024 * 1024 >= free_steady, 't5_xxl steady-state VRAM leak across 2 cycles: free_after=${gsd_vram_free()} < free_steady=${free_steady} - 1MiB'
 }

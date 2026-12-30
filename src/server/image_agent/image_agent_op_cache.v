@@ -378,10 +378,12 @@ pub fn repair_agent_ops_on_scratch(raw_ops []json2.Any, w int, h int) AgentOpRep
 @[heap]
 pub struct AgentSteeringHub {
 mut:
-	mu         sync.Mutex
-	queues     map[string][]string
-	rings      map[string]&AgentSseEventRing
-	conn_rings map[int]&AgentSseEventRing
+	mu             sync.Mutex
+	queues         map[string][]string
+	rings          map[string]&AgentSseEventRing
+	ring_last_used map[string]u64
+	ring_seq       u64
+	conn_rings     map[int]&AgentSseEventRing
 }
 
 fn register_conn_sse_ring(mut irh ImageAgentRouteState, fd int, ring &AgentSseEventRing) {
@@ -466,6 +468,7 @@ pub fn agent_steering_close_session(mut hub AgentSteeringHub, session_id string)
 	hub.mu.@lock()
 	hub.queues.delete(sid)
 	hub.rings.delete(sid)
+	hub.ring_last_used.delete(sid)
 	hub.mu.unlock()
 }
 
@@ -508,7 +511,10 @@ pub fn agent_sse_ring_for_session(mut irh ImageAgentRouteState, session_id strin
 	sid := session_id.trim_space()
 	mut hub := irh.agent_steering
 	hub.mu.@lock()
+	hub.ring_seq++
+	seq := hub.ring_seq
 	if ring := hub.rings[sid] {
+		hub.ring_last_used[sid] = seq
 		hub.mu.unlock()
 		return ring
 	}
@@ -516,14 +522,35 @@ pub fn agent_sse_ring_for_session(mut irh ImageAgentRouteState, session_id strin
 		cap: agent_sse_ring_capacity
 	}
 	hub.rings[sid] = ring
-	// Cap total tracked session rings to 64 to keep memory bounded.
+	hub.ring_last_used[sid] = seq
+	// Cap total tracked session rings to 64 via inactive-LRU eviction (skip active conn_rings).
 	if hub.rings.len > 64 {
-		for k, _ in hub.rings {
-			if k != sid {
-				hub.rings.delete(k)
-				hub.queues.delete(k)
-				break
+		mut oldest_k := ''
+		mut oldest_seq := max_u64
+		for k, cand_ring in hub.rings {
+			if k == sid {
+				continue
 			}
+			mut active := false
+			for _, ar in hub.conn_rings {
+				if voidptr(cand_ring) == voidptr(ar) {
+					active = true
+					break
+				}
+			}
+			if active {
+				continue
+			}
+			lu := hub.ring_last_used[k] or { u64(0) }
+			if oldest_k.len == 0 || lu < oldest_seq {
+				oldest_k = k
+				oldest_seq = lu
+			}
+		}
+		if oldest_k.len > 0 {
+			hub.rings.delete(oldest_k)
+			hub.ring_last_used.delete(oldest_k)
+			hub.queues.delete(oldest_k)
 		}
 	}
 	hub.mu.unlock()

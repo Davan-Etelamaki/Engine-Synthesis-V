@@ -27,11 +27,17 @@ pub fn capture_gdn_milestone_for_slot(mut sched_ref scheduler.Scheduler, gdn_slo
 		ckpt_id := sched_ref.next_ckpt_id
 		sched_ref.next_ckpt_id++
 		mut slab := sched_ref.gdn_milestones.alloc_slot(ckpt_id, num_toks, []i64{}, 0) or {
+			for cid in sched_ref.gdn_milestones.drain_evicted_ckpts() {
+				if cid >= 0 && !sched_ref.gdn_milestones.contains(cid) {
+					sched_ref.radix_tree.clear_gdn_checkpoint(cid)
+				}
+			}
 			return error('failed to allocate GDN milestone slab for slot ${gdn_slot}')
 		}
-		if sched_ref.gdn_milestones.last_evicted_ckpt >= 0
-			&& !sched_ref.gdn_milestones.contains(sched_ref.gdn_milestones.last_evicted_ckpt) {
-			sched_ref.radix_tree.clear_gdn_checkpoint(sched_ref.gdn_milestones.last_evicted_ckpt)
+		for cid in sched_ref.gdn_milestones.drain_evicted_ckpts() {
+			if cid >= 0 && !sched_ref.gdn_milestones.contains(cid) {
+				sched_ref.radix_tree.clear_gdn_checkpoint(cid)
+			}
 		}
 		hist, plen := snap_fn(gdn_slot, slab.gdn_ptr, slab.ple_ptr) or {
 			sched_ref.gdn_milestones.evict_slot(ckpt_id)
@@ -472,8 +478,9 @@ pub fn admin_radix_clear(mut pt_ref scheduler.PageTable, mut sched_ref scheduler
 		return 0, 0, 0
 	}
 	ram_cnt := pt_ref.clear_ram_and_host_kv()
-	pt_ref.response_cache.entries.clear()
-	pt_ref.response_cache.order.clear()
+	pt_ref.response_cache.entries = map[u64]contracts.ResponseCacheEntry{}
+	pt_ref.response_cache.order = []u64{}
+	pt_ref.response_cache.total_bytes = 0
 	pt_ref.response_cache.tick = 0
 	pt_ref.response_cache.hits = 0
 	pt_ref.response_cache.misses = 0

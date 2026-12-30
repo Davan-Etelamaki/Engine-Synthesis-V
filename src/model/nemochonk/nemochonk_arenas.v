@@ -68,19 +68,32 @@ fn (mut m NemoChonkEngine) ensure_nc_scratch(rows int) ! {
 	mut scratch_committed := false
 	defer {
 		if pending_slot_dev.len > 0 {
+			mut sync_ok := true
 			m.invalidate_nc_graphs_before_free('ensure_nc_scratch_slot_rollback') or {
-				if m.graph_runner != unsafe { nil } {
-					m.graph_runner.invalidate_captured()
-				}
+				sync_ok = false
+				eprintln('[nemochonk] WARN: skip slot rollback free after graph sync error: ${err}')
 			}
-			for p in pending_slot_dev {
-				if p != unsafe { nil } {
-					cuda.free_device(p)
+			m.sync_nc_streams_before_free('ensure_nc_scratch_slot_rollback') or {
+				sync_ok = false
+				eprintln('[nemochonk] WARN: skip slot rollback free after stream sync error: ${err}')
+			}
+			if sync_ok {
+				for p in pending_slot_dev {
+					if p != unsafe { nil } {
+						cuda.free_device(p)
+					}
 				}
 			}
 		}
 		if scratch_alloc_started && !scratch_committed {
-			m.free_nc_rows_scratch()
+			mut sync_ok := true
+			m.sync_nc_streams_before_free('ensure_nc_scratch_rollback') or {
+				sync_ok = false
+				eprintln('[nemochonk] WARN: skip scratch rollback free after stream sync error: ${err}')
+			}
+			if sync_ok {
+				m.free_nc_rows_scratch()
+			}
 		}
 	}
 	if m.nc.gdp.gdp_ssm_state.len < max_slots {
@@ -262,18 +275,10 @@ fn (mut m NemoChonkEngine) ensure_nc_scratch(rows int) ! {
 	}
 	if m.nc.scratch.scratch_rows_cap > 0 || m.nc.scratch.wide_res_state != unsafe { nil }
 		|| m.nc.graphs.decode_graph_captured.len > 0 || m.nc.graphs.verify_graph_captured.len > 0
-		|| m.nc.graphs.mtp_graph_captured.len > 0 {
-		nc_check(cuda.stream_synchronize(m.streams.compute), 'stream_synchronize(ensure_nc_scratch)')!
+		|| m.nc.graphs.mtp_graph_captured.len > 0 || m.graph_runner != unsafe { nil } {
+		m.invalidate_nc_graphs_before_free('ensure_nc_scratch_grow')!
+		m.sync_nc_streams_before_free('ensure_nc_scratch_grow')!
 	}
-	if m.nc.graphs.decode_graph_captured.len > 0 {
-		m.nc.graphs.decode_graph.invalidate_captured()
-		m.nc.graphs.decode_graph_captured.clear()
-	}
-	if m.nc.graphs.verify_graph_captured.len > 0 {
-		m.nc.graphs.verify_graph.invalidate_captured()
-		m.nc.graphs.verify_graph_captured.clear()
-	}
-	m.invalidate_nc_mtp_graph()
 	m.free_nc_rows_scratch()
 	scratch_alloc_started = true
 
@@ -377,6 +382,50 @@ fn nc_free_dev(p &voidptr) {
 	}
 }
 
+fn (m &NemoChonkEngine) sync_nc_streams_before_free(reason string) ! {
+	if !cuda.is_cuda_enabled() {
+		return
+	}
+	mut sync_err := ''
+	if m.streams.compute != unsafe { nil } {
+		rc := cuda.stream_synchronize(m.streams.compute)
+		if rc != 0 && sync_err.len == 0 {
+			sync_err = 'stream_synchronize(${reason}:compute) rc=${rc}'
+		}
+	}
+	if m.streams.aux != unsafe { nil } {
+		rc := cuda.stream_synchronize(m.streams.aux)
+		if rc != 0 && sync_err.len == 0 {
+			sync_err = 'stream_synchronize(${reason}:aux) rc=${rc}'
+		}
+	}
+	if m.streams.dma != unsafe { nil } {
+		rc := cuda.stream_synchronize(m.streams.dma)
+		if rc != 0 && sync_err.len == 0 {
+			sync_err = 'stream_synchronize(${reason}:dma) rc=${rc}'
+		}
+	}
+	if sync_err.len > 0 {
+		eprintln('[nemochonk] WARN: ${sync_err}')
+		return error(sync_err)
+	}
+}
+
+fn (mut m NemoChonkEngine) nc_free_gdp_slot_allocs(reason string, ssm_slab voidptr, cq []voidptr, ck []voidptr, cv []voidptr, extra []voidptr) ! {
+	m.invalidate_nc_graphs_before_free(reason)!
+	m.sync_nc_streams_before_free(reason)!
+	if ssm_slab != unsafe { nil } {
+		cuda.free_device(ssm_slab)
+	}
+	for list in [extra, cq, ck, cv] {
+		for p in list {
+			if p != unsafe { nil } {
+				cuda.free_device(p)
+			}
+		}
+	}
+}
+
 fn nc_ptr_in_list(p voidptr, list []voidptr) bool {
 	if p == unsafe { nil } {
 		return false
@@ -390,11 +439,11 @@ fn nc_ptr_in_list(p voidptr, list []voidptr) bool {
 }
 
 pub fn (mut m NemoChonkEngine) free_nemochonk_resources() {
-	if cuda.is_cuda_enabled() && m.streams.compute != unsafe { nil } {
-		rc := cuda.stream_synchronize(m.streams.compute)
-		if rc != 0 {
-			eprintln('[nemochonk] free_nemochonk_resources: stream_synchronize rc=${rc}')
-		}
+	m.sync_nc_streams_before_free('free_nemochonk_resources') or {
+		eprintln('[nemochonk] free_nemochonk_resources: ${err}')
+	}
+	if m.graph_runner != unsafe { nil } {
+		m.graph_runner.invalidate_captured()
 	}
 	m.nc.graphs.decode_graph.destroy()
 	m.nc.graphs.decode_graph_captured.clear()
@@ -691,59 +740,15 @@ pub fn (mut m NemoChonkEngine) free_nemochonk_resources() {
 			}
 		}
 		nc_free_dev(&m.nc.slots.verify_hidden_staging_f16)
-		nc_free_dev(&m.nc.scratch.wide_res_state)
-		nc_free_dev(&m.nc.scratch.norm_buf)
-		nc_free_dev(&m.nc.scratch.shortcut_norm_buf)
-		nc_free_dev(&m.nc.scratch.sub_out_buf)
-		nc_free_dev(&m.nc.scratch.q_buf)
-		nc_free_dev(&m.nc.scratch.k_buf)
-		nc_free_dev(&m.nc.scratch.v_buf)
-		nc_free_dev(&m.nc.scratch.attn_out_buf)
-		nc_free_dev(&m.nc.scratch.gdp_gate_buf)
-		nc_free_dev(&m.nc.scratch.gdp_decay_buf)
-		nc_free_dev(&m.nc.scratch.gdp_beta_buf)
-		nc_free_dev(&m.nc.scratch.idx_q_buf)
-		nc_free_dev(&m.nc.scratch.idx_k_buf)
-		nc_free_dev(&m.nc.scratch.idx_w_buf)
-		if m.nc.scratch.idx_topk_buf != unsafe { nil } {
-			cuda.free_device(voidptr(m.nc.scratch.idx_topk_buf))
-			m.nc.scratch.idx_topk_buf = unsafe { nil }
-		}
-		nc_free_dev(&m.nc.scratch.ffn_h_buf)
-		nc_free_dev(&m.nc.scratch.ffn_act_buf)
-		if m.nc.scratch.moe_ids_buf != unsafe { nil } {
-			cuda.free_device(voidptr(m.nc.scratch.moe_ids_buf))
-			m.nc.scratch.moe_ids_buf = unsafe { nil }
-		}
-		if m.nc.scratch.moe_weights_buf != unsafe { nil } {
-			cuda.free_device(voidptr(m.nc.scratch.moe_weights_buf))
-			m.nc.scratch.moe_weights_buf = unsafe { nil }
-		}
-		nc_free_dev(&m.nc.scratch.moe_latent_buf)
-		nc_free_dev(&m.nc.scratch.moe_sum_buf)
-		nc_free_dev(&m.nc.scratch.moe_norm_buf)
-		nc_free_dev(&m.nc.scratch.moe_exp_h_buf)
-		nc_free_dev(&m.nc.scratch.moe_exp_act_buf)
-		nc_free_dev(&m.nc.scratch.moe_exp_out_buf)
-		nc_free_dev(&m.nc.scratch.moe_batched_h_buf)
+		m.free_nc_rows_scratch()
 		if m.nc.scratch.moe_scalar_w_buf != unsafe { nil } {
 			cuda.free_device(voidptr(m.nc.scratch.moe_scalar_w_buf))
 			m.nc.scratch.moe_scalar_w_buf = unsafe { nil }
 		}
-		nc_free_dev(&m.nc.scratch.exl3_work_x)
-		nc_free_dev(&m.nc.scratch.exl3_work_x_aux)
 		nc_free_dev(&m.nc.scratch.logits_f16_buf)
 		if m.nc.scratch.logits_f32_buf != unsafe { nil } {
 			cuda.free_device(voidptr(m.nc.scratch.logits_f32_buf))
 			m.nc.scratch.logits_f32_buf = unsafe { nil }
-		}
-		if m.nc.io.d_token_ids != unsafe { nil } {
-			cuda.free_device(voidptr(m.nc.io.d_token_ids))
-			m.nc.io.d_token_ids = unsafe { nil }
-		}
-		if m.nc.io.d_logprobs != unsafe { nil } {
-			cuda.free_device(voidptr(m.nc.io.d_logprobs))
-			m.nc.io.d_logprobs = unsafe { nil }
 		}
 		if m.nc.io.d_pos != unsafe { nil } {
 			cuda.free_device(voidptr(m.nc.io.d_pos))
@@ -774,7 +779,39 @@ pub fn (mut m NemoChonkEngine) free_nemochonk_resources() {
 		nc_free_dev(&m.nc.scratch.mtp_cat_buf)
 		nc_free_dev(&m.nc.scratch.mtp_proj_buf)
 		nc_free_dev(&m.nc.scratch.last_hidden_f16)
+		for row in m.nc.feat.unwrite_u_log {
+			for p in row { if p != unsafe { nil } { cuda.free_device(voidptr(p)) } }
+		}
+		for row in m.nc.feat.unwrite_k_log {
+			for p in row { if p != unsafe { nil } { cuda.free_device(voidptr(p)) } }
+		}
+		for row in m.nc.feat.unwrite_gamma_log {
+			for p in row { if p != unsafe { nil } { cuda.free_device(voidptr(p)) } }
+		}
+		for row in m.nc.feat.unwrite_fallback_flags {
+			for p in row { if p != unsafe { nil } { cuda.free_device(voidptr(p)) } }
+		}
 	}
+	m.nc.feat.unwrite_u_log = [][]&f32{}
+	m.nc.feat.unwrite_k_log = [][]&f32{}
+	m.nc.feat.unwrite_gamma_log = [][]&f32{}
+	m.nc.feat.unwrite_fallback_flags = [][]&i32{}
+	m.nc.feat.unwrite_slot_m = []int{}
+	m.nc.feat.unwrite_slot_ready = []bool{}
+	m.nc.feat.mtp_subvocab.shadow_w_i8 = []i8{}
+	m.nc.feat.mtp_subvocab.shadow_scales = []f32{}
+	m.nc.feat.mtp_subvocab.active_ids = []i32{}
+	m.nc.feat.mtp_subvocab.token_to_slot = map[i32]int{}
+	m.nc.feat.mtp_subvocab.shadow_ready = false
+	m.nc.feat.mtp_subvocab.bank_ready = false
+	m.nc.feat.mtp_subvocab.fifo_cursor = 0
+	m.nc.feat.mtp_coprune_window = []i32{}
+	m.nc.dsa.dsa_cache_mu.@lock()
+	m.nc.dsa.dsa_page_cache = map[int][]u8{}
+	m.nc.dsa.dsa_cache_lru = map[int]u64{}
+	m.nc.dsa.dsa_cache_bytes = 0
+	m.nc.dsa.dsa_cache_seq = 0
+	m.nc.dsa.dsa_cache_mu.unlock()
 
 	m.nc.weights.owned_dev_ptrs.clear()
 	m.nc.gdp.gdp_conv_q.clear()
@@ -865,8 +902,16 @@ pub fn (mut m NemoChonkEngine) resize_nemochonk_slots(new_max_batch int) ! {
 		_ = m.shrink_nemochonk_slots(new_max_batch)!
 		return
 	}
-	if cuda.is_cuda_enabled() && m.streams.compute != unsafe { nil } {
-		nc_check(cuda.stream_synchronize(m.streams.compute), 'stream_synchronize(resize_nemochonk_slots)')!
+	if cuda.is_cuda_enabled() {
+		if m.streams.compute != unsafe { nil } {
+			nc_check(cuda.stream_synchronize(m.streams.compute), 'stream_synchronize(resize_nemochonk_slots:compute)')!
+		}
+		if m.streams.aux != unsafe { nil } {
+			nc_check(cuda.stream_synchronize(m.streams.aux), 'stream_synchronize(resize_nemochonk_slots:aux)')!
+		}
+		if m.streams.dma != unsafe { nil } {
+			nc_check(cuda.stream_synchronize(m.streams.dma), 'stream_synchronize(resize_nemochonk_slots:dma)')!
+		}
 	}
 	if m.nc.graphs.decode_graph_captured.len > 0 {
 		m.nc.graphs.decode_graph.invalidate_captured()
@@ -995,38 +1040,41 @@ pub fn (mut m NemoChonkEngine) resize_nemochonk_slots(new_max_batch int) ! {
 			mut slot_ss := []&f32{cap: n_gdp}
 			ssm_slab := cuda.malloc_device(u64(n_gdp) * ssm_bytes)!
 			nc_check(cuda.memset_async(ssm_slab, 0, u64(n_gdp) * ssm_bytes, m.streams.compute),
-				'memset_async(resize_gdp_ssm_slab)')!
-			m.nc.weights.owned_dev_ptrs << ssm_slab
+				'memset_async(resize_gdp_ssm_slab)') or {
+				m.nc_free_gdp_slot_allocs('resize_gdp_ssm_slab_rollback', ssm_slab, slot_cq, slot_ck, slot_cv, []voidptr{})!
+				return err
+			}
 			for gidx := 0; gidx < n_gdp; gidx++ {
 				cq := cuda.malloc_device(conv_q_bytes) or {
-					for p in slot_cq { cuda.free_device(p) }
-					for p in slot_ck { cuda.free_device(p) }
-					for p in slot_cv { cuda.free_device(p) }
+					m.nc_free_gdp_slot_allocs('resize_gdp_conv_q_alloc_rollback', ssm_slab, slot_cq, slot_ck, slot_cv, []voidptr{})!
 					return err
 				}
 				ck := cuda.malloc_device(conv_k_bytes) or {
-					cuda.free_device(cq)
-					for p in slot_cq { cuda.free_device(p) }
-					for p in slot_ck { cuda.free_device(p) }
-					for p in slot_cv { cuda.free_device(p) }
+					m.nc_free_gdp_slot_allocs('resize_gdp_conv_k_alloc_rollback', ssm_slab, slot_cq, slot_ck, slot_cv, [cq])!
 					return err
 				}
 				cv := cuda.malloc_device(conv_v_bytes) or {
-					cuda.free_device(ck)
-					cuda.free_device(cq)
-					for p in slot_cq { cuda.free_device(p) }
-					for p in slot_ck { cuda.free_device(p) }
-					for p in slot_cv { cuda.free_device(p) }
+					m.nc_free_gdp_slot_allocs('resize_gdp_conv_v_alloc_rollback', ssm_slab, slot_cq, slot_ck, slot_cv, [ck, cq])!
 					return err
 				}
-				nc_check(cuda.memset_async(cq, 0, conv_q_bytes, m.streams.compute), 'memset_async(resize_gdp_conv_q)')!
-				nc_check(cuda.memset_async(ck, 0, conv_k_bytes, m.streams.compute), 'memset_async(resize_gdp_conv_k)')!
-				nc_check(cuda.memset_async(cv, 0, conv_v_bytes, m.streams.compute), 'memset_async(resize_gdp_conv_v)')!
+				nc_check(cuda.memset_async(cq, 0, conv_q_bytes, m.streams.compute), 'memset_async(resize_gdp_conv_q)') or {
+					m.nc_free_gdp_slot_allocs('resize_gdp_conv_q_memset_rollback', ssm_slab, slot_cq, slot_ck, slot_cv, [cv, ck, cq])!
+					return err
+				}
+				nc_check(cuda.memset_async(ck, 0, conv_k_bytes, m.streams.compute), 'memset_async(resize_gdp_conv_k)') or {
+					m.nc_free_gdp_slot_allocs('resize_gdp_conv_k_memset_rollback', ssm_slab, slot_cq, slot_ck, slot_cv, [cv, ck, cq])!
+					return err
+				}
+				nc_check(cuda.memset_async(cv, 0, conv_v_bytes, m.streams.compute), 'memset_async(resize_gdp_conv_v)') or {
+					m.nc_free_gdp_slot_allocs('resize_gdp_conv_v_memset_rollback', ssm_slab, slot_cq, slot_ck, slot_cv, [cv, ck, cq])!
+					return err
+				}
 				slot_cq << cq
 				slot_ck << ck
 				slot_cv << cv
 				slot_ss << unsafe { &f32(voidptr(u64(ssm_slab) + u64(gidx) * ssm_bytes)) }
 			}
+			m.nc.weights.owned_dev_ptrs << ssm_slab
 			m.nc.gdp.gdp_conv_q << slot_cq
 			m.nc.gdp.gdp_conv_k << slot_ck
 			m.nc.gdp.gdp_conv_v << slot_cv

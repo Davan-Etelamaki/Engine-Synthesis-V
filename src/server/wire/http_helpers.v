@@ -116,6 +116,10 @@ pub fn resolve_cors_origin_with_allowlist(req http.Request, allow_raw string) st
 }
 
 pub fn resolve_cors_origin(req http.Request) string {
+	// Skip env lookup entirely when no Origin header is present.
+	if header_get_opt(req.header, .origin).trim_space().len == 0 {
+		return ''
+	}
 	return resolve_cors_origin_with_allowlist(req, os.getenv('ESV_CORS_ORIGIN'))
 }
 

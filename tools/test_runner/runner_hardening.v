@@ -22,7 +22,7 @@ fn collect_runner_behavior_env_sig() string {
 			|| k.ends_with('_KEY') || k.ends_with('_SECRET') || k.ends_with('_TOKEN')
 			|| k.ends_with('_URL') || k.ends_with('_JOBS') || k.ends_with('_WAIT_SEC')
 			|| k in ['ESV_NO_PASS_CACHE', 'ESV_V_BIN', 'ESV_DISABLE_NVML', 'CUDA_VISIBLE_DEVICES',
-				'V_CACHE_DIR']) {
+				'V_CACHE_DIR', 'ESV_FV_WORK_TMP', 'ESV_FV_LANE_PID', 'ESV_FV_MAX_TOTAL']) {
 			continue
 		}
 		keys << k

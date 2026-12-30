@@ -504,7 +504,8 @@ fn test_failure_norm_redaction_rotation_and_dep_manifest() {
 fn test_behavior_env_sig_excludes_scheduling_keeps_cov_and_behavior() {
 	keys := ['ESV_COV_JOBS', 'ESV_MAX_TOTAL_JOBS', 'ESV_MAX_GPU_RUN_JOBS', 'ESV_SPILLS_JOBS',
 		'ESV_LOCK_WAIT_SEC', 'ESV_NO_PASS_CACHE', 'ESV_V_BIN', 'ESV_DISABLE_NVML',
-		'CUDA_VISIBLE_DEVICES', 'V_CACHE_DIR', 'ES_COV_GCOV_LINK_ARG', 'ESV_WP08_BEHAVIOR_X']
+		'CUDA_VISIBLE_DEVICES', 'V_CACHE_DIR', 'ESV_FV_WORK_TMP', 'ESV_FV_LANE_PID',
+		'ESV_FV_MAX_TOTAL', 'ES_COV_GCOV_LINK_ARG', 'ESV_WP08_BEHAVIOR_X']
 	mut saved := map[string]string{}
 	mut was_set := map[string]bool{}
 	for k in keys {
@@ -525,7 +526,8 @@ fn test_behavior_env_sig_excludes_scheduling_keeps_cov_and_behavior() {
 	base := collect_runner_behavior_env_sig()
 	for k in ['ESV_COV_JOBS', 'ESV_MAX_TOTAL_JOBS', 'ESV_MAX_GPU_RUN_JOBS', 'ESV_SPILLS_JOBS',
 		'ESV_LOCK_WAIT_SEC', 'ESV_NO_PASS_CACHE', 'ESV_V_BIN', 'ESV_DISABLE_NVML',
-		'CUDA_VISIBLE_DEVICES', 'V_CACHE_DIR'] {
+		'CUDA_VISIBLE_DEVICES', 'V_CACHE_DIR', 'ESV_FV_WORK_TMP', 'ESV_FV_LANE_PID',
+		'ESV_FV_MAX_TOTAL'] {
 		os.setenv(k, 'ephemeral_val_12345', true)
 		assert collect_runner_behavior_env_sig() == base, '${k} must not affect compile cache key'
 	}

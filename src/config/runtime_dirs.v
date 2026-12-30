@@ -96,11 +96,18 @@ pub fn ensure_private_dir(path string) !string {
 	if path.len == 0 {
 		return error('empty private dir path')
 	}
+	if os.is_link(path) {
+		return error('refusing symlink runtime directory: ${path}')
+	}
 	os.mkdir_all(path)!
 	if os.is_link(path) {
 		return error('refusing symlink runtime directory: ${path}')
 	}
 	os.chmod(path, 0o700)!
+	st := os.lstat(path)!
+	if st.get_filetype() != .directory || (st.mode & 0o077) != 0 {
+		return error('private dir verification failed: ${path}')
+	}
 	return path
 }
 

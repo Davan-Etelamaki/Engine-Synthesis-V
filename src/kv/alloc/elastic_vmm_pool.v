@@ -785,22 +785,60 @@ pub:
 	hygiene         DecodeHygieneInput
 }
 
+pub const deferred_done_copy_max_pending_entries = 64
+pub const deferred_done_copy_max_pending_bytes = u64(64) * 1024 * 1024
+
 pub struct DeferredDoneCopyQueue {
 pub mut:
-	pending          []PostDecodeSnapshot
-	enqueued_count   u64
-	committed_count  u64
-	rejected_hygiene u64
-	bytes_copied     u64
+	pending               []PostDecodeSnapshot
+	pending_bytes         u64
+	max_pending_entries   int = deferred_done_copy_max_pending_entries
+	max_pending_bytes     u64 = deferred_done_copy_max_pending_bytes
+	enqueued_count        u64
+	committed_count       u64
+	rejected_hygiene      u64
+	dropped_count         u64
+	dropped_cap_evictions u64
+	dropped_oversized     u64
+	last_drop_delta       int
+	bytes_copied          u64
 }
 
 pub fn new_deferred_done_copy_queue() DeferredDoneCopyQueue {
 	return DeferredDoneCopyQueue{
-		pending: []PostDecodeSnapshot{}
+		pending:             []PostDecodeSnapshot{}
+		max_pending_entries: deferred_done_copy_max_pending_entries
+		max_pending_bytes:   deferred_done_copy_max_pending_bytes
 	}
 }
 
+@[inline]
+fn deferred_done_snapshot_bytes(snap &PostDecodeSnapshot) u64 {
+	return u64(snap.chat_id.len) + u64(snap.full_tokens.len) * 4 + u64(snap.page_ids.len) * 4 +
+		u64(snap.gdn_state_bytes.len) + u64(snap.indexer_bytes.len)
+}
+
+fn (q &DeferredDoneCopyQueue) recompute_pending_bytes() u64 {
+	mut total := u64(0)
+	for item in q.pending {
+		total += deferred_done_snapshot_bytes(&item)
+	}
+	return total
+}
+
+pub fn (mut q DeferredDoneCopyQueue) drain_pending() []PostDecodeSnapshot {
+	items := q.pending
+	q.pending = []PostDecodeSnapshot{}
+	q.pending_bytes = 0
+	q.last_drop_delta = 0
+	return items
+}
+
+// enqueue_post_done_copy validates hygiene and caps before appending snap.
+// External callers (e.g. scheduler_step_helpers.v) should inspect the returned
+// DecodeHygieneVerdict and q.last_drop_delta for cap/oversized drops.
 pub fn (mut q DeferredDoneCopyQueue) enqueue_post_done_copy(snap PostDecodeSnapshot) DecodeHygieneVerdict {
+	q.last_drop_delta = 0
 	verdict := should_keep_decoded(snap.hygiene)
 	if !verdict.keep {
 		q.rejected_hygiene++
@@ -813,6 +851,47 @@ pub fn (mut q DeferredDoneCopyQueue) enqueue_post_done_copy(snap PostDecodeSnaps
 			reason: 'empty_chat_id'
 		}
 	}
+	max_entries := if q.max_pending_entries > 0 {
+		q.max_pending_entries
+	} else {
+		deferred_done_copy_max_pending_entries
+	}
+	max_bytes := if q.max_pending_bytes > 0 {
+		q.max_pending_bytes
+	} else {
+		deferred_done_copy_max_pending_bytes
+	}
+	snap_bytes := deferred_done_snapshot_bytes(&snap)
+	if snap_bytes > max_bytes {
+		q.dropped_count++
+		q.dropped_oversized++
+		q.last_drop_delta = 1
+		eprintln('[deferred_done_copy] WARN: dropped oversized snapshot bytes=${snap_bytes} max_bytes=${max_bytes} drop_delta=1')
+		return DecodeHygieneVerdict{
+			keep:   false
+			reason: 'exceeds_pending_bytes_cap'
+		}
+	}
+	// Always reconcile pending_bytes against live queue contents so direct drains never drift.
+	mut cur_bytes := q.recompute_pending_bytes()
+	mut drop_n := 0
+	for drop_n < q.pending.len && (q.pending.len - drop_n >= max_entries || cur_bytes > max_bytes - snap_bytes) {
+		db := deferred_done_snapshot_bytes(&q.pending[drop_n])
+		cur_bytes = if cur_bytes >= db { cur_bytes - db } else { 0 }
+		drop_n++
+	}
+	if drop_n > 0 {
+		q.dropped_count += u64(drop_n)
+		q.dropped_cap_evictions += u64(drop_n)
+		q.last_drop_delta = drop_n
+		eprintln('[deferred_done_copy] WARN: evicted oldest snapshots drop_delta=${drop_n} pending_bytes=${cur_bytes} max_entries=${max_entries} max_bytes=${max_bytes}')
+		if drop_n >= q.pending.len {
+			q.pending = []PostDecodeSnapshot{}
+			cur_bytes = 0
+		} else {
+			q.pending = q.pending[drop_n..].clone()
+		}
+	}
 	q.pending << PostDecodeSnapshot{
 		chat_id:         snap.chat_id
 		full_tokens:     snap.full_tokens.clone()
@@ -821,7 +900,14 @@ pub fn (mut q DeferredDoneCopyQueue) enqueue_post_done_copy(snap PostDecodeSnaps
 		indexer_bytes:   snap.indexer_bytes.clone()
 		hygiene:         snap.hygiene
 	}
+	q.pending_bytes = cur_bytes + snap_bytes
 	q.enqueued_count++
+	if drop_n > 0 {
+		return DecodeHygieneVerdict{
+			keep:   true
+			reason: 'hygiene_passed_evicted_${drop_n}'
+		}
+	}
 	return verdict
 }
 

@@ -162,28 +162,42 @@ pub fn (mut e DiffusionEngine) refresh_assets() !AssetRefreshReport {
 	}
 	// Prune deleted LoRA and ControlNet adapters from GPU/LRU caches.
 	mut live_loras := map[string]bool{}
+	mut live_lora_paths := map[string]bool{}
 	for a in e.residency.list_assets(.lora) {
 		live_loras[a.name] = true
 		live_loras[a.name.all_before_last('.safetensors')] = true
-	}
-	mut stale_loras := []string{}
-	for k in e.gpu_lora_cache.keys() {
-		if k !in live_loras {
-			stale_loras << k
+		live_lora_paths[a.path] = true
+		if rp := media.resolve_confined_safetensors_path(e.cfg.lora_dir, a.path) {
+			live_lora_paths[rp] = true
 		}
-	}
-	for k in e.lora_lru.keys() {
-		if k !in live_loras && k !in stale_loras {
-			stale_loras << k
-		}
-	}
-	for k in stale_loras {
-		e.evict_adapter('lora', k)
 	}
 	mut live_cns := map[string]bool{}
+	mut live_cn_paths := map[string]bool{}
 	for a in e.residency.list_assets(.controlnet) {
 		live_cns[a.name] = true
 		live_cns[a.name.all_before_last('.safetensors')] = true
+		live_cn_paths[a.path] = true
+		if rp := media.resolve_confined_safetensors_path(e.cfg.controlnet_dir, a.path) {
+			live_cn_paths[rp] = true
+		}
+	}
+	mut stale_loras := []string{}
+	for k in e.gpu_lora_cache.keys() {
+		if k in live_loras || is_live_ctrl_lora_cache_key(k, live_lora_paths, live_cn_paths,
+			e.cfg.lora_dir, e.cfg.controlnet_dir) {
+			continue
+		}
+		stale_loras << k
+	}
+	for k in e.lora_lru.keys() {
+		if k in live_loras || k in stale_loras || is_live_ctrl_lora_cache_key(k, live_lora_paths,
+			live_cn_paths, e.cfg.lora_dir, e.cfg.controlnet_dir) {
+			continue
+		}
+		stale_loras << k
+	}
+	for k in stale_loras {
+		e.evict_adapter('lora', k)
 	}
 	mut stale_cns := []string{}
 	for k in e.gpu_controlnet_cache.keys() {
@@ -215,6 +229,30 @@ pub fn (mut e DiffusionEngine) refresh_assets() !AssetRefreshReport {
 		embeddings_updated: emb_updated
 		errors:             errs
 	}
+}
+
+fn is_live_ctrl_lora_cache_key(key string, live_lora_paths map[string]bool, live_cn_paths map[string]bool, lora_dir string, controlnet_dir string) bool {
+	if !key.starts_with('ctrl_lora:') {
+		return false
+	}
+	cl_path := key['ctrl_lora:'.len..]
+	if cl_path.len == 0 {
+		return false
+	}
+	if cl_path in live_lora_paths || cl_path in live_cn_paths {
+		return true
+	}
+	if !os.is_file(cl_path) {
+		return false
+	}
+	if lora_dir.trim_space().len > 0 && media.path_is_inside_allowed_roots(lora_dir, cl_path) {
+		return true
+	}
+	if controlnet_dir.trim_space().len > 0
+		&& media.path_is_inside_allowed_roots(controlnet_dir, cl_path) {
+		return true
+	}
+	return false
 }
 
 // strip_asset_quant_and_ext normalizes an asset name or path to a lowercase

@@ -6,6 +6,7 @@
 module openai
 
 import config
+import contracts
 import encoding.base64
 import json2
 import server.infra
@@ -286,6 +287,492 @@ fn test_openai_public_helpers_and_routes() {
 	stream_completions_map(mut ctx, map[string]json2.Any{}, mut srv)
 	mut ws_r := io.new_buffered_reader(reader: &WsTestReader{ data: []u8{} })
 	serve_responses_websocket(mut ctx, make_ws_upgrade_req('dGhlIHNhbXBsZSBub25jZQ=='), mut ws_r, mut srv)
+	mut pre_listener := net.listen_tcp(.ip, '127.0.0.1:0') or { panic(err) }
+	pre_addr := pre_listener.addr() or { panic(err) }
+	mut pre_cli := net.dial_tcp(pre_addr.str()) or { panic(err) }
+	mut pre_srv := pre_listener.accept() or { panic(err) }
+	defer {
+		pre_cli.close() or {}
+		pre_srv.close() or {}
+		pre_listener.close() or {}
+	}
 	mut pre_r := io.new_buffered_reader(reader: &WsTestReader{ data: []u8{} })
-	serve_prefill_websocket(mut ctx, make_ws_upgrade_req('dGhlIHNhbXBsZSBub25jZQ=='), mut pre_r, mut srv)
+	serve_prefill_websocket(mut ctx, make_ws_upgrade_req('dGhlIHNhbXBsZSBub25jZQ=='), mut pre_r, mut pre_srv)
+}
+
+fn test_ws_deadline_meta_idem_and_protocol_caps() {
+	// Expired monotonic deadline rejects inside ws_read_exact_bounded before reading.
+	mut r_exp := io.new_buffered_reader(reader: &WsTestReader{ data: [u8(1), 2] })
+	if _ := ws_read_exact_bounded(mut r_exp, 2, i64(1), unsafe { nil }) {
+		assert false, 'expired deadline must fail closed'
+	} else {
+		assert err.msg().starts_with('connection_limit:')
+	}
+
+	// ResponsesMetadataStore skips oversized single entries, tracks bytes, and enforces TTL.
+	mut meta_st := ResponsesMetadataStore{}
+	responses_meta_put_in(mut meta_st, 'k1', '{"ok":true}')
+	assert responses_meta_get_in(mut meta_st, 'k1') == '{"ok":true}'
+	oversized := 'x'.repeat(responses_meta_max_bytes + 1)
+	responses_meta_put_in(mut meta_st, 'k1', oversized)
+	assert responses_meta_get_in(mut meta_st, 'k1') == '{}'
+	assert meta_st.total_bytes == 0
+	responses_meta_put_in(mut meta_st, 'k_ttl', '{"v":1}')
+	meta_st.created_at['k_ttl'] = time.now().unix() - responses_meta_ttl_sec - 1
+	assert responses_meta_get_in(mut meta_st, 'k_ttl') == '{}'
+
+	// SystemOneIdemStore skips single entries > s1_idem_max_bytes.
+	mut idem := new_system_one_idem_store()
+	big_idem := 'y'.repeat(s1_idem_max_bytes + 1)
+	out_big := idem.begin(big_idem, '{}', 'r1')
+	assert out_big.action == .proceed && idem.entries.len == 0 && idem.total_bytes == 0
+	out_ok := idem.begin('k_ok', '{}', 'r2')
+	assert out_ok.action == .proceed && idem.entries.len == 1
+	idem.complete('k_ok', 200, big_idem, 'r2')
+	assert idem.entries.len == 0 && idem.total_bytes == 0
+
+	// Completions prompt/n/best_of caps.
+	mut cs := config.new_config_store(config.RuntimeConfig{ served_name: 'test-m' })
+	mut ctx := OpenAiProtocolState{
+		cfg_store: &cs
+	}
+	mut arr17 := []string{cap: 17}
+	for i in 0 .. 17 {
+		arr17 << '"p${i}"'
+	}
+	r_p17 := handle_completions(mut ctx, http.Request{
+		method: .post
+		data:   '{"prompt":[${arr17.join(',')}]}'
+	})
+	assert r_p17.status_code == 400
+	assert r_p17.body.contains('at most 16')
+
+	// Decisions rejects both input+inputs and accepts inputs without missing-input error.
+	r_both := handle_openai_decisions(mut ctx, http.Request{
+		method: .post
+		data:   '{"input":"a","inputs":["a"],"questions":[{"type":"predicate","instructions":"ok?"}]}'
+	})
+	assert r_both.status_code == 400
+	assert r_both.body.contains('not both')
+	r_inputs := handle_openai_decisions(mut ctx, http.Request{
+		method: .post
+		data:   '{"inputs":["hello"],"questions":[{"name":"q1","type":"predicate","instructions":"ok?"}]}'
+	})
+	assert r_inputs.status_code == 503, 'inputs payload should pass validation and hit overloaded: ${r_inputs.status_code} ${r_inputs.body}'
+
+	// Embeddings / rerank / detokenize enforce <= 256 batch cap.
+	mut s257 := []string{cap: 257}
+	mut i257 := []string{cap: 257}
+	for i in 0 .. 257 {
+		s257 << '"d${i}"'
+		i257 << '${i}'
+	}
+	r_emb := handle_embeddings(mut ctx, http.Request{
+		method: .post
+		data:   '{"input":[${s257.join(',')}]}'
+	})
+	assert r_emb.status_code == 400
+	r_rr := handle_rerank(mut ctx, http.Request{
+		method: .post
+		data:   '{"query":"q","documents":[${s257.join(',')}]}'
+	})
+	assert r_rr.status_code == 400
+	r_dt := handle_detokenize(mut ctx, http.Request{
+		method: .post
+		data:   '{"tokens":[${i257.join(',')}]}'
+	})
+	assert r_dt.status_code == 400
+
+	// System One clamps oversized X-Request-Id and releases idempotency key on extraction failure.
+	mut s1_hdr := http.new_header(key: .content_type, value: 'application/json')
+	s1_hdr.add_custom('X-Request-Id', 'z'.repeat(200)) or { panic(err) }
+	s1_hdr.add_custom('Idempotency-Key', 'idem-ext-1') or { panic(err) }
+	ctx.resolve_loop_decision_fn = fn (_ int, _ bool, _ bool, _ int, _ ?bool) contracts.LoopDecision {
+		return contracts.LoopDecision{ passes: 1 }
+	}
+	ctx.run_scheduled_request_opts_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int) {
+		return []contracts.StreamDelta{}, 4, 0, 0, 0, 'error', -1
+	}
+	r_s1_err := handle_system_one(mut ctx, http.Request{
+		method: .post
+		header: s1_hdr
+		data:   '{"state":"hello","fields":{"a":{"type":"text"}}}'
+	})
+	assert r_s1_err.status_code == 500
+	got_rid := r_s1_err.header.get_custom('X-Request-Id') or { '' }
+	assert got_rid.len > 0 && got_rid.len <= 128
+	assert 'idem-ext-1' !in ctx.s1_idem.entries
+
+	ctx.run_scheduled_request_opts_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int) {
+		return [contracts.StreamDelta{ content: 'not-json' }], 4, 2, 0, 0, 'stop', -1
+	}
+	r_s1_bad := handle_system_one(mut ctx, http.Request{
+		method: .post
+		header: s1_hdr
+		data:   '{"state":"hello","fields":{"a":{"type":"text"}}}'
+	})
+	assert r_s1_bad.status_code == 502
+	assert 'idem-ext-1' !in ctx.s1_idem.entries
+
+	// System One rejects ASCII space inside X-Request-Id (replaces with generated ID).
+	mut sp_hdr := http.new_header(key: .content_type, value: 'application/json')
+	sp_hdr.add_custom('X-Request-Id', 'bad req id') or { panic(err) }
+	r_s1_sp := handle_system_one(mut ctx, http.Request{
+		method: .post
+		header: sp_hdr
+		data:   '{"state":"hello","fields":{"a":{"type":"text"}}}'
+	})
+	sp_rid := r_s1_sp.header.get_custom('X-Request-Id') or { '' }
+	assert sp_rid.len > 0 && !sp_rid.contains(' ')
+
+	// Prefill WebSocket rejects invalid max-unfragmented header cleanly without closing socket.
+	mut bad_pre := make_ws_upgrade_req(base64.encode([]u8{len: 16, init: u8(2)}))
+	bad_pre.header.add_custom('x-esv-websocket-max-unfragmented-message-bytes', '0') or {
+		panic(err)
+	}
+	mut listener := net.listen_tcp(.ip, '127.0.0.1:0') or { panic(err) }
+	addr := listener.addr() or { panic(err) }
+	mut cli := net.dial_tcp(addr.str()) or { panic(err) }
+	mut srv := listener.accept() or { panic(err) }
+	defer {
+		cli.close() or {}
+		srv.close() or {}
+		listener.close() or {}
+	}
+	mut pre_r := io.new_buffered_reader(reader: &WsTestReader{ data: []u8{} })
+	serve_prefill_websocket(mut ctx, bad_pre, mut pre_r, mut srv)
+}
+
+fn test_quorum_winner_finish_reason_and_responses_key_limit_failed_envelope() {
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		served_name: 'test-m'
+		max_seq_len: 1024
+	})
+	mut ctx := OpenAiProtocolState{
+		cfg_store: &cs
+	}
+	mut seen_guard_fin := ['']
+	mut call_idx := [0]
+	ctx.parse_request_budget_extras_fn = fn (_ map[string]json2.Any, _ map[int]f32, _ bool, _ int) !infra.RequestForwardExtras {
+		return infra.RequestForwardExtras{}
+	}
+	ctx.canonicalize_chat_history_fn = fn (msgs []tokenizer.ChatMessage, s string) ([]tokenizer.ChatMessage, string) {
+		return msgs, s
+	}
+	ctx.canonicalize_tools_fn = fn (tools []tokenizer.ChatTool) []tokenizer.ChatTool {
+		return tools
+	}
+	ctx.apply_auto_truncation_if_needed_fn = fn (_ map[string]json2.Any, _ int, mut _ []tokenizer.ChatMessage, _ []tokenizer.ChatTool, _ bool, _ bool, _ string, prompt string) !string {
+		return prompt
+	}
+	ctx.resolve_loop_decision_fn = fn (_ int, _ bool, _ bool, _ int, _ ?bool) contracts.LoopDecision {
+		return contracts.LoopDecision{ passes: 1 }
+	}
+	ctx.apply_output_security_guards_fn = fn [mut seen_guard_fin] (_ map[string]json2.Any, _ string, _ string, text string, _ []contracts.ParsedToolCall, fin string) (string, infra.ServerGuardResult) {
+		if seen_guard_fin[0].len == 0 {
+			seen_guard_fin[0] = fin
+		}
+		return text, infra.ServerGuardResult{ audit_passed: true }
+	}
+	ctx.cognition_ops = contracts.CognitionProtocolHooks{
+		parse_wire_dialect: fn (_ string) contracts.WireDialect {
+			return .auto_detect
+		}
+		detect_wire_dialect: fn (_ string) contracts.WireDialect {
+			return .qwen
+		}
+		parse_with_wire_dialect: fn (txt string, _ contracts.WireDialect, _ bool) ([]contracts.StreamDelta, contracts.WireTranslationResult) {
+			return [contracts.StreamDelta{ content: txt }], contracts.WireTranslationResult{}
+		}
+		select_quorum2_consensus: fn (samples []contracts.QuorumSample) contracts.QuorumConsensusResult {
+			return contracts.QuorumConsensusResult{
+				selected_index: 0
+				quorum_reached: samples.len >= 2
+			}
+		}
+		mbr_select_candidate: fn (_ []string, _ contracts.MbrMetric) contracts.MbrSelectionResult {
+			return contracts.MbrSelectionResult{ selected_index: 0 }
+		}
+		audit_before_submit: fn (_ string, _ []contracts.ParsedToolCall, _ bool) contracts.PreSubmitAuditResult {
+			return contracts.PreSubmitAuditResult{ passed: true }
+		}
+	}
+	// Sample 0 overloaded (via server-tool followup), samples 1-2 succeed with 'stop' -> winner finish_reason='stop'.
+	ctx.maybe_run_chat_server_tools_fn = fn (_ []tokenizer.ChatMessage, _ []tokenizer.ChatTool, _ bool, _ bool, _ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras, _ string, c string, r string, mut _ []contracts.ParsedToolCall, mut _ []string, _ string, pt int, ct int) (string, string, string, int, int) {
+		return c, r, 'overloaded', pt, ct
+	}
+	ctx.run_scheduled_request_with_cache_fn = fn [mut call_idx] (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, []infra.TokenLogprob, string, int) {
+		call_idx[0]++
+		return []contracts.StreamDelta{}, 4, 1, 0, 0, 'stop', -1, []infra.TokenLogprob{}, '', 0
+	}
+	ctx.run_scheduled_request_with_meta_fn = fn [mut call_idx] (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, []infra.TokenLogprob, string) {
+		call_idx[0]++
+		return [contracts.StreamDelta{ content: 'ok' }], 4, 2, 0, 0, 'stop', -1, []infra.TokenLogprob{}, ''
+	}
+	r_q := handle_chat_completions(mut ctx, http.Request{
+		method: .post
+		data:   '{"model":"test-m","quorum_consensus":true,"messages":[{"role":"user","content":"hi"}]}'
+	})
+	assert r_q.status_code == 200, 'quorum failed: ${r_q.status_code} ${r_q.body}'
+	assert r_q.body.contains('"finish_reason":"stop"'), 'expected winner finish_reason: ${r_q.body}'
+	assert !r_q.body.contains('"finish_reason":"overloaded"')
+	assert seen_guard_fin[0] == 'stop', 'expected guard finish_reason=stop, got=${seen_guard_fin[0]}'
+
+	// H8: Sample 0 generation error breaks early out of Quorum loop without calling extra samples.
+	ctx.maybe_run_chat_server_tools_fn = unsafe { nil }
+	call_idx[0] = 0
+	ctx.run_scheduled_request_with_cache_fn = fn [mut call_idx] (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, []infra.TokenLogprob, string, int) {
+		call_idx[0]++
+		return []contracts.StreamDelta{}, 4, 1, 0, 0, 'error', -1, []infra.TokenLogprob{}, '', 0
+	}
+	ctx.run_scheduled_request_with_meta_fn = fn [mut call_idx] (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, []infra.TokenLogprob, string) {
+		call_idx[0]++
+		return [contracts.StreamDelta{ content: 'wasted' }], 4, 1, 0, 0, 'stop', -1, []infra.TokenLogprob{}, ''
+	}
+	r_q_all_err := handle_chat_completions(mut ctx, http.Request{
+		method: .post
+		data:   '{"model":"test-m","quorum_consensus":true,"messages":[{"role":"user","content":"hi"}]}'
+	})
+	assert r_q_all_err.status_code == 500
+	assert call_idx[0] == 1, 'quorum must break early on saw_gen_error, got calls=${call_idx[0]}'
+
+	// H8: Sample 1 generation error breaks early before sample 2.
+	call_idx[0] = 0
+	ctx.run_scheduled_request_with_cache_fn = fn [mut call_idx] (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, []infra.TokenLogprob, string, int) {
+		call_idx[0]++
+		return [contracts.StreamDelta{ content: 'first' }], 4, 1, 0, 0, 'stop', -1, []infra.TokenLogprob{}, '', 0
+	}
+	ctx.run_scheduled_request_with_meta_fn = fn [mut call_idx] (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, []infra.TokenLogprob, string) {
+		call_idx[0]++
+		return []contracts.StreamDelta{}, 4, 1, 0, 0, 'error', -1, []infra.TokenLogprob{}, ''
+	}
+	r_q_mid_err := handle_chat_completions(mut ctx, http.Request{
+		method: .post
+		data:   '{"model":"test-m","quorum_consensus":true,"messages":[{"role":"user","content":"hi"}]}'
+	})
+	assert r_q_mid_err.status_code == 200
+	assert call_idx[0] == 2, 'quorum must break early on sample 1 error, got calls=${call_idx[0]}'
+
+	// H1: finish_reason=length with unclosed code fence and failing heuristic audit returns HTTP 200 + X-ESV-Audit-Passed: false.
+	ctx.cognition_ops = contracts.CognitionProtocolHooks{
+		...ctx.cognition_ops
+		audit_before_submit: fn (_ string, _ []contracts.ParsedToolCall, _ bool) contracts.PreSubmitAuditResult {
+			return contracts.PreSubmitAuditResult{
+				passed:   false
+				failures: ['unclosed_code_fence']
+			}
+		}
+	}
+	ctx.run_scheduled_request_with_cache_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, []infra.TokenLogprob, string, int) {
+		return [contracts.StreamDelta{ content: '```python\nprint(1)' }], 4, 5, 0, 0, 'length', -1, []infra.TokenLogprob{}, '', 0
+	}
+	r_trunc := handle_chat_completions(mut ctx, http.Request{
+		method: .post
+		data:   '{"model":"test-m","messages":[{"role":"user","content":"code"}]}'
+	})
+	assert r_trunc.status_code == 200, 'truncated code fence must not 503: ${r_trunc.status_code} ${r_trunc.body}'
+	assert (r_trunc.header.get_custom('X-ESV-Audit-Passed') or { '' }) == 'false'
+
+	// H1: Unwired output guard still fails closed with HTTP 503.
+	ctx.apply_output_security_guards_fn = unsafe { nil }
+	r_unwired := handle_chat_completions(mut ctx, http.Request{
+		method: .post
+		data:   '{"model":"test-m","messages":[{"role":"user","content":"code"}]}'
+	})
+	assert r_unwired.status_code == 503
+
+	// Restore guard for remaining stream tests.
+	ctx.apply_output_security_guards_fn = fn (_ map[string]json2.Any, _ string, _ string, text string, _ []contracts.ParsedToolCall, _ string) (string, infra.ServerGuardResult) {
+		return text, infra.ServerGuardResult{ audit_passed: true }
+	}
+
+	// H11: stream_options.include_usage=false is accepted and response.completed still includes usage.
+	mut completed_ev := ['']
+	ctx.stream_scheduled_request_with_cache_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras, on_start fn (int) bool, on_delta fn (contracts.StreamDelta) bool) (int, int, int, int, string, int, string, int) {
+		_ = on_start(3)
+		_ = on_delta(contracts.StreamDelta{ content: 'hi' })
+		return 3, 2, 0, 0, 'stop', -1, '', 0
+	}
+	prep_u := PreparedResponsesRequest{
+		model_name: 'test-m'
+	}
+	_, _, _, _, _, ok_u := run_responses_stream(mut ctx, &prep_u, 'resp_usage', 1234, fn [mut completed_ev] (ev string, payload string) bool {
+		if ev == 'response.completed' {
+			completed_ev[0] = payload
+		}
+		return true
+	})
+	assert ok_u
+	assert completed_ev[0].contains('"usage":{"input_tokens":3'), 'expected usage in response.completed: ${completed_ev[0]}'
+	r_opt_u := handle_responses(mut ctx, http.Request{
+		method: .post
+		data:   '{"model":"test-m","input":"hi","stream":true,"stream_options":{"include_usage":false}}'
+	})
+	assert r_opt_u.status_code == 200
+		&& r_opt_u.body.contains('event: response.completed\n')
+		&& r_opt_u.body.contains('"usage":{"input_tokens":3'), 'expected accepted stream_options.include_usage=false with usage in response.completed: ${r_opt_u.status_code} ${r_opt_u.body}'
+
+	// Exact 512 unique tool-arg keys (including multi-chunk 512th key) succeeds cleanly.
+	mut done_512_args := ['']
+	ctx.stream_scheduled_request_with_cache_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras, on_start fn (int) bool, on_delta fn (contracts.StreamDelta) bool) (int, int, int, int, string, int, string, int) {
+		_ = on_start(1)
+		_ = on_delta(contracts.StreamDelta{
+			tool_call_delta: contracts.ToolCallDelta{
+				is_start: true
+				name:     'fn_512'
+			}
+		})
+		for i in 0 .. 511 {
+			assert on_delta(contracts.StreamDelta{
+				tool_call_delta: contracts.ToolCallDelta{
+					arg_key:   'k${i}'
+					arg_delta: 'v'
+				}
+			})
+		}
+		assert on_delta(contracts.StreamDelta{
+			tool_call_delta: contracts.ToolCallDelta{
+				arg_key:   'k511'
+				arg_delta: 'a'
+			}
+		})
+		assert on_delta(contracts.StreamDelta{
+			tool_call_delta: contracts.ToolCallDelta{
+				arg_key:   'k511'
+				arg_delta: 'b'
+				is_end:    true
+			}
+		})
+		return 1, 1, 0, 0, 'stop', -1, '', 0
+	}
+	prep := PreparedResponsesRequest{
+		model_name:          'test-m'
+		parallel_tool_calls: true
+	}
+	_, _, _, _, _, ok_512 := run_responses_stream(mut ctx, &prep, 'resp_512_ok', 1234, fn [mut done_512_args] (ev string, payload string) bool {
+		if ev == 'response.function_call_arguments.done' {
+			done_512_args[0] = payload
+		}
+		return true
+	})
+	assert ok_512, 'exact 512 unique keys with multi-chunk 512th key must succeed'
+	assert done_512_args[0].contains('\\"k511\\":\\"ab\\"'), 'expected multi-chunk 512th key in done args: ${done_512_args[0]}'
+
+	// Responses 513th unique tool-arg key rejects immediately on chunk 1 with response.failed.
+	mut failed_ev := ['']
+	mut accepted_keys := [0]
+	ctx.stream_scheduled_request_with_cache_fn = fn [mut accepted_keys] (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras, on_start fn (int) bool, on_delta fn (contracts.StreamDelta) bool) (int, int, int, int, string, int, string, int) {
+		_ = on_start(1)
+		_ = on_delta(contracts.StreamDelta{
+			tool_call_delta: contracts.ToolCallDelta{
+				is_start: true
+				name:     'fn_many'
+			}
+		})
+		for i in 0 .. 514 {
+			if !on_delta(contracts.StreamDelta{
+				tool_call_delta: contracts.ToolCallDelta{
+					arg_key:   'k${i}'
+					arg_delta: 'v'
+				}
+			}) {
+				break
+			}
+			accepted_keys[0]++
+		}
+		return 1, 1, 0, 0, 'stop', -1, '', 0
+	}
+	_, _, _, _, _, ok_resp := run_responses_stream(mut ctx, &prep, 'resp_keylim', 1234, fn [mut failed_ev] (ev string, payload string) bool {
+		if ev == 'response.failed' {
+			failed_ev[0] = payload
+		}
+		return true
+	})
+	assert !ok_resp
+	assert accepted_keys[0] == 512, 'expected exactly 512 accepted keys before 513th rejected, got ${accepted_keys[0]}'
+	fe := failed_ev[0]
+	assert fe.contains('"response":{') && fe.contains('"status":"failed"')
+		&& fe.contains('"id":"resp_keylim"') && fe.contains('"code":"tool_args_key_limit_exceeded"'), 'expected response.failed envelope with failed response object: ${fe}'
+
+	// handle_responses(stream=true) preserves emitted response.failed SSE event instead of discarding it as 500.
+	r_stream_keylim := handle_responses(mut ctx, http.Request{
+		method: .post
+		data:   '{"model":"test-m","input":"hi","stream":true}'
+	})
+	assert r_stream_keylim.status_code == 200, 'expected 200 SSE carrying response.failed, got ${r_stream_keylim.status_code}: ${r_stream_keylim.body}'
+	assert r_stream_keylim.body.contains('event: response.failed\n')
+		&& r_stream_keylim.body.contains('"code":"tool_args_key_limit_exceeded"'), 'expected response.failed SSE body: ${r_stream_keylim.body}'
+
+	// Phase B-Fix (H1 gap): streaming /v1/responses with a wired guard finding emits sanitized
+	// output and completes cleanly; unwired guard emits response.failed.
+	mut wired_done := ['']
+	ctx.stream_scheduled_request_with_cache_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras, on_start fn (int) bool, on_delta fn (contracts.StreamDelta) bool) (int, int, int, int, string, int, string, int) {
+		_ = on_start(2)
+		_ = on_delta(contracts.StreamDelta{ content: 'raw unsafe' })
+		return 2, 2, 0, 0, 'stop', -1, '', 0
+	}
+	ctx.apply_output_security_guards_fn = fn (_ map[string]json2.Any, _ string, _ string, _ string, _ []contracts.ParsedToolCall, _ string) (string, infra.ServerGuardResult) {
+		return 'sanitized ok', infra.ServerGuardResult{
+			audit_passed:  false
+			audit_reasons: ['markdown_exfil_sanitized']
+		}
+	}
+	_, _, _, _, _, ok_wired := run_responses_stream(mut ctx, &prep_u, 'resp_guard_ok', 1234, fn [mut wired_done] (ev string, payload string) bool {
+		if ev == 'response.completed' {
+			wired_done[0] = payload
+		}
+		return true
+	})
+	assert ok_wired
+	assert wired_done[0].contains('"output_text":"sanitized ok"'), 'expected sanitized completed output: ${wired_done[0]}'
+
+	mut unwired_fail := ['']
+	ctx.apply_output_security_guards_fn = unsafe { nil }
+	_, _, _, _, _, ok_unwired := run_responses_stream(mut ctx, &prep_u, 'resp_guard_unwired', 1234, fn [mut unwired_fail] (ev string, payload string) bool {
+		if ev == 'response.failed' {
+			unwired_fail[0] = payload
+		}
+		return true
+	})
+	assert !ok_unwired
+	assert unwired_fail[0].contains('"code":"output_guard_failed"') && unwired_fail[0].contains('"status":"failed"'), 'expected response.failed on unwired guard: ${unwired_fail[0]}'
+
+	// Non-streaming /v1/responses unwired guard returns HTTP 503.
+	ctx.parse_request_budget_extras_fn = fn (_ map[string]json2.Any, _ map[int]f32, _ bool, _ int) !infra.RequestForwardExtras {
+		return infra.RequestForwardExtras{}
+	}
+	ctx.run_scheduled_request_with_cache_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, []infra.TokenLogprob, string, int) {
+		return [contracts.StreamDelta{ content: 'hi' }], 2, 1, 0, 0, 'stop', -1, []infra.TokenLogprob{}, '', 0
+	}
+	r_ns_unwired := handle_responses(mut ctx, http.Request{
+		method: .post
+		data:   '{"model":"test-m","input":"hello"}'
+	})
+	assert r_ns_unwired.status_code == 503, 'expected 503 for non-stream unwired guard, got ${r_ns_unwired.status_code}: ${r_ns_unwired.body}'
+
+	// Streaming /v1/responses unwired guard after stream started emits SSE response.failed.
+	r_s_unwired_started := handle_responses(mut ctx, http.Request{
+		method: .post
+		data:   '{"model":"test-m","input":"hello","stream":true}'
+	})
+	assert r_s_unwired_started.status_code == 200
+		&& r_s_unwired_started.body.contains('event: response.failed\n')
+		&& r_s_unwired_started.body.contains('"code":"output_guard_failed"'), 'expected SSE response.failed after start: ${r_s_unwired_started.status_code} ${r_s_unwired_started.body}'
+
+	// Streaming /v1/responses unwired guard before stream started emits ZERO SSE events
+	// (so stream_responses_map keeps headers_sent=false) and returns HTTP 503 matching non-stream.
+	ctx.stream_scheduled_request_with_cache_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras, _ fn (int) bool, _ fn (contracts.StreamDelta) bool) (int, int, int, int, string, int, string, int) {
+		return 2, 0, 0, 0, 'stop', -1, '', 0
+	}
+	mut pre_ev_count := [0]
+	_, fin_pre, _, _, _, ok_pre := run_responses_stream(mut ctx, &prep_u, 'resp_guard_pre', 1234, fn [mut pre_ev_count] (_ string, _ string) bool {
+		pre_ev_count[0]++
+		return true
+	})
+	assert !ok_pre && fin_pre == 'output_guard_unwired' && pre_ev_count[0] == 0, 'pre-start unwired guard must emit 0 SSE events: ok=${ok_pre} fin=${fin_pre} events=${pre_ev_count[0]}'
+	r_s_unwired_pre := handle_responses(mut ctx, http.Request{
+		method: .post
+		data:   '{"model":"test-m","input":"hello","stream":true}'
+	})
+	assert r_s_unwired_pre.status_code == 503 && r_s_unwired_pre.body.contains('output_guard_unwired'), 'expected 503 before SSE start on unwired guard, got ${r_s_unwired_pre.status_code}: ${r_s_unwired_pre.body}'
 }

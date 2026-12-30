@@ -9,6 +9,8 @@ import server.wire
 
 const mcp_max_response_bytes = 256 * 1024
 const mcp_untrusted_text_max_bytes = 64 * 1024
+const mcp_max_id_bytes = 128
+const mcp_max_passages = 256
 
 // McpCtx carries narrow caller-injected capabilities for pure MCP JSON-RPC translation.
 @[heap]
@@ -71,9 +73,23 @@ fn mcp_extract_bearer_or_key(req http.Request) string {
 	return ''
 }
 
-fn mcp_id_json(m map[string]json2.Any) string {
-	if v := m['id'] {
-		return v.json_str()
+fn mcp_id_json_scrubbed(m map[string]json2.Any, scrubber &contracts.SecretScrubberPort) string {
+	v := m['id'] or { return 'null' }
+	match v {
+		string {
+			clean := scrubber.scrub(mcp_sanitize_control(v))
+			enc := json2.encode(clean)
+			if enc.len <= mcp_max_id_bytes {
+				return enc
+			}
+		}
+		int, i64, u64, f64, f32, json2.Null {
+			enc := v.json_str()
+			if enc.len <= mcp_max_id_bytes {
+				return enc
+			}
+		}
+		else {}
 	}
 	return 'null'
 }
@@ -163,7 +179,7 @@ pub fn handle_mcp(mut ctx McpCtx, req http.Request) http.Response {
 	m := mcp_decode_json_obj(req.data) or {
 		return mcp_err_resp_scrubbed('null', -32700, 'Parse error: invalid JSON', &scrubber)
 	}
-	id_json := mcp_id_json(m)
+	id_json := mcp_id_json_scrubbed(m, &scrubber)
 	raw_method := if v := m['method'] { v.str() } else { '' }
 	method := mcp_sanitize_control(raw_method)
 	if method.len == 0 {
@@ -330,6 +346,10 @@ fn dispatch_mcp_tool(mut ctx McpCtx, req http.Request, id_json string, tool_name
 			passages_arr := passages_any.as_array()
 			if passages_arr.len == 0 {
 				return mcp_tool_result_scrubbed(id_json, '{"ok":false,"error":"passages must be non-empty"}',
+					true, scrubber)
+			}
+			if passages_arr.len > mcp_max_passages {
+				return mcp_tool_result_scrubbed(id_json, '{"ok":false,"error":"too_many_passages","detail":"passages exceeds maximum of ${mcp_max_passages}"}',
 					true, scrubber)
 			}
 			mut defused_passages := []string{cap: passages_arr.len}

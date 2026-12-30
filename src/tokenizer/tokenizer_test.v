@@ -938,3 +938,49 @@ fn test_short_pretoken_cache_caps_and_spill_overwrite_reuse() {
 	}
 	assert c2.count == 12
 }
+
+fn test_bpe_word_cache_shard_eviction_and_overwrite_accounting() {
+	mut items := map[string][]u32{}
+	mut order := []string{}
+	mut head := 0
+	mut bytes := 0
+	// Cap fits exactly 3 entries of 10 bytes (2-byte key + 2*4 bytes).
+	head, bytes = bpe_word_map_put(mut items, mut order, head, bytes, 'aa', [u32(1), 2], 4, 30)
+	head, bytes = bpe_word_map_put(mut items, mut order, head, bytes, 'bb', [u32(3), 4], 4, 30)
+	head, bytes = bpe_word_map_put(mut items, mut order, head, bytes, 'cc', [u32(5), 6], 4, 30)
+	assert bytes == 30
+	assert items.len == 3
+
+	// Inserting 'dd' must evict oldest 'aa' rather than freezing the cache.
+	head, bytes = bpe_word_map_put(mut items, mut order, head, bytes, 'dd', [u32(7), 8], 4, 30)
+	assert 'aa' !in items
+	assert 'dd' in items
+	assert bytes == 30
+	assert items.len == 3
+
+	// Overwriting 'bb' with a longer 18-byte value evicts 'cc' and updates byte accounting accurately.
+	head, bytes = bpe_word_map_put(mut items, mut order, head, bytes, 'bb', [u32(10), 11, 12, 13], 4, 30)
+	assert 'cc' !in items
+	assert 'bb' in items
+	assert 'dd' in items
+	assert items['bb'] == [u32(10), 11, 12, 13]
+	assert bytes == 18 + 10
+
+	// Shared BpeWordCache shard must keep accepting new words past the 1 MiB shard cap via eviction.
+	mut wc := new_bpe_word_cache()
+	big_ids := []u32{len: 200, init: u32(it)}
+	mut shard_keys := []string{}
+	for i := 0; i < 40000 && shard_keys.len < 1400; i++ {
+		cand := 'w_${i:05d}'
+		if int(bpe_word_hash(cand) & u64(bpe_cache_shards - 1)) == 0 {
+			shard_keys << cand
+		}
+	}
+	assert shard_keys.len == 1400
+	for k in shard_keys {
+		wc.put_word(k, big_ids)
+	}
+	assert wc.shards[0].bytes <= bpe_word_cache_shard_max_bytes
+	assert wc.get_word_sharded(shard_keys[0]) == none
+	assert wc.get_word_sharded(shard_keys[shard_keys.len - 1]) != none
+}

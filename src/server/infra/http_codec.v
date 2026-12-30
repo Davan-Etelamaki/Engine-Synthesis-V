@@ -540,6 +540,7 @@ pub:
 @[heap]
 pub struct ServerMetrics {
 pub mut:
+	gh_sync_mu                  sync.Mutex
 	mu                          sync.Mutex
 	requests_total              u64
 	active_jobs                 int
@@ -789,6 +790,7 @@ pub:
 	page_size             int
 	disk_encrypted        bool
 	expert_heat_mode      string = 'unavailable'
+	vision_cache_entries  int
 }
 
 // StreamServerToolBuf buffers streamed server-executed tool calls across chunks.
@@ -899,6 +901,7 @@ pub fn (mut _ UnwiredLoopBreaker) check_with_session(_ string, _ []contracts.Loo
 @[heap]
 pub struct ServerInfraState {
 pub mut:
+	tel_snap_mu                 sync.Mutex
 	mu                          sync.Mutex
 	admin_events                &AdminEventHub              = &AdminEventHub{}
 	live_trace                  &LiveTraceCollector         = new_live_trace_collector()
@@ -909,7 +912,7 @@ pub mut:
 	outbound_robots_cache       &RobotsTxtCache             = &RobotsTxtCache{}
 	async_close_queue           &AsyncCloseQueue            = &AsyncCloseQueue{}
 	buf_pool                    &ServerBufferPool           = new_server_buffer_pool()
-	cancel_pipe                 &CancelPipe                 = new_cancel_pipe()
+	cancel_pipe                 &CancelPipe                 = unsafe { nil }
 	lane_admission              &LaneAdmissionController    = new_lane_admission_controller()
 	tel_bus                     &TelemetrySnapshotBus       = new_telemetry_snapshot_bus()
 	draft_windows_close_fn      fn ()                                                                                                                        = unsafe { nil }
@@ -997,7 +1000,7 @@ pub fn new_server_infra_state(log_cfg LogConfig, transport_cfg TransportConfig, 
 		outbound_robots_cache: &RobotsTxtCache{}
 		async_close_queue:     close_q
 		buf_pool:              new_server_buffer_pool()
-		cancel_pipe:           new_cancel_pipe()
+		cancel_pipe:           unsafe { nil }
 		lane_admission:        new_lane_admission_controller()
 		tel_bus:               new_telemetry_snapshot_bus()
 		resp_store:            new_response_state_store()
@@ -1058,6 +1061,12 @@ pub fn (mut st ServerInfraState) close_all() {
 	if st.cancel_pipe != unsafe { nil } {
 		st.cancel_pipe.close()
 	}
+	if st.outbound_conn_pool != unsafe { nil } {
+		st.outbound_conn_pool.close_all()
+	}
+	if st.async_close_queue != unsafe { nil } {
+		st.async_close_queue.drain_due(0, true)
+	}
 	if st.draft_windows_close_fn != unsafe { nil } {
 		st.draft_windows_close_fn()
 		st.draft_windows_close_fn = unsafe { nil }
@@ -1095,6 +1104,49 @@ pub fn (st &ServerInfraState) infra_telemetry_ports() contracts.InfraTelemetryCo
 		buffer_releases: buf_rel
 		buffer_pooled:   buf_cur
 	}
+}
+
+pub fn (mut m ServerMetrics) sync_gpu_health_active_requests() {
+	m.gh_sync_mu.@lock()
+	defer {
+		m.gh_sync_mu.unlock()
+	}
+	m.mu.@lock()
+	active := m.active_jobs
+	mut gh_ptr := m.gpu_health
+	m.mu.unlock()
+	if gh_ptr != unsafe { nil } {
+		gh_ptr.set_active_requests(active)
+	}
+}
+
+pub fn (mut st ServerInfraState) record_recent_request(entry RecentRequestEntry) {
+	st.mu.@lock()
+	if st.recent_reqs.len >= 32 {
+		st.recent_reqs.delete(0)
+	}
+	st.recent_reqs << entry
+	st.mu.unlock()
+}
+
+pub fn (mut st ServerInfraState) snapshot_recent_requests() []RecentRequestEntry {
+	st.mu.@lock()
+	defer {
+		st.mu.unlock()
+	}
+	return st.recent_reqs.clone()
+}
+
+pub fn (mut st ServerInfraState) ensure_cancel_pipe(ctx string) &CancelPipe {
+	st.mu.@lock()
+	defer {
+		st.mu.unlock()
+	}
+	if st.cancel_pipe == unsafe { nil } {
+		eprintln('[infra] WARN: cancel_pipe was nil (ctx=${ctx}); initializing lazily')
+		st.cancel_pipe = new_cancel_pipe()
+	}
+	return st.cancel_pipe
 }
 
 pub struct MediaAttachment {

@@ -34,6 +34,8 @@ pub const min_named_admin_key_len = 32
 pub const max_named_admin_keys = 64
 
 pub struct HotTokenStore {
+mut:
+	mu &sync.Mutex = sync.new_mutex()
 pub mut:
 	http_token_hash      string
 	http_token_hashes    []string
@@ -48,6 +50,7 @@ pub fn new_hot_token_store(http_token string, metrics_token string) HotTokenStor
 	http_h := if http_token.len > 0 { sha256_hex_str(http_token) } else { '' }
 	metrics_h := if metrics_token.len > 0 { sha256_hex_str(metrics_token) } else { '' }
 	return HotTokenStore{
+		mu:                   sync.new_mutex()
 		http_token_hash:      http_h
 		http_token_hashes:    if http_h.len > 0 { [http_h] } else { []string{} }
 		metrics_token_hash:   metrics_h
@@ -83,9 +86,12 @@ pub fn (mut s HotTokenStore) rotate_http_tokens(tokens []string) ! {
 		}
 		hashes << sha256_hex_str(t)
 	}
+	mut mu := s.mu
+	mu.@lock()
 	s.http_token_hash = hashes[0]
 	s.http_token_hashes = hashes
 	s.reload_count++
+	mu.unlock()
 }
 
 pub fn (mut s HotTokenStore) rotate_metrics_tokens(tokens []string) ! {
@@ -100,9 +106,12 @@ pub fn (mut s HotTokenStore) rotate_metrics_tokens(tokens []string) ! {
 		}
 		hashes << sha256_hex_str(t)
 	}
+	mut mu := s.mu
+	mu.@lock()
 	s.metrics_token_hash = hashes[0]
 	s.metrics_token_hashes = hashes
 	s.reload_count++
+	mu.unlock()
 }
 
 pub fn (mut s HotTokenStore) register_named_admin_key(name string, raw_key string, writable bool) ! {
@@ -115,6 +124,11 @@ pub fn (mut s HotTokenStore) register_named_admin_key(name string, raw_key strin
 		return error('named admin key must be at least ${min_named_admin_key_len} characters')
 	}
 	digest := sha256_hex_str(k)
+	mut mu := s.mu
+	mu.@lock()
+	defer {
+		mu.unlock()
+	}
 	if writable {
 		if n !in s.admin_write_keys && s.admin_write_keys.len >= max_named_admin_keys {
 			return error('named admin write key count exceeds limit ${max_named_admin_keys}')
@@ -131,26 +145,39 @@ pub fn (mut s HotTokenStore) register_named_admin_key(name string, raw_key strin
 }
 
 pub fn (s &HotTokenStore) has_named_admin_keys() bool {
-	return s.admin_write_keys.len > 0 || s.admin_read_keys.len > 0
+	mut mu := s.mu
+	mu.@lock()
+	has_any := s.admin_write_keys.len > 0 || s.admin_read_keys.len > 0
+	mu.unlock()
+	return has_any
 }
 
 // verify_named_admin_key checks candidate against named 32-char admin.{write,read}_keys.
 // Write keys satisfy both read and write checks; read keys satisfy read-only checks.
 pub fn (s &HotTokenStore) verify_named_admin_key(candidate string, require_write bool) (bool, string) {
-	if candidate.len == 0 || (s.admin_write_keys.len == 0 && s.admin_read_keys.len == 0) {
+	if candidate.len == 0 {
 		return false, ''
 	}
+	mut mu := s.mu
+	mu.@lock()
+	if s.admin_write_keys.len == 0 && s.admin_read_keys.len == 0 {
+		mu.unlock()
+		return false, ''
+	}
+	write_snap := s.admin_write_keys.clone()
+	read_snap := if require_write { map[string]string{} } else { s.admin_read_keys.clone() }
+	mu.unlock()
 	cand_hash := sha256_hex_str(candidate)
 	mut matched := false
 	mut matched_name := ''
-	for name, digest in s.admin_write_keys {
+	for name, digest in write_snap {
 		if constant_time_eq(cand_hash, digest) {
 			matched = true
 			matched_name = name
 		}
 	}
 	if !require_write {
-		for name, digest in s.admin_read_keys {
+		for name, digest in read_snap {
 			if constant_time_eq(cand_hash, digest) && !matched {
 				matched = true
 				matched_name = name
@@ -161,20 +188,33 @@ pub fn (s &HotTokenStore) verify_named_admin_key(candidate string, require_write
 }
 
 pub fn (s &HotTokenStore) verify_http_token(candidate string) bool {
-	if (s.http_token_hash.len == 0 && s.http_token_hashes.len == 0) || candidate.len == 0 {
-		return false
-	}
-	return match_token_hashes_ct(sha256_hex_str(candidate), s.http_token_hash, s.http_token_hashes)
-}
-
-pub fn (s &HotTokenStore) verify_metrics_token(candidate string) bool {
-	if s.metrics_token_hash.len == 0 && s.metrics_token_hashes.len == 0 {
-		return s.verify_http_token(candidate)
-	}
 	if candidate.len == 0 {
 		return false
 	}
-	return match_token_hashes_ct(sha256_hex_str(candidate), s.metrics_token_hash, s.metrics_token_hashes)
+	mut mu := s.mu
+	mu.@lock()
+	primary := s.http_token_hash
+	extras := s.http_token_hashes.clone()
+	mu.unlock()
+	if primary.len == 0 && extras.len == 0 {
+		return false
+	}
+	return match_token_hashes_ct(sha256_hex_str(candidate), primary, extras)
+}
+
+pub fn (s &HotTokenStore) verify_metrics_token(candidate string) bool {
+	if candidate.len == 0 {
+		return false
+	}
+	mut mu := s.mu
+	mu.@lock()
+	m_primary := s.metrics_token_hash
+	m_extras := s.metrics_token_hashes.clone()
+	mu.unlock()
+	if m_primary.len == 0 && m_extras.len == 0 {
+		return s.verify_http_token(candidate)
+	}
+	return match_token_hashes_ct(sha256_hex_str(candidate), m_primary, m_extras)
 }
 
 pub fn (mut s HotTokenStore) reload_http_token_from_file(path string) ! {
@@ -184,9 +224,12 @@ pub fn (mut s HotTokenStore) reload_http_token_from_file(path string) ! {
 		return error('empty token file: ${path}')
 	}
 	h := sha256_hex_str(tok)
+	mut mu := s.mu
+	mu.@lock()
 	s.http_token_hash = h
 	s.http_token_hashes = [h]
 	s.reload_count++
+	mu.unlock()
 }
 
 pub struct CidrRule {
@@ -278,6 +321,10 @@ pub fn parse_cidr_list(csv string) ![]CidrRule {
 	return out
 }
 
+// cidr_allows_ip checks whether `ip` matches any CIDR allowlist rule.
+// Fails closed (returns false) quietly on unparseable/non-IP inputs such as DNS hostnames
+// from NO_PROXY checks or untrusted X-Forwarded-For hops; literal peer-IP callers
+// (main_bootstrap.v, router_transport.v) enforce 403 rejection and log peer_ip/denial diagnostics.
 pub fn cidr_allows_ip(rules []CidrRule, ip string) bool {
 	if rules.len == 0 {
 		return true
@@ -287,35 +334,31 @@ pub fn cidr_allows_ip(rules []CidrRule, ip string) bool {
 		clean = clean[1..clean.len - 1]
 	}
 	if clean.contains(':') {
-		v6 := parse_ipv6_bytes(clean) or {
-			eprintln('[auth] err=invalid_ipv6_cidr_probe')
-			return false
-		}
-		mapped_v4 := is_ipv4_mapped_v6(v6)
-		v4_addr := if mapped_v4 { ipv4_mapped_u32(v6) } else { u32(0) }
-		for r in rules {
-			if r.is_v6 {
-				if v6_prefix_match(v6, r.v6_bytes, r.prefix) {
+		if v6 := parse_ipv6_bytes(clean) {
+			mapped_v4 := is_ipv4_mapped_v6(v6)
+			v4_addr := if mapped_v4 { ipv4_mapped_u32(v6) } else { u32(0) }
+			for r in rules {
+				if r.is_v6 {
+					if v6_prefix_match(v6, r.v6_bytes, r.prefix) {
+						return true
+					}
+				} else if mapped_v4 && (v4_addr & r.mask) == r.network {
 					return true
 				}
-			} else if mapped_v4 && (v4_addr & r.mask) == r.network {
-				return true
 			}
 		}
 		return false
 	}
-	addr := parse_ipv4_u32(clean) or {
-		eprintln('[auth] err=invalid_ipv4_cidr_probe')
-		return false
-	}
-	mapped := ipv4_to_mapped_v6(addr)
-	for r in rules {
-		if r.is_v6 {
-			if v6_prefix_match(mapped, r.v6_bytes, r.prefix) {
+	if addr := parse_ipv4_u32(clean) {
+		mapped := ipv4_to_mapped_v6(addr)
+		for r in rules {
+			if r.is_v6 {
+				if v6_prefix_match(mapped, r.v6_bytes, r.prefix) {
+					return true
+				}
+			} else if (addr & r.mask) == r.network {
 				return true
 			}
-		} else if (addr & r.mask) == r.network {
-			return true
 		}
 	}
 	return false

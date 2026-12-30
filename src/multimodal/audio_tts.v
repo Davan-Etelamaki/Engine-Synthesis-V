@@ -150,19 +150,53 @@ fn kill_native_process_group(pid int) {
 	}
 }
 
-fn drain_native_output(mut p os.Process, mut out []u8, overflow_in bool) bool {
+fn drain_native_fd(fd int, mut out []u8, overflow_in bool) (bool, bool) {
 	mut overflow := overflow_in
-	for p.is_pending(.stdout) {
-		chunk := p.stdout_read()
-		if chunk.len == 0 {
-			break
+	mut eof := false
+	mut tmp := [4096]u8{}
+	for {
+		n := sys.read(fd, &tmp[0], u64(tmp.len))
+		if n > 0 {
+			if out.len + int(n) > audio_native_output_cap {
+				return true, eof
+			}
+			out << tmp[..int(n)]
+			continue
 		}
-		if out.len + chunk.len > audio_native_output_cap {
-			return true
+		if n < 0 && sys.last_errno() == sys.eintr {
+			continue
 		}
-		out << chunk.bytes()
+		if n == 0 {
+			eof = true
+		}
+		break
 	}
-	return overflow
+	return overflow, eof
+}
+
+fn waitpid_nohang_eintr(pid int) (int, int) {
+	for {
+		w, status := sys.waitpid(pid, sys.wnohang)
+		if w < 0 && sys.last_errno() == sys.eintr {
+			continue
+		}
+		return w, status
+	}
+}
+
+fn wait_status_is_stopped_or_continued(status int) bool {
+	return (status & 0xFF) == 0x7F || status == 0xFFFF
+}
+
+fn wait_status_exit_code(status int) int {
+	if wait_status_is_stopped_or_continued(status) {
+		return -1
+	}
+	sig := status & 0x7F
+	if sig == 0 {
+		return int((status >> 8) & 0xFF)
+	}
+	return int(128 + sig)
 }
 
 fn poll_native_wait(fd int, wait_ms int) {
@@ -174,6 +208,9 @@ fn poll_native_wait(fd int, wait_ms int) {
 	_ = sys.poll_sleep_ms(w)
 }
 
+// Launch native audio tools via posix_spawnp (zero fork() ENOMEM risk under large CUDA/RSS)
+// in a dedicated process group so kill(-pid, SIGKILL) terminates grandchildren, merging
+// stdout+stderr into one non-blocking pipe capped at audio_native_output_cap.
 fn run_native_cmd(exe string, args []string, timeout_ms i64) !NativeCmdResult {
 	if !os.is_executable(exe) {
 		return error('native audio command launch failed')
@@ -183,32 +220,67 @@ fn run_native_cmd(exe string, args []string, timeout_ms i64) !NativeCmdResult {
 	} else {
 		timeout_ms
 	}
-	mut p := os.new_process(exe)
-	p.set_args(args)
-	p.set_environment({
-		'PATH':   '/usr/local/bin:/usr/bin:/bin'
-		'LANG':   'C.UTF-8'
-		'LC_ALL': 'C.UTF-8'
-	})
-	p.set_redirect_stdio_merged()
-	p.use_pgroup = true
-	p.run()
-	if p.pid <= 0 {
-		p.close()
+	out_rc, out_rd, out_wr := sys.pipe()
+	if out_rc != 0 {
 		return error('native audio command launch failed')
 	}
-	stdout_fd := p.stdio_fd[1]
+	defer {
+		sys.close(out_rd)
+	}
+	out_flags := sys.fcntl_getfl(out_rd)
+	if out_flags >= 0 {
+		sys.fcntl_setfl(out_rd, out_flags | sys.o_nonblock)
+	}
+	env_strs := [
+		'PATH=/usr/local/bin:/usr/bin:/bin',
+		'LANG=C.UTF-8',
+		'LC_ALL=C.UTF-8',
+	]
+	spawn_rc, pid := sys.posix_spawn_argv_pgroup(exe, args, env_strs, '/dev/null', out_wr, out_wr, [
+		out_rd,
+		out_wr,
+	])
+	sys.close(out_wr)
+	if spawn_rc != 0 || pid <= 0 {
+		return error('native audio command launch failed')
+	}
 	mut out := []u8{cap: 4096}
 	mut overflow := false
+	mut out_eof := false
 	mut timed_out := false
+	mut wait_failed := false
+	mut reaped := false
+	mut final_status := 0
 	started := time.now()
 	for {
-		overflow = drain_native_output(mut p, mut out, overflow)
-		if overflow {
+		if !out_eof {
+			overflow, out_eof = drain_native_fd(out_rd, mut out, overflow)
+			if overflow {
+				break
+			}
+		}
+		w, status := waitpid_nohang_eintr(pid)
+		if w == pid {
+			if wait_status_is_stopped_or_continued(status) {
+				elapsed := (time.now() - started).milliseconds()
+				if elapsed >= eff_timeout_ms {
+					timed_out = true
+					break
+				}
+				rem := eff_timeout_ms - elapsed
+				wait_ms := if rem < 10 { int(rem) } else { 10 }
+				poll_native_wait(if out_eof { -1 } else { out_rd }, wait_ms)
+				continue
+			}
+			reaped = true
+			final_status = status
+			if !out_eof {
+				overflow, out_eof = drain_native_fd(out_rd, mut out, overflow)
+			}
 			break
 		}
-		if !p.is_alive() {
-			overflow = drain_native_output(mut p, mut out, overflow)
+		if w < 0 {
+			wait_failed = true
 			break
 		}
 		elapsed := (time.now() - started).milliseconds()
@@ -218,25 +290,52 @@ fn run_native_cmd(exe string, args []string, timeout_ms i64) !NativeCmdResult {
 		}
 		rem := eff_timeout_ms - elapsed
 		wait_ms := if rem < 50 { int(rem) } else { 50 }
-		poll_native_wait(stdout_fd, wait_ms)
+		poll_native_wait(if out_eof { -1 } else { out_rd }, wait_ms)
 	}
-	if overflow || timed_out {
-		kill_native_process_group(p.pid)
+	if (overflow || timed_out || wait_failed) && !reaped {
+		kill_native_process_group(pid)
 		kill_started := time.now()
-		for p.is_alive() && (time.now() - kill_started).milliseconds() < i64(audio_native_cleanup_wait_ms) {
-			kill_native_process_group(p.pid)
+		for !reaped && (time.now() - kill_started).milliseconds() < i64(audio_native_cleanup_wait_ms) {
+			w, status := waitpid_nohang_eintr(pid)
+			if w == pid {
+				if wait_status_is_stopped_or_continued(status) {
+					kill_native_process_group(pid)
+					poll_native_wait(-1, 2)
+					continue
+				}
+				reaped = true
+				final_status = status
+				break
+			}
+			if w < 0 {
+				kill_native_process_group(pid)
+				return error('native audio command wait failed')
+			}
+			kill_native_process_group(pid)
 			poll_native_wait(-1, 2)
 		}
-		overflow = drain_native_output(mut p, mut out, overflow)
-		if p.is_alive() {
-			p.close()
-			return error('native audio command did not exit after SIGKILL')
+		if !out_eof {
+			overflow, out_eof = drain_native_fd(out_rd, mut out, overflow)
 		}
-		overflow = drain_native_output(mut p, mut out, overflow)
+		if !reaped {
+			w, status := waitpid_nohang_eintr(pid)
+			if w == pid && !wait_status_is_stopped_or_continued(status) {
+				reaped = true
+				final_status = status
+			} else if wait_failed {
+				return error('native audio command wait failed')
+			} else {
+				return error('native audio command did not exit after SIGKILL')
+			}
+		}
 	}
-	p.wait()
-	code := p.code
-	p.close()
+	if wait_failed {
+		return error('native audio command wait failed')
+	}
+	code := wait_status_exit_code(final_status)
+	if code < 0 {
+		return error('native audio command exited with unexpected wait status')
+	}
 	if overflow {
 		return NativeCmdResult{
 			code:     -1

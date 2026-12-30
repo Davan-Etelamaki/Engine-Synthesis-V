@@ -1158,6 +1158,11 @@ fn (m &CpuQwen35Model) generate_greedy_with_cfg(tok &BPETokenizer, prompt string
 	prompt_ids := tok.encode(prompt)
 	max_seq := prompt_ids.len + max_tokens + 4
 	mut st := new_cpu_qwen35_state_with_cfg(m, max_seq, kv_env)!
+	defer {
+		for mut pool in st.kv_rt.loop_pools {
+			pool.reset()
+		}
+	}
 	st.kv_rt.header_span_start = 0
 	st.kv_rt.header_span_end = if prompt_ids.len >= 4 { 4 } else { prompt_ids.len }
 	st.kv_rt.active_span_start = if prompt_ids.len >= 8 { prompt_ids.len - 8 } else { 0 }
@@ -1275,6 +1280,11 @@ fn (m &CpuQwen35Model) generate_sampled_with_cfg(tok &BPETokenizer, prompt strin
 	prompt_ids := tok.encode(prompt)
 	max_seq := prompt_ids.len + max_tokens + 4
 	mut st := new_cpu_qwen35_state_with_cfg(m, max_seq, kv_env)!
+	defer {
+		for mut pool in st.kv_rt.loop_pools {
+			pool.reset()
+		}
+	}
 	st.kv_rt.header_span_start = 0
 	st.kv_rt.header_span_end = if prompt_ids.len >= 4 { 4 } else { prompt_ids.len }
 	st.kv_rt.active_span_start = if prompt_ids.len >= 8 { prompt_ids.len - 8 } else { 0 }

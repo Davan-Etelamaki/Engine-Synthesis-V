@@ -381,7 +381,14 @@ fn decode_jpeg_nvjpeg(mime string, raw []u8, stream cuda.Stream) ?DecodedImage {
 		eprintln('[multimodal] nvjpeg malloc_device(${need}) failed: ${err}')
 		return none
 	}
+	mut stream_synced := true
 	defer {
+		if !stream_synced {
+			rc_sync := cuda.stream_synchronize(stream)
+			if rc_sync != 0 {
+				eprintln('[multimodal] WARN: nvjpeg stream_synchronize before free failed: rc=${rc_sync}')
+			}
+		}
 		cuda.free_device(d_rgb)
 	}
 
@@ -389,6 +396,7 @@ fn decode_jpeg_nvjpeg(mime string, raw []u8, stream cuda.Stream) ?DecodedImage {
 	out_img.channel[0] = unsafe { &u8(d_rgb) }
 	out_img.pitch[0] = u64(w * 3)
 	// NVJPEG_OUTPUT_RGBI = 5 (interleaved RGB) on dedicated non-blocking stream
+	stream_synced = false
 	if decode_fn(handle, state, raw.data, u64(raw.len), 5, &out_img, stream) != 0 {
 		return none
 	}
@@ -399,6 +407,7 @@ fn decode_jpeg_nvjpeg(mime string, raw []u8, stream cuda.Stream) ?DecodedImage {
 	if cuda.stream_synchronize(stream) != 0 {
 		return none
 	}
+	stream_synced = true
 	return DecodedImage{
 		mime:     if mime.len > 0 { mime } else { 'image/jpeg' }
 		width:    w
@@ -1062,8 +1071,9 @@ fn fetch_image_url_pinned(raw_url string, timeout time.Duration, max_body_bytes 
 	} else {
 		'${target.pinned_ip}:${target.port}'
 	}
+	deadline := time.now().add(timeout)
 	deadline_ns := time.sys_mono_now() + i64(timeout)
-	mut conn := net.dial_tcp(dial_addr)!
+	mut conn := net.dial_tcp_with_deadline(dial_addr, deadline)!
 	defer {
 		conn.close() or {
 			eprintln('[vision_fetch] WARN: conn.close failed: ${err}')

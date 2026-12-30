@@ -1,5 +1,6 @@
 # mutation_suite_resolve.sh — Minimal test-suite resolver for mutation_campaign.sh.
 # Pure bash + POSIX tools (zero dynamic scripting interpreters).
+set -o pipefail
 
 # Resolve the minimal test suite for a single mutated file (caller supplies pre-filtered non-GPU *_test.v list).
 # 1. Special override: src/main.v -> src/main_modes_test.v when present.

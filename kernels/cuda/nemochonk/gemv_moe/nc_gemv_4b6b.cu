@@ -103,7 +103,7 @@ static bool nc_get_or_alloc_scratch(
         return false;
     }
 
-    std::lock_guard<std::mutex> lock(g_nc_gemv_scratch_mu);
+    std::unique_lock<std::mutex> lock(g_nc_gemv_scratch_mu);
     NcGemvScratchPool& pool = g_nc_gemv_pools[pool_id][dev];
 
     const bool partials_ok = (pool.partials != nullptr && pool.partials_cap_floats >= need_floats);
@@ -157,9 +157,15 @@ static bool nc_get_or_alloc_scratch(
             return false;
         }
         if (cudaMemsetAsync(new_done, 0, (size_t)alloc_done * sizeof(int32_t), stream) != cudaSuccess) {
+            lock.unlock();
             (void)cudaGetLastError();
-            (void)cudaFree(new_done);
-            if (allocated_partials) (void)cudaFree(new_partials);
+            bool cap_now = false;
+            if (nc_stream_is_capturing(stream, &cap_now) && !cap_now &&
+                cudaStreamSynchronize(stream) == cudaSuccess) {
+                (void)cudaFree(new_done);
+                if (allocated_partials) (void)cudaFree(new_partials);
+            }
+            (void)cudaGetLastError();
             return false;
         }
         allocated_done = true;

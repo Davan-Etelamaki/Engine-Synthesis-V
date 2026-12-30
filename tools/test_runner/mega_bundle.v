@@ -14,6 +14,11 @@ struct TestFnDecl {
 	returns_result bool
 }
 
+struct MegaEmittedFile {
+	filename string
+	content  string
+}
+
 struct MegaBundleSpec {
 	label      string
 	pkg_shards []GpuBundleSpec
@@ -22,10 +27,68 @@ struct MegaBundleSpec {
 	est_ms     i64
 }
 
+// mega_tier_for_pkg isolates each package into its own bundle across ccov,
+// cpu, and gpu modes so editing one subsystem never busts or recompiles
+// unrelated packages in a giant cross-package monolith.
 fn mega_tier_for_pkg(mode string, pkg string) string {
+	_ = mode
+	return pkg
+}
+
+// mega_tier_for_unit partitions src/integration into subsystem-isolated tiers and
+// separates pure own-package tests from tests importing external local src/* modules
+// so cross-package edits (e.g. draft.*) never bust pure leaf tests (e.g. src/contracts).
+fn mega_tier_for_unit(mode string, unit &GpuBundleUnit, local_src_mods map[string]bool) string {
+	if mode == 'cpu' && unit.pkg == 'src/integration' {
+		mut has_server := false
+		mut has_diff := false
+		mut has_model := false
+		mut has_kv_io := false
+		for _, mod_path in unit.import_path_by_alias {
+			if mod_path == 'server' || mod_path.starts_with('server.') {
+				has_server = true
+			} else if mod_path == 'diffusion' || mod_path.starts_with('diffusion.')
+				|| mod_path == 'multimodal' {
+				has_diff = true
+			} else if mod_path == 'model' || mod_path.starts_with('model.')
+				|| mod_path == 'scheduler' || mod_path.starts_with('scheduler.')
+				|| mod_path == 'planner' {
+				has_model = true
+			} else if mod_path == 'kv' || mod_path.starts_with('kv.') || mod_path == 'storage'
+				|| mod_path.starts_with('storage.') || mod_path == 'loader'
+				|| mod_path.starts_with('loader.') || mod_path == 'weight_reader' {
+				has_kv_io = true
+			}
+		}
+		if has_server {
+			return 'src/integration:server'
+		}
+		if has_diff {
+			return 'src/integration:diff'
+		}
+		if has_model {
+			return 'src/integration:model'
+		}
+		if has_kv_io {
+			return 'src/integration:kv_io'
+		}
+		return 'src/integration:leaf'
+	}
+	if mode == 'cpu' && unit.pkg != 'src' && local_src_mods.len > 0 {
+		for _, mod_path in unit.import_path_by_alias {
+			top := mod_path.all_before('.')
+			if local_src_mods[top] {
+				return '${unit.pkg}:ext'
+			}
+		}
+	}
+	return mega_tier_for_pkg(mode, unit.pkg)
+}
+
+// legacy_mega_tier_for_pkg reproduces the pre-upgrade coarse tier grouping
+// strictly for zero-bust pass-receipt promotion from existing .ok receipts.
+fn legacy_mega_tier_for_pkg(mode string, pkg string) string {
 	if mode == 'ccov' {
-		// Isolate each package into its own ccov bundle so src/server changes do
-		// not fuse with src/model+src/diffusion into a single >30s compile unit.
 		return pkg
 	}
 	if mode == 'gpu' {
@@ -70,7 +133,7 @@ fn mega_tier_for_pkg(mode string, pkg string) string {
 	return 'leaf_ops'
 }
 
-fn pack_unit_shards(units_in []GpuBundleUnit, target_shards int) [][]GpuBundleUnit {
+fn pack_unit_shards(units_in []GpuBundleUnit, target_shards int, multi_file bool, max_units_per_shard int) [][]GpuBundleUnit {
 	units := units_in.clone()
 	if units.len <= 1 {
 		return if units.len == 0 { [][]GpuBundleUnit{} } else { [units] }
@@ -78,7 +141,12 @@ fn pack_unit_shards(units_in []GpuBundleUnit, target_shards int) [][]GpuBundleUn
 	mut deg := []int{len: units.len}
 	for i := 0; i < units.len; i++ {
 		for j := i + 1; j < units.len; j++ {
-			if gpu_units_conflict(&units[i], &units[j]) {
+			has_conflict := if multi_file {
+				mega_units_conflict(&units[i], &units[j])
+			} else {
+				gpu_units_conflict(&units[i], &units[j])
+			}
+			if has_conflict {
 				deg[i]++
 				deg[j]++
 			}
@@ -111,7 +179,12 @@ fn pack_unit_shards(units_in []GpuBundleUnit, target_shards int) [][]GpuBundleUn
 	for u in sorted_units {
 		mut best_idx := -1
 		for si := 0; si < shards.len; si++ {
-			if shards[si].conflicts_with(&u) {
+			sh_conflict := if multi_file {
+				shards[si].conflicts_with_mega(&u)
+			} else {
+				shards[si].conflicts_with(&u)
+			}
+			if sh_conflict {
 				continue
 			}
 			if best_idx < 0 || shards[si].est_ms < shards[best_idx].est_ms
@@ -128,7 +201,49 @@ fn pack_unit_shards(units_in []GpuBundleUnit, target_shards int) [][]GpuBundleUn
 	}
 	mut out := [][]GpuBundleUnit{}
 	for sh in shards {
-		if sh.units.len > 0 {
+		if sh.units.len == 0 {
+			continue
+		}
+		if max_units_per_shard > 0 && sh.units.len > max_units_per_shard {
+			parts := (sh.units.len + max_units_per_shard - 1) / max_units_per_shard
+			mut subs := [][]GpuBundleUnit{len: parts}
+			mut sub_ms := []i64{len: parts}
+			mut by_ms := sh.units.clone()
+			by_ms.sort_with_compare(fn (a &GpuBundleUnit, b &GpuBundleUnit) int {
+				if a.est_ms != b.est_ms {
+					return if a.est_ms > b.est_ms { -1 } else { 1 }
+				}
+				if a.rel < b.rel {
+					return -1
+				}
+				if a.rel > b.rel {
+					return 1
+				}
+				return 0
+			})
+			for u in by_ms {
+				mut bi := -1
+				for pi := 0; pi < parts; pi++ {
+					if subs[pi].len >= max_units_per_shard {
+						continue
+					}
+					if bi < 0 || sub_ms[pi] < sub_ms[bi]
+						|| (sub_ms[pi] == sub_ms[bi] && subs[pi].len < subs[bi].len) {
+						bi = pi
+					}
+				}
+				if bi < 0 {
+					bi = 0
+				}
+				subs[bi] << u
+				sub_ms[bi] += u.est_ms
+			}
+			for sub in subs {
+				if sub.len > 0 {
+					out << sub
+				}
+			}
+		} else {
 			out << sh.units
 		}
 	}
@@ -400,12 +515,33 @@ fn has_option_test_prop(repo string, rel string) bool {
 
 fn is_transient_bundle_file(rel string) bool {
 	base := os.base(rel)
+	if base.starts_with('_es_mega_') && (base.ends_with('_tests.v')
+		|| base.ends_with('_dispatch.v') || base.ends_with('_test.v')) {
+		return true
+	}
 	return base.ends_with('_test.v') && (base.starts_with('_es_bundle_')
 		|| base.starts_with('_es_vcov_bundle_') || base.starts_with('_es_gpu_bundle_'))
 }
 
 fn plan_mega_bundles(repo string, test_files []string, mode string, excl_map map[string]bool, timings map[string]TimingRecord) []MegaBundleSpec {
+	return plan_mega_bundles_impl(repo, test_files, mode, excl_map, timings, false)
+}
+
+fn plan_legacy_mega_bundles(repo string, test_files []string, mode string, excl_map map[string]bool, timings map[string]TimingRecord) []MegaBundleSpec {
+	return plan_mega_bundles_impl(repo, test_files, mode, excl_map, timings, true)
+}
+
+fn plan_mega_bundles_impl(repo string, test_files []string, mode string, excl_map map[string]bool, timings map[string]TimingRecord, use_legacy_tiers bool) []MegaBundleSpec {
 	mut standalone := []MegaBundleSpec{}
+	mut local_src_mods := map[string]bool{}
+	if !use_legacy_tiers && mode == 'cpu' {
+		src_root := os.join_path(repo, 'src')
+		for name in (os.ls(src_root) or { []string{} }) {
+			if !name.starts_with('.') && os.is_dir(os.join_path(src_root, name)) {
+				local_src_mods[name] = true
+			}
+		}
+	}
 	// Key: tier|excl|pkg|mod
 	mut tier_pkgs := map[string]map[string][]GpuBundleUnit{}
 
@@ -450,7 +586,11 @@ fn plan_mega_bundles(repo string, test_files []string, mode string, excl_map map
 			}
 			continue
 		}
-		tier := mega_tier_for_pkg(mode, unit.pkg)
+		tier := if use_legacy_tiers {
+			legacy_mega_tier_for_pkg(mode, unit.pkg)
+		} else {
+			mega_tier_for_unit(mode, &unit, local_src_mods)
+		}
 		tgroup := '${tier}|${if excl { 'excl' } else { 'par' }}'
 		pkey := '${unit.pkg}|${unit.mod_name}'
 		if tgroup !in tier_pkgs {
@@ -477,7 +617,7 @@ fn plan_mega_bundles(repo string, test_files []string, mode string, excl_map map
 		pkeys.sort()
 
 		mut layers := [][]GpuBundleSpec{}
-		if mode == 'cpu' && tier == 'server' {
+		if use_legacy_tiers && mode == 'cpu' && tier == 'server' {
 			// Pack src/server (and src/server/*) into 1 shard first, then attach src/integration/truth.
 			mut ordered := []string{}
 			mut rest := []string{}
@@ -497,7 +637,7 @@ fn plan_mega_bundles(repo string, test_files []string, mode string, excl_map map
 				pkg := pp[0]
 				mod_name := pp[1]
 				tshards := 1
-				sh_list := pack_unit_shards(units, tshards)
+				sh_list := pack_unit_shards(units, tshards, false, 0)
 				for li, sh in sh_list {
 					for layers.len <= li {
 						layers << []GpuBundleSpec{}
@@ -511,14 +651,19 @@ fn plan_mega_bundles(repo string, test_files []string, mode string, excl_map map
 				pp := pk.split('|')
 				pkg := pp[0]
 				mod_name := pp[1]
-				tshards := if mode == 'gpu' && !excl && tier == 'gpu_leaf' && units.len >= 6 {
+				tshards := if mode == 'gpu' && !excl && (tier == 'gpu_leaf' || pkg == 'src/cuda')
+					&& units.len >= 6 {
 					6
-				} else if mode == 'gpu' && !excl && tier == 'gpu_modeldiff' && units.len >= 6 {
+				} else if mode == 'gpu' && !excl && (tier == 'gpu_modeldiff'
+					|| pkg == 'src/model' || pkg.starts_with('src/model/')
+					|| pkg == 'src/diffusion' || pkg.starts_with('src/diffusion/'))
+					&& units.len >= 6 {
 					2
 				} else {
 					1
 				}
-				sh_list := pack_unit_shards(units, tshards)
+				max_per_shard := if mode == 'cpu' && !use_legacy_tiers { 48 } else { 0 }
+				sh_list := pack_unit_shards(units, tshards, !use_legacy_tiers, max_per_shard)
 				for li, sh in sh_list {
 					for layers.len <= li {
 						layers << []GpuBundleSpec{}
@@ -762,31 +907,44 @@ fn rewrite_at_file_token(body string, real_abs_path string, repo_root string) st
 	return sb.str()
 }
 
-fn assemble_mega_pkg_source(repo string, pkg_spec GpuBundleSpec, is_main_pkg bool) !string {
+fn assemble_mega_pkg_files(repo string, pkg_spec GpuBundleSpec, is_main_pkg bool) ![]MegaEmittedFile {
+	mod_decl := if is_main_pkg { 'main' } else { pkg_spec.mod_name }
+	mod_tag := if is_main_pkg { 'main' } else { mega_mod_ident(pkg_spec.mod_name) }
 	mut seen_dir := map[string]bool{}
-	mut all_dirs := []string{}
-	mut seen_imp := map[string]bool{}
-	mut all_imps := []string{}
 	mut seen_c := map[string]bool{}
 	mut all_c := []string{}
 	mut all_fn_syms := map[string]bool{}
-	mut bodies := []string{cap: pkg_spec.files.len}
+	mut shard_alias_to_path := map[string]string{}
+	mut emitted := []MegaEmittedFile{cap: pkg_spec.files.len + 1}
 	mut file_tests := [][]TestFnDecl{cap: pkg_spec.files.len}
 	mut has_env := []bool{cap: pkg_spec.files.len}
 	mut any_env_mut := false
 
+	mut units := []GpuBundleUnit{cap: pkg_spec.files.len}
+	mut bodies := []string{cap: pkg_spec.files.len}
+	mut shard_syms := map[string]bool{}
 	for rel in pkg_spec.files {
 		unit, body := parse_gpu_bundle_unit(repo, rel, false, 0, true)!
+		for sym in unit.symbols {
+			if cidx := sym.index(':') {
+				shard_syms[sym[cidx + 1..]] = true
+			}
+		}
+		for imp_sym in unit.import_syms {
+			shard_syms[imp_sym] = true
+		}
+		units << unit
+		bodies << body
+	}
+
+	for fi, rel in pkg_spec.files {
+		unit := units[fi]
+		body := bodies[fi]
+		mut file_dirs := []string{}
 		for d in unit.directives {
 			if !seen_dir[d] {
 				seen_dir[d] = true
-				all_dirs << d
-			}
-		}
-		for imp in unit.imports {
-			if !seen_imp[imp] {
-				seen_imp[imp] = true
-				all_imps << imp
+				file_dirs << d
 			}
 		}
 		mut ckeys := unit.c_decls.keys()
@@ -807,19 +965,71 @@ fn assemble_mega_pkg_source(repo string, pkg_spec GpuBundleSpec, is_main_pkg boo
 		if unit.has_env_mutator {
 			any_env_mut = true
 		}
+		mut emitted_imps := []string{cap: unit.imports.len}
+		mut alias_renames := map[string]string{}
+		for imp in unit.imports {
+			ok_imp, _, mod_path, alias := parse_simple_import_line(imp)
+			if !ok_imp {
+				emitted_imps << imp
+				continue
+			}
+			if existing := shard_alias_to_path[alias] {
+				if existing != mod_path {
+					mut new_alias := 'es_imp_${mod_path.replace('.', '_')}'
+					mut suffix_i := 0
+					for ((new_alias in shard_alias_to_path) && shard_alias_to_path[new_alias] != mod_path)
+						|| (new_alias in unit.import_path_by_alias)
+						|| (new_alias in unit.local_decls)
+						|| (new_alias in shard_syms) {
+						suffix_i++
+						new_alias = 'es_imp_${mod_path.replace('.', '_')}_${suffix_i}'
+					}
+					alias_renames[alias] = new_alias
+					shard_alias_to_path[new_alias] = mod_path
+					emitted_imps << 'import ${mod_path} as ${new_alias}'
+				} else {
+					emitted_imps << imp
+				}
+			} else {
+				shard_alias_to_path[alias] = mod_path
+				emitted_imps << imp
+			}
+		}
 		upgraded, decls := upgrade_test_fns_to_result(body)
 		file_tests << decls
-		rewritten := rewrite_at_file_token(upgraded, os.join_path(repo, rel), repo)
-		bodies << '// === SOURCE: ${rel} ===\n${rewritten}'
+		mut rewritten := rewrite_at_file_token(upgraded, os.join_path(repo, rel), repo)
+		if alias_renames.len > 0 {
+			rewritten = rewrite_import_alias_qualifiers(rewritten, alias_renames)
+		}
+
+		mut fsb := strings.new_builder(rewritten.len + 512)
+		fsb.write_string('// Auto-generated isolated mega-bundle test file (source: ${rel}).\n')
+		fsb.write_string('module ${mod_decl}\n\n')
+		for imp in emitted_imps {
+			fsb.write_string(imp)
+			fsb.write_u8(`\n`)
+		}
+		if emitted_imps.len > 0 {
+			fsb.write_u8(`\n`)
+		}
+		for d in file_dirs {
+			fsb.write_string(d)
+			fsb.write_u8(`\n`)
+		}
+		if file_dirs.len > 0 {
+			fsb.write_u8(`\n`)
+		}
+		fsb.write_string('// === SOURCE: ${rel} ===\n')
+		fsb.write_string(rewritten)
+		emitted << MegaEmittedFile{
+			filename: '_es_mega_${mod_tag}_${fi}_tests.v'
+			content:  fsb.str()
+		}
 	}
 
 	tag := sha256.sum(pkg_spec.files.join('\n').bytes()).hex()[..8]
 	mut sfx := ''
 	if any_env_mut {
-		if !seen_imp['import os'] {
-			seen_imp['import os'] = true
-			all_imps << 'import os'
-		}
 		mut needs_sfx := 'es_benv_path' in all_fn_syms || 'es_benv_hex_enc' in all_fn_syms
 			|| 'es_benv_hex_dec' in all_fn_syms || 'es_benv_snap' in all_fn_syms
 			|| 'es_benv_clean' in all_fn_syms
@@ -833,23 +1043,11 @@ fn assemble_mega_pkg_source(repo string, pkg_spec GpuBundleSpec, is_main_pkg boo
 		}
 	}
 
-	mod_decl := if is_main_pkg { 'main' } else { pkg_spec.mod_name }
-	mut sb := strings.new_builder(65536)
-	sb.write_string('// Auto-generated isolated mega-bundle module (temporary symlink-farm unit).\n')
+	mut sb := strings.new_builder(4096)
+	sb.write_string('// Auto-generated isolated mega-bundle module dispatcher (temporary symlink-farm unit).\n')
 	sb.write_string('module ${mod_decl}\n\n')
-	for imp in all_imps {
-		sb.write_string(imp)
-		sb.write_u8(`\n`)
-	}
-	if all_imps.len > 0 {
-		sb.write_u8(`\n`)
-	}
-	for d in all_dirs {
-		sb.write_string(d)
-		sb.write_u8(`\n`)
-	}
-	if all_dirs.len > 0 {
-		sb.write_u8(`\n`)
+	if any_env_mut {
+		sb.write_string('import os\n\n')
 	}
 	for cd in all_c {
 		sb.write_string(cd)
@@ -887,13 +1085,10 @@ fn assemble_mega_pkg_source(repo string, pkg_spec GpuBundleSpec, is_main_pkg boo
 		sb.write_string('\tfor k, v in os.environ() {\n')
 		sb.write_string("\t\tlines << '\${${enc_fn}(k)}=\${${enc_fn}(v)}'\n\t}\n")
 		sb.write_string("\tos.write_file(${p_fn}(), lines.join('\\n')) or {}\n}\n\n")
-	}
-	for idx, b in bodies {
-		sb.write_string(b)
-		sb.write_u8(`\n`)
-		if any_env_mut && has_env[idx] {
-			p_fn := 'es_benv_path${sfx}'
-			dec_fn := 'es_benv_hex_dec${sfx}'
+		for idx := 0; idx < pkg_spec.files.len; idx++ {
+			if !has_env[idx] {
+				continue
+			}
 			sb.write_string('fn es_benv_restore_${idx}${sfx}() {\n')
 			sb.write_string('\traw := os.read_file(${p_fn}()) or { return }\n')
 			sb.write_string('\tmut snap := map[string]string{}\n')
@@ -906,8 +1101,6 @@ fn assemble_mega_pkg_source(repo string, pkg_spec GpuBundleSpec, is_main_pkg boo
 			sb.write_string('\t\tcur_v := cur[k] or { os.unsetenv(k); os.setenv(k, v, true); continue }\n')
 			sb.write_string('\t\tif cur_v != v {\n\t\t\tos.setenv(k, v, true)\n\t\t}\n\t}\n}\n\n')
 		}
-	}
-	if any_env_mut {
 		sb.write_string('fn es_benv_clean${sfx}() {\n')
 		sb.write_string('\tos.rm(es_benv_path${sfx}()) or {}\n}\n\n')
 	}
@@ -939,7 +1132,11 @@ fn assemble_mega_pkg_source(repo string, pkg_spec GpuBundleSpec, is_main_pkg boo
 		sb.write_string('\tes_benv_clean${sfx}()\n')
 	}
 	sb.write_string('}\n')
-	return sb.str()
+	emitted << MegaEmittedFile{
+		filename: '_es_mega_${mod_tag}_dispatch.v'
+		content:  sb.str()
+	}
+	return emitted
 }
 
 fn dir_contains_v_files(dir string) bool {
@@ -995,21 +1192,82 @@ fn mirror_src_tree(src_dir string, dst_dir string) ! {
 	}
 }
 
+fn mirror_src_tree_scoped(src_dir string, dst_dir string, rel_prefix string, expand_dirs map[string]bool) ! {
+	os.mkdir_all(dst_dir)!
+	entries := os.ls(src_dir)!
+	for name in entries {
+		if name.starts_with('_es_') {
+			continue
+		}
+		src_path := os.join_path(src_dir, name)
+		dst_path := os.join_path(dst_dir, name)
+		child_rel := '${rel_prefix}/${name}'
+		if os.is_link(src_path) {
+			if name.ends_with('_test.v') {
+				continue
+			}
+			os.symlink(src_path, dst_path)!
+		} else if os.is_dir(src_path) {
+			if child_rel in expand_dirs {
+				mirror_src_tree_scoped(src_path, dst_path, child_rel, expand_dirs)!
+			} else {
+				os.symlink(src_path, dst_path)!
+			}
+		} else if os.is_file(src_path) {
+			if name.ends_with('_test.v') {
+				continue
+			}
+			os.symlink(src_path, dst_path)!
+		}
+	}
+}
+
 fn create_mega_symlink_farm(repo string, farm_dir string) ! {
+	abs_repo := os.abs_path(repo)
 	os.mkdir_all(farm_dir)!
-	entries := os.ls(repo)!
+	entries := os.ls(abs_repo)!
 	for name in entries {
 		if name == 'src' || name == '.git' || name == '.v3cache' {
 			continue
 		}
-		os.symlink(os.join_path(repo, name), os.join_path(farm_dir, name))!
+		os.symlink(os.join_path(abs_repo, name), os.join_path(farm_dir, name))!
 	}
-	repo_src := os.join_path(repo, 'src')
+	repo_src := os.join_path(abs_repo, 'src')
 	if os.is_dir(repo_src) {
 		mirror_src_tree(repo_src, os.join_path(farm_dir, 'src'))!
 	} else {
 		os.mkdir_all(os.join_path(farm_dir, 'src'))!
 	}
+}
+
+fn create_mega_symlink_farm_scoped(repo string, farm_dir string, mega_shards []GpuBundleSpec) ! {
+	abs_repo := os.abs_path(repo)
+	os.mkdir_all(farm_dir)!
+	entries := os.ls(abs_repo)!
+	for name in entries {
+		if name == 'src' || name == '.git' || name == '.v3cache' {
+			continue
+		}
+		os.symlink(os.join_path(abs_repo, name), os.join_path(farm_dir, name))!
+	}
+	repo_src := os.join_path(abs_repo, 'src')
+	if !os.is_dir(repo_src) {
+		os.mkdir_all(os.join_path(farm_dir, 'src'))!
+		return
+	}
+	mut expand_dirs := map[string]bool{}
+	expand_dirs['src'] = true
+	for ps in mega_shards {
+		mut cur := ps.pkg
+		for cur.len > 0 && cur != '.' && cur != '/' {
+			expand_dirs[cur] = true
+			if cur == 'src' {
+				break
+			}
+			cur = os.dir(cur)
+		}
+	}
+	mirror_src_tree_scoped(repo_src, os.join_path(farm_dir, 'src'), 'src', expand_dirs)!
 }
 
 fn build_mega_entry_source(mega_shards []GpuBundleSpec) (string, bool) {
@@ -1051,7 +1309,7 @@ fn build_mega_entry_source(mega_shards []GpuBundleSpec) (string, bool) {
 fn (mut st RunnerState) compile_mega_test(job TestJob, worker_id int) (bool, i64, string) {
 	sw := time.new_stopwatch()
 	slug := job.tfile.replace('/', '__').replace(':', '_').replace('(', '_').replace(')', '')
-	vtmp := os.join_path(st.cfg.work_tmp, 'vt_mega_${st.cfg.mode}_${worker_id}_${job.idx}')
+	vtmp := os.join_path(st.cfg.work_tmp, 'vt_mega_${st.cfg.mode}_${os.getpid()}_${worker_id}_${job.idx}')
 	farm := os.join_path(vtmp, 'farm')
 	os.rmdir_all(vtmp) or {}
 	os.mkdir_all(vtmp) or {
@@ -1060,23 +1318,30 @@ fn (mut st RunnerState) compile_mega_test(job TestJob, worker_id int) (bool, i64
 	defer {
 		os.rmdir_all(vtmp) or {}
 	}
-	create_mega_symlink_farm(st.cfg.repo, farm) or {
-		return false, sw.elapsed().milliseconds(), 'mega symlink farm failed: ${err}'
+	if st.cfg.mode == 'ccov' {
+		create_mega_symlink_farm(st.cfg.repo, farm) or {
+			return false, sw.elapsed().milliseconds(), 'mega symlink farm failed: ${err}'
+		}
+	} else {
+		create_mega_symlink_farm_scoped(st.cfg.repo, farm, job.mega_shards) or {
+			return false, sw.elapsed().milliseconds(), 'mega symlink farm failed: ${err}'
+		}
 	}
 
 	for ps in job.mega_shards {
 		is_main := ps.pkg == 'src'
-		src_text := assemble_mega_pkg_source(st.cfg.repo, ps, is_main) or {
+		emitted_files := assemble_mega_pkg_files(st.cfg.repo, ps, is_main) or {
 			return false, sw.elapsed().milliseconds(), 'mega assemble failed (${ps.label}): ${err}'
 		}
-		mod_tag := if is_main { 'main' } else { mega_mod_ident(ps.mod_name) }
 		target_dir := os.join_path(farm, ps.pkg)
 		os.mkdir_all(target_dir) or {
 			return false, sw.elapsed().milliseconds(), 'mkdir farm pkg failed: ${err}'
 		}
-		mod_file := os.join_path(target_dir, '_es_mega_${mod_tag}_tests.v')
-		os.write_file(mod_file, src_text) or {
-			return false, sw.elapsed().milliseconds(), 'write mega module failed: ${err}'
+		for ef in emitted_files {
+			mod_file := os.join_path(target_dir, ef.filename)
+			os.write_file(mod_file, ef.content) or {
+				return false, sw.elapsed().milliseconds(), 'write mega module failed (${ef.filename}): ${err}'
+			}
 		}
 	}
 	if st.cfg.mode == 'ccov' {
@@ -1144,6 +1409,8 @@ fn (mut st RunnerState) compile_mega_test(job TestJob, worker_id int) (bool, i64
 		mut args := []string{}
 		if ccm == 'ccov' {
 			append_ccov_v_args(env['ES_COV_LINK_CC'], mut args)
+		} else if ccm == 'gcc_o2' && st.cfg.mode == 'gpu' {
+			append_gpu_o2_cc_args(mut args)
 		} else {
 			append_preferred_cc_args(ccm, mut args)
 		}

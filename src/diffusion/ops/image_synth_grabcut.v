@@ -766,36 +766,36 @@ fn jbu_upsample_gpu(guide_rgba []u8, hi_w int, hi_h int, lo_mask []u8, lo_w int,
 		lo_bytes := u64(lo_n) * 4
 		guide_bytes := u64(hi_n) * 3 * 4
 		out_bytes := u64(hi_n) * 4
-		d_lo := cuda_upload_opt(lo_f.data, lo_bytes) or {
+		stream := ops_create_stream() or {
+			eprintln('[diffusion] jbu_upsample stream create failed: ${err}')
+			return none
+		}
+		mut d_ptrs := []voidptr{cap: 3}
+		defer { ops_cleanup_gpu(stream, d_ptrs) }
+		d_lo := ops_upload_tracked(lo_f.data, lo_bytes, stream, mut d_ptrs) or {
 			eprintln('[diffusion] jbu_upsample upload d_lo (${lo_bytes}) failed: ${err}')
 			return none
 		}
-		defer {
-			cuda.free_device(d_lo)
-		}
-		d_guide := cuda_upload_opt(guide_rgb.data, guide_bytes) or {
+		d_guide := ops_upload_tracked(guide_rgb.data, guide_bytes, stream, mut d_ptrs) or {
 			eprintln('[diffusion] jbu_upsample upload d_guide (${guide_bytes}) failed: ${err}')
 			return none
 		}
-		defer {
-			cuda.free_device(d_guide)
-		}
-		d_out := cuda.malloc_device(out_bytes) or {
+		d_out := ops_alloc_tracked(out_bytes, mut d_ptrs) or {
 			eprintln('[diffusion] jbu_upsample malloc d_out (${out_bytes}) failed: ${err}')
 			return none
 		}
-		defer {
-			cuda.free_device(d_out)
-		}
 		rc := unsafe {
 			cuda.jbu_mask_upsample_f32(&f32(d_lo), &f32(d_guide), &f32(d_out), lo_w, lo_h, hi_w,
-				hi_h, 2, f32(1.0), f32(30.0), cuda.Stream(nil))
+				hi_h, 2, f32(1.0), f32(30.0), stream)
 		}
 		if rc != 0 {
 			return none
 		}
 		mut out_f := []f32{len: hi_n}
-		if cuda.memcpy_sync(out_f.data, d_out, out_bytes, cuda.cuda_memcpy_device_to_host) != 0 {
+		if cuda.memcpy_async(out_f.data, d_out, out_bytes, cuda.cuda_memcpy_device_to_host, stream) != 0 {
+			return none
+		}
+		if cuda.stream_synchronize(stream) != 0 {
 			return none
 		}
 		mut out := []u8{len: hi_n}

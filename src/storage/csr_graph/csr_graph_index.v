@@ -1,7 +1,8 @@
-module storage
+module csr_graph
 
 import contracts
 import math
+import sys
 
 // Embedding-pruned CSR proximity graph index, LDG block-aligned node relayout,
 // primitive byte-offset passage map, and on-demand embedding recomputation
@@ -209,7 +210,7 @@ pub fn (g &CsrProximityGraph) serialize_pruned_bytes() []u8 {
 	for v in g.neighbors {
 		csr_append_u32_le(mut buf, u32(v))
 	}
-	chk := crc32c(buf)
+	chk := sys.crc32c(buf)
 	csr_append_u32_le(mut buf, chk)
 	return buf
 }
@@ -229,7 +230,7 @@ pub fn deserialize_pruned_csr_graph(data []u8) !CsrProximityGraph {
 	}
 	payload_len := data.len - 4
 	stored_crc := csr_read_u32_le(data, payload_len)!
-	calc_crc := crc32c(data[0..payload_len])
+	calc_crc := sys.crc32c(data[0..payload_len])
 	if stored_crc != calc_crc {
 		return error('CSR graph CRC32C mismatch: stored=0x${stored_crc:08x} calc=0x${calc_crc:08x}')
 	}

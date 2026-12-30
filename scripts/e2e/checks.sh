@@ -720,7 +720,7 @@ extract_responses_sse_text() {
 		: > "$out_file"
 		return 1
 	fi
-	local delta_txt
+	local delta_txt="" delta_rc=0
 	delta_txt="$( ( set -o pipefail; printf '%s\n' "$json_lines" | jq -Rsrj '
 		[split("\n")[] | select(length > 0) | fromjson? // empty] as $evs
 		| (if ($evs | any(.type == "response.reasoning_summary_text.delta"))
@@ -730,7 +730,12 @@ extract_responses_sse_text() {
 		| if (.type == $r_ev or .type == "response.output_text.delta")
 			then (.delta // "")
 		  else empty end
-	' ) 2>/dev/null || true)"
+	' ) )" || delta_rc=$?
+	if [[ "$delta_rc" -ne 0 ]]; then
+		: > "$out_file"
+		echo "[e2e/checks] extract_responses_sse_text: delta jq failed rc=${delta_rc} for ${sse_file}" >&2
+		return "$delta_rc"
+	fi
 	if [[ -n "$delta_txt" ]]; then
 		printf '%s' "$delta_txt" > "$out_file"
 		return 0

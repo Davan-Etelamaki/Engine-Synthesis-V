@@ -879,86 +879,113 @@ pub fn handle_chat_completions(mut ctx OpenAiProtocolState, req http.Request) ht
 			return wire.err_resp(.service_unavailable, 'consensus callbacks are not wired', 'callback_unwired')
 		}
 		mut qsamples := []contracts.QuorumSample{cap: 3}
-		qsamples << contracts.QuorumSample{
-			index:         0
-			text:          content_str
-			tool_calls:    parsed_tcs
-			finish_reason: finish_reason
-			logprob_sum:   0.0
+		mut saw_overloaded := finish_reason == 'overloaded'
+		mut saw_gen_error := finish_reason in ['error', 'fault', 'cancelled']
+		if !saw_gen_error && !saw_overloaded {
+			qsamples << contracts.QuorumSample{
+				index:         0
+				text:          content_str
+				tool_calls:    parsed_tcs
+				finish_reason: finish_reason
+				logprob_sum:   0.0
+			}
 		}
 		for qi := 1; qi < 3; qi++ {
+			if saw_gen_error {
+				break
+			}
+			if disc_fn := init_extras.is_disconnected {
+				if disc_fn() {
+					saw_gen_error = true
+					break
+				}
+			}
 			mut q_params := params
 			if q_params.seed >= 0 {
 				q_params.seed += i64(qi)
 			}
 			qd, _, qc, _, _, qfin, _, _, _ := ctx.run_scheduled_request_with_meta(prompt, &q_params,
 				loop_dec, ban_eos, tools_json, response_format_json, &init_extras)
-			if qfin != 'overloaded' {
-				mut qcsb := strings.new_builder(128)
-				mut qtcs := []contracts.ParsedToolCall{}
-				for d in qd {
-					if d.content.len > 0 {
-						qcsb.write_string(d.content)
-					}
-					if tc := d.tool_call {
-						qtcs << tc
-					}
+			if qfin == 'overloaded' {
+				saw_overloaded = true
+				continue
+			}
+			comp_toks += qc
+			if qfin in ['error', 'fault', 'cancelled'] {
+				saw_gen_error = true
+				break
+			}
+			mut qcsb := strings.new_builder(128)
+			mut qtcs := []contracts.ParsedToolCall{}
+			for d in qd {
+				if d.content.len > 0 {
+					qcsb.write_string(d.content)
 				}
-				mut q_text := qcsb.str()
-				if qtcs.len == 0 && q_text.len > 0 {
-					q_det := if wire_dialect == .auto_detect {
-						ctx.cognition_ops.detect_wire_dialect(q_text)
-					} else {
-						wire_dialect
-					}
-					if q_det != .qwen && q_det != .auto_detect {
-						q_tr_d, _ := ctx.cognition_ops.parse_with_wire_dialect(q_text, q_det, !tool_choice_none)
-						mut q_tr_c := strings.new_builder(q_text.len)
-						for td in q_tr_d {
-							if td.content.len > 0 {
-								q_tr_c.write_string(td.content)
-							}
-							if tc := td.tool_call {
-								if !tool_choice_none && (parallel_tool_calls || qtcs.len == 0) {
-									qtcs << tc
-								}
+				if tc := d.tool_call {
+					qtcs << tc
+				}
+			}
+			mut q_text := qcsb.str()
+			if qtcs.len == 0 && q_text.len > 0 {
+				q_det := if wire_dialect == .auto_detect {
+					ctx.cognition_ops.detect_wire_dialect(q_text)
+				} else {
+					wire_dialect
+				}
+				if q_det != .qwen && q_det != .auto_detect {
+					q_tr_d, _ := ctx.cognition_ops.parse_with_wire_dialect(q_text, q_det, !tool_choice_none)
+					mut q_tr_c := strings.new_builder(q_text.len)
+					for td in q_tr_d {
+						if td.content.len > 0 {
+							q_tr_c.write_string(td.content)
+						}
+						if tc := td.tool_call {
+							if !tool_choice_none && (parallel_tool_calls || qtcs.len == 0) {
+								qtcs << tc
 							}
 						}
-						q_text = q_tr_c.str()
 					}
+					q_text = q_tr_c.str()
 				}
-				qsamples << contracts.QuorumSample{
-					index:         qi
-					text:          q_text
-					tool_calls:    qtcs
-					finish_reason: qfin
-					logprob_sum:   -f64(qi) * 0.01
-				}
-				_ = qc
+			}
+			qsamples << contracts.QuorumSample{
+				index:         qi
+				text:          q_text
+				tool_calls:    qtcs
+				finish_reason: qfin
+				logprob_sum:   -f64(qi) * 0.01
 			}
 		}
-		qres := ctx.cognition_ops.select_quorum2_consensus(qsamples)
-		quorum_reached = qres.quorum_reached
-		mut chosen_idx := qres.selected_index
-		if !qres.quorum_reached && qsamples.len >= 2 {
-			mut mbr_cands := []string{cap: qsamples.len}
-			for qs in qsamples {
-				mbr_cands << qs.text
+		if qsamples.len > 0 {
+			qres := ctx.cognition_ops.select_quorum2_consensus(qsamples)
+			quorum_reached = qres.quorum_reached
+			mut chosen_idx := qres.selected_index
+			if !qres.quorum_reached && qsamples.len >= 2 {
+				mut mbr_cands := []string{cap: qsamples.len}
+				for qs in qsamples {
+					mbr_cands << qs.text
+				}
+				mbr_res := ctx.cognition_ops.mbr_select_candidate(mbr_cands, .f1)
+				if mbr_res.selected_index >= 0 && mbr_res.selected_index < qsamples.len {
+					chosen_idx = mbr_res.selected_index
+				}
 			}
-			mbr_res := ctx.cognition_ops.mbr_select_candidate(mbr_cands, .f1)
-			if mbr_res.selected_index >= 0 && mbr_res.selected_index < qsamples.len {
-				chosen_idx = mbr_res.selected_index
+			if chosen_idx >= 0 && chosen_idx < qsamples.len {
+				winner := qsamples[chosen_idx]
+				content_str = winner.text
+				parsed_tcs = winner.tool_calls
+				finish_reason = winner.finish_reason
+				tc_json_list = []string{}
+				for idx, tc in parsed_tcs {
+					tc_json_list << infra.encode_tool_call_json_with_schema_hooks(ctx.tool_parser_hooks, tc, idx, 'call_${req_id}_q_${idx}',
+						infra.find_tool_schema_json(tools, tc.name))
+				}
 			}
-		}
-		if chosen_idx >= 0 && chosen_idx < qsamples.len {
-			winner := qsamples[chosen_idx]
-			content_str = winner.text
-			parsed_tcs = winner.tool_calls
-			tc_json_list = []string{}
-			for idx, tc in parsed_tcs {
-				tc_json_list << infra.encode_tool_call_json_with_schema_hooks(ctx.tool_parser_hooks, tc, idx, 'call_${req_id}_q_${idx}',
-					infra.find_tool_schema_json(tools, tc.name))
+		} else {
+			if saw_overloaded && !saw_gen_error {
+				return wire.err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded')
 			}
+			return wire.err_resp(.internal_server_error, 'All quorum consensus samples failed', 'generation_failed')
 		}
 	}
 	guarded_content, out_guard := ctx.apply_output_security_guards(req_map, '/v1/chat/completions',
@@ -979,7 +1006,16 @@ pub fn handle_chat_completions(mut ctx OpenAiProtocolState, req http.Request) ht
 		return wire.err_resp(.service_unavailable, 'cognition_ops.audit_before_submit callback is not wired', 'callback_unwired')
 	}
 	audit_res := ctx.cognition_ops.audit_before_submit(content_str, parsed_tcs, false)
-	audit_ok := audit_res.passed && out_guard.audit_passed && reason_guard.audit_passed
+	mut audit_ok := audit_res.passed && out_guard.audit_passed && reason_guard.audit_passed
+	// Fail closed only when a required output guard is unwired; heuristic
+	// audit_before_submit and wired guard findings return sanitized HTTP 200
+	// with X-ESV-Audit-Passed: false so truncated code fences / finish_reason=length
+	// never hard-fail with HTTP 503.
+	if 'output_guard_unwired' in out_guard.audit_reasons
+		|| 'output_guard_unwired' in reason_guard.audit_reasons {
+		return wire.err_resp(.service_unavailable, 'Output security guard unavailable',
+			'output_guard_failed')
+	}
 	mut msg_sb := strings.new_builder(256)
 	msg_sb.write_string('{"role":"assistant","content":${wire.jstr(content_str)}')
 	if reason_str.len > 0 {
@@ -1025,9 +1061,13 @@ pub fn handle_chat_completions(mut ctx OpenAiProtocolState, req http.Request) ht
 			cp.content_str, cp.parsed_tcs, cp.finish_reason)
 		c_reason_str, c_reason_guard := ctx.apply_output_security_guards(req_map, '/v1/chat/completions', prompt,
 			cp.reason_str, []contracts.ParsedToolCall{}, cp.finish_reason)
-		if !c_content_guard.audit_passed || !c_reason_guard.audit_passed {
-			return wire.err_resp(.service_unavailable, 'Output security guard unavailable or rejected response',
+		if 'output_guard_unwired' in c_content_guard.audit_reasons
+			|| 'output_guard_unwired' in c_reason_guard.audit_reasons {
+			return wire.err_resp(.service_unavailable, 'Output security guard unavailable',
 				'output_guard_failed')
+		}
+		if !c_content_guard.audit_passed || !c_reason_guard.audit_passed {
+			audit_ok = false
 		}
 		c_tcs := cp.tc_json_list
 		c_eff_fin := cp.finish_reason

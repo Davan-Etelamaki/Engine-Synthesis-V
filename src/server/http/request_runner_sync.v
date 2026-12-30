@@ -27,6 +27,61 @@ pub fn (mut h Handler) compute_http_budget(prompt_tokens int, cached_prefix_toke
 	})
 }
 
+// Validate requested candidate token IDs fit within vocab_size when vocab_size > 0.
+fn validate_candidate_token_ids(candidate_token_ids []u32, vocab_size int) ! {
+	if vocab_size <= 0 {
+		return
+	}
+	for tid in candidate_token_ids {
+		if u64(tid) >= u64(vocab_size) {
+			return error('candidate token id ${tid} out of range for vocab size ${vocab_size}')
+		}
+	}
+}
+
+// Extract logits for requested_ids from either full-vocab logits (is_full_vocab=true)
+// or packed candidate logits (is_full_vocab=false), failing closed on empty, missing, or OOB IDs.
+pub fn extract_candidate_logits_for_ids(raw_logits []f32, requested_ids []u32, packed_idx_map map[u32]int, packed_len int, is_full_vocab bool) ![]f32 {
+	if requested_ids.len == 0 {
+		return error('candidate_token_ids must not be empty')
+	}
+	if raw_logits.len == 0 {
+		return error('candidate logits unavailable (got 0, want ${requested_ids.len})')
+	}
+	if is_full_vocab {
+		mut out := []f32{len: requested_ids.len}
+		for ci, tid in requested_ids {
+			if u64(tid) >= u64(raw_logits.len) {
+				return error('candidate token id ${tid} out of range for logits len ${raw_logits.len}')
+			}
+			out[ci] = raw_logits[int(tid)]
+		}
+		return out
+	}
+	if packed_len > 0 && raw_logits.len == packed_len {
+		if packed_idx_map.len > 0 {
+			mut out := []f32{len: requested_ids.len}
+			for ci, tid in requested_ids {
+				uidx := packed_idx_map[tid] or {
+					return error('candidate token id ${tid} missing from packed_idx_map')
+				}
+				if uidx < 0 || uidx >= raw_logits.len {
+					return error('candidate token id ${tid} mapped to out-of-range packed idx ${uidx} (len ${raw_logits.len})')
+				}
+				out[ci] = raw_logits[uidx]
+			}
+			return out
+		}
+		if raw_logits.len == requested_ids.len {
+			return raw_logits.clone()
+		}
+	}
+	if packed_len == 0 && packed_idx_map.len == 0 && raw_logits.len == requested_ids.len {
+		return raw_logits.clone()
+	}
+	return error('candidate logits unavailable (got ${raw_logits.len}, want ${requested_ids.len})')
+}
+
 pub fn (mut h Handler) run_decision_logits(prompt string, candidate_token_ids []u32) !([]f32, int, int, int) {
 	if candidate_token_ids.len == 0 {
 		return error('candidate_token_ids must not be empty')
@@ -53,6 +108,11 @@ pub fn (mut h Handler) run_decision_logits(prompt string, candidate_token_ids []
 	}
 	if cand_logits.len == candidate_token_ids.len {
 		return cand_logits, prompt_tokens, max_ctx, res_pages
+	}
+	if cand_logits.len > candidate_token_ids.len {
+		extracted := extract_candidate_logits_for_ids(cand_logits, candidate_token_ids,
+			map[u32]int{}, 0, true)!
+		return extracted, prompt_tokens, max_ctx, res_pages
 	}
 	if h.opts.infer_fn != none || (h.opts.model == unsafe { nil } && h.opts.forward_fn != none) {
 		mut out_txt := ''
@@ -235,6 +295,9 @@ fn (mut h Handler) run_scheduled_request_full(prompt string, params &contracts.S
 }
 
 fn (mut h Handler) check_request_disconnected(extras &infra.RequestForwardExtras) bool {
+	if h.infra_st != unsafe { nil } && h.infra_st.is_shutdown_requested() {
+		return true
+	}
 	if disc_fn := extras.is_disconnected {
 		return disc_fn()
 	}
@@ -242,19 +305,17 @@ fn (mut h Handler) check_request_disconnected(extras &infra.RequestForwardExtras
 }
 
 pub fn (mut h Handler) record_recent_request(prompt_toks int, comp_toks int, ttft_ms f64, dec_tps f64, finish_reason string) {
-	h.metrics.mu.@lock()
-	if h.infra_st.recent_reqs.len >= 32 {
-		h.infra_st.recent_reqs.delete(0)
+	if h.infra_st == unsafe { nil } {
+		return
 	}
-	h.infra_st.recent_reqs << infra.RecentRequestEntry{
+	h.infra_st.record_recent_request(infra.RecentRequestEntry{
 		timestamp_ms:      time.now().unix_milli()
 		prompt_tokens:     prompt_toks
 		completion_tokens: comp_toks
 		ttft_ms:           ttft_ms
 		decode_tps:        dec_tps
 		finish_reason:     finish_reason
-	}
-	h.metrics.mu.unlock()
+	})
 }
 
 pub fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &contracts.SamplerParams, loop_dec contracts.LoopDecision, ban_eos bool, tools_json string, response_format_json string, extras &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, []f32, int, int, []infra.TokenLogprob, string, int) {
@@ -284,14 +345,10 @@ pub fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &co
 	h.metrics.mu.@lock()
 	h.metrics.requests_total++
 	h.metrics.active_jobs++
-	active_now := h.metrics.active_jobs
-	mut gh_ptr := h.metrics.gpu_health
 	h.metrics.prompt_tokens_total += u64(prompt_ids.len)
 	h.metrics.publish_snapshot_locked()
 	h.metrics.mu.unlock()
-	if gh_ptr != unsafe { nil } {
-		gh_ptr.set_active_requests(active_now)
-	}
+	h.metrics.sync_gpu_health_active_requests()
 
 	defer {
 		h.metrics.mu.@lock()
@@ -299,12 +356,9 @@ pub fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &co
 			h.metrics.active_jobs--
 		}
 		active_after := h.metrics.active_jobs
-		mut gh_after_ptr := h.metrics.gpu_health
 		h.metrics.publish_snapshot_locked()
 		h.metrics.mu.unlock()
-		if gh_after_ptr != unsafe { nil } {
-			gh_after_ptr.set_active_requests(active_after)
-		}
+		h.metrics.sync_gpu_health_active_requests()
 		if active_after == 0 {
 			h.notify_active_jobs_drained()
 		}
@@ -473,9 +527,10 @@ pub fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &co
 	}
 
 	mut cancel_epoch := extras.cancel_epoch
-	if job_id >= 0 && h.infra_st.cancel_pipe != unsafe { nil } {
+	if job_id >= 0 {
+		mut cp := h.infra_st.ensure_cancel_pipe('run_scheduled_request_full_meta')
 		if cancel_epoch <= 0 {
-			cancel_epoch = h.infra_st.cancel_pipe.register_job(job_id)
+			cancel_epoch = cp.register_job(job_id)
 		}
 		h.fwd_state.mu.@lock()
 		if mut jst := h.fwd_state.jobs[job_id] {
@@ -855,6 +910,10 @@ pub fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &co
 					if tail.len > 0 {
 						step_chunks << tail
 					}
+					break
+				}
+				if h.infra_st != unsafe { nil } && h.infra_st.is_shutdown_requested() {
+					fin_reason = 'cancelled'
 					break
 				}
 				mut step_err := ''

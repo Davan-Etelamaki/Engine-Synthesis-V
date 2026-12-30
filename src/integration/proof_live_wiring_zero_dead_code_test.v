@@ -30,6 +30,7 @@ import scheduler.core as sched_core
 import server.http as srv_http
 import server.security
 import storage
+import storage.csr_graph
 import strings
 import tokenizer
 
@@ -337,15 +338,15 @@ fn test_live_wiring_handler_grammar_repair_auth_and_mcp() {
 					levels: [nbs]
 				}
 			}
-			raw_graph := storage.build_pruned_csr_graph(nodes, 0, dim)!
-			graph, relayout := storage.ldg_partition_and_relayout(&raw_graph, contracts.LdgPartitionConfig{})!
+			raw_graph := csr_graph.build_pruned_csr_graph(nodes, 0, dim)!
+			graph, relayout := csr_graph.ldg_partition_and_relayout(&raw_graph, contracts.LdgPartitionConfig{})!
 			mut relayout_passages := [][]u8{cap: raw_passages.len}
 			for new_id in 0 .. raw_passages.len {
 				orig_id := if new_id < relayout.new_to_old.len { relayout.new_to_old[new_id] } else { new_id }
 				relayout_passages << raw_passages[orig_id]
 			}
-			pmap := storage.build_passage_offset_map(relayout_passages)
-			hits, stats := storage.beam_search_on_demand(&graph, &pmap, query_vec, contracts.BeamSearchConfig{
+			pmap := csr_graph.build_passage_offset_map(relayout_passages)
+			hits, stats := csr_graph.beam_search_on_demand(&graph, &pmap, query_vec, contracts.BeamSearchConfig{
 				top_k:     top_k
 				ef_search: if top_k * 2 > 8 { top_k * 2 } else { 8 }
 			}, embed_fn)!

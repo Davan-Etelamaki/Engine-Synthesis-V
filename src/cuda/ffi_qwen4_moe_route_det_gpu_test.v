@@ -54,18 +54,22 @@ fn wave220b_cpu_ref(
 	top_k int,
 	norm_topk_prob bool
 ) ([]i32, []f32, f32) {
+	mut h_f32 := []f32{len: hidden_dim}
+	for j in 0 .. hidden_dim {
+		h_f32[j] = wave220b_f16_to_f32(h_hidden[j])
+	}
 	mut logits := []f32{len: num_experts}
 	for e in 0 .. num_experts {
 		mut acc := f32(0.0)
 		base := e * hidden_dim
 		for j in 0 .. hidden_dim {
-			acc += wave220b_f16_to_f32(h_hidden[j]) * wave220b_f16_to_f32(h_gate_w[base + j])
+			acc += h_f32[j] * wave220b_f16_to_f32(h_gate_w[base + j])
 		}
 		logits[e] = acc
 	}
 	mut sg_dot := f32(0.0)
 	for j in 0 .. hidden_dim {
-		sg_dot += wave220b_f16_to_f32(h_hidden[j]) * wave220b_f16_to_f32(h_sg_w[j])
+		sg_dot += h_f32[j] * wave220b_f16_to_f32(h_sg_w[j])
 	}
 	sg_val := f32(1.0 / (1.0 + math.exp(f64(-sg_dot))))
 
@@ -362,7 +366,7 @@ fn test_gpu_wave247_moe_route_hidden2048_fastpaths() {
 			mut ref_wts_all := []f32{len: out_elems}
 			mut ref_sg_all := []f32{len: rows}
 			for r in 0 .. rows {
-				h_row := h_hidden_all[r * hidden_dim..(r + 1) * hidden_dim]
+				h_row := unsafe { h_hidden_all[r * hidden_dim..(r + 1) * hidden_dim] }
 				r_ids, r_wts, r_sg := wave220b_cpu_ref(h_row, h_gate_w, h_sg_w, hidden_dim,
 					num_experts, top_k, norm_flag != 0)
 				for k in 0 .. out_stride {
@@ -842,31 +846,44 @@ fn w226a_rel_l2_f32(got []u16, want []f32, n int, label string) f64 {
 fn w226a_cpu_moe_ref(h_x []u16, h_ids []i32, h_wts []f32, w_gate [][]f32, w_up [][]f32, w_dn [][]f32, rows int, hidden_dim int, inter_dim int, top_k int) []f32 {
 	mut out := []f32{len: rows * hidden_dim}
 	mut act := []f32{len: inter_dim}
-	for r in 0 .. rows {
-		for k in 0 .. top_k {
-			eid := int(h_ids[r * top_k + k])
-			wt := h_wts[r * top_k + k]
-			wg := w_gate[eid]
-			wu := w_up[eid]
-			wd := w_dn[eid]
-			for j in 0 .. inter_dim {
-				mut g_acc := f32(0.0)
-				mut u_acc := f32(0.0)
-				gu_off := j * hidden_dim
-				for d in 0 .. hidden_dim {
-					xv := w226a_f16_to_f32(h_x[r * hidden_dim + d])
-					g_acc += xv * wg[gu_off + d]
-					u_acc += xv * wu[gu_off + d]
-				}
-				act[j] = w226a_silu(g_acc) * u_acc
-			}
-			for d in 0 .. hidden_dim {
-				mut d_acc := f32(0.0)
-				dn_off := d * inter_dim
+	mut x_f32 := []f32{len: rows * hidden_dim}
+	for i in 0 .. rows * hidden_dim {
+		x_f32[i] = w226a_f16_to_f32(h_x[i])
+	}
+	unsafe {
+		xp := &f32(x_f32.data)
+		ap := &f32(act.data)
+		op := &f32(out.data)
+		for r in 0 .. rows {
+			xr := xp + r * hidden_dim
+			orow := op + r * hidden_dim
+			for k in 0 .. top_k {
+				eid := int(h_ids[r * top_k + k])
+				wt := h_wts[r * top_k + k]
+				wgp := &f32(w_gate[eid].data)
+				wup := &f32(w_up[eid].data)
+				wdp := &f32(w_dn[eid].data)
 				for j in 0 .. inter_dim {
-					d_acc += act[j] * wd[dn_off + j]
+					mut g_acc := f32(0.0)
+					mut u_acc := f32(0.0)
+					gu_off := j * hidden_dim
+					wgr := wgp + gu_off
+					wur := wup + gu_off
+					for d in 0 .. hidden_dim {
+						xv := xr[d]
+						g_acc += xv * wgr[d]
+						u_acc += xv * wur[d]
+					}
+					ap[j] = w226a_silu(g_acc) * u_acc
 				}
-				out[r * hidden_dim + d] += wt * d_acc
+				for d in 0 .. hidden_dim {
+					mut d_acc := f32(0.0)
+					wdr := wdp + d * inter_dim
+					for j in 0 .. inter_dim {
+						d_acc += ap[j] * wdr[j]
+					}
+					orow[d] += wt * d_acc
+				}
 			}
 		}
 	}
@@ -1055,9 +1072,9 @@ fn test_wave226a_moe_grouped_use_det_and_gu_sk1_parity_and_graph_replays() {
 				assert stream_synchronize(stream) == 0
 			}
 
+			cpu_ref := w226a_cpu_moe_ref(h_x, h_ids, h_wts, w_gate, w_up, w_dn, max_rows, hidden_dim, inter_dim, top_k)
 			for rows in [4, 8] {
 				out_n := rows * hidden_dim
-				cpu_ref := w226a_cpu_moe_ref(h_x, h_ids, h_wts, w_gate, w_up, w_dn, rows, hidden_dim, inter_dim, top_k)
 
 				mut h_poison := []u16{len: out_n + canary_n, init: nan_h}
 				for c in 0 .. canary_n {

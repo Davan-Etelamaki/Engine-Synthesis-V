@@ -11,9 +11,38 @@ import diffusion.cpu_arch
 import diffusion.gpu_sd_flux
 import diffusion.gpu_weights
 
-fn gop_vram_free() u64 {
-	free_b, _ := cuda.mem_info_bytes() or { panic('mem_info_bytes failed: ${err}') }
-	return free_b
+// Process-local tracked device allocation counters (immune to shared-GPU
+// concurrent VRAM allocations from other processes that jitter cudaMemGetInfo).
+fn C.cuda_host_live_device_bytes() u64
+fn C.cuda_host_live_device_count() u64
+
+struct GopVramBaseline {
+	device_bytes u64
+	device_count u64
+	workspace    u64
+	lt_handles   u32
+}
+
+fn gop_vram_baseline() GopVramBaseline {
+	return GopVramBaseline{
+		device_bytes: C.cuda_host_live_device_bytes()
+		device_count: C.cuda_host_live_device_count()
+		workspace:    cuda.es_diff_live_workspace_bytes(unsafe { nil })
+		lt_handles:   cuda.es_diff_live_lt_handle_count(unsafe { nil })
+	}
+}
+
+fn gop_assert_zero_vram_leak(label string, base GopVramBaseline, peak_bytes u64, peak_count u64, stream cuda.Stream) {
+	assert peak_bytes > base.device_bytes && peak_count > base.device_count, '${label}: positive control failed (base=${base.device_bytes}/${base.device_count} peak=${peak_bytes}/${peak_count})'
+	cur_bytes := C.cuda_host_live_device_bytes()
+	cur_count := C.cuda_host_live_device_count()
+	ws_stream := cuda.es_diff_live_workspace_bytes(stream)
+	lt_stream := cuda.es_diff_live_lt_handle_count(stream)
+	cur_ws := cuda.es_diff_live_workspace_bytes(unsafe { nil })
+	cur_lt := cuda.es_diff_live_lt_handle_count(unsafe { nil })
+	assert cur_bytes == base.device_bytes && cur_count == base.device_count, '${label}: tracked device alloc leak: bytes ${base.device_bytes}->${cur_bytes}, count ${base.device_count}->${cur_count}'
+	assert ws_stream == 0 && lt_stream == 0, '${label}: residual stream workspace=${ws_stream} handles=${lt_stream}'
+	assert cur_ws == base.workspace && cur_lt == base.lt_handles, '${label}: diffusion workspace/handle leak: ws ${base.workspace}->${cur_ws}, lt ${base.lt_handles}->${cur_lt}'
 }
 
 // gpu_flux_forward_into is a test-only single-batch eager wrapper delegating to gpu_flux_forward_core.
@@ -318,7 +347,7 @@ fn test_oracle_parity_sd35_lora_and_controlnet() {
 		},
 	]
 
-	mut free_steady := u64(0)
+	vram_base := gop_vram_baseline()
 	for iter in 0 .. 3 {
 		stream := cuda.stream_create_non_blocking()
 		d_nf := cuda.malloc_device(u64(sizeof(int))) or { panic(err) }
@@ -414,6 +443,8 @@ fn test_oracle_parity_sd35_lora_and_controlnet() {
 			}, stream) or { failed_missing_cn = true }
 			assert failed_missing_cn, 'sd35 must fail-fast when ControlNet requested without weights'
 		}
+		peak_bytes := C.cuda_host_live_device_bytes()
+		peak_count := C.cuda_host_live_device_count()
 		sd35_scope.free_all()
 		gop_free_ptrs([d_lat, d_ctx, d_pool, d_ctrl, d_out])
 		gop_free_ptrs(la_ptrs)
@@ -422,11 +453,9 @@ fn test_oracle_parity_sd35_lora_and_controlnet() {
 		gpu_weights.free_gpu_weights(mut cn_gw)
 		cuda.free_device(d_nf)
 		release_diffusion_stream(stream)
-		if iter == 0 {
-			free_steady = gop_vram_free()
-		}
+		gop_assert_zero_vram_leak('sd35 iter=${iter}', vram_base, peak_bytes, peak_count,
+			stream)
 	}
-	assert gop_vram_free() + 1024 * 1024 >= free_steady, 'sd35 steady-state VRAM leak across 2 cycles: free_after=${gop_vram_free()} < free_steady=${free_steady} - 1MiB'
 }
 
 // Scope: Oracle parity for FLUX.3 Klein, Flux.1, and Flux.2 full multi-block DiTs on GPU.

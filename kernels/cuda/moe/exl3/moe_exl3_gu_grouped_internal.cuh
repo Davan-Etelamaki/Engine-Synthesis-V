@@ -238,7 +238,8 @@ inline void gu_rot_x_on_release(int cur_dev, cudaStream_t s) {
 inline bool gu_ensure_buf(
     void** slot_ptr, size_t* slot_cap, bool* slot_pinned,
     size_t need_bytes, size_t alloc_bytes, bool zero_init,
-    cudaStream_t stream, bool capturing, int dev, es_internal::EsRetiredBuf** retired)
+    cudaStream_t stream, bool capturing, int dev, es_internal::EsRetiredBuf** retired,
+    std::unique_lock<std::mutex>& lock)
 {
     if (*slot_ptr != nullptr && *slot_cap >= need_bytes) {
         if (capturing) {
@@ -255,8 +256,17 @@ inline bool gu_ensure_buf(
         return false;
     }
     if (zero_init && cudaMemsetAsync(new_ptr, 0, alloc_bytes, stream) != cudaSuccess) {
+        lock.unlock();
         (void)cudaGetLastError();
-        (void)cudaFree(new_ptr);
+        if (!es_internal::es_is_stream_capturing(stream) &&
+            cudaStreamSynchronize(stream) == cudaSuccess) {
+            (void)cudaFree(new_ptr);
+        } else {
+            lock.lock();
+            es_internal::moe_retire_or_free_ptr(new_ptr, dev, retired, true);
+            lock.unlock();
+        }
+        (void)cudaGetLastError();
         return false;
     }
     if (*slot_ptr != nullptr) {

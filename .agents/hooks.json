@@ -1,0 +1,42 @@
+{
+  "orchestrator-readonly": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "../scripts/gates/release_integrity/orchestrator_readonly_hook.sh",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "../scripts/gates/release_integrity/orchestrator_readonly_hook.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "single-compile-no-loops": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "../scripts/gates/release_integrity/single_compile_hook.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

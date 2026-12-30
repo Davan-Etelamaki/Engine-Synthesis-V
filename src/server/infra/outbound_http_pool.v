@@ -15,6 +15,7 @@ const outbound_async_close_max_pending = 128
 const dns_policy_max_ttl_sec = i64(86400)
 const dns_policy_max_entries = 1024
 const robots_cache_max_entries = 256
+const robots_cache_max_disallowed = 256
 pub const robots_cache_ttl_ns = i64(3600) * 1_000_000_000
 
 pub struct OutboundPoolKey {
@@ -177,10 +178,33 @@ fn enqueue_evicted_conns(mut cq AsyncCloseQueue, conns []&net.TcpConn, now_ns i6
 	}
 }
 
+pub fn (mut p OutboundConnPool) close_all() {
+	mut to_close := []&net.TcpConn{}
+	p.mu.@lock()
+	for _, list in p.entries {
+		for e in list {
+			if e.conn != unsafe { nil } {
+				to_close << e.conn
+			}
+		}
+	}
+	p.entries = map[string][]OutboundPoolEntry{}
+	p.total = 0
+	mut cq := p.async_close_queue
+	p.mu.unlock()
+	for mut c in to_close {
+		close_pooled_conn_logged(mut c)
+	}
+	if cq != unsafe { nil } {
+		cq.drain_due(0, true)
+	}
+}
+
 pub fn (mut p OutboundConnPool) take_idle_conn(key OutboundPoolKey, now_ns i64) ?&net.TcpConn {
 	sk := key.str_key()
 	p.mu.@lock()
 	evicted := p.prune_locked(now_ns)
+	mut dead_conns := []&net.TcpConn{}
 	mut found := &net.TcpConn(unsafe { nil })
 	if mut list := p.entries[sk] {
 		for list.len > 0 {
@@ -201,8 +225,7 @@ pub fn (mut p OutboundConnPool) take_idle_conn(key OutboundPoolKey, now_ns i64) 
 				break
 			}
 			if e.conn != unsafe { nil } {
-				mut dead := e.conn
-				close_pooled_conn_logged(mut dead)
+				dead_conns << e.conn
 			}
 		}
 	}
@@ -211,6 +234,9 @@ pub fn (mut p OutboundConnPool) take_idle_conn(key OutboundPoolKey, now_ns i64) 
 	}
 	mut cq := p.async_close_queue
 	p.mu.unlock()
+	for mut dead in dead_conns {
+		close_pooled_conn_logged(mut dead)
+	}
 	enqueue_evicted_conns(mut cq, evicted, now_ns)
 	if found != unsafe { nil } {
 		return found
@@ -221,6 +247,14 @@ pub fn (mut p OutboundConnPool) take_idle_conn(key OutboundPoolKey, now_ns i64) 
 pub fn (mut p OutboundConnPool) return_idle_conn(mut infra_st ServerInfraState, key OutboundPoolKey, mut conn net.TcpConn, now_ns i64, healthy bool) {
 	if !healthy {
 		mut cq := infra_st.async_close_queue
+		if cq == unsafe { nil } {
+			p.mu.@lock()
+			if p.async_close_queue == unsafe { nil } {
+				p.async_close_queue = &AsyncCloseQueue{}
+			}
+			cq = p.async_close_queue
+			p.mu.unlock()
+		}
 		cq.enqueue(mut conn, now_ns)
 		drained := cq.drain_due(now_ns, false)
 		if drained > 0 {
@@ -234,11 +268,13 @@ pub fn (mut p OutboundConnPool) return_idle_conn(mut infra_st ServerInfraState, 
 	mut evicted_all := p.prune_locked(now_ns)
 	if p.total >= p.max_total {
 		mut oldest_k := ''
-		mut oldest_ns := now_ns
+		mut oldest_ns := i64(0)
+		mut found_oldest := false
 		for k, list in p.entries {
-			if list.len > 0 && (oldest_k.len == 0 || list[0].last_used_ns < oldest_ns) {
+			if list.len > 0 && (!found_oldest || list[0].last_used_ns < oldest_ns) {
 				oldest_k = k
 				oldest_ns = list[0].last_used_ns
+				found_oldest = true
 			}
 		}
 		if oldest_k.len > 0 {
@@ -429,6 +465,9 @@ pub fn (mut rc RobotsTxtCache) put(origin string, body string, now_ns i64) {
 		} else if in_wildcard && low.starts_with('disallow:') {
 			p := ln['disallow:'.len..].trim_space()
 			if p.len > 0 {
+				if disallowed.len >= robots_cache_max_disallowed {
+					break
+				}
 				disallowed << p
 			}
 		}

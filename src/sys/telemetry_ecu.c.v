@@ -105,6 +105,8 @@ fn current_runtime_dir_config() RuntimeDirConfig {
 	return g_runtime_dir_cfg.get() or { RuntimeDirConfig{} }
 }
 
+const nvml_sample_cache_ttl_ns = i64(1_000_000_000)
+
 pub struct NvmlProbe {
 pub mut:
 	cfg ?NvmlProbeConfig
@@ -123,6 +125,9 @@ mut:
 	fn_clock       voidptr
 	fn_mem         voidptr
 	fn_throttle    voidptr
+	cached_sample  NvmlSample
+	cached_mono_ns i64
+	has_cached     bool
 }
 
 // desktop_compositor_present_with_config detects an active desktop session (X11 or Wayland)
@@ -272,6 +277,11 @@ pub fn (mut p NvmlProbe) sample() NvmlSample {
 			gated_reason: if p.gated_reason.len > 0 { p.gated_reason } else { 'desktop_safe' }
 		}
 	}
+	now_ns := time.sys_mono_now()
+	if p.has_cached && now_ns >= p.cached_mono_ns
+		&& (now_ns - p.cached_mono_ns) < nvml_sample_cache_ttl_ns {
+		return p.cached_sample
+	}
 	mut gpu_util := 0
 	mut mem_util := 0
 	if p.fn_util != unsafe { nil } {
@@ -332,7 +342,7 @@ pub fn (mut p NvmlProbe) sample() NvmlSample {
 			throttle_mask = mask
 		}
 	}
-	return NvmlSample{
+	sample := NvmlSample{
 		available:      true
 		gpu_util_pct:   gpu_util
 		mem_util_pct:   mem_util
@@ -344,6 +354,10 @@ pub fn (mut p NvmlProbe) sample() NvmlSample {
 		vram_total_mib: vram_total_mib
 		throttle_mask:  throttle_mask
 	}
+	p.cached_sample = sample
+	p.cached_mono_ns = now_ns
+	p.has_cached = true
+	return sample
 }
 
 pub fn (mut p NvmlProbe) close() {
@@ -360,8 +374,19 @@ pub fn (mut p NvmlProbe) close() {
 	}
 	p.lib_handle = unsafe { nil }
 	p.dev_handle = unsafe { nil }
+	p.fn_shutdown = unsafe { nil }
+	p.fn_util = unsafe { nil }
+	p.fn_temp = unsafe { nil }
+	p.fn_power = unsafe { nil }
+	p.fn_power_limit = unsafe { nil }
+	p.fn_clock = unsafe { nil }
+	p.fn_mem = unsafe { nil }
+	p.fn_throttle = unsafe { nil }
 	p.available = false
 	p.initialized = false
+	p.cached_sample = NvmlSample{}
+	p.cached_mono_ns = 0
+	p.has_cached = false
 }
 
 pub fn (s &NvmlSample) to_json() string {
@@ -403,7 +428,6 @@ pub fn write_shm_telemetry_with_config(port int, payload_json string, cfg Runtim
 	}
 	C.chmod(dir.str, 0o700)
 	path := shm_telemetry_path_with_config(port, cfg)
-	tmp_path := '${path}.tmp.${os.getpid()}'
 	mut buf := []u8{len: shm_telemetry_size}
 	// Header: 4B magic "ESV1", 4B payload_len (LE), 8B unix_ms (LE)
 	buf[0] = `E`
@@ -423,11 +447,55 @@ pub fn write_shm_telemetry_with_config(port int, payload_json string, cfg Runtim
 	for i := 0; i < payload_len; i++ {
 		buf[16 + i] = payload_json[i]
 	}
-	os.write_file_array(tmp_path, buf)!
-	C.chmod(tmp_path.str, 0o600)
-	os.mv(tmp_path, path) or {
-		os.rm(tmp_path) or {}
-		return err
+	tid := current_thread_id()
+	pid := os.getpid()
+	mut fd := -1
+	mut tmp_path := ''
+	for attempt := u64(0); attempt < 16; attempt++ {
+		seq := u64(time.sys_mono_now()) + attempt
+		tmp_path = '${path}.tmp.${pid}.${tid}.${seq}'
+		fd = C.open(&char(tmp_path.str), C.O_WRONLY | C.O_CREAT | C.O_EXCL | safe_io_flags,
+			u32(0o600))
+		if fd >= 0 {
+			break
+		}
+		if C.errno != C.EEXIST {
+			return error('shm telemetry tmp open failed: ${tmp_path} (errno=${C.errno})')
+		}
+	}
+	if fd < 0 {
+		return error('shm telemetry tmp open exhausted retries for ${path}')
+	}
+	mut written := 0
+	for written < buf.len {
+		nw := C.pwrite(fd, unsafe { voidptr(u64(buf.data) + u64(written)) },
+			u64(buf.len - written), i64(written))
+		if nw < 0 {
+			if C.errno == C.EINTR {
+				continue
+			}
+			err_no := C.errno
+			_ = C.close(fd)
+			safe_io_remove_tmp_checked(tmp_path, 'telemetry_ecu.shm')
+			return error('shm telemetry pwrite failed: ${tmp_path} (errno=${err_no})')
+		}
+		if nw == 0 {
+			_ = C.close(fd)
+			safe_io_remove_tmp_checked(tmp_path, 'telemetry_ecu.shm')
+			return error('shm telemetry short write: ${written}/${buf.len}')
+		}
+		written += int(nw)
+	}
+	fs_rc := C.fsync(fd)
+	cl_rc := C.close(fd)
+	if fs_rc != 0 || cl_rc != 0 {
+		safe_io_remove_tmp_checked(tmp_path, 'telemetry_ecu.shm')
+		return error('shm telemetry fsync/close failed: ${tmp_path}')
+	}
+	if C.rename(&char(tmp_path.str), &char(path.str)) != 0 {
+		err_no := C.errno
+		safe_io_remove_tmp_checked(tmp_path, 'telemetry_ecu.shm')
+		return error('shm telemetry atomic rename failed: ${tmp_path} -> ${path} (errno=${err_no})')
 	}
 	return path
 }
@@ -489,11 +557,24 @@ pub mut:
 	has_sample      bool
 }
 
+pub fn (mut ecu AdaptiveEcu) evaluate_with_mode(mode PowerMode, temp_c int, active_batch int, is_prefill bool) EcuAction {
+	ecu.mu.@lock()
+	defer {
+		ecu.mu.unlock()
+	}
+	ecu.mode = mode
+	return ecu.evaluate_locked(temp_c, active_batch, is_prefill)
+}
+
 pub fn (mut ecu AdaptiveEcu) evaluate(temp_c int, active_batch int, is_prefill bool) EcuAction {
 	ecu.mu.@lock()
 	defer {
 		ecu.mu.unlock()
 	}
+	return ecu.evaluate_locked(temp_c, active_batch, is_prefill)
+}
+
+fn (mut ecu AdaptiveEcu) evaluate_locked(temp_c int, active_batch int, is_prefill bool) EcuAction {
 	if !ecu.has_sample {
 		ecu.smoothed_temp_c = f32(temp_c)
 		ecu.has_sample = true

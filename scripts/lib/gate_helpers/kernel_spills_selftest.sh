@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Self-test suite extracted from scripts/check_kernel_spills.sh.
 # Sourced exclusively when --self-test is requested.
+set -o pipefail
 
 _cks_run_self_test() {
     clean_res=$'arch = sm_120a\nFunction _Z20moe_exl3_down_accumv:\n  REG:64 STACK:0 SHARED:1024 LOCAL:0\n'
@@ -26,7 +27,7 @@ _cks_run_self_test() {
     fi
     multi_out="$(printf '%s' "${multi_arch}" | check_resource_stream "self-test-multi-arch")"
     for ak in sm_87 sm_89 sm_120a; do
-        if ! printf '%s\n' "${multi_out}" | grep -q "\[${ak}\].*STACK:0 LOCAL:0"; then
+        if ! awk -v pat="\\[${ak}\\].*STACK:0 LOCAL:0" 'BEGIN { ok = 0 } $0 ~ pat { ok = 1 } END { exit (ok ? 0 : 1) }' <<< "${multi_out}"; then
             echo "FAIL: self-test multi-arch output missing STACK:0 LOCAL:0 for ${ak}" >&2
             printf '%s\n' "${multi_out}" >&2
             exit 1
@@ -97,7 +98,7 @@ _cks_run_self_test() {
     multi_pdl_dual_bad=$'\t\tFunction : _Z26exl3_gemv_fast_wide_kernelv\n        /*0040*/ LDG.E.128 R4, [R2] ;\n        /*0080*/ ACQBULK ;\n\t\tFunction : _Z31exl3_gemv_fast_wide_dual_kernelv\n        /*0040*/ MOV R4, RZ ;\n        /*0080*/ ACQBULK ;\n'
     multi_pdl_specs=$'gemv_exl3_wide\texl3_gemv_fast_wide\texl3_gemv_fast_wide_dual\ngemv_exl3_dual\texl3_gemv_fast_wide_dual\t'
     multi_pdl_out="$(printf '%s' "${multi_pdl_ok}" | check_pdl_sass_multi_stream "self-test-multi-pdl" "${multi_pdl_specs}")"
-    if ! printf '%s\n' "${multi_pdl_out}" | grep -q "\[PASS\] self-test-multi-pdl:gemv_exl3_wide: 1 "; then
+    if [[ "${multi_pdl_out}" != *"[PASS] self-test-multi-pdl:gemv_exl3_wide: 1 "* ]]; then
         echo "FAIL: self-test multi-stream PDL wide count mismatch" >&2
         printf '%s\n' "${multi_pdl_out}" >&2
         exit 1

@@ -133,14 +133,39 @@ pub fn (s &Scheduler) model_stage_breakdown() contracts.StageBreakdownDto {
 	}
 }
 
-// expert_heat_sampling_mode reports the active MoE expert-heat sampling mode truthfully.
+// TelemetryProbeStatus distinguishes wired live probes from unwired telemetry slots.
+pub enum TelemetryProbeStatus {
+	unwired
+	active
+}
+
+// telemetry_probe_status reports wiring status for expert-heat and vision-cache probes.
+pub fn (s &Scheduler) telemetry_probe_status() (TelemetryProbeStatus, TelemetryProbeStatus) {
+	heat_st := if s.on_expert_heat_mode != none {
+		TelemetryProbeStatus.active
+	} else {
+		TelemetryProbeStatus.unwired
+	}
+	vis_st := if s.on_vision_cache_len != none {
+		TelemetryProbeStatus.active
+	} else {
+		TelemetryProbeStatus.unwired
+	}
+	return heat_st, vis_st
+}
+
+// expert_heat_sampling_mode reports the active MoE expert-heat sampling mode from the live probe.
 pub fn (s &Scheduler) expert_heat_sampling_mode() string {
-	_ = s
+	if cb := s.on_expert_heat_mode {
+		return cb()
+	}
 	return 'unavailable'
 }
 
-// vision_cache_len returns cached vision encoder entry count (0 when no vision cache is wired).
+// vision_cache_len returns cached vision encoder entry count from the live probe (0 when unwired).
 pub fn (s &Scheduler) vision_cache_len() int {
-	_ = s
+	if cb := s.on_vision_cache_len {
+		return cb()
+	}
 	return 0
 }

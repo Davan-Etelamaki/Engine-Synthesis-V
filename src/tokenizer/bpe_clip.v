@@ -19,6 +19,9 @@ fn (mut t BpeTokenizer) build_eow_tables() {
 	}
 	// Purge non-EOW warm_words populated before end_of_word_suffix was applied.
 	t.word_cache.clear()
+	t.word_cache_order.clear()
+	t.word_cache_head = 0
+	t.word_cache_bytes = 0
 	t.short_cache.clear()
 	t.shared_cache = new_bpe_word_cache()
 }

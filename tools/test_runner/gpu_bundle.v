@@ -117,6 +117,22 @@ fn update_brace_depth(line string, start_depth int, start_bc int) (int, int) {
 	return depth, bc
 }
 
+fn extract_param_list_decls(params string, mut decls map[string]bool) {
+	for part in params.split(',') {
+		mut p := part.trim_space()
+		if p.starts_with('mut ') {
+			p = p[4..].trim_space()
+		}
+		if p.starts_with('shared ') {
+			p = p[7..].trim_space()
+		}
+		id := read_ident(p, 0)
+		if id.len > 0 && id != '_' {
+			decls[id] = true
+		}
+	}
+}
+
 fn extract_line_local_decls(trimmed string, mut decls map[string]bool) {
 	if trimmed.len == 0 || trimmed.starts_with('//') || trimmed.starts_with('/*')
 		|| trimmed.starts_with('import ') || trimmed.starts_with('module ') {
@@ -155,23 +171,55 @@ fn extract_line_local_decls(trimmed string, mut decls map[string]bool) {
 			}
 		}
 	}
-	// Check for function parameters: `fn foo(a Type, mut b Type)`.
-	if trimmed.starts_with('fn ') || trimmed.starts_with('pub fn ') {
-		if lp := trimmed.index('(') {
-			if rp := trimmed.index_after(')', lp) {
-				params := trimmed[lp + 1..rp]
-				for part in params.split(',') {
-					mut p := part.trim_space()
-					if p.starts_with('mut ') {
-						p = p[4..].trim_space()
+	// Check for function/method/closure parameters: `fn foo(a T)`, `fn (r T) m(a T)`, `cb := fn (a T)`.
+	mut scan := 0
+	for scan < trimmed.len {
+		fpos := trimmed.index_after('fn ', scan) or { break }
+		if fpos > 0 && is_ident_char(trimmed[fpos - 1]) {
+			scan = fpos + 3
+			continue
+		}
+		mut p := skip_ws(trimmed, fpos + 3)
+		// Optional closure capture list `fn [a, b] (...)`.
+		if p < trimmed.len && trimmed[p] == `[` {
+			rb := trimmed.index_after(']', p) or { break }
+			p = skip_ws(trimmed, rb + 1)
+		}
+		if p >= trimmed.len {
+			break
+		}
+		if trimmed[p] == `(` {
+			rp := trimmed.index_after(')', p) or { break }
+			extract_param_list_decls(trimmed[p + 1..rp], mut decls)
+			// Method declaration `fn (r Type) m(core Other)` has a second `(...)` after the method name.
+			mut after := skip_ws(trimmed, rp + 1)
+			mname := read_ident(trimmed, after)
+			if mname.len > 0 {
+				after = skip_ws(trimmed, after + mname.len)
+				if after < trimmed.len && trimmed[after] == `[` {
+					if grb := trimmed.index_after(']', after) {
+						after = skip_ws(trimmed, grb + 1)
 					}
-					id := read_ident(p, 0)
-					if id.len > 0 {
-						decls[id] = true
+				}
+				if after < trimmed.len && trimmed[after] == `(` {
+					if rp2 := trimmed.index_after(')', after) {
+						extract_param_list_decls(trimmed[after + 1..rp2], mut decls)
+						scan = rp2 + 1
+						continue
 					}
 				}
 			}
+			scan = rp + 1
+			continue
 		}
+		if lp := trimmed.index_after('(', p) {
+			if rp := trimmed.index_after(')', lp) {
+				extract_param_list_decls(trimmed[lp + 1..rp], mut decls)
+				scan = rp + 1
+				continue
+			}
+		}
+		scan = fpos + 3
 	}
 }
 
@@ -232,6 +280,252 @@ fn parse_simple_import_line(trimmed string) (bool, string, string, string) {
 		'import ${mod_path} as ${alias}'
 	}
 	return true, norm_imp, mod_path, alias
+}
+
+fn unit_has_module_sym(syms []string, name string) bool {
+	fn_k := 'fn:${name}'
+	const_k := 'const:${name}'
+	type_k := 'type:${name}'
+	for s in syms {
+		if s == fn_k || s == const_k || s == type_k {
+			return true
+		}
+	}
+	return false
+}
+
+// mega_units_conflict checks module-level conflicts for multi-file mega-bundles
+// where each source test is emitted into its own .v file. Per-file import aliases
+// (both differing aliases for the same module and colliding aliases for different
+// modules, which assemble_mega_pkg_files disambiguates per-file to avoid V 0.5.3's
+// module-wide type-alias cgen bug) do not split shards unless a colliding alias is
+// also shadowed by a local_decl or a module-level symbol/C-decl conflicts.
+fn mega_units_conflict(a &GpuBundleUnit, b &GpuBundleUnit) bool {
+	for sym in a.symbols {
+		if sym in b.symbols {
+			return true
+		}
+	}
+	// V 0.5.3 cgen bug workaround: `tools/es_cli/cli_tools.v` imports `kv.core as kv`
+	// (aliasing a dotted module to its own parent segment). Mixing `es_cli` in the same
+	// shard as files importing `kv.core`/`diffusion.core` triggers double-expansion in
+	// V's `resolve_imported_type_text` (`kv__core__core__RadixImageSpan`). Keep `es_cli`
+	// importers in their own conflict-isolated shard.
+	if ('es_cli' in a.import_alias_by_path) != ('es_cli' in b.import_alias_by_path) {
+		return true
+	}
+	for alias, path in a.import_path_by_alias {
+		if existing := b.import_path_by_alias[alias] {
+			if existing != path && (alias in a.local_decls || alias in b.local_decls) {
+				return true
+			}
+		}
+	}
+	for imp in a.import_syms {
+		if unit_has_module_sym(b.symbols, imp) {
+			return true
+		}
+	}
+	for imp in b.import_syms {
+		if unit_has_module_sym(a.symbols, imp) {
+			return true
+		}
+	}
+	for cname, decl in a.c_decls {
+		if existing := b.c_decls[cname] {
+			if existing != decl {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+struct InterpFrame {
+	quote u8
+mut:
+	depth int
+}
+
+// rewrite_import_alias_qualifiers rewrites per-file module qualifiers `alias.` -> `new_alias.`
+// in code and `${...}` string interpolations while preserving comments, raw/plain strings,
+// rune literals, `#flag` lines, and member accesses (`obj.alias.field`).
+fn rewrite_import_alias_qualifiers(body string, renames map[string]string) string {
+	if renames.len == 0 {
+		return body
+	}
+	mut sb := strings.new_builder(body.len + 128)
+	mut i := 0
+	n := body.len
+	mut quote := u8(0)
+	mut is_raw := false
+	mut bc := 0
+	mut line_comment := false
+	mut at_line_start := true
+	mut interp_stack := []InterpFrame{}
+	for i < n {
+		c := body[i]
+		if line_comment {
+			sb.write_u8(c)
+			if c == `\n` {
+				line_comment = false
+				at_line_start = true
+			}
+			i++
+			continue
+		}
+		if bc > 0 {
+			sb.write_u8(c)
+			if c == `/` && i + 1 < n && body[i + 1] == `*` {
+				sb.write_u8(body[i + 1])
+				bc++
+				i += 2
+				continue
+			}
+			if c == `*` && i + 1 < n && body[i + 1] == `/` {
+				sb.write_u8(body[i + 1])
+				bc--
+				i += 2
+				continue
+			}
+			if c == `\n` {
+				at_line_start = true
+			}
+			i++
+			continue
+		}
+		if quote != 0 {
+			if !is_raw && c == `\\` && i + 1 < n {
+				sb.write_u8(c)
+				sb.write_u8(body[i + 1])
+				i += 2
+				continue
+			}
+			if !is_raw && quote != `\`` && c == `$` && i + 1 < n && body[i + 1] == `{` {
+				sb.write_u8(c)
+				sb.write_u8(`{`)
+				interp_stack << InterpFrame{
+					quote: quote
+					depth: 0
+				}
+				quote = 0
+				at_line_start = false
+				i += 2
+				continue
+			}
+			sb.write_u8(c)
+			if c == quote {
+				quote = 0
+				is_raw = false
+			}
+			if c == `\n` {
+				at_line_start = true
+			}
+			i++
+			continue
+		}
+		if interp_stack.len > 0 {
+			if c == `{` {
+				interp_stack[interp_stack.len - 1].depth++
+				sb.write_u8(c)
+				at_line_start = false
+				i++
+				continue
+			}
+			if c == `}` {
+				if interp_stack[interp_stack.len - 1].depth == 0 {
+					frame := interp_stack.pop()
+					quote = frame.quote
+					is_raw = false
+					sb.write_u8(c)
+					i++
+					continue
+				}
+				interp_stack[interp_stack.len - 1].depth--
+				sb.write_u8(c)
+				at_line_start = false
+				i++
+				continue
+			}
+		}
+		if at_line_start && c == `#` && ((i + 5 <= n && body[i..i + 5] == '#flag')
+			|| (i + 8 <= n && body[i..i + 8] == '#include')
+			|| (i + 7 <= n && body[i..i + 7] == '#insert')
+			|| (i + 7 <= n && body[i..i + 7] == '#define')) {
+			for i < n {
+				fc := body[i]
+				sb.write_u8(fc)
+				i++
+				if fc == `\n` {
+					at_line_start = true
+					break
+				}
+			}
+			continue
+		}
+		if c == `/` && i + 1 < n && body[i + 1] == `/` {
+			line_comment = true
+			at_line_start = false
+			sb.write_u8(c)
+			sb.write_u8(body[i + 1])
+			i += 2
+			continue
+		}
+		if c == `/` && i + 1 < n && body[i + 1] == `*` {
+			bc++
+			at_line_start = false
+			sb.write_u8(c)
+			sb.write_u8(body[i + 1])
+			i += 2
+			continue
+		}
+		if (c == `r` || c == `c`) && i + 1 < n && (body[i + 1] == `'` || body[i + 1] == `"`)
+			&& (i == 0 || !is_ident_char(body[i - 1])) {
+			quote = body[i + 1]
+			is_raw = c == `r`
+			at_line_start = false
+			sb.write_u8(c)
+			sb.write_u8(body[i + 1])
+			i += 2
+			continue
+		}
+		if c == `'` || c == `"` || c == `\`` {
+			quote = c
+			is_raw = false
+			at_line_start = false
+			sb.write_u8(c)
+			i++
+			continue
+		}
+		if (c >= `a` && c <= `z`) || (c >= `A` && c <= `Z`) || c == `_` {
+			prev_is_dot_or_id := i > 0 && (body[i - 1] == `.` || is_ident_char(body[i - 1]))
+			mut end := i + 1
+			for end < n && is_ident_char(body[end]) {
+				end++
+			}
+			tok := body[i..end]
+			if !prev_is_dot_or_id && end < n && body[end] == `.` {
+				if repl := renames[tok] {
+					sb.write_string(repl)
+					at_line_start = false
+					i = end
+					continue
+				}
+			}
+			sb.write_string(tok)
+			at_line_start = false
+			i = end
+			continue
+		}
+		sb.write_u8(c)
+		if c == `\n` {
+			at_line_start = true
+		} else if c != ` ` && c != `\t` {
+			at_line_start = false
+		}
+		i++
+	}
+	return sb.str()
 }
 
 fn gpu_units_conflict(a &GpuBundleUnit, b &GpuBundleUnit) bool {
@@ -475,14 +769,56 @@ fn parse_gpu_bundle_unit(repo string, rel string, excl_gpu bool, est_ms i64, wan
 
 struct ShardAccum {
 mut:
-	units                []GpuBundleUnit
-	symbols              map[string]bool
-	import_syms          map[string]bool
-	import_path_by_alias map[string]string
-	import_alias_by_path map[string]string
-	local_decls          map[string]bool
-	c_decls              map[string]string
-	est_ms               i64
+	units                    []GpuBundleUnit
+	symbols                  map[string]bool
+	import_syms              map[string]bool
+	import_path_by_alias     map[string]string
+	colliding_import_aliases map[string]bool
+	import_alias_by_path     map[string]string
+	local_decls              map[string]bool
+	c_decls                  map[string]string
+	est_ms                   i64
+}
+
+fn (s &ShardAccum) conflicts_with_mega(u &GpuBundleUnit) bool {
+	for sym in u.symbols {
+		if sym in s.symbols {
+			return true
+		}
+	}
+	if s.units.len > 0 {
+		if ('es_cli' in s.import_alias_by_path) != ('es_cli' in u.import_alias_by_path) {
+			return true
+		}
+	}
+	for alias, path in u.import_path_by_alias {
+		if alias in s.colliding_import_aliases && alias in u.local_decls {
+			return true
+		}
+		if existing := s.import_path_by_alias[alias] {
+			if existing != path && (alias in u.local_decls || alias in s.local_decls) {
+				return true
+			}
+		}
+	}
+	for imp in u.import_syms {
+		if 'fn:${imp}' in s.symbols || 'const:${imp}' in s.symbols || 'type:${imp}' in s.symbols {
+			return true
+		}
+	}
+	for imp, _ in s.import_syms {
+		if unit_has_module_sym(u.symbols, imp) {
+			return true
+		}
+	}
+	for cname, decl in u.c_decls {
+		if existing := s.c_decls[cname] {
+			if existing != decl {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 fn (s &ShardAccum) conflicts_with(u &GpuBundleUnit) bool {
@@ -534,7 +870,13 @@ fn (mut s ShardAccum) add(u GpuBundleUnit) {
 		s.import_syms[imp] = true
 	}
 	for alias, path in u.import_path_by_alias {
-		s.import_path_by_alias[alias] = path
+		if existing := s.import_path_by_alias[alias] {
+			if existing != path {
+				s.colliding_import_aliases[alias] = true
+			}
+		} else {
+			s.import_path_by_alias[alias] = path
+		}
 	}
 	for mod_path, alias in u.import_alias_by_path {
 		s.import_alias_by_path[mod_path] = alias

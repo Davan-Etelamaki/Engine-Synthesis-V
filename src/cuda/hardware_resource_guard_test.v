@@ -181,11 +181,43 @@ fn test_psi_parsing_and_bottleneck_classification() {
 		...healthy
 		allocatable_bytes: 0
 	}) == .host_ram
+	// Transient moderate PSI with healthy headroom does not trigger memory_pressure.
+	assert classify_hardware_bottleneck(&HardwareResourceSnapshot{
+		...healthy
+		reserve_headroom_bytes: u64(2) << 30
+		psi_memory:             PsiPressure{
+			some_avg10: 30.0
+			some_avg60: 0.0
+			full_avg10: 12.0
+			available:  true
+		}
+	}) == .none
+	// Branch 1: full_avg10 >= 20.0 triggers memory_pressure.
 	assert classify_hardware_bottleneck(&HardwareResourceSnapshot{
 		...healthy
 		psi_memory: PsiPressure{
-			some_avg10: 30.0
-			full_avg10: 12.0
+			full_avg10: 20.0
+			available:  true
+		}
+	}) == .memory_pressure
+	// Branch 2: some_avg10 >= 35.0 && some_avg60 >= 20.0 triggers memory_pressure.
+	assert classify_hardware_bottleneck(&HardwareResourceSnapshot{
+		...healthy
+		reserve_headroom_bytes: u64(2) << 30
+		psi_memory:             PsiPressure{
+			some_avg10: 35.0
+			some_avg60: 20.0
+			available:  true
+		}
+	}) == .memory_pressure
+	// Branch 3: some_avg10 >= 35.0 && allocatable_bytes < 2 * reserve_headroom_bytes triggers memory_pressure.
+	assert classify_hardware_bottleneck(&HardwareResourceSnapshot{
+		...healthy
+		reserve_headroom_bytes: u64(2) << 30
+		allocatable_bytes:      (u64(4) << 30) - 1
+		psi_memory:             PsiPressure{
+			some_avg10: 35.0
+			some_avg60: 0.0
 			available:  true
 		}
 	}) == .memory_pressure

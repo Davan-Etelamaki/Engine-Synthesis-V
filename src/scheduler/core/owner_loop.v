@@ -10,49 +10,12 @@ import time
 
 const idle_burst_coalesce_ns = i64(150_000)
 
-// ---------------------------------------------------------------------------
-// owner_loop.v — R-3 scheduler contract §1 / §7.2: single scheduler-owner
-// thread + submit/channel split. Lane: Junior Engineer D (claim
-// 8f6fdbc7-095d-481c-82ee-2752d872853e, task:e7ab00bb).
-//
-// Design notes (see .scratch/la/SCHEDULER_CONTRACT.md):
-//  * I1: exactly one thread drives every scheduler mutation (submit, cancel,
-//    step). HTTP handlers never call step_batch/submit/cancel directly; they
-//    post OwnerCmd to the loop's inbox and await frames on a per-job
-//    out-channel.
-//  * I2: knobs are snapshotted once per step boundary (StepCtx carries the
-//    snapshot-derived fields). Handlers never mutate knobs mid-step.
-//  * I3: per-job out-channels are created by the loop at submit-ack and
-//    closed by the loop at job retirement (owner-side close only).
-//  * I8: sched_mode serial|continuous gate lives here; serial = drive one
-//    step per boundary over the existing per-job forward_fn path (today's
-//    semantics), continuous = full batched mixed-row forward (§I4, lands
-//    behind the R-0 boot gate — placeholder hook only).
-//
-// Toggle-off discipline: the http.v seam is wired behind ESV_SCHED_OWNER
-// (default unset = off), so the spine is now live code but inert until the
-// env var is set. Default mode is .off; constructing OwnerLoop does not
-// spawn the thread (call start()), and start() is only ever invoked behind
-// ESV_SCHED_OWNER=1 at the seam (§7.2). With the toggle unset the tree is
-// behavior-compatible with today's handler-driven path.
-//
-// Ownership: OwnerLoop is `@[heap]` and handled through `&OwnerLoop`.
-// V 0.5.3 rejects `go` on a `mut` value receiver (spawn needs a reference
-// or immutable receiver) and a struct holding `chan` fields cannot be
-// copied into a spawn; the heap marker is the supported shape.
-//
-// V toolchain notes (0.5.3 e59da74, probed before writing):
-//  * `select` uses brace-style branches (`case_expr { body }`).
-//  * `chan` values cannot be passed `mut` to functions — channels are
-//    reference-semantic handles passed by value; `mut x := chan T{}` is
-//    rejected, declare without `mut`.
-//  * A `&T` param of a non-`@[heap]` struct cannot be stored into a struct
-//    field outside `unsafe` (stack-escape guard) — the owner pointer is
-//    stored `unsafe` and documented at the field.
-//  * `ConfigStore.snapshot()` has a `mut` receiver (RwMutex), so calls
-//    through the stored `&Scheduler` pointer are `unsafe` — the owner loop
-//    thread is the sole mutator while engaged (I1).
-// ---------------------------------------------------------------------------
+// owner_loop.v — Single scheduler-owner thread + submit/channel split.
+// I1: single thread drives all scheduler mutations via inbox/out-channels.
+// I2: knobs are snapshotted once per step boundary (StepCtx).
+// I3: out-channels are created on submit-ack and closed only on owner retire.
+// I8: sched_mode serial|continuous gate (toggle-off default via ESV_SCHED_OWNER).
+// Ownership: `@[heap]` &OwnerLoop (chan fields; I1 protects unsafe &Scheduler).
 
 pub enum SchedMode {
 	off        // spine not engaged — today's handler-driven path stays in charge
@@ -70,35 +33,17 @@ pub:
 	running_set  []int     // job ids currently admitted/running (§2)
 	cfg          config.RuntimeConfig
 	has_cfg      bool
-	// Admission-handoff carriers (C's bridge, seam ruling 2): AdmissionFn
-	// has no user-data parameter and the build does not enable globals, so
-	// the loop hands its own per-boundary state through the snapshot it
-	// already passes. Owner-thread-only reads (I1). Nil => callee fails
-	// open to default_admit.
+	// Owner-thread-only reads (I1); nil => callee fails open to default_admit.
 	adm         &infra.AdmissionAccounting = unsafe { nil }
 	sched       &Scheduler           = unsafe { nil }
 	forced_sink ForcedSink           = unsafe { nil }
-	// loop_ref lets the forced-sink reach loop-side victim bookkeeping
-	// (`checkpointed`) — ForcedSink is a plain fn with no receiver. The
-	// sink executes synchronously on the owner thread inside the
-	// admit_fn call below, so this is still I1-safe. Nil for hand-built
-	// contexts (unit probes).
-	loop_ref &OwnerLoop = unsafe { nil }
+	loop_ref    &OwnerLoop           = unsafe { nil } // I1 owner-thread victim bookkeeping
 }
 
-// AdmissionFn — seam ruling 2: pure snapshot -> admitted job ids. Called once
-// per step boundary by the loop before row-building. Fail-open semantics
-// (admit what fits, never starve past W) live in the callee (Junior
-// Engineer C's module). Default below is a max_batch-capped FIFO so the
-// spine is behavior-neutral before C's page-budget preflight integrates.
+// AdmissionFn maps a step-boundary snapshot to admitted job ids.
 pub type AdmissionFn = fn (ctx &StepCtx) []int
 
-// ForcedSink — the loop's §2 preemption hook. `adm.admit` may return ids
-// forced past the page budget by the I5 starvation bound; the loop hands
-// them here at the same boundary (contract §2: the loop executes eviction,
-// admission only flags the debt). Default sink is a no-op; the http.v
-// integration wires it to preempt_job against the newest non-checkpointed
-// victim.
+// ForcedSink executes §2 preemption for forced admits past the page budget.
 pub type ForcedSink = fn (forced []int, ctx &StepCtx)
 
 pub enum CmdKind {
@@ -132,8 +77,7 @@ pub:
 	detail         string
 }
 
-// mode_str — StepCtx.sched_mode as the string C's admission module reads
-// ('serial' | 'continuous'; 'off' never reaches an admit call).
+// mode_str returns StepCtx.sched_mode as 'off' | 'serial' | 'continuous'.
 pub fn (m SchedMode) mode_str() string {
 	return match m {
 		.off { 'off' }
@@ -142,15 +86,26 @@ pub fn (m SchedMode) mode_str() string {
 	}
 }
 
+// SubmitAckResult is the explicit typed reply for .submit commands.
+pub struct SubmitAckResult {
+pub:
+	ok     bool
+	job_id int
+	ch     chan StepOutput
+	reason string
+}
+
 // OwnerCmd — the only way into scheduler state for non-owner threads.
 pub struct OwnerCmd {
 pub:
-	kind        CmdKind
-	req         SubmitReq            // .submit payload
-	job_id      int                  // .cancel / .preempt target
-	ack         chan int             // reply: job id (negative = rejected)
-	out_slot    chan chan StepOutput // loop sends the created out-channel here (handler awaits it before receiving frames)
-	work        ?fn ()               // .barrier synchronous callback executed on owner thread
+	kind          CmdKind
+	req           SubmitReq            // .submit payload
+	job_id        int                  // .cancel / .preempt target
+	ack               chan int             // legacy reply: job id (negative = rejected)
+	out_slot          chan chan StepOutput // legacy out-channel slot
+	submit_result     chan SubmitAckResult // typed reply (preferred; zero nil-chan hazard)
+	use_submit_result bool                 // true when submit_result carries the .submit reply
+	work          ?fn ()               // .barrier synchronous callback executed on owner thread
 	done        chan bool            // .barrier completion signal
 	ctrl_job    ControlJob           // .control_job inline non-draining job
 	ctrl_result chan ControlJobResult
@@ -162,48 +117,28 @@ pub:
 pub struct OwnerLoop {
 mut:
 	inbox              chan OwnerCmd
+	shutdown_ch        chan bool
 	stopped            chan bool
 	alive              bool
 	started            bool
 	stop_sent          i64 // atomic: 1 once stop() has enqueued .shutdown
 	shutdown_requested i64 // atomic: 1 once stop() requests shutdown (independent of inbox capacity)
 	closed_flag        i64 // atomic: 1 once shutdown begins or inbox is closed
+	teardown_done      i64 // atomic: 1 strictly after drain + cancel + hibernate finish
 	mode               SchedMode
 	step_no            i64 // atomic counter
 	admit_fn           AdmissionFn = unsafe { nil } // always set by new_owner_loop; nil default satisfies the fn-field notice
-	// §2 preemption hook, handed to the admission callee per boundary
-	// (C's bridge calls it when admit() flags forced admits past the page
-	// budget). nil => the debt is recorded loop-side only; http.v wires
-	// preempt_job here.
-	forced_sink ForcedSink = unsafe { nil }
+	forced_sink ForcedSink = unsafe { nil } // §2 preemption hook for forced admits
 	on_retire   ?fn (int)
-	// job_id -> out-channel. Owner-thread-only access (I1); no lock needed.
-	outs map[int]chan StepOutput
-	// waiting FIFO (§2): ids submitted but not yet admitted.
-	waiting []int
-	// Queueing spine (§2 deferred admit): the loop reserves a job id at
-	// submit time and holds the request HERE until the row's admission
-	// boundary executes it (submit_request_at). Saturated lanes therefore
-	// queue — they are never rejected by the transport-layer batch cap
-	// (concurrent-drop regression class). Owner-thread-only (I1); every
-	// exit path (admit-time failure, cancel, shutdown sweep) deletes.
+	outs        map[int]chan StepOutput // job_id -> out-channel (I1)
+	waiting     []int                   // waiting FIFO (§2)
 pub mut:
-	pending map[int]SubmitReq
+	pending map[int]SubmitReq // deferred-admit requests (I1)
 mut:
-	// §2 preemption discipline: a job may be preempted once before it is
-	// checkpointed; the sink tracks victims here so "newest NON-YET-
-	// checkpointed victim" never double-steals one row. Owner-thread-only
-	// (I1), cleared when a victim finishes or is cancelled (retire points).
+	// §2 preemption discipline: at most one steal per victim before checkpoint.
 	checkpointed map[int]bool
-	// unresolved §2 debt: forced admits with no eligible victim left at
-	// their boundary (all running rows already checkpointed). Telemetry
-	// for the T-F starvation torture; expected 0 under sane budgets.
-	forced_debt i64 // atomic counter
-	// admission accounting (I5 starvation ages) — loop-owned, one instance
-	// per loop (C's seam: retire() is called wherever an out-channel is
-	// closed+deleted so ages never leak across job-id reuse). Admission-
-	// v types live in this same module (scheduler), so unqualified.
-	adm                      &infra.AdmissionAccounting = unsafe { nil }
+	forced_debt  i64 // atomic unresolved §2 preemption debt
+	adm                      &infra.AdmissionAccounting = unsafe { nil } // owner-thread-only (I5)
 	ecu                      sys.AdaptiveEcu
 	nvml                     sys.NvmlProbe
 	nvml_cache_mu            sync.Mutex
@@ -218,13 +153,12 @@ mut:
 	ecu_last_action          sys.EcuAction
 	// Double-buffered overlap scheduler (D8-01) and pre-admission cancel set (D8-04).
 	overlap             infra.OverlapScheduler
-	last_host_launch_ns i64
-	last_step_dur_ns    i64
-	last_lead_ns        i64
-	cancelled_wait      map[int]bool
-	// Idempotent Receiver (Vernon 2015, Ch. 9, p. 383): tracks bounded retired job ids
-	// so duplicate cancel/preempt/retire signals are strict no-ops without unbounded growth.
-	retired_jobs       map[int]bool
+	last_host_launch_ns   i64
+	last_step_dur_ns      i64
+	last_lead_ns          i64
+	last_preemptions_seen u64
+	cancelled_wait        map[int]bool
+	retired_jobs       map[int]bool // bounded idempotent receiver set
 	retired_order      []int
 	inbox_mu           sync.Mutex
 	dropped_full_total i64 // atomic counter
@@ -245,19 +179,11 @@ mut:
 	stats_ch           infra.CowStatsChannel
 	proc_id            infra.ProcIdentity
 	expired_jobs_total i64 // atomic counter
-	// unsafe: `sched` points at the Scheduler owned by the server thread
-	// (http.v keeps it alive for the loop's whole lifetime — the loop is
-	// stopped before teardown). V 0.5.3's stack-escape guard rejects storing
-	// a `&Scheduler` param without `@[heap]` on Scheduler; marking Scheduler
-	// `@[heap]` changes codegen for every local Scheduler binding
-	// (http.v:136, truth.v:433/492) and is LA's ABI seam (§I4 core-file
-	// discipline), so the escape is localized here instead.
 pub mut:
-	sched &Scheduler = unsafe { &Scheduler(0) }
+	sched &Scheduler = unsafe { &Scheduler(0) } // server-owned; owner stops before teardown (I1)
 }
 
-// Default admission: FIFO up to max_batch. Mirrors today's intake closely
-// enough to be behavior-neutral before C's page-budget preflight lands.
+// default_admit selects up to max_batch waiting ids in FIFO order.
 pub fn default_admit(ctx &StepCtx) []int {
 	mut out := []int{}
 	for id in ctx.waiting_fifo {
@@ -278,13 +204,9 @@ pub fn new_owner_loop(sched &Scheduler, mode SchedMode) &OwnerLoop {
 	aa.forced_count = infra.new_admission_accounting().forced_count
 	mut o := &OwnerLoop{}
 	o.adm = aa
-	// Command plane is bounded-buffered (T-A′ storm finding, 2026-12-09):
-	// with a rendezvous inbox, a lane issuing cancel() between frames
-	// deadlocked against the owner's step-5 frame push into that lane's
-	// out-channel (lane parks on inbox send, owner parks on frame send —
-	// cross-cycle, permanent). Capacity is the overload bound: deeper
-	// bursts apply honest backpressure (sender waits), never drop.
+	// Bounded inbox avoids cancel/frame-push rendezvous deadlocks.
 	o.inbox = chan OwnerCmd{cap: 1024}
+	o.shutdown_ch = chan bool{cap: 1}
 	o.stopped = chan bool{cap: 1}
 	o.nvml_sampler_stop = chan bool{cap: 1}
 	o.nvml_sampler_done = chan bool{cap: 1}
@@ -304,25 +226,14 @@ pub fn new_owner_loop(sched &Scheduler, mode SchedMode) &OwnerLoop {
 	o.init_resilience()
 	o.overlap = infra.new_overlap_scheduler()
 	o.mode = mode
-	// R-3 integration (launch cut §2/1.4(c)): the spine admits through C's
-	// page-budget preflight bridge. my_admission fails open to default_admit
-	// when unwired, and the whole OwnerLoop is only constructed behind
-	// ESV_SCHED_OWNER=1 at the http.v seam (§7.2), so toggle-off default is
-	// untouched. Sink enforces the §2 victim law (newest non-checkpointed).
+	// Page-budget preflight admission; fails open to default_admit when unwired.
 	o.set_admission_fn(my_admission)
 	o.forced_sink = default_forced_sink
 	o.sched = unsafe { sched }
 	return o
 }
 
-// default_forced_sink — §2 preemption-debt executor. Each id in `forced`
-// was admitted only because the I5 starvation bound expired, possibly past
-// the page budget; the debt is paid by preempting the NEWEST NOT-YET-
-// CHECKPOINTED running victims (contract §2 / preempt_job law), one steal
-// per victim (OwnerLoop.checkpointed). Any residue — no eligible victim
-// left — is recorded as forced_debt telemetry for the T-F torture rather
-// than silently dropped. Runs synchronously on the owner thread inside the
-// admit call, so unchecked mutation of loop state is I1-safe.
+// default_forced_sink preempts newest non-checkpointed victims for §2 forced admits.
 fn default_forced_sink(forced []int, ctx &StepCtx) {
 	mut lp := unsafe { ctx.loop_ref }
 	sched := unsafe { ctx.sched }
@@ -416,11 +327,9 @@ pub fn (o &OwnerLoop) control_jobs_executed() int {
 	return int(stdatomic.load_i64(&o.ctrl_jobs_total))
 }
 
-// submit_control_job executes an inline non-draining control job
-// (PrefillPrefix or Hibernate) at the next owner-loop boundary without
-// draining or cancelling active decode lanes.
+// submit_control_job executes an inline non-draining control job at a step boundary.
 pub fn (mut o OwnerLoop) submit_control_job(job ControlJob) !ControlJobResult {
-	if !o.started || o.is_closed() {
+	if !o.started || stdatomic.load_i64(&o.teardown_done) != 0 {
 		return o.exec_control_job_inline(job)
 	}
 	res_ch := chan ControlJobResult{cap: 1}
@@ -429,7 +338,10 @@ pub fn (mut o OwnerLoop) submit_control_job(job ControlJob) !ControlJobResult {
 		ctrl_job:    job
 		ctrl_result: res_ch
 	}) {
-		return o.exec_control_job_inline(job)
+		if stdatomic.load_i64(&o.teardown_done) != 0 {
+			return o.exec_control_job_inline(job)
+		}
+		return error('owner loop shutting down before control job completed')
 	}
 	res := <-res_ch or { return error('owner loop closed before control job completed') }
 	return res
@@ -473,13 +385,15 @@ fn (o &OwnerLoop) is_closed() bool {
 	return stdatomic.load_i64(&o.closed_flag) != 0
 }
 
-// send_cmd_if_open guards the is_closed() check and inbox send under inbox_mu
-// to prevent send-after-close panics without holding inbox_mu while blocked on
-// a full inbox channel (avoiding deadlock with shutdown).
+// send_cmd_if_open guards is_closed/shutdown_requested and inbox send under inbox_mu.
 fn (mut o OwnerLoop) send_cmd_if_open(cmd &OwnerCmd) bool {
+	mut spins := 0
 	for {
+		if stdatomic.load_i64(&o.shutdown_requested) != 0 {
+			return false
+		}
 		o.inbox_mu.@lock()
-		if o.is_closed() {
+		if o.is_closed() || stdatomic.load_i64(&o.shutdown_requested) != 0 {
 			o.inbox_mu.unlock()
 			return false
 		}
@@ -492,15 +406,19 @@ fn (mut o OwnerLoop) send_cmd_if_open(cmd &OwnerCmd) bool {
 			}
 		}
 		o.inbox_mu.unlock()
-		sys.sched_yield()
+		if spins < 4 {
+			spins++
+			sys.sched_yield()
+		} else {
+			time.sleep(50 * time.microsecond)
+		}
 	}
 	return false
 }
 
-// run_barrier executes `work` synchronously on the owner thread at a step
-// boundary, eliminating data races for admin/metrics/snapshot/kv endpoints.
+// run_barrier executes `work` synchronously on the owner thread at a step boundary.
 pub fn (mut o OwnerLoop) run_barrier(work fn ()) {
-	if !o.started || o.is_closed() {
+	if !o.started || stdatomic.load_i64(&o.teardown_done) != 0 {
 		work()
 		return
 	}
@@ -511,9 +429,13 @@ pub fn (mut o OwnerLoop) run_barrier(work fn ()) {
 		done: done
 	}
 	if !o.send_cmd_if_open(&cmd) {
+		for stdatomic.load_i64(&o.teardown_done) == 0 {
+			time.sleep(1 * time.millisecond)
+		}
 		work()
 		return
 	}
+	// Once enqueued, wait unconditionally so run() cannot execute w() on freed stack locals.
 	_ = <-done
 }
 
@@ -559,9 +481,7 @@ fn (mut o OwnerLoop) close_nvml_bounded(max_wait_ns i64) bool {
 	return false
 }
 
-// nvml_sampler_loop is the single persistent background telemetry sampler
-// started once by OwnerLoop.start() and stopped cleanly on shutdown. It samples
-// NVML + host RAM at >= 2000 ms intervals, eliminating per-step pthread churn.
+// nvml_sampler_loop samples NVML and host RAM at >= 2000 ms intervals off the hot path.
 fn (mut o OwnerLoop) nvml_sampler_loop() {
 	defer {
 		o.nvml_cache_mu.@lock()
@@ -614,8 +534,7 @@ fn (mut o OwnerLoop) start_nvml_sampler() {
 	go o.nvml_sampler_loop()
 }
 
-// read_nvml_sample_cached returns the latest cached NVML sample without
-// blocking or spawning OS threads on the owner-loop hot path.
+// read_nvml_sample_cached returns the latest cached NVML sample without spawning threads.
 pub fn (mut o OwnerLoop) read_nvml_sample_cached() sys.NvmlSample {
 	o.nvml_cache_mu.@lock()
 	samp := o.nvml_cached_sample
@@ -631,9 +550,7 @@ fn (mut o OwnerLoop) read_host_ram_cached() (u64, u64) {
 	return avail, total
 }
 
-// start spawns the owner thread. Call exactly once, behind the
-// ESV_SCHED_OWNER toggle at the http.v seam. The loop thread is the sole
-// mutator of `sched` from this point on (I1).
+// start spawns the owner thread (single mutator of `sched`, I1).
 pub fn (mut o OwnerLoop) start() {
 	if o.started {
 		return
@@ -641,6 +558,14 @@ pub fn (mut o OwnerLoop) start() {
 	stdatomic.store_i64(&o.stop_sent, 0)
 	stdatomic.store_i64(&o.shutdown_requested, 0)
 	stdatomic.store_i64(&o.closed_flag, 0)
+	stdatomic.store_i64(&o.teardown_done, 0)
+	o.last_preemptions_seen = unsafe { o.sched.preemptions }
+	select {
+		_ := <-o.shutdown_ch {
+		}
+		else {
+		}
+	}
 	o.started = true
 	o.alive = true
 	o.verify_resilience_identity()
@@ -649,15 +574,19 @@ pub fn (mut o OwnerLoop) start() {
 	go o.run()
 }
 
-// stop asks the loop to retire (finishes the in-flight step, closes every
-// live out-channel so handlers unblock) and waits for the owner goroutine
-// to finish teardown before returning.
+// stop signals shutdown via shutdown_ch and waits for owner teardown.
 pub fn (mut o OwnerLoop) stop() {
 	if !o.started {
 		return
 	}
 	stdatomic.store_i64(&o.shutdown_requested, 1)
 	first := stdatomic.add_i64(&o.stop_sent, 1) == 1
+	select {
+		o.shutdown_ch <- true {
+		}
+		else {
+		}
+	}
 	deadline := time.sys_mono_now() + 10 * i64(time.second)
 	mut stopped := false
 	for !stopped {
@@ -706,34 +635,51 @@ pub:
 	job_id int
 }
 
-// submit_ack posts a request and returns both the created per-job out-channel
-// and the loop-assigned job id (slot-first receive order; reject path drains the ack).
-// Handler-side half of the §7.2 split: no scheduler mutation happens here.
-// submit_ack_with_deadline posts a request carrying a monotonic deadline_ns
-// (0 = no deadline) so OwnerTimeoutTree schedules and enforces expiry live.
+fn reply_submit_reject(cmd &OwnerCmd, reason string) {
+	if cmd.use_submit_result {
+		select {
+			cmd.submit_result <- SubmitAckResult{
+				ok:     false
+				job_id: -1
+				reason: reason
+			} {
+			}
+			5 * time.millisecond {
+			}
+		}
+		return
+	}
+	cmd.out_slot.close()
+	select {
+		cmd.ack <- -1 {
+		}
+		5 * time.millisecond {
+		}
+	}
+}
+
+// submit_ack_with_deadline posts a request with an optional monotonic deadline_ns.
 pub fn (mut o OwnerLoop) submit_ack_with_deadline(req SubmitReq, deadline_ns i64) !OwnerSubmitAck {
-	if o.is_closed() {
+	if o.is_closed() || stdatomic.load_i64(&o.shutdown_requested) != 0 {
 		return error('owner loop is closed')
 	}
-	ack := chan int{}
-	slot := chan chan StepOutput{}
+	res_ch := chan SubmitAckResult{cap: 1}
 	if !o.send_cmd_if_open(&OwnerCmd{
-		kind:        .submit
-		req:         req
-		ack:         ack
-		out_slot:    slot
-		deadline_ns: deadline_ns
+		kind:              .submit
+		req:               req
+		submit_result:     res_ch
+		use_submit_result: true
+		deadline_ns:       deadline_ns
 	}) {
 		return error('owner loop is closed')
 	}
-	ch := <-slot or {
-		_ = <-ack
-		return error('scheduler rejected submit (unknown/cap/fault)')
+	// Once enqueued, await the single typed reply so admitted job ids are never abandoned on shutdown.
+	res := <-res_ch or { return error('owner loop closed before acking submit') }
+	if !res.ok || res.job_id < 0 {
+		msg := if res.reason.len > 0 { res.reason } else { 'scheduler rejected submit' }
+		return error(msg)
 	}
-	jid := <-ack or {
-		return error('owner loop closed before acking submit')
-	}
-	return OwnerSubmitAck{ ch: ch, job_id: jid }
+	return OwnerSubmitAck{ ch: res.ch, job_id: res.job_id }
 }
 
 pub fn (mut o OwnerLoop) submit_ack(req SubmitReq) !OwnerSubmitAck {
@@ -756,8 +702,7 @@ pub fn (mut o OwnerLoop) preempt(job_id int) {
 	}
 }
 
-// is_cmd_expired_at compares a command deadline against now_mono_ns in the
-// monotonic domain using the provided clock anchor for legacy deadline_ms.
+// is_cmd_expired_at compares a command deadline in the monotonic domain.
 fn is_cmd_expired_at(cmd &OwnerCmd, mut anchor MonotonicClockAnchor, now_mono_ns i64) bool {
 	dl_ns := anchor.resolve_deadline_ns(cmd.deadline_ns, cmd.deadline_ms, now_mono_ns)
 	return dl_ns > 0 && now_mono_ns > dl_ns
@@ -801,10 +746,7 @@ fn (mut o OwnerLoop) expire_due_jobs(now_mono_ns i64) {
 	}
 }
 
-// retire_job_channel is strictly idempotent (Idempotent Receiver, Vernon 2015,
-// Ch. 9, p. 383): duplicate retire signals for the same jid are no-ops and
-// never double-close channels, double-retire admission state, or double-fire
-// on_retire callbacks.
+// retire_job_channel is strictly idempotent and bounded by max_retired_jobs.
 const max_retired_jobs = 8192
 
 fn (mut o OwnerLoop) retire_job_channel(jid int) {
@@ -878,6 +820,52 @@ fn (mut o OwnerLoop) send_frame_nonblocking(ch chan StepOutput, fr &StepOutput) 
 	return sent
 }
 
+fn (mut o OwnerLoop) retire_pending_preemptions(cur_step int) {
+	o.retire_mid_step_preemptions(o.last_preemptions_seen, cur_step)
+	o.last_preemptions_seen = unsafe { o.sched.preemptions }
+}
+
+fn (mut o OwnerLoop) retire_mid_step_preemptions(pre_preemptions u64, cur_step int) {
+	cur_p := unsafe { o.sched.preemptions }
+	if cur_p <= pre_preemptions {
+		return
+	}
+	delta := cur_p - pre_preemptions
+	mut victims := []int{}
+	pjobs_len := unsafe { o.sched.preempted_jobs.len }
+	if delta <= u64(pjobs_len) {
+		for i := pjobs_len - int(delta); i < pjobs_len; i++ {
+			victims << unsafe { o.sched.preempted_jobs[i].id }
+		}
+	} else {
+		mut live_ids := map[int]bool{}
+		for j in unsafe { o.sched.jobs } {
+			live_ids[j.id] = true
+		}
+		for jid, _ in o.outs {
+			if jid !in o.pending && jid !in o.retired_jobs && jid !in live_ids {
+				victims << jid
+			}
+		}
+	}
+	for vid in victims {
+		if vid in o.retired_jobs {
+			continue
+		}
+		o.checkpointed[vid] = true
+		if ch := o.outs[vid] {
+			o.send_frame_nonblocking(ch, &StepOutput{
+				job_id:        vid
+				step_index:    cur_step
+				finished:      true
+				finish_reason: 'preempted'
+				error_msg:     'job preempted mid-step for KV page pressure'
+			})
+		}
+		o.retire_job_channel(vid)
+	}
+}
+
 // run — the owner loop. ONE thread executes every scheduler mutation.
 fn (mut o OwnerLoop) run() {
 	defer {
@@ -885,6 +873,7 @@ fn (mut o OwnerLoop) run() {
 			o.sched.clear_forward_fn()
 			o.sched.clear_forward_batch_fn()
 		}
+		stdatomic.store_i64(&o.teardown_done, 1)
 		o.stopped.close()
 	}
 	mut actually_admitted := []int{}
@@ -902,6 +891,7 @@ fn (mut o OwnerLoop) run() {
 		// 1. Drain inbox: apply every pending handler command before the
 		//    next step boundary.
 		drained := o.drain_inbox()
+		o.retire_pending_preemptions(o.step_index())
 		if !o.alive {
 			break
 		}
@@ -923,6 +913,10 @@ fn (mut o OwnerLoop) run() {
 			if next_dl > 0 {
 				wait_ns := if next_dl > wait_start_ns { next_dl - wait_start_ns } else { i64(1) }
 				select {
+					_ := <-o.shutdown_ch {
+						o.alive = false
+						break
+					}
 					c := <-o.inbox {
 						cmd = c
 						got_cmd = true
@@ -933,11 +927,16 @@ fn (mut o OwnerLoop) run() {
 					}
 				}
 			} else {
-				cmd = <-o.inbox or {
-					o.alive = false
-					break
+				select {
+					_ := <-o.shutdown_ch {
+						o.alive = false
+						break
+					}
+					c := <-o.inbox {
+						cmd = c
+						got_cmd = true
+					}
 				}
-				got_cmd = true
 			}
 			if !got_cmd {
 				continue
@@ -948,6 +947,7 @@ fn (mut o OwnerLoop) run() {
 				break
 			}
 			o.handle_cmd(&cmd)
+			o.retire_pending_preemptions(o.step_index())
 			if cmd.kind == .submit && o.alive {
 				mut coalesce_ns := idle_burst_coalesce_ns
 				if o.last_lead_ns > 0 && o.last_lead_ns < coalesce_ns {
@@ -1055,6 +1055,7 @@ fn (mut o OwnerLoop) run() {
 				o.waiting = o.waiting.filter(it !in actually_admitted)
 			}
 		}
+		o.retire_pending_preemptions(o.step_index())
 		// 3b. Double-buffered OverlapScheduler stage (D8-01) into inactive BufferSlot A/B.
 		t_stage_start := time.sys_mono_now()
 		o.stage_pre_buf.clear()
@@ -1123,6 +1124,7 @@ fn (mut o OwnerLoop) run() {
 				}
 			}
 		}
+		o.retire_pending_preemptions(cur_step)
 		stdatomic.add_i64(&o.step_no, 1)
 		o.budget.consume_us((t_step_end - iter_start_ns) / 1_000)
 		pt_res := unsafe { o.sched.pt }
@@ -1155,8 +1157,7 @@ fn (mut o OwnerLoop) run() {
 			cmd := <-o.inbox {
 				match cmd.kind {
 					.submit {
-						cmd.out_slot.close()
-						cmd.ack <- -1
+						reply_submit_reject(&cmd, 'owner loop shutting down')
 					}
 					.barrier {
 						if w := cmd.work {
@@ -1272,8 +1273,7 @@ fn (mut o OwnerLoop) handle_cmd(cmd &OwnerCmd) {
 	if cmd.kind != .shutdown && o.is_cmd_expired_mono(cmd, now_mono) {
 		match cmd.kind {
 			.submit {
-				cmd.out_slot.close()
-				cmd.ack <- -1
+				reply_submit_reject(cmd, 'submit deadline expired')
 			}
 			.barrier {
 				cmd.done <- false
@@ -1300,8 +1300,7 @@ fn (mut o OwnerLoop) handle_cmd(cmd &OwnerCmd) {
 				ps_eff := if pt.page_size > 0 { pt.page_size } else { 256 }
 				prompt_pages := (req_eff.prompt_tokens.len + ps_eff - 1) / ps_eff
 				if prompt_pages > pt.pages.len {
-					cmd.out_slot.close()
-					cmd.ack <- -1
+					reply_submit_reject(cmd, 'prompt pages exceed KV pool capacity')
 					return
 				}
 				mut clamp_to_pool := req_eff.reserved_pages > pt.pages.len
@@ -1337,7 +1336,6 @@ fn (mut o OwnerLoop) handle_cmd(cmd &OwnerCmd) {
 				seed_cb(job_id)
 			}
 			ch := chan StepOutput{cap: 256}
-			cmd.out_slot <- ch
 			o.outs[job_id] = ch
 			o.pending[job_id] = req_eff
 			o.waiting << job_id
@@ -1345,7 +1343,16 @@ fn (mut o OwnerLoop) handle_cmd(cmd &OwnerCmd) {
 			if dl_ns > 0 {
 				o.timeout_tree.insert(job_id, dl_ns)
 			}
-			cmd.ack <- job_id
+			if cmd.use_submit_result {
+				cmd.submit_result <- SubmitAckResult{
+					ok:     true
+					job_id: job_id
+					ch:     ch
+				}
+			} else {
+				cmd.out_slot <- ch
+				cmd.ack <- job_id
+			}
 		}
 		.cancel {
 			// Idempotent Receiver (Vernon 2015, Ch. 9, p. 383): ignore duplicate

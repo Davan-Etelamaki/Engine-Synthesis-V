@@ -1,13 +1,17 @@
-// Scope: Pure unit tests for AdminHandler construction and per-layer MoE expert heat recording.
-// Targets: new_admin_handler, record_expert_heat_by_layer, close.
-// Invariants: safe no-op on nil trackers, real per-layer routing into ExpertHeatTracker and ExpertHeatmap.
+// Scope: Unit tests for AdminHandler, admin routes/KV callbacks, runtime probes, telemetry snapshot/bus helpers, and DSA/prefix-ring eviction invalidation.
+// Targets: new_admin_handler, record_expert_heat_by_layer, close, run_runtime_cognition_probe, run_runtime_parser_splade_probe, sched_metrics_to_infra, publish_telemetry_snapshot, collect_telemetry_snapshot_from_refs, collect_telemetry_snapshot_from_refs_ex, refresh_telemetry_bus_from_refs, refresh_telemetry_bus_from_refs_ex, read_process_rss_plus_swap_bytes, release_prefix_ring_entry, invalidate_evicted_dsa_pages.
+// Invariants: safe no-op on nil trackers, real probe execution, bus state updates, digest-checked ring release, and stale portfolio cleanup on DSA eviction.
 module admin
 
 import config
 import contracts
+import draft.store as draft_store
+import kv.codecs as kv_codecs
 import kv.core as kv_core
 import net.http
 import scheduler
+import scheduler.core as sched_core
+import server.infra
 import sys
 import sys.telemetry
 
@@ -123,4 +127,175 @@ fn test_admin_routes_and_kv_callbacks() {
 		is_nemochonk:         true
 	})
 	assert !a_nc.any(it.code == 'spec_dead_under_load')
+
+	// Verify admin_radix_clear resets response_cache.total_bytes and replaces map/order.
+	pt.response_cache.entries[u64(7)] = contracts.ResponseCacheEntry{}
+	pt.response_cache.order << u64(7)
+	pt.response_cache.total_bytes = 512
+	pt.response_cache.tick = 9
+	_, _, _ = admin_radix_clear(mut pt, mut sched, false)
+	assert pt.response_cache.entries.len == 0
+	assert pt.response_cache.order.len == 0
+	assert pt.response_cache.total_bytes == 0
+	assert pt.response_cache.tick == 0
+
+	// Verify check_supervisor_inference_gate and handle_p3_vram method check / GET non-mutation.
+	p3.supervisor.paused = true
+	p3.supervisor.pause_reason = 'maint'
+	assert p3.check_supervisor_inference_gate('/health') == none
+	sup_r := p3.check_supervisor_inference_gate('/v1/chat/completions') or {
+		panic('expected 503 when paused')
+	}
+	assert sup_r.status_code == 503
+	ah.cfg_store = cs
+	ah.p3_state.vram_total_mb = 1234
+	ah.p3_state.vram_used_mb = 456
+	assert ah.handle_p3_vram(http.Request{ method: .delete }).status_code == 405
+	vr := ah.handle_p3_vram(http.Request{ method: .get })
+	assert vr.status_code == 200
+	assert ah.p3_state.vram_total_mb == 1234 && ah.p3_state.vram_used_mb == 456
+}
+
+fn test_runtime_probes_and_telemetry_snapshot_helpers() {
+	mut infra_st := infra.new_server_infra_state(infra.LogConfig{}, infra.TransportConfig{},
+		infra.ServerToolConfig{}, unsafe { nil })
+	vocab := ['{', '}', '"', 'ok', ':', 'true', 'false', ' ', '<tool>']
+	vt_raw := scheduler.new_tokenizer_prefix_tree(vocab)
+	vt_ref := &scheduler.TokenizerPrefixTree{
+		vocab_size:  vt_raw.vocab_size
+		nodes:       vt_raw.nodes
+		token_ids:   vt_raw.token_ids
+		child_nodes: vt_raw.child_nodes
+	}
+	// Method validation & fail-closed checks when vocab/hooks are absent.
+	assert run_runtime_cognition_probe(mut infra_st, vt_ref, http.Request{
+		method: .delete
+	}).status_code == 405
+	assert run_runtime_cognition_probe(mut infra_st, vt_ref, http.Request{
+		method: .get
+	}).status_code == 503
+	assert run_runtime_parser_splade_probe(mut infra_st, http.Request{
+		method: .delete
+	}).status_code == 405
+	assert run_runtime_parser_splade_probe(mut infra_st, http.Request{
+		method: .get
+	}).status_code == 503
+
+	// Wire real vocab & cognition hooks and verify live probe execution returns 200.
+	infra_st.vocab_strs = vocab
+	infra_st.vocab_trie = contracts.VocabPrefixTreePort(vt_ref)
+	infra_st.cognition_ops = scheduler.build_cognition_protocol_hooks()
+	cog_r := run_runtime_cognition_probe(mut infra_st, vt_ref, http.Request{
+		method: .post
+		data:   '{"prompt":"hello"}'
+	})
+	assert cog_r.status_code == 200 && cog_r.body.contains('"regex_valid":true')
+	ps_r := run_runtime_parser_splade_probe(mut infra_st, http.Request{
+		method: .post
+		data:   '{"text":"  hello <tool> world  "}'
+	})
+	assert ps_r.status_code == 200
+	assert ps_r.body.contains('"splade_parity":true')
+	assert ps_r.body.contains('"splade_fast":2')
+	assert ps_r.body.contains('"splade_ref":2')
+	assert ps_r.body.contains('"ac_matches":1')
+	assert ps_r.body.contains('"prepped":"hello <tool> world"')
+	assert ps_r.body.contains('"unpacked_len":4')
+	assert ps_r.body.contains('"seeded":true')
+	assert ps_r.body.contains('"put_wiped":false')
+	assert ps_r.body.contains('"cached_len":2')
+
+	// Telemetry snapshot collection, bus publish/refresh, and RSS+swap reader.
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		profile_stages: true
+	})
+	mut pt := kv_core.new_page_table(8, 4, false, false)
+	mut ds := draft_store.MmapStore{}
+	mut sched := scheduler.new_scheduler(cs, &ds, &pt)
+	sm_dto := sched_metrics_to_infra(scheduler.SchedulerMetrics{
+		completed_jobs:      5
+		total_decode_tokens: 42
+	})
+	assert sm_dto.completed_jobs == 5 && sm_dto.total_decode_tokens == 42
+
+	snap_nil := collect_telemetry_snapshot_from_refs(unsafe { nil }, cs)
+	assert snap_nil.stage_breakdown.enabled
+	snap_sched := collect_telemetry_snapshot_from_refs(&sched, cs)
+	assert snap_sched.total_pages == 8 && snap_sched.page_size == 4
+	snap_ex := collect_telemetry_snapshot_from_refs_ex(&sched, cs, false, 1234, 5678)
+	assert snap_ex.cuda_vram_used_bytes == 1234 && snap_ex.cuda_vram_total_bytes == 5678
+
+	mut bus := infra.new_telemetry_snapshot_bus()
+	publish_telemetry_snapshot(mut bus, &snap_ex)
+	if got := bus.read() {
+		assert got.cuda_vram_total_bytes == 5678
+	} else {
+		assert false, 'expected published telemetry snapshot'
+	}
+	refresh_telemetry_bus_from_refs(mut bus, &sched, cs)
+	if got_ref := bus.read() {
+		assert got_ref.cuda_vram_total_bytes != 5678, 'expected refresh_telemetry_bus_from_refs to overwrite prior 5678 snapshot'
+		assert got_ref.total_pages == 8 && got_ref.page_size == 4
+	} else {
+		assert false, 'expected refreshed telemetry snapshot on bus'
+	}
+	u_after, t_after := refresh_telemetry_bus_from_refs_ex(mut bus, &sched, cs, false, 99, 199)
+	assert u_after == 99 && t_after == 199
+	if got_ex := bus.read() {
+		assert got_ex.cuda_vram_used_bytes == 99 && got_ex.cuda_vram_total_bytes == 199
+	} else {
+		assert false, 'expected refreshed_ex telemetry snapshot on bus'
+	}
+	assert read_process_rss_plus_swap_bytes() > 0
+
+	// Prefix ring release (digest-mismatch refusal + exact-match release) & DSA eviction invalidation.
+	p0 := pt.alloc_page(false) or { panic(err) }
+	p1 := pt.alloc_page(false) or { panic(err) }
+	n0 := sched.radix_tree.insert_prefix_with_state([u32(1), 2, 3, 4], [p0], 4, -1, 0)
+	n1 := sched.radix_tree.insert_prefix_with_state([u32(1), 2, 3, 4, 5, 6, 7, 8], [p0, p1], 4, 7, 0)
+	assert n0 > 0 && n1 > 0 && n1 != n0
+	sched.radix_tree.portfolio.entries << kv_codecs.PortfolioEntry{
+		id:            n0
+		prefix_tokens: 4
+		kv_bytes:      1024
+	}
+	sched.radix_tree.portfolio.entries << kv_codecs.PortfolioEntry{
+		id:            n1
+		prefix_tokens: 4
+		kv_bytes:      1024
+	}
+	sid, dhi, dlo := pt.prefix_ring.pack_all_layers([u32(1), 2, 3, 4], 0, [[u8(3)]], [][]u8{}) or {
+		panic(err)
+	}
+	// Digest mismatch must remove stale map record without releasing the live in_flight slot.
+	sched.prefix_ring_records[8] = sched_core.PrefixRingRecord{
+		slot_id:   sid
+		digest_hi: dhi ^ u64(1)
+		digest_lo: dlo
+	}
+	release_prefix_ring_entry(mut &pt, mut &sched, 8)
+	assert 8 !in sched.prefix_ring_records
+	assert pt.prefix_ring.slots[sid].in_flight, 'mismatched digest must not release live ring slot'
+
+	// Matching digest releases the in_flight slot.
+	sched.prefix_ring_records[7] = sched_core.PrefixRingRecord{
+		slot_id:   sid
+		digest_hi: dhi
+		digest_lo: dlo
+	}
+	release_prefix_ring_entry(mut &pt, mut &sched, 7)
+	assert 7 !in sched.prefix_ring_records
+	assert !pt.prefix_ring.slots[sid].in_flight
+
+	pt.pages[p0].owner_count = 0
+	pt.pages[p0].ref_count = 1
+	pt.pages[p1].owner_count = 0
+	pt.pages[p1].ref_count = 1
+	assert invalidate_evicted_dsa_pages(mut &pt, mut &sched, [p1]) == 1
+	assert pt.pages[p1].state == .free_page
+	assert pt.pages[p0].state != .free_page, 'surviving ancestor page p0 must remain allocated'
+	m_after := sched.radix_tree.match_prefix_full([u32(1), 2, 3, 4, 5, 6, 7, 8], 4)
+	assert m_after.matched_tokens == 4 && m_after.page_ids == [p0]
+	assert !sched.radix_tree.portfolio.entries.any(it.id == n1), 'evicted node n1 must be removed from radix portfolio'
+	assert sched.radix_tree.portfolio.entries.any(it.id == n0), 'surviving node n0 must remain in radix portfolio'
 }

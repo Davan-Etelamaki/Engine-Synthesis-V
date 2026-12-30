@@ -120,6 +120,7 @@ fn test_nemochonk_gdp_milestone_roundtrip_and_guards_gpu() {
 		panic(err)
 	}
 	assert !mdl.nc.slots.stage_slot_valid[0]
+	assert mdl.nc.dsa.dsa_kv_lens[0] == 0
 	assert mdl.nc.dsa.mtp_dsa_kv_lens[0] == 0
 	assert !mdl.nc.slots.pending_mtp_valid[0]
 	assert mdl.nc.slots.pending_mtp_pos[0] == 0
@@ -439,4 +440,93 @@ fn test_nemochonk_dsa_prefix_pages_fp8_and_fp16_gpu() {
 	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	run_nc_dsa_page_roundtrip_case(true)
 	run_nc_dsa_page_roundtrip_case(false)
+}
+
+fn test_nemochonk_dsa_page_cache_lru_pressure_and_guards_gpu() {
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
+	ps := 4
+	total_toks := 12
+	kv_heads := 2
+	hd := 8
+	dsa_hd := 4
+	mut mdl := NemoChonkEngine{
+		manifest:    manifest.ModelManifest{
+			cfg: manifest.ModelConfig{
+				arch:                'mistral5'
+				model_type:          'nemochonk'
+				hidden_size:         16
+				num_key_value_heads: kv_heads
+				head_dim:            hd
+				dsa_head_dim:        dsa_hd
+				layer_specs:         [manifest.LayerSpec{ has_dsa: true }]
+			}
+		}
+		cfg:         config.RuntimeConfig{
+			max_batch_size: 1
+			max_seq_len:    64
+			kv_codec:       'fp8'
+		}
+		active_arch: infra.ArchFamilyDescriptor{ family: .nemochonk }
+		streams:     cuda.new_stream_pair()
+	}
+	mdl.nc.weights.loaded = true
+	mdl.nc.gdp.max_slots = 1
+	mdl.nc.dsa.dsa_kv_cap = 32
+	mdl.nc.dsa.dsa_use_fp8 = true
+	mdl.nc.dsa.dsa_kv_lens = [total_toks]
+	mdl.ensure_nemochonk_dsa_slot_cap(0, total_toks - 1) or { panic(err) }
+
+	// Out-of-bounds export against dsa_kv_len must fail closed even within slot_cap.
+	mut kv_len_oob := false
+	_ = mdl.export_nc_dsa_page_slice(0, 3, ps) or {
+		kv_len_oob = err.msg().contains('exceeds dsa_kv_len')
+		[]u8{}
+	}
+	assert kv_len_oob
+
+	// Fill 3 pages with distinct patterns; cap cache to 2 pages and confirm LRU + active-batch protection.
+	kv_rb, _, _, _ := nc_dsa_row_bytes(&mdl.manifest.cfg, true)
+	k_bytes := total_toks * int(kv_rb)
+	pat := []u8{len: k_bytes, init: u8((index * 7 + 13) & 0xFF)}
+	assert cuda.memcpy_sync(mdl.nc.dsa.dsa_k_cache[0][0], voidptr(pat.data), u64(k_bytes),
+		cuda.cuda_memcpy_host_to_device) == 0
+	p0 := mdl.export_nc_dsa_page_slice(0, 0, ps) or { panic(err) }
+	page_b := u64(p0.len)
+	mdl.nc.dsa.dsa_cache_max_bytes = page_b * 2
+	mdl.capture_nc_prefix_pages(0, [100, 101], ps) or { panic(err) }
+	assert mdl.nc.dsa.dsa_page_cache.len == 2
+	assert mdl.nc.dsa.dsa_cache_bytes == page_b * 2
+	// Overwrite GPU page 0 with new bytes; interior page 100 must be skipped on re-capture.
+	alt := []u8{len: ps * int(kv_rb), init: u8(0x5A)}
+	assert cuda.memcpy_sync(mdl.nc.dsa.dsa_k_cache[0][0], voidptr(alt.data), u64(alt.len),
+		cuda.cuda_memcpy_host_to_device) == 0
+	mdl.capture_nc_prefix_pages(0, [100, 101], ps) or { panic(err) }
+	kept100 := mdl.export_nc_kv_page_bytes(100) or { panic(err) }
+	assert kept100 == p0, 'interior cached page 100 must be skipped rather than re-exported'
+	// Touching 100 above makes 101 the LRU victim when inserting 102 via a 1-page batch.
+	mdl.capture_nc_prefix_pages(0, [102], ps) or { panic(err) }
+	assert 100 in mdl.nc.dsa.dsa_page_cache
+	assert 102 in mdl.nc.dsa.dsa_page_cache
+	assert 101 !in mdl.nc.dsa.dsa_page_cache
+	// Active batch protection: capturing 3 pages [200,201,202] must never evict active members.
+	mdl.capture_nc_prefix_pages(0, [200, 201, 202], ps) or { panic(err) }
+	assert 200 in mdl.nc.dsa.dsa_page_cache && 201 in mdl.nc.dsa.dsa_page_cache && 202 in mdl.nc.dsa.dsa_page_cache
+	// Pressure eviction with protected_pids skips protected entries; empty protected list evicts remainder.
+	p_n, p_pids, p_freed := mdl.evict_dsa_page_cache_for_pressure_except(page_b, [200, 201])
+	assert p_n == 1 && p_pids == [202] && p_freed == page_b
+	assert 200 in mdl.nc.dsa.dsa_page_cache && 201 in mdl.nc.dsa.dsa_page_cache
+	ev_n, ev_pids, ev_freed := mdl.evict_dsa_page_cache_for_pressure_except(page_b, []int{})
+	assert ev_n == 1 && ev_pids == [200] && ev_freed == page_b
+	assert mdl.nc.dsa.dsa_page_cache.len == 1
+	assert mdl.nc.dsa.dsa_cache_bytes == page_b
+	// Guard against changing dsa_use_fp8 while cache is non-empty.
+	mdl.cfg.kv_codec = 'fp16'
+	mut codec_err := false
+	mdl.ensure_nemochonk_dsa_slot_cap(0, 0) or {
+		codec_err = err.msg().contains('dsa_use_fp8 change')
+	}
+	assert codec_err
+	mdl.cfg.kv_codec = 'fp8'
+	mdl.free_nemochonk_resources()
+	assert mdl.nc.dsa.dsa_page_cache.len == 0 && mdl.nc.dsa.dsa_cache_bytes == 0
 }

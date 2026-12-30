@@ -64,14 +64,16 @@ REPO_ROOT="${DEFAULT_REPO_ROOT}"
 STRICT_ALL_C=1
 COVERAGE_REPORT=""
 PROVIDED_TRACE_FILE=""
+LIVE_TRACE_FILE=""
 SELF_TEST=0
 
 usage() {
     cat <<'EOF'
-Usage: check_full_coverage_gate.sh [--repo PATH] [--coverage-report PATH] [--trace-file PATH] [--strict-all-c] [--self-test]
+Usage: check_full_coverage_gate.sh [--repo PATH] [--coverage-report PATH] [--trace-file PATH] [--live-trace-file PATH] [--strict-all-c] [--self-test]
   --repo PATH             Repository root to inspect (default: parent of scripts/)
   --coverage-report PATH  Saved output from check_line_coverage.sh containing LINE_COVERAGE/EXECUTED_LINES
   --trace-file PATH       Live ES_COV_TRACE_FILE emitted by cpu_src (skips redundant test runs; checks 1..7 stay fail-closed)
+  --live-trace-file PATH  Cooperative live ES_COV_TRACE_FILE from cpu_src (reuses emitted traces for uncached suites, falls back cleanly on missing suites)
   --strict-all-c          Hard-fail if ANY kernels/cpu/*.c file is unmeasured (default: ON)
   --self-test             Run positive control + sabotage RED proofs in an isolated temp dir
 EOF
@@ -92,6 +94,11 @@ while [[ $# -gt 0 ]]; do
         --trace-file)
             [[ $# -ge 2 && -n "$2" ]] || { echo "FATAL: --trace-file requires a path" >&2; exit 2; }
             PROVIDED_TRACE_FILE="$2"
+            shift 2
+            ;;
+        --live-trace-file)
+            [[ $# -ge 2 && -n "$2" ]] || { echo "FATAL: --live-trace-file requires a path" >&2; exit 2; }
+            LIVE_TRACE_FILE="$2"
             shift 2
             ;;
         --strict-all-c)
@@ -604,13 +611,19 @@ if [[ "${SELF_TEST}" -eq 0 && -f "${_fc_root_abs}/scripts/lib/gate_helpers/gate_
                         [[ -d kernels/include ]] && find kernels/include -type f -name '*.h' -print0
                     ) | gate_cache_hash_nul_stdin "${_fc_root_abs}" "fc_kernels_v3"
                 )" || _fc_kernels_dig=""
+                _fc_ops_dig="$(
+                    gate_cache_emit_v_pkg_closure_nul "${_fc_root_abs}" "src/integration/image_ops_all_54_test.v" \
+                        | gate_cache_hash_nul_stdin "${_fc_root_abs}" "fc_ops_pkg_v4"
+                )" || _fc_ops_dig=""
                 _fc_shared_srv_dig="$(
                     gate_cache_emit_v_pkg_closure_nul "${_fc_root_abs}" "src/server/http/router_dispatch.v" \
                         | gate_cache_hash_nul_stdin "${_fc_root_abs}" "fc_shared_srv_v3"
                 )" || _fc_shared_srv_dig=""
-                if [[ -n "${_fc_kernels_dig}" && -n "${_fc_shared_srv_dig}" ]]; then
-                    FC_OPS_HASH="$(_fc_suite_hash_from_shared "fc_ops_v3" "${_fc_shared_srv_dig}" "${_fc_kernels_dig}" \
+                if [[ -n "${_fc_kernels_dig}" && -n "${_fc_ops_dig}" ]]; then
+                    FC_OPS_HASH="$(_fc_suite_hash_from_shared "fc_ops_v4" "${_fc_ops_dig}" "${_fc_kernels_dig}" \
                         "src/integration/image_ops_all_54_test.v" "src/diffusion/ops/image_ops_schema.v")" || FC_OPS_HASH=""
+                fi
+                if [[ -n "${_fc_kernels_dig}" && -n "${_fc_shared_srv_dig}" ]]; then
                     FC_TOOLS_HASH="$(_fc_suite_hash_from_shared "fc_tools_v3" "${_fc_shared_srv_dig}" "${_fc_kernels_dig}" \
                         "src/integration/image_agent_all_tools_test.v" "src/server/image_agent/critic/agent_shared_types.v")" || FC_TOOLS_HASH=""
                     FC_ROUTES_HASH="$(_fc_suite_hash_from_shared "fc_routes_v3" "${_fc_shared_srv_dig}" "${_fc_kernels_dig}" \
@@ -786,7 +799,7 @@ _fc_run_trace_test() {
     local test_rel="$1" trace_file="$2" tag="$3"
     local runner_bin="${_fc_root_abs}/build/bin/es_test_runner"
     if [[ "${SELF_TEST}" -eq 0 && -x "${runner_bin}" ]]; then
-        local vcache="${V3CACHE:-${_fc_cache_base}/es_vcache_$(id -u)}/fc_${tag}"
+        local vcache="${V3CACHE:-${_fc_cache_base}/es_vcache_$(id -u)}"
         local tlist="${BG_DIR}/${tag}.list"
         local tlog="${BG_DIR}/runner_${tag}"
         mkdir -p "${vcache}" "${tlog}"
@@ -803,6 +816,7 @@ _fc_run_trace_test() {
             --jobs 1 \
             --run-jobs 1 \
             --cc-mode "${_fc_cc_mode}" \
+            --no-pass-cache \
             --timeout 30 \
             --slow-ms 5000
     else
@@ -836,6 +850,17 @@ else
     OPS_RAN="${OPS_CACHED}"
     TOOLS_RAN="${TOOLS_CACHED}"
     ROUTES_RAN="${ROUTES_CACHED}"
+    if [[ -n "${LIVE_TRACE_FILE}" && -f "${LIVE_TRACE_FILE}" && -s "${LIVE_TRACE_FILE}" ]]; then
+        if [[ "${OPS_RAN}" -eq 0 ]]; then
+            _fc_split_trace_prefix "${LIVE_TRACE_FILE}" "${TRACE_FILE}" '^OP_COV ' && [[ -s "${TRACE_FILE}" ]] && OPS_RAN=1
+        fi
+        if [[ "${TOOLS_RAN}" -eq 0 ]]; then
+            _fc_split_trace_prefix "${LIVE_TRACE_FILE}" "${TRACE_TOOLS_FILE}" '^TOOL_COV ' && [[ -s "${TRACE_TOOLS_FILE}" ]] && TOOLS_RAN=1
+        fi
+        if [[ "${ROUTES_RAN}" -eq 0 ]]; then
+            _fc_split_trace_prefix "${LIVE_TRACE_FILE}" "${TRACE_ROUTES_FILE}" '^ROUTE_COV ' && [[ -s "${TRACE_ROUTES_FILE}" ]] && ROUTES_RAN=1
+        fi
+    fi
 fi
 
 _fc_runner_bin="${_fc_root_abs}/build/bin/es_test_runner"
@@ -865,8 +890,12 @@ if [[ -z "${PROVIDED_TRACE_FILE}" && "${SELF_TEST}" -eq 0 && -x "${_fc_runner_bi
     [[ "${_fc_want_tools}" -eq 1 ]] && printf '%s\n' "src/integration/image_agent_all_tools_test.v" >> "${_fc_missed_list}"
     [[ "${_fc_want_routes}" -eq 1 ]] && printf '%s\n' "src/integration/dynamic_http_routes_sweep_test.v" >> "${_fc_missed_list}"
 
-    _fc_bundle_vcache="${V3CACHE:-${_fc_cache_base}/es_vcache_$(id -u)}/fc_bundle"
+    _fc_bundle_vcache="${V3CACHE:-${_fc_cache_base}/es_vcache_$(id -u)}"
     mkdir -p "${_fc_bundle_vcache}" "${BG_DIR}/runner_bundle"
+    _fc_bundle_jobs="$(_fc_trace_max_jobs)"
+    _fc_want_cnt=$(( _fc_want_ops + _fc_want_tools + _fc_want_routes ))
+    if (( _fc_bundle_jobs > _fc_want_cnt )); then _fc_bundle_jobs="${_fc_want_cnt}"; fi
+    if (( _fc_bundle_jobs < 1 )); then _fc_bundle_jobs=1; fi
 
     _fc_bundle_rc=0
     set +e
@@ -879,9 +908,10 @@ if [[ -z "${PROVIDED_TRACE_FILE}" && "${SELF_TEST}" -eq 0 && -x "${_fc_runner_bi
         --cache-dir "${_fc_root_abs}/.v3cache/test_bins" \
         --work-tmp "${BG_DIR}/runner_bundle" \
         --fail-fast "${BG_DIR}/ff_bundle" \
-        --jobs 1 \
-        --run-jobs 1 \
+        --jobs "${_fc_bundle_jobs}" \
+        --run-jobs "${_fc_bundle_jobs}" \
         --cc-mode "${_fc_cc_mode}" \
+        --no-pass-cache \
         --timeout 30 \
         --slow-ms 5000 > "${_fc_bundle_log}" 2>&1
     _fc_bundle_rc=$?
@@ -1252,7 +1282,11 @@ if [[ "${FAILURES}" -ne 0 ]]; then
     exit 1
 fi
 echo "VERDICT: GREEN"
-if [[ -z "${PROVIDED_TRACE_FILE}" ]] && declare -F gate_cache_store >/dev/null 2>&1; then
+_fc_allow_live_store=1
+if [[ -n "${LIVE_TRACE_FILE}" && "${ESV_FV_FRESH_LIVE_TRACE:-0}" != "1" ]]; then
+    _fc_allow_live_store=0
+fi
+if [[ -z "${PROVIDED_TRACE_FILE}" && "${_fc_allow_live_store}" -eq 1 ]] && declare -F gate_cache_store >/dev/null 2>&1; then
     [[ "${OPS_CACHED:-0}" -eq 0 && -n "${FC_OPS_HASH}" && -s "${TRACE_FILE}" ]] && gate_cache_store "${_fc_root_abs}" "fc_ops_trace" "${FC_OPS_HASH}" "${TRACE_FILE}"
     [[ "${TOOLS_CACHED:-0}" -eq 0 && -n "${FC_TOOLS_HASH}" && -s "${TRACE_TOOLS_FILE}" ]] && gate_cache_store "${_fc_root_abs}" "fc_tools_trace" "${FC_TOOLS_HASH}" "${TRACE_TOOLS_FILE}"
     [[ "${ROUTES_CACHED:-0}" -eq 0 && -n "${FC_ROUTES_HASH}" && -s "${TRACE_ROUTES_FILE}" ]] && gate_cache_store "${_fc_root_abs}" "fc_routes_trace" "${FC_ROUTES_HASH}" "${TRACE_ROUTES_FILE}"
@@ -1260,7 +1294,7 @@ fi
 if [[ -n "${FC_CAP_OUT}" && -f "${FC_CAP_OUT}" ]]; then
     exec 1>&3 3>&-
     cat "${FC_CAP_OUT}"
-    [[ -n "${FC_CACHE_HASH}" ]] && gate_cache_store "${_fc_root_abs}" "full_coverage_gate" "${FC_CACHE_HASH}" "${FC_CAP_OUT}"
+    [[ -n "${FC_CACHE_HASH}" && "${_fc_allow_live_store}" -eq 1 ]] && gate_cache_store "${_fc_root_abs}" "full_coverage_gate" "${FC_CACHE_HASH}" "${FC_CAP_OUT}"
     rm -rf "${FC_CAP_DIR}"
 fi
 exit 0

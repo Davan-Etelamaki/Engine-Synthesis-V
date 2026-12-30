@@ -2,6 +2,7 @@ module infra
 
 import config
 import net.http
+import strings
 import sync
 import time
 
@@ -39,13 +40,9 @@ fn normalize_admin_event_kind(kind string) string {
 	}
 }
 
-pub fn publish_admin_event_to(mut hub AdminEventHub, kind string, payload_json string) u64 {
+fn publish_admin_event_locked(mut hub AdminEventHub, kind string, payload_json string) u64 {
 	norm_kind := normalize_admin_event_kind(kind)
 	payload := if payload_json.trim_space().len > 0 { payload_json } else { '{}' }
-	hub.mu.@lock()
-	defer {
-		hub.mu.unlock()
-	}
 	hub.seq++
 	seq := hub.seq
 	if hub.ring.len >= admin_event_ring_cap {
@@ -60,35 +57,44 @@ pub fn publish_admin_event_to(mut hub AdminEventHub, kind string, payload_json s
 	return seq
 }
 
+pub fn publish_admin_event_to(mut hub AdminEventHub, kind string, payload_json string) u64 {
+	hub.mu.@lock()
+	defer {
+		hub.mu.unlock()
+	}
+	return publish_admin_event_locked(mut hub, kind, payload_json)
+}
+
 fn observe_live_admin_events(mut infra_st ServerInfraState, epoch u64, served_name string, req_tot u64, active_jobs int, prompt_tot u64, comp_tot u64, faulted_jobs u64, alarms_count int) {
 	sig := '${epoch}|${served_name}|${req_tot}|${active_jobs}|${prompt_tot}|${comp_tot}|${faulted_jobs}|${alarms_count}'
 	mut hub := infra_st.admin_events
 	hub.mu.@lock()
+	defer {
+		hub.mu.unlock()
+	}
 	first := hub.last_state_sig.len == 0
 	prev_sig := hub.last_state_sig
 	prev_name := hub.last_served_name
 	prev_faulted := hub.last_faulted
 	prev_alarms := hub.last_alarms
 	if sig == prev_sig {
-		hub.mu.unlock()
 		return
 	}
 	hub.last_state_sig = sig
 	hub.last_served_name = served_name
 	hub.last_faulted = faulted_jobs
 	hub.last_alarms = alarms_count
-	hub.mu.unlock()
 	if first {
 		return
 	}
 	if prev_name.len > 0 && served_name != prev_name {
-		_ = publish_admin_event_to(mut hub, 'index', '{"topic":"models","served_name":${jstr(served_name)},"epoch":${epoch}}')
+		_ = publish_admin_event_locked(mut hub, 'index', '{"topic":"models","served_name":${jstr(served_name)},"epoch":${epoch}}')
 	} else if faulted_jobs > prev_faulted {
-		_ = publish_admin_event_to(mut hub, 'degraded', '{"reason":"faulted_job","faulted_jobs":${faulted_jobs},"wiring_alarms_total":${alarms_count},"epoch":${epoch}}')
+		_ = publish_admin_event_locked(mut hub, 'degraded', '{"reason":"faulted_job","faulted_jobs":${faulted_jobs},"wiring_alarms_total":${alarms_count},"epoch":${epoch}}')
 	} else if alarms_count > prev_alarms {
-		_ = publish_admin_event_to(mut hub, 'degraded', '{"reason":"wiring_alarm","faulted_jobs":${faulted_jobs},"wiring_alarms_total":${alarms_count},"epoch":${epoch}}')
+		_ = publish_admin_event_locked(mut hub, 'degraded', '{"reason":"wiring_alarm","faulted_jobs":${faulted_jobs},"wiring_alarms_total":${alarms_count},"epoch":${epoch}}')
 	} else {
-		_ = publish_admin_event_to(mut hub, 'changed', '{"topic":"metrics","epoch":${epoch},"requests_total":${req_tot},"active_jobs":${active_jobs},"prompt_tokens_total":${prompt_tot},"completion_tokens_total":${comp_tot}}')
+		_ = publish_admin_event_locked(mut hub, 'changed', '{"topic":"metrics","epoch":${epoch},"requests_total":${req_tot},"active_jobs":${active_jobs},"prompt_tokens_total":${prompt_tot},"completion_tokens_total":${comp_tot}}')
 	}
 }
 
@@ -218,17 +224,18 @@ pub fn (mut infra_st ServerInfraState) handle_api_events(req http.Request, query
 	observe_live_admin_events(mut infra_st, cfg.epoch, cfg.served_name, ev_req_tot, ev_active,
 		ev_prompt_tot, ev_comp_tot, ev_sched_m.faulted_jobs, ev_alarms.len)
 	cur_seq, oldest_seq, gap, pending := admin_events_since(mut infra_st, since_seq, has_cursor)
-	mut body := ''
+	mut sb := strings.new_builder(256 + pending.len * 128)
 	hello_payload := '{"seq":${cur_seq},"epoch":${cfg.epoch},"served_name":${jstr(cfg.served_name)},"status":"ok","keepalive_s":25}'
-	body += format_sse_frame('hello', hello_payload, cur_seq)
+	sb.write_string(format_sse_frame('hello', hello_payload, cur_seq))
 	if gap {
 		resync_payload := '{"reason":"cursor_expired","requested_since":${since_seq},"oldest_seq":${oldest_seq},"current_seq":${cur_seq},"gap":true}'
-		body += format_sse_frame('resync', resync_payload, oldest_seq)
+		sb.write_string(format_sse_frame('resync', resync_payload, oldest_seq))
 	}
 	for ev in pending {
-		body += format_sse_frame(ev.kind, ev.payload, ev.seq)
+		sb.write_string(format_sse_frame(ev.kind, ev.payload, ev.seq))
 	}
-	body += ': keep-alive\n\n'
+	sb.write_string(': keep-alive\n\n')
+	body := sb.str()
 	mut hdr := http.new_header()
 	hdr.set(.content_type, 'text/event-stream; charset=utf-8')
 	hdr.set(.cache_control, 'no-cache, no-store, must-revalidate')

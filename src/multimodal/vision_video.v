@@ -294,8 +294,9 @@ pub fn run_process_posix_spawn_stdout_with_env(bin string, args []string, timeou
 	eff_timeout_ms := if timeout_ms > 0 { timeout_ms } else { ffmpeg_default_timeout_ms }
 	eff_max_out := if max_stdout_bytes > 0 { max_stdout_bytes } else { 64 * 1024 * 1024 }
 	start_ms := time.now().unix_milli()
-	mut out_buf := []u8{}
-	mut err_buf := []u8{}
+	out_init_cap := if eff_max_out < 65536 { eff_max_out } else { 65536 }
+	mut out_buf := []u8{cap: out_init_cap}
+	mut err_buf := []u8{cap: 4096}
 	mut tmp := [16384]u8{}
 	mut out_eof := false
 	mut err_eof := false
@@ -316,9 +317,7 @@ pub fn run_process_posix_spawn_stdout_with_env(bin string, args []string, timeou
 						}
 						return error('process ${bin} stdout exceeded ${eff_max_out} byte limit (killed with SIGKILL)')
 					}
-					for i := 0; i < int(n); i++ {
-						out_buf << tmp[i]
-					}
+					out_buf << tmp[..int(n)]
 					continue
 				}
 				if n == 0 {
@@ -337,9 +336,7 @@ pub fn run_process_posix_spawn_stdout_with_env(bin string, args []string, timeou
 						} else {
 							16384 - err_buf.len
 						}
-						for i := 0; i < take; i++ {
-							err_buf << tmp[i]
-						}
+						err_buf << tmp[..take]
 					}
 					continue
 				}
@@ -361,9 +358,7 @@ pub fn run_process_posix_spawn_stdout_with_env(bin string, args []string, timeou
 					if out_buf.len + int(n) > eff_max_out {
 						return error('process ${bin} stdout exceeded ${eff_max_out} byte limit')
 					}
-					for i := 0; i < int(n); i++ {
-						out_buf << tmp[i]
-					}
+					out_buf << tmp[..int(n)]
 				}
 			}
 			if !err_eof {
@@ -378,9 +373,7 @@ pub fn run_process_posix_spawn_stdout_with_env(bin string, args []string, timeou
 						} else {
 							16384 - err_buf.len
 						}
-						for i := 0; i < take; i++ {
-							err_buf << tmp[i]
-						}
+						err_buf << tmp[..take]
 					}
 				}
 			}
@@ -478,7 +471,9 @@ pub fn extract_video_container_frames_with_fps(mime string, raw []u8, fps f32, m
 	tmp_dir := os.join_path(os.temp_dir(), 'esv_vid_${os.getpid()}_${time.now().unix_nano()}')
 	os.mkdir_all(tmp_dir) or { return error('failed to create video temp dir: ${err}') }
 	defer {
-		os.rmdir_all(tmp_dir) or {}
+		os.rmdir_all(tmp_dir) or {
+			eprintln('[multimodal.video] warning: failed to remove temp dir ${tmp_dir}: ${err}')
+		}
 	}
 
 	ext := match demuxer {
@@ -549,6 +544,29 @@ pub fn extract_video_container_frames_with_fps(mime string, raw []u8, fps f32, m
 	return frames, eff_fps
 }
 
+@[inline]
+fn splitmix64_mix(x u64) u64 {
+	mut z := x
+	z = (z ^ (z >> 30)) * u64(0xbf58476d1ce4e5b9)
+	z = (z ^ (z >> 27)) * u64(0x94d049bb133111eb)
+	return z ^ (z >> 31)
+}
+
+fn mix_vision_identity_u64(base u64, salt u64, identity string) u64 {
+	mut h := splitmix64_mix(base ^ splitmix64_mix(salt))
+	for i, b in identity.bytes() {
+		h = splitmix64_mix(h ^ u64(b) ^ (u64(i) * u64(0x9e3779b97f4a7c15)))
+	}
+	h = splitmix64_mix(h ^ u64(identity.len))
+	return if h == 0 { u64(1) } else { h }
+}
+
+fn video_container_hash_for_vcfg(raw []u8, fps f32, max_frames int, model_dir string, vcfg VisionModelConfig) u64 {
+	base := video_container_hash(raw, fps, max_frames)
+	id := vision_cache_identity_digest(model_dir, '', vcfg)
+	return mix_vision_identity_u64(base, u64(0x5649444346473131), id)
+}
+
 // Native video frame-pair encoder (temporal_patch_size = 2) with <t s> timestamps,
 // 3D temporal-patch LRU cache, and video_token_id = 248057.
 pub fn (mut ve VisionEncoder) encode_video_frames_gpu(frame_urls []string, fps f32) !EncodedVideoTokens {
@@ -558,6 +576,7 @@ pub fn (mut ve VisionEncoder) encode_video_frames_gpu(frame_urls []string, fps f
 	eff_fps := if fps > 0.0 { fps } else { f32(2.0) }
 	tp := if ve.vcfg.temporal_patch_size > 0 { ve.vcfg.temporal_patch_size } else { 2 }
 	video_tok_id := if ve.vcfg.video_token_id > 0 { ve.vcfg.video_token_id } else { 248057 }
+	identity := vision_cache_identity_digest(ve.model_dir, '', ve.vcfg)
 
 	// Single URL pointing to a video container (MP4/WebM/MKV/AVI/GIF) -> check 3D video LRU cache,
 	// else extract raw RGB24 frames via hardened ffprobe + ffmpeg stdout pipe.
@@ -567,7 +586,7 @@ pub fn (mut ve VisionEncoder) encode_video_frames_gpu(frame_urls []string, fps f
 	if frame_urls.len == 1 {
 		mime0, raw0 := fetch_image_bytes(frame_urls[0])!
 		if is_video_container(mime0, raw0) {
-			vid_hash := video_container_hash(raw0, eff_fps, 32)
+			vid_hash := video_container_hash_for_vcfg(raw0, eff_fps, 32, ve.model_dir, ve.vcfg)
 			if cached_vid := ve.cache.get_video_embeds(vid_hash) {
 				return cached_vid
 			}
@@ -583,11 +602,12 @@ pub fn (mut ve VisionEncoder) encode_video_frames_gpu(frame_urls []string, fps f
 				img_a := decoded_frames[idx_a]
 				img_b := decoded_frames[idx_b]
 				hash_a := fnv1a_hash_bytes(img_a.rgb)
-				pair_hash := if tp == 1 {
+				raw_pair_hash := if tp == 1 {
 					hash_a
 				} else {
 					video_pair_hash(hash_a, fnv1a_hash_bytes(img_b.rgb))
 				}
+				pair_hash := mix_vision_identity_u64(raw_pair_hash, u64(0x5649445041495231), identity)
 				ts := f32(idx_a) / actual_fps
 				timestamps << ts
 				ts_tags << format_video_timestamp_tag(ts)
@@ -632,7 +652,9 @@ pub fn (mut ve VisionEncoder) encode_video_frames_gpu(frame_urls []string, fps f
 					return err
 				}
 				ve.gpu_mu.unlock()
-				ve.cache.insert_embeds(pair_hash, enc)
+				if !ve.cache.insert_embeds(pair_hash, enc) {
+					eprintln('[multimodal.video] WARN: cache rejected video container pair embeds (hash=${pair_hash:x}, tokens=${enc.num_tokens})')
+				}
 				frames << enc
 				total_tokens += enc.num_tokens
 			}
@@ -643,7 +665,9 @@ pub fn (mut ve VisionEncoder) encode_video_frames_gpu(frame_urls []string, fps f
 				video_token_id: video_tok_id
 				timestamp_tags: ts_tags
 			}
-			ve.cache.insert_video_embeds(vid_hash, res)
+			if !ve.cache.insert_video_embeds(vid_hash, res) {
+				eprintln('[multimodal.video] WARN: cache rejected video container embeds (hash=${vid_hash:x}, tokens=${res.total_tokens})')
+			}
 			return res
 		}
 		pre_mime0 = mime0
@@ -683,14 +707,16 @@ pub fn (mut ve VisionEncoder) encode_video_frames_gpu(frame_urls []string, fps f
 	for p := 0; p < num_pairs; p++ {
 		idx_a := p * tp
 		idx_b := if tp > 1 && idx_a + 1 < frame_urls.len { idx_a + 1 } else { idx_a }
-		pair_hash := if tp == 1 {
+		raw_pair_hash := if tp == 1 {
 			raw_hashes[idx_a]
 		} else {
 			video_pair_hash(raw_hashes[idx_a], raw_hashes[idx_b])
 		}
+		pair_hash := mix_vision_identity_u64(raw_pair_hash, u64(0x5649445041495231), identity)
 		seq_hashes << pair_hash
 	}
-	seq_hash := video_sequence_hash(seq_hashes, eff_fps)
+	seq_hash := mix_vision_identity_u64(video_sequence_hash(seq_hashes, eff_fps),
+		u64(0x5649445345513131), identity)
 	if cached_vid := ve.cache.get_video_embeds(seq_hash) {
 		return cached_vid
 	}
@@ -762,7 +788,9 @@ pub fn (mut ve VisionEncoder) encode_video_frames_gpu(frame_urls []string, fps f
 			return err
 		}
 		ve.gpu_mu.unlock()
-		ve.cache.insert_embeds(pair_hash, enc)
+		if !ve.cache.insert_embeds(pair_hash, enc) {
+			eprintln('[multimodal.video] WARN: cache rejected video frame-pair embeds (hash=${pair_hash:x}, tokens=${enc.num_tokens})')
+		}
 		frames << enc
 		total_tokens += enc.num_tokens
 	}
@@ -774,6 +802,8 @@ pub fn (mut ve VisionEncoder) encode_video_frames_gpu(frame_urls []string, fps f
 		video_token_id: video_tok_id
 		timestamp_tags: ts_tags
 	}
-	ve.cache.insert_video_embeds(seq_hash, res)
+	if !ve.cache.insert_video_embeds(seq_hash, res) {
+		eprintln('[multimodal.video] WARN: cache rejected video sequence embeds (hash=${seq_hash:x}, tokens=${res.total_tokens})')
+	}
 	return res
 }

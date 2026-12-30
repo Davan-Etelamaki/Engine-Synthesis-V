@@ -585,7 +585,7 @@ fn (mut pt PageTable) sync_vmm_tx_pools() ! {
 				}
 			}
 		}
-		pool.free_page_ids.clear()
+		pool.free_page_ids = []int{cap: pt.free_list.len}
 		for pid in pt.free_list {
 			if !pool.is_page_quarantined(pid) {
 				pool.free_page_ids << pid
@@ -843,14 +843,14 @@ pub fn (pt &PageTable) retrieval_head_count(layer_idx int, num_heads int) int {
 // Returns the number of RAM archive entries that were cleared.
 pub fn (mut pt PageTable) clear_ram_and_host_kv() int {
 	ram_cnt := pt.ram_pages.len
-	pt.ram_pages.clear()
-	pt.ram_lru_prev.clear()
-	pt.ram_lru_next.clear()
+	pt.ram_pages = map[u64]ArchivedPage{}
+	pt.ram_lru_prev = map[u64]u64{}
+	pt.ram_lru_next = map[u64]u64{}
 	pt.ram_lru_head = 0
 	pt.ram_lru_tail = 0
 	pt.ram_lru_len = 0
 	pt.ram_bytes_used = 0
-	pt.pending_ram_demotions.clear()
+	pt.pending_ram_demotions = []u64{}
 	pt.host_kv_owners = map[u64]HostKvOwnerLoc{}
 	pt.host_kv_pool.free_all()
 	pt.host_kv_pool.hot_tracker = alloc.new_hot_slot_tracker(pt.host_kv_pool.resident_budget_pages)

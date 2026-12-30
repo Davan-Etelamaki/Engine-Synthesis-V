@@ -1,4 +1,4 @@
-import { CLUSTER_HOSTS_STORAGE_KEY, copyToClipboard, DEFAULT_HOSTS, el, esvConnectSseStream, esvRecordPollSuccess, esvSseState, esvStopSseStream, esvSyncFallbackPoller, flashButtonLabel, logLine, readStoredKey, reqJson, reqRaw, writeStoredKey } from './api-sse.js';
+import { CLUSTER_HOSTS_STORAGE_KEY, copyToClipboard, DEFAULT_HOSTS, el, esvConnectSseStream, esvIsSurfaceVisible, esvRecordPollSuccess, esvSseState, esvStopSseStream, esvSyncFallbackPoller, flashButtonLabel, logLine, readStoredKey, reqJson, reqRaw, writeStoredKey } from './api-sse.js';
 import { state } from '../store/state.js';
 import { wireImageStudio } from '../studio/pro/studio-init.js';
 import { ingestDroppedFiles } from '../tabs/chat-attachments.js';
@@ -10,11 +10,26 @@ import { applyKnobFilters, applyKnobs, clearPrefixKvCache, loadKnobs, reallocate
 import { traceTmReschedulePoll, traceTmState, wireTraceTreemap } from '../tabs/trace-treemap.js';
 
 // ---------- boot & event wiring ----------
+let d9ResidencyInitialLoaded = false;
+function maybeLoadD9ResidencyOnce() {
+    if (d9ResidencyInitialLoaded)
+        return;
+    const resOut = document.getElementById('d9_res_out');
+    if (resOut && esvIsSurfaceVisible(resOut)) {
+        d9ResidencyInitialLoaded = true;
+        void renderD9Residency('assess');
+    }
+}
 export function wire() {
     // Tabs
     document.querySelectorAll('.tab-btn').forEach((btn) => {
         btn.addEventListener('click', () => {
-            switchTab(btn.dataset['tab'] || 'overview');
+            const tab = btn.dataset['tab'] || 'overview';
+            switchTab(tab);
+            if (tab === 'metrics' && state.lastMetrics !== null) {
+                renderMetricsTable(state.lastMetrics, state.lastMetricsPrev, state.lastMetricsDt);
+            }
+            maybeLoadD9ResidencyOnce();
         });
     });
     try {
@@ -204,7 +219,7 @@ export function wire() {
             renderMetricsTable(state.lastMetrics, state.lastMetricsPrev, state.lastMetricsDt);
         }
     });
-    el('refresh_status').addEventListener('click', loadStatus);
+    el('refresh_status').addEventListener('click', () => { void loadStatus({ skipCudaVramFallback: true }); });
     el('refresh_models').addEventListener('click', loadModels);
     el('clear_ring').addEventListener('click', () => {
         el('ring').textContent = '';
@@ -693,7 +708,7 @@ export function wireClusterControlPlane() {
     renderD9EpPlan();
     renderD9DpRoute(false);
     renderD91p1d();
-    void renderD9Residency('assess');
+    maybeLoadD9ResidencyOnce();
 }
 document.addEventListener('DOMContentLoaded', () => {
     syncEdgeAutoAttr();

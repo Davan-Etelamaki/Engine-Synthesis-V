@@ -458,7 +458,7 @@ fn test_draft_window_cross_slot_prefix_lru_and_pressure_evict() {
 	// Cross-slot restore on slot 2 reuses bounded prefix LRU and replaces stale slot snapshot.
 	hit := rt.restore_for_prefix_detailed(2, 4, prompt, 2)
 	assert hit.ok && hit.from_prefix && hit.reason == .none
-	assert rt.windows[2] == [f32(1), 2, 2, 3, 3, 4, 4, 5]
+	assert rt.pool.read_window(2, i64(0), 4)! == [f32(1), 2, 2, 3, 3, 4, 4, 5]
 	assert rt.snapshots[2].prefix_hash != old_slot2_hash
 	assert rt.snapshots[2].prefix_hash == rt.snapshots[0].prefix_hash
 
@@ -493,6 +493,7 @@ fn test_draft_window_cross_slot_prefix_lru_and_pressure_evict() {
 	assert rt.enabled
 	assert rt.prefix_snapshots.len == 0
 	assert rt.windows.len == 0
+	assert rt.pool.resident_slots == 0
 }
 
 fn test_p3_compat_write_path_enforces_all_caps_without_get() {
@@ -646,7 +647,6 @@ fn test_draft_window_compact_snapshot_large_ring_and_byte_budget() {
 	// Cross-slot restore produces bitwise-identical window and reuses ring buffers in-place.
 	hit := rt.restore_for_prefix_detailed(1, page_size, prompt_a, page_size)
 	assert hit.ok && hit.from_prefix && hit.reason == .none
-	assert rt.windows[1] == expected
 	read_back := rt.pool.read_window(1, i64(page_size - draft_window), draft_window)!
 	assert read_back == expected
 	data_ptr := voidptr(rt.pool.slots[1].data.data)

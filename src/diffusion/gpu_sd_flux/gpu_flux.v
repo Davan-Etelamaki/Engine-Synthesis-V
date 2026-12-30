@@ -12,6 +12,7 @@ import diffusion.gpu_weights
 pub struct FluxScratch {
 pub mut:
 	arena        gpu_weights.GpuBufScope
+	stream       cuda.Stream
 	pos4_valid   bool
 	pos4_txt_len int
 	pos4_lat_h   int
@@ -25,6 +26,9 @@ pub mut:
 }
 
 pub fn (mut fs FluxScratch) free() {
+	if fs.stream != unsafe { nil } && (fs.d_pos4 != unsafe { nil } || fs.d_pos3 != unsafe { nil }) {
+		core.sync_stream_log(fs.stream, 'FluxScratch.free')
+	}
 	fs.arena.free_all()
 	if fs.d_pos4 != unsafe { nil } {
 		cuda.free_device(fs.d_pos4)
@@ -45,11 +49,17 @@ pub fn (mut fs FluxScratch) free() {
 }
 
 fn (mut fs FluxScratch) get_pos4(txt_len int, lat_h int, lat_w int, stream cuda.Stream) !voidptr {
+	if stream != unsafe { nil } {
+		fs.stream = stream
+	}
 	if fs.pos4_valid && fs.d_pos4 != unsafe { nil } && fs.pos4_txt_len == txt_len
 		&& fs.pos4_lat_h == lat_h && fs.pos4_lat_w == lat_w {
 		return fs.d_pos4
 	}
 	if fs.d_pos4 != unsafe { nil } {
+		if fs.stream != unsafe { nil } {
+			core.sync_stream_log(fs.stream, 'FluxScratch.get_pos4')
+		}
 		cuda.free_device(fs.d_pos4)
 		fs.d_pos4 = unsafe { nil }
 	}
@@ -74,11 +84,17 @@ fn (mut fs FluxScratch) get_pos4(txt_len int, lat_h int, lat_w int, stream cuda.
 }
 
 fn (mut fs FluxScratch) get_pos3(txt_len int, ph int, pw int, stream cuda.Stream) !voidptr {
+	if stream != unsafe { nil } {
+		fs.stream = stream
+	}
 	if fs.pos3_valid && fs.d_pos3 != unsafe { nil } && fs.pos3_txt_len == txt_len
 		&& fs.pos3_ph == ph && fs.pos3_pw == pw {
 		return fs.d_pos3
 	}
 	if fs.d_pos3 != unsafe { nil } {
+		if fs.stream != unsafe { nil } {
+			core.sync_stream_log(fs.stream, 'FluxScratch.get_pos3')
+		}
 		cuda.free_device(fs.d_pos3)
 		fs.d_pos3 = unsafe { nil }
 	}

@@ -2,7 +2,6 @@ module sys
 
 import encoding.binary
 import math
-import os
 
 // Binary KLD reference logprob persistence extracted from truth/truth.v.
 
@@ -55,7 +54,7 @@ pub fn write_kld_ref_bin(path string, eval_ids []u32, vocab_size int, logprobs_r
 }
 
 pub fn read_kld_ref_bin(path string) !([]u32, int, [][]f64) {
-	data := os.read_bytes(path)!
+	data := read_all_regular_safe(path, 'kld_ref_io')!
 	if data.len < 20 || data[0..8].bytestr() != kld_ref_magic {
 		return error('invalid KLD reference file header: ${path}')
 	}

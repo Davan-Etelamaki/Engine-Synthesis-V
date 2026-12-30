@@ -32,9 +32,9 @@ pub fn (mut pt PageTable) reset(num_pages int) {
 	pt.seq_lens = map[int]int{}
 	pt.seq_hashes = map[int]u64{}
 	pt.page_bounds = map[int]QuestPageBounds{}
-	pt.page_token_keys.clear()
+	pt.page_token_keys = map[int][]u32{}
 	pt.prefix_store_failures = 0
-	pt.retrieval_query.clear()
+	pt.retrieval_query = []f32{}
 	for mut old_pool in pt.vmm_tx_pools {
 		old_pool.close()
 	}
@@ -43,13 +43,13 @@ pub fn (mut pt PageTable) reset(num_pages int) {
 	pt.vmm_tx_layers = 0
 	pt.vmm_tx_geometry_key = 0
 	pt.photon_hier.reset()
-	pt.disk_synced_queue.clear()
+	pt.disk_synced_queue = []int{}
 	pt.disk_synced_head = 0
 	_ = pt.clear_ram_and_host_kv()
-	pt.disk_pages.clear()
-	pt.sys_stash.clear()
-	pt.pinned_sys_pages.clear()
-	pt.user_branch_pages.clear()
+	pt.disk_pages = map[u64]ArchivedPage{}
+	pt.sys_stash = map[string]PinnedSysEntry{}
+	pt.pinned_sys_pages = map[int]int{}
+	pt.user_branch_pages = map[int]bool{}
 	pt.provenance = new_page_provenance_table()
 	pt.prefix_ring = new_double_buffered_prefix_ring(pt.prefix_ring.slot_cap_bytes)
 	pt.branch_wb = new_branch_write_behind_queue()
@@ -389,7 +389,7 @@ pub fn (mut pt PageTable) reclaim_disk_synced() ?int {
 			&& pt.pages[pid].state != .free_page {
 			pt.reset_page_to_free(pid)
 			if pt.disk_synced_head >= pt.disk_synced_queue.len {
-				pt.disk_synced_queue.clear()
+				pt.disk_synced_queue = []int{}
 				pt.disk_synced_head = 0
 			} else if pt.disk_synced_head > 1024 && pt.disk_synced_head * 2 >= pt.disk_synced_queue.len {
 				pt.disk_synced_queue = pt.disk_synced_queue[pt.disk_synced_head..].clone()
@@ -398,7 +398,7 @@ pub fn (mut pt PageTable) reclaim_disk_synced() ?int {
 			return pid
 		}
 	}
-	pt.disk_synced_queue.clear()
+	pt.disk_synced_queue = []int{}
 	pt.disk_synced_head = 0
 	return none
 }
@@ -749,7 +749,7 @@ pub fn (mut q BranchWriteBehindQueue) enqueue(fence_id u64, branch_id u64, stamp
 		}
 		if drop_n > 0 {
 			if drop_n >= q.pending.len {
-				q.pending.clear()
+				q.pending = []BranchWriteTask{}
 				q.pending_bytes = 0
 			} else {
 				q.pending = q.pending[drop_n..].clone()
@@ -780,7 +780,7 @@ pub fn (mut q BranchWriteBehindQueue) cancel_fence(fence_id u64) {
 		}
 		q.cancelled_fence = active_fences.move()
 		if q.cancelled_fence.len >= branch_wb_max_cancelled_fences {
-			q.cancelled_fence.clear()
+			q.cancelled_fence = map[u64]bool{}
 		}
 	}
 	q.cancelled_fence[fence_id] = true
@@ -800,9 +800,9 @@ pub fn (mut q BranchWriteBehindQueue) drain_valid(prov &PageProvenanceTable) []B
 		ready << t
 		q.committed_count++
 	}
-	q.pending.clear()
+	q.pending = []BranchWriteTask{}
 	q.pending_bytes = 0
-	q.cancelled_fence.clear()
+	q.cancelled_fence = map[u64]bool{}
 	return ready
 }
 

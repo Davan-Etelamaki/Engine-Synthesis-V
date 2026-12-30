@@ -8,7 +8,7 @@ import os
 import time
 
 fn pretokenize_tekken(text string, pattern string) []string {
-	spans := pretokenize_tekken_spans(text, pattern)
+	spans := pretokenize_tekken_spans(text, pattern) or { panic(err.msg()) }
 	mut out := []string{cap: spans.len}
 	for sp in spans {
 		out << text[sp.start..sp.end]
@@ -291,6 +291,8 @@ fn test_parse_tekken_json_bounds_and_duplicate_ranks() {
 			'exceeds max_tokenizer_id'],
 		['dup_vocab_rank', '{"config":{"default_num_special_tokens":8},"vocab":[{"rank":0,"token_bytes":"YQ=="},{"rank":0,"token_bytes":"Yg=="}]}',
 			'duplicate vocab rank 0'],
+		['unsupported_pattern', '{"config":{"default_num_special_tokens":8,"pattern":"[a-z]+"},"vocab":[{"rank":0,"token_bytes":"YQ=="}]}',
+			'unsupported pretokenize pattern'],
 	]
 	for c in bad_cases {
 		mut got_err := ''
@@ -301,6 +303,29 @@ fn test_parse_tekken_json_bounds_and_duplicate_ranks() {
 		}
 		assert got_err.contains(c[2]), '${c[0]}: expected "${c[2]}", got "${got_err}"'
 	}
+	mut pat_err := false
+	_ = pretokenize_tekken_spans_checked('hello', '[a-z]+') or {
+		pat_err = true
+		[]ByteSpan{}
+	}
+	assert pat_err, 'pretokenize_tekken_spans_checked must return error on unsupported pattern'
+	mut span_err := false
+	_ = pretokenize_tekken_spans('hello', '[a-z]+') or {
+		span_err = true
+		[]ByteSpan{}
+	}
+	assert span_err, 'pretokenize_tekken_spans must fail closed on unsupported pattern'
+	bad_tok := TekkenTokenizer{
+		config: TekkenConfig{
+			pattern: '[a-z]+'
+		}
+	}
+	mut enc_err := false
+	_ = bad_tok.encode_plain_checked('hello') or {
+		enc_err = true
+		[]u32{}
+	}
+	assert enc_err, 'encode_plain_checked must fail closed on unsupported pattern'
 }
 
 fn test_mistral_v15_segments_and_full_prompt_escaping_parity() {

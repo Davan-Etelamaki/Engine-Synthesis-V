@@ -5,8 +5,10 @@ import sync.stdatomic
 import sys
 
 pub const scratch_pool_buckets = 32
+pub const scratch_pool_max_bucket = 28 // <= 256 MiB, prevents bucket-31 int(2^31) overflow
 pub const scratch_pool_max_per_bucket = 8
 pub const scratch_pool_large_bucket_cap = 2
+pub const scratch_pool_max_retained_bytes = u64(512) * 1024 * 1024
 pub const counter_slot_bytes = 64
 pub const counter_label_max_len = 48
 
@@ -480,15 +482,15 @@ pub fn scratch_pool_bucket_index(size u32) int {
 		v >>= 1
 		width++
 	}
-	if width >= scratch_pool_buckets {
-		return scratch_pool_buckets - 1
+	if width > scratch_pool_max_bucket {
+		return scratch_pool_max_bucket
 	}
 	return width
 }
 
-// scratch_pool_bucket_capacity returns 2^bucket bytes for bucket in [0, 31].
+// scratch_pool_bucket_capacity returns 2^bucket bytes for bucket in [0, scratch_pool_max_bucket].
 pub fn scratch_pool_bucket_capacity(bucket int) u64 {
-	if bucket < 0 || bucket >= scratch_pool_buckets {
+	if bucket < 0 || bucket > scratch_pool_max_bucket {
 		return 0
 	}
 	return u64(1) << u64(bucket)
@@ -505,14 +507,16 @@ pub mut:
 	active bool
 }
 
-// PowerOfTwoScratchPool maintains 32 segregated power-of-two free lists for
-// O(1) scratch buffer reuse across decode steps.
+// PowerOfTwoScratchPool maintains segregated power-of-two free lists (capped at
+// bucket 28 / 256 MiB and a global retained-byte budget) for O(1) reuse.
 pub struct PowerOfTwoScratchPool {
 pub mut:
-	free_lists   [32][][]u8
-	alloc_hits   u64
-	alloc_misses u64
-	returns      u64
+	free_lists         [32][][]u8
+	retained_bytes     u64
+	max_retained_bytes u64 = scratch_pool_max_retained_bytes
+	alloc_hits         u64
+	alloc_misses       u64
+	returns            u64
 }
 
 // new_power_of_two_scratch_pool creates an empty 32-bucket scratch pool.
@@ -521,12 +525,36 @@ pub fn new_power_of_two_scratch_pool() PowerOfTwoScratchPool {
 }
 
 // acquire pops an existing buffer from bucket bit_width(min_bytes - 1) in O(1)
-// or allocates a fresh power-of-two buffer on miss.
+// or allocates a fresh power-of-two buffer on miss. Requests exceeding 2^28 bytes
+// bypass pooling to prevent signed-int overflow and unbounded retention.
 pub fn (mut p PowerOfTwoScratchPool) acquire(min_bytes u32) ScratchBufferHandle {
+	max_pooled := scratch_pool_bucket_capacity(scratch_pool_max_bucket)
+	if u64(min_bytes) > max_pooled {
+		p.alloc_misses++
+		if u64(min_bytes) > u64(max_i32) {
+			return ScratchBufferHandle{
+				bucket:   -1
+				capacity: 0
+				active:   false
+			}
+		}
+		exact := u64(min_bytes)
+		return ScratchBufferHandle{
+			bucket:   -1
+			capacity: exact
+			data:     []u8{len: int(exact)}
+			active:   true
+		}
+	}
 	b := scratch_pool_bucket_index(min_bytes)
 	cap_bytes := scratch_pool_bucket_capacity(b)
 	if p.free_lists[b].len > 0 {
 		buf := p.free_lists[b].pop()
+		p.retained_bytes = if p.retained_bytes >= cap_bytes {
+			p.retained_bytes - cap_bytes
+		} else {
+			u64(0)
+		}
 		p.alloc_hits++
 		return ScratchBufferHandle{
 			bucket:   b
@@ -545,26 +573,48 @@ pub fn (mut p PowerOfTwoScratchPool) acquire(min_bytes u32) ScratchBufferHandle 
 }
 
 // release returns a leased buffer handle to its size-class bucket in O(1),
-// dropping buffers beyond the per-bucket cap to bound retained memory.
+// dropping buffers beyond the per-bucket cap or global retained-byte budget.
 // Double-release is a safe no-op.
 pub fn (mut p PowerOfTwoScratchPool) release(mut h ScratchBufferHandle) {
 	if !h.active {
 		return
 	}
-	if h.bucket >= 0 && h.bucket < scratch_pool_buckets && u64(h.data.len) == h.capacity {
+	if h.bucket >= 0 && h.bucket <= scratch_pool_max_bucket && u64(h.data.len) == h.capacity {
 		limit := if h.capacity >= u64(1 << 20) {
 			scratch_pool_large_bucket_cap
 		} else {
 			scratch_pool_max_per_bucket
 		}
-		if p.free_lists[h.bucket].len < limit {
+		eff_budget := if p.max_retained_bytes > 0 {
+			p.max_retained_bytes
+		} else {
+			scratch_pool_max_retained_bytes
+		}
+		if p.free_lists[h.bucket].len < limit && p.retained_bytes <= eff_budget
+			&& h.capacity <= eff_budget - p.retained_bytes {
 			p.free_lists[h.bucket] << h.data
+			p.retained_bytes += h.capacity
 		} else {
 			h.data = []u8{}
 		}
 		p.returns++
+	} else {
+		h.data = []u8{}
 	}
 	h.active = false
+}
+
+// evict_for_pressure releases all cached free-list buffers across all buckets.
+pub fn (mut p PowerOfTwoScratchPool) evict_for_pressure() int {
+	mut evicted := 0
+	for b := scratch_pool_buckets - 1; b >= 0; b-- {
+		if p.free_lists[b].len > 0 {
+			evicted += p.free_lists[b].len
+			p.free_lists[b] = [][]u8{}
+		}
+	}
+	p.retained_bytes = 0
+	return evicted
 }
 
 // free_count returns the number of cached buffers available in bucket.

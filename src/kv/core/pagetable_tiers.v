@@ -378,7 +378,24 @@ pub fn (mut pt PageTable) demote_to_ram(phys_id int) !u64 {
 			stored_in_pool = true
 		}
 	}
-	if p.data.len > 0 && !stored_in_pool { cuda.guard_host_ram_alloc(u64(p.data.len), 'kv.pagetable.ram_tier')! }
+	if p.data.len > 0 && !stored_in_pool {
+		if pt.max_ram_bytes > 0 {
+			pt.evict_ram_for_incoming_bytes(phash, u64(p.data.len), false)
+			old_sz := if old_rp := pt.ram_pages[phash] {
+				u64(if old_rp.byte_len > 0 { old_rp.byte_len } else { old_rp.data.len })
+			} else {
+				u64(0)
+			}
+			live_ram := if pt.ram_bytes_used >= old_sz { pt.ram_bytes_used - old_sz } else { 0 }
+			if u64(p.data.len) > pt.max_ram_bytes || live_ram > pt.max_ram_bytes - u64(p.data.len) {
+				if pt.disk_tier != unsafe { nil } {
+					return pt.demote_to_disk_with_payload(phys_id, p.data)!
+				}
+				return error('RAM tier full (${live_ram} + ${p.data.len} > ${pt.max_ram_bytes}); refusing V-heap retention for phash ${phash}')
+			}
+		}
+		cuda.guard_host_ram_alloc(u64(p.data.len), 'kv.pagetable.ram_tier')!
+	}
 	pt.ram_insert_page(phash, &ArchivedPage{
 		phash:       phash
 		tier:        .ram

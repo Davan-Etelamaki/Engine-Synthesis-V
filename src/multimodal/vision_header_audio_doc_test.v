@@ -144,7 +144,7 @@ fn test_d2_04_rgb24_pipe_ffprobe_adaptive_fps_and_3d_video_lru_cache() {
 					sysmem_cache_mb: 16
 				})
 			}
-			vid_hash := video_container_hash(mp4_bytes, 2.0, 32)
+			vid_hash := video_container_hash_for_vcfg(mp4_bytes, 2.0, 32, ve.model_dir, ve.vcfg)
 			ve.cache.insert_video_embeds(vid_hash, mk_vid(16, u16(0x4400)))
 			mp4_url := 'data:video/mp4;base64,' + base64.encode(mp4_bytes)
 			hit := ve.encode_video_frames_gpu([mp4_url], 2.0) or {
@@ -155,6 +155,18 @@ fn test_d2_04_rgb24_pipe_ffprobe_adaptive_fps_and_3d_video_lru_cache() {
 			assert hit.frames[0].embeds_f16[0] == u16(0x4400)
 		}
 	}
+	// Direct video_container_hash contract checks (determinism + fps/max_frames/bytes sensitivity).
+	vh_a := video_container_hash('vid-bytes-a'.bytes(), 2.0, 16)
+	assert vh_a == video_container_hash('vid-bytes-a'.bytes(), 2.0, 16)
+	assert vh_a != video_container_hash('vid-bytes-b'.bytes(), 2.0, 16)
+	assert vh_a != video_container_hash('vid-bytes-a'.bytes(), 4.0, 16)
+	assert vh_a != video_container_hash('vid-bytes-a'.bytes(), 2.0, 32)
+	// RFC 1950 zlib header validation (CINFO <= 7, FDICT == 0) and PDF /Length whitespace boundary.
+	assert is_rfc1950_zlib_header([u8(0x78), 0x9c, 0x03, 0x00, 0x00, 0x00])
+	assert !is_rfc1950_zlib_header([u8(0x88), 0x9c, 0x03, 0x00, 0x00, 0x00]) // CINFO=8 invalid
+	assert !is_rfc1950_zlib_header([u8(0x78), 0xbb, 0x03, 0x00, 0x00, 0x00]) // FDICT=1 rejected
+	assert (parse_pdf_stream_length('<< /Length1 999 /Length 27 /Filter /FlateDecode >>') or { -1 }) == 27
+	assert parse_pdf_stream_length('<< /Length1 999 /Filter /FlateDecode >>') == none
 }
 
 fn test_content_sha256_refs_and_leave_out_oldest_eviction() {

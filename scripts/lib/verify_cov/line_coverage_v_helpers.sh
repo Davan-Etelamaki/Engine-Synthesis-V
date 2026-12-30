@@ -276,8 +276,13 @@ _measure_v_targets_locked() {
             ff_args=(--fail-fast "${FAST_VERIFY_FAIL_FAST}")
         fi
         local runner_out_file="${vtmp_root}/runner.out"
-        if ! _clc_run_lowprio env -u ESV_FV_WORK_TMP -u ESV_FV_LANE_PID -u ESV_FV_MAX_TOTAL "${runner_bin}" --repo "${REPO_ROOT}" --mode vcov --list "${vtmp_root}/vtargets.list" \
-            --v-bin "${v_bin}" --vcache "${v_vcache}" --work-tmp "${vtmp_root}" --jobs "${cov_jobs}" \
+        local base_vcov_jobs="${cov_jobs}"
+        if [[ -n "${ESV_FV_WORK_TMP:-}" ]]; then
+            base_vcov_jobs="${ESV_COV_JOBS:-1}"
+            [[ "${base_vcov_jobs}" =~ ^[1-9][0-9]*$ ]] || base_vcov_jobs=1
+        fi
+        if ! _clc_run_lowprio "${runner_bin}" --repo "${REPO_ROOT}" --mode vcov --list "${vtmp_root}/vtargets.list" \
+            --v-bin "${v_bin}" --vcache "${v_vcache}" --work-tmp "${vtmp_root}" --jobs "${base_vcov_jobs}" \
             "${ff_args[@]}" \
             --vcov-out-hits "${hits_file}" --vcov-out-points "${points_file}" > "${runner_out_file}"; then
             cat "${runner_out_file}"

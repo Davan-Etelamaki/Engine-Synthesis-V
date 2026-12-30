@@ -264,9 +264,7 @@ fn (mut t BpeTokenizer) encode_word(w string) []u32 {
 	if w.len > 0 && w.len <= short_pretoken_max_bytes && t.short_cache.count < 32768 {
 		t.short_cache.put_str(w, ids)
 	}
-	if t.word_cache.len < 65536 {
-		t.word_cache[w] = ids
-	}
+	t.word_cache_head, t.word_cache_bytes = bpe_word_map_put(mut t.word_cache, mut t.word_cache_order, t.word_cache_head, t.word_cache_bytes, w, ids, bpe_word_cache_max_items, bpe_word_cache_max_bytes)
 	if t.shared_cache != unsafe { nil } {
 		t.shared_cache.put_word(w, ids)
 	}

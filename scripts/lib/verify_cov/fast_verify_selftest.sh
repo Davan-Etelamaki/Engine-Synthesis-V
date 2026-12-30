@@ -654,7 +654,84 @@ EOF
     fi
     echo "SELF-TEST PASS [sabotage-pass-cache-skip]: --required passes --no-pass-cache and rejects pass_cache_hits>0 and total!=discovered"
 
-    # Sabotage (A-15): floor drift below 494 discovered tests without --self-test-fixture must fail RED.
+    # Differential pass-cache proofs (a) source edit invalidates pass receipt under default ESV_NO_PASS_CACHE=0,
+    # (b) explicit ESV_NO_PASS_CACHE=1 forces live re-run, and (c) defer_full_cov=1 path exercised + fail-closed.
+    local pc_live="${base_tmp}/live_pass_cache" real_v_bin="" p1="" p2="" p3="" p4="" p5="" p1_rc=0 p2_rc=0 p3_rc=0 p4_rc=0 p5_rc=0
+    real_v_bin="$(resolve_v_bin)"
+    if [[ -x "${DEFAULT_REPO_ROOT}/build/bin/es_test_runner" && -f "${DEFAULT_REPO_ROOT}/build/bin/.es_test_runner.stamp" && -x "${real_v_bin}" ]]; then
+        mkdir -p "${pc_live}/build/bin" "${pc_live}/tools" "${pc_live}/src/pc_mod" "${pc_live}/logs" "${pc_live}/.v3cache/behavioral_receipts"
+        ln -s "${DEFAULT_REPO_ROOT}/build/bin/es_test_runner" "${pc_live}/build/bin/es_test_runner"
+        ln -s "${DEFAULT_REPO_ROOT}/build/bin/.es_test_runner.stamp" "${pc_live}/build/bin/.es_test_runner.stamp"
+        ln -s "${DEFAULT_REPO_ROOT}/tools/test_runner" "${pc_live}/tools/test_runner"
+        printf 'src/pc_mod/calc_test.v\n' > "${pc_live}/cpu.list"
+        printf 'module pc_mod\npub fn calc_val() int { return 1 }\n' > "${pc_live}/src/pc_mod/calc.v"
+        printf 'module pc_mod\nfn test_calc() { assert calc_val() == 1 }\n' > "${pc_live}/src/pc_mod/calc_test.v"
+        set +e
+        p1="$( (unset FAST_VERIFY_SELFTEST_CONTEXT; DEFAULT_REPO_ROOT="${pc_live}"; ESV_NO_PASS_CACHE=0 _fv_run_cpu_tests_fast "${pc_live}" "${real_v_bin}" "${pc_live}/vc" "${pc_live}/logs" 1 "${pc_live}/cpu.list") 2>&1 )"; p1_rc=$?
+        p2="$( (unset FAST_VERIFY_SELFTEST_CONTEXT; DEFAULT_REPO_ROOT="${pc_live}"; ESV_NO_PASS_CACHE=0 _fv_run_cpu_tests_fast "${pc_live}" "${real_v_bin}" "${pc_live}/vc" "${pc_live}/logs" 1 "${pc_live}/cpu.list") 2>&1 )"; p2_rc=$?
+        printf 'module pc_mod\npub fn calc_val() int { return 2 }\n' > "${pc_live}/src/pc_mod/calc.v"
+        rm -f "${pc_live}/logs/fail_fast"
+        p3="$( (unset FAST_VERIFY_SELFTEST_CONTEXT; DEFAULT_REPO_ROOT="${pc_live}"; ESV_NO_PASS_CACHE=0 _fv_run_cpu_tests_fast "${pc_live}" "${real_v_bin}" "${pc_live}/vc" "${pc_live}/logs" 1 "${pc_live}/cpu.list") 2>&1 )"; p3_rc=$?
+        printf 'module pc_mod\npub fn calc_val() int { return 1 }\n' > "${pc_live}/src/pc_mod/calc.v"
+        rm -f "${pc_live}/logs/fail_fast"
+        p4="$( (unset FAST_VERIFY_SELFTEST_CONTEXT; DEFAULT_REPO_ROOT="${pc_live}"; ESV_NO_PASS_CACHE=0 _fv_run_cpu_tests_fast "${pc_live}" "${real_v_bin}" "${pc_live}/vc" "${pc_live}/logs" 1 "${pc_live}/cpu.list") 2>&1 )"; p4_rc=$?
+        p5="$( (unset FAST_VERIFY_SELFTEST_CONTEXT; DEFAULT_REPO_ROOT="${pc_live}"; ESV_NO_PASS_CACHE=1 _fv_run_cpu_tests_fast "${pc_live}" "${real_v_bin}" "${pc_live}/vc" "${pc_live}/logs" 1 "${pc_live}/cpu.list") 2>&1 )"; p5_rc=$?
+        set -e
+        if [[ "${p1_rc}" -ne 0 || "${p1}" != *"pass_cache_hits=0"* || "${p2_rc}" -ne 0 || "${p2}" != *"pass_cache_hits=1"* || "${p3_rc}" -eq 0 || "${p4_rc}" -ne 0 || "${p4}" != *"pass_cache_hits=1"* || "${p5_rc}" -ne 0 || "${p5}" != *"pass_cache_hits=0"* ]]; then
+            echo "SELF-TEST FAIL [diff-pass-cache-live]: rc=(${p1_rc},${p2_rc},${p3_rc},${p4_rc},${p5_rc})" >&2
+            printf 'p1=%s\np2=%s\np3=%s\np4=%s\np5=%s\n' "${p1}" "${p2}" "${p3}" "${p4}" "${p5}" >&2
+            return 1
+        fi
+        echo "SELF-TEST PASS [diff-pass-cache-live]: cold miss, warm hit, source-edit live RED under ESV_NO_PASS_CACHE=0, restore hit, explicit ESV_NO_PASS_CACHE=1 forced miss"
+    else
+        echo "SELF-TEST FAIL [diff-pass-cache-live]: missing build/bin/es_test_runner or v compiler" >&2
+        return 1
+    fi
+
+    # Proof (c): defer_full_cov=1 path fails closed on missing/empty trace and passes --trace-file when populated.
+    local dfc_dir="${base_tmp}/sab_defer_full_cov" dfc_out="" dfc_rc=0 dfc_pos_rc=0 dfc_emp_rc=0 dfc_mis_rc=0 dfc_trace=""
+    init_fixture "${dfc_dir}"
+    init_required_stage_mocks "${dfc_dir}"
+    mkdir -p "${dfc_dir}/scripts/gates/release_integrity" "${dfc_dir}/.reviews" "${dfc_dir}/work"
+    cp -f "${SCRIPT_DIR}/gates/release_integrity/review_receipt_gate.sh" "${dfc_dir}/scripts/gates/release_integrity/review_receipt_gate.sh"
+    chmod +x "${dfc_dir}/scripts/gates/release_integrity/review_receipt_gate.sh"
+    printf 'LINE_COVERAGE target=fixture\nEXECUTED_LINES: 10\nTOTAL_EXECUTABLE_LINES: 10\nCOVERAGE_PCT: 100.00\n' > "${dfc_dir}/.reviews/latest_cpu_line_coverage_report.txt"
+    cat > "${dfc_dir}/scripts/check_full_coverage_gate.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+tf=""
+while [[ \$# -gt 0 ]]; do
+    case "\$1" in
+        --trace-file) tf="\${2:-}"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+[[ -n "\${tf}" && -s "\${tf}" ]] || { echo "missing --trace-file" >&2; exit 1; }
+printf '%s\n' "\${tf}" > "${dfc_dir}/saw_trace.txt"
+echo "FULL_COVERAGE_GATE: PASS (deferred)"
+EOF
+    chmod +x "${dfc_dir}/scripts/check_full_coverage_gate.sh"
+    printf 'fn test_mini_dfc() {\n    assert 1 + 1 == 2\n}\n' > "${dfc_dir}/src/mini_test.v"
+    set +e
+    dfc_out="$(ESV_NO_PASS_CACHE=1 PATH="${mock_fastv}:${PATH}" bash "${self_bin}" --required --self-test-fixture --repo "${dfc_dir}" --max-sec 30 2>&1)"
+    dfc_rc=$?
+    _fv_run_deferred_full_cov_gate "${dfc_dir}" "${dfc_dir}/work" "${dfc_dir}/scripts/check_full_coverage_gate.sh" "${dfc_dir}/work/fc_mis.txt" "${dfc_dir}/work/no_such_trace" "${dfc_dir}/work/ff_mis" >/dev/null 2>&1
+    dfc_mis_rc=$?
+    : > "${dfc_dir}/work/empty_trace"
+    _fv_run_deferred_full_cov_gate "${dfc_dir}" "${dfc_dir}/work" "${dfc_dir}/scripts/check_full_coverage_gate.sh" "${dfc_dir}/work/fc_emp.txt" "${dfc_dir}/work/empty_trace" "${dfc_dir}/work/ff_emp" >/dev/null 2>&1
+    dfc_emp_rc=$?
+    printf 'src/mini_test.v:test_mini_dfc\n' > "${dfc_dir}/work/live_trace"
+    _fv_run_deferred_full_cov_gate "${dfc_dir}" "${dfc_dir}/work" "${dfc_dir}/scripts/check_full_coverage_gate.sh" "${dfc_dir}/work/fc_pos.txt" "${dfc_dir}/work/live_trace" "${dfc_dir}/work/ff_pos" >/dev/null 2>&1
+    dfc_pos_rc=$?
+    set -e
+    [[ -f "${dfc_dir}/saw_trace.txt" ]] && dfc_trace="$(<"${dfc_dir}/saw_trace.txt")"
+    if [[ "${dfc_rc}" -eq 0 ]] || [[ "${dfc_out}" != *"missing or empty live CPU coverage trace"* ]] || [[ "${dfc_mis_rc}" -eq 0 ]] || [[ "${dfc_emp_rc}" -eq 0 ]] || [[ "${dfc_pos_rc}" -ne 0 ]] || [[ "${dfc_trace}" != "${dfc_dir}/work/live_trace" ]]; then
+        echo "SELF-TEST FAIL [defer-full-cov]: rc=(e2e=${dfc_rc},mis=${dfc_mis_rc},emp=${dfc_emp_rc},pos=${dfc_pos_rc}) trace='${dfc_trace}': ${dfc_out}" >&2
+        return 1
+    fi
+    echo "SELF-TEST PASS [defer-full-cov]: ESV_NO_PASS_CACHE=1 triggered defer_full_cov=1; missing/empty traces failed closed and live trace passed"
+
+    # Sabotage (A-15): floor drift below 555 discovered tests without --self-test-fixture must fail RED.
     local fl_out="" fl_rc=0
     set +e
     fl_out="$(PATH="${mock_nogpu}:${PATH}" bash "${self_bin}" --required --repo "${alt2_dir}" --max-sec 30 2>&1)"
@@ -664,7 +741,7 @@ EOF
         echo "SELF-TEST FAIL [sabotage-required-floor-drift]: expected FAIL [required_floor] (rc=${fl_rc}): ${fl_out}" >&2
         return 1
     fi
-    echo "SELF-TEST PASS [sabotage-required-floor-drift]: discovered < 494 tests failed closed on --required"
+    echo "SELF-TEST PASS [sabotage-required-floor-drift]: discovered < 555 tests failed closed on --required"
 
     # Positive (--build overlap): exercise both need_cuda_rc=1 (fresh .so -> parallel v_bin lane)
     # and need_cuda_rc=0 (missing/stale .so -> pre-wave CUDA lib build + parallel v_bin lane).
@@ -1117,6 +1194,30 @@ EOF
         return 1
     fi
     echo "SELF-TEST PASS [dynamic-spills]: contended=${sp_busy} uncontended=${sp_eff} (<= max_total=6)"
+
+    # Verify comp lane captures comp_lane_pid BEFORE (cd ... && ...) so lane_slots has
+    # a single matching row for comp_pid with zero double-counting.
+    local cl_tmp="${base_tmp}/comp_lane_pid_test" cl_pid="" cl_got_pid="" cl_rows=0
+    mkdir -p "${cl_tmp}"
+    : > "${cl_tmp}/lane_pids"
+    : > "${cl_tmp}/lane_slots"
+    _fv_setsid_cmd bash -euo pipefail -c '
+        source "$1"
+        wt="$2"
+        comp_lane_pid="${BASHPID:-$$}"
+        (cd "${wt}" && printf "%s\n" "${comp_lane_pid}" > "${wt}/got_pid" && esv_claim_lane_slots "${wt}" "${comp_lane_pid}" 1 6 6 >/dev/null)
+    ' _ "${SCRIPT_DIR}/lib/verify_cov/cpu_budget.sh" "${cl_tmp}" </dev/null &
+    cl_pid=$!
+    _fv_record_lane "${cl_tmp}" "${cl_pid}" 1
+    : > "${cl_tmp}/lanes_recorded"
+    wait "${cl_pid}" || :
+    cl_got_pid="$(cat "${cl_tmp}/got_pid" 2>/dev/null || printf '')"
+    cl_rows="$(wc -l < "${cl_tmp}/lane_slots" 2>/dev/null || printf '0')"
+    if [[ "${cl_got_pid}" != "${cl_pid}" || "${cl_rows}" -ne 1 ]]; then
+        echo "SELF-TEST FAIL [comp-lane-pid-no-double-count]: expected pid=${cl_pid} rows=1, got pid=${cl_got_pid} rows=${cl_rows} ($(cat "${cl_tmp}/lane_slots"))" >&2
+        return 1
+    fi
+    echo "SELF-TEST PASS [comp-lane-pid-no-double-count]: comp_lane_pid=${cl_got_pid} matched recorded comp_pid with 1 lane_slots row"
 
     # Watchdog budget_exceeded JSONL proof (blocking fifo, zero sleep).
     local wd_dir="${base_tmp}/wd_repo" wd_bin="${base_tmp}/wd_bin" wd_log="${base_tmp}/wd.jsonl" wd_fifo="${base_tmp}/wd_block.fifo"

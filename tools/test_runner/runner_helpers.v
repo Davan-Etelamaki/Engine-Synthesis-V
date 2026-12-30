@@ -49,6 +49,7 @@ fn hash_file_with_meta(abs_path string) !(string, []string, bool, DepFileMeta) {
 	if is_v {
 		imports = extract_v_imports(data)
 		dmeta = extract_v_dep_meta(data)
+		dmeta.sym_meta = extract_v_file_sym_meta(data)
 		if abs_path.ends_with('_gpu_test.v') || abs_path.ends_with('_gpu_integration_test.v') {
 			excl_gpu = bytes_need_exclusive_gpu(data)
 		}
@@ -98,6 +99,37 @@ fn extract_v_imports(data []u8) []string {
 		}
 	}
 	return out
+}
+
+fn walk_collect_web_admin(repo string, mut out []string) {
+	for wf in ['web/admin.html', 'web/admin.js'] {
+		if os.is_file(os.join_path(repo, wf)) {
+			out << wf
+		}
+	}
+	admin_dir := os.join_path(repo, 'web', 'admin')
+	if os.is_dir(admin_dir) {
+		walk_collect_all_files(admin_dir, 'web/admin', mut out)
+	}
+}
+
+fn walk_collect_all_files(base_dir string, prefix string, mut out []string) {
+	entries := os.ls(base_dir) or { return }
+	for name in entries {
+		if name.starts_with('.') {
+			continue
+		}
+		full := os.join_path(base_dir, name)
+		rel := '${prefix}/${name}'
+		if os.is_link(full) {
+			continue
+		}
+		if os.is_dir(full) {
+			walk_collect_all_files(full, rel, mut out)
+		} else if os.is_file(full) {
+			out << rel
+		}
+	}
 }
 
 fn walk_collect(base_dir string, prefix string, exts []string, mut out []string) {

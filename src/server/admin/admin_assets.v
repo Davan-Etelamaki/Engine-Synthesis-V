@@ -12,8 +12,8 @@ module admin
 // sha256(web/admin/css/studio-core.css): cca61df5207fa7176ddb97c853ca562147c44a8f96ab57827603c7d60694314e
 // sha256(web/admin/css/studio-pro-overlays.css): cadaa02d574ec5dd1e5f0ad531a491bcc4d93cda526999edc4869eed84cabdb9
 // sha256(web/admin/css/tokens-core.css): 3f6e4e2d058f0e9de54cedb0622167b9ccb5e439a7028ba1c3d5bcaf96de5b7f
-// sha256(web/admin/js/core/api-sse.js): 0c808b35ed004253e62fb9f8841b129ea73aa0dae45112745fc5b573af0a5ae5
-// sha256(web/admin/js/core/boot.js): 3890149cbce5c8caacfddb2a657b0d123534b2bcdb9bd608ab445c99ce304268
+// sha256(web/admin/js/core/api-sse.js): f8a1a862d4368c78eb5935f8093b43c02bfaf7c27f1c67c707e0d51f75b27926
+// sha256(web/admin/js/core/boot.js): 50206162a0be5ab68ea771913634ef0808ab2b6750f5e161665f1d78c2d076cc
 // sha256(web/admin/js/store/state.js): 44465e531c032a71debe8e2b673247fb4eabbc8660ec00b9d0e452ee49c8bc62
 // sha256(web/admin/js/studio/agent/agent-auto-edit.js): 2666a10a951fe1296ab45477d6c56722f765aaf0cceef0c4fe95fdade7303c12
 // sha256(web/admin/js/studio/agent/agent-skills.js): a8f58536b9af1e4e38025d2ab41b5007fb7c6d2ab00cbe1dc160ee08ff42a7bd
@@ -35,11 +35,11 @@ module admin
 // sha256(web/admin/js/studio/pro/pro-helpers.js): a43a38baae782cc7a15c9347bfd52876a4d19cd0de704f5a0e71e31a03c4f042
 // sha256(web/admin/js/studio/pro/pro-pose-recipes.js): 0ff3ef03eb5f19fcda92a2e9699bb4c18f8f62864d2ec7212ea68544644f2bfa
 // sha256(web/admin/js/studio/pro/studio-init.js): 02961b23891fd05736e02f9b94f47805a7a0b1230a5fca32fe6c226e491cfafb
-// sha256(web/admin/js/studio/pro/studio-modals.js): 759c205f65bae253349045cf650cf5fb3af692be191c1c55245f2427c603afdf
+// sha256(web/admin/js/studio/pro/studio-modals.js): 19fe129c5d058801e2010cbf8073cb00f50924dac4ddd7de8131c549081369cb
 // sha256(web/admin/js/tabs/chat-attachments.js): db3759822f2275db7e4d5808ec573b4b2b0066791d719a626606e41d2dddb368
 // sha256(web/admin/js/tabs/chat-markdown.js): b045719b21a984d35cd8681cd1ce09155c02809a708ef8074ec712f3dcad07c7
 // sha256(web/admin/js/tabs/chat.js): 34653974563fd25566ef47b110d1c35c6f0a4e946cde2f6900ab4c650b63f9e8
-// sha256(web/admin/js/tabs/metrics-telemetry.js): 39f50ec60c9380a16e623573e5ea2f08908dfe57962f2af61b709d3cf9c1b213
+// sha256(web/admin/js/tabs/metrics-telemetry.js): 7aed1397b53c6a0c1c8f731c570f3e361d27dbfdbed34d20e2742c353a72e5ca
 // sha256(web/admin/js/tabs/overview.js): 083947ef365977fb838936c51a8549aed8ac84274a33107cdfcd11fff5008477
 // sha256(web/admin/js/tabs/settings-knobs.js): af266952b6cd7ff02fd34a8d4874b7111dc1555d5c93f9e4e7f4b34c6927e19b
 // sha256(web/admin/js/tabs/trace-treemap.js): d75d681e82a501c49c5d878ee8ff6ebd7c63331e76122e0f1c16e1c6427feb64

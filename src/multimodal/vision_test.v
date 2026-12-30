@@ -514,8 +514,9 @@ fn test_encode_video_frames_gpu_metadata_and_framing() {
 			sysmem_cache_mb: 16
 		})
 	}
-	pair0_hash := video_pair_hash(raw_hashes[0], raw_hashes[1])
-	pair1_hash := video_pair_hash(raw_hashes[2], raw_hashes[2])
+	id := vision_cache_identity_digest(ve.model_dir, '', vcfg)
+	pair0_hash := mix_vision_identity_u64(video_pair_hash(raw_hashes[0], raw_hashes[1]), u64(0x5649445041495231), id)
+	pair1_hash := mix_vision_identity_u64(video_pair_hash(raw_hashes[2], raw_hashes[2]), u64(0x5649445041495231), id)
 	ve.cache.insert_embeds(pair0_hash, EncodedImageTokens{
 		embeds_f16:  []u16{len: 16, init: u16(0x3C00)}
 		num_tokens:  4

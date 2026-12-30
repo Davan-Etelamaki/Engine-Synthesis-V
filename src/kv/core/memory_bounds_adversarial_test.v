@@ -344,7 +344,7 @@ fn test_ephemeral_run_cache_mmap_safe_with_boehm_gc_unmap() {
 		}
 	}
 
-	// Allocate and drop multiple MiB of GC buffers and force GC_gcollect_and_unmap()
+	// Allocate and drop multiple MiB of GC buffers and force host GC unmap (trigger_host_gc_unmap())
 	// while mlocked/MADV_DONTDUMP entries are live; must never trip EINVAL/SIGABRT.
 	$if gcboehm ? {
 		for round in 0 .. 4 {

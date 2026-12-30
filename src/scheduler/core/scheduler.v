@@ -471,6 +471,8 @@ pub mut:
 	on_capture_prefix_pages  ?PrefixPagesCaptureFn
 	on_restore_prefix_pages  ?PrefixPagesRestoreFn
 	on_mtp_desync_skips      ?fn () u64
+	on_expert_heat_mode      ?fn () string
+	on_vision_cache_len      ?fn () int
 	recovery                 recovery.RecoveryManager
 	ev_draft                 replay.EvDraftController
 	smart_tree               replay.SmartTreeController
@@ -1482,5 +1484,8 @@ pub fn (s &Scheduler) export_prometheus() string {
 	sb.write_string('es_active_slot_capacity ${m.active_slot_capacity}\n')
 	sb.write_string('es_dynamic_slot_scale_ups_total ${m.dynamic_slot_scale_ups}\n')
 	sb.write_string('es_dynamic_slot_scale_downs_total ${m.dynamic_slot_scale_downs}\n')
+	sb.write_string('es_session_pattern_ingest_tokens_total ${s.spec_ctrl.session_patterns.ingest_tokens_total}\n')
+	sb.write_string('es_session_pattern_queries_total ${s.spec_ctrl.session_patterns.queries_total}\n')
+	sb.write_string('es_session_pattern_hits_total ${s.spec_ctrl.session_patterns.hits_total}\n')
 	return sb.str()
 }

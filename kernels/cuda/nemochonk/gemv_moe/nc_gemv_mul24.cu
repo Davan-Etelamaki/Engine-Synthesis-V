@@ -368,7 +368,7 @@ static bool get_nc_splitk_ptrs(cudaStream_t stream, float** partials_out, int32_
     };
     static std::mutex s_mu;
     static NcSplitkSlot s_slots[16][NC_SPLITK_MAX_STREAMS];
-    std::lock_guard<std::mutex> lock(s_mu);
+    std::unique_lock<std::mutex> lock(s_mu);
 
     for (int i = 0; i < NC_SPLITK_MAX_STREAMS; ++i) {
         NcSplitkSlot& slot = s_slots[dev][i];
@@ -400,8 +400,9 @@ static bool get_nc_splitk_ptrs(cudaStream_t stream, float** partials_out, int32_
         }
     } else {
         cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+        if (cudaStreamIsCapturing(stream, &cap_status) != cudaSuccess ||
             cap_status != cudaStreamCaptureStatusNone) {
+            (void)cudaGetLastError();
             return false;
         }
         if (cudaMalloc(&p, NC_SPLITK_BUF_CAP * sizeof(float)) != cudaSuccess) {
@@ -414,9 +415,16 @@ static bool get_nc_splitk_ptrs(cudaStream_t stream, float** partials_out, int32_
             return false;
         }
         if (cudaMemsetAsync(d, 0, (size_t)NC_SPLITK_DONE_CAP * sizeof(int32_t), stream) != cudaSuccess) {
+            lock.unlock();
             (void)cudaGetLastError();
-            cudaFree(d);
-            cudaFree(p);
+            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+                cap_st == cudaStreamCaptureStatusNone &&
+                cudaStreamSynchronize(stream) == cudaSuccess) {
+                (void)cudaFree(d);
+                (void)cudaFree(p);
+            }
+            (void)cudaGetLastError();
             return false;
         }
     }

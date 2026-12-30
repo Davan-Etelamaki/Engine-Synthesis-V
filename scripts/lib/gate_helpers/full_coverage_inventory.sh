@@ -1,5 +1,6 @@
 # full_coverage_inventory.sh — Extracted Check 6 (kernels/cpu/*.c inventory)
 # sourced by scripts/check_full_coverage_gate.sh to keep scripts/ under the monolith limit.
+set -o pipefail
 
 run_check6_cpu_c_inventory() {
     local lc_script="$1"

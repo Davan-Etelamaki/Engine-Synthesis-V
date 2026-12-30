@@ -909,30 +909,25 @@ pub fn (mut e DiffusionEngine) unload_model(model_name string) ! {
 	}
 }
 
+// preprocess_image_b64 decodes base64 image data in-memory, normalizes to RGB,
+// runs the conditioning preprocessor via cache, and returns an encoded PNG.
+pub fn preprocess_image_b64(mut cache preproc.NeuralPreprocCache, controlnet_dir string, cancel_check fn () bool, image_b64 string, kind core.PreprocessorKind, params core.PreprocParams) !core.EncodedImage {
+	_, raw := imaging.decode_base64_image(image_b64)!
+	decoded := imaging.decode_image(raw)!
+	norm := gpu_pipeline.normalize_init_image_rgb(&decoded, decoded.width, decoded.height)!
+	out_rgb := cache.run_preproc_rgb(controlnet_dir, cancel_check, kind, norm.pixels,
+		decoded.height, decoded.width, &params)!
+	return imaging.encode_image(out_rgb, decoded.width, decoded.height, 3, .png, 100, 0)
+}
+
 // preprocess_image decodes base64 image data in-memory, runs the pure-V
 // conditioning preprocessor, and returns an encoded PNG without touching disk.
 pub fn (mut e DiffusionEngine) preprocess_image(image_b64 string, kind core.PreprocessorKind, params core.PreprocParams) !core.EncodedImage {
-	_, raw := imaging.decode_base64_image(image_b64) or {
-		e.errors_total++
-		return err
-	}
-	decoded := imaging.decode_image(raw) or {
-		e.errors_total++
-		return err
-	}
-	norm := gpu_pipeline.normalize_init_image_rgb(&decoded, decoded.width, decoded.height) or {
-		e.errors_total++
-		return err
-	}
 	if e.neural_preproc == unsafe { nil } {
 		e.neural_preproc = &preproc.NeuralPreprocCache{}
 	}
-	out_rgb := e.neural_preproc.run_preproc_rgb(e.cfg.controlnet_dir, e.cancel_check,
-		kind, norm.pixels, decoded.height, decoded.width, &params) or {
-		e.errors_total++
-		return err
-	}
-	enc := imaging.encode_image(out_rgb, decoded.width, decoded.height, 3, .png, 100, 0) or {
+	enc := preprocess_image_b64(mut e.neural_preproc, e.cfg.controlnet_dir, e.cancel_check,
+		image_b64, kind, params) or {
 		e.errors_total++
 		return err
 	}

@@ -77,8 +77,10 @@ fn agent_encode_selection_mask(irh &ImageAgentRouteState, mask []u8, w int, h in
 @[heap]
 pub struct AgentStudioOverridesStore {
 mut:
-	mu   sync.Mutex
-	by_s map[string]AgentStudioSessionOverrides
+	mu        sync.Mutex
+	by_s      map[string]AgentStudioSessionOverrides
+	last_used map[string]u64
+	lru_seq   u64
 }
 
 @[heap]
@@ -140,6 +142,25 @@ pub fn json_opt_i64(m map[string]json2.Any, key string, fallback i64) i64 {
 	return v.i64()
 }
 
+fn evict_studio_overrides_lru_locked(mut store AgentStudioOverridesStore, incoming_sid string) {
+	for store.by_s.len >= 256 && incoming_sid !in store.by_s {
+		mut oldest_k := ''
+		mut oldest_seq := max_u64
+		for k, _ in store.by_s {
+			lu := store.last_used[k] or { u64(0) }
+			if oldest_k.len == 0 || lu < oldest_seq {
+				oldest_k = k
+				oldest_seq = lu
+			}
+		}
+		if oldest_k.len == 0 {
+			break
+		}
+		store.by_s.delete(oldest_k)
+		store.last_used.delete(oldest_k)
+	}
+}
+
 pub fn get_agent_studio_overrides(mut irh AgentStudioOverridesStore, session_id string) AgentStudioSessionOverrides {
 	if session_id.len == 0 {
 		return AgentStudioSessionOverrides{}
@@ -150,6 +171,8 @@ pub fn get_agent_studio_overrides(mut irh AgentStudioOverridesStore, session_id 
 		store.mu.unlock()
 	}
 	if ov := store.by_s[session_id] {
+		store.lru_seq++
+		store.last_used[session_id] = store.lru_seq
 		return AgentStudioSessionOverrides{
 			loras:           ov.loras.clone()
 			controlnets:     ov.controlnets.clone()
@@ -168,13 +191,10 @@ fn set_agent_studio_loras(mut irh AgentStudioOverridesStore, session_id string, 
 	defer {
 		store.mu.unlock()
 	}
-	if store.by_s.len >= 256 && session_id !in store.by_s {
-		for k, _ in store.by_s {
-			store.by_s.delete(k)
-			break
-		}
-	}
+	evict_studio_overrides_lru_locked(mut store, session_id)
 	prev := store.by_s[session_id] or { AgentStudioSessionOverrides{} }
+	store.lru_seq++
+	store.last_used[session_id] = store.lru_seq
 	store.by_s[session_id] = AgentStudioSessionOverrides{
 		loras:           loras.clone()
 		controlnets:     prev.controlnets.clone()
@@ -191,13 +211,10 @@ pub fn set_agent_studio_controlnets(mut irh AgentStudioOverridesStore, session_i
 	defer {
 		store.mu.unlock()
 	}
-	if store.by_s.len >= 256 && session_id !in store.by_s {
-		for k, _ in store.by_s {
-			store.by_s.delete(k)
-			break
-		}
-	}
+	evict_studio_overrides_lru_locked(mut store, session_id)
 	prev := store.by_s[session_id] or { AgentStudioSessionOverrides{} }
+	store.lru_seq++
+	store.last_used[session_id] = store.lru_seq
 	store.by_s[session_id] = AgentStudioSessionOverrides{
 		loras:           prev.loras.clone()
 		controlnets:     cns.clone()

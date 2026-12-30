@@ -303,8 +303,8 @@ pub fn (mut infra_st ServerInfraState) export_otlp_recent_requests(endpoint stri
 		return error('cfg_store or metrics is not wired')
 	}
 	cfg := infra_st.cfg_store.snapshot()
+	recent := infra_st.snapshot_recent_requests()
 	infra_st.metrics.mu.@lock()
-	recent := infra_st.recent_reqs.clone()
 	req_total := infra_st.metrics.requests_total
 	infra_st.metrics.mu.unlock()
 	mut spans := []telemetry.OtlpSpan{cap: recent.len}

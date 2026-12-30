@@ -14,6 +14,23 @@ struct ParsedProfileChecker {
 	status       string
 }
 
+struct ParsedProfileFinding {
+	rule       string
+	file       string
+	line       int
+	end_line   int
+	severity   string
+	checker_id string
+	detail     string
+}
+
+struct ParsedUnusedIgnore {
+	source string
+	line   int
+	entry  string
+	reason string
+}
+
 struct ParsedProfileJson {
 	repo_root           string
 	files_scanned       int
@@ -24,6 +41,8 @@ struct ParsedProfileJson {
 	unused_ignore_count int
 	status              string
 	checkers            []ParsedProfileChecker
+	findings            []ParsedProfileFinding
+	unused_ignores      []ParsedUnusedIgnore
 }
 
 fn test_checker_capability_dispatch() {
@@ -206,4 +225,42 @@ fn test_scan_all_single_pass_parity_and_profile_json_schema() {
 		assert c.id.len > 0
 		assert c.elapsed_ms >= 0.0
 	}
+
+	// Verify tab, control bytes, and UTF-8 >= 0x80 escape and round-trip cleanly.
+	escaped := arch_json_escape('src/storage\t17\t11641\b\f\n\r\x00\x01\x1f"\\café')
+	assert escaped == 'src/storage\\t17\\t11641\\b\\f\\n\\r\\u0000\\u0001\\u001f\\"\\\\café'
+	tsv_rep := ScanAllReport{
+		repo_root:           dir
+		status:              'fail'
+		unused_ignore_count: 1
+		findings:            [
+			ScanFinding{
+				rule:       'UNUSEDIGNORE'
+				file:       'scripts/gates/data/namespace_size.baseline'
+				line:       13
+				end_line:   13
+				severity:   'error'
+				detail:     'src/storage\t17\t11641 (within ceiling)'
+				checker_id: 'unused-ignore'
+			},
+		]
+		unused_ignores:      [
+			UnusedIgnoreEntry{
+				source: 'scripts/gates/data/namespace_size.baseline'
+				line:   13
+				entry:  'src/storage\t17\t11641'
+				reason: 'within ceiling'
+			},
+		]
+	}
+	tsv_js := format_scan_all_json(tsv_rep)
+	tsv_parsed := json2.decode[ParsedProfileJson](tsv_js) or {
+		assert false, 'invalid JSON with TSV tabs: ${err}\n${tsv_js}'
+		return
+	}
+	assert tsv_parsed.unused_ignore_count == 1
+	assert tsv_parsed.findings.len == 1
+	assert tsv_parsed.findings[0].detail == 'src/storage\t17\t11641 (within ceiling)'
+	assert tsv_parsed.unused_ignores.len == 1
+	assert tsv_parsed.unused_ignores[0].entry == 'src/storage\t17\t11641'
 }

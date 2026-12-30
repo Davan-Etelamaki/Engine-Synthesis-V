@@ -330,7 +330,11 @@ fn free_all_gpu_resources(mut eng DiffusionEngine) {
 }
 
 pub fn evict_gpu_cache_lru(mut cache map[string]&gpu_weights.GpuModelWeights, mut lru map[string]CachedAssetMeta, budget u64, pinned map[string]bool, act_stream cuda.Stream) {
-	if budget == 0 {
+	evict_gpu_cache_lru_ex(mut cache, mut lru, budget, false, pinned, act_stream)
+}
+
+fn evict_gpu_cache_lru_ex(mut cache map[string]&gpu_weights.GpuModelWeights, mut lru map[string]CachedAssetMeta, budget u64, evict_all bool, pinned map[string]bool, act_stream cuda.Stream) {
+	if !evict_all && budget == 0 {
 		return
 	}
 	mut total := u64(0)
@@ -345,7 +349,7 @@ pub fn evict_gpu_cache_lru(mut cache map[string]&gpu_weights.GpuModelWeights, mu
 		total += sz
 	}
 	mut synced := false
-	for total > budget && cache.len > 0 {
+	for (evict_all || total > budget) && cache.len > 0 {
 		mut oldest_key := ''
 		mut oldest_seq := max_u64
 		for k, _ in cache {
@@ -449,12 +453,19 @@ fn normalize_gpu_lora_weights_bf16(mut loaded gpu_weights.GpuModelWeights, strea
 			cuda.free_device(d_bf16)
 			return error('load_gpu_lora_cached: ${dt}->BF16 cast failed for ${k} rc=${rc}')
 		}
+		base_vram := if loaded.total_vram_bytes >= buf.bytes {
+			loaded.total_vram_bytes - buf.bytes
+		} else {
+			u64(0)
+		}
+		new_total := core.checked_add_u64(base_vram, out_bytes) or {
+			core.sync_stream_log(stream, 'normalize_gpu_lora_weights_bf16.add_err')
+			cuda.free_device(d_bf16)
+			return err
+		}
 		sync_needed = true
 		to_free << buf.dev_ptr
-		if loaded.total_vram_bytes >= buf.bytes {
-			loaded.total_vram_bytes -= buf.bytes
-		}
-		loaded.total_vram_bytes = core.checked_add_u64(loaded.total_vram_bytes, out_bytes)!
+		loaded.total_vram_bytes = new_total
 		loaded.dense_tensors[k] = gpu_weights.GpuTensorBuf{
 			name:    buf.name
 			dev_ptr: d_bf16

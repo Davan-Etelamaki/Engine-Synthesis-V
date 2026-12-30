@@ -517,6 +517,27 @@ fn append_preferred_cc_args(ccm string, mut args []string) {
 	args << if ccm == 'gcc_o2' { '-O2' } else { '-O0' }
 }
 
+// append_gpu_o2_cc_args uses a cacheable system ELF compiler (/usr/bin/clang-23 -> clang -> gcc)
+// with lld so V 0.5.3 reuses v3_thirdparty_objs when compiling -O2 GPU test bundles.
+fn append_gpu_o2_cc_args(mut args []string) {
+	args << '-cc'
+	args << resolve_cacheable_ccov_cc()
+	mut cflags := '-O2 -pipe'
+	if _ := os.find_abs_path_of_executable('ld.lld') {
+		cflags = '-O2 -pipe -fuse-ld=lld'
+	}
+	args << '-cflags'
+	args << cflags
+}
+
+// resolve_cacheable_cc_tier_sig returns a deterministic 16-hex signature binding
+// the resolved system C compiler binary digest, optimization flag, and lld state.
+fn resolve_cacheable_cc_tier_sig(opt_flag string) string {
+	cc := resolve_cacheable_ccov_cc()
+	lld := if _ := os.find_abs_path_of_executable('ld.lld') { 'lld=1' } else { 'lld=0' }
+	return sha256.sum('${ccov_link_cc_digest(cc)}|${opt_flag}|${lld}'.bytes()).hex()[..16]
+}
+
 fn compute_ccov_wrap_sha(cc_wrap string) !string {
 	data := os.read_bytes(cc_wrap) or {
 		return error('failed to read --cc-wrap ${cc_wrap}: ${err}')

@@ -586,5 +586,32 @@ EOF
         return 1
     fi
     echo "SELF-TEST PASS [sabotage:trace-file-incomplete]: incomplete --trace-file failed closed on missing op (exited 1)"
+
+    tr_rc=0
+    tr_out="$(PATH="${test_path}" V="${fake_v}" bash "${self_bin}" --repo "${pos_dir}" --coverage-report "${pos_dir}/coverage_report.txt" --live-trace-file "${full_tr}" 2>&1)" || tr_rc=$?
+    if [[ "${tr_rc}" -ne 0 ]] || ! output_has_line_exact "${tr_out}" "VERDICT: GREEN"; then
+        echo "SELF-TEST FAIL [positive:live-trace-file]: complete --live-trace-file failed (rc=${tr_rc})" >&2
+        printf '%s\n' "${tr_out}" >&2
+        return 1
+    fi
+    echo "SELF-TEST PASS [positive:live-trace-file]: complete --live-trace-file exited 0 (VERDICT: GREEN)"
+
+    tr_rc=0
+    tr_out="$(PATH="${test_path}" V="${fake_v}" bash "${self_bin}" --repo "${pos_dir}" --coverage-report "${pos_dir}/coverage_report.txt" --live-trace-file "${empty_tr}" 2>&1)" || tr_rc=$?
+    if [[ "${tr_rc}" -ne 0 ]] || ! output_has_line_exact "${tr_out}" "VERDICT: GREEN"; then
+        echo "SELF-TEST FAIL [positive:live-trace-file-empty-fallback]: empty --live-trace-file fallback failed (rc=${tr_rc})" >&2
+        printf '%s\n' "${tr_out}" >&2
+        return 1
+    fi
+    echo "SELF-TEST PASS [positive:live-trace-file-empty-fallback]: empty --live-trace-file fell back to live test execution (VERDICT: GREEN)"
+
+    tr_rc=0
+    tr_out="$(PATH="${test_path}" V="${fake_v}" bash "${self_bin}" --repo "${pos_dir}" --coverage-report "${pos_dir}/coverage_report.txt" --live-trace-file "${inc_tr}" 2>&1)" || tr_rc=$?
+    if [[ "${tr_rc}" -ne 1 ]] || ! output_contains_fixed "${tr_out}" "FAIL [check3:all-canonical-ops]"; then
+        echo "SELF-TEST FAIL [sabotage:live-trace-file-incomplete]: expected exit 1 check3 failure (rc=${tr_rc})" >&2
+        printf '%s\n' "${tr_out}" >&2
+        return 1
+    fi
+    echo "SELF-TEST PASS [sabotage:live-trace-file-incomplete]: incomplete --live-trace-file failed closed on missing op (exited 1)"
     return 0
 }

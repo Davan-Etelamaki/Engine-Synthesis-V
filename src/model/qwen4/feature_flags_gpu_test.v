@@ -330,8 +330,10 @@ fn test_gpu_moe_spec_budget_kernel_prune_and_renormalize() {
 	assert rc == 0
 	assert cuda.stream_synchronize(stream) == 0
 	b2_ids_rs1 := ffgpu_read_i32(d_b2_ids, b2_rows * b2_stride)
+	b2_wts_rs1 := ffgpu_read_f32(d_b2_wts, b2_rows * b2_stride)
 	for i in 0 .. b2_rows * b2_stride {
-		assert b2_ids_rs1[i] == b2_ids[i]
+		assert b2_ids_rs1[i] == b2_ids[i], 'root_stride=1 id mismatch at ${i}: got=${b2_ids_rs1[i]} want=${b2_ids[i]}'
+		assert math.f32_bits(b2_wts_rs1[i]) == math.f32_bits(b2_wts[i]), 'root_stride=1 weight bits changed at ${i}'
 	}
 }
 

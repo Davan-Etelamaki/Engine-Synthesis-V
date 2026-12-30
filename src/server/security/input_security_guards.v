@@ -368,15 +368,16 @@ fn extract_md_target(raw_target string) string {
 	return t
 }
 
-fn find_balanced_md_paren_end(s string, open_pos int) int {
-	mut depth := 0
-	for i := open_pos; i < s.len; i++ {
+fn build_md_paren_matches(s string) map[int]int {
+	mut matches := map[int]int{}
+	mut stack := []int{}
+	for i := 0; i < s.len; i++ {
 		if s[i] == `(` {
-			depth++
+			stack << i
 		} else if s[i] == `)` {
-			depth--
-			if depth == 0 {
-				return i
+			if stack.len > 0 {
+				op := stack.pop()
+				matches[op] = i
 			}
 		} else if s[i] == `\n` {
 			// Allow single newlines inside (...) per CommonMark; abort only on blank lines.
@@ -385,11 +386,11 @@ fn find_balanced_md_paren_end(s string, open_pos int) int {
 				k++
 			}
 			if k < s.len && s[k] == `\n` {
-				return -1
+				stack.clear()
 			}
 		}
 	}
-	return -1
+	return matches
 }
 
 // detect_markdown_exfil_or_xss detects zero-click Markdown image exfiltration
@@ -421,6 +422,12 @@ pub fn detect_markdown_exfil_or_xss(output_text string, prompt_context string) M
 		}
 	}
 
+	mut paren_matches_ready := false
+	mut paren_matches := map[int]int{}
+	mut last_close_b := -1
+	mut no_more_close_b := false
+	mut last_close_r := -1
+	mut no_more_close_r := false
 	mut i := 0
 	n := output_text.len
 	for i < n {
@@ -428,11 +435,27 @@ pub fn detect_markdown_exfil_or_xss(output_text string, prompt_context string) M
 		is_link := output_text[i] == `[`
 		if is_img || is_link {
 			bracket_start := if is_img { i + 1 } else { i }
-			close_b := output_text.index_after(']', bracket_start + 1) or { -1 }
+			mut close_b := -1
+			if !no_more_close_b {
+				if last_close_b >= bracket_start + 1 {
+					close_b = last_close_b
+				} else {
+					close_b = output_text.index_after(']', bracket_start + 1) or { -1 }
+					if close_b < 0 {
+						no_more_close_b = true
+					} else {
+						last_close_b = close_b
+					}
+				}
+			}
 			if close_b > bracket_start {
 				nxt := if close_b + 1 < n { output_text[close_b + 1] } else { u8(0) }
 				if nxt == `(` {
-					close_p := find_balanced_md_paren_end(output_text, close_b + 1)
+					if !paren_matches_ready {
+						paren_matches = build_md_paren_matches(output_text)
+						paren_matches_ready = true
+					}
+					close_p := paren_matches[close_b + 1] or { -1 }
 					if close_p >= 0 {
 						uri := extract_md_target(output_text[close_b + 2..close_p])
 						if is_xss_uri(uri) {
@@ -451,7 +474,19 @@ pub fn detect_markdown_exfil_or_xss(output_text string, prompt_context string) M
 						}
 					}
 				} else if nxt == `[` {
-					close_r := output_text.index_after(']', close_b + 2) or { -1 }
+					mut close_r := -1
+					if !no_more_close_r {
+						if last_close_r >= close_b + 2 {
+							close_r = last_close_r
+						} else {
+							close_r = output_text.index_after(']', close_b + 2) or { -1 }
+							if close_r < 0 {
+								no_more_close_r = true
+							} else {
+								last_close_r = close_r
+							}
+						}
+					}
 					if close_r > close_b + 1 {
 						ref_label := output_text[close_b + 2..close_r].trim_space().to_lower()
 						lookup := if ref_label.len > 0 {

@@ -317,7 +317,7 @@ fn test_gdn_milestone_cache_eviction() {
 	// count() includes both ring (id2, id3) and slab (10, 20) entries
 	assert mc.count() == 4
 	_ = mc.alloc_slot(30, 300, [i64(3)], 12) or { panic('alloc slab 30 failed') }
-	assert mc.last_evicted_ckpt == 10
+	assert mc.drain_evicted_ckpts() == [10]
 	assert mc.get_slot(10) == none
 	assert mc.get_slot(30) != none
 	mc.evict_slot(20)
@@ -365,7 +365,7 @@ fn test_gdn_milestone_cache_disk_spill_and_transparent_restore() {
 
 	// Allocate slab 30: LRU evicts slab 10 and spills it to DiskTier.
 	_ = mc.alloc_slot(30, 300, [i64(66)], 12) or { panic('alloc slab 30 failed') }
-	assert mc.last_evicted_ckpt == 10
+	assert mc.drain_evicted_ckpts() == [10]
 	assert 10 in mc.disk_ckpts
 	assert 10 !in mc.slab_id_to_idx
 

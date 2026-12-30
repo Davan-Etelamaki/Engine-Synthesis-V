@@ -66,6 +66,52 @@ export function apiKey() {
     }
     return readStoredKey();
 }
+function createLinkedAbortTimeout(signal, timeoutMs) {
+    const ctrl = new AbortController();
+    let onCallerAbort = null;
+    let timerId = 0;
+    let cleaned = false;
+    const cleanup = () => {
+        if (cleaned)
+            return;
+        cleaned = true;
+        if (timerId !== 0) {
+            clearTimeout(timerId);
+            timerId = 0;
+        }
+        if (signal && onCallerAbort && typeof signal.removeEventListener === 'function') {
+            signal.removeEventListener('abort', onCallerAbort);
+            onCallerAbort = null;
+        }
+    };
+    const abortCtrl = (reason) => {
+        if (ctrl.signal && ctrl.signal.aborted)
+            return;
+        try { ctrl.abort(reason); } catch (_e) { try { ctrl.abort(); } catch (_e2) { } }
+    };
+    try {
+        if (signal) {
+            if (signal.aborted) {
+                abortCtrl(signal.reason);
+                return { signal: ctrl.signal, cleanup };
+            }
+            if (typeof signal.addEventListener === 'function') {
+                onCallerAbort = () => {
+                    abortCtrl(signal.reason);
+                };
+                signal.addEventListener('abort', onCallerAbort, { once: true });
+            }
+        }
+        timerId = setTimeout(() => {
+            abortCtrl();
+        }, timeoutMs);
+        return { signal: ctrl.signal, cleanup };
+    }
+    catch (err) {
+        cleanup();
+        throw err;
+    }
+}
 export async function reqRaw(path, method, body, signal, timeoutMs) {
     const headers = {};
     const k = apiKey();
@@ -86,35 +132,35 @@ export async function reqRaw(path, method, body, signal, timeoutMs) {
     if (!canAbort || !(effTimeoutMs > 0)) {
         return fetch(path, { method, headers, body, signal });
     }
-    const ctrl = new AbortController();
-    let onCallerAbort = null;
-    if (signal) {
-        if (signal.aborted) {
-            try { ctrl.abort(signal.reason); } catch (_e) { try { ctrl.abort(); } catch (_e2) { } }
-        }
-        else if (typeof signal.addEventListener === 'function') {
-            onCallerAbort = () => {
-                try { ctrl.abort(signal.reason); } catch (_e) { try { ctrl.abort(); } catch (_e2) { } }
-            };
-            signal.addEventListener('abort', onCallerAbort, { once: true });
-        }
-    }
-    const timerId = setTimeout(() => {
-        try { ctrl.abort(); } catch (_e) { }
-    }, effTimeoutMs);
+    const linked = createLinkedAbortTimeout(signal, effTimeoutMs);
     try {
-        return await fetch(path, { method, headers, body, signal: ctrl.signal });
+        return await fetch(path, { method, headers, body, signal: linked.signal });
     }
     finally {
-        clearTimeout(timerId);
-        if (signal && onCallerAbort && typeof signal.removeEventListener === 'function') {
-            signal.removeEventListener('abort', onCallerAbort);
-        }
+        linked.cleanup();
     }
 }
 export async function reqJson(path, method, body, signal, timeoutMs) {
-    const r = await reqRaw(path, method, body, signal, timeoutMs);
-    const txt = await r.text();
+    const upperMethod = String(method || 'GET').toUpperCase();
+    const canAbort = typeof AbortController === 'function' && typeof setTimeout === 'function';
+    const defaultTimeoutMs = (!signal && (upperMethod === 'GET' || upperMethod === 'HEAD')) ? 8000 : 0;
+    const effTimeoutMs = (timeoutMs !== undefined && Number.isFinite(timeoutMs)) ? timeoutMs : defaultTimeoutMs;
+    let r;
+    let txt;
+    if (!canAbort || !(effTimeoutMs > 0)) {
+        r = await reqRaw(path, method, body, signal, 0);
+        txt = await r.text();
+    }
+    else {
+        const linked = createLinkedAbortTimeout(signal, effTimeoutMs);
+        try {
+            r = await reqRaw(path, method, body, linked.signal, 0);
+            txt = await r.text();
+        }
+        finally {
+            linked.cleanup();
+        }
+    }
     if (!r.ok) {
         let detail = txt;
         try {
@@ -430,7 +476,10 @@ export function esvParseSseChunk(buffer, onEvent) {
     return rest;
 }
 export function esvSyncFallbackPoller() {
+    state.pollGen = (state.pollGen || 0) + 1;
+    const myGen = state.pollGen;
     if (state.timer !== 0) {
+        clearTimeout(state.timer);
         clearInterval(state.timer);
         state.timer = 0;
     }
@@ -438,18 +487,38 @@ export function esvSyncFallbackPoller() {
         esvSyncKeepaliveTimer();
     }
     if (esvShouldRunPeriodicPoll(esvSseState, state.paused, document.hidden)) {
-        state.timer = setInterval(() => {
-            const activeSurface = (typeof document.querySelector === 'function')
-                ? document.querySelector('.tab-panel.active')
-                : undefined;
-            if (activeSurface !== undefined && typeof esvIsSurfaceVisible === 'function' && !esvIsSurfaceVisible(activeSurface)) {
+        const scheduleNext = () => {
+            if (myGen !== state.pollGen) {
                 return;
             }
-            if (esvSseState.pollNextAllowedAt > 0 && Date.now() < esvSseState.pollNextAllowedAt) {
-                return;
-            }
-            pollAll();
-        }, state.POLL_MS);
+            state.timer = setTimeout(async () => {
+                if (myGen !== state.pollGen) {
+                    return;
+                }
+                state.timer = 0;
+                if (!esvShouldRunPeriodicPoll(esvSseState, state.paused, document.hidden)) {
+                    return;
+                }
+                const activeSurface = (typeof document.querySelector === 'function')
+                    ? document.querySelector('.tab-panel.active')
+                    : undefined;
+                const visible = activeSurface === undefined || typeof esvIsSurfaceVisible !== 'function' || esvIsSurfaceVisible(activeSurface);
+                const backoffActive = esvSseState.pollNextAllowedAt > 0 && Date.now() < esvSseState.pollNextAllowedAt;
+                if (visible && !backoffActive) {
+                    try {
+                        await pollAll();
+                    }
+                    catch (_e) { /* pollAll handles errors internally */ }
+                }
+                if (myGen !== state.pollGen) {
+                    return;
+                }
+                if (state.timer === 0 && esvShouldRunPeriodicPoll(esvSseState, state.paused, document.hidden)) {
+                    scheduleNext();
+                }
+            }, state.POLL_MS);
+        };
+        scheduleNext();
     }
 }
 export function esvStopSseStream() {
@@ -566,12 +635,32 @@ export async function esvConnectSseStream() {
     const ctrl = new AbortController();
     esvSseState.abortCtrl = ctrl;
     esvSseState.sawHello = false;
+    let timedOut = false;
+    let sseTimer = 0;
+    const clearSseTimer = () => {
+        if (sseTimer !== 0) {
+            clearTimeout(sseTimer);
+            sseTimer = 0;
+        }
+    };
+    const readTimeoutMs = Math.max(30000, ESV_SSE_KEEPALIVE_MS * 2);
+    const armSseTimer = (ms) => {
+        clearSseTimer();
+        if (typeof setTimeout === 'function') {
+            sseTimer = setTimeout(() => {
+                timedOut = true;
+                try { ctrl.abort(); } catch (_e) { }
+            }, ms);
+        }
+    };
+    armSseTimer(10000);
     try {
         const resp = await fetch('/api/events', {
             method: 'GET',
             headers: esvBuildSseHeaders(apiKey(), esvSseState.lastEventId),
             signal: ctrl.signal,
         });
+        armSseTimer(readTimeoutMs);
         const ct = resp.headers && typeof resp.headers.get === 'function' ? String(resp.headers.get('content-type') || '') : '';
         if (!resp.ok || !ct.toLowerCase().includes('text/event-stream')) {
             throw new Error('HTTP ' + String(resp.status));
@@ -586,6 +675,7 @@ export async function esvConnectSseStream() {
             const decoder = new TextDecoder('utf-8');
             while (true) {
                 const chunk = await reader.read();
+                armSseTimer(readTimeoutMs);
                 if (chunk.done)
                     break;
                 buf += decoder.decode(chunk.value, { stream: true });
@@ -598,6 +688,7 @@ export async function esvConnectSseStream() {
             const fullText = await resp.text();
             esvParseSseChunk(fullText, esvDispatchSseEvent);
         }
+        clearSseTimer();
         if (esvSseState.abortCtrl === ctrl) {
             esvSseState.abortCtrl = null;
             esvSseState.connected = false;
@@ -611,10 +702,13 @@ export async function esvConnectSseStream() {
             esvSseState.connected = false;
             esvSseState.persistentStream = false;
             esvSyncFallbackPoller();
-            if (!(err && err.name === 'AbortError')) {
+            if (timedOut || !(err && err.name === 'AbortError')) {
                 esvScheduleSseReconnect(false);
             }
         }
+    }
+    finally {
+        clearSseTimer();
     }
 }
 export function esvFormatLeafPath(rawPath) {

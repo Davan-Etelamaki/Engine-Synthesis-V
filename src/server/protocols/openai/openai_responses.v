@@ -40,11 +40,10 @@ pub:
 	prompt                      string
 	loop_dec                    contracts.LoopDecision
 	metadata_json                string = '{}'
-	truncation                   string = 'disabled'
-	service_tier                 string = 'default'
-	stream_options_include_usage bool
-	safety_identifier            string
-	prompt_cache_retention       string
+	truncation             string = 'disabled'
+	service_tier           string = 'default'
+	safety_identifier      string
+	prompt_cache_retention string
 pub mut:
 	fwd_extras infra.RequestForwardExtras
 }
@@ -196,7 +195,6 @@ fn run_responses_stream(mut ctx OpenAiProtocolState, prep &PreparedResponsesRequ
 	mut st := &ResponsesStreamState{
 		include_encrypted_reasoning: prep.include_encrypted_reasoning
 		compaction_secret:           comp_secret
-		tc_seen_keys:                map[string]bool{}
 		tool_parser_hooks:           ctx.tool_parser_hooks
 	}
 	mut ctx_ptr := &ctx
@@ -219,7 +217,7 @@ fn run_responses_stream(mut ctx OpenAiProtocolState, prep &PreparedResponsesRequ
 	}
 
 	mut srv_buf := &infra.StreamServerToolBuf{}
-	on_delta := fn [mut st, mut ctx_ptr, mut srv_buf, send_event, custom_names, prep] (d contracts.StreamDelta) bool {
+	on_delta := fn [mut st, mut ctx_ptr, mut srv_buf, send_event, custom_names, prep, resp_id, created] (d contracts.StreamDelta) bool {
 		if d.reasoning.len > 0 {
 			if st.active_type != 'reasoning' {
 				if st.active_type.len > 0 || st.tc_streaming {
@@ -315,13 +313,7 @@ fn run_responses_stream(mut ctx OpenAiProtocolState, prep &PreparedResponsesRequ
 				st.tc_call_id = call_id
 				st.tc_name = td.name
 				st.tc_is_custom = is_cust
-				st.tc_param_idx = 0
-				st.tc_cur_key = ''
-				st.tc_cur_val = ''
-				st.tc_cur_args = ''
-				st.tc_cur_is_raw = false
-				st.tc_ignore_cur = false
-				st.tc_seen_keys = map[string]bool{}
+				st.tc_arg_st.reset()
 				st.tc_cur_schema = infra.find_tool_schema_json(prep.tools, td.name)
 				st.tc_args_sb = strings.new_builder(128)
 				if is_cust {
@@ -346,28 +338,24 @@ fn run_responses_stream(mut ctx OpenAiProtocolState, prep &PreparedResponsesRequ
 						}
 					}
 				} else {
-					mut arg_st := infra.StreamedToolArgState{
-						cur_key:      st.tc_cur_key
-						cur_val:      st.tc_cur_val
-						cur_args:     st.tc_cur_args
-						cur_is_raw:   st.tc_cur_is_raw
-						ignore_cur:   st.tc_ignore_cur
-						seen_keys:    st.tc_seen_keys
-						emitted_keys: st.tc_param_idx
-					}
-					frag := infra.advance_streamed_tool_arg_with_hooks(ctx_ptr.tool_parser_hooks, mut arg_st, &td, st.tc_cur_schema)
-					st.tc_cur_key = arg_st.cur_key
-					st.tc_cur_val = arg_st.cur_val
-					st.tc_cur_args = arg_st.cur_args
-					st.tc_cur_is_raw = arg_st.cur_is_raw
-					st.tc_ignore_cur = arg_st.ignore_cur
-					st.tc_seen_keys = arg_st.seen_keys
-					st.tc_param_idx = arg_st.emitted_keys
-					if frag.len > 0 {
-						st.tc_args_sb.write_string(frag)
-						if !st.emit_delta(send_event, 'fc_args', st.tc_id, idx, frag) {
-							return false
+					is_new_key := td.arg_key != st.tc_arg_st.cur_key && td.arg_key !in st.tc_arg_st.seen_keys
+					active_key := if st.tc_arg_st.cur_key.len > 0 && !st.tc_arg_st.ignore_cur && st.tc_arg_st.cur_key !in st.tc_arg_st.seen_keys { 1 } else { 0 }
+					limit_hit := is_new_key && (st.tc_arg_st.seen_keys.len + active_key >= 512)
+					if !limit_hit {
+						frag := infra.advance_streamed_tool_arg_with_hooks(ctx_ptr.tool_parser_hooks, mut st.tc_arg_st, &td, st.tc_cur_schema)
+						if frag.len > 0 {
+							st.tc_args_sb.write_string(frag)
+							if !st.emit_delta(send_event, 'fc_args', st.tc_id, idx, frag) {
+								return false
+							}
 						}
+					} else {
+						fail_resp := resp_object_json_with_meta_code(resp_id, created, prep.model_name, 'failed', '',
+							'Tool call argument key limit exceeded (max 512)', 'tool_args_key_limit_exceeded', '',
+							st.text_sb.str(), '', prep.previous_response_id, false, prep.metadata_json)
+						st.emit_checked(send_event, 'response.failed', '"error":{"type":"error","message":"Tool call argument key limit exceeded (max 512)","code":"tool_args_key_limit_exceeded"},"response":${fail_resp}', resp_id)
+						st.aborted_code = 'tool_args_key_limit_exceeded'
+						return false
 					}
 				}
 			}
@@ -382,13 +370,16 @@ fn run_responses_stream(mut ctx OpenAiProtocolState, prep &PreparedResponsesRequ
 		}
 		if tc := d.tool_call {
 			if ctx_ptr.cfg_store.snapshot().server_tools_enabled && security.is_server_tool(tc.name) {
-				srv_buf.tcs << tc
+				if srv_buf.tcs.len < 64 {
+					srv_buf.tcs << tc
+				}
 				return true
 			}
 			if prep.tool_choice_none || (!prep.parallel_tool_calls && st.tool_calls.len >= 1) {
 				st.tc_streaming = false
 				st.tc_closed_by_delta = false
 				st.tc_closed_name = ''
+				st.tc_arg_st.reset()
 				return true
 			}
 			if !st.tc_streaming && st.tc_closed_by_delta && (st.tc_closed_name.len == 0 || st.tc_closed_name == tc.name) {
@@ -477,16 +468,7 @@ fn run_responses_stream(mut ctx OpenAiProtocolState, prep &PreparedResponsesRequ
 					}
 				}
 				if was_streaming {
-					cur_args := st.tc_args_sb.str()
-					close_frag := infra.closing_tool_args_fragment_with_hooks(ctx_ptr.tool_parser_hooks, &infra.StreamedToolArgState{
-						cur_key:      st.tc_cur_key
-						cur_val:      st.tc_cur_val
-						cur_args:     cur_args
-						cur_is_raw:   st.tc_cur_is_raw
-						ignore_cur:   st.tc_ignore_cur
-						seen_keys:    st.tc_seen_keys
-						emitted_keys: st.tc_param_idx
-					}, st.tc_cur_schema)
+					close_frag := infra.closing_tool_args_fragment_with_hooks(ctx_ptr.tool_parser_hooks, &st.tc_arg_st, st.tc_cur_schema)
 					if !st.emit_delta(send_event, 'fc_args', fc_id, idx, close_frag) {
 						return false
 					}
@@ -513,14 +495,9 @@ fn run_responses_stream(mut ctx OpenAiProtocolState, prep &PreparedResponsesRequ
 			st.tc_call_id = ''
 			st.tc_name = ''
 			st.tc_is_custom = false
-			st.tc_param_idx = 0
-			st.tc_cur_key = ''
-			st.tc_cur_val = ''
-			st.tc_cur_args = ''
-			st.tc_cur_is_raw = false
-			st.tc_ignore_cur = false
-			st.tc_seen_keys = map[string]bool{}
+			st.tc_arg_st.reset()
 			st.tc_cur_schema = ''
+			st.tc_args_sb = strings.new_builder(128)
 		}
 		return true
 	}
@@ -528,10 +505,14 @@ fn run_responses_stream(mut ctx OpenAiProtocolState, prep &PreparedResponsesRequ
 	mut prompt_toks, mut comp_toks, _, _, mut finish_reason, esv_step, _, cached_prefix := ctx.stream_scheduled_request_with_cache(prep.prompt,
 		&prep.params, prep.loop_dec, false, prep.tools_json, prep.response_format_json,
 		&run_extras, on_start, on_delta)
-	if srv_buf.tcs.len > 0 && st.tool_calls.len == 0 && st.write_ok {
+	if srv_buf.tcs.len > 0 && st.tool_calls.len == 0 && st.write_ok && st.aborted_code.len == 0 {
 		finish_reason, prompt_toks, comp_toks = ctx.stream_responses_server_tool_followup(prep, resp_id, send_event, mut st, srv_buf.tcs, prompt_toks, comp_toks)
 	}
 
+	if st.aborted_code.len > 0 {
+		eprintln('[engine-synthesis] /v1/responses abort stream=true resp_id=${resp_id} model=${prep.model_name} code=${st.aborted_code} prompt_toks=${prompt_toks} comp_toks=${comp_toks}')
+		return infra.StoredResponse{}, 'error', prompt_toks, comp_toks, esv_step, false
+	}
 	if finish_reason == 'overloaded' && !st.started {
 		eprintln('[engine-synthesis] /v1/responses overloaded stream=true resp_id=${resp_id} model=${prep.model_name} prompt_toks=${prompt_toks} comp_toks=${comp_toks}')
 		return infra.StoredResponse{}, finish_reason, prompt_toks, comp_toks, esv_step, false
@@ -551,7 +532,10 @@ fn run_responses_stream(mut ctx OpenAiProtocolState, prep &PreparedResponsesRequ
 		eprintln('[engine-synthesis] /v1/responses incomplete stream=true resp_id=${resp_id} model=${prep.model_name} prompt_toks=${prompt_toks} comp_toks=${comp_toks} reason=max_output_tokens')
 	} else if finish_reason in ['error', 'fault', 'cancelled', 'overloaded'] {
 		eprintln('[engine-synthesis] /v1/responses abort stream=true resp_id=${resp_id} model=${prep.model_name} prompt_toks=${prompt_toks} comp_toks=${comp_toks} finish_reason=${finish_reason}')
-		if finish_reason != 'cancelled' {
+		if finish_reason == 'cancelled' {
+			status = 'incomplete'
+			inc_reason = 'cancelled'
+		} else {
 			status = 'failed'
 			if finish_reason == 'overloaded' {
 				err_msg = 'Scheduler queue/batch capacity exceeded'
@@ -620,6 +604,10 @@ fn run_responses_stream(mut ctx OpenAiProtocolState, prep &PreparedResponsesRequ
 		if rec_tcs.len == 0 {
 			_, _, wd_tcs := shared.apply_nonstream_wire_dialect(ctx.cognition_ops, map[string]json2.Any{}, raw_txt, '', true, prep.tool_choice_none, prep.parallel_tool_calls) or {
 				eprintln('[engine-synthesis] /v1/responses err=${err.msg()} resp_id=${resp_id}')
+				fail_resp := resp_object_json_with_meta_code(resp_id, created, prep.model_name, 'failed', '',
+					'wire dialect callback failed', 'server_error', '', st.text_sb.str(), usage_json,
+					prep.previous_response_id, false, prep.metadata_json)
+				st.emit_checked(send_event, 'response.failed', '"error":{"type":"error","message":"wire dialect callback failed","code":"server_error"},"response":${fail_resp}', resp_id)
 				return infra.StoredResponse{}, 'error', prompt_toks, comp_toks, esv_step, false
 			}
 			if wd_tcs.len > 0 {
@@ -636,6 +624,10 @@ fn run_responses_stream(mut ctx OpenAiProtocolState, prep &PreparedResponsesRequ
 				'{}'
 			}
 			call_id := next_hex_id(mut ctx, 'call') or {
+				fail_resp := resp_object_json_with_meta_code(resp_id, created, prep.model_name, 'failed', '',
+					'ID generation failed', 'server_error', '', st.text_sb.str(), usage_json,
+					prep.previous_response_id, false, prep.metadata_json)
+				st.emit_checked(send_event, 'response.failed', '"error":{"type":"error","message":"ID generation failed","code":"server_error"},"response":${fail_resp}', resp_id)
 				return infra.StoredResponse{}, 'error', 0, 0, esv_step, false
 			}
 			idx := st.output_index
@@ -650,6 +642,10 @@ fn run_responses_stream(mut ctx OpenAiProtocolState, prep &PreparedResponsesRequ
 			}
 			if custom_names[tc.name] {
 				ctc_id := next_hex_id(mut ctx, 'ctc') or {
+					fail_resp := resp_object_json_with_meta_code(resp_id, created, prep.model_name, 'failed', '',
+						'ID generation failed', 'server_error', '', st.text_sb.str(), usage_json,
+						prep.previous_response_id, false, prep.metadata_json)
+					st.emit_checked(send_event, 'response.failed', '"error":{"type":"error","message":"ID generation failed","code":"server_error"},"response":${fail_resp}', resp_id)
 					return infra.StoredResponse{}, 'error', 0, 0, esv_step, false
 				}
 				raw_inp := extract_custom_tool_input(tc, args_json)
@@ -661,6 +657,10 @@ fn run_responses_stream(mut ctx OpenAiProtocolState, prep &PreparedResponsesRequ
 				st.completed_items << ctc_item
 			} else {
 				fc_id := next_hex_id(mut ctx, 'fc') or {
+					fail_resp := resp_object_json_with_meta_code(resp_id, created, prep.model_name, 'failed', '',
+						'ID generation failed', 'server_error', '', st.text_sb.str(), usage_json,
+						prep.previous_response_id, false, prep.metadata_json)
+					st.emit_checked(send_event, 'response.failed', '"error":{"type":"error","message":"ID generation failed","code":"server_error"},"response":${fail_resp}', resp_id)
 					return infra.StoredResponse{}, 'error', 0, 0, esv_step, false
 				}
 				st.emit_checked(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"function_call","id":${wire.jstr(fc_id)},"call_id":${wire.jstr(call_id)},"name":${wire.jstr(tc.name)},"arguments":"","status":"in_progress"}', resp_id)
@@ -673,8 +673,28 @@ fn run_responses_stream(mut ctx OpenAiProtocolState, prep &PreparedResponsesRequ
 			st.output_index++
 		}
 	}
+	raw_output_text := st.text_sb.str()
+	output_text, out_guard := ctx.apply_output_security_guards(map[string]json2.Any{}, '/v1/responses',
+		prep.prompt, raw_output_text, []contracts.ParsedToolCall{}, finish_reason)
+	// Fail closed only when output guard is unwired; wired guard findings emit
+	// sanitized output cleanly instead of aborting the stream with response.failed.
+	if 'output_guard_unwired' in out_guard.audit_reasons {
+		eprintln('[server] err=output_guard_rejected path=/v1/responses resp_id=${resp_id}')
+		if st.started || st.output_index > 0 {
+			fail_resp := resp_object_json_with_meta_code(resp_id, created, prep.model_name, 'failed', '',
+				'Output security guard unavailable or rejected response', 'output_guard_failed', '', '', usage_json,
+				prep.previous_response_id, false, prep.metadata_json)
+			st.emit_checked(send_event, 'response.failed', '"error":{"type":"error","message":"Output security guard unavailable or rejected response","code":"output_guard_failed"},"response":${fail_resp}', resp_id)
+		}
+		return infra.StoredResponse{}, 'output_guard_unwired', 0, 0, esv_step, false
+	}
+
 	if !st.has_message_or_tool {
 		msg_id := next_hex_id(mut ctx, 'msg') or {
+			fail_resp := resp_object_json_with_meta_code(resp_id, created, prep.model_name, 'failed', '',
+				'ID generation failed', 'server_error', '', output_text, usage_json,
+				prep.previous_response_id, false, prep.metadata_json)
+			st.emit_checked(send_event, 'response.failed', '"error":{"type":"error","message":"ID generation failed","code":"server_error"},"response":${fail_resp}', resp_id)
 			return infra.StoredResponse{}, 'error', 0, 0, esv_step, false
 		}
 		idx := st.output_index
@@ -688,13 +708,6 @@ fn run_responses_stream(mut ctx OpenAiProtocolState, prep &PreparedResponsesRequ
 
 	output_json := st.completed_items.join(',')
 	st.completed_items.clear()
-	raw_output_text := st.text_sb.str()
-	output_text, out_guard := ctx.apply_output_security_guards(map[string]json2.Any{}, '/v1/responses',
-		prep.prompt, raw_output_text, []contracts.ParsedToolCall{}, finish_reason)
-	if !out_guard.audit_passed {
-		eprintln('[server] err=output_guard_rejected path=/v1/responses resp_id=${resp_id}')
-		return infra.StoredResponse{}, 'error', 0, 0, esv_step, false
-	}
 
 	mut full_msgs := prep.msgs.clone()
 	full_msgs << tokenizer.ChatMessage{
@@ -704,7 +717,7 @@ fn run_responses_stream(mut ctx OpenAiProtocolState, prep &PreparedResponsesRequ
 		tool_calls:        st.tool_calls.clone()
 	}
 
-	can_store := prep.store_flag && ctx.resp_store != unsafe { nil }
+	can_store := prep.store_flag && ctx.resp_store != unsafe { nil } && finish_reason != 'cancelled'
 	rec := infra.StoredResponse{
 		id:                   resp_id
 		created_at:           created
@@ -728,17 +741,12 @@ fn run_responses_stream(mut ctx OpenAiProtocolState, prep &PreparedResponsesRequ
 		if ctx.responses_meta != unsafe { nil } {
 			responses_meta_put_in(mut ctx.responses_meta, resp_id, prep.metadata_json)
 		}
-	} else if prep.store_flag {
+	} else if prep.store_flag && ctx.resp_store == unsafe { nil } {
 		eprintln('[server] err=resp_store_unwired resp_id=${resp_id}')
 	}
 
-	stream_usage_json := if prep.stream_options_include_usage || usage_json.len > 0 {
-		usage_json
-	} else {
-		''
-	}
 	final_resp := resp_object_json_with_opts(resp_id, created, prep.model_name, status, inc_reason,
-		'', '', output_json, output_text, stream_usage_json, prep.previous_response_id,
+		'', '', output_json, output_text, usage_json, prep.previous_response_id,
 		can_store, prep.metadata_json, prep.truncation, prep.service_tier,
 		prep.safety_identifier, prep.prompt_cache_retention)
 	if status == 'incomplete' {
@@ -872,12 +880,25 @@ pub fn handle_responses(mut ctx OpenAiProtocolState, req http.Request) http.Resp
 			return true
 		}
 		_, finish_reason, prompt_toks, _, esv_step, ok := run_responses_stream(mut ctx, &prep, resp_id, created, send_ev)
-		if !ok && finish_reason == 'overloaded' {
-			return responses_err(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded_error', '', 'overloaded')
+		sse_body := emit.text_sb.str()
+		if !ok {
+			if finish_reason == 'overloaded' {
+				return responses_err(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded_error', '', 'overloaded')
+			}
+			if sse_body.contains('event: response.failed\n') {
+				budget := ctx.compute_budget_for_request(prompt_toks, &prep.params, prep.enable_think, &prep.fwd_extras)
+				mut fresp := infra.apply_request_id_header(with_openai_budget_headers(wire.with_step_header(infra.text_resp(.ok, 'text/event-stream', sse_body), esv_step), budget), active_req_id)
+				apply_responses_parity_headers(mut ctx, mut fresp, resp_id, sse_body.contains('response.reasoning_text.delta'))
+				return fresp
+			}
+			if finish_reason == 'output_guard_unwired' {
+				return responses_err(.service_unavailable, 'Output security guard unavailable', 'server_error', '', 'output_guard_unwired')
+			}
+			return responses_err(.internal_server_error, 'Response generation failed', 'server_error', '', 'server_error')
 		}
 		budget := ctx.compute_budget_for_request(prompt_toks, &prep.params, prep.enable_think, &prep.fwd_extras)
-		mut sresp := infra.apply_request_id_header(with_openai_budget_headers(wire.with_step_header(infra.text_resp(.ok, 'text/event-stream', emit.text_sb.str()), esv_step), budget), active_req_id)
-		apply_responses_parity_headers(mut ctx, mut sresp, resp_id, emit.text_sb.str().contains('response.reasoning_text.delta'))
+		mut sresp := infra.apply_request_id_header(with_openai_budget_headers(wire.with_step_header(infra.text_resp(.ok, 'text/event-stream', sse_body), esv_step), budget), active_req_id)
+		apply_responses_parity_headers(mut ctx, mut sresp, resp_id, sse_body.contains('response.reasoning_text.delta'))
 		return sresp
 	}
 
@@ -931,6 +952,12 @@ pub fn handle_responses(mut ctx OpenAiProtocolState, req http.Request) http.Resp
 	guarded_resp_reason, resp_reason_guard := ctx.apply_output_security_guards(m, '/v1/responses',
 		prep.prompt, reasoning_txt, []contracts.ParsedToolCall{}, finish_reason)
 	reasoning_txt = guarded_resp_reason
+	// Fail closed when output guard is unwired; keep sanitized-200 +
+	// X-ESV-Audit-Passed: false for wired guard findings asserted by input_security_guards_test.v.
+	if 'output_guard_unwired' in resp_guard.audit_reasons
+		|| 'output_guard_unwired' in resp_reason_guard.audit_reasons {
+		return responses_err(.service_unavailable, 'Output security guard unavailable', 'server_error', '', 'output_guard_unwired')
+	}
 	mut tcalls := []tokenizer.ChatToolCall{}
 	mut fc_items := []string{}
 	for tc in parsed_tcs {
@@ -981,7 +1008,10 @@ pub fn handle_responses(mut ctx OpenAiProtocolState, req http.Request) http.Resp
 		eprintln('[engine-synthesis] /v1/responses incomplete stream=false resp_id=${resp_id} model=${prep.model_name} prompt_toks=${prompt_toks} comp_toks=${comp_toks} reason=max_output_tokens')
 	} else if finish_reason in ['error', 'fault', 'cancelled'] {
 		eprintln('[engine-synthesis] /v1/responses abort stream=false resp_id=${resp_id} model=${prep.model_name} prompt_toks=${prompt_toks} comp_toks=${comp_toks} finish_reason=${finish_reason}')
-		if finish_reason != 'cancelled' {
+		if finish_reason == 'cancelled' {
+			status = 'incomplete'
+			inc_reason = 'cancelled'
+		} else {
 			status = 'failed'
 			err_msg = 'generation failed upstream'
 		}
@@ -1052,7 +1082,7 @@ pub fn handle_responses(mut ctx OpenAiProtocolState, req http.Request) http.Resp
 		reasoning_content: reasoning_txt
 		tool_calls:        tcalls
 	}
-	can_store := prep.store_flag && ctx.resp_store != unsafe { nil }
+	can_store := prep.store_flag && ctx.resp_store != unsafe { nil } && finish_reason != 'cancelled'
 	if can_store {
 		ctx.resp_store.put(&infra.StoredResponse{
 			id:                   resp_id
@@ -1075,7 +1105,7 @@ pub fn handle_responses(mut ctx OpenAiProtocolState, req http.Request) http.Resp
 		if ctx.responses_meta != unsafe { nil } {
 			responses_meta_put_in(mut ctx.responses_meta, resp_id, prep.metadata_json)
 		}
-	} else if prep.store_flag {
+	} else if prep.store_flag && ctx.resp_store == unsafe { nil } {
 		eprintln('[server] err=resp_store_unwired resp_id=${resp_id}')
 	}
 
@@ -1155,16 +1185,32 @@ pub fn stream_responses_map(mut ctx OpenAiProtocolState, m map[string]json2.Any,
 	}
 
 	_, finish_reason, prompt_toks, comp_toks, _, ok := run_responses_stream(mut ctx, &prep, resp_id, created, send_ev)
-	if !ok && finish_reason == 'overloaded' {
-		if !emit.headers_sent {
-			mut ov := responses_err(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded_error', '', 'overloaded')
-			infra.write_http_response_logged(mut conn, ov, false, '/v1/responses')
-		} else {
-			if !infra.write_sse_chunk_logged(mut conn, 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Scheduler queue/batch capacity exceeded","code":"overloaded"}}\n\n', '/v1/responses') {
-				emit.write_ok = false
+	if !ok {
+		if finish_reason == 'overloaded' {
+			if !emit.headers_sent {
+				mut ov := responses_err(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded_error', '', 'overloaded')
+				infra.write_http_response_logged(mut conn, ov, false, '/v1/responses')
+			} else {
+				if !infra.write_sse_chunk_logged(mut conn, 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Scheduler queue/batch capacity exceeded","code":"overloaded"}}\n\n', '/v1/responses') {
+					emit.write_ok = false
+				}
+				infra.finalize_sse_stream(mut conn, mut emit)
 			}
-			infra.finalize_sse_stream(mut conn, mut emit)
+			return
 		}
+		if !emit.headers_sent {
+			mut fe := if finish_reason == 'output_guard_unwired' {
+				responses_err(.service_unavailable, 'Output security guard unavailable', 'server_error', '', 'output_guard_unwired')
+			} else {
+				responses_err(.internal_server_error, 'Response generation failed', 'server_error', '', 'server_error')
+			}
+			infra.write_http_response_logged(mut conn, fe, false, '/v1/responses')
+			return
+		}
+		if !emit.write_ok {
+			return
+		}
+		infra.finalize_sse_stream(mut conn, mut emit)
 		return
 	}
 	if !emit.write_ok {

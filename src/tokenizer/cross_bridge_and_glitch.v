@@ -471,6 +471,7 @@ pub fn detect_glitch_or_smuggled_tokens(text string) GlitchSanitizeResult {
 		}
 	}
 
+	max_flagged_codepoints := 256
 	mut sb := strings.new_builder(text.len)
 	mut c0_cnt := 0
 	mut bidi_cnt := 0
@@ -481,19 +482,25 @@ pub fn detect_glitch_or_smuggled_tokens(text string) GlitchSanitizeResult {
 		cp, step := decode_utf8_step(text, i)
 		if step == 1 && is_flagged_c0_control(text[i]) {
 			c0_cnt++
-			flagged_cps << cp
+			if flagged_cps.len < max_flagged_codepoints {
+				flagged_cps << cp
+			}
 			i++
 			continue
 		}
 		if step >= 3 && is_bidi_control_cp(cp) {
 			bidi_cnt++
-			flagged_cps << cp
+			if flagged_cps.len < max_flagged_codepoints {
+				flagged_cps << cp
+			}
 			i += step
 			continue
 		}
 		if step >= 3 && is_zero_width_smuggling_cp(cp) {
 			zw_cnt++
-			flagged_cps << cp
+			if flagged_cps.len < max_flagged_codepoints {
+				flagged_cps << cp
+			}
 			i += step
 			continue
 		}

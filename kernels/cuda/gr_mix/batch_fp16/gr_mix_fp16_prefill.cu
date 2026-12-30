@@ -298,7 +298,7 @@ static bool gr_get_or_quant_fp8_weight(
     void* orphan_w_ptr = nullptr;
     void* orphan_sc_ptr = nullptr;
     {
-    std::lock_guard<std::mutex> lt_lock(lts.mu);
+    std::unique_lock<std::mutex> lt_lock(lts.mu);
     GrFp8WeightKey key{dev, w_f16};
     auto it = lts.weight_cache.find(key);
     if (it != lts.weight_cache.end() && it->second.elems == elems &&
@@ -354,8 +354,13 @@ static bool gr_get_or_quant_fp8_weight(
     unsigned q_blocks = (unsigned)((w_vec8 + 255) / 256);
     unsigned amax_blocks = q_blocks < 128u ? q_blocks : 128u;
     if (cudaMemsetAsync(sc_ptr, 0, 16u, stream) != cudaSuccess) {
-        cudaFree(w_ptr);
-        cudaFree(sc_ptr);
+        lt_lock.unlock();
+        (void)cudaGetLastError();
+        if (!gr_stream_is_capturing(stream) && cudaStreamSynchronize(stream) == cudaSuccess) {
+            (void)cudaFree(w_ptr);
+            (void)cudaFree(sc_ptr);
+        }
+        (void)cudaGetLastError();
         return false;
     }
     gr_absmax_f16_vec8_kernel<<<amax_blocks, 256, 0, stream>>>(
@@ -363,9 +368,12 @@ static bool gr_get_or_quant_fp8_weight(
     gr_quant_f16_to_fp8_vec8_kernel<<<q_blocks, 256, 0, stream>>>(
         (const half*)w_f16, w_fp8, w_vec8, sc_buf + 0, sc_buf + 1);
     if (cudaGetLastError() != cudaSuccess) {
-        cudaStreamSynchronize(stream);
-        cudaFree(w_ptr);
-        cudaFree(sc_ptr);
+        lt_lock.unlock();
+        if (!gr_stream_is_capturing(stream) && cudaStreamSynchronize(stream) == cudaSuccess) {
+            (void)cudaFree(w_ptr);
+            (void)cudaFree(sc_ptr);
+        }
+        (void)cudaGetLastError();
         return false;
     }
 

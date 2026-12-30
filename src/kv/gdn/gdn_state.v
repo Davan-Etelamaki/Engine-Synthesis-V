@@ -6,6 +6,8 @@ import math
 import storage
 import sys
 
+const gdn_evict_unpinned_only = 0
+
 pub struct GdnCheckpoint {
 pub:
 	seq_pos   int
@@ -470,8 +472,8 @@ pub fn (mut m GdnStateManager) alloc_slot_bounded() !int {
 		m.slots[sid].staged_active = false
 		m.slots[sid].base_seq_pos = 0
 		m.slots[sid].stage_tok_count = 0
-		m.slots[sid].checkpoints.clear()
-		m.slots[sid].history.clear()
+		m.slots[sid].checkpoints = map[int]GdnCheckpoint{}
+		m.slots[sid].history = []GdnCheckpoint{}
 		for i := 0; i < m.slots[sid].conv_state.len; i++ {
 			m.slots[sid].conv_state[i] = 0
 			m.slots[sid].stage_conv_state[i] = 0
@@ -590,9 +592,10 @@ pub mut:
 	slab_max_slots    int = 16
 	slab_gdn_bytes    u64
 	slab_ple_bytes    u64
-	slabs             []&GdnMilestoneSlab
-	slab_id_to_idx    map[int]int
-	last_evicted_ckpt int               = -1
+	slabs              []&GdnMilestoneSlab
+	slab_id_to_idx     map[int]int
+	last_evicted_ckpts []int
+	ram_deny_warns     u64
 	disk_tier         &storage.DiskTier = unsafe { nil }
 	disk_ckpts        map[int]bool
 	disk_ckpt_hashes  map[int]u64
@@ -806,36 +809,37 @@ pub fn (mut c GdnMilestoneCache) free_slabs() {
 	}
 	c.slabs = []&GdnMilestoneSlab{}
 	c.slab_id_to_idx = map[int]int{}
+	c.last_evicted_ckpts = []int{}
 }
 
-fn ensure_slab_backing(mut s GdnMilestoneSlab, gdn_bytes u64, ple_bytes u64) bool {
+// Returns 0 on success, 1 when denied by host RAM guard, -1 on mismatch/overflow/malloc failure.
+fn ensure_slab_backing_status(mut s GdnMilestoneSlab, gdn_bytes u64, ple_bytes u64, log_ram_deny bool) int {
 	if s.gdn_ptr != unsafe { nil } && s.gdn_bytes != gdn_bytes {
 		eprintln('[gdn_state] WARN: ensure_slab_backing gdn_bytes mismatch on live slab id=${s.id}: have=${s.gdn_bytes} want=${gdn_bytes}')
-		return false
+		return -1
 	}
 	if s.ple_ptr != unsafe { nil } && s.ple_bytes != ple_bytes {
 		eprintln('[gdn_state] WARN: ensure_slab_backing ple_bytes mismatch on live slab id=${s.id}: have=${s.ple_bytes} want=${ple_bytes}')
-		return false
+		return -1
 	}
 	need_gdn := gdn_bytes > 0 && s.gdn_ptr == unsafe { nil }
 	need_ple := ple_bytes > 0 && s.ple_ptr == unsafe { nil }
-	mut alloc_need := u64(0)
-	if need_gdn {
-		alloc_need = gdn_bytes
-	}
+	mut alloc_need := if need_gdn { gdn_bytes } else { u64(0) }
 	if need_ple {
 		if ple_bytes > max_u64 - alloc_need {
 			eprintln('[gdn_state] WARN: ensure_slab_backing size overflow gdn=${gdn_bytes} ple=${ple_bytes}')
-			return false
+			return -1
 		}
 		alloc_need += ple_bytes
 	}
 	if alloc_need == 0 {
-		return true
+		return 0
 	}
 	sys.guard_host_ram_alloc(alloc_need, 'gdn.alloc_slot') or {
-		eprintln('[gdn_state] WARN: ensure_slab_backing denied bytes=${alloc_need}: ${err}')
-		return false
+		if log_ram_deny {
+			eprintln('[gdn_state] WARN: ensure_slab_backing denied bytes=${alloc_need}: ${err}')
+		}
+		return 1
 	}
 	mut gp := s.gdn_ptr
 	mut allocated_gp := false
@@ -843,7 +847,7 @@ fn ensure_slab_backing(mut s GdnMilestoneSlab, gdn_bytes u64, ple_bytes u64) boo
 		gp = unsafe { sys.c_malloc(gdn_bytes) }
 		if gp == unsafe { nil } {
 			eprintln('[gdn_state] WARN: sys.c_malloc failed for gdn_bytes=${gdn_bytes}')
-			return false
+			return -1
 		}
 		unsafe { sys.c_memset(gp, 0, gdn_bytes) }
 		allocated_gp = true
@@ -856,7 +860,7 @@ fn ensure_slab_backing(mut s GdnMilestoneSlab, gdn_bytes u64, ple_bytes u64) boo
 			if allocated_gp {
 				unsafe { sys.c_free(gp) }
 			}
-			return false
+			return -1
 		}
 		unsafe { sys.c_memset(pp, 0, ple_bytes) }
 	}
@@ -864,6 +868,45 @@ fn ensure_slab_backing(mut s GdnMilestoneSlab, gdn_bytes u64, ple_bytes u64) boo
 	s.gdn_bytes = gdn_bytes
 	s.ple_ptr = pp
 	s.ple_bytes = ple_bytes
+	return 0
+}
+
+fn (mut c GdnMilestoneCache) reclaim_one_idle_slab_backing(exclude_idx int) bool {
+	mut victim_idx := -1
+	mut victim_tick := max_u64
+	for i, s in c.slabs {
+		// Active in_use slabs and pinned slabs are strictly non-reclaimable.
+		if i == exclude_idx || s.pin_count > 0 || s.in_use
+			|| (s.gdn_ptr == unsafe { nil } && s.ple_ptr == unsafe { nil }) {
+			continue
+		}
+		if victim_idx < 0 || s.access_tick < victim_tick {
+			victim_idx = i
+			victim_tick = s.access_tick
+		}
+	}
+	if victim_idx < 0 {
+		return false
+	}
+	mut vs := c.slabs[victim_idx]
+	if vs.gdn_ptr != unsafe { nil } {
+		unsafe { sys.c_free(vs.gdn_ptr) }
+		vs.gdn_ptr = unsafe { nil }
+	}
+	if vs.ple_ptr != unsafe { nil } {
+		unsafe { sys.c_free(vs.ple_ptr) }
+		vs.ple_ptr = unsafe { nil }
+	}
+	if vs.id >= 0 {
+		c.slab_id_to_idx.delete(vs.id)
+		c.last_evicted_ckpts << vs.id
+	}
+	vs.in_use = false
+	vs.id = -1
+	vs.seq_len = 0
+	vs.slot_id_hist = []i64{}
+	vs.photon_coarse_len = 0
+	vs.chained_hash = 0
 	return true
 }
 
@@ -899,24 +942,23 @@ pub fn (mut c GdnMilestoneCache) configure_slabs(max_slots int, gdn_bytes u64, p
 	c.slab_id_to_idx = map[int]int{}
 }
 
-// evict_unpinned_slabs_for_pressure frees heap backing for all unpinned slabs
-// (pin_count == 0), clears their slab_id_to_idx entries, leaves pinned slabs
-// and spilled disk_tier entries intact, and returns (freed_slots, freed_bytes, evicted_ids).
+// evict_unpinned_slabs_for_pressure frees heap backing for idle (non-in_use) unpinned
+// slabs, records any evicted IDs in last_evicted_ckpts, and returns (freed_slots, freed_bytes, evicted_ids).
 pub fn (mut c GdnMilestoneCache) evict_unpinned_slabs_for_pressure() (int, u64, []int) {
 	mut freed_slots := 0
 	mut freed_bytes := u64(0)
 	mut evicted_ids := []int{}
 	for mut s in c.slabs {
-		if s.pin_count > 0 {
+		if s.pin_count > 0 || s.in_use {
 			continue
 		}
 		had_backing := s.gdn_ptr != unsafe { nil } || s.ple_ptr != unsafe { nil }
-		was_active := s.in_use || s.id >= 0
-		if !had_backing && !was_active {
+		if !had_backing && s.id < 0 {
 			continue
 		}
 		if s.id >= 0 {
 			evicted_ids << s.id
+			c.last_evicted_ckpts << s.id
 			c.slab_id_to_idx.delete(s.id)
 		}
 		mut slot_freed := u64(0)
@@ -930,8 +972,6 @@ pub fn (mut c GdnMilestoneCache) evict_unpinned_slabs_for_pressure() (int, u64, 
 			s.ple_ptr = unsafe { nil }
 			slot_freed += s.ple_bytes
 		}
-		s.in_use = false
-		s.pin_count = 0
 		s.id = -1
 		s.seq_len = 0
 		s.slot_id_hist = []i64{}
@@ -962,13 +1002,13 @@ pub fn (mut c GdnMilestoneCache) alloc_slot(ckpt_id int, seq_len int, hist []i64
 	}
 	if target_idx < 0 {
 		for i, s in c.slabs {
-			if !s.in_use {
+			if !s.in_use && s.pin_count == 0 {
 				target_idx = i
 				break
 			}
 		}
 	}
-	c.last_evicted_ckpt = -1
+	active_floor := if c.slabs.len > 1 { 1 } else { 0 }
 	mut evicted_victim_idx := -1
 	if target_idx < 0 {
 		// Evict least-recently-used unpinned slab via canonical 3-pool evict-then-pin planner
@@ -1005,7 +1045,6 @@ pub fn (mut c GdnMilestoneCache) alloc_slot(ckpt_id int, seq_len int, hist []i64
 		for uid in unpinned_ids {
 			cands << uid
 		}
-		active_floor := if c.slabs.len > 1 { 1 } else { 0 }
 		slab_bytes := if c.slab_gdn_bytes + c.slab_ple_bytes > 0 {
 			c.slab_gdn_bytes + c.slab_ple_bytes
 		} else {
@@ -1024,7 +1063,22 @@ pub fn (mut c GdnMilestoneCache) alloc_slot(ckpt_id int, seq_len int, hist []i64
 		evicted_victim_idx = lru_idx
 	}
 	mut slab := c.slabs[target_idx]
-	if !ensure_slab_backing(mut slab, c.slab_gdn_bytes, c.slab_ple_bytes) {
+	if slab.pin_count > 0 {
+		eprintln('[gdn_state] WARN: alloc_slot refused overwriting pinned slab idx=${target_idx} id=${slab.id} pin_count=${slab.pin_count}')
+		return none
+	}
+	mut rc_back := ensure_slab_backing_status(mut slab, c.slab_gdn_bytes, c.slab_ple_bytes, false)
+	for rc_back == 1 && c.reclaim_one_idle_slab_backing(target_idx) {
+		rc_back = ensure_slab_backing_status(mut slab, c.slab_gdn_bytes, c.slab_ple_bytes, false)
+	}
+	if rc_back != 0 {
+		if rc_back == 1 {
+			c.ram_deny_warns++
+			w := c.ram_deny_warns
+			if w <= 5 || (w & (w - 1)) == 0 {
+				eprintln('[gdn_state] WARN: alloc_slot denied by host RAM guard ckpt_id=${ckpt_id} bytes=${c.slab_gdn_bytes + c.slab_ple_bytes} count=${w}')
+			}
+		}
 		return none
 	}
 	if evicted_victim_idx >= 0 && slab.id >= 0 {
@@ -1032,7 +1086,7 @@ pub fn (mut c GdnMilestoneCache) alloc_slot(ckpt_id int, seq_len int, hist []i64
 		c.spill_slab_to_disk(slab) or {
 			eprintln('[gdn_state] WARN: spill_slab_to_disk failed for ckpt_id=${evicted_id}: ${err.msg()}')
 		}
-		c.last_evicted_ckpt = evicted_id
+		c.last_evicted_ckpts << evicted_id
 		c.slab_id_to_idx.delete(evicted_id)
 	}
 	slab.id = ckpt_id
@@ -1094,7 +1148,34 @@ pub fn (mut c GdnMilestoneCache) get_slot_pinned(ckpt_id int) ?&GdnMilestoneSlab
 	return slab
 }
 
+// drain_evicted_ckpts returns and clears all checkpoint IDs evicted since the previous
+// drain (matching GdnMilestoneCache's caller-synchronized locking convention).
+pub fn (mut c GdnMilestoneCache) drain_evicted_ckpts() []int {
+	if c.last_evicted_ckpts.len == 0 {
+		return []int{}
+	}
+	drained := c.last_evicted_ckpts.clone()
+	c.last_evicted_ckpts = []int{}
+	return drained
+}
+
+pub fn (mut c GdnMilestoneCache) evict_slot_if_unpinned(ckpt_id int, caller_holds_pin bool) bool {
+	return c.evict_slot_core(ckpt_id, if caller_holds_pin { 1 } else { gdn_evict_unpinned_only })
+}
+
 pub fn (mut c GdnMilestoneCache) evict_slot(ckpt_id int) {
+	if !c.evict_slot_core(ckpt_id, gdn_evict_unpinned_only) {
+		eprintln('[gdn_state] WARN: evict_slot left pinned ckpt_id=${ckpt_id} resident')
+	}
+}
+
+fn (mut c GdnMilestoneCache) evict_slot_core(ckpt_id int, max_pin int) bool {
+	if idx := c.slab_id_to_idx[ckpt_id] {
+		if idx >= 0 && idx < c.slabs.len && c.slabs[idx].id == ckpt_id && c.slabs[idx].pin_count > max_pin {
+			eprintln('[gdn_state] WARN: evict_slot refused clearing pinned slab ckpt_id=${ckpt_id} pin_count=${c.slabs[idx].pin_count}')
+			return false
+		}
+	}
 	mut chained_hash := c.disk_ckpt_hashes[ckpt_id] or { u64(0) }
 	c.disk_ckpt_hashes.delete(ckpt_id)
 	c.disk_ckpts.delete(ckpt_id)
@@ -1122,6 +1203,7 @@ pub fn (mut c GdnMilestoneCache) evict_slot(ckpt_id int) {
 			_ = dt.delete_page(gdn_hash_disk_key(chained_hash))
 		}
 	}
+	return true
 }
 
 pub fn (mut c GdnMilestoneCache) save_with_id(ckpt_id int, conv_state []f32, ssm_state []f32, seq_pos int, device_ptr voidptr, host_pinned bool) int {
@@ -1200,7 +1282,7 @@ pub fn (mut c GdnMilestoneCache) restore_into_slot(ckpt_id int, mut slot GdnSlot
 	slot.base_seq_pos = ms.seq_pos
 	slot.conv_state = ms.conv_state.clone()
 	slot.ssm_state = ms.ssm_state.clone()
-	slot.history.clear()
+	slot.history = []GdnCheckpoint{}
 	return ms.seq_pos
 }
 
