@@ -643,7 +643,8 @@ pub fn (mut c ThinkingBudgetController) observe_token_with_signals(tok_text stri
 	}
 	if open_idx >= 0 && open_idx > close_idx {
 		c.in_thinking = true
-		return .continue_gen
+		c.closed = false
+		return c.evaluate_budget_action(tok_text)
 	}
 	if !c.in_thinking {
 		return .continue_gen
@@ -684,7 +685,8 @@ pub fn (mut c ThinkingBudgetController) observe_token(tok_text string, draft_acc
 	}
 	if open_idx >= 0 && open_idx > close_idx {
 		c.in_thinking = true
-		return .continue_gen
+		c.closed = false
+		return c.evaluate_budget_action(tok_text)
 	}
 	if !c.in_thinking {
 		return .continue_gen

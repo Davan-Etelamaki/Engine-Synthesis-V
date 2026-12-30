@@ -23,9 +23,11 @@ pub const upstream_max_content_length_bytes = i64(4) * 1024 * 1024
 const upstream_max_chunk_raw_bytes = i64(4) * 1024 * 1024
 pub const upstream_max_tool_calls_per_turn = 64
 const upstream_breaker_failure_threshold = 3
+const upstream_breaker_timeout_threshold = 2
 pub const upstream_breaker_open_duration_ns = i64(15) * 1_000_000_000
 const upstream_sse_idle_timeout_ns = i64(30) * 1_000_000_000
 const upstream_max_stream_retries = 2
+const upstream_max_timeout_retries = 1
 
 // Allowlisted structured InvalidStream sub-codes (no raw upstream payloads).
 pub const err_invalid_stream_truncated_json = 'invalid_stream_truncated_json'
@@ -47,6 +49,39 @@ pub enum UpstreamErrorClass {
 	server_error
 	client_error
 	cancelled
+}
+
+pub enum UpstreamFailureKind {
+	caller_cancel
+	validation
+	timeout
+	transient_5xx
+	persistent_auth_cfg
+}
+
+pub fn upstream_retry_cap_for_kind(kind UpstreamFailureKind) int {
+	return match kind {
+		.caller_cancel, .validation, .persistent_auth_cfg { 0 }
+		.timeout { upstream_max_timeout_retries }
+		.transient_5xx { upstream_max_stream_retries }
+	}
+}
+
+pub fn classify_upstream_failure_kind(info UpstreamErrorInfo) UpstreamFailureKind {
+	if info.class == .cancelled || info.code == 'turn_deadline_exceeded' {
+		return .caller_cancel
+	}
+	if info.class == .auth_failed {
+		return .persistent_auth_cfg
+	}
+	if info.class == .context_overflow || info.class == .client_error {
+		return .validation
+	}
+	if info.code == err_invalid_stream_idle_timeout || info.code == 'upstream_http_408'
+		|| info.code == 'upstream_http_504' {
+		return .timeout
+	}
+	return .transient_5xx
 }
 
 pub struct UpstreamErrorInfo {
@@ -198,6 +233,14 @@ pub fn classify_upstream_error(status_code int, raw_code string, retry_after_ms 
 			class:       .server_error
 			status_code: status_code
 			code:        lc
+			retryable:   true
+		}
+	}
+	if status_code == 408 || (status_code == 0 && lc == 'upstream_http_408') {
+		return UpstreamErrorInfo{
+			class:       .transient_network
+			status_code: 408
+			code:        'upstream_http_408'
 			retryable:   true
 		}
 	}
@@ -357,41 +400,38 @@ mut:
 	mu              sync.Mutex
 	open_until_ns   i64
 	probe_in_flight bool
+	probe_gen       u64
 pub mut:
 	state             UpstreamBreakerState = .closed
 	consecutive_fails int
 }
 
-pub fn (mut t UpstreamAvailabilityTracker) allow_request(now_mono_ns i64) bool {
+pub fn (mut t UpstreamAvailabilityTracker) allow_request_with_token(now_mono_ns i64) (bool, bool, u64) {
 	t.mu.@lock()
 	defer {
 		t.mu.unlock()
 	}
-	match t.state {
-		.closed {
-			return true
-		}
-		.open {
-			if now_mono_ns >= t.open_until_ns {
-				t.state = .half_open
-				t.probe_in_flight = true
-				return true
-			}
-			return false
-		}
-		.half_open {
-			if !t.probe_in_flight {
-				t.probe_in_flight = true
-				return true
-			}
-			return false
-		}
+	if t.state == .closed {
+		return true, false, u64(0)
 	}
+	if t.state == .open && now_mono_ns < t.open_until_ns {
+		return false, false, u64(0)
+	}
+	if t.state == .half_open && t.probe_in_flight {
+		return false, false, u64(0)
+	}
+	t.state = .half_open
+	t.probe_in_flight = true
+	t.probe_gen++
+	if t.probe_gen == 0 {
+		t.probe_gen = 1
+	}
+	return true, true, t.probe_gen
 }
 
-pub fn (mut t UpstreamAvailabilityTracker) release_probe() {
+pub fn (mut t UpstreamAvailabilityTracker) release_probe_token(token u64) {
 	t.mu.@lock()
-	if t.state == .half_open && t.probe_in_flight {
+	if t.state == .half_open && t.probe_in_flight && token != 0 && token == t.probe_gen {
 		t.probe_in_flight = false
 	}
 	t.mu.unlock()
@@ -407,9 +447,30 @@ pub fn (mut t UpstreamAvailabilityTracker) record_success() {
 }
 
 pub fn (mut t UpstreamAvailabilityTracker) record_failure(now_mono_ns i64, retry_after_ms i64) {
+	t.record_failure_kind(now_mono_ns, retry_after_ms, .transient_5xx)
+}
+
+pub fn (mut t UpstreamAvailabilityTracker) record_failure_kind(now_mono_ns i64, retry_after_ms i64, kind UpstreamFailureKind) {
+	t.record_failure_kind_with_token(now_mono_ns, retry_after_ms, kind, u64(0))
+}
+
+pub fn (mut t UpstreamAvailabilityTracker) record_failure_kind_with_token(now_mono_ns i64, retry_after_ms i64, kind UpstreamFailureKind, token u64) {
 	t.mu.@lock()
+	defer {
+		t.mu.unlock()
+	}
+	if t.state == .half_open {
+		if token == 0 || !t.probe_in_flight || token != t.probe_gen {
+			return
+		}
+		t.probe_in_flight = false
+		if kind == .caller_cancel || kind == .validation {
+			return
+		}
+	} else if kind == .caller_cancel || kind == .validation {
+		return
+	}
 	t.consecutive_fails++
-	t.probe_in_flight = false
 	ra_ns := if retry_after_ms > 0 {
 		ra_clamped := if retry_after_ms > upstream_retry_after_max_ms {
 			upstream_retry_after_max_ms
@@ -420,7 +481,12 @@ pub fn (mut t UpstreamAvailabilityTracker) record_failure(now_mono_ns i64, retry
 	} else {
 		i64(0)
 	}
-	if t.state == .half_open || t.consecutive_fails >= upstream_breaker_failure_threshold || ra_ns > 0 {
+	threshold := match kind {
+		.persistent_auth_cfg { 1 }
+		.timeout { upstream_breaker_timeout_threshold }
+		else { upstream_breaker_failure_threshold }
+	}
+	if t.state == .half_open || t.consecutive_fails >= threshold || ra_ns > 0 {
 		dur := if ra_ns > upstream_breaker_open_duration_ns {
 			ra_ns
 		} else {
@@ -429,7 +495,6 @@ pub fn (mut t UpstreamAvailabilityTracker) record_failure(now_mono_ns i64, retry
 		t.state = .open
 		t.open_until_ns = now_mono_ns + dur
 	}
-	t.mu.unlock()
 }
 
 pub struct SseSequenceCursor {
@@ -1299,9 +1364,10 @@ fn stream_agent_turn_http_once(target prompt_assist.PromptAssistUrl, api_key str
 pub fn stream_agent_turn_http_with_retry_cb(target prompt_assist.PromptAssistUrl, api_key string, body string, turn int, deadline_ns i64, entry_epoch i64, epoch_fn fn () i64, mut breaker UpstreamAvailabilityTracker, mut client_conn net.TcpConn) !AgentTurnStreamResult {
 	mut last_seq := u64(0)
 	mut probe_held := false
+	mut probe_tok := u64(0)
 	defer {
 		if probe_held {
-			breaker.release_probe()
+			breaker.release_probe_token(probe_tok)
 		}
 	}
 	for retry := 0; retry <= upstream_max_stream_retries; retry++ {
@@ -1309,10 +1375,12 @@ pub fn stream_agent_turn_http_with_retry_cb(target prompt_assist.PromptAssistUrl
 		if now_ns >= deadline_ns {
 			return error('turn_deadline_exceeded')
 		}
-		if !breaker.allow_request(now_ns) {
+		allowed, is_probe, tok := breaker.allow_request_with_token(now_ns)
+		if !allowed {
 			return error('upstream_circuit_open')
 		}
-		probe_held = true
+		probe_held = is_probe
+		probe_tok = tok
 		outcome, err_code := stream_agent_turn_http_once(target, api_key, body, turn, deadline_ns,
 			entry_epoch, last_seq, epoch_fn, mut client_conn)
 		if outcome.last_event_seq > last_seq {
@@ -1321,19 +1389,22 @@ pub fn stream_agent_turn_http_with_retry_cb(target prompt_assist.PromptAssistUrl
 		if err_code.len == 0 {
 			breaker.record_success()
 			probe_held = false
+			probe_tok = 0
 			return outcome.res
 		}
 		info := classify_upstream_error(outcome.http_status, err_code, outcome.retry_after_ms)
-		if info.class == .rate_limited || info.class == .server_error
-			|| info.class == .transient_network || info.class == .invalid_stream {
+		fkind := classify_upstream_failure_kind(info)
+		if fkind == .transient_5xx && !probe_held {
 			breaker.record_failure(time.sys_mono_now(), info.retry_after_ms)
-			probe_held = false
 		} else {
-			breaker.release_probe()
-			probe_held = false
+			breaker.record_failure_kind_with_token(time.sys_mono_now(), info.retry_after_ms,
+				fkind, probe_tok)
 		}
+		probe_held = false
+		probe_tok = 0
+		max_retries := upstream_retry_cap_for_kind(fkind)
 		// Buffer-until-first-output invariant: never retry once any output has been emitted.
-		if outcome.emitted_output || !info.retryable || retry >= upstream_max_stream_retries {
+		if outcome.emitted_output || !info.retryable || retry >= max_retries {
 			return error(info.code)
 		}
 		if info.retry_after_ms > 0 {

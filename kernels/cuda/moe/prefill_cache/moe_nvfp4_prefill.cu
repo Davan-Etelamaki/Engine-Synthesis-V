@@ -699,7 +699,7 @@ void moe_svh_swiglu_dsuh_padded_nvfp4_kernel(
 #else
     row_amax = fmaxf(fmaxf(sh_warp_max[0], sh_warp_max[1]), fmaxf(sh_warp_max[2], sh_warp_max[3]));
 #endif
-    const uint16_t max_m3 = moe_f32_to_m3bf16_ceil(row_amax * (1.0f / 6.0f));
+    const uint16_t max_m3 = moe_f32_to_m3bf16_ceil(__fdiv_rn(row_amax, 6.0f));
     const float token_scale = moe_m3bf16_to_token_scale(max_m3, MOE_NVFP4_NOMINAL_TOKEN_SCALE);
     if (threadIdx.x == 0 && row_token_scales) {
         row_token_scales[slot] = token_scale;
@@ -768,7 +768,7 @@ void moe_nvfp4_dynamic_quant_f16_kernel(
         const float x3 = __half2float(row_x[base + 3]);
         float amax4 = fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3)));
         amax4 = moe_group4_max_nonneg(amax4);
-        const uint32_t m3 = (uint32_t)moe_f32_to_m3bf16_ceil(amax4 * (1.0f / 6.0f));
+        const uint32_t m3 = (uint32_t)moe_f32_to_m3bf16_ceil(__fdiv_rn(amax4, 6.0f));
         if (m3 > local_max_m3) local_max_m3 = m3;
     }
 
@@ -816,7 +816,7 @@ void moe_nvfp4_dynamic_quant_f16_kernel(
         float amax4 = fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3)));
         amax4 = moe_group4_max_nonneg(amax4);
 
-        const uint16_t m3 = moe_f32_to_m3bf16_ceil(amax4 * (1.0f / 6.0f));
+        const uint16_t m3 = moe_f32_to_m3bf16_ceil(__fdiv_rn(amax4, 6.0f));
         const float group_sf_f32 = moe_m3bf16_to_f32(m3) * inv_token_scale;
         const uint8_t sf_u8 = moe_f32_to_ue4m3_ceil(group_sf_f32);
         const float s_eff = es_internal::es_nvfp4_ue4m3_to_f32(sf_u8) * token_scale;

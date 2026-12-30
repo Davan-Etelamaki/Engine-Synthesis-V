@@ -2,6 +2,9 @@
 // and volatile zeroization boundary so non-.c.v modules never reference C.*.
 module sys
 
+import os
+
+#include <errno.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,6 +37,128 @@ fn os_madv_dontdump() int {
 	}
 	return 0
 }
+
+fn os_map_hugetlb() int {
+	$if linux {
+		return int(C.MAP_HUGETLB)
+	}
+	return 0
+}
+
+fn os_map_huge_shift() int {
+	$if linux {
+		return int(C.MAP_HUGE_SHIFT)
+	}
+	return 0
+}
+
+fn os_map_huge_mask() int {
+	$if linux {
+		return int(C.MAP_HUGE_MASK)
+	}
+	return 0
+}
+
+fn os_map_huge_size(log2_bytes u32) int {
+	$if linux {
+		return int(log2_bytes << u32(C.MAP_HUGE_SHIFT))
+	}
+	return 0
+}
+
+fn parse_hugepagesize_bytes(meminfo string) u64 {
+	for raw_line in meminfo.split_into_lines() {
+		line := raw_line.trim_space()
+		if !line.starts_with('Hugepagesize:') {
+			continue
+		}
+		fields := line.all_after('Hugepagesize:').trim_space().fields()
+		if fields.len != 2 || fields[1] != 'kB' {
+			return 0
+		}
+		num_str := fields[0]
+		if num_str.len == 0 {
+			return 0
+		}
+		max_kb := (~u64(0)) / u64(1024)
+		mut kb := u64(0)
+		for b in num_str.bytes() {
+			if b < `0` || b > `9` {
+				return 0
+			}
+			d := u64(b - `0`)
+			if kb > (max_kb - d) / u64(10) {
+				return 0
+			}
+			kb = kb * u64(10) + d
+		}
+		if kb == 0 {
+			return 0
+		}
+		bytes := kb * u64(1024)
+		if (bytes & (bytes - 1)) != 0 {
+			return 0
+		}
+		return bytes
+	}
+	return 0
+}
+
+// Intentionally uncached (no Gate 17/23 un-keyed mutable global/static state);
+// only hit on cold-path anonymous MAP_HUGETLB allocations with shift == 0.
+fn default_hugepage_size_bytes() u64 {
+	$if linux {
+		if raw := os.read_file('/proc/meminfo') {
+			parsed := parse_hugepagesize_bytes(raw)
+			if parsed >= 4096 {
+				return parsed
+			}
+		} else {
+			eprintln('[sys.mmap] WARN: failed to read /proc/meminfo for Hugepagesize: ${err}; defaulting to 2 MiB')
+		}
+	}
+	return u64(2) * 1024 * 1024
+}
+
+fn hugepage_size_for_flags(flags int, default_hp u64) u64 {
+	if map_hugetlb == 0 || (flags & map_hugetlb) == 0 {
+		return 0
+	}
+	shift := int((u32(flags) >> u32(map_huge_shift)) & u32(map_huge_mask))
+	if shift == 0 {
+		return if default_hp >= 4096 { default_hp } else { u64(2) * 1024 * 1024 }
+	}
+	if shift < 12 || shift >= 63 {
+		return 0
+	}
+	return u64(1) << u64(shift)
+}
+
+fn sanitize_mmap_flags_with_default(length u64, flags int, fd int, default_hp u64) (int, bool, u64) {
+	if map_hugetlb == 0 || (flags & map_hugetlb) == 0 {
+		return flags, false, 0
+	}
+	// Never silently downgrade file-backed or non-anonymous MAP_HUGETLB mappings;
+	// let the kernel validate and fail closed with EINVAL/MAP_FAILED if invalid.
+	if (flags & map_anonymous) == 0 || fd >= 0 {
+		return flags, false, 0
+	}
+	hp_size := hugepage_size_for_flags(flags, default_hp)
+	if hp_size == 0 || length == 0 {
+		return flags, false, hp_size
+	}
+	if (length % hp_size) != 0 {
+		huge_bits := map_hugetlb | int(u32(map_huge_mask) << u32(map_huge_shift))
+		return flags & ~huge_bits, true, hp_size
+	}
+	return flags, false, hp_size
+}
+
+pub const map_hugetlb = os_map_hugetlb()
+const map_huge_shift = os_map_huge_shift()
+const map_huge_mask = os_map_huge_mask()
+pub const map_huge_2mb = os_map_huge_size(21)
+pub const map_huge_1gb = os_map_huge_size(30)
 
 pub const prot_read = int(C.PROT_READ)
 pub const prot_write = int(C.PROT_WRITE)
@@ -82,11 +207,30 @@ pub fn posix_memalign(alignment u64, size u64) (int, voidptr) {
 }
 
 pub fn mmap(addr voidptr, length u64, prot int, flags int, fd int, offset i64) voidptr {
-	return unsafe { C.mmap(addr, length, prot, flags, fd, offset) }
+	mut eff_flags := flags
+	if map_hugetlb != 0 && (flags & map_hugetlb) != 0 && (flags & map_anonymous) != 0 && fd < 0 {
+		shift := int((u32(flags) >> u32(map_huge_shift)) & u32(map_huge_mask))
+		default_hp := if shift == 0 { default_hugepage_size_bytes() } else { u64(0) }
+		next_flags, fell_back, hp_size := sanitize_mmap_flags_with_default(length, flags, fd,
+			default_hp)
+		if fell_back {
+			eprintln('[sys.mmap] WARN: length=${length} not aligned to hugepage size ${hp_size}; falling back to regular pages')
+			eff_flags = next_flags
+		}
+	}
+	return unsafe { C.mmap(addr, length, prot, eff_flags, fd, offset) }
 }
 
 pub fn munmap(addr voidptr, length u64) int {
-	return unsafe { int(C.munmap(addr, uint(length))) }
+	rc := unsafe { int(C.munmap(addr, uint(length))) }
+	if rc < 0 {
+		err_no := last_errno()
+		eprintln('[sys.munmap] ERROR: munmap(addr=${addr}, length=${length}) failed (rc=${rc}, errno=${err_no})')
+		unsafe {
+			C.errno = i32(err_no)
+		}
+	}
+	return rc
 }
 
 pub fn msync(addr voidptr, length u64, flags int) int {

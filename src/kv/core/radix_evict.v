@@ -282,8 +282,15 @@ pub fn (mut rt RadixTree) drop_offloaded_by_phash(phash u64) int {
 	if phash == 0 {
 		return 0
 	}
+	scoped, active_slot := rt.active_tenant_slot_key()
+	if scoped && (active_slot.len == 0 || (rt.tenant_node_counts[active_slot] or { 0 }) <= 0) {
+		return 0
+	}
 	mut dropped := 0
 	for i := 1; i < rt.nodes.len; i++ {
+		if scoped && (rt.node_tenant_slots[i] or { '' }) != active_slot {
+			continue
+		}
 		n := rt.nodes[i]
 		if !n.alive || n.page_id >= 0 || n.offloaded_phash != phash {
 			continue
@@ -300,10 +307,17 @@ pub fn (mut rt RadixTree) drop_offloaded_by_phash(phash u64) int {
 
 pub fn (mut rt RadixTree) prune_orphaned_offloaded_nodes(max_offloaded int) int {
 	cap_n := if max_offloaded > 0 { max_offloaded } else { radix_max_offloaded_nodes }
+	scoped, active_slot := rt.active_tenant_slot_key()
+	if scoped && (active_slot.len == 0 || (rt.tenant_node_counts[active_slot] or { 0 }) <= 0) {
+		return 0
+	}
 	mut pruned := 0
 	// Pass 1: reclaim nodes whose offloaded phash is no longer present in RAM/Disk tiers.
 	if rt.tier_pt != unsafe { nil } {
 		for i := 1; i < rt.nodes.len; i++ {
+			if scoped && (rt.node_tenant_slots[i] or { '' }) != active_slot {
+				continue
+			}
 			n := rt.nodes[i]
 			if !n.alive || n.page_id >= 0 || (!n.offloaded_to_ram && n.offloaded_phash == 0) {
 				continue
@@ -324,6 +338,9 @@ pub fn (mut rt RadixTree) prune_orphaned_offloaded_nodes(max_offloaded int) int 
 	// Pass 2: enforce bounded cap on remaining unpinned offloaded leaf nodes by oldest last_access.
 	mut off_leaves := []EvictHeapEntry{}
 	for i := 1; i < rt.nodes.len; i++ {
+		if scoped && (rt.node_tenant_slots[i] or { '' }) != active_slot {
+			continue
+		}
 		n := rt.nodes[i]
 		if !n.alive || n.page_id >= 0 || (!n.offloaded_to_ram && n.offloaded_phash == 0) {
 			continue
@@ -378,6 +395,11 @@ pub fn (mut rt RadixTree) drop_offloaded_node(node_idx int) {
 	if node_idx <= 0 || node_idx >= rt.nodes.len {
 		return
 	}
+	scoped, active_slot := rt.active_tenant_slot_key()
+	if scoped
+		&& (active_slot.len == 0 || (rt.node_tenant_slots[node_idx] or { '' }) != active_slot) {
+		return
+	}
 	if !rt.nodes[node_idx].alive || rt.nodes[node_idx].page_id >= 0
 		|| rt.nodes[node_idx].children.len > 0 || rt.nodes[node_idx].compacted_page_ids.len > 0 {
 		return
@@ -398,6 +420,7 @@ pub fn (mut rt RadixTree) drop_offloaded_node(node_idx int) {
 	rt.nodes[node_idx].disk_persisted = false
 	rt.nodes[node_idx].vram_child_count = 0
 	rt.remove_portfolio_entry(node_idx)
+	rt.on_tenant_node_freed(node_idx)
 	rt.free_nodes << node_idx
 	rt.prune_empty_interior_ancestors(parent_idx)
 }
@@ -430,6 +453,7 @@ fn (mut rt RadixTree) prune_empty_interior_ancestors(start_idx int) {
 		rt.nodes[cur].reuse_hits = 0
 		rt.nodes[cur].vram_child_count = 0
 		rt.remove_portfolio_entry(cur)
+		rt.on_tenant_node_freed(cur)
 		rt.free_nodes << cur
 		cur = p
 	}
@@ -466,6 +490,7 @@ fn (mut rt RadixTree) evict_node_vram_with_checkpoints(node_idx int, mut evicted
 		rt.nodes[node_idx].reuse_hits = 0
 		rt.nodes[node_idx].disk_persisted = false
 		rt.nodes[node_idx].vram_child_count = 0
+		rt.on_tenant_node_freed(node_idx)
 		rt.free_nodes << node_idx
 		rt.prune_empty_interior_ancestors(parent_idx)
 	}
@@ -490,6 +515,10 @@ fn (mut rt RadixTree) evict_node_vram_with_checkpoints(node_idx int, mut evicted
 
 pub fn (mut rt RadixTree) evict_lru_with_checkpoints(need_pages int) ([]int, []int) {
 	if need_pages <= 0 || rt.total_pages <= 0 {
+		return []int{}, []int{}
+	}
+	scoped, active_slot := rt.active_tenant_slot_key()
+	if scoped && (active_slot.len == 0 || (rt.tenant_node_counts[active_slot] or { 0 }) <= 0) {
 		return []int{}, []int{}
 	}
 	if rt.seal_slot != unsafe { nil } {
@@ -517,6 +546,10 @@ pub fn (mut rt RadixTree) evict_lru_with_checkpoints(need_pages int) ([]int, []i
 		// Offloaded children (page_id < 0) never pin a VRAM parent; only vram_child_count > 0 does.
 		if !rt.nodes[best_idx].alive || rt.nodes[best_idx].page_id < 0
 			|| rt.nodes[best_idx].vram_child_count > 0 {
+			continue
+		}
+		if scoped && (rt.node_tenant_slots[best_idx] or { '' }) != active_slot {
+			skipped_pinned << best_idx
 			continue
 		}
 		if rt.nodes[best_idx].ref_count > 0 {
@@ -653,6 +686,10 @@ fn (mut rt RadixTree) evict_portfolio_with_checkpoints(need_pages int, incoming_
 	if need_pages <= 0 || rt.total_pages <= 0 {
 		return []int{}, []int{}
 	}
+	scoped, active_slot := rt.active_tenant_slot_key()
+	if scoped && (active_slot.len == 0 || (rt.tenant_node_counts[active_slot] or { 0 }) <= 0) {
+		return []int{}, []int{}
+	}
 	bpp := if bytes_per_page > 0 { bytes_per_page } else { u64(262144) }
 	mut prev_masks := map[int]u64{}
 	for entry in rt.portfolio.entries {
@@ -664,6 +701,9 @@ fn (mut rt RadixTree) evict_portfolio_with_checkpoints(need_pages int, incoming_
 	for evicted.len < need_pages {
 		candidates.clear()
 		for i := 1; i < rt.nodes.len; i++ {
+			if scoped && (rt.node_tenant_slots[i] or { '' }) != active_slot {
+				continue
+			}
 			n := rt.nodes[i]
 			if !n.alive || n.page_id < 0 || n.vram_child_count > 0 {
 				continue
@@ -852,6 +892,13 @@ fn (mut rt RadixTree) evict_vram_gdsf_core(need_pages int, cfg GdsfEvictConfig, 
 			clock_after: rt.gdsf_clock
 		}
 	}
+	scoped, active_slot := rt.active_tenant_slot_key()
+	if scoped && (active_slot.len == 0 || (rt.tenant_node_counts[active_slot] or { 0 }) <= 0) {
+		return GdsfEvictResult{
+			victims:     []RadixEvictVictim{}
+			clock_after: rt.gdsf_clock
+		}
+	}
 	if rt.seal_slot != unsafe { nil } {
 		mut slot := unsafe { rt.seal_slot }
 		if !slot.try_bump_generation() {
@@ -868,6 +915,9 @@ fn (mut rt RadixTree) evict_vram_gdsf_core(need_pages int, cfg GdsfEvictConfig, 
 	for entry in rt.lru_heap {
 		i := entry.node_idx
 		if i <= 0 || i >= n_nodes {
+			continue
+		}
+		if scoped && (rt.node_tenant_slots[i] or { '' }) != active_slot {
 			continue
 		}
 		n := rt.nodes[i]
@@ -952,6 +1002,7 @@ fn (mut rt RadixTree) evict_vram_gdsf_core(need_pages int, cfg GdsfEvictConfig, 
 			rt.nodes[best_idx].disk_persisted = false
 			rt.nodes[best_idx].vram_child_count = 0
 			rt.remove_portfolio_entry(best_idx)
+			rt.on_tenant_node_freed(best_idx)
 			rt.free_nodes << best_idx
 			rt.prune_empty_interior_ancestors(parent_idx)
 		}
@@ -982,6 +1033,10 @@ fn (mut rt RadixTree) evict_vram_gdsf_core(need_pages int, cfg GdsfEvictConfig, 
 // branch points (children.len > 1), pinned nodes (ref_count > 0), and fence-active nodes
 // intact so prefix sharing never fragments and prefix lookup remains exact.
 pub fn (mut rt RadixTree) compact_interior_checkpoints() InteriorCompactionResult {
+	scoped, active_slot := rt.active_tenant_slot_key()
+	if scoped && (active_slot.len == 0 || (rt.tenant_node_counts[active_slot] or { 0 }) <= 0) {
+		return InteriorCompactionResult{}
+	}
 	mut compacted := 0
 	mut retained_milestones := 0
 	mut skipped_fenced := 0
@@ -989,6 +1044,9 @@ pub fn (mut rt RadixTree) compact_interior_checkpoints() InteriorCompactionResul
 	for changed {
 		changed = false
 		for i := 1; i < rt.nodes.len; i++ {
+			if scoped && (rt.node_tenant_slots[i] or { '' }) != active_slot {
+				continue
+			}
 			if !rt.nodes[i].alive {
 				continue
 			}
@@ -1102,6 +1160,7 @@ pub fn (mut rt RadixTree) compact_interior_checkpoints() InteriorCompactionResul
 				rt.lru_heap_remove(i)
 			}
 			rt.remove_portfolio_entry(i)
+			rt.on_tenant_node_freed(i)
 			rt.free_nodes << i
 			rt.compacted_interior_nodes++
 			compacted++

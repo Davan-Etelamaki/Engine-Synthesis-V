@@ -992,35 +992,50 @@ pub fn slerp_noise_f32(main_noise []f32, var_noise []f32, strength f32) ![]f32 {
 	n := main_noise.len
 	mut norm0_sq := 0.0
 	mut norm1_sq := 0.0
-	mut dot := 0.0
 	for i := 0; i < n; i++ {
 		a := f64(main_noise[i])
 		b := f64(var_noise[i])
 		norm0_sq += a * a
 		norm1_sq += b * b
-		dot += a * b
 	}
 	norm0 := math.sqrt(norm0_sq)
 	norm1 := math.sqrt(norm1_sq)
-	if !math.is_finite(norm0) || !math.is_finite(norm1) || !math.is_finite(dot) {
-		return error('slerp_noise_f32: non-finite norm or dot product')
+	if !math.is_finite(norm0) || !math.is_finite(norm1) {
+		return error('slerp_noise_f32: non-finite input or norm')
 	}
 	t := f64(strength)
 	if norm0 == 0.0 || norm1 == 0.0 {
 		mut lin := []f32{len: n}
 		for i := 0; i < n; i++ {
-			lin[i] = f32((1.0 - t) * f64(main_noise[i]) + t * f64(var_noise[i]))
+			v := (1.0 - t) * f64(main_noise[i]) + t * f64(var_noise[i])
+			if !math.is_finite(v) || !is_finite_f32(f32(v)) {
+				return error('slerp_noise_f32: non-finite output at index ${i}')
+			}
+			lin[i] = f32(v)
 		}
 		return lin
 	}
-	mut cos_theta := dot / (norm0 * norm1)
-	if cos_theta > 1.0 {
-		cos_theta = 1.0
-	} else if cos_theta < -1.0 {
-		cos_theta = -1.0
+	mut diff_sq := 0.0
+	mut sum_sq := 0.0
+	for i := 0; i < n; i++ {
+		u0 := f64(main_noise[i]) / norm0
+		u1 := f64(var_noise[i]) / norm1
+		d := u0 - u1
+		s := u0 + u1
+		diff_sq += d * d
+		sum_sq += s * s
+	}
+	diff_norm := math.sqrt(diff_sq)
+	sum_norm := math.sqrt(sum_sq)
+	// Kahan angle formula preserves full 53-bit FP64 accuracy on [0, pi],
+	// avoiding acos cancellation near +/-1.
+	omega := 2.0 * math.atan2(diff_norm, sum_norm)
+	delta := 2.0 * math.atan2(sum_norm, diff_norm)
+	if !math.is_finite(omega) || !math.is_finite(delta) {
+		return error('slerp_noise_f32: non-finite angle omega')
 	}
 	mut out := []f32{len: n}
-	if cos_theta > 1.0 - 1e-12 {
+	if omega < 1e-12 {
 		// Nearly identical direction: normalize linear blend and scale to norm0.
 		mut blended_sq := 0.0
 		mut tmp := []f64{len: n}
@@ -1032,11 +1047,15 @@ pub fn slerp_noise_f32(main_noise []f32, var_noise []f32, strength f32) ![]f32 {
 		blended_norm := math.sqrt(blended_sq)
 		scale := if blended_norm > 0.0 { norm0 / blended_norm } else { 0.0 }
 		for i := 0; i < n; i++ {
-			out[i] = f32(tmp[i] * scale)
+			v := tmp[i] * scale
+			if !math.is_finite(v) || !is_finite_f32(f32(v)) {
+				return error('slerp_noise_f32: non-finite output at index ${i}')
+			}
+			out[i] = f32(v)
 		}
 		return out
 	}
-	if cos_theta < -1.0 + 1e-12 {
+	if delta < 1e-12 {
 		// Antipodal unit vectors: rotate through a deterministic orthogonal unit vector.
 		if n == 1 {
 			return error('slerp_noise_f32: cannot slerp 1D antipodal vectors without orthogonal axis')
@@ -1060,22 +1079,67 @@ pub fn slerp_noise_f32(main_noise []f32, var_noise []f32, strength f32) ![]f32 {
 			perp_sq += v * v
 		}
 		perp_norm := math.sqrt(perp_sq)
+		if perp_norm == 0.0 || !math.is_finite(perp_norm) {
+			return error('slerp_noise_f32: non-finite orthogonal axis norm')
+		}
 		angle := t * math.pi
 		c_a := math.cos(angle) * norm0
 		s_a := (math.sin(angle) / perp_norm) * norm0
 		for i := 0; i < n; i++ {
 			u0 := f64(main_noise[i]) / norm0
-			out[i] = f32(c_a * u0 + s_a * perp[i])
+			v := c_a * u0 + s_a * perp[i]
+			if !math.is_finite(v) || !is_finite_f32(f32(v)) {
+				return error('slerp_noise_f32: non-finite output at index ${i}')
+			}
+			out[i] = f32(v)
 		}
 		return out
 	}
-	omega := math.acos(cos_theta)
-	sin_omega := math.sin(omega)
+	if delta < 1e-4 {
+		// Near-antipodal: Gram-Schmidt on u0 + u1 avoids cancellation from dividing by sin(delta).
+		mut sum_dot := 0.0
+		for i := 0; i < n; i++ {
+			u0 := f64(main_noise[i]) / norm0
+			u1 := f64(var_noise[i]) / norm1
+			sum_dot += u0 * (u0 + u1)
+		}
+		mut perp := []f64{len: n}
+		mut perp_sq := 0.0
+		for i := 0; i < n; i++ {
+			u0 := f64(main_noise[i]) / norm0
+			u1 := f64(var_noise[i]) / norm1
+			v := (u0 + u1) - sum_dot * u0
+			perp[i] = v
+			perp_sq += v * v
+		}
+		perp_norm := math.sqrt(perp_sq)
+		if perp_norm == 0.0 || !math.is_finite(perp_norm) {
+			return error('slerp_noise_f32: degenerate near-antipodal orthogonal axis')
+		}
+		angle := t * omega
+		c_a := math.cos(angle) * norm0
+		s_a := (math.sin(angle) / perp_norm) * norm0
+		for i := 0; i < n; i++ {
+			u0 := f64(main_noise[i]) / norm0
+			v := c_a * u0 + s_a * perp[i]
+			if !math.is_finite(v) || !is_finite_f32(f32(v)) {
+				return error('slerp_noise_f32: non-finite output at index ${i}')
+			}
+			out[i] = f32(v)
+		}
+		return out
+	}
+	sin_omega := if omega <= math.pi * 0.5 { math.sin(omega) } else { math.sin(delta) }
+	if sin_omega == 0.0 || !math.is_finite(sin_omega) {
+		return error('slerp_noise_f32: non-finite sin(omega)')
+	}
 	w0 := math.sin((1.0 - t) * omega) / sin_omega
-	w1 := (math.sin(t * omega) / sin_omega) * (norm0 / norm1)
+	w1 := math.sin(t * omega) / sin_omega
 	for i := 0; i < n; i++ {
-		v := w0 * f64(main_noise[i]) + w1 * f64(var_noise[i])
-		if !math.is_finite(v) {
+		u0 := f64(main_noise[i]) / norm0
+		u1 := f64(var_noise[i]) / norm1
+		v := (w0 * u0 + w1 * u1) * norm0
+		if !math.is_finite(v) || !is_finite_f32(f32(v)) {
 			return error('slerp_noise_f32: non-finite output at index ${i}')
 		}
 		out[i] = f32(v)

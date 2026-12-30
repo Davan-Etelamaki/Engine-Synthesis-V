@@ -471,3 +471,162 @@ fn test_b2_cross_gen_seal_open_crash_consistency_and_v1_compat() {
 	assert u64(77) in dt3.page_index && u64(88) in dt3.page_index, 'crash between index.bin and index.gen must recover cleanly via embedded obj_gen'
 	dt3.aead.close()
 }
+
+fn test_h98_op_ceiling_nonce_overflow_term_wrap_and_failure_counters() {
+	key := []u8{len: 32, init: 0xa5}
+
+	// Reject zero and max-u64 key generations at context creation.
+	for bad_gen in [u64(0), ~u64(0)] {
+		mut gen_err := false
+		_ := new_cold_tier_aead_context(key, 0x99, bad_gen) or {
+			gen_err = true
+			ColdTierAeadContext{}
+		}
+		assert gen_err, 'expected bad generation ${bad_gen} to fail closed'
+	}
+
+	// validate_key_term refuses zero, max-u64, equality, rollback, and u64 wraparound to 0.
+	max_u64 := ~u64(0)
+	wrapped := max_u64 + u64(1)
+	assert wrapped == 0
+	for bad_new in [wrapped, u64(4), u64(5), max_u64] {
+		mut term_err := false
+		validate_key_term(5, bad_new, true) or { term_err = true }
+		assert term_err, 'strict key-term advance must reject ${bad_new} from 5'
+	}
+	validate_key_term(5, 6, true) or { panic('expected valid term advance 5 -> 6') }
+	mut rb_term_err := false
+	validate_key_term(5, 4, false) or { rb_term_err = true }
+	assert rb_term_err
+
+	// Hard encryption-op ceiling (floor(0.9 * 2^32)) and nonce_seq / write_epoch overflow refusals.
+	assert cold_aead_max_encrypt_ops == u64(3_865_470_566)
+	mut ctx := new_cold_tier_aead_context(key, 0x99, 5) or { panic(err) }
+	defer {
+		ctx.close()
+	}
+	aad := 'h98-aad'.bytes()
+	pt := 'h98-payload'.bytes()
+	_, n1, ct1 := ctx.seal_buffer('t1', 1, aad, pt) or { panic(err) }
+	assert ctx.write_epoch == 1 && ctx.nonce_seq == 1
+	assert ctx.metrics.encrypt_ops == 1 && ctx.metrics.encrypt_failures == 0
+	assert ctx.metrics.decrypt_failures == 0
+
+	// Oversized idx_page fails before touching nonce_seq, write_epoch, or encrypt_ops.
+	too_big := []u8{len: idx_page_max_payload - cold_obj_envelope_overhead + 1, init: 0x42}
+	mut big_err := false
+	_ := encode_idx_page(mut ctx, 't1', 1, too_big) or {
+		big_err = true
+		[]u8{}
+	}
+	assert big_err && ctx.write_epoch == 1 && ctx.nonce_seq == 1 && ctx.metrics.encrypt_ops == 1
+
+	// Ceiling via nonce_seq refuses before encrypting and does not advance counters.
+	ctx.nonce_seq = cold_aead_max_encrypt_ops
+	mut ceil_err := false
+	_, _, _ = ctx.seal_buffer('t1', 1, aad, pt) or {
+		ceil_err = true
+		u64(0), []u8{}, []u8{}
+	}
+	assert ceil_err && ctx.write_epoch == 1 && ctx.nonce_seq == cold_aead_max_encrypt_ops
+	assert ctx.metrics.encrypt_ops == 1
+
+	// Overflow via nonce_seq == ~u64(0) refuses before encrypting.
+	ctx.nonce_seq = ~u64(0)
+	mut nov_err := false
+	_, _, _ = ctx.seal_buffer('t1', 1, aad, pt) or {
+		nov_err = true
+		u64(0), []u8{}, []u8{}
+	}
+	assert nov_err && ctx.write_epoch == 1 && ctx.nonce_seq == ~u64(0)
+
+	// Ceiling via metrics.encrypt_ops refuses even if nonce_seq is reset below ceiling.
+	ctx.nonce_seq = 1
+	ctx.metrics.encrypt_ops = cold_aead_max_encrypt_ops
+	mut mceil_err := false
+	_, _, _ = ctx.seal_buffer('t1', 1, aad, pt) or {
+		mceil_err = true
+		u64(0), []u8{}, []u8{}
+	}
+	assert mceil_err && ctx.write_epoch == 1 && ctx.nonce_seq == 1
+
+	// write_epoch == ~u64(0) refuses both seal_buffer and encode_idx_page without wrapping.
+	ctx.metrics.encrypt_ops = 1
+	ctx.write_epoch = ~u64(0)
+	mut eov_err := false
+	_ := encode_idx_page(mut ctx, 't1', 1, pt) or {
+		eov_err = true
+		[]u8{}
+	}
+	assert eov_err && ctx.write_epoch == ~u64(0) && ctx.nonce_seq == 1
+
+	// In-place key-term advance updates last_term; reverting below last_term fails closed
+	// even when equal to read_generation.
+	ctx.write_epoch = 1
+	ctx.generation = 6
+	_, _, _ = ctx.seal_buffer('t1', 1, aad, pt) or { panic(err) }
+	assert ctx.last_term == 6 && ctx.write_epoch == 2 && ctx.nonce_seq == 2
+	assert ctx.metrics.encrypt_ops == 2
+	ctx.generation = 5 // == read_generation, but < last_term (6)
+	mut wrap_err := false
+	_, _, _ = ctx.seal_buffer('t1', 1, aad, pt) or {
+		wrap_err = true
+		u64(0), []u8{}, []u8{}
+	}
+	assert wrap_err && ctx.write_epoch == 2 && ctx.nonce_seq == 2 && ctx.metrics.encrypt_ops == 2
+	ctx.generation = 6
+
+	// Failed decrypts (bad nonce len, tampered tag, wrong key) meter decrypt_failures without mutating seal counters.
+	mut bad_nonce_err := false
+	_ := ctx.open_buffer('t1', 1, aad, [u8(1), 2], ct1) or {
+		bad_nonce_err = true
+		[]u8{}
+	}
+	assert bad_nonce_err && ctx.metrics.decrypt_failures == 1
+	mut bad_ct := ct1.clone()
+	bad_ct[bad_ct.len - 1] ^= 0x55
+	mut tamper_err := false
+	_ := ctx.open_buffer('t1', 1, aad, n1, bad_ct) or {
+		tamper_err = true
+		[]u8{}
+	}
+	assert tamper_err && ctx.metrics.decrypt_failures == 2
+	mut wrong_ctx := new_cold_tier_aead_context([]u8{len: 32, init: 0x0f}, 0x99, 5) or { panic(err) }
+	defer {
+		wrong_ctx.close()
+	}
+	mut wk_err := false
+	_ := wrong_ctx.open_buffer('t1', 1, aad, n1, ct1) or {
+		wk_err = true
+		[]u8{}
+	}
+	assert wk_err && wrong_ctx.metrics.decrypt_failures == 1
+	assert ctx.write_epoch == 2 && ctx.nonce_seq == 2 && ctx.metrics.encrypt_ops == 2
+
+	// DiskTier refuses boot_gen == ~u64(0) - 1 BEFORE persisting ~u64(0) into index.gen.
+	dir := os.join_path(os.temp_dir(), 'es_h98_boot_gen_exhaust_${os.getpid()}')
+	os.rmdir_all(dir) or {}
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	near_max := ~u64(0) - u64(1)
+	write_index_gen_sidecar(dir, near_max, 1) or { panic(err) }
+	mut dt_ex := new_disk_tier_with_config(DiskTierConfig{
+		dir:     dir
+		max_mb:  16
+		key_hex: key.hex()
+	})
+	defer {
+		dt_ex.aead.close()
+	}
+	assert dt_ex.aead_load_blocked && dt_ex.aead.aead_load_blocked
+	gs_after := read_index_gen_sidecar(dir) or { panic(err) }
+	assert gs_after.boot_gen == near_max && gs_after.committed_gen == 1
+	mut ex_seal_err := false
+	_, _, _ = dt_ex.aead.seal_buffer('disk_tier', 0, aad, pt) or {
+		ex_seal_err = true
+		u64(0), []u8{}, []u8{}
+	}
+	assert ex_seal_err
+}

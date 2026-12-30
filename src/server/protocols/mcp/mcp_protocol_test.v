@@ -220,3 +220,113 @@ fn test_mcp_session_pinning_positive_and_hijack_fail_closed() {
 	assert !bounded.verify_at('s4', id_a, 3010) // evicted by max_entries=2
 	assert bounded.verify_at('s5', id_a, 3010) && bounded.verify_at('s6', id_a, 3010)
 }
+
+fn test_h151_json_preflight_limits_and_diagnostic_escaping() {
+	mut ctx := McpCtx{
+		auth_ok:          true
+		active_key:       'tok_preflight_123456'
+		principal_id:     'alice'
+		conn_scope:       'conn-preflight'
+		scrubber_factory: mcp_test_scrubber_factory
+	}
+
+	// Depth 64 passes; depth 65 fails closed pre-parse.
+	d64 := '['.repeat(64) + ']'.repeat(64)
+	mcp_preflight_json(d64) or { panic('depth 64 must pass preflight: ${err}') }
+	d65 := '['.repeat(65) + ']'.repeat(65)
+	r_d65 := handle_mcp(mut ctx, mcp_req_with_headers(d65, ctx.active_key, ''))
+	assert r_d65.status_code == 200
+	assert r_d65.body.contains('-32700') && r_d65.body.contains('nesting depth exceeds limit 64')
+
+	// Per-container limit: 1000 object fields / array items pass; 1001 fail closed.
+	mut obj_parts := []string{cap: 1001}
+	for i := 0; i < 1000; i++ {
+		obj_parts << '"k${i}":${i}'
+	}
+	obj_1000 := '{' + obj_parts.join(',') + '}'
+	mcp_preflight_json(obj_1000) or { panic('1000 object fields must pass: ${err}') }
+	obj_parts << '"k1000":1000'
+	r_o1001 := handle_mcp(mut ctx, mcp_req_with_headers('{' + obj_parts.join(',') + '}',
+		ctx.active_key, ''))
+	assert r_o1001.body.contains('-32700') && r_o1001.body.contains('container entry count exceeds limit 1000')
+
+	arr_1000 := '[' + ['0'].repeat(1000).join(',') + ']'
+	mcp_preflight_json(arr_1000) or { panic('1000 array items must pass: ${err}') }
+	arr_1001 := '[' + ['0'].repeat(1001).join(',') + ']'
+	r_a1001 := handle_mcp(mut ctx, mcp_req_with_headers(arr_1001, ctx.active_key, ''))
+	assert r_a1001.body.contains('-32700') && r_a1001.body.contains('container entry count exceeds limit 1000')
+
+	// Scaled and full total-values limit (>500_000) rejected pre-parse.
+	mcp_preflight_json_limits('[1,2,3]', 4, 10, 4) or { panic('exact value limit 4 must pass: ${err}') }
+	mut scaled_err := false
+	mcp_preflight_json_limits('[1,2,3,4]', 4, 10, 4) or { scaled_err = true }
+	assert scaled_err
+	inner_500 := '[' + ['0'].repeat(500).join(',') + ']'
+	over_500k := '[' + [inner_500].repeat(1000).join(',') + ']' // 1 + 1000 + 500_000 = 501_001 values
+	r_vals := handle_mcp(mut ctx, mcp_req_with_headers(over_500k, ctx.active_key, ''))
+	assert r_vals.body.contains('-32700') && r_vals.body.contains('total value count exceeds limit 500000')
+
+	// Malformed strings, escapes, surrogates, numbers, and containers rejected pre-parse.
+	for bad_json in [
+		'{"a":"unterminated',
+		'{"a":"bad\x01ctrl"}',
+		'{"a":"\\x20"}',
+		'{"a":"\\uD800"}',
+		'{"a":"\\uDC00"}',
+		'{"a":"\\uD800\\u0041"}',
+		'{"a":"\\u123"}',
+		'{"a":1,}',
+		'[1,2,]',
+		'{"a":01}',
+		'{"a":-01}',
+		'{"a":1.}',
+		'{"a":.1}',
+		'{"a":1e}',
+		'{"a":1e+}',
+		'{"a":-}',
+		'{"a":1.e2}',
+		'{"a":"\xc0\xaf"}',
+		'{"a":"\xf4\x90\x80\x80"}',
+		'{"a":"\xed\xa0\x80"}',
+		'{"a":"\xc2"}',
+		'{"a":"\xe0\xa0"}',
+		'{"a":"\xf0\x90\x80"}',
+		'{"a":tru}',
+		'{} trailing',
+		'{"a":1',
+		'',
+	] {
+		mut bad_err := false
+		mcp_preflight_json(bad_json) or { bad_err = true }
+		assert bad_err, 'preflight must reject malformed JSON: ${bad_json}'
+	}
+
+	// Object-root depth-64 payload passes end-to-end through handle_mcp; depth-65 fails with -32700.
+	obj_d64 := '{"a":'.repeat(63) + '{"b":1}' + '}'.repeat(63)
+	r_od64 := handle_mcp(mut ctx, mcp_req_with_headers(obj_d64, ctx.active_key, ''))
+	assert r_od64.status_code == 200 && !r_od64.body.contains('-32700')
+	assert r_od64.body.contains('-32600')
+	obj_d65 := '{"a":'.repeat(64) + '{"b":1}' + '}'.repeat(64)
+	r_od65 := handle_mcp(mut ctx, mcp_req_with_headers(obj_d65, ctx.active_key, ''))
+	assert r_od65.body.contains('-32700') && r_od65.body.contains('nesting depth exceeds limit 64')
+
+	// Valid JSON with valid surrogate pair, Unicode, 0e0, -0, \/, fraction, and exponent passes unaffected.
+	r_ok := handle_mcp(mut ctx, mcp_req_with_headers('{"jsonrpc":"2.0","id":42,"method":"ping","params":{"ok":true,"n":-1.5e+2,"z":0e0,"nz":-0,"slash":"a\\/b","emoji":"\\uD83D\\uDE00","txt":"café"}}',
+		ctx.active_key, ''))
+	assert r_ok.status_code == 200 && r_ok.body == '{"jsonrpc":"2.0","id":42,"result":{}}'
+
+	// Diagnostic escaping neutralizes Cc, Cf, bidi, U+2028/2029, default-ignorable, lone surrogates, and invalid UTF-8.
+	raw_diag := 'bad\x00\x1b\x7f\u0085\u200b\u202e\u2066\u2069\u2028\u2029\ufeff\u00ad\u061c\U000e0041\xed\xa0\x80\xffcafé'
+	esc := mcp_escape_diagnostic(raw_diag)
+	assert esc.contains('\\u0000') && esc.contains('\\u001b') && esc.contains('\\u007f')
+	assert esc.contains('\\u0085') && esc.contains('\\u200b') && esc.contains('\\u202e')
+	assert esc.contains('\\u2066') && esc.contains('\\u2069') && esc.contains('\\u2028')
+	assert esc.contains('\\u2029') && esc.contains('\\ufeff') && esc.contains('\\u00ad')
+	assert esc.contains('\\u061c') && esc.contains('\\u{e0041}') && esc.contains('\\ud800')
+	assert esc.contains('\\xff') && esc.ends_with('café')
+	assert !esc.contains('\u202e') && !esc.contains('\u2028') && !esc.contains('\u2029')
+
+	// Raw bidi/control bytes in handle_mcp input never appear unescaped in diagnostic output.
+	r_bidi := handle_mcp(mut ctx, mcp_req_with_headers('{"\u202e":\x07}', ctx.active_key, ''))
+	assert r_bidi.body.contains('-32700') && !r_bidi.body.contains('\u202e') && !r_bidi.body.contains('\x07')
+}

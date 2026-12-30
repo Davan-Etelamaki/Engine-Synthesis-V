@@ -488,7 +488,7 @@ pub fn new_disk_tier_with_config(cfg DiskTierConfig) DiskTier {
 		}
 		mut next_gen := u64(1)
 		if !dt.aead_load_blocked {
-			if gen_state.boot_gen == ~u64(0) {
+			if gen_state.boot_gen >= ~u64(0) - 1 {
 				eprintln('[disk_tier] ERROR: index.gen exhausted in ${dir}; key rotation required')
 				dt.aead_load_blocked = true
 			} else {
@@ -501,7 +501,7 @@ pub fn new_disk_tier_with_config(cfg DiskTierConfig) DiskTier {
 		}
 		dt.aead = new_cold_tier_aead_context(key_bytes, dt.namespace_hash, next_gen) or {
 			shred_bytes(mut key_bytes)
-			panic('DiskTier: invalid cold-tier key_hex length')
+			panic('DiskTier: ${err.msg()}')
 		}
 		shred_bytes(mut key_bytes)
 		if gen_state.committed_gen > 0 {

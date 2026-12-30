@@ -262,11 +262,12 @@ fn test_dflash_gpu_weights_trim_and_eg2_loader() {
 	defer {
 		os.rmdir_all(tmp_dir) or {}
 	}
-	os.write_file(os.join_path(tmp_dir, 'config.json'), '{"model_type":"dflash","num_hidden_layers":1,"hidden_size":16,"block_size":4}') or {
+	os.write_file(os.join_path(tmp_dir, 'config.json'), '{"model_type":"dflash","num_hidden_layers":1,"hidden_size":16,"block_size":4,"target_layer_ids":[0]}') or {
 		assert false, 'write dflash config failed: ${err}'
 		return
 	}
 	tiny_bf16 := gpucov4_u16_bytes([]u16{len: 16, init: u16(0x3f80)})
+	fc_bf16 := gpucov4_u16_bytes([]u16{len: 256, init: u16(0x3f80)})
 	req_names := [
 		'fc.weight',
 		'hidden_norm.weight',
@@ -292,11 +293,20 @@ fn test_dflash_gpu_weights_trim_and_eg2_loader() {
 	]
 	mut df_tensors := []GpuCov4Tensor{cap: req_names.len}
 	for tname in req_names {
-		df_tensors << GpuCov4Tensor{
-			name:  tname
-			dtype: 'BF16'
-			shape: [i64(4), 4]
-			data:  tiny_bf16
+		if tname == 'fc.weight' {
+			df_tensors << GpuCov4Tensor{
+				name:  tname
+				dtype: 'BF16'
+				shape: [i64(16), 16]
+				data:  fc_bf16
+			}
+		} else {
+			df_tensors << GpuCov4Tensor{
+				name:  tname
+				dtype: 'BF16'
+				shape: [i64(4), 4]
+				data:  tiny_bf16
+			}
 		}
 	}
 	gpucov4_write_st(os.join_path(tmp_dir, 'model.safetensors'), df_tensors) or {
@@ -1246,7 +1256,7 @@ fn test_dflash_mlp_fp8_encoding_resolved_across_env_change() {
 	defer {
 		os.rmdir_all(tmp_base) or {}
 	}
-	cfg_txt := '{"model_type":"dflash","num_hidden_layers":1,"hidden_size":4,"intermediate_size":4,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":4,"block_size":4}'
+	cfg_txt := '{"model_type":"dflash","num_hidden_layers":1,"hidden_size":4,"intermediate_size":4,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":4,"block_size":4,"target_layer_ids":[0]}'
 	tiny_bf16 := gpucov4_u16_bytes([]u16{len: 16, init: u16(0x3f80)})
 	req_names := [
 		'fc.weight',

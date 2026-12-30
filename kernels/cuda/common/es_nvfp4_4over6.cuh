@@ -134,7 +134,7 @@ __device__ __forceinline__ void es_nvfp4_quant4_warp_raw(
     const float amax = amax_raw * global_scale;
 
     if (!use_4over6) {
-        const uint8_t sf6 = es_nvfp4_f32_to_ue4m3(amax * (1.0f / 6.0f));
+        const uint8_t sf6 = es_nvfp4_f32_to_ue4m3(__fdiv_rn(amax, 6.0f));
         const float s6 = es_nvfp4_ue4m3_to_f32(sf6);
         const float inv6_g = (s6 > 0.0f) ? (global_scale * __frcp_rn(s6)) : 0.0f;
         out_sf = sf6;
@@ -145,7 +145,7 @@ __device__ __forceinline__ void es_nvfp4_quant4_warp_raw(
 
     uint8_t sf6 = 0, sf4 = 0;
     float s6 = 0.0f, s4 = 0.0f;
-    es_nvfp4_f32x2_to_ue4m3x2(amax * (1.0f / 6.0f), amax * (1.0f / 4.0f), sf6, sf4, s6, s4);
+    es_nvfp4_f32x2_to_ue4m3x2(__fdiv_rn(amax, 6.0f), amax * (1.0f / 4.0f), sf6, sf4, s6, s4);
 
     const float inv6_g = (s6 > 0.0f) ? (global_scale * __frcp_rn(s6)) : 0.0f;
     const float inv4_g = (s4 > 0.0f) ? (global_scale * __frcp_rn(s4)) : 0.0f;
@@ -235,7 +235,7 @@ __device__ __forceinline__ void es_nvfp4_quant16_thread(
     }
 
     if (!use_4over6) {
-        const uint8_t sf6 = es_nvfp4_f32_to_ue4m3(amax * (1.0f / 6.0f));
+        const uint8_t sf6 = es_nvfp4_f32_to_ue4m3(__fdiv_rn(amax, 6.0f));
         const float s6 = es_nvfp4_ue4m3_to_f32(sf6);
         const float inv6 = (s6 > 0.0f) ? __frcp_rn(s6) : 0.0f;
         out_sf = sf6;
@@ -248,7 +248,7 @@ __device__ __forceinline__ void es_nvfp4_quant16_thread(
 
     uint8_t sf6 = 0, sf4 = 0;
     float s6 = 0.0f, s4 = 0.0f;
-    es_nvfp4_f32x2_to_ue4m3x2(amax * (1.0f / 6.0f), amax * (1.0f / 4.0f), sf6, sf4, s6, s4);
+    es_nvfp4_f32x2_to_ue4m3x2(__fdiv_rn(amax, 6.0f), amax * (1.0f / 4.0f), sf6, sf4, s6, s4);
     const float inv6 = (s6 > 0.0f) ? __frcp_rn(s6) : 0.0f;
     const float inv4 = (s4 > 0.0f) ? __frcp_rn(s4) : 0.0f;
 
@@ -289,7 +289,7 @@ __device__ __forceinline__ void es_nvfp4_quant16_4over6(
     __nv_fp8_e4m3& out_scale,
     uint8_t out_packed[8])
 {
-    const __nv_fp8_e4m3 sf6 = __nv_fp8_e4m3(fminf(amax * (1.0f / 6.0f), 448.0f));
+    const __nv_fp8_e4m3 sf6 = __nv_fp8_e4m3(fminf(__fdiv_rn(amax, 6.0f), 448.0f));
     const float s6 = (float)sf6;
     const float inv6 = (s6 > 0.0f) ? (1.0f / s6) : 0.0f;
 

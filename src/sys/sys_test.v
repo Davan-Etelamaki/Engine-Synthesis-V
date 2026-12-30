@@ -328,9 +328,8 @@ fn test_http_pinned_parsing_redirect_and_chunked_helpers() {
 
 	// Unconditionally denied outbound IPs (metadata, unspecified, multicast, link-local, zoneid).
 	meta_ip := ['100', '100', '100', '200'].join('.')
-	for denied in ['0.0.0.0', '169.254.169.254', meta_ip, '224.0.0.1', '::',
-		'::ffff:169.254.169.254', 'fe80::1', 'fec0::1', 'ff02::1', 'fd00:ec2::254', '',
-		'fe80::1%eth0'] {
+	for denied in ['0.0.0.0', '169.254.169.254', meta_ip, '224.0.0.1', '::', '::ffff:169.254.169.254',
+		'fe80::1', 'fec0::1', 'ff02::1', 'fd00:ec2::254', '', 'fe80::1%eth0'] {
 		assert is_unconditionally_denied_outbound_ip(denied), 'must deny: ${denied}'
 	}
 	assert !is_unconditionally_denied_outbound_ip('93.184.216.34')
@@ -349,8 +348,8 @@ fn test_http_pinned_parsing_redirect_and_chunked_helpers() {
 	// Strict HTTP status line parsing.
 	assert (parse_strict_http_status_line('HTTP/1.1 200 OK') or { panic(err) }) == 200
 	assert (parse_strict_http_status_line('HTTP/2 404') or { panic(err) }) == 404
-	for bad_sl in ['FTP/1.1 200 OK', 'HTTP/1.1', 'HTTP/1.1 20', 'HTTP/1.1 2000 OK',
-		'HTTP/1.1 2a0 OK', 'HTTP/1.1 099 Low', 'HTTP/1.1 600 High'] {
+	for bad_sl in ['FTP/1.1 200 OK', 'HTTP/1.1', 'HTTP/1.1 20', 'HTTP/1.1 2000 OK', 'HTTP/1.1 2a0 OK',
+		'HTTP/1.1 099 Low', 'HTTP/1.1 600 High'] {
 		if _ := parse_strict_http_status_line(bad_sl) {
 			assert false, 'invalid status line must be rejected: ${bad_sl}'
 		}
@@ -420,7 +419,7 @@ fn test_sys_posix_io_ipc_shm_atomic_and_config_helpers() {
 	// CRC32C (RFC 3720 test vector) and acquire/release atomics.
 	check_bytes := '123456789'.bytes()
 	hw_crc := crc32c_hw(check_bytes.data, u64(check_bytes.len))
-	$if sse42_crc32c ? || arm64_crc32c ? {
+	$if sse42_crc32c ?|| arm64_crc32c ? {
 		assert hw_crc == u32(0xe3069283)
 	} $else {
 		assert hw_crc == u32(0) || hw_crc == u32(0xe3069283)
@@ -712,4 +711,103 @@ fn test_sys_remaining_coverage_helpers() {
 	pg_wpid, pg_status := waitpid(pg_pid, 0)
 	assert pg_wpid == pg_pid
 	assert (pg_status & 0x7F) == 0 && ((pg_status >> 8) & 0xFF) == 0
+}
+
+fn test_mmap_hugetlb_alignment_fallback_and_munmap_error() {
+	assert parse_hugepagesize_bytes('MemTotal: 1024 kB\nHugepagesize:       2048 kB\n') == u64(2) * 1024 * 1024
+	assert parse_hugepagesize_bytes('Hugepagesize: 1048576 kB\n') == u64(1) * 1024 * 1024 * 1024
+	assert parse_hugepagesize_bytes('Hugepagesize: 3072 kB\n') == 0
+	assert parse_hugepagesize_bytes('Hugepagesize: 2048 MB\n') == 0
+	assert parse_hugepagesize_bytes('Hugepagesize: bad kB\n') == 0
+	assert parse_hugepagesize_bytes('Hugepagesize: 2048xyz kB\n') == 0
+	assert parse_hugepagesize_bytes('Hugepagesize: 0x800 kB\n') == 0
+	assert parse_hugepagesize_bytes('Hugepagesize: 2_048 kB\n') == 0
+	assert parse_hugepagesize_bytes('Hugepagesize: +2048 kB\n') == 0
+	assert parse_hugepagesize_bytes('Hugepagesize: 2048\n') == 0
+	assert parse_hugepagesize_bytes('Hugepagesize: 2048 kB extra\n') == 0
+	assert parse_hugepagesize_bytes('Hugepagesize: 18014398509481984 kB\n') == 0
+	assert parse_hugepagesize_bytes('Hugepagesize: 9223372036854775808 kB\n') == 0
+	assert parse_hugepagesize_bytes('MemTotal: 1024 kB\n') == 0
+
+	$if linux {
+		assert map_hugetlb != 0
+		base := map_private | map_anonymous
+		two_mib := u64(2) * 1024 * 1024
+		one_gib := u64(1) * 1024 * 1024 * 1024
+
+		assert hugepage_size_for_flags(base | map_hugetlb, two_mib) == two_mib
+		assert hugepage_size_for_flags(base | map_hugetlb | map_huge_2mb, one_gib) == two_mib
+		assert hugepage_size_for_flags(base | map_hugetlb | map_huge_1gb, two_mib) == one_gib
+		assert hugepage_size_for_flags(base, two_mib) == 0
+
+		// Invalid explicit shifts must report hp_size == 0 and must NOT be stripped.
+		shift_1_flags := base | map_hugetlb | int(u32(1) << u32(map_huge_shift))
+		shift_63_flags := base | map_hugetlb | int(u32(63) << u32(map_huge_shift))
+		assert hugepage_size_for_flags(shift_1_flags, two_mib) == 0
+		assert hugepage_size_for_flags(shift_63_flags, two_mib) == 0
+		f_s1, fb_s1, hp_s1 := sanitize_mmap_flags_with_default(4096, shift_1_flags, -1, two_mib)
+		assert !fb_s1 && hp_s1 == 0 && f_s1 == shift_1_flags
+		f_s63, fb_s63, hp_s63 := sanitize_mmap_flags_with_default(4096, shift_63_flags, -1, two_mib)
+		assert !fb_s63 && hp_s63 == 0 && f_s63 == shift_63_flags
+
+		// length == 0, file-backed fd >= 0, and non-anonymous must NOT strip MAP_HUGETLB.
+		hugetlb_2m := base | map_hugetlb | map_huge_2mb
+		f_zero, fb_zero, _ := sanitize_mmap_flags_with_default(0, hugetlb_2m, -1, two_mib)
+		assert !fb_zero && f_zero == hugetlb_2m
+		file_flags := map_private | map_hugetlb | map_huge_2mb
+		f_file, fb_file, _ := sanitize_mmap_flags_with_default(4096, file_flags, 3, two_mib)
+		assert !fb_file && f_file == file_flags
+		f_fd_anon, fb_fd_anon, _ := sanitize_mmap_flags_with_default(4096, hugetlb_2m, 3, two_mib)
+		assert !fb_fd_anon && f_fd_anon == hugetlb_2m
+		f_nonanon, fb_nonanon, _ := sanitize_mmap_flags_with_default(4096, file_flags, -1, two_mib)
+		assert !fb_nonanon && f_nonanon == file_flags
+
+		f_unaligned, fb_unaligned, hp_unaligned := sanitize_mmap_flags_with_default(4096,
+			hugetlb_2m, -1, two_mib)
+		assert fb_unaligned
+		assert hp_unaligned == two_mib
+		assert f_unaligned == base
+
+		f_1g_unaligned, fb_1g, hp_1g := sanitize_mmap_flags_with_default(two_mib,
+			base | map_hugetlb | map_huge_1gb, -1, two_mib)
+		assert fb_1g
+		assert hp_1g == one_gib
+		assert f_1g_unaligned == base
+
+		f_aligned, fb_aligned, hp_aligned := sanitize_mmap_flags_with_default(two_mib, hugetlb_2m,
+			-1, two_mib)
+		assert !fb_aligned
+		assert hp_aligned == two_mib
+		assert f_aligned == hugetlb_2m
+
+		// Unaligned anonymous hugepage mmap (explicit 2 MiB) falls back cleanly to regular pages.
+		pg_fallback := mmap(unsafe { nil }, 4096, prot_read | prot_write, hugetlb_2m, -1, 0)
+		assert pg_fallback != map_failed
+		unsafe {
+			(&u8(pg_fallback))[0] = u8(0x42)
+			assert (&u8(pg_fallback))[0] == u8(0x42)
+		}
+		assert munmap(pg_fallback, 4096) == 0
+
+		// Unaligned anonymous hugepage mmap (shift == 0 /proc/meminfo default) falls back cleanly.
+		pg_def_fb := mmap(unsafe { nil }, 4096, prot_read | prot_write, base | map_hugetlb, -1, 0)
+		assert pg_def_fb != map_failed
+		unsafe {
+			(&u8(pg_def_fb))[0] = u8(0x5a)
+			assert (&u8(pg_def_fb))[0] == u8(0x5a)
+		}
+		assert munmap(pg_def_fb, 4096) == 0
+
+		// Unaligned 1 GiB flag with 2 MiB size also falls back cleanly to regular pages.
+		pg_1g_fb := mmap(unsafe { nil }, two_mib, prot_read | prot_write,
+			base | map_hugetlb | map_huge_1gb, -1, 0)
+		assert pg_1g_fb != map_failed
+		assert munmap(pg_1g_fb, two_mib) == 0
+	}
+
+	// Invalid / unaligned munmap must return -1 and preserve EINVAL.
+	assert munmap(unsafe { nil }, 0) < 0
+	assert last_errno() == einval
+	assert munmap(unsafe { voidptr(u64(1)) }, 4096) < 0
+	assert last_errno() == einval
 }

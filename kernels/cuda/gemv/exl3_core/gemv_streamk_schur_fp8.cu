@@ -194,7 +194,7 @@ __device__ __forceinline__ void es_quant_nvfp4_tile64(
     uint8_t sc_u8 = 0u;
     float inv_sc = 0.0f;
     if (amax > 0.0f) {
-        const float raw_sc = fminf(fmaxf(amax * (global_scale * (1.0f / 6.0f)), 1e-12f), 448.0f);
+        const float raw_sc = fminf(fmaxf(__fdiv_rn(amax * global_scale, 6.0f), 1e-12f), 448.0f);
         sc_u8 = es_f32_to_ue4m3_clamped(raw_sc, true);
         const float sc_f = es_ue4m3_to_f32_safe(sc_u8);
         inv_sc = (sc_f > 0.0f) ? (global_scale / sc_f) : 0.0f;
@@ -1090,7 +1090,7 @@ __global__ void nvfp4_schur_replay_scale_kernel(
             continue;
         }
 
-        uint8_t best_code = es_f32_to_ue4m3_clamped(amax * gs * (1.0f / 6.0f), true);
+        uint8_t best_code = es_f32_to_ue4m3_clamped(__fdiv_rn(amax * gs, 6.0f), true);
         uint64_t best_nibs_packed = 0ULL;
         float best_score_log2 = 1e30f;
         bool has_exact_zero = false;
@@ -1157,7 +1157,7 @@ __global__ void nvfp4_schur_replay_scale_kernel(
             float inv_w = 1.0f;
             es_pow2_ceil_inv(amax, w_exp, inv_w);
 
-            float s_prop = amax * (1.0f / 6.0f);
+            float s_prop = __fdiv_rn(amax, 6.0f);
             for (int it = 0; it < 3; ++it) {
                 const float inv_sp = (s_prop > 0.0f) ? (1.0f / s_prop) : 0.0f;
                 for (int i = 0; i < 16; ++i) {

@@ -76,27 +76,36 @@ pub mut:
 	lora_id                  string
 	kv_codec                 string
 	tenant_id                string
-	tier_pt                  &PageTable = unsafe { nil }
-	lru_heap                 []EvictHeapEntry
-	lru_heap_pos             map[int]int
-	lru_heap_ready           bool
-	img_span_hash_cache      map[u64]u64
-	last_replaced_ckpt       int              = -1
-	on_evict_gdn_ckpt        fn (ckpt_id int) = unsafe { nil }
-	discarded_gdn_ckpts      []int
-	portfolio                codecs.KvPortfolioEvaluator = codecs.new_kv_portfolio_evaluator(codecs.PrefillCostModel{})
-	portfolio_evict_enabled  bool                        = true
-	active_shape_hash        u64
-	active_prompt_tokens     int
-	planned_taps             []int
-	page_tokens              int
-	tomography_slots         []codecs.KvGroupSlotAllocation
-	refresh_interval         int                       = 16
-	seal_slot                &contracts.SealWindowSlot = unsafe { nil }
+	// Hard cap on live non-root nodes per named tenant_id (0 = unlimited, <0 = fail-closed deny).
+	// Stops cross-tenant eviction pressure and per-tenant quota overruns for named tenants;
+	// tenant_id == '' remains unscoped across named tenants, tenant roots share max_nodes,
+	// shared lru_heap scans are O(N_total log N_total) when skipping sibling tenants, and
+	// shared rt.nodes, free_nodes, lru_heap, and map layouts still retain residual lookup
+	// timing side channels (Iter 5 H19 proof: Mode 1 KS p~2e-7 vs Mode 2 isolated).
+	tenant_node_quota       int
+	tier_pt                 &PageTable = unsafe { nil }
+	lru_heap                []EvictHeapEntry
+	lru_heap_pos            map[int]int
+	lru_heap_ready          bool
+	img_span_hash_cache     map[u64]u64
+	last_replaced_ckpt      int              = -1
+	on_evict_gdn_ckpt       fn (ckpt_id int) = unsafe { nil }
+	discarded_gdn_ckpts     []int
+	portfolio               codecs.KvPortfolioEvaluator = codecs.new_kv_portfolio_evaluator(codecs.PrefillCostModel{})
+	portfolio_evict_enabled bool                        = true
+	active_shape_hash       u64
+	active_prompt_tokens    int
+	planned_taps            []int
+	page_tokens             int
+	tomography_slots        []codecs.KvGroupSlotAllocation
+	refresh_interval        int                       = 16
+	seal_slot               &contracts.SealWindowSlot = unsafe { nil }
 mut:
 	hmac_secret        [32]u8
 	tenant_roots       map[string]int
 	tenant_root_owners map[int]string
+	tenant_node_counts map[string]int
+	node_tenant_slots  map[int]string
 }
 
 const radix_tenant_root_domain = 'esv-radix-tenant-root-v1\x00'
@@ -168,6 +177,28 @@ fn (rt &RadixTree) tenant_slot_key(tenant_id string) string {
 	return hex.encode(slot_digest[..])
 }
 
+fn (rt &RadixTree) active_tenant_slot_key() (bool, string) {
+	if rt.tenant_id.len == 0 {
+		return false, ''
+	}
+	if !radix_secret_is_nonzero(rt.hmac_secret) {
+		return true, ''
+	}
+	return true, rt.tenant_slot_key(rt.tenant_id)
+}
+
+fn (mut rt RadixTree) on_tenant_node_freed(node_idx int) {
+	if slot_key := rt.node_tenant_slots[node_idx] {
+		rt.node_tenant_slots.delete(node_idx)
+		cur := rt.tenant_node_counts[slot_key] or { 0 }
+		if cur <= 1 {
+			rt.tenant_node_counts.delete(slot_key)
+		} else {
+			rt.tenant_node_counts[slot_key] = cur - 1
+		}
+	}
+}
+
 fn (rt &RadixTree) current_root_page_tokens() int {
 	if rt.page_tokens > 0 {
 		return rt.page_tokens
@@ -220,9 +251,15 @@ fn (rt &RadixTree) active_root_idx() int {
 }
 
 fn (mut rt RadixTree) release_tenant_root_idx(ridx int) bool {
+	if ridx <= 0 || ridx >= rt.nodes.len || rt.nodes[ridx].children.len > 0 {
+		return false
+	}
 	if slot_key := rt.tenant_root_owners[ridx] {
 		rt.tenant_roots.delete(slot_key)
 		rt.tenant_root_owners.delete(ridx)
+		if (rt.tenant_node_counts[slot_key] or { 0 }) <= 0 {
+			rt.tenant_node_counts.delete(slot_key)
+		}
 		return true
 	}
 	return false
@@ -378,6 +415,8 @@ pub fn (mut rt RadixTree) set_cache_salt(model_fp u64, lora_id string, kv_codec 
 	rt.nodes = [root]
 	rt.tenant_roots = map[string]int{}
 	rt.tenant_root_owners = map[int]string{}
+	rt.tenant_node_counts = map[string]int{}
+	rt.node_tenant_slots = map[int]string{}
 	rt.free_nodes = []int{}
 	rt.total_pages = 0
 	rt.gdsf_clock = 0
@@ -446,6 +485,8 @@ pub fn new_radix_tree() RadixTree {
 		hmac_secret:             generate_radix_hmac_secret()
 		tenant_roots:            map[string]int{}
 		tenant_root_owners:      map[int]string{}
+		tenant_node_counts:      map[string]int{}
+		node_tenant_slots:       map[int]string{}
 	}
 }
 
@@ -645,6 +686,9 @@ pub fn (mut rt RadixTree) insert_prefix_with_keys_u64_tracked(tokens []u32, keys
 	if page_size <= 0 || keys_u64.len < page_size || tokens.len != keys_u64.len || page_ids.len == 0 {
 		return -1, []int{}
 	}
+	if rt.tenant_id.len > 0 && rt.tenant_node_quota < 0 {
+		return -1, []int{}
+	}
 	if rt.max_nodes <= 0 {
 		rt.max_nodes = radix_tree_default_max_nodes
 	}
@@ -653,6 +697,7 @@ pub fn (mut rt RadixTree) insert_prefix_with_keys_u64_tracked(tokens []u32, keys
 	if root_idx < 0 {
 		return -1, []int{}
 	}
+	active_slot := if rt.tenant_id.len > 0 { rt.tenant_slot_key(rt.tenant_id) } else { '' }
 	mut num_blocks := keys_u64.len / page_size
 	if page_ids.len < num_blocks {
 		num_blocks = page_ids.len
@@ -734,6 +779,13 @@ pub fn (mut rt RadixTree) insert_prefix_with_keys_u64_tracked(tokens []u32, keys
 			size_pages:   1
 			key_sha256:   node_key_sha
 		}
+		if active_slot.len > 0 {
+			tenant_limit := if rt.tenant_node_quota > 0 { rt.tenant_node_quota } else { cap_nodes }
+			if (rt.tenant_node_counts[active_slot] or { 0 }) >= tenant_limit {
+				completed = false
+				break
+			}
+		}
 		mut new_idx := -1
 		if rt.free_nodes.len > 0 {
 			new_idx = rt.free_nodes.pop()
@@ -744,6 +796,10 @@ pub fn (mut rt RadixTree) insert_prefix_with_keys_u64_tracked(tokens []u32, keys
 		} else {
 			completed = false
 			break
+		}
+		if active_slot.len > 0 {
+			rt.node_tenant_slots[new_idx] = active_slot
+			rt.tenant_node_counts[active_slot] = (rt.tenant_node_counts[active_slot] or { 0 }) + 1
 		}
 		rt.nodes[cur].children[h] = new_idx
 		rt.total_pages++

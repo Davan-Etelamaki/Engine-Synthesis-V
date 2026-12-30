@@ -45,6 +45,8 @@ pub mut:
 	json_tc_key         string
 	json_tc_in_str      bool
 	json_tc_str_emitted bool
+	text_rep            ProseRepetitionDetector
+	think_rep           ProseRepetitionDetector
 }
 
 pub fn new_streaming_tool_parser() StreamParser {
@@ -113,10 +115,12 @@ pub fn (mut p StreamParser) feed(chunk string) []StreamDelta {
 			deltas << StreamDelta{
 				reasoning: p.buf
 			}
+			p.observe_rep_reasoning(p.buf, mut deltas)
 		} else {
 			deltas << StreamDelta{
 				content: p.buf
 			}
+			p.observe_rep_content(p.buf, p.in_code_fence || p.in_inline_code, mut deltas)
 		}
 		p.buf = ''
 		p.close_scan_pos = 0
@@ -152,6 +156,7 @@ pub fn (mut p StreamParser) flush() []StreamDelta {
 		eprintln('[stream_parser] WARNING: dropping unclosed tool_call (name_len=${p.tool_name.len}) at EOF')
 		p.reset_tool_state()
 		p.buf = ''
+		p.observe_rep_eof(mut out)
 		return out
 	}
 	if p.in_tool {
@@ -178,15 +183,18 @@ pub fn (mut p StreamParser) flush() []StreamDelta {
 			out << StreamDelta{
 				reasoning: p.buf
 			}
+			p.observe_rep_reasoning(p.buf, mut out)
 		} else {
 			out << StreamDelta{
 				content: p.buf
 			}
+			p.observe_rep_content(p.buf, p.in_code_fence || p.in_inline_code, mut out)
 		}
 		p.buf = ''
 		p.close_scan_pos = 0
 		p.reset_json_tc_scan()
 	}
+	p.observe_rep_eof(mut out)
 	return out
 }
 
@@ -211,6 +219,7 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 				out << StreamDelta{
 					content: p.buf
 				}
+				p.observe_rep_content(p.buf, p.in_code_fence || p.in_inline_code, mut out)
 				p.buf = ''
 				break
 			}
@@ -287,6 +296,8 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 			mut emit_end := p.buf.len
 			mut hit_special := false
 			mut hold_break := false
+			was_in_code := p.in_code_fence || p.in_inline_code
+			mut opened_code_at := -1
 			mut i := 0
 			for i < p.buf.len {
 				ch := p.buf[i]
@@ -332,6 +343,7 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 				if p.at_line_start && ch == `\`` {
 					rem := p.buf[i..]
 					if rem.starts_with('```') {
+						opened_code_at = i
 						emit_end = i + 3
 						p.in_code_fence = true
 						p.at_line_start = false
@@ -345,6 +357,7 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 					}
 				}
 				if ch == `\`` {
+					opened_code_at = i
 					p.in_inline_code = true
 					p.at_line_start = false
 					emit_end = i + 1
@@ -385,6 +398,10 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 				out << StreamDelta{
 					content: p.buf[..emit_end]
 				}
+				if !was_in_code {
+					prose_end := if opened_code_at >= 0 { opened_code_at } else { emit_end }
+					p.observe_rep_content(p.buf[..prose_end], false, mut out)
+				}
 				p.buf = p.buf[emit_end..]
 			}
 			if hold_break || !hit_special {
@@ -421,6 +438,7 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 				out << StreamDelta{
 					reasoning: p.buf
 				}
+				p.observe_rep_reasoning(p.buf, mut out)
 				p.buf = ''
 				break
 			}
@@ -443,6 +461,7 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 					out << StreamDelta{
 						reasoning: p.buf[..dup_i]
 					}
+					p.observe_rep_reasoning(p.buf[..dup_i], mut out)
 				}
 				p.buf = p.buf[dup_i + 7..]
 				continue
@@ -452,6 +471,7 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 					out << StreamDelta{
 						reasoning: p.buf[..end_i]
 					}
+					p.observe_rep_reasoning(p.buf[..end_i], mut out)
 				}
 				p.in_think = false
 				p.post_think_nl = true
@@ -462,6 +482,7 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 				out << StreamDelta{
 					reasoning: p.buf
 				}
+				p.observe_rep_reasoning(p.buf, mut out)
 				p.buf = ''
 				break
 			}
@@ -471,6 +492,7 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 					out << StreamDelta{
 						reasoning: p.buf[..split]
 					}
+					p.observe_rep_reasoning(p.buf[..split], mut out)
 					p.buf = p.buf[split..]
 				}
 				break
@@ -478,6 +500,7 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 			out << StreamDelta{
 				reasoning: p.buf
 			}
+			p.observe_rep_reasoning(p.buf, mut out)
 			p.buf = ''
 			break
 		} else if p.mistral_v15_tool {
@@ -529,6 +552,8 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 						out << StreamDelta{
 							content: '<tool_call>' + p.buf
 						}
+						p.observe_rep_content('<tool_call>' + p.buf, p.in_code_fence
+							|| p.in_inline_code, mut out)
 						p.buf = ''
 						continue
 					}
@@ -586,6 +611,8 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 							out << StreamDelta{
 								content: inner
 							}
+							p.observe_rep_content(inner, p.in_code_fence || p.in_inline_code, mut
+								out)
 						}
 					}
 					continue
@@ -640,6 +667,8 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 							out << StreamDelta{
 								content: p.buf
 							}
+							p.observe_rep_content(p.buf, p.in_code_fence || p.in_inline_code, mut
+								out)
 						}
 					}
 					p.buf = ''

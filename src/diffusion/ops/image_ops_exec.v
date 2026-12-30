@@ -391,6 +391,41 @@ fn run_retouch_kernel(src []u8, mask []u8, w int, h int, mode int, params [12]f3
 	return dst
 }
 
+// fritsch_carlson_limit_pair clamps tangent ratios (a, b) = (mi/di, mi1/di) onto the
+// monotonicity disk of radius 3 without overflow for |a|, |b| > 1e154 or underflow.
+fn fritsch_carlson_limit_pair(mi f64, mi1 f64, di f64) (f64, f64) {
+	if !math.is_finite(mi) || !math.is_finite(mi1) || !math.is_finite(di)
+		|| math.abs(di) < 1e-12 {
+		return 0.0, 0.0
+	}
+	a := mi / di
+	b := mi1 / di
+	s := math.max(math.abs(a), math.abs(b))
+	if s == 0.0 {
+		return mi, mi1
+	}
+	if !math.is_finite(s) {
+		mag := math.max(math.abs(mi), math.abs(mi1))
+		if mag == 0.0 || !math.is_finite(mag) {
+			return 0.0, 0.0
+		}
+		um := mi / mag
+		um1 := mi1 / mag
+		inv_r := 3.0 / math.sqrt(um * um + um1 * um1)
+		abs_di := math.abs(di)
+		return (inv_r * um) * abs_di, (inv_r * um1) * abs_di
+	}
+	ua := a / s
+	ub := b / s
+	norm_sq := ua * ua + ub * ub
+	// When s <= 1.0, a^2 + b^2 <= 2.0 < 9.0, so 3.0/s is only evaluated for s in (1.0, 3.0].
+	if s > 3.0 || (s > 1.0 && norm_sq > (3.0 / s) * (3.0 / s)) {
+		inv_r := 3.0 / math.sqrt(norm_sq)
+		return (inv_r * ua) * di, (inv_r * ub) * di
+	}
+	return mi, mi1
+}
+
 // Monotone cubic Hermite spline (Fritsch-Carlson) -> 256-entry u8 LUT.
 fn build_curve_lut_256(raw_pts []f32) [256]u8 {
 	mut lut := [256]u8{}
@@ -457,18 +492,7 @@ fn build_curve_lut_256(raw_pts []f32) [256]u8 {
 		m[i] = if d[i - 1] * d[i] <= 0.0 { 0.0 } else { 0.5 * (d[i - 1] + d[i]) }
 	}
 	for i := 0; i < n - 1; i++ {
-		if math.abs(d[i]) < 1e-12 {
-			m[i] = 0.0
-			m[i + 1] = 0.0
-		} else {
-			a := m[i] / d[i]
-			b := m[i + 1] / d[i]
-			if a * a + b * b > 9.0 {
-				tau := 3.0 / math.sqrt(a * a + b * b)
-				m[i] = tau * a * d[i]
-				m[i + 1] = tau * b * d[i]
-			}
-		}
+		m[i], m[i + 1] = fritsch_carlson_limit_pair(m[i], m[i + 1], d[i])
 	}
 	for i := 0; i < 256; i++ {
 		tx := f64(i) / 255.0

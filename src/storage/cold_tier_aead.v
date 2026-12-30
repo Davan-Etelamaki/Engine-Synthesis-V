@@ -9,6 +9,7 @@ import sys
 
 pub const cold_aead_key_len = 32
 pub const cold_aead_nonce_len = 12
+pub const cold_aead_max_encrypt_ops = u64(3_865_470_566) // floor(0.9 * 2^32)
 pub const idx_page_bytes = 16384
 pub const idx_page_magic = 'ESIDXP01'
 const idx_page_version_v1 = u32(1)
@@ -66,6 +67,9 @@ pub struct ColdTierAeadMetrics {
 pub mut:
 	legacy_v1_fallbacks u64
 	legacy_v1_rejects   u64
+	encrypt_ops         u64
+	encrypt_failures    u64
+	decrypt_failures    u64
 }
 
 pub struct ColdTierAeadContext {
@@ -79,6 +83,7 @@ pub mut:
 	write_epoch       u64
 	min_valid_epoch   u64
 	nonce_seq         u64
+	last_term         u64
 	metrics           &ColdTierAeadMetrics = &ColdTierAeadMetrics{}
 mut:
 	master_key []u8
@@ -87,6 +92,9 @@ mut:
 pub fn new_cold_tier_aead_context(master_key []u8, namespace_hash u64, generation u64) !ColdTierAeadContext {
 	if master_key.len != cold_aead_key_len {
 		return error('ColdTierAeadContext requires ${cold_aead_key_len}-byte master key, got ${master_key.len}')
+	}
+	if generation == 0 || generation == ~u64(0) {
+		return error('ColdTierAeadContext invalid key generation ${generation}')
 	}
 	return ColdTierAeadContext{
 		enabled:         true
@@ -97,6 +105,7 @@ pub fn new_cold_tier_aead_context(master_key []u8, namespace_hash u64, generatio
 		write_epoch:     0
 		min_valid_epoch: 0
 		nonce_seq:       0
+		last_term:       generation
 		metrics:         &ColdTierAeadMetrics{}
 		master_key:      master_key.clone()
 	}
@@ -125,10 +134,50 @@ pub fn (ctx &ColdTierAeadContext) derive_subkey(tenant string, page_id u64) ![]u
 	return ctx.derive_subkey_for_gen(tenant, page_id, ctx.generation)
 }
 
-fn (mut ctx ColdTierAeadContext) next_nonce_and_epoch() !(u64, []u8) {
-	if ctx.write_epoch == ~u64(0) || ctx.nonce_seq == ~u64(0) {
-		return error('ColdTierAeadContext epoch/nonce counter exhausted; key rotation required')
+fn validate_key_term(cur_term u64, new_term u64, strict bool) ! {
+	if new_term == 0 || new_term == ~u64(0) {
+		return error('ColdTierAeadContext key-term out of range: ${new_term}')
 	}
+	if strict && new_term <= cur_term {
+		return error('ColdTierAeadContext key-term wraparound rejected: ${new_term} <= ${cur_term}')
+	}
+	if !strict && new_term < cur_term {
+		return error('ColdTierAeadContext key-term rollback rejected: ${new_term} < ${cur_term}')
+	}
+}
+
+enum ColdAeadMetricKind {
+	legacy_v1_reject
+	legacy_v1_fallback
+	encrypt_op
+	encrypt_failure
+	decrypt_failure
+}
+
+fn (ctx &ColdTierAeadContext) check_seal_ready() ! {
+	if ctx.aead_load_blocked {
+		return error('ColdTierAeadContext is blocked; refusing unverified epoch/generation state')
+	}
+	// Key rotation requires constructing a fresh ColdTierAeadContext; bumping generation
+	// in-place does not reset or bypass the per-context nonce_seq/encrypt_ops ceiling.
+	if ctx.enabled {
+		validate_key_term(ctx.read_generation, ctx.generation, false)!
+		validate_key_term(ctx.last_term, ctx.generation, ctx.nonce_seq >= cold_aead_max_encrypt_ops)!
+	}
+	if ctx.write_epoch == ~u64(0) || ctx.write_epoch < ctx.min_valid_epoch {
+		return error('ColdTierAeadContext write_epoch overflow or rollback rejected')
+	}
+	if ctx.nonce_seq >= cold_aead_max_encrypt_ops || ctx.nonce_seq == ~u64(0) {
+		return error('ColdTierAeadContext encrypt ceiling reached (${ctx.nonce_seq}); construct a fresh context to rotate')
+	}
+	if ctx.metrics != unsafe { nil }
+		&& stdatomic.load_u64(&ctx.metrics.encrypt_ops) >= cold_aead_max_encrypt_ops {
+		return error('ColdTierAeadContext encrypt_ops ceiling reached; construct a fresh context to rotate')
+	}
+}
+
+fn (mut ctx ColdTierAeadContext) next_nonce_and_epoch() !(u64, []u8) {
+	ctx.check_seal_ready()!
 	ctx.write_epoch++
 	ctx.nonce_seq++
 	epoch := ctx.write_epoch
@@ -147,18 +196,24 @@ fn cold_obj_aad_with_gen(obj_gen u64, aad []u8) []u8 {
 }
 
 pub fn (mut ctx ColdTierAeadContext) seal_buffer(tenant string, page_id u64, aad []u8, plaintext []u8) !(u64, []u8, []u8) {
-	if ctx.aead_load_blocked {
-		return error('ColdTierAeadContext is blocked; refusing to seal with unverified epoch/generation state')
-	}
+	ctx.check_seal_ready()!
 	obj_gen := ctx.generation
 	mut subkey := ctx.derive_subkey(tenant, page_id)!
 	defer {
 		shred_bytes(mut subkey)
 	}
-	epoch, nonce := ctx.next_nonce_and_epoch()!
 	gcm := aes.new_aes_gcm(subkey)!
+	prev_epoch := ctx.write_epoch
+	epoch, nonce := ctx.next_nonce_and_epoch()!
+	ctx.last_term = obj_gen
+	ctx.bump_metric(.encrypt_op)
 	bound_aad := cold_obj_aad_with_gen(obj_gen, aad)
-	ct := gcm.encrypt(plaintext, nonce, bound_aad)!
+	ct := gcm.encrypt(plaintext, nonce, bound_aad) or {
+		// Roll back write_epoch to avoid gaps while keeping nonce_seq burned (+1).
+		ctx.write_epoch = prev_epoch
+		ctx.bump_metric(.encrypt_failure)
+		return err
+	}
 	mut env := []u8{cap: cold_obj_header_bytes + ct.len}
 	env << cold_obj_magic.bytes()
 	append_u64_le(mut env, obj_gen)
@@ -166,17 +221,17 @@ pub fn (mut ctx ColdTierAeadContext) seal_buffer(tenant string, page_id u64, aad
 	return epoch, nonce, env
 }
 
-fn (ctx &ColdTierAeadContext) record_legacy_v1_reject() {
-	if ctx.metrics != unsafe { nil } {
-		mut m := ctx.metrics
-		stdatomic.add_u64(&m.legacy_v1_rejects, 1)
+fn (ctx &ColdTierAeadContext) bump_metric(kind ColdAeadMetricKind) {
+	if ctx.metrics == unsafe { nil } {
+		return
 	}
-}
-
-fn (ctx &ColdTierAeadContext) record_legacy_v1_fallback() {
-	if ctx.metrics != unsafe { nil } {
-		mut m := ctx.metrics
-		stdatomic.add_u64(&m.legacy_v1_fallbacks, 1)
+	mut m := ctx.metrics
+	match kind {
+		.legacy_v1_reject { stdatomic.add_u64(&m.legacy_v1_rejects, 1) }
+		.legacy_v1_fallback { stdatomic.add_u64(&m.legacy_v1_fallbacks, 1) }
+		.encrypt_op { stdatomic.add_u64(&m.encrypt_ops, 1) }
+		.encrypt_failure { stdatomic.add_u64(&m.encrypt_failures, 1) }
+		.decrypt_failure { stdatomic.add_u64(&m.decrypt_failures, 1) }
 	}
 }
 
@@ -196,66 +251,73 @@ pub fn (ctx &ColdTierAeadContext) legacy_v1_fallbacks() u64 {
 
 pub fn (ctx &ColdTierAeadContext) open_buffer(tenant string, page_id u64, aad []u8, nonce []u8, ct_with_tag []u8) ![]u8 {
 	if nonce.len != cold_aead_nonce_len {
+		ctx.bump_metric(.decrypt_failure)
 		return error('ColdTierAeadContext invalid nonce length ${nonce.len} (want ${cold_aead_nonce_len})')
 	}
-	if ct_with_tag.len >= cold_obj_envelope_overhead
-		&& ct_with_tag[0..8].bytestr() == cold_obj_magic {
-		obj_gen := read_u64_le(ct_with_tag, 8)
-		mut subkey := ctx.derive_subkey_for_gen(tenant, page_id, obj_gen)!
-		defer {
-			shred_bytes(mut subkey)
+	is_v2 := ct_with_tag.len >= cold_obj_envelope_overhead
+		&& ct_with_tag[0..8].bytestr() == cold_obj_magic
+	if !is_v2 {
+		// Legacy v1 unframed ciphertext is disabled by default; requires explicit opt-in.
+		if !ctx.allow_legacy_v1 {
+			ctx.bump_metric(.legacy_v1_reject)
+			eprintln('[cold_tier_aead] wiring_alarm=legacy_v1_rejected version=1 rejects=${ctx.legacy_v1_rejects()}')
+			return error('ColdTierAeadContext legacy v1 unframed ciphertext rejected (allow_legacy_v1=false)')
 		}
-		gcm := aes.new_aes_gcm(subkey)!
-		bound_aad := cold_obj_aad_with_gen(obj_gen, aad)
-		return gcm.decrypt(ct_with_tag[cold_obj_header_bytes..], nonce, bound_aad)
+		ctx.bump_metric(.legacy_v1_fallback)
+		eprintln('[cold_tier_aead] wiring_alarm=legacy_v1_fallback version=1 fallbacks=${ctx.legacy_v1_fallbacks()}')
 	}
-	// Legacy v1 unframed ciphertext is disabled by default; requires explicit opt-in.
-	if !ctx.allow_legacy_v1 {
-		ctx.record_legacy_v1_reject()
-		eprintln('[cold_tier_aead] wiring_alarm=legacy_v1_rejected version=1 rejects=${ctx.legacy_v1_rejects()}')
-		return error('ColdTierAeadContext legacy v1 unframed ciphertext rejected (allow_legacy_v1=false)')
+	gen := if is_v2 {
+		read_u64_le(ct_with_tag, 8)
+	} else if ctx.read_generation > 0 {
+		ctx.read_generation
+	} else {
+		ctx.generation
 	}
-	ctx.record_legacy_v1_fallback()
-	eprintln('[cold_tier_aead] wiring_alarm=legacy_v1_fallback version=1 fallbacks=${ctx.legacy_v1_fallbacks()}')
-	gen := if ctx.read_generation > 0 { ctx.read_generation } else { ctx.generation }
+	ct := if is_v2 { ct_with_tag[cold_obj_header_bytes..] } else { ct_with_tag }
+	eff_aad := if is_v2 { cold_obj_aad_with_gen(gen, aad) } else { aad }
 	mut subkey := ctx.derive_subkey_for_gen(tenant, page_id, gen)!
 	defer {
 		shred_bytes(mut subkey)
 	}
 	gcm := aes.new_aes_gcm(subkey)!
-	return gcm.decrypt(ct_with_tag, nonce, aad)
+	return gcm.decrypt(ct, nonce, eff_aad) or {
+		ctx.bump_metric(.decrypt_failure)
+		return err
+	}
+}
+
+fn idx_page_aad_ver(ver u32, epoch u64, flags u32, tenant string, page_id u64, obj_gen u64) []u8 {
+	mut aad := []u8{cap: 40 + tenant.len}
+	aad << idx_page_magic.bytes()
+	append_u32_le(mut aad, ver)
+	append_u32_le(mut aad, flags)
+	append_u64_le(mut aad, epoch)
+	append_u64_le(mut aad, page_id)
+	if ver == idx_page_version {
+		append_u64_le(mut aad, obj_gen)
+	}
+	aad << tenant.bytes()
+	return aad
 }
 
 fn idx_page_aad_v1(epoch u64, flags u32, tenant string, page_id u64) []u8 {
-	mut aad := []u8{cap: 32 + tenant.len}
-	aad << idx_page_magic.bytes()
-	append_u32_le(mut aad, idx_page_version_v1)
-	append_u32_le(mut aad, flags)
-	append_u64_le(mut aad, epoch)
-	append_u64_le(mut aad, page_id)
-	aad << tenant.bytes()
-	return aad
+	return idx_page_aad_ver(idx_page_version_v1, epoch, flags, tenant, page_id, 0)
 }
 
 fn idx_page_aad(epoch u64, flags u32, tenant string, page_id u64, obj_gen u64) []u8 {
-	mut aad := []u8{cap: 40 + tenant.len}
-	aad << idx_page_magic.bytes()
-	append_u32_le(mut aad, idx_page_version)
-	append_u32_le(mut aad, flags)
-	append_u64_le(mut aad, epoch)
-	append_u64_le(mut aad, page_id)
-	append_u64_le(mut aad, obj_gen)
-	aad << tenant.bytes()
-	return aad
+	return idx_page_aad_ver(idx_page_version, epoch, flags, tenant, page_id, obj_gen)
 }
 
 // encode_idx_page frames payload into a fixed 16 KiB idx_page v2 with magic,
 // version, object generation, monotonic write_epoch, unique nonce, Castagnoli
 // CRC32C, and optional AES-256-GCM.
 pub fn encode_idx_page(mut ctx ColdTierAeadContext, tenant string, page_id u64, payload []u8) ![]u8 {
-	if ctx.aead_load_blocked {
-		return error('ColdTierAeadContext is blocked; refusing to encode idx_page')
+	ctx.check_seal_ready()!
+	overhead := if ctx.enabled { cold_obj_envelope_overhead } else { 0 }
+	if payload.len < 0 || payload.len > idx_page_max_payload - overhead {
+		return error('idx_page payload ${payload.len} exceeds max ${idx_page_max_payload - overhead} bytes')
 	}
+	prev_epoch := ctx.write_epoch
 	mut flags := u32(0)
 	mut epoch := ctx.write_epoch + 1
 	obj_gen := ctx.generation
@@ -269,33 +331,25 @@ pub fn encode_idx_page(mut ctx ColdTierAeadContext, tenant string, page_id u64, 
 		nonce = sn.clone()
 		body = ct.clone()
 	} else {
-		if ctx.write_epoch == ~u64(0) {
-			return error('idx_page write_epoch counter exhausted')
-		}
 		ctx.write_epoch++
 		epoch = ctx.write_epoch
 	}
 	if body.len > idx_page_max_payload {
+		ctx.write_epoch = prev_epoch
 		return error('idx_page body ${body.len} exceeds max ${idx_page_max_payload} bytes')
 	}
+	mut hdr := []u8{cap: idx_page_header_bytes}
+	hdr << idx_page_magic.bytes()
+	append_u32_le(mut hdr, idx_page_version)
+	append_u32_le(mut hdr, flags)
+	append_u64_le(mut hdr, epoch)
+	hdr << nonce
+	append_u32_le(mut hdr, u32(body.len))
+	append_u32_le(mut hdr, crc32c(body))
+	append_u64_le(mut hdr, obj_gen)
 	mut page := []u8{len: idx_page_bytes}
-	for i := 0; i < 8; i++ {
-		page[i] = idx_page_magic[i]
-	}
-	mut hdr_tail := []u8{cap: idx_page_header_bytes - 8}
-	append_u32_le(mut hdr_tail, idx_page_version)
-	append_u32_le(mut hdr_tail, flags)
-	append_u64_le(mut hdr_tail, epoch)
-	hdr_tail << nonce
-	append_u32_le(mut hdr_tail, u32(body.len))
-	append_u32_le(mut hdr_tail, crc32c(body))
-	append_u64_le(mut hdr_tail, obj_gen)
-	for i := 0; i < hdr_tail.len; i++ {
-		page[8 + i] = hdr_tail[i]
-	}
-	for i := 0; i < body.len; i++ {
-		page[idx_page_header_bytes + i] = body[i]
-	}
+	copy(mut page[..hdr.len], hdr)
+	copy(mut page[idx_page_header_bytes..], body)
 	return page
 }
 
@@ -314,7 +368,7 @@ pub fn decode_idx_page(ctx &ColdTierAeadContext, tenant string, page_id u64, pag
 		return error('idx_page unsupported version ${ver}')
 	}
 	if ver == idx_page_version_v1 && !ctx.allow_legacy_v1 {
-		ctx.record_legacy_v1_reject()
+		ctx.bump_metric(.legacy_v1_reject)
 		eprintln('[cold_tier_aead] wiring_alarm=idx_page_legacy_v1_rejected version=1 rejects=${ctx.legacy_v1_rejects()}')
 		return error('idx_page legacy v1 frame rejected (allow_legacy_v1=false)')
 	}
@@ -374,7 +428,7 @@ pub fn decode_idx_page(ctx &ColdTierAeadContext, tenant string, page_id u64, pag
 		return epoch, pt
 	}
 	if ver == idx_page_version_v1 {
-		ctx.record_legacy_v1_fallback()
+		ctx.bump_metric(.legacy_v1_fallback)
 		eprintln('[cold_tier_aead] wiring_alarm=idx_page_legacy_v1_fallback version=1 fallbacks=${ctx.legacy_v1_fallbacks()}')
 	}
 	return epoch, body
@@ -453,61 +507,55 @@ fn write_sidecar_atomic(dir string, filename string, buf []u8, tmp_tag string) !
 	fsync_parent_dir(dir)!
 }
 
-fn write_index_epoch_sidecar(dir string, epoch u64) ! {
+fn write_sidecar_u64s_crc32c(dir string, filename string, vals []u64, tmp_tag string) ! {
 	if dir.len == 0 {
 		return
 	}
-	mut buf := []u8{cap: 12}
-	append_u64_le(mut buf, epoch)
-	append_u32_le(mut buf, crc32c(buf[..8]))
-	write_sidecar_atomic(dir, disk_tier_epoch_file, buf, 'disk_tier_epoch_tmp')!
+	n := vals.len * 8
+	mut buf := []u8{cap: n + 4}
+	for v in vals {
+		append_u64_le(mut buf, v)
+	}
+	append_u32_le(mut buf, crc32c(buf[..n]))
+	write_sidecar_atomic(dir, filename, buf, tmp_tag)!
+}
+
+fn write_index_epoch_sidecar(dir string, epoch u64) ! {
+	write_sidecar_u64s_crc32c(dir, disk_tier_epoch_file, [epoch], 'disk_tier_epoch_tmp')!
+}
+
+fn read_sidecar_crc32c(dir string, filename string, want_len int) ![]u8 {
+	if dir.len == 0 {
+		return []u8{}
+	}
+	path := os.join_path(dir, filename)
+	if !os.exists(path) {
+		return []u8{}
+	}
+	raw := read_bytes_safe_nofollow(path)!
+	if raw.len != want_len {
+		return error('invalid ${filename} sidecar size ${raw.len} (want ${want_len})')
+	}
+	data_len := want_len - 4
+	if crc32c(raw[..data_len]) != read_u32_le(raw, data_len) {
+		return error('${filename} sidecar CRC32C mismatch')
+	}
+	return raw
 }
 
 fn read_index_epoch_sidecar(dir string) !u64 {
-	if dir.len == 0 {
-		return 0
-	}
-	ep_path := os.join_path(dir, disk_tier_epoch_file)
-	if !os.exists(ep_path) {
-		return 0
-	}
-	raw := read_bytes_safe_nofollow(ep_path)!
-	if raw.len != 12 {
-		return error('invalid epoch sidecar size ${raw.len} (want 12)')
-	}
-	want_crc := read_u32_le(raw, 8)
-	if crc32c(raw[..8]) != want_crc {
-		return error('epoch sidecar CRC32C mismatch')
-	}
-	return read_u64_le(raw, 0)
+	raw := read_sidecar_crc32c(dir, disk_tier_epoch_file, 12)!
+	return if raw.len == 0 { u64(0) } else { read_u64_le(raw, 0) }
 }
 
 fn write_index_gen_sidecar(dir string, boot_gen u64, committed_gen u64) ! {
-	if dir.len == 0 {
-		return
-	}
-	mut buf := []u8{cap: 20}
-	append_u64_le(mut buf, boot_gen)
-	append_u64_le(mut buf, committed_gen)
-	append_u32_le(mut buf, crc32c(buf[..16]))
-	write_sidecar_atomic(dir, disk_tier_gen_file, buf, 'disk_tier_gen_tmp')!
+	write_sidecar_u64s_crc32c(dir, disk_tier_gen_file, [boot_gen, committed_gen], 'disk_tier_gen_tmp')!
 }
 
 fn read_index_gen_sidecar(dir string) !DiskTierGenSidecar {
-	if dir.len == 0 {
+	raw := read_sidecar_crc32c(dir, disk_tier_gen_file, 20)!
+	if raw.len == 0 {
 		return DiskTierGenSidecar{}
-	}
-	gen_path := os.join_path(dir, disk_tier_gen_file)
-	if !os.exists(gen_path) {
-		return DiskTierGenSidecar{}
-	}
-	raw := read_bytes_safe_nofollow(gen_path)!
-	if raw.len != 20 {
-		return error('invalid generation sidecar size ${raw.len} (want 20)')
-	}
-	want_crc := read_u32_le(raw, 16)
-	if crc32c(raw[..16]) != want_crc {
-		return error('generation sidecar CRC32C mismatch')
 	}
 	return DiskTierGenSidecar{
 		boot_gen:      read_u64_le(raw, 0)

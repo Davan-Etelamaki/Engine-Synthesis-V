@@ -5,6 +5,46 @@ import loader.runtime
 import math
 import os
 
+const dflash_max_i32 = 2147483647
+
+fn json_strict_int(val json2.Any, label string, min_val int) !int {
+	match val {
+		i8, i16, i32, int, u8, u16 {
+			v := val.int()
+			if v < min_val {
+				return error('dflash config field "${label}" must be >= ${min_val}, got ${v}')
+			}
+			return v
+		}
+		i64 {
+			if val < i64(min_val) || val > i64(dflash_max_i32) {
+				return error('dflash config field "${label}" out of range (${min_val}..${dflash_max_i32}), got ${val}')
+			}
+			return int(val)
+		}
+		u32, u64 {
+			uv := val.u64()
+			if uv < u64(min_val) || uv > u64(dflash_max_i32) {
+				return error('dflash config field "${label}" out of range (${min_val}..${dflash_max_i32}), got ${uv}')
+			}
+			return int(uv)
+		}
+		f32, f64 {
+			f := val.f64()
+			if math.is_nan(f) || math.is_inf(f, 0) || math.trunc(f) != f {
+				return error('dflash config field "${label}" must be a strict integer, got ${f}')
+			}
+			if f < f64(min_val) || f > f64(dflash_max_i32) {
+				return error('dflash config field "${label}" out of range (${min_val}..${dflash_max_i32}), got ${f}')
+			}
+			return int(f)
+		}
+		else {
+			return error('dflash config field "${label}" must be a strict integer')
+		}
+	}
+}
+
 fn json_int_fallback(sub map[string]json2.Any, root map[string]json2.Any, key string, def int) !int {
 	if key in sub {
 		v := (sub[key] or { return error('dflash config field "${key}" is missing value') }).int()
@@ -131,7 +171,11 @@ pub fn parse_dflash_config_json(txt string, host_pinned_codebooks bool) !DFlashC
 	if num_heads >= num_kv_heads && num_heads % num_kv_heads != 0 {
 		return error('dflash config invalid head ratio: num_attention_heads (${num_heads}) not divisible by num_key_value_heads (${num_kv_heads})')
 	}
-	default_hd := if num_heads > 0 && hidden_size >= num_heads { hidden_size / num_heads } else { 128 }
+	default_hd := if num_heads > 0 && hidden_size >= num_heads {
+		hidden_size / num_heads
+	} else {
+		128
+	}
 	head_dim := json_int_fallback(sub, root, 'head_dim', default_hd)!
 	inter_default := hidden_size * 3
 	inter_size := json_int_fallback(sub, root, 'intermediate_size', inter_default)!
@@ -141,8 +185,14 @@ pub fn parse_dflash_config_json(txt string, host_pinned_codebooks bool) !DFlashC
 	} else {
 		(root['target_layer_ids'] or { json2.Any([]json2.Any{}) }).as_array()
 	}
+	mut seen_lids := map[int]bool{}
 	for id_any in raw_ids {
-		target_ids << id_any.int()
+		lid := json_strict_int(id_any, 'target_layer_ids[]', 0)!
+		if lid in seen_lids {
+			return error('dflash config duplicate target_layer_id: ${lid}')
+		}
+		seen_lids[lid] = true
+		target_ids << lid
 	}
 	return DFlashConfig{
 		active:                true
@@ -165,6 +215,47 @@ pub fn parse_dflash_config_json(txt string, host_pinned_codebooks bool) !DFlashC
 		vocab_size:            json_int_fallback(sub, root, 'vocab_size', 248320)!
 		target_layer_ids:      target_ids
 		host_pinned_codebooks: host_pinned_codebooks
+	}
+}
+
+// validate_dflash_target_taps checks target_layer_ids bounds/uniqueness against
+// target_num_layers (when > 0) and validates fc.weight input width against
+// n_taps * hidden_size when fc_shape is known.
+pub fn validate_dflash_target_taps(cfg DFlashConfig, fc_shape []i64, target_num_layers int) ! {
+	if cfg.hidden_size <= 0 {
+		return error('dflash config hidden_size must be > 0, got ${cfg.hidden_size}')
+	}
+	if cfg.target_layer_ids.len > 0 {
+		mut seen := map[int]bool{}
+		for lid in cfg.target_layer_ids {
+			if lid < 0 {
+				return error('dflash config invalid negative target_layer_id: ${lid}')
+			}
+			if target_num_layers > 0 && lid >= target_num_layers {
+				return error('dflash config target_layer_id ${lid} >= target_num_layers ${target_num_layers}')
+			}
+			if lid in seen {
+				return error('dflash config duplicate target_layer_id: ${lid}')
+			}
+			seen[lid] = true
+		}
+	}
+	if fc_shape.len > 0 {
+		if fc_shape.len != 2 {
+			return error('dflash fc.weight must be 2D [hidden_size, n_taps * hidden_size], got rank ${fc_shape.len}')
+		}
+		if fc_shape[0] != i64(cfg.hidden_size) {
+			return error('dflash fc.weight output_size mismatch: got ${fc_shape[0]}, expected ${cfg.hidden_size}')
+		}
+		n_taps := if cfg.target_layer_ids.len > 0 { cfg.target_layer_ids.len } else { 5 }
+		if i64(n_taps) > i64(dflash_max_i32) / i64(cfg.hidden_size) {
+			return error('dflash fc.weight expected input_size overflows i32 (n_taps=${n_taps} * hidden_size=${cfg.hidden_size})')
+		}
+		fc_in := fc_shape[1]
+		expected_in := i64(n_taps) * i64(cfg.hidden_size)
+		if fc_in != expected_in {
+			return error('dflash fc.weight input_size mismatch: got ${fc_in}, expected ${expected_in} (n_taps=${n_taps} * hidden_size=${cfg.hidden_size})')
+		}
 	}
 }
 
@@ -207,6 +298,33 @@ pub fn load_dflash_drafter(dir string, host_pinned_codebooks bool) !DFlashDrafte
 		runtime.load_fitq_drafter_manifest(trimmed)!
 	} else {
 		runtime.load_model_manifest(trimmed)!
+	}
+	mut target_num_layers := 0
+	for tn_key in ['target_num_layers', 'target_num_hidden_layers'] {
+		if tn_key in sub {
+			v := json_strict_int(sub[tn_key] or { json2.Any(json2.Null{}) }, tn_key, 1)!
+			if target_num_layers > 0 && target_num_layers != v {
+				return error('load_dflash_drafter: ${cfg_path} conflicting layer count for "${tn_key}": ${v} != ${target_num_layers}')
+			}
+			target_num_layers = v
+		}
+		if tn_key in root {
+			v := json_strict_int(root[tn_key] or { json2.Any(json2.Null{}) }, tn_key, 1)!
+			if target_num_layers > 0 && target_num_layers != v {
+				return error('load_dflash_drafter: ${cfg_path} conflicting layer count for "${tn_key}": ${v} != ${target_num_layers}')
+			}
+			target_num_layers = v
+		}
+	}
+	mut fc_shape := []i64{}
+	for fc_name in ['fc.weight', 'model.fc.weight'] {
+		if loc := manifest.tensor_index[fc_name] {
+			fc_shape = loc.meta.shape.clone()
+			break
+		}
+	}
+	if cfg.target_layer_ids.len > 0 || target_num_layers > 0 || fc_shape.len > 0 {
+		validate_dflash_target_taps(cfg, fc_shape, target_num_layers)!
 	}
 	mut tap_map := map[int]int{}
 	for idx, lid in cfg.target_layer_ids {

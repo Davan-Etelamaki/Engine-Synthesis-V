@@ -3,6 +3,405 @@
 // Invariants: LRU eviction and clear semantics, cross-schema cache reuse, think-block suppression, and gr_max_work/gbnf_max_stacks termination bounds.
 module grammar
 
+import cognition.dfa
+import json2
+
+// Independent RFC 8259 code-point oracle: validates JSON string syntax via
+// `json2.decode[string]` (with minimal closing completion for open tokens) and
+// counts Unicode scalar values using `.runes().len`, independent of grammar_mask.v.
+fn independent_json_str_oracle(buf string, tok string, min_len int, max_len int, more_req bool, has_opt bool, suffix string, suffix_consumed int) bool {
+	if tok.len == 0 {
+		return false
+	}
+	eff_min := if min_len < 0 { 0 } else { min_len }
+	if max_len >= 0 && eff_min > max_len {
+		return false
+	}
+	// Check prefix code-point length independently (using dummy closing completion when partial).
+	combined := buf + tok
+	mut closed_at := -1
+	mut i := buf.len
+	// Determine escape state strictly at end of buf from trailing backslashes / \uXXXX.
+	mut bs := 0
+	mut k := buf.len - 1
+	for k >= 0 && buf[k] == `\\` {
+		bs++
+		k--
+	}
+	mut esc := (bs % 2) == 1
+	mut u_rem := 0
+	if !esc {
+		mut p := 0
+		for p < buf.len {
+			if buf[p] == `\\` && p + 1 < buf.len {
+				if buf[p + 1] == `u` {
+					mut h := 0
+					for p + 2 + h < buf.len && h < 4 {
+						h++
+					}
+					if h < 4 {
+						u_rem = 4 - h
+						break
+					}
+					p += 6
+					continue
+				}
+				p += 2
+				continue
+			}
+			p++
+		}
+	}
+	for i < combined.len {
+		ch := combined[i]
+		if u_rem > 0 {
+			if !dfa.is_json_hex_digit(ch) {
+				return false
+			}
+			u_rem--
+			i++
+			continue
+		}
+		if esc {
+			esc = false
+			if ch == `u` {
+				u_rem = 4
+			} else if !dfa.is_valid_json_escape(ch) {
+				return false
+			}
+			i++
+			continue
+		}
+		if ch == `\\` {
+			esc = true
+			i++
+			continue
+		}
+		if ch == `"` {
+			closed_at = i
+			break
+		}
+		if ch < 0x20 {
+			return false
+		}
+		i++
+	}
+	if closed_at >= 0 {
+		raw_inner := combined[..closed_at]
+		decoded := json2.decode[string]('"' + raw_inner + '"') or { return false }
+		cp_len := decoded.runes().len
+		if cp_len < eff_min || (max_len >= 0 && cp_len > max_len) {
+			return false
+		}
+		tail := combined[closed_at + 1..]
+		return allows_post_value_tail_fast(more_req, has_opt, suffix, suffix_consumed, tail, 0)
+	}
+	// Open string token: reject illegal escapes/UTF-8 by decoding with a minimal completion.
+	// If ending in a partial \u escape, test whether completing with a low surrogate (dc00)
+	// or ordinary BMP char (0041) yields a valid decoded string within max_len.
+	if u_rem > 0 {
+		// Determine digits already emitted after the final \u.
+		u_start := combined.len - (4 - u_rem)
+		emitted := combined[u_start..].to_lower()
+		mut low_ok := false
+		mut bmp_ok := false
+		if emitted.len <= 4 {
+			if max_len < 0 {
+				low_ok = true
+				bmp_ok = true
+			} else {
+				// Try completing the partial \u with a BMP filler ('0') and a low-surrogate filler.
+				pad_zero := '0'.repeat(u_rem)
+				if dec_bmp := json2.decode[string]('"' + combined + pad_zero + '"') {
+					bmp_ok = dec_bmp.runes().len <= max_len
+				}
+				mut surr_tail := ''
+				if u_rem == 4 {
+					surr_tail = 'dc00'
+				} else if u_rem == 3 && emitted[0] == `d` {
+					surr_tail = 'c00'
+				} else if u_rem == 2 && emitted[0] == `d` && emitted[1] in [`c`, `d`, `e`, `f`] {
+					surr_tail = '00'
+				} else if u_rem == 1 && emitted[0] == `d` && emitted[1] in [`c`, `d`, `e`, `f`] {
+					surr_tail = '0'
+				}
+				if surr_tail.len > 0 {
+					if dec_low := json2.decode[string]('"' + combined + surr_tail + '"') {
+						low_ok = dec_low.runes().len <= max_len
+					}
+				}
+			}
+		}
+		return low_ok || bmp_ok
+	}
+	if esc {
+		if max_len < 0 {
+			return true
+		}
+		// Could be \uDC00 (if buf+tok[:-1] ended with high surrogate) or a 1-cp escape like \n.
+		base := combined[..combined.len - 1]
+		mut min_len_possible := 0
+		if dec_n := json2.decode[string]('"' + base + '\\n"') {
+			min_len_possible = dec_n.runes().len
+		} else {
+			return false
+		}
+		if base.len >= 6 && base[base.len - 6..base.len - 4] == '\\u' {
+			hi_hex := base[base.len - 4..].to_lower()
+			if hi_hex[0] == `d` && hi_hex[1] in [`8`, `9`, `a`, `b`] {
+				if dec_pair := json2.decode[string]('"' + base + '\\udc00"') {
+					if dec_pair.runes().len < min_len_possible {
+						min_len_possible = dec_pair.runes().len
+					}
+				}
+			}
+		}
+		return min_len_possible <= max_len
+	}
+	decoded := json2.decode[string]('"' + combined + '"') or { return false }
+	if max_len >= 0 && decoded.runes().len > max_len {
+		return false
+	}
+	return true
+}
+
+fn test_xgrammar_length_bucketed_string_mask_oracle_and_cache_isolation() {
+	vocab := [
+		'',
+		'a',
+		'ab',
+		'abc',
+		'abcd',
+		'"',
+		'x"',
+		'xy"',
+		'xyz"',
+		'xyzw"',
+		'a",',
+		'a"}',
+		'\\n',
+		'\\"',
+		'\\u0041',
+		'\\u0041"',
+		'\\u00',
+		'\n',
+		'ab"cd',
+		'"ab"',
+		'中',
+		'中"',
+		'😀',
+		'😀"',
+	]
+	empty_fsm := dfa.new_json_grammar_fsm()
+	for min_len := 0; min_len <= 4; min_len++ {
+		for max_len := -1; max_len <= 5; max_len++ {
+			hi_cur := if max_len < 0 { 5 } else { max_len + 1 }
+			for cur_len := 0; cur_len <= hi_cur; cur_len++ {
+				tpl := ResponseTemplate{
+					name:           'len_tpl'
+					prefix_literal: '{'
+					suffix_literal: '}'
+					fields:         [
+						TemplateField{
+							name:       's'
+							field_type: 'string'
+							required:   true
+							min_length: min_len
+							max_length: max_len
+						},
+					]
+				}
+				mut ctrl := new_dynamic_template_controller({
+					'len_tpl': tpl
+				})
+				assert ctrl.activate('len_tpl')
+				_ = ctrl.next_fast_forward_chunk()
+				ctrl.value_buf = 'a'.repeat(cur_len)
+				ctrl.value_in_string = true
+				ctrl.value_escaped = false
+				mask := compile_template_mask(&ctrl, &empty_fsm, vocab)
+				for id, tok in vocab {
+					got := mask.is_allowed(id)
+					want := independent_json_str_oracle(ctrl.value_buf, tok, min_len, max_len,
+						false, false, '}', 0)
+					assert got == want, 'id=${id} tok=${tok} cur=${cur_len} [${min_len},${max_len}] got=${got} want=${want}'
+				}
+			}
+		}
+	}
+
+	// Code-point length accounting: escapes, UTF-8 multi-byte, and UTF-16 surrogate pairs.
+	st_esc := json_string_len_state('\\n\\"\\u0041')
+	assert st_esc.cur_len == 3 && st_esc.hex_rem == 0 && !st_esc.pending_high_surr
+	st_utf8 := json_string_len_state('中😀a')
+	assert st_utf8.cur_len == 3 && st_utf8.hex_rem == 0
+	st_pair := json_string_len_state('\\uD83D\\uDE00')
+	assert st_pair.cur_len == 1 && st_pair.hex_rem == 0 && !st_pair.pending_high_surr
+	st_hi := json_string_len_state('\\uD83D')
+	assert st_hi.cur_len == 1 && st_hi.pending_high_surr
+	st_part := json_string_len_state('a\\u00')
+	assert st_part.cur_len == 1 && st_part.hex_rem == 2
+
+	// Surrogate pair ceiling test: at max_len=1 after \uD83D, \uDE00 is allowed (1 cp)
+	// while 'a' and \u0041 are rejected (would become 2 cp).
+	surr_vocab := ['\\uDE00', '\\u0041', 'a', '"', '\\uD', '\\u0', '\\uDE']
+	mut surr_ctrl := new_dynamic_template_controller({
+		'surr': ResponseTemplate{
+			name:           'surr'
+			prefix_literal: '{'
+			suffix_literal: '}'
+			fields:         [
+				TemplateField{
+					name:       's'
+					field_type: 'string'
+					required:   true
+					min_length: 1
+					max_length: 1
+				},
+			]
+		}
+	})
+	assert surr_ctrl.activate('surr')
+	_ = surr_ctrl.next_fast_forward_chunk()
+	surr_ctrl.value_buf = '\\uD83D'
+	surr_ctrl.value_in_string = true
+	surr_ctrl.value_escaped = false
+	surr_mask := compile_template_mask(&surr_ctrl, &empty_fsm, surr_vocab)
+	assert surr_mask.is_allowed(0) // \uDE00 completes 1 code point
+	assert !surr_mask.is_allowed(1) // \u0041 would be 2 code points
+	assert !surr_mask.is_allowed(2) // 'a' would be 2 code points
+	assert surr_mask.is_allowed(3) // '"' closes at 1 code point
+	assert surr_mask.is_allowed(4) // \uD can continue to low surrogate
+	assert !surr_mask.is_allowed(5) // \u0 cannot be low surrogate
+	assert surr_mask.is_allowed(6) // \uDE can continue to low surrogate
+
+	// esc_init == true and hex_rem_init > 0 direct state tests.
+	mut esc_ctrl := surr_ctrl
+	esc_ctrl.value_buf = '\\'
+	esc_ctrl.value_escaped = true
+	esc_mask := compile_template_mask(&esc_ctrl, &empty_fsm, ['n', 'z', 'u', '"'])
+	assert esc_mask.is_allowed(0) && !esc_mask.is_allowed(1) && esc_mask.is_allowed(2)
+		&& esc_mask.is_allowed(3)
+	mut hx_ctrl := surr_ctrl
+	hx_ctrl.value_buf = '\\u00'
+	hx_ctrl.value_escaped = false
+	hx_mask := compile_template_mask(&hx_ctrl, &empty_fsm, ['41"', 'zz', '"'])
+	assert hx_mask.is_allowed(0) && !hx_mask.is_allowed(1) && !hx_mask.is_allowed(2)
+
+	// CrossGrammarMaskCache MUST isolate partial-\u and surrogate state even on UNBOUNDED strings.
+	vsig := compute_vocab_signature(vocab)
+	mut c_unb := new_cross_grammar_mask_cache(16)
+	mut unb_ctrl := new_dynamic_template_controller({
+		'unb': ResponseTemplate{
+			name:           'unb'
+			prefix_literal: '{'
+			suffix_literal: '}'
+			fields:         [
+				TemplateField{
+					name:       's'
+					field_type: 'string'
+					required:   true
+					min_length: 0
+					max_length: -1
+				},
+			]
+		}
+	})
+	assert unb_ctrl.activate('unb')
+	_ = unb_ctrl.next_fast_forward_chunk()
+	unb_ctrl.value_buf = 'a'
+	unb_ctrl.value_in_string = true
+	k_unb_a := canonical_mask_cache_key(&unb_ctrl, vsig)
+	w_unb_a := c_unb.compile_active_mask_words_cached_sig(&unb_ctrl, vocab, vsig)
+	unb_ctrl.value_buf = 'a\\u00'
+	k_unb_hx := canonical_mask_cache_key(&unb_ctrl, vsig)
+	w_unb_hx := c_unb.compile_active_mask_words_cached_sig(&unb_ctrl, vocab, vsig)
+	assert k_unb_a != k_unb_hx
+	assert ((w_unb_a[0] >> u32(5)) & u32(1)) == 1 // '"' allowed after 'a'
+	assert ((w_unb_hx[0] >> u32(5)) & u32(1)) == 0 // '"' disallowed mid-\u00
+
+	// CrossGrammarMaskCache MUST isolate keys and masks across different remaining-length states.
+	tpl_b := ResponseTemplate{
+		name:           'bounded'
+		prefix_literal: '{'
+		suffix_literal: '}'
+		fields:         [
+			TemplateField{
+				name:       's'
+				field_type: 'string'
+				required:   true
+				min_length: 2
+				max_length: 3
+			},
+		]
+	}
+	mut ctrl := new_dynamic_template_controller({
+		'bounded': tpl_b
+	})
+	assert ctrl.activate('bounded')
+	_ = ctrl.next_fast_forward_chunk()
+	mut cache := new_cross_grammar_mask_cache(16)
+
+	ctrl.value_buf = ''
+	k0 := canonical_mask_cache_key(&ctrl, vsig)
+	w0 := cache.compile_active_mask_words_cached_sig(&ctrl, vocab, vsig)
+	assert ((w0[0] >> u32(5)) & u32(1)) == 0 // '"' disallowed at cur=0 < min=2
+	assert ((w0[0] >> u32(3)) & u32(1)) == 1 // 'abc' allowed at cur=0 <= max=3
+
+	ctrl.value_buf = 'ab'
+	k2 := canonical_mask_cache_key(&ctrl, vsig)
+	w2 := cache.compile_active_mask_words_cached_sig(&ctrl, vocab, vsig)
+	assert k0 != k2
+	assert ((w2[0] >> u32(5)) & u32(1)) == 1 // '"' allowed at cur=2 in [2,3]
+	assert ((w2[0] >> u32(2)) & u32(1)) == 0 // 'ab' disallowed at cur=2 (would reach 4 > 3)
+
+	ctrl.value_buf = 'abc'
+	k3 := canonical_mask_cache_key(&ctrl, vsig)
+	w3 := cache.compile_active_mask_words_cached_sig(&ctrl, vocab, vsig)
+	assert k2 != k3
+	assert ((w3[0] >> u32(1)) & u32(1)) == 0 // 'a' disallowed at cur=3 == max=3
+	assert ((w3[0] >> u32(5)) & u32(1)) == 1 // '"' allowed at cur=3 == max=3
+
+	// Partial \u escape state must also be distinguished in cache key.
+	ctrl.value_buf = 'a\\u00'
+	k_hx := canonical_mask_cache_key(&ctrl, vsig)
+	assert k_hx != k0 && k_hx != k2 && k_hx != k3
+	w_hx := cache.compile_active_mask_words_cached_sig(&ctrl, vocab, vsig)
+	assert ((w_hx[0] >> u32(5)) & u32(1)) == 0 // '"' disallowed mid-\uXXXX
+	assert ((w_hx[0] >> u32(1)) & u32(1)) == 1 // 'a' is hex digit
+	h, m := cache.stats()
+	assert h == 0 && m == 4
+
+	// Pending high-surrogate partial \u hex prefix must isolate cache keys & masks at max_len=1.
+	hs_vocab := ['c00"', '00"', '0']
+	hs_sig := compute_vocab_signature(hs_vocab)
+	mut hs_cache := new_cross_grammar_mask_cache(16)
+	mut hs_ctrl := surr_ctrl
+	hs_ctrl.value_buf = '\\uD83D\\uD'
+	k_hd := canonical_mask_cache_key(&hs_ctrl, hs_sig)
+	w_hd := hs_cache.compile_active_mask_words_cached_sig(&hs_ctrl, hs_vocab, hs_sig)
+	hs_ctrl.value_buf = '\\uD83D\\u0'
+	k_h0 := canonical_mask_cache_key(&hs_ctrl, hs_sig)
+	w_h0 := hs_cache.compile_active_mask_words_cached_sig(&hs_ctrl, hs_vocab, hs_sig)
+	assert k_hd != k_h0
+	assert ((w_hd[0] >> u32(0)) & u32(1)) == 1 // 'c00"' completes low surrogate \uDC00
+	assert ((w_h0[0] >> u32(0)) & u32(1)) == 0 // \u0... cannot be a low surrogate
+	assert w_hd != w_h0
+
+	hs_ctrl.value_buf = '\\uD83D\\uDC'
+	k_hdc := canonical_mask_cache_key(&hs_ctrl, hs_sig)
+	w_hdc := hs_cache.compile_active_mask_words_cached_sig(&hs_ctrl, hs_vocab, hs_sig)
+	hs_ctrl.value_buf = '\\uD83D\\uD0'
+	k_hd0 := canonical_mask_cache_key(&hs_ctrl, hs_sig)
+	w_hd0 := hs_cache.compile_active_mask_words_cached_sig(&hs_ctrl, hs_vocab, hs_sig)
+	assert k_hdc != k_hd0
+	assert ((w_hdc[0] >> u32(1)) & u32(1)) == 1 // '00"' completes low surrogate \uDC00
+	assert ((w_hd0[0] >> u32(1)) & u32(1)) == 0 // \uD0... cannot be a low surrogate
+	assert w_hdc != w_hd0
+	hs_h, hs_m := hs_cache.stats()
+	assert hs_h == 0 && hs_m == 4
+}
+
 fn test_xgrammar_cache_put_get_lru_and_clear() {
 	// Non-positive capacity defaults to 512
 	def_cache := new_cross_grammar_mask_cache(0)
@@ -309,4 +708,15 @@ fn test_tag_dispatcher_fallback_matcher_and_offset_zero_tool_call() {
 	assert ev_zero.target_name == 'lookup'
 	assert ev_zero.in_tool_call
 	assert ev_zero.tail == 'arg'
+
+	// Empty open_tag or close_tag must never match via index_after('', 0) == 0.
+	name_empty_open, s1, e1 := find_delimited_tag_trigger('lookup>', '', '>', tpls)
+	assert name_empty_open == '' && s1 == -1 && e1 == -1
+	tpls_with_empty := {
+		'':       tpl
+		'lookup': tpl
+	}
+	name_empty_close, s2, e2 := find_delimited_tag_trigger('<template:', '<template:', '',
+		tpls_with_empty)
+	assert name_empty_close == '' && s2 == -1 && e2 == -1
 }

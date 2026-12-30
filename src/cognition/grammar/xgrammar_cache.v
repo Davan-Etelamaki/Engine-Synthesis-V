@@ -256,8 +256,31 @@ pub fn canonical_mask_cache_key(ctrl &DynamicTemplateController, vocab_sig u64) 
 			}
 		}
 	}
-	constraints := if f.min_length > 0 || f.max_length >= 0 || f.pattern.len > 0 {
-		':ml${f.min_length}:xl${f.max_length}:p${hash_enum_values([f.pattern])}'
+	is_str_in := f.field_type == 'string' && ctrl.value_in_string
+	str_st := if is_str_in { json_string_len_state(ctrl.value_buf) } else { JsonStringLenState{} }
+	hx_tag := if is_str_in && str_st.hex_rem > 0 {
+		if str_st.pending_high_surr {
+			':hx${str_st.hex_rem}:hd${str_st.hex_digits}:hv${str_st.hex_val:x}'
+		} else {
+			':hx${str_st.hex_rem}'
+		}
+	} else {
+		''
+	}
+	hs_tag := if is_str_in && str_st.pending_high_surr {
+		':hs1'
+	} else {
+		''
+	}
+	constraints := if f.min_length > 0 || f.max_length >= 0 || f.pattern.len > 0 || hx_tag.len > 0
+		|| hs_tag.len > 0 {
+		mut len_tag := ''
+		if f.field_type == 'string' && (f.min_length > 0 || f.max_length >= 0) {
+			min_rem := if f.min_length > str_st.cur_len { f.min_length - str_st.cur_len } else { 0 }
+			max_rem_tag := if f.max_length < 0 { 'u' } else { '${f.max_length - str_st.cur_len}' }
+			len_tag = ':cl${str_st.cur_len}:mr${min_rem}:xr${max_rem_tag}'
+		}
+		':ml${f.min_length}:xl${f.max_length}${len_tag}${hx_tag}${hs_tag}:p${hash_enum_values([f.pattern])}'
 	} else {
 		''
 	}

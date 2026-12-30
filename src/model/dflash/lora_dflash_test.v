@@ -362,3 +362,162 @@ fn test_dflash_cjk_cfg_metrics_and_ring_meta() {
 	snap := df.metrics_snapshot()
 	assert snap.total_drafts == u64(0)
 }
+
+fn write_test_safetensors_fc(path string, shape []i64) ! {
+	mut elems := i64(1)
+	for dim in shape {
+		elems *= dim
+	}
+	nbytes := elems * 2
+	shape_parts := shape.map(it.str()).join(',')
+	hdr := '{"fc.weight":{"dtype":"BF16","shape":[${shape_parts}],"data_offsets":[0,${nbytes}]}}'
+	hdr_bytes := hdr.bytes()
+	hlen := u64(hdr_bytes.len)
+	mut out := []u8{cap: 8 + hdr_bytes.len + int(nbytes)}
+	for shift in 0 .. 8 {
+		out << u8((hlen >> u64(shift * 8)) & u64(0xff))
+	}
+	out << hdr_bytes
+	for _ in 0 .. int(nbytes) {
+		out << u8(0)
+	}
+	os.write_file_array(path, out)!
+}
+
+fn test_dflash_h88_target_layer_bounds_and_fc_input_validation() {
+	base_cfg := DFlashConfig{
+		active:            true
+		kind:              'dflash2'
+		num_hidden_layers: 2
+		hidden_size:       8
+		target_layer_ids:  [0, 2, 4]
+	}
+	// Valid taps and fc.weight shape [hidden_size, n_taps * hidden_size] = [8, 24].
+	validate_dflash_target_taps(base_cfg, [i64(8), 24], 8) or {
+		assert false, 'valid target taps and fc shape must succeed: ${err}'
+	}
+	// Negative mismatch: lid >= target_num_layers.
+	if _ := validate_dflash_target_taps(base_cfg, [i64(8), 24], 4) {
+		assert false, 'lid >= target_num_layers must fail closed'
+	}
+	// Negative mismatch: negative lid.
+	neg_cfg := DFlashConfig{
+		...base_cfg
+		target_layer_ids: [-1, 2, 4]
+	}
+	if _ := validate_dflash_target_taps(neg_cfg, [i64(8), 24], 8) {
+		assert false, 'negative target_layer_id must fail closed'
+	}
+	// Negative mismatch: duplicate lid.
+	dup_cfg := DFlashConfig{
+		...base_cfg
+		target_layer_ids: [2, 2, 4]
+	}
+	if _ := validate_dflash_target_taps(dup_cfg, [i64(8), 24], 8) {
+		assert false, 'duplicate target_layer_id must fail closed'
+	}
+	// Negative mismatch: fc.input_size != n_taps * hidden_dim.
+	if _ := validate_dflash_target_taps(base_cfg, [i64(8), 16], 8) {
+		assert false, 'fc.weight input_size mismatch must fail closed'
+	}
+	// Negative mismatch: rank-1 and rank-3 fc.weight.
+	if _ := validate_dflash_target_taps(base_cfg, [i64(24)], 8) {
+		assert false, '1D fc.weight must fail closed'
+	}
+	if _ := validate_dflash_target_taps(base_cfg, [i64(8), 24, 1], 8) {
+		assert false, '3D fc.weight must fail closed'
+	}
+	// Negative mismatch: wrong fc_shape[0] (output dim != hidden_size).
+	if _ := validate_dflash_target_taps(base_cfg, [i64(4), 24], 8) {
+		assert false, 'fc.weight output_size mismatch must fail closed'
+	}
+	// Negative mismatch: omitted target_layer_ids with wrong fc.weight vs default 5 taps.
+	omitted_cfg := DFlashConfig{
+		...base_cfg
+		target_layer_ids: []int{}
+	}
+	if _ := validate_dflash_target_taps(omitted_cfg, [i64(8), 16], 0) {
+		assert false, 'omitted target_layer_ids with mismatched fc.weight must fail closed'
+	}
+	// Negative mismatch: i32 overflow on expected_in.
+	overflow_cfg := DFlashConfig{
+		...base_cfg
+		hidden_size: 600_000_000
+	}
+	if _ := validate_dflash_target_taps(overflow_cfg, [i64(600_000_000), 100], 8) {
+		assert false, 'expected_in i32 overflow must fail closed'
+	}
+	// parse_dflash_config_json rejects negative, duplicate, and non-integer target_layer_ids.
+	for bad_ids in [
+		'{"model_type":"dflash2","target_layer_ids":[-1,2]}',
+		'{"model_type":"dflash2","target_layer_ids":[2,2]}',
+		'{"model_type":"dflash2","target_layer_ids":["2"]}',
+		'{"model_type":"dflash2","target_layer_ids":[2.5]}',
+		'{"model_type":"dflash2","target_layer_ids":[true]}',
+	] {
+		if _ := parse_dflash_config_json(bad_ids, false) {
+			assert false, 'parse_dflash_config_json must reject bad target_layer_ids: ${bad_ids}'
+		}
+	}
+
+	// End-to-end load_dflash_drafter validation against real safetensors header.
+	tmp := os.join_path(os.temp_dir(), 'es_dflash_h88_${os.getpid()}')
+	if os.exists(tmp) {
+		os.rmdir_all(tmp) or { panic(err) }
+	}
+	os.mkdir_all(tmp) or { panic(err) }
+	defer {
+		if os.exists(tmp) {
+			os.rmdir_all(tmp) or { eprintln('[test] WARN: failed to remove ${tmp}: ${err}') }
+		}
+	}
+	st_path := os.join_path(tmp, 'model.safetensors')
+	write_test_safetensors_fc(st_path, [i64(8), 24]) or { panic(err) }
+
+	// Valid config loads cleanly.
+	os.write_file(os.join_path(tmp, 'config.json'), '{"model_type":"dflash2","num_hidden_layers":2,"hidden_size":8,"block_size":4,"target_num_layers":8,"target_layer_ids":[0,2,4]}') or {
+		panic(err)
+	}
+	d_ok := load_dflash_drafter(tmp, false) or {
+		assert false, 'valid load_dflash_drafter failed: ${err}'
+		return
+	}
+	assert d_ok.target_layer_slot[0] == 0
+	assert d_ok.target_layer_slot[2] == 1
+	assert d_ok.target_layer_slot[4] == 2
+
+	// Out-of-range, non-positive, conflicting, and non-integer target_num_layers fail closed.
+	for bad_cfg in [
+		'{"model_type":"dflash2","num_hidden_layers":2,"hidden_size":8,"block_size":4,"target_num_layers":4,"target_layer_ids":[0,2,4]}',
+		'{"model_type":"dflash2","num_hidden_layers":2,"hidden_size":8,"block_size":4,"target_num_layers":0,"target_layer_ids":[0,2,4]}',
+		'{"model_type":"dflash2","num_hidden_layers":2,"hidden_size":8,"block_size":4,"target_num_layers":8,"target_num_hidden_layers":12,"target_layer_ids":[0,2,4]}',
+		'{"model_type":"dflash2","num_hidden_layers":2,"hidden_size":8,"block_size":4,"target_num_layers":"8","target_layer_ids":[0,2,4]}',
+		'{"model_type":"dflash2","num_hidden_layers":2,"hidden_size":8,"block_size":4,"target_num_layers":8.5,"target_layer_ids":[0,2,4]}',
+		'{"model_type":"dflash2","num_hidden_layers":2,"hidden_size":8,"block_size":4,"target_num_layers":true,"target_layer_ids":[0,2,4]}',
+	] {
+		os.write_file(os.join_path(tmp, 'config.json'), bad_cfg) or { panic(err) }
+		if _ := load_dflash_drafter(tmp, false) {
+			assert false, 'load_dflash_drafter must reject: ${bad_cfg}'
+		}
+	}
+
+	// Mismatched fc.weight input width fails closed.
+	write_test_safetensors_fc(st_path, [i64(8), 16]) or { panic(err) }
+	os.write_file(os.join_path(tmp, 'config.json'), '{"model_type":"dflash2","num_hidden_layers":2,"hidden_size":8,"block_size":4,"target_num_layers":8,"target_layer_ids":[0,2,4]}') or {
+		panic(err)
+	}
+	if _ := load_dflash_drafter(tmp, false) {
+		assert false, 'load_dflash_drafter must reject fc.weight input_size mismatch'
+	}
+
+	// Omitting BOTH target_layer_ids and target_num_layers still fails closed on bad fc.weight.
+	os.write_file(os.join_path(tmp, 'config.json'), '{"model_type":"dflash2","num_hidden_layers":2,"hidden_size":8,"block_size":4}') or {
+		panic(err)
+	}
+	for bad_shape in [[i64(24)], [i64(8), 40, 1], [i64(8), 16], [i64(4), 40]] {
+		write_test_safetensors_fc(st_path, bad_shape) or { panic(err) }
+		if _ := load_dflash_drafter(tmp, false) {
+			assert false, 'load_dflash_drafter must reject bad fc.weight shape ${bad_shape} even when target_layer_ids omitted'
+		}
+	}
+}

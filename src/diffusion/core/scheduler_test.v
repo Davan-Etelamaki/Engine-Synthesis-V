@@ -437,6 +437,127 @@ fn test_slerp_noise_f32_exact_endpoints_norm_and_guards() {
 	}
 }
 
+fn test_slerp_noise_f32_kahan_near_singular_precision_and_guards() {
+	// Near-0 and near-pi angles where acos(cos_theta) suffers severe FP64 cancellation.
+	angles := [1e-8, 1e-6, 1e-4, math.pi - 1e-6, math.pi - 1e-8]
+	ts := [f32(0.1), f32(0.25), f32(0.5), f32(0.75), f32(0.9)]
+	u0 := [f32(1.0), 0.0]
+	for theta in angles {
+		u1 := if theta <= math.pi * 0.5 {
+			[f32(math.cos(theta)), f32(math.sin(theta))]
+		} else {
+			delta := math.pi - theta
+			[f32(-math.cos(delta)), f32(math.sin(delta))]
+		}
+		// Independent 2D exact angle oracle derived directly from represented f32 inputs.
+		theta_eff := math.atan2(f64(u1[1]), f64(u1[0]))
+		assert theta_eff > 0.0 && theta_eff < math.pi
+		mut prev_angle := -1.0
+		for t_f32 in ts {
+			out := slerp_noise_f32(u0, u1, t_f32)!
+			t := f64(t_f32)
+			ref_x := math.cos(t * theta_eff)
+			ref_y := math.sin(t * theta_eff)
+			got_x := f64(out[0])
+			got_y := f64(out[1])
+			assert !math.is_nan(got_x) && !math.is_inf(got_x, 0)
+			assert !math.is_nan(got_y) && !math.is_inf(got_y, 0)
+			// Unit-norm preservation.
+			norm := math.sqrt(got_x * got_x + got_y * got_y)
+			assert math.abs(norm - 1.0) < 1e-6, 'theta=${theta} t=${t}: norm=${norm}'
+			// Component accuracy against independent exact trig oracle (relative for tiny y).
+			assert math.abs(got_x - ref_x) < 1e-6, 'theta=${theta} t=${t}: got_x=${got_x} ref_x=${ref_x}'
+			y_tol := math.max(1e-12, math.abs(ref_y) * 1e-6)
+			assert math.abs(got_y - ref_y) <= y_tol, 'theta=${theta} t=${t}: got_y=${got_y} ref_y=${ref_y}'
+			// Strict angle monotonicity across t in (0, 1).
+			got_angle := math.atan2(got_y, got_x)
+			assert got_angle > prev_angle, 'theta=${theta} t=${t}: non-monotonic angle ${got_angle} <= ${prev_angle}'
+			prev_angle = got_angle
+		}
+	}
+	// Reject NaN/Inf inputs and strength, plus f32 output overflow in rotated norm.
+	if _ := slerp_noise_f32([f32(math.inf(1)), 0.0], [f32(0.0), 1.0], f32(0.5)) {
+		assert false, 'expected +Inf input rejection'
+	}
+	if _ := slerp_noise_f32([f32(math.inf(-1)), 0.0], [f32(0.0), 1.0], f32(0.5)) {
+		assert false, 'expected -Inf input rejection'
+	}
+	if _ := slerp_noise_f32([f32(1.0), 0.0], [f32(0.0), 1.0], f32(math.nan())) {
+		assert false, 'expected NaN strength rejection'
+	}
+	if _ := slerp_noise_f32([f32(1.0), 0.0], [f32(0.0), 1.0], f32(math.inf(1))) {
+		assert false, 'expected +Inf strength rejection'
+	}
+	if _ := slerp_noise_f32([f32(3e38), f32(3e38)], [f32(3e38), f32(-3e38)], f32(0.5)) {
+		assert false, 'expected f32 overflow rejection'
+	}
+
+	// Oblique 3D near-antipodal vectors with unequal norms (norm0 != norm1) preserve norm0.
+	base3 := [0.48, -0.64, 0.60] // Exact unit vector (0.2304 + 0.4096 + 0.36 = 1.0).
+	orth3 := [0.80, 0.60, 0.0] // Orthogonal unit vector (dot = 0.384 - 0.384 = 0.0).
+	d3 := 2e-5
+	scale0 := 5.0
+	scale1 := 1.7
+	ob0 := [f32(scale0 * base3[0]), f32(scale0 * base3[1]), f32(scale0 * base3[2])]
+	ob1 := [
+		f32(scale1 * (-math.cos(d3) * base3[0] + math.sin(d3) * orth3[0])),
+		f32(scale1 * (-math.cos(d3) * base3[1] + math.sin(d3) * orth3[1])),
+		f32(scale1 * (-math.cos(d3) * base3[2] + math.sin(d3) * orth3[2])),
+	]
+	mut ob0_sq := 0.0
+	mut ob1_sq := 0.0
+	mut ob_dot := 0.0
+	for i := 0; i < 3; i++ {
+		a := f64(ob0[i])
+		b := f64(ob1[i])
+		ob0_sq += a * a
+		ob1_sq += b * b
+		ob_dot += a * b
+	}
+	ob0_norm := math.sqrt(ob0_sq)
+	ob1_norm := math.sqrt(ob1_sq)
+	// Derive exact span normal and angle directly from the represented f32 inputs.
+	cx := f64(ob0[1]) * f64(ob1[2]) - f64(ob0[2]) * f64(ob1[1])
+	cy := f64(ob0[2]) * f64(ob1[0]) - f64(ob0[0]) * f64(ob1[2])
+	cz := f64(ob0[0]) * f64(ob1[1]) - f64(ob0[1]) * f64(ob1[0])
+	cnorm := math.sqrt(cx * cx + cy * cy + cz * cz)
+	assert cnorm > 0.0
+	theta_ob := math.atan2(cnorm, ob_dot)
+	assert math.pi - theta_ob > 1e-6 && math.pi - theta_ob < 1e-4
+	nx, ny, nz := cx / cnorm, cy / cnorm, cz / cnorm
+	for t_f32 in [f32(0.25), f32(0.5), f32(0.75)] {
+		got3 := slerp_noise_f32(ob0, ob1, t_f32)!
+		mut g_sq := 0.0
+		mut g_dot0 := 0.0
+		for i := 0; i < 3; i++ {
+			gv := f64(got3[i])
+			assert !math.is_nan(gv) && !math.is_inf(gv, 0)
+			g_sq += gv * gv
+			g_dot0 += gv * (f64(ob0[i]) / ob0_norm)
+		}
+		rel_n := math.abs(math.sqrt(g_sq) - ob0_norm) / ob0_norm
+		assert rel_n < 1e-6, 'oblique 3D near-antipodal norm drift=${rel_n} at t=${t_f32}'
+		oop := math.abs(f64(got3[0]) * nx + f64(got3[1]) * ny + f64(got3[2]) * nz) / ob0_norm
+		assert oop < 1e-6, 'oblique 3D output left represented plane: ${oop}'
+		ref_cos := math.cos(f64(t_f32) * theta_ob)
+		assert math.abs(g_dot0 / ob0_norm - ref_cos) < 1e-6, 'oblique 3D angle mismatch at t=${t_f32}: got=${g_dot0 / ob0_norm} ref=${ref_cos}'
+	}
+	assert ob1_norm > 0.0
+
+	// Continuity across the delta = 1e-4 branch boundary (Gram-Schmidt vs general Kahan).
+	d_lo := 0.99e-4
+	d_hi := 1.01e-4
+	v_lo := [f32(-math.cos(d_lo)), f32(math.sin(d_lo))]
+	v_hi := [f32(-math.cos(d_hi)), f32(math.sin(d_hi))]
+	for t_f32 in [f32(0.25), f32(0.5), f32(0.75)] {
+		o_lo := slerp_noise_f32(u0, v_lo, t_f32)!
+		o_hi := slerp_noise_f32(u0, v_hi, t_f32)!
+		diff_x := math.abs(f64(o_lo[0]) - f64(o_hi[0]))
+		diff_y := math.abs(f64(o_lo[1]) - f64(o_hi[1]))
+		assert diff_x < 5e-6 && diff_y < 5e-6, 'branch discontinuity at t=${t_f32}: dx=${diff_x} dy=${diff_y}'
+	}
+}
+
 // Test: test_beta_sgm_uniform_normal_schedulers
 // Purpose: Verify beta, sgm_uniform, and normal sigma schedules are finite, strictly decreasing,
 // and match expected endpoint conventions (sigma_max start, 0.0 end).
@@ -479,4 +600,11 @@ fn test_beta_sgm_uniform_normal_schedulers() {
 	if _ := build_normal_sigmas(1001) {
 		assert false, 'expected steps>1000 error'
 	}
+}
+
+fn test_compute_dynamic_mu_signed_zero_boundary() {
+	neg_zero := math.copysign(0.0, -1.0)
+	got := compute_dynamic_mu(-1, 0, 1, neg_zero, 0.0)
+	assert got == 0.0
+	assert (math.f64_bits(got) >> 63) == u64(1), 'expected -0.0 preservation when mu == max_shift (+0.0)'
 }

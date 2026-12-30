@@ -176,7 +176,7 @@ __global__ void epilogue_nextlayer_nvfp4_quant_f16_kernel(
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
 
-    float raw_scale = amax * (1.0f / 6.0f);
+    float raw_scale = __fdiv_rn(amax, 6.0f);
     if (raw_scale > 0.0f && raw_scale < 1e-12f) raw_scale = 1e-12f;
     uint8_t s_code = f32_to_ue4m3_clamped(raw_scale);
     float s_val = es_internal::es_nvfp4_ue4m3_to_f32(s_code);

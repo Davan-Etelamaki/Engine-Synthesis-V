@@ -48,22 +48,40 @@ pub:
 	residual_mask []u32   // tokens containing '\' that require residual escape-FSM traversal
 }
 
+@[inline]
+fn json_freetext_cp_len(tok string, end int) int {
+	mut n := 0
+	for i := 0; i < end; i++ {
+		if (tok[i] & 0xC0) != 0x80 {
+			n++
+		}
+	}
+	return n
+}
+
 // new_json_freetext_token_cache precomputes cumulative packed u32 bitmasks per token
-// length bucket once at tokenizer load so minLength/maxLength JSON string masks
-// compile in O(V/32) bitwise operations.
+// RFC 8259 code-point length bucket once at tokenizer load so minLength/maxLength JSON
+// string masks compile in O(V/32) bitwise operations.
 pub fn new_json_freetext_token_cache(vocab []string) JsonFreetextTokenCache {
 	vocab_size := vocab.len
 	word_count := (vocab_size + 31) / 32
 	mut max_len := 1
 	mut classes := []JsonFreetextClass{len: vocab_size, init: .disallowed}
+	mut cp_lens := []int{len: vocab_size, init: 0}
 	mut residual := []u32{len: word_count, init: u32(0)}
 
 	for id, tok in vocab {
 		cls := classify_json_freetext_token(tok)
 		classes[id] = cls
 		if cls != .disallowed {
-			if tok.len > max_len {
-				max_len = tok.len
+			bucket_len := if cls == .quote_closing {
+				json_freetext_cp_len(tok, tok.len - 1) + 1
+			} else {
+				json_freetext_cp_len(tok, tok.len)
+			}
+			cp_lens[id] = bucket_len
+			if bucket_len > max_len {
+				max_len = bucket_len
 			}
 		} else if tok.len > 0 {
 			// Flag tokens containing '\' (without unescaped control chars) as residual escape candidates.
@@ -96,12 +114,12 @@ pub fn new_json_freetext_token_cache(vocab []string) JsonFreetextTokenCache {
 	}
 
 	// Populate exact-length buckets first.
-	for id, tok in vocab {
+	for id, _ in vocab {
 		cls := classes[id]
 		if cls == .disallowed {
 			continue
 		}
-		l := tok.len
+		l := cp_lens[id]
 		w := id >> 5
 		bit := u32(1) << u32(id & 31)
 		if cls == .regular {

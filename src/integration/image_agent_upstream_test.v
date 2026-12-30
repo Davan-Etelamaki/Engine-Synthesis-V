@@ -149,7 +149,8 @@ fn test_error_classifier_rate_limit_veto_and_status_only_auth() {
 fn test_upstream_availability_tracker_circuit_breaker_and_half_open_probe() {
 	mut br := image_agent.UpstreamAvailabilityTracker{}
 	t0 := i64(1_000_000_000)
-	assert br.allow_request(t0)
+	ok0, is_p0, _ := br.allow_request_with_token(t0)
+	assert ok0 && !is_p0
 
 	// Opens after failure_threshold consecutive failures.
 	br.record_failure(t0, 0)
@@ -158,33 +159,40 @@ fn test_upstream_availability_tracker_circuit_breaker_and_half_open_probe() {
 	assert br.state == .closed
 	br.record_failure(t0, 0)
 	assert br.state == .open
-	assert !br.allow_request(t0 + 1_000_000)
+	ok_open, _, _ := br.allow_request_with_token(t0 + 1_000_000)
+	assert !ok_open
 
 	// Transitions to half_open after cooldown and admits exactly 1 probe.
 	t_after := t0 + image_agent.upstream_breaker_open_duration_ns + 1
-	assert br.allow_request(t_after)
+	ok_p1, is_p1, _ := br.allow_request_with_token(t_after)
+	assert ok_p1 && is_p1
 	assert br.state == .half_open
-	assert !br.allow_request(t_after + 1)
+	ok_p1_dup, _, _ := br.allow_request_with_token(t_after + 1)
+	assert !ok_p1_dup
 
 	// Probe success closes breaker cleanly.
 	br.record_success()
 	assert br.state == .closed
 	assert br.consecutive_fails == 0
-	assert br.allow_request(t_after + 2)
+	ok_cls, is_p_cls, _ := br.allow_request_with_token(t_after + 2)
+	assert ok_cls && !is_p_cls
 
-	// Re-open and verify release_probe prevents permanent half-open wedge.
+	// Re-open and verify release_probe_token prevents permanent half-open wedge.
 	br.record_failure(t0, 0)
 	br.record_failure(t0, 0)
 	br.record_failure(t0, 0)
 	assert br.state == .open
-	assert br.allow_request(t_after)
+	ok_p2, is_p2, tok2 := br.allow_request_with_token(t_after)
+	assert ok_p2 && is_p2 && tok2 > 0
 	assert br.state == .half_open
-	assert !br.allow_request(t_after + 1)
-	br.release_probe()
+	ok_p2_dup, _, _ := br.allow_request_with_token(t_after + 1)
+	assert !ok_p2_dup
+	br.release_probe_token(tok2)
 	assert br.state == .half_open
-	assert br.allow_request(t_after + 2)
+	ok_p3, is_p3, tok3 := br.allow_request_with_token(t_after + 2)
+	assert ok_p3 && is_p3 && tok3 > tok2
 	// Expired turn_deadline_exceeded must not leave half-open wedged either.
-	br.release_probe()
+	br.release_probe_token(tok3)
 	mut dummy := net.TcpConn{}
 	mut irh := &image_routes.ImageRoutesHandler{}
 	epoch_fn := fn [mut irh] () i64 {
@@ -198,10 +206,11 @@ fn test_upstream_availability_tracker_circuit_breaker_and_half_open_probe() {
 		assert err.msg() == 'turn_deadline_exceeded'
 	}
 	assert br.state == .half_open
-	assert br.allow_request(t_after + 3)
-	// release_probe is a no-op when closed or open.
+	ok_p4, is_p4, tok4 := br.allow_request_with_token(t_after + 3)
+	assert ok_p4 && is_p4 && tok4 > tok3
+	// release_probe_token is a no-op when closed or open.
 	br.record_success()
-	br.release_probe()
+	br.release_probe_token(tok4)
 	assert br.state == .closed
 }
 

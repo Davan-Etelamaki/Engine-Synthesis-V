@@ -6,9 +6,10 @@ import sync
 import tokenizer
 
 struct FreetextMaskCacheEntry {
-	key       u64
-	vocab_len int
-	mask      []u32
+	key            u64
+	vocab_len      int
+	cache          tokenizer.JsonFreetextTokenCache
+	unbounded_mask []u32
 }
 
 struct FreetextMaskMemo {
@@ -48,38 +49,120 @@ fn freetext_vocab_fingerprint(vocab []string) u64 {
 	return h
 }
 
-fn cached_json_freetext_shortcut_mask(vocab []string) []u32 {
+fn cached_json_freetext_entry(vocab []string) FreetextMaskCacheEntry {
 	key := freetext_vocab_fingerprint(vocab)
 	mut memo := unsafe { freetext_mask_memo }
 	memo.mu.@lock()
 	for e in memo.entries {
 		if e.key == key && e.vocab_len == vocab.len {
-			mask := e.mask
 			memo.mu.unlock()
-			return mask
+			return e
 		}
 	}
 	memo.mu.unlock()
 	cache := tokenizer.new_json_freetext_token_cache(vocab)
-	mask := cache.shortcut_mask(0, 0, -1)
+	entry := FreetextMaskCacheEntry{
+		key:            key
+		vocab_len:      vocab.len
+		cache:          cache
+		unbounded_mask: cache.shortcut_mask(0, 0, -1)
+	}
 	memo.mu.@lock()
 	for e in memo.entries {
 		if e.key == key && e.vocab_len == vocab.len {
-			existing := e.mask
 			memo.mu.unlock()
-			return existing
+			return e
 		}
 	}
 	if memo.entries.len >= 8 {
 		memo.entries.delete(0)
 	}
-	memo.entries << FreetextMaskCacheEntry{
-		key:       key
-		vocab_len: vocab.len
-		mask:      mask
-	}
+	memo.entries << entry
 	memo.mu.unlock()
-	return mask
+	return entry
+}
+
+struct JsonStringLenState {
+mut:
+	cur_len           int
+	esc               bool
+	hex_rem           int
+	hex_digits        int
+	hex_val           u32
+	pending_high_surr bool
+}
+
+@[inline]
+fn json_hex_nibble(ch u8) u32 {
+	if ch >= `0` && ch <= `9` {
+		return u32(ch - `0`)
+	}
+	if ch >= `a` && ch <= `f` {
+		return u32(ch - `a` + 10)
+	}
+	return u32(ch - `A` + 10)
+}
+
+@[inline]
+fn json_string_step_char(mut st JsonStringLenState, ch u8) bool {
+	if st.hex_rem > 0 {
+		if !dfa.is_json_hex_digit(ch) {
+			return false
+		}
+		st.hex_val = (st.hex_val << 4) | json_hex_nibble(ch)
+		st.hex_digits++
+		st.hex_rem--
+		if st.hex_rem == 0 {
+			val := st.hex_val
+			st.hex_val = 0
+			st.hex_digits = 0
+			if st.pending_high_surr && val >= 0xDC00 && val <= 0xDFFF {
+				// Collapses with preceding high surrogate into a single RFC 8259 code point.
+				st.pending_high_surr = false
+			} else {
+				st.cur_len++
+				st.pending_high_surr = val >= 0xD800 && val <= 0xDBFF
+			}
+		}
+		return true
+	}
+	if st.esc {
+		if !dfa.is_valid_json_escape(ch) {
+			return false
+		}
+		st.esc = false
+		if ch == `u` {
+			st.hex_rem = 4
+			st.hex_digits = 0
+			st.hex_val = 0
+		} else {
+			st.pending_high_surr = false
+			st.cur_len++
+		}
+		return true
+	}
+	if ch == `\\` {
+		st.esc = true
+		return true
+	}
+	if ch < 0x20 {
+		return false
+	}
+	st.pending_high_surr = false
+	if (ch & 0xC0) != 0x80 {
+		st.cur_len++
+	}
+	return true
+}
+
+fn json_string_len_state(buf string) JsonStringLenState {
+	mut st := JsonStringLenState{}
+	for i := 0; i < buf.len; i++ {
+		if !json_string_step_char(mut st, buf[i]) {
+			return st
+		}
+	}
+	return st
 }
 
 // VocabBitmask packs per-token grammar admissibility into 32-bit words (XGrammar style).
@@ -99,7 +182,7 @@ pub fn compile_json_mask(fsm dfa.JsonGrammarFsm, vocab []string) VocabBitmask {
 	fast_str := fsm.in_string && !fsm.escaped && fsm.unicode_hex_rem == 0
 	mut fast_mask := []u32{}
 	if fast_str {
-		fast_mask = cached_json_freetext_shortcut_mask(vocab)
+		fast_mask = cached_json_freetext_entry(vocab).unbounded_mask
 	}
 	for id, tok in vocab {
 		if tok.len == 0 {
@@ -146,40 +229,45 @@ fn allows_post_value_tail_fast(more_req bool, has_opt bool, active_suffix string
 }
 
 @[inline]
-fn allows_template_string_token_fast(in_str_init bool, esc_init bool, more_req bool, has_opt bool, active_suffix string, suffix_consumed int, tok string) bool {
+fn allows_template_string_token_fast(in_str_init bool, init_st &JsonStringLenState, min_len int, max_len int, more_req bool, has_opt bool, active_suffix string, suffix_consumed int, tok string) bool {
+	eff_min := if min_len < 0 { 0 } else { min_len }
+	if max_len >= 0 && (init_st.cur_len > max_len || eff_min > max_len) {
+		return false
+	}
 	mut in_str := in_str_init
-	mut esc := esc_init
-	mut hex_rem := 0
+	mut st := *init_st
 	for i := 0; i < tok.len; i++ {
 		ch := tok[i]
 		if in_str {
-			if hex_rem > 0 {
-				if !dfa.is_json_hex_digit(ch) {
+			if st.hex_rem == 0 && !st.esc && ch == `"` {
+				if st.cur_len < eff_min || (max_len >= 0 && st.cur_len > max_len) {
 					return false
 				}
-				hex_rem--
-				continue
-			}
-			if esc {
-				if !dfa.is_valid_json_escape(ch) {
-					return false
-				}
-				esc = false
-				if ch == `u` {
-					hex_rem = 4
-				}
-				continue
-			}
-			if ch == `\\` {
-				esc = true
-				continue
-			}
-			if ch == `"` {
 				return allows_post_value_tail_fast(more_req, has_opt, active_suffix,
 					suffix_consumed, tok, i + 1)
 			}
-			if ch < 0x20 {
+			if !st.esc && st.hex_rem == 0 && ch == `\\` && max_len >= 0 && st.cur_len >= max_len
+				&& !st.pending_high_surr {
 				return false
+			}
+			if st.esc && st.hex_rem == 0 && ch == `u` && max_len >= 0 && st.cur_len >= max_len
+				&& !st.pending_high_surr {
+				return false
+			}
+			if !json_string_step_char(mut st, ch) {
+				return false
+			}
+			if max_len >= 0 && st.cur_len > max_len {
+				return false
+			}
+			if max_len >= 0 && st.cur_len == max_len && st.pending_high_surr && st.hex_rem > 0 {
+				// Only a low surrogate (\uDC00..\uDFFF) fits at the max_len ceiling.
+				if st.hex_digits == 1 && (st.hex_val & 0x0f) != 0x0d {
+					return false
+				}
+				if st.hex_digits == 2 && (st.hex_val & 0x0f) < 0x0c {
+					return false
+				}
 			}
 		} else {
 			if dfa.is_json_ws(ch) {
@@ -462,10 +550,28 @@ pub fn compile_template_mask(ctrl &DynamicTemplateController, fsm &dfa.JsonGramm
 		dfa.new_json_grammar_fsm()
 	}
 	is_enum := f.enum_values.len > 0
-	fast_str := !is_enum && f.field_type == 'string' && ctrl.value_in_string && !ctrl.value_escaped
+	mut str_st := if !is_enum && f.field_type == 'string' && ctrl.value_in_string {
+		json_string_len_state(ctrl.value_buf)
+	} else {
+		JsonStringLenState{}
+	}
+	if ctrl.value_escaped {
+		str_st = JsonStringLenState{
+			...str_st
+			esc: true
+		}
+	}
+	fast_str := !is_enum && f.field_type == 'string' && ctrl.value_in_string && !str_st.esc
+		&& str_st.hex_rem == 0 && !(str_st.pending_high_surr && f.max_length >= 0
+		&& str_st.cur_len == f.max_length)
 	mut fast_mask := []u32{}
 	if fast_str {
-		fast_mask = cached_json_freetext_shortcut_mask(vocab)
+		entry := cached_json_freetext_entry(vocab)
+		fast_mask = if f.min_length <= 0 && f.max_length < 0 {
+			entry.unbounded_mask
+		} else {
+			entry.cache.shortcut_mask(str_st.cur_len, f.min_length, f.max_length)
+		}
 	}
 
 	for id, tok in vocab {
@@ -483,8 +589,8 @@ pub fn compile_template_mask(ctrl &DynamicTemplateController, fsm &dfa.JsonGramm
 		} else {
 			ok = match f.field_type {
 				'string' {
-					allows_template_string_token_fast(ctrl.value_in_string, ctrl.value_escaped,
-						more_req, has_opt, active_suffix, suffix_consumed, tok)
+					allows_template_string_token_fast(ctrl.value_in_string, &str_st, f.min_length,
+						f.max_length, more_req, has_opt, active_suffix, suffix_consumed, tok)
 				}
 				'integer' {
 					num_ok

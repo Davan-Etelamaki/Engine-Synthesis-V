@@ -144,8 +144,7 @@ pub:
 }
 
 fn is_private_or_reserved_ipv4(a u8, b u8, c u8, d u8) bool {
-	_ = d
-	if a == 0 {
+	if is_unconditionally_denied_ipv4(a, b, c, d) {
 		return true
 	}
 	if a == 10 {
@@ -187,80 +186,132 @@ fn is_v4_translated_prefix(bytes [16]u8) bool {
 		&& bytes[9] == 0xFF && bytes[10] == 0 && bytes[11] == 0
 }
 
+fn is_zero_range(b [16]u8, start int, end int) bool {
+	for i := start; i < end; i++ {
+		if b[i] != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 fn is_unconditionally_denied_ipv4(a u8, b u8, c u8, d u8) bool {
+	// Unspecified, multicast/reserved, link-local (incl. 169.254.169.254, 169.254.170.23,
+	// 169.254.42.42), Alibaba metadata, Azure WireServer, and OCI Classic metadata.
 	return a == 0 || a >= 224 || (a == 169 && b == 254)
 		|| (a == 100 && b == 100 && c == 100 && d == 200)
+		|| (a == 168 && b == 63 && c == 129 && d == 16)
+		|| (a == 192 && b == 0 && c == 0 && d == 192)
+}
+
+fn is_unconditionally_denied_meta_ipv6(b [16]u8) bool {
+	if b[0] != 0xfd {
+		return false
+	}
+	// fd00:ec2::254, fd00:ec2::23, fd20:ce::254, fd00:42::42
+	if b[1] == 0x00 && b[2] == 0x0e && b[3] == 0xc2 && is_zero_range(b, 4, 14) {
+		return (b[14] == 0x02 && b[15] == 0x54) || (b[14] == 0x00 && b[15] == 0x23)
+	}
+	if b[1] == 0x20 && b[2] == 0x00 && b[3] == 0xce && is_zero_range(b, 4, 14) {
+		return b[14] == 0x02 && b[15] == 0x54
+	}
+	return b[1] == 0x00 && b[2] == 0x00 && b[3] == 0x42 && is_zero_range(b, 4, 15) && b[15] == 0x42
+}
+
+fn is_isatap_ipv6(b [16]u8) bool {
+	// RFC 5214 section 6.1: IID bytes[8..11] = 0000:5efe with u/g bits masked in byte 8.
+	return (b[8] & 0xfc) == 0x00 && b[9] == 0x00 && b[10] == 0x5e && b[11] == 0xfe
+}
+
+fn check_ipv4_rule(a u8, b u8, c u8, d u8, deny_private bool) bool {
+	return if deny_private {
+		is_private_or_reserved_ipv4(a, b, c, d)
+	} else {
+		is_unconditionally_denied_ipv4(a, b, c, d)
+	}
+}
+
+fn is_nat64_rfc6052_hit(b [16]u8, deny_private bool) bool {
+	if !(b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b) {
+		return false
+	}
+	// RFC 6052 WKP 64:ff9b::/96.
+	if is_zero_range(b, 4, 12) {
+		return check_ipv4_rule(b[12], b[13], b[14], b[15], deny_private)
+	}
+	// RFC 8215 local-use 64:ff9b:1::/48.
+	if b[4] == 0x00 && b[5] == 0x01 {
+		return true
+	}
+	// RFC 6052 section 2.2 offsets /32, /40, /48, /56, /64 (skipping reserved byte 8 for /40../64).
+	if is_zero_range(b, 8, 16) {
+		return check_ipv4_rule(b[4], b[5], b[6], b[7], deny_private)
+	}
+	if b[4] == 0 && b[8] == 0 && is_zero_range(b, 10, 16) {
+		return check_ipv4_rule(b[5], b[6], b[7], b[9], deny_private)
+	}
+	if is_zero_range(b, 4, 6) && b[8] == 0 && is_zero_range(b, 11, 16) {
+		return check_ipv4_rule(b[6], b[7], b[9], b[10], deny_private)
+	}
+	if is_zero_range(b, 4, 7) && b[8] == 0 && is_zero_range(b, 12, 16) {
+		return check_ipv4_rule(b[7], b[9], b[10], b[11], deny_private)
+	}
+	if is_zero_range(b, 4, 9) && is_zero_range(b, 13, 16) {
+		return check_ipv4_rule(b[9], b[10], b[11], b[12], deny_private)
+	}
+	// Non-canonical 64:ff9b::/32 (outside /96 and RFC 8215 /48): conservatively check all 6 RFC 6052 offsets (incl. /96).
+	return check_ipv4_rule(b[4], b[5], b[6], b[7], deny_private)
+		|| check_ipv4_rule(b[5], b[6], b[7], b[9], deny_private)
+		|| check_ipv4_rule(b[6], b[7], b[9], b[10], deny_private)
+		|| check_ipv4_rule(b[7], b[9], b[10], b[11], deny_private)
+		|| check_ipv4_rule(b[9], b[10], b[11], b[12], deny_private)
+		|| check_ipv4_rule(b[12], b[13], b[14], b[15], deny_private)
+}
+
+fn check_ipv6_rule(b [16]u8, deny_private bool) bool {
+	if is_zero_range(b, 0, 16) {
+		return true
+	}
+	if is_zero_range(b, 0, 15) && b[15] == 1 {
+		return deny_private
+	}
+	if is_zero_range(b, 0, 10) && ((b[10] == 0xff && b[11] == 0xff)
+		|| (b[10] == 0 && b[11] == 0)) {
+		return check_ipv4_rule(b[12], b[13], b[14], b[15], deny_private)
+	}
+	// RFC 2765 IPv4-translated prefix ::ffff:0:0:0/96.
+	if is_v4_translated_prefix(b) {
+		return check_ipv4_rule(b[12], b[13], b[14], b[15], deny_private)
+	}
+	if is_isatap_ipv6(b) && check_ipv4_rule(b[12], b[13], b[14], b[15], deny_private) {
+		return true
+	}
+	if is_nat64_rfc6052_hit(b, deny_private) {
+		return true
+	}
+	// 6to4 prefix 2002::/16 embeds IPv4 in bytes[2..5].
+	if b[0] == 0x20 && b[1] == 0x02 {
+		return check_ipv4_rule(b[2], b[3], b[4], b[5], deny_private)
+	}
+	// Teredo 2001:0000::/32 embeds inverted IPv4 client address in bytes[12..15].
+	if b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x00 {
+		return check_ipv4_rule(b[12] ^ 0xff, b[13] ^ 0xff, b[14] ^ 0xff, b[15] ^ 0xff, deny_private)
+	}
+	if is_unconditionally_denied_meta_ipv6(b) {
+		return true
+	}
+	if deny_private && ((b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0d && b[3] == 0xb8)
+		|| (b[0] & 0xfe) == 0xfc) {
+		return true
+	}
+	if b[0] == 0xfe && ((b[1] & 0xc0) == 0x80 || (b[1] & 0xc0) == 0xc0) {
+		return true
+	}
+	return b[0] == 0xff
 }
 
 fn is_private_or_reserved_ipv6(bytes [16]u8) bool {
-	mut all_zero := true
-	for i := 0; i < 16; i++ {
-		if bytes[i] != 0 {
-			all_zero = false
-			break
-		}
-	}
-	if all_zero {
-		return true
-	}
-	mut first15_zero := true
-	for i := 0; i < 15; i++ {
-		if bytes[i] != 0 {
-			first15_zero = false
-			break
-		}
-	}
-	if first15_zero && bytes[15] == 1 {
-		return true
-	}
-	mut first10_zero := true
-	for i := 0; i < 10; i++ {
-		if bytes[i] != 0 {
-			first10_zero = false
-			break
-		}
-	}
-	if first10_zero && ((bytes[10] == 0xFF && bytes[11] == 0xFF)
-		|| (bytes[10] == 0 && bytes[11] == 0)) {
-		return is_private_or_reserved_ipv4(bytes[12], bytes[13], bytes[14], bytes[15])
-	}
-	// RFC 2765 IPv4-translated prefix ::ffff:0:0:0/96.
-	if is_v4_translated_prefix(bytes) {
-		return is_private_or_reserved_ipv4(bytes[12], bytes[13], bytes[14], bytes[15])
-	}
-	// NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48.
-	if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B {
-		if bytes[4] == 0 && bytes[5] == 0 && bytes[6] == 0 && bytes[7] == 0
-			&& bytes[8] == 0 && bytes[9] == 0 && bytes[10] == 0 && bytes[11] == 0 {
-			return is_private_or_reserved_ipv4(bytes[12], bytes[13], bytes[14], bytes[15])
-		}
-		if bytes[4] == 0x00 && bytes[5] == 0x01 {
-			return true
-		}
-	}
-	// 6to4 prefix 2002::/16 embeds IPv4 in bytes[2..5].
-	if bytes[0] == 0x20 && bytes[1] == 0x02 {
-		return is_private_or_reserved_ipv4(bytes[2], bytes[3], bytes[4], bytes[5])
-	}
-	// Teredo 2001:0000::/32 embeds inverted IPv4 client address in bytes[12..15].
-	if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00 {
-		return is_private_or_reserved_ipv4(bytes[12] ^ 0xFF, bytes[13] ^ 0xFF, bytes[14] ^ 0xFF,
-			bytes[15] ^ 0xFF)
-	}
-	// RFC 3849 documentation prefix 2001:db8::/32.
-	if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0D && bytes[3] == 0xB8 {
-		return true
-	}
-	if (bytes[0] & 0xFE) == 0xFC {
-		return true
-	}
-	if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 {
-		return true
-	}
-	if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0xC0 {
-		return true
-	}
-	return bytes[0] == 0xFF
+	return check_ipv6_rule(bytes, true)
 }
 
 fn strip_ip_brackets_and_trailing_dot(raw string) string {
@@ -278,32 +329,21 @@ fn strip_ip_brackets_and_trailing_dot(raw string) string {
 }
 
 fn is_embedded_ipv4_ipv6(bytes [16]u8) bool {
-	mut first10_zero := true
-	for i := 0; i < 10; i++ {
-		if bytes[i] != 0 {
-			first10_zero = false
-			break
+	if is_zero_range(bytes, 0, 10) {
+		if bytes[10] == 0xFF && bytes[11] == 0xFF {
+			return true
+		}
+		if bytes[10] == 0 && bytes[11] == 0 {
+			is_unspec_or_loop := bytes[12] == 0 && bytes[13] == 0 && bytes[14] == 0
+				&& (bytes[15] == 0 || bytes[15] == 1)
+			return !is_unspec_or_loop
 		}
 	}
-	if first10_zero && bytes[10] == 0xFF && bytes[11] == 0xFF {
-		return true
-	}
-	if first10_zero && bytes[10] == 0 && bytes[11] == 0 {
-		is_unspec_or_loop := bytes[12] == 0 && bytes[13] == 0 && bytes[14] == 0
-			&& (bytes[15] == 0 || bytes[15] == 1)
-		return !is_unspec_or_loop
-	}
-	if is_v4_translated_prefix(bytes) {
+	if is_v4_translated_prefix(bytes) || is_isatap_ipv6(bytes) {
 		return true
 	}
 	if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B {
-		if bytes[4] == 0x00 && bytes[5] == 0x01 {
-			return true
-		}
-		if bytes[4] == 0 && bytes[5] == 0 && bytes[6] == 0 && bytes[7] == 0
-			&& bytes[8] == 0 && bytes[9] == 0 && bytes[10] == 0 && bytes[11] == 0 {
-			return true
-		}
+		return true
 	}
 	return (bytes[0] == 0x20 && bytes[1] == 0x02)
 		|| (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00)
@@ -390,8 +430,9 @@ pub fn is_obfuscated_ip_literal(host string) bool {
 		if C.inet_pton(C.AF_INET6, h.str, &v6[0]) == 1 {
 			return is_embedded_ipv4_ipv6(v6)
 		}
-		return h.contains('ffff:') || h.contains('ff9b:') || h.starts_with('2002:')
-			|| h.starts_with('2001:0:') || h.starts_with('2001:0000:') || h.contains('.')
+		return h.contains('ffff:') || h.contains('ff9b:') || h.contains('5efe:')
+			|| h.starts_with('2002:') || h.starts_with('2001:0:') || h.starts_with('2001:0000:')
+			|| h.contains('.')
 	}
 	parts := h.split('.')
 	if parts.len == 1 {
@@ -598,55 +639,7 @@ pub fn is_unconditionally_denied_outbound_ip(ip_str string) bool {
 	}
 	mut v6 := [16]u8{}
 	if C.inet_pton(C.AF_INET6, s.str, &v6[0]) == 1 {
-		mut all_zero := true
-		for i := 0; i < 16; i++ {
-			if v6[i] != 0 {
-				all_zero = false
-				break
-			}
-		}
-		if all_zero {
-			return true
-		}
-		mut z10 := true
-		for i := 0; i < 10; i++ {
-			if v6[i] != 0 {
-				z10 = false
-				break
-			}
-		}
-		if z10 && ((v6[10] == 0xff && v6[11] == 0xff) || (v6[10] == 0 && v6[11] == 0)) {
-			return is_unconditionally_denied_ipv4(v6[12], v6[13], v6[14], v6[15])
-		}
-		if is_v4_translated_prefix(v6) {
-			return is_unconditionally_denied_ipv4(v6[12], v6[13], v6[14], v6[15])
-		}
-		if v6[0] == 0x00 && v6[1] == 0x64 && v6[2] == 0xff && v6[3] == 0x9b {
-			if v6[4] == 0 && v6[5] == 0 && v6[6] == 0 && v6[7] == 0 && v6[8] == 0
-				&& v6[9] == 0 && v6[10] == 0 && v6[11] == 0 {
-				return is_unconditionally_denied_ipv4(v6[12], v6[13], v6[14], v6[15])
-			}
-			if v6[4] == 0x00 && v6[5] == 0x01 {
-				return true
-			}
-		}
-		if v6[0] == 0x20 && v6[1] == 0x02 {
-			return is_unconditionally_denied_ipv4(v6[2], v6[3], v6[4], v6[5])
-		}
-		if v6[0] == 0x20 && v6[1] == 0x01 && v6[2] == 0x00 && v6[3] == 0x00 {
-			return is_unconditionally_denied_ipv4(v6[12] ^ 0xff, v6[13] ^ 0xff, v6[14] ^ 0xff,
-				v6[15] ^ 0xff)
-		}
-		if v6[0] == 0xfd && v6[1] == 0x00 && v6[2] == 0x0e && v6[3] == 0xc2
-			&& v6[4] == 0 && v6[5] == 0 && v6[6] == 0 && v6[7] == 0
-			&& v6[8] == 0 && v6[9] == 0 && v6[10] == 0 && v6[11] == 0
-			&& v6[12] == 0 && v6[13] == 0 && v6[14] == 0x02 && v6[15] == 0x54 {
-			return true
-		}
-		if v6[0] == 0xfe && ((v6[1] & 0xc0) == 0x80 || (v6[1] & 0xc0) == 0xc0) {
-			return true
-		}
-		return v6[0] == 0xff
+		return check_ipv6_rule(v6, false)
 	}
 	return false
 }

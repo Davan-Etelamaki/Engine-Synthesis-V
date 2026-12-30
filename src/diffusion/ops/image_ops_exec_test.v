@@ -369,6 +369,59 @@ fn test_build_curve_lut_256_ignores_nan_and_inf() {
 	assert lut_u8[255] == 255
 }
 
+fn test_fritsch_carlson_limit_pair_no_overflow_and_parity() {
+	// Extreme ratios a = b = 1e160 (> 1e154) must land on radius 3.0 instead of overflowing to 0.
+	expected_diag := 3.0 / math.sqrt(2.0)
+	r0, r1 := fritsch_carlson_limit_pair(1e160, 1e160, 1.0)
+	assert math.is_finite(r0) && math.is_finite(r1)
+	assert math.abs(r0 - expected_diag) < 1e-12
+	assert math.abs(r1 - expected_diag) < 1e-12
+	assert math.abs(math.sqrt(r0 * r0 + r1 * r1) - 3.0) < 1e-12
+
+	// Small slope di producing ratio a = b = 1e160 and near-f64_max ratios (1e308).
+	di_small := 1e-11
+	s0, s1 := fritsch_carlson_limit_pair(1e149, 1e149, di_small)
+	assert math.abs((s0 / di_small) - expected_diag) < 1e-12
+	assert math.abs((s1 / di_small) - expected_diag) < 1e-12
+	o0, o1 := fritsch_carlson_limit_pair(1e308, 1e308, di_small)
+	assert math.abs((o0 / di_small) - expected_diag) < 1e-12
+	assert math.abs((o1 / di_small) - expected_diag) < 1e-12
+	// Overflowing ratio with negative di preserves mi/mi1 signs (no sign flip).
+	no0, no1 := fritsch_carlson_limit_pair(-1e308, -1e308, -di_small)
+	assert no0 < 0.0 && no1 < 0.0
+	assert math.abs((no0 / -di_small) - expected_diag) < 1e-12
+	assert math.abs((no1 / -di_small) - expected_diag) < 1e-12
+	mo0, mo1 := fritsch_carlson_limit_pair(1e308, -1e308, -di_small)
+	assert mo0 > 0.0 && mo1 < 0.0
+	assert math.abs((mo0 / -di_small) + expected_diag) < 1e-12
+	assert math.abs((mo1 / -di_small) - expected_diag) < 1e-12
+	// Non-finite inputs fail closed to (0.0, 0.0).
+	nf0, nf1 := fritsch_carlson_limit_pair(math.nan(), 1.0, 1.0)
+	assert nf0 == 0.0 && nf1 == 0.0
+	ni0, ni1 := fritsch_carlson_limit_pair(1.0, math.inf(1), 1.0)
+	assert ni0 == 0.0 && ni1 == 0.0
+	nd0, nd1 := fritsch_carlson_limit_pair(1.0, 1.0, math.inf(-1))
+	assert nd0 == 0.0 && nd1 == 0.0
+	n0, n1 := fritsch_carlson_limit_pair(-2e160, -2e160, -2.0)
+	assert math.abs((n0 / -2.0) - expected_diag) < 1e-12
+	assert math.abs((n1 / -2.0) - expected_diag) < 1e-12
+
+	// Ordinary inside/outside/boundary pairs match unscaled formula identically.
+	in0, in1 := fritsch_carlson_limit_pair(2.0, 2.0, 1.0)
+	assert in0 == 2.0 && in1 == 2.0
+	b0, b1 := fritsch_carlson_limit_pair(3.0, 0.0, 1.0)
+	assert b0 == 3.0 && b1 == 0.0
+	u0, u1 := fritsch_carlson_limit_pair(5.0, 4.0, 2.0)
+	tau := 3.0 / math.sqrt(2.5 * 2.5 + 2.0 * 2.0)
+	assert math.abs(u0 - tau * 2.5 * 2.0) < 1e-14
+	assert math.abs(u1 - tau * 2.0 * 2.0) < 1e-14
+	// Tiny ratios and flat segments avoid underflow and division by zero.
+	t0, t1 := fritsch_carlson_limit_pair(1e-200, 1e-200, 1.0)
+	assert t0 == 1e-200 && t1 == 1e-200
+	z0, z1 := fritsch_carlson_limit_pair(5.0, 5.0, 0.0)
+	assert z0 == 0.0 && z1 == 0.0
+}
+
 fn test_crop_rgba_and_sel_explicit_pixel_vs_normalized() {
 	w := 8
 	h := 8
@@ -965,4 +1018,11 @@ fn test_blur_sharpen_mask_respect() {
 		assert in_diffs > 0 && in_diffs <= 16 * h, '${label}: expected masked pixels to change (got ${in_diffs} of ${16 * h})'
 		assert out_diffs == 0, '${label}: expected unmasked pixels preserved verbatim, got ${out_diffs} diffs'
 	}
+}
+
+fn test_clamp_f32_signed_zero_boundary() {
+	neg_zero := f32(math.copysign(0.0, -1.0))
+	got := clamp_f32(neg_zero, f32(0.0), f32(1.0))
+	assert got == f32(0.0)
+	assert (math.f32_bits(got) >> 31) == u32(1), 'expected -0.0 preservation when v == lo (+0.0)'
 }

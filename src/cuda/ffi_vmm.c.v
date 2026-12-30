@@ -7,6 +7,12 @@ import sync
 
 fn C.dlclose(handle voidptr) int
 
+$if cuda ? {
+	@[nonnull: 'canAccessPeer']
+	@[noescape: 'canAccessPeer']
+	fn C.cudaDeviceCanAccessPeer(canAccessPeer &int, device int, peerDevice int) int
+}
+
 // CUDA Driver Virtual Memory Management (VMM) FFI loaded dynamically via
 // dlopen("libcuda.so.1") / dlsym so non-driver hosts link and build cleanly.
 struct CuMemLocation {
@@ -40,8 +46,10 @@ type FnCuMemUnmap = fn (ptr u64, size u64) int
 type FnCuMemRelease = fn (handle u64) int
 type FnCuMemExportToShareableHandle = fn (shareable_handle voidptr, handle u64, handle_type u32, flags u64) int
 type FnCuMemImportFromShareableHandle = fn (handle &u64, os_handle voidptr, sh_handle_type u32) int
+type FnCuDeviceGetAttribute = fn (pi &int, attrib u32, dev i32) int
 
 const cu_mem_handle_type_posix_fd = u32(1)
+const cu_device_attribute_virtual_memory_management_supported = u32(102)
 
 struct VmmDriverApi {
 	reserve       voidptr
@@ -54,6 +62,7 @@ struct VmmDriverApi {
 	release_phys  voidptr
 	export_handle voidptr
 	import_handle voidptr
+	dev_get_attr  voidptr
 }
 
 struct VmmDriverApiCache {
@@ -101,6 +110,7 @@ fn vmm_load_api() ?VmmDriverApi {
 		release_phys:  C.dlsym(h, c'cuMemRelease')
 		export_handle: C.dlsym(h, c'cuMemExportToShareableHandle')
 		import_handle: C.dlsym(h, c'cuMemImportFromShareableHandle')
+		dev_get_attr:  C.dlsym(h, c'cuDeviceGetAttribute')
 	}
 	if api.reserve == unsafe { nil } || api.free_va == unsafe { nil }
 		|| api.granularity == unsafe { nil } || api.create_phys == unsafe { nil }
@@ -182,29 +192,120 @@ pub fn vmm_create_physical(size u64, device int) !u64 {
 	return handle
 }
 
-pub fn vmm_map_chunk(va u64, size u64, handle u64, device int) int {
-	api := vmm_load_api() or { return es_err_unsupported }
-	f_map := unsafe { FnCuMemMap(api.map_chunk) }
-	rc_map := f_map(va, size, 0, handle, 0)
-	if rc_map != 0 {
-		return rc_map
-	}
-	desc := CuMemAccessDesc{
+fn vmm_build_access_descs(device int, peer_ids []int) []CuMemAccessDesc {
+	mut descs := []CuMemAccessDesc{cap: 1 + peer_ids.len}
+	descs << CuMemAccessDesc{
 		location: CuMemLocation{
 			loc_type: cu_mem_location_type_device
 			id:       i32(device)
 		}
 		flags:    cu_mem_access_flags_prot_readwrite
 	}
+	for id in peer_ids {
+		if id < 0 || id == device {
+			continue
+		}
+		mut dup := false
+		for d in descs {
+			if d.location.id == i32(id) {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		descs << CuMemAccessDesc{
+			location: CuMemLocation{
+				loc_type: cu_mem_location_type_device
+				id:       i32(id)
+			}
+			flags:    cu_mem_access_flags_prot_readwrite
+		}
+	}
+	return descs
+}
+
+fn vmm_resolve_access_descs(api VmmDriverApi, device int) (int, []CuMemAccessDesc) {
+	if device < 0 {
+		eprintln('[cuda.vmm] ERROR: invalid local device=${device}')
+		return es_err_invalid_arg, []CuMemAccessDesc{}
+	}
+	$if cuda ? {
+		mut dev_count := 0
+		rc_cnt := C.cudaGetDeviceCount(&dev_count)
+		if rc_cnt != 0 {
+			eprintln('[cuda.vmm] ERROR: cudaGetDeviceCount failed (cudaError_t rc=${rc_cnt})')
+			return es_err_cuda, []CuMemAccessDesc{}
+		}
+		if device >= dev_count {
+			eprintln('[cuda.vmm] ERROR: local device=${device} out of range [0, ${dev_count})')
+			return es_err_invalid_arg, []CuMemAccessDesc{}
+		}
+		mut peers := []int{cap: if dev_count > 1 { dev_count - 1 } else { 0 }}
+		for id := 0; id < dev_count; id++ {
+			if id == device {
+				continue
+			}
+			mut can := 0
+			rc_peer := C.cudaDeviceCanAccessPeer(&can, id, device)
+			if rc_peer != 0 {
+				eprintln('[cuda.vmm] ERROR: cudaDeviceCanAccessPeer(dev=${id}, peer=${device}) failed (cudaError_t rc=${rc_peer})')
+				return es_err_cuda, []CuMemAccessDesc{}
+			}
+			if can == 0 {
+				continue
+			}
+			if api.dev_get_attr == unsafe { nil } {
+				eprintln('[cuda.vmm] WARN: cuDeviceGetAttribute unavailable; skipping peer dev=${id} for local dev=${device}')
+				continue
+			}
+			f_attr := unsafe { FnCuDeviceGetAttribute(api.dev_get_attr) }
+			mut vmm_ok := 0
+			rc_attr := f_attr(&vmm_ok, cu_device_attribute_virtual_memory_management_supported,
+				i32(id))
+			if rc_attr != 0 {
+				eprintln('[cuda.vmm] WARN: cuDeviceGetAttribute(VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, dev=${id}) failed (CUresult rc=${rc_attr}); skipping peer')
+				continue
+			}
+			if vmm_ok == 0 {
+				eprintln('[cuda.vmm] WARN: peer dev=${id} does not support CUDA VMM; skipping peer')
+				continue
+			}
+			peers << id
+		}
+		return 0, vmm_build_access_descs(device, peers)
+	}
+	_ = api
+	return 0, vmm_build_access_descs(device, []int{})
+}
+
+pub fn vmm_map_chunk(va u64, size u64, handle u64, device int) int {
+	if device < 0 {
+		eprintln('[cuda.vmm] ERROR: vmm_map_chunk invalid device=${device}')
+		return es_err_invalid_arg
+	}
+	api := vmm_load_api() or { return es_err_unsupported }
+	rc_desc, descs := vmm_resolve_access_descs(api, device)
+	if rc_desc != 0 || descs.len == 0 {
+		return if rc_desc != 0 { rc_desc } else { es_err_cuda }
+	}
+	f_map := unsafe { FnCuMemMap(api.map_chunk) }
+	rc_map := f_map(va, size, 0, handle, 0)
+	if rc_map != 0 {
+		eprintln('[cuda.vmm] ERROR: cuMemMap failed (CUresult rc=${rc_map})')
+		return es_err_cuda
+	}
 	f_acc := unsafe { FnCuMemSetAccess(api.set_access) }
-	rc_acc := f_acc(va, size, &desc, 1)
+	rc_acc := f_acc(va, size, &descs[0], u64(descs.len))
 	if rc_acc != 0 {
+		eprintln('[cuda.vmm] ERROR: cuMemSetAccess failed (CUresult rc=${rc_acc})')
 		f_unmap := unsafe { FnCuMemUnmap(api.unmap_chunk) }
 		rc_unmap := f_unmap(va, size)
 		if rc_unmap != 0 {
-			eprintln('[cuda.vmm] rollback cuMemUnmap failed rc=${rc_unmap}')
+			eprintln('[cuda.vmm] rollback cuMemUnmap failed (CUresult rc=${rc_unmap})')
 		}
-		return rc_acc
+		return es_err_cuda
 	}
 	return 0
 }
@@ -285,4 +386,3 @@ pub fn vmm_import_posix_fd(fd int) !u64 {
 	}
 	return handle
 }
-

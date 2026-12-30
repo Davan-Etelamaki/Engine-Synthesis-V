@@ -613,7 +613,7 @@ run_verify() {
                         # within exact 6-slot budget so slow ccov/vcov never starves compliance.
                         chain_cov_comp=0
                         mut_pre_jobs=0
-                        comp_jobs=1
+                        comp_jobs=2
                         cov_spills_jobs=1
                         cov_jobs=1
                         spills_jobs=1
@@ -623,7 +623,7 @@ run_verify() {
                             gpu_jobs=1
                         else
                             build_jobs=0
-                            gpu_jobs=2
+                            gpu_jobs=1
                         fi
                         cpu_jobs=$(( max_total_jobs - build_jobs - comp_jobs - cov_spills_jobs - gpu_jobs ))
                         if (( cpu_jobs < 1 )); then cpu_jobs=1; fi
@@ -648,21 +648,11 @@ run_verify() {
                 elif [[ "${mode}" == "required" ]]; then
                     cov_spills_jobs=1
                     comp_jobs=1
-                    if (( max_total_jobs >= 6 )); then
-                        if (( build_jobs >= 2 )); then
-                            gpu_jobs=1
-                            gpu_run_jobs=1
-                        elif (( build_jobs == 1 )); then
-                            gpu_jobs=2
-                            gpu_run_jobs=1
-                        else
-                            gpu_jobs=3
-                            gpu_run_jobs=1
-                        fi
-                    else
-                        gpu_jobs=1
-                        gpu_run_jobs=1
+                    if (( max_total_jobs >= 6 && build_jobs == 0 )); then
+                        comp_jobs=2
                     fi
+                    gpu_jobs=1
+                    gpu_run_jobs=1
                     cov_jobs="${cov_spills_jobs}"
                     spills_jobs="${cov_spills_jobs}"
                 else

@@ -438,3 +438,231 @@ fn test_h19_brewer_nash_tenant_hmac_radix_isolation() {
 	assert radix_secret_is_nonzero(rt_bare.hmac_secret)
 	assert rt_bare.match_prefix_full(tokens, 4).page_ids == [40, 41]
 }
+
+fn test_h73_per_tenant_radix_node_quota_isolation_and_counts() {
+	mut rt := new_radix_tree()
+	rt.portfolio_evict_enabled = false
+	assert rt.tenant_node_quota == 0
+
+	// Default single-tenant mode stays untracked for backward compatibility.
+	assert rt.insert_prefix_with_state([u32(1), 2, 3, 4], [1], 4, -1, 0) > 0
+	assert rt.tenant_node_counts.len == 0
+	assert rt.node_tenant_slots.len == 0
+
+	// Enforce hard per-tenant quota = 2 live non-root nodes per named tenant.
+	rt.tenant_node_quota = 2
+	rt.tenant_id = 'tenant_a'
+	slot_a := rt.tenant_slot_key('tenant_a')
+	slot_b := rt.tenant_slot_key('tenant_b')
+
+	// Insert 1-block prefix -> count 1; cache hit does not increment or fail quota.
+	assert rt.insert_prefix_with_state([u32(10), 11, 12, 13], [10], 4, -1, 0) > 0
+	assert (rt.tenant_node_counts[slot_a] or { 0 }) == 1
+	assert 'tenant_a' !in rt.tenant_node_counts
+	assert rt.insert_prefix_with_state([u32(10), 11, 12, 13], [10], 4, -1, 0) > 0
+	assert (rt.tenant_node_counts[slot_a] or { 0 }) == 1
+
+	// Second distinct block fills tenant A quota (count == 2); third fails closed.
+	assert rt.insert_prefix_with_state([u32(20), 21, 22, 23], [11], 4, -1, 0) > 0
+	assert (rt.tenant_node_counts[slot_a] or { 0 }) == 2
+	fail_idx, fail_pids := rt.insert_prefix_with_state_tracked([u32(30), 31, 32, 33], [12], 4, -1, 0)
+	assert fail_idx == -1 && fail_pids.len == 0
+	assert (rt.tenant_node_counts[slot_a] or { 0 }) == 2
+
+	// Tenant A hitting quota cannot block or exhaust Tenant B's own quota.
+	rt.tenant_id = 'tenant_b'
+	// Zero-node tenant calling evict must never touch Tenant A.
+	empty_ev, _ := rt.evict_lru_with_checkpoints(1)
+	assert empty_ev.len == 0
+	assert (rt.tenant_node_counts[slot_a] or { 0 }) == 2
+	empty_gdsf := rt.evict_vram_gdsf(1, GdsfEvictConfig{})
+	assert empty_gdsf.victims.len == 0
+	assert (rt.tenant_node_counts[slot_a] or { 0 }) == 2
+
+	assert rt.insert_prefix_with_state([u32(10), 11, 12, 13, 14, 15, 16, 17], [20, 21], 4, -1, 0) > 0
+	assert (rt.tenant_node_counts[slot_b] or { 0 }) == 2
+	assert 'tenant_b' !in rt.tenant_node_counts
+	// Tenant B partial-prefix insert beyond quota fails closed without leaking count > 2.
+	fail_b, fail_b_pids := rt.insert_prefix_with_state_tracked([u32(40), 41, 42, 43], [22], 4, -1, 0)
+	assert fail_b == -1 && fail_b_pids.len == 0
+	assert (rt.tenant_node_counts[slot_b] or { 0 }) == 2
+
+	// Tenant-scoped compaction shrinks Tenant B count 2 -> 1 without touching Tenant A.
+	comp := rt.compact_interior_checkpoints()
+	assert comp.compacted_nodes == 1
+	assert (rt.tenant_node_counts[slot_b] or { 0 }) == 1
+	assert (rt.tenant_node_counts[slot_a] or { 0 }) == 2
+
+	// Tenant B can now insert a new block up to quota = 2, then evict strictly its own nodes.
+	// GDSF evicts the compacted 2-page node first (lower cost/size_pages), emitting 2 page victims
+	// from 1 freed node and leaving node [50..53] (page 23) intact.
+	assert rt.insert_prefix_with_state([u32(50), 51, 52, 53], [23], 4, -1, 0) > 0
+	assert (rt.tenant_node_counts[slot_b] or { 0 }) == 2
+	ev_b := rt.evict_vram_gdsf(1, GdsfEvictConfig{})
+	assert ev_b.victims.len == 2
+	assert ev_b.victims[0].node_idx == ev_b.victims[1].node_idx
+	assert ev_b.victims[0].page_id == 20 && ev_b.victims[1].page_id == 21
+	assert (rt.tenant_node_counts[slot_b] or { 0 }) == 1
+	assert (rt.tenant_node_counts[slot_a] or { 0 }) == 2
+
+	// Tenant A evicts its 2 nodes via LRU + portfolio; Tenant B remains completely untouched.
+	rt.tenant_id = 'tenant_a'
+	ev_a1, _ := rt.evict_lru_with_checkpoints(1)
+	assert ev_a1.len == 1 && ev_a1[0] in [10, 11]
+	assert (rt.tenant_node_counts[slot_a] or { 0 }) == 1
+	assert (rt.tenant_node_counts[slot_b] or { 0 }) == 1
+	ev_a2, _ := rt.evict_portfolio_with_checkpoints(1, u64(0), 4, u64(262144))
+	assert ev_a2.len == 1 && ev_a2[0] in [10, 11] && ev_a2[0] != ev_a1[0]
+	assert slot_a !in rt.tenant_node_counts
+	assert rt.active_root_idx() == -1
+	assert (rt.tenant_node_counts[slot_b] or { 0 }) == 1
+
+	// Re-insert for Tenant A after full eviction & root release tracks exact counts again.
+	assert rt.insert_prefix_with_state([u32(60), 61, 62, 63], [30], 4, -1, 0) > 0
+	assert (rt.tenant_node_counts[slot_a] or { 0 }) == 1
+	// Multi-block insert that hits quota mid-prefix inserts only up to quota, returns tracked
+	// pids, and does not attach gdn_checkpoint_id / photon_coarse_len to the incomplete prefix.
+	part_idx, part_pids := rt.insert_prefix_with_state_tracked([u32(70), 71, 72, 73, 74, 75, 76,
+		77],
+		[31, 32], 4, 42, 8)
+	assert part_idx == -1 && part_pids == [31]
+	assert (rt.tenant_node_counts[slot_a] or { 0 }) == 2
+	partial_hit := rt.match_prefix_full([u32(70), 71, 72, 73], 4)
+	assert partial_hit.last_node_idx > 0
+	assert rt.nodes[partial_hit.last_node_idx].gdn_checkpoint_id == -1
+	assert rt.nodes[partial_hit.last_node_idx].photon_coarse_len == 0
+
+	// Evicting all of Tenant A's nodes frees them and releases its root slot cleanly.
+	ev_a_all, _ := rt.evict_lru_with_checkpoints(2)
+	assert ev_a_all.len == 2
+	assert slot_a !in rt.tenant_node_counts
+	assert rt.active_root_idx() == -1
+	assert rt.tenant_roots.len == 1 // Only Tenant B remains.
+
+	// Verify Tenant B data survived all Tenant A pressure and eviction untouched.
+	rt.tenant_id = 'tenant_b'
+	assert (rt.tenant_node_counts[slot_b] or { 0 }) == 1
+	hit_b := rt.match_prefix_full([u32(50), 51, 52, 53], 4)
+	assert hit_b.matched_tokens == 4 && hit_b.page_ids == [23]
+
+	// Direct release_tenant_root_idx rejects a non-empty root while live children exist.
+	root_b := rt.active_root_idx()
+	assert root_b > 0
+	assert !rt.release_tenant_root_idx(root_b)
+	assert (rt.tenant_node_counts[slot_b] or { 0 }) == 1
+	assert rt.tenant_roots.len == 1
+	// Evicting Tenant B's sole remaining node frees the node and auto-releases root_b cleanly.
+	ev_b_last, _ := rt.evict_lru_with_checkpoints(1)
+	assert ev_b_last == [23]
+	assert rt.tenant_node_counts.len == 0
+	assert rt.node_tenant_slots.len == 0
+	assert rt.tenant_roots.len == 0
+	assert rt.tenant_root_owners.len == 0
+
+	// Re-insert one node so set_cache_salt proves clearing non-empty tracking maps.
+	assert rt.insert_prefix_with_state([u32(80), 81, 82, 83], [40], 4, -1, 0) > 0
+	assert rt.tenant_node_counts.len == 1
+	assert rt.node_tenant_slots.len == 1
+
+	// set_cache_salt resets tenant_node_counts and node_tenant_slots cleanly.
+	rt.set_cache_salt(u64(0x12345), 'lora_q', 'fp16')
+	assert rt.tenant_node_counts.len == 0
+	assert rt.node_tenant_slots.len == 0
+	assert rt.tenant_roots.len == 0
+	assert rt.tenant_root_owners.len == 0
+	assert rt.tenant_node_quota == 2
+}
+
+fn test_h73_shared_heap_offload_prune_zero_secret_and_neg_quota() {
+	// 1. Negative tenant_node_quota fails closed for named tenants without creating a root.
+	mut rt_neg := new_radix_tree()
+	rt_neg.tenant_id = 'tenant_neg'
+	rt_neg.tenant_node_quota = -1
+	neg_idx, neg_pids := rt_neg.insert_prefix_with_state_tracked([u32(1), 2, 3, 4], [1], 4, -1, 0)
+	assert neg_idx == -1 && neg_pids.len == 0
+	assert rt_neg.tenant_roots.len == 0
+	assert rt_neg.tenant_node_counts.len == 0
+
+	// 2. Zero-secret struct fails closed across active_tenant_slot_key and eviction/prune helpers.
+	mut rt_zero := RadixTree{
+		tenant_id: 'tenant_z'
+	}
+	scoped_z, slot_z := rt_zero.active_tenant_slot_key()
+	assert scoped_z && slot_z == ''
+	z_lru, _ := rt_zero.evict_lru_with_checkpoints(1)
+	assert z_lru.len == 0
+	assert rt_zero.evict_vram_gdsf(1, GdsfEvictConfig{}).victims.len == 0
+	assert rt_zero.prune_orphaned_offloaded_nodes(0) == 0
+	assert rt_zero.drop_offloaded_by_phash(u64(0x99)) == 0
+
+	// 3. Shared lru_heap skip path: Tenant B is strictly older than Tenant A, yet Tenant A's
+	//    eviction skips Tenant B, evicts Tenant A's newer node, and keeps B indexed in lru_heap.
+	mut rt := new_radix_tree()
+	rt.portfolio_evict_enabled = false
+	rt.tenant_id = 'tenant_b'
+	slot_b := rt.tenant_slot_key('tenant_b')
+	node_b := rt.insert_prefix_with_state([u32(10), 11, 12, 13], [1], 4, -1, 0)
+	assert node_b > 0
+	rt.tenant_id = 'tenant_a'
+	slot_a := rt.tenant_slot_key('tenant_a')
+	node_a := rt.insert_prefix_with_state([u32(20), 21, 22, 23], [2], 4, -1, 0)
+	assert node_a > 0
+	assert rt.nodes[node_b].last_access < rt.nodes[node_a].last_access
+	rt.ensure_lru_heap()
+	ev_a, _ := rt.evict_lru_with_checkpoints(1)
+	assert ev_a == [2]
+	assert rt.nodes[node_b].alive && rt.nodes[node_b].page_id == 1
+	assert node_b in rt.lru_heap_pos
+	assert (rt.tenant_node_counts[slot_b] or { 0 }) == 1
+	assert slot_a !in rt.tenant_node_counts
+
+	// 4. prune_orphaned_offloaded_nodes Pass 1 & 2, drop_offloaded_by_phash, and drop_offloaded_node
+	//    stay strictly isolated across tenants even when offloaded_phash collides.
+	mut pt := new_page_table(4, 4, false, false)
+	rt.tier_pt = &pt
+	shared_ph := u64(0xabcd1234)
+	rt.tenant_id = 'tenant_a'
+	node_a_off := rt.insert_prefix_with_state([u32(30), 31, 32, 33], [3], 4, -1, 0)
+	assert node_a_off > 0
+	rt.nodes[node_a_off].page_id = -1
+	rt.on_node_vram_removed(node_a_off)
+	assert rt.mark_node_offloaded_ram(node_a_off, shared_ph)
+	rt.nodes[node_b].page_id = -1
+	rt.on_node_vram_removed(node_b)
+	assert rt.mark_node_offloaded_ram(node_b, shared_ph)
+
+	// Zero-node Tenant C cannot prune or drop either sibling tenant's offloaded node.
+	rt.tenant_id = 'tenant_c'
+	assert rt.prune_orphaned_offloaded_nodes(0) == 0
+	assert rt.drop_offloaded_by_phash(shared_ph) == 0
+	rt.drop_offloaded_node(node_b)
+	assert rt.nodes[node_a_off].alive && rt.nodes[node_b].alive
+
+	// Pass 1 as Tenant A reclaims only Tenant A's node; Tenant B's matching phash survives.
+	rt.tenant_id = 'tenant_a'
+	assert rt.prune_orphaned_offloaded_nodes(0) == 1
+	assert !rt.nodes[node_a_off].alive
+	assert slot_a !in rt.tenant_node_counts
+	assert rt.nodes[node_b].alive && rt.nodes[node_b].offloaded_phash == shared_ph
+	assert (rt.tenant_node_counts[slot_b] or { 0 }) == 1
+	// Direct cross-tenant drop calls as Tenant A also fail closed.
+	assert rt.drop_offloaded_by_phash(shared_ph) == 0
+	rt.drop_offloaded_node(node_b)
+	assert rt.nodes[node_b].alive
+
+	// Pass 2 as Tenant A caps only Tenant A's offloaded leaves; Tenant B's older leaf survives.
+	rt.tier_pt = unsafe { nil }
+	n_a1 := rt.insert_prefix_with_state([u32(40), 41, 42, 43], [4], 4, -1, 0)
+	n_a2 := rt.insert_prefix_with_state([u32(50), 51, 52, 53], [5], 4, -1, 0)
+	rt.nodes[n_a1].page_id = -1
+	rt.on_node_vram_removed(n_a1)
+	assert rt.mark_node_offloaded_ram(n_a1, u64(0x1111))
+	rt.nodes[n_a2].page_id = -1
+	rt.on_node_vram_removed(n_a2)
+	assert rt.mark_node_offloaded_ram(n_a2, u64(0x2222))
+	assert rt.nodes[node_b].last_access < rt.nodes[n_a1].last_access
+	assert rt.prune_orphaned_offloaded_nodes(1) == 1
+	assert (rt.tenant_node_counts[slot_a] or { 0 }) == 1
+	assert rt.nodes[node_b].alive
+	assert (rt.tenant_node_counts[slot_b] or { 0 }) == 1
+}

@@ -160,3 +160,107 @@ fn test_legitimate_public_urls_remain_allowed() {
 	assert parts.port == 8080
 	assert parts.request_uri == '/data?x=1'
 }
+
+fn test_h133_metadata_isatap_and_nat64_rfc6052_unconditionally_blocked() {
+	// Cloud metadata IPv4 & IPv6 must fail closed even when allow_loopback=true.
+	ali_meta := ['100', '100', '100', '200'].join('.')
+	for meta in [
+		'168.63.129.16',
+		'192.0.0.192',
+		'169.254.170.23',
+		'169.254.42.42',
+		'169.254.169.254',
+		ali_meta,
+		'fd00:ec2::254',
+		'fd00:ec2::23',
+		'fd20:ce::254',
+		'fd00:42::42',
+	] {
+		assert is_unconditionally_denied_outbound_ip(meta), 'must unconditionally deny metadata: ${meta}'
+		assert is_private_or_reserved_ip(meta), 'must classify metadata as reserved: ${meta}'
+		host := if meta.contains(':') { '[${meta}]' } else { meta }
+		if _ := resolve_and_pin_outbound_target('http://${host}/latest/meta-data/', true) {
+			assert false, 'allow_loopback=true must still block metadata: ${meta}'
+		}
+	}
+
+	// ISATAP (RFC 5214) variants (u/g bits 00/01/10/11 and arbitrary /64 prefixes).
+	for isatap_denied in [
+		'::0:5efe:169.254.169.254',
+		'::100:5efe:168.63.129.16',
+		'::200:5efe:169.254.169.254',
+		'::300:5efe:192.0.0.192',
+		'2606:2800:220:1:0:5efe:169.254.170.23',
+		'2606:2800:220:1:200:5efe:168.63.129.16',
+		'2606:2800:220:1:200:5efe:' + ali_meta,
+		'2606:2800:220:1:0:5efe:169.254.42.42',
+	] {
+		assert is_obfuscated_ip_literal(isatap_denied), 'must flag ISATAP literal: ${isatap_denied}'
+		assert is_private_or_reserved_ip(isatap_denied), 'must classify ISATAP as reserved: ${isatap_denied}'
+		assert is_unconditionally_denied_outbound_ip(isatap_denied), 'must deny ISATAP metadata: ${isatap_denied}'
+		if _ := resolve_and_pin_outbound_target('http://[${isatap_denied}]/x', true) {
+			assert false, 'allow_loopback=true must block ISATAP metadata: ${isatap_denied}'
+		}
+	}
+	for isatap_loop in ['::0:5efe:127.0.0.1', '::200:5efe:127.0.0.1'] {
+		assert is_obfuscated_ip_literal(isatap_loop)
+		assert is_private_or_reserved_ip(isatap_loop)
+		if _ := resolve_and_pin_outbound_target('http://[${isatap_loop}]/x', true) {
+			assert false, 'allow_loopback=true must block ISATAP loopback: ${isatap_loop}'
+		}
+	}
+	assert !is_private_or_reserved_ip('::0:5efe:8.8.8.8')
+	assert !is_unconditionally_denied_outbound_ip('::0:5efe:8.8.8.8')
+
+	// RFC 6052 NAT64 offsets /32, /40, /48, /56, /64, /96 (skipping reserved byte 8 for /40../64).
+	for nat64_denied in [
+		'64:ff9b:a9fe:a9fe::', // /32 -> 169.254.169.254
+		'64:ff9b:a83f:8110::', // /32 -> 168.63.129.16
+		'64:ff9b:00a9:fea9:00fe::', // /40 -> 169.254.169.254
+		'64:ff9b:00a8:3f81:0010::', // /40 -> 168.63.129.16
+		'64:ff9b:0000:a9fe:00a9:fe00::', // /48 -> 169.254.169.254
+		'64:ff9b:0000:c000:0000:c000::', // /48 -> 192.0.0.192
+		'64:ff9b:0000:00a9:00fe:a9fe::', // /56 -> 169.254.169.254
+		'64:ff9b:0000:00a8:003f:8110::', // /56 -> 168.63.129.16
+		'64:ff9b:0000:0000:00a9:fea9:fe00::', // /64 -> 169.254.169.254
+		'64:ff9b:0000:0000:0064:6464:c800::', // /64 -> Alibaba metadata IPv4
+		'64:ff9b:0000:0000:ffa9:fea9:fe00:1', // /64 dirty byte 8 + suffix -> 169.254.169.254
+		'64:ff9b:0808:0808:0008:0808:a9fe:a9fe', // non-canonical prefix + /96 -> 169.254.169.254
+		'64:ff9b:0100:0000:ffa9:fea9:fe00:1', // b[4]!=0, dirty byte 8 + suffix -> /64 169.254.169.254
+		'64:ff9b::169.254.169.254', // /96
+		'64:ff9b::168.63.129.16', // /96
+		'64:ff9b::192.0.0.192', // /96
+		'64:ff9b::169.254.170.23', // /96
+		'64:ff9b::169.254.42.42', // /96
+	] {
+		assert is_obfuscated_ip_literal(nat64_denied), 'must flag NAT64 literal: ${nat64_denied}'
+		assert is_private_or_reserved_ip(nat64_denied), 'must classify NAT64 as reserved: ${nat64_denied}'
+		assert is_unconditionally_denied_outbound_ip(nat64_denied), 'must deny NAT64 metadata: ${nat64_denied}'
+		if _ := resolve_and_pin_outbound_target('http://[${nat64_denied}]/x', true) {
+			assert false, 'allow_loopback=true must block NAT64 metadata: ${nat64_denied}'
+		}
+	}
+	assert is_private_or_reserved_ip('64:ff9b:7f00:0001::')
+	assert !is_private_or_reserved_ip('64:ff9b::8.8.8.8')
+	assert !is_unconditionally_denied_outbound_ip('64:ff9b::8.8.8.8')
+	assert !is_private_or_reserved_ip('64:ff9b:0808:0808::')
+	assert !is_unconditionally_denied_outbound_ip('64:ff9b:0808:0808::')
+	assert !is_private_or_reserved_ip('64:ff9b:0000:0000:0008:0808:0800::')
+	assert !is_unconditionally_denied_outbound_ip('64:ff9b:0000:0000:0008:0808:0800::')
+
+	// Positive controls: public IPv4/IPv6 unaffected; literal loopback allowed iff allow_loopback=true.
+	assert !is_private_or_reserved_ip('93.184.216.34')
+	assert !is_unconditionally_denied_outbound_ip('93.184.216.34')
+	assert !is_private_or_reserved_ip('2606:2800:220:1::')
+	assert !is_unconditionally_denied_outbound_ip('2606:2800:220:1::')
+	assert !is_unconditionally_denied_outbound_ip('::1')
+	assert is_private_or_reserved_ip('::1')
+	assert (resolve_and_pin_outbound_target('http://127.0.0.1:8080/ok', true) or { panic(err) }).pinned_ip == '127.0.0.1'
+	assert (resolve_and_pin_outbound_target('http://[::1]:8080/ok', true) or { panic(err) }).pinned_ip == '::1'
+	if _ := resolve_and_pin_outbound_target('http://127.0.0.1:8080/no', false) {
+		assert false, 'allow_loopback=false must reject 127.0.0.1'
+	}
+	if _ := resolve_and_pin_outbound_target('http://[::1]:8080/no', false) {
+		assert false, 'allow_loopback=false must reject ::1'
+	}
+}
