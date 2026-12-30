@@ -21,6 +21,35 @@ fn nc_can_flush_pending_mtp(prev_sid int, sid int, valid []bool, pos []int, mtp_
 		&& sid < mtp_lens.len && mtp_lens[sid] == prev_sid - 1
 }
 
+fn validate_nc_forward_out_tokens(out_tokens []i32, lev_meta NcSampleMeta) ! {
+	mut valid_n := out_tokens.len
+	if lev_meta.leviathan_used {
+		if lev_meta.leviathan_accepted < 0 || lev_meta.leviathan_accepted >= out_tokens.len {
+			return error('run_nemochonk_forward: invalid leviathan_accepted=${lev_meta.leviathan_accepted} for out_tokens.len=${out_tokens.len}')
+		}
+		if lev_meta.leviathan_bonus < 0 {
+			return error('run_nemochonk_forward: invalid leviathan bonus sentinel token ${lev_meta.leviathan_bonus} (all-NaN logits at row ${lev_meta.leviathan_accepted})')
+		}
+		// sample_nemochonk_leviathan_to intentionally fills rejected tail slots
+		// [accepted+1 .. rows-1] with 0xff (-1); validate only [0 .. accepted].
+		valid_n = lev_meta.leviathan_accepted + 1
+	}
+	for si := 0; si < valid_n; si++ {
+		ot := out_tokens[si]
+		if ot < 0 {
+			return error('run_nemochonk_forward: invalid argmax sentinel token ${ot} (all-NaN logits at row ${si})')
+		}
+	}
+}
+
+fn nc_effective_wide_residuals(n int) i32 {
+	return i32(if n > 0 { n } else { 3 })
+}
+
+fn nc_is_single_verify_chunk(off int, chunk int, sample_n int) bool {
+	return off == 0 && chunk == sample_n
+}
+
 // extract_batch_candidate_logits_f32 gathers cand_ids from a row-major [n_rows, vocab]
 // f32 logits buffer. Fails closed on invalid dimensions, truncated logits, or OOB token IDs.
 pub fn extract_batch_candidate_logits_f32(logits []f32, n_rows int, vocab int, cand_ids []u32) ![][]f32 {
@@ -179,11 +208,7 @@ fn nc_compute_top_logprobs_f16(logits_f16 []u16, offset int, vocab int, top_n in
 fn (mut m NemoChonkEngine) run_nemochonk_decode_body(bucket_bsz i32, stream cuda.Stream) ! {
 	cfg := m.manifest.cfg
 	h := i32(cfg.hidden_size)
-	num_res := i32(if cfg.wide_residual_num_residuals > 0 {
-		cfg.wide_residual_num_residuals
-	} else {
-		3
-	})
+	num_res := nc_effective_wide_residuals(cfg.wide_residual_num_residuals)
 	rms_eps := if cfg.rms_norm_eps > 0.0 { cfg.rms_norm_eps } else { f32(1e-5) }
 	vocab := i32(cfg.vocab_size)
 
@@ -222,11 +247,7 @@ fn (mut m NemoChonkEngine) run_nemochonk_decode_body(bucket_bsz i32, stream cuda
 fn (mut m NemoChonkEngine) run_nemochonk_verify_body(stride i32, stream cuda.Stream) ! {
 	cfg := m.manifest.cfg
 	h := i32(cfg.hidden_size)
-	num_res := i32(if cfg.wide_residual_num_residuals > 0 {
-		cfg.wide_residual_num_residuals
-	} else {
-		3
-	})
+	num_res := nc_effective_wide_residuals(cfg.wide_residual_num_residuals)
 	rms_eps := if cfg.rms_norm_eps > 0.0 { cfg.rms_norm_eps } else { f32(1e-5) }
 	vocab := i32(cfg.vocab_size)
 
@@ -315,11 +336,7 @@ pub fn (mut m NemoChonkEngine) run_nemochonk_forward(batch &infra.ForwardBatch) 
 	}
 	cfg := m.manifest.cfg
 	h := i32(cfg.hidden_size)
-	num_res := i32(if cfg.wide_residual_num_residuals > 0 {
-		cfg.wide_residual_num_residuals
-	} else {
-		3
-	})
+	num_res := nc_effective_wide_residuals(cfg.wide_residual_num_residuals)
 	rms_eps := if cfg.rms_norm_eps > 0.0 { cfg.rms_norm_eps } else { f32(1e-5) }
 	vocab := i32(cfg.vocab_size)
 	stream := m.streams.compute
@@ -886,7 +903,7 @@ pub fn (mut m NemoChonkEngine) run_nemochonk_forward(batch &infra.ForwardBatch) 
 					}
 					nc_check(nc_lmhead_proj(h_ptr, &m.nc.weights.output_lin, m.nc.scratch.logits_f16_buf,
 						m.nc.scratch.exl3_work_x, i32(chunk), h, vocab, stream), 'nc_lmhead_proj(output_lin_verify)')!
-					if m.can_nc_leviathan_verify(chunk, batch, off, lp_ptr) {
+					if nc_is_single_verify_chunk(off, chunk, sample_n) && m.can_nc_leviathan_verify(chunk, batch, off, lp_ptr) {
 						lev_meta = m.sample_nemochonk_leviathan_to(chunk, int(vocab), batch, tok_ptr,
 							stream)!
 					} else {
@@ -1054,11 +1071,7 @@ pub fn (mut m NemoChonkEngine) run_nemochonk_forward(batch &infra.ForwardBatch) 
 	}
 	kv_lens_dirty = false
 	kv_lens_needs_sync = false
-	for si, ot in out_tokens {
-		if ot < 0 {
-			return error('run_nemochonk_forward: invalid argmax sentinel token ${ot} (all-NaN logits at row ${si})')
-		}
-	}
+	validate_nc_forward_out_tokens(out_tokens, lev_meta)!
 	// Drafting is the caller's job: propose_nemochonk_mtp_draft is the single
 	// guarded path (desync check + alarm counter) after prefill/commit.
 	return infra.ForwardResult{

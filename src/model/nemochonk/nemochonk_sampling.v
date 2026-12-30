@@ -643,6 +643,9 @@ fn (mut m NemoChonkEngine) sample_nemochonk_leviathan_to(rows int, vocab int, ba
 		mut bonus_host := i32(0)
 		nc_check(cuda.memcpy_sync(voidptr(&bonus_host), voidptr(dst_tok), 4,
 			cuda.cuda_memcpy_device_to_host), 'memcpy_sync(nc_lev_bonus)')!
+		if bonus_host < 0 {
+			return error('sample_nemochonk_leviathan_to: invalid bonus sentinel token ${bonus_host} (all-NaN logits at row ${r})')
+		}
 		return NcSampleMeta{
 			leviathan_used:     true
 			leviathan_accepted: accepted
@@ -669,6 +672,9 @@ fn (mut m NemoChonkEngine) sample_nemochonk_leviathan_to(rows int, vocab int, ba
 	mut bonus_host := i32(0)
 	nc_check(cuda.memcpy_sync(voidptr(&bonus_host), voidptr(dst_tok), 4,
 		cuda.cuda_memcpy_device_to_host), 'memcpy_sync(nc_lev_bonus_all)')!
+	if bonus_host < 0 {
+		return error('sample_nemochonk_leviathan_to: invalid bonus sentinel token ${bonus_host} (all-NaN logits at row ${bonus_row})')
+	}
 	return NcSampleMeta{
 		leviathan_used:     true
 		leviathan_accepted: d_len
@@ -738,10 +744,6 @@ fn (mut m NemoChonkEngine) sample_nemochonk_logits_gpu_biased_to(rows int, vocab
 				d_out[r] = i32(best_idx)
 			}
 		}
-		return
-	}
-	if !bias_active && m.can_nc_leviathan_verify(rows, batch, seed_offset, d_lp) {
-		_ = m.sample_nemochonk_leviathan_to(rows, vocab, batch, d_out, stream)!
 		return
 	}
 	mut any_mod := bias_active

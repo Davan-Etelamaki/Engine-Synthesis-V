@@ -62,6 +62,7 @@ AFFECTED_TESTS=0
 COVERAGE_FILE=""
 OP_MODE="all"
 IMPACT_RANK=0
+PREFER_DIFF=0
 SELF_TEST=0
 INTERNAL_RUN_ONE=0
 INTERNAL_SNAP=""
@@ -90,6 +91,7 @@ Options:
   --coverage <path>    Restrict mutation sites to covered lines (LCOV SF:/DA: or TSV file\tline).
   --operators <mode>   all (default) or selective4 (ERR_GUARD, ROR, LCR, AOR).
   --impact-rank        Rank mutants by fault impact (ERR_GUARD > ROR > LCR > AOR) before limit.
+  --prefer-diff        Prioritize mutants on git diff -U0 HEAD lines (fallback: all).
   --repo <dir>         Override repository root (default: parent of scripts/).
   --self-test          Run isolated smoke test proving baseline pass, killed mutant, and cleanup.
   -h, --help           Show this help message.
@@ -296,6 +298,7 @@ while [[ $# -gt 0 ]]; do
             IMPACT_RANK=1
             shift
             ;;
+        --prefer-diff) PREFER_DIFF=1; shift ;;
         --repo)
             [[ -n "${2:-}" && -d "${2}" ]] || { echo "FATAL: --repo requires an existing directory" >&2; exit 2; }
             REPO_ROOT="$(cd "${2}" && pwd)"
@@ -969,6 +972,7 @@ EOF
         echo "SELF-TEST FAIL: non-self-test broken baseline did not fail closed (rc=${bl_rc}): ${bl_out}" >&2; exit 1
     fi
 
+    run_prefer_diff_selftest
     printf 'SELF-TEST PASS: baseline clean, %s mutant(s) killed, non-self-test baseline-fail + cov-filter + selective4 + gate positive/sabotage GREEN (%s)\n' "${killed_cnt}" "${SNAP_ROOT}"
 }
 
@@ -1056,6 +1060,10 @@ fi
 
 DISC_TSV="${SNAP_ROOT}/discovered.tsv"
 discover_mutants "${SNAP_ROOT}/repo" "${SRC_FILES[@]}" > "${DISC_TSV}"
+if [[ "${PREFER_DIFF}" -eq 1 ]]; then
+    prefer_diff_mutants "${REPO_ROOT}" "${DISC_TSV}" "${SNAP_ROOT}/discovered_diff.tsv"
+    mv -f "${SNAP_ROOT}/discovered_diff.tsv" "${DISC_TSV}"
+fi
 if [[ -n "${COVERAGE_FILE}" ]]; then
     COV_TSV="${SNAP_ROOT}/discovered_cov.tsv"
     filter_mutants_by_coverage "${COVERAGE_FILE}" "${REPO_ROOT}" "${DISC_TSV}" "${COV_TSV}"

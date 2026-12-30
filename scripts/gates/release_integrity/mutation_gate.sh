@@ -20,6 +20,9 @@ if [[ -f "${DEFAULT_REPO_ROOT}/scripts/lib/gate_helpers/gate_cache.sh" ]]; then
     # shellcheck source=../../lib/gate_helpers/gate_cache.sh
     source "${DEFAULT_REPO_ROOT}/scripts/lib/gate_helpers/gate_cache.sh"
 fi
+if [[ -f "${DEFAULT_REPO_ROOT}/scripts/lib/verify_cov/mutation_discover.sh" ]]; then
+    source "${DEFAULT_REPO_ROOT}/scripts/lib/verify_cov/mutation_discover.sh"
+fi
 REPO_ROOT="${DEFAULT_REPO_ROOT}"
 SELF_TEST=0
 MAX_MUTANTS=12
@@ -523,10 +526,15 @@ _run_gate_targets() {
         local t_hash=""
         local t_hit=0
         if [[ -n "${mut_script_hash}" ]]; then
-            t_hash="$(
-                gate_cache_emit_v_pkg_closure_nul "${root}" "${t}" \
-                    | gate_cache_hash_nul_stdin "${root}" "mut:${mut_script_hash}:${t}:b=${budget}:to=${PER_MUTANT_TIMEOUT}:s=${SEED}:aff=${AFFECTED_TESTS_MODE}"
-            )" || t_hash=""
+            local _t_dsha=""
+            if declare -F prefer_diff_target_sha >/dev/null 2>&1 && _t_dsha="$(prefer_diff_target_sha "${root}" "${t}")" && [[ -n "${_t_dsha}" ]]; then
+                t_hash="$(
+                    gate_cache_emit_v_pkg_closure_nul "${root}" "${t}" \
+                        | gate_cache_hash_nul_stdin "${root}" "mut:${mut_script_hash}:${t}:b=${budget}:to=${PER_MUTANT_TIMEOUT}:s=${SEED}:aff=${AFFECTED_TESTS_MODE}:pd=1:d=${_t_dsha}"
+                )" || t_hash=""
+            else
+                echo "WARN [mutation_gate] prefer_diff_target_sha unavailable/failed for ${t}; disabling cache" >&2
+            fi
             if [[ -n "${t_hash}" ]] && gate_cache_try_copy "${root}" "mut_${t_slug}" "${t_hash}" "${tmp_dir}/report_${idx}.jsonl"; then
                 printf '0\n' > "${tmp_dir}/rc_${idx}.txt"
                 printf 'cache_hit %s\n' "${t_hash}" > "${tmp_dir}/campaign_${idx}.log"
@@ -573,7 +581,7 @@ _run_gate_targets() {
                     --max-mutants "${budget}" \
                     --timeout "${PER_MUTANT_TIMEOUT}" \
                     --jobs "${campaign_jobs}" \
-                    --seed "${SEED}" \
+                    --seed "${SEED}" --prefer-diff \
                     "${aff_args[@]}" \
                     --gate --min-killed 1 --max-survived 0 --min-kill-pct 100 \
                     --out "${out_file}" > "${log_file}" 2>&1

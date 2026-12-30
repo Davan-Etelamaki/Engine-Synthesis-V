@@ -1,7 +1,6 @@
-// Scope: GPU test for NemoChonk multi-row speculative verify sampling with token_bitmask and logit_bias.
-// Targets: nc_verify_sample_rows, sample_nemochonk_logits_gpu_to, apply_nc_row_modifiers_f32.
-// Invariants: sample_n stays >1 under bitmask/bias with want_logprobs=false; every row enforces its
-//   own bitmask and logit_bias (including -inf + bias safety); 256 B pre/post output canaries stay intact.
+// Scope: GPU test for NemoChonk multi-row speculative verify sampling with bitmask, bias, and Leviathan early-reject/NaN guards.
+// Targets: nc_verify_sample_rows, sample_nemochonk_logits_gpu_to, apply_nc_row_modifiers_f32, sample_nemochonk_leviathan_to, validate_nc_forward_out_tokens.
+// Invariants: sample_n stays >1 under bitmask/bias; Leviathan early reject writes bonus + -1 tail accepted by validator; all-NaN bonus fails closed; 256 B canaries intact.
 module nemochonk
 
 import cuda
@@ -242,4 +241,145 @@ fn test_nemochonk_verify_multirow_bitmask_and_bias_gpu() {
 	combo_toks := nc_vb_read_tokens_checked(stream, d_arena, sample_n, can_bytes, can_val)
 	assert combo_toks.len == sample_n
 	assert combo_toks == [i32(17), 23, 39, 51]
+}
+
+fn test_nemochonk_leviathan_early_reject_tail_and_nan_gpu() {
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
+	rows := 4
+	vocab := 64
+	can_bytes := 256
+	can_val := u8(0xa5)
+
+	stream := cuda.stream_create_non_blocking()
+	assert stream != unsafe { nil }
+	f16_bytes := u64(rows * vocab * 2)
+	f32_bytes := u64(vocab * 4)
+	arena_bytes := u64(can_bytes + rows * 4 + can_bytes)
+	d_f16 := cuda.malloc_device(f16_bytes) or {
+		cuda.stream_destroy(stream)
+		assert false, 'malloc_device(f16) failed: ${err}'
+		return
+	}
+	d_f32 := cuda.malloc_device(f32_bytes) or {
+		cuda.free_device(d_f16)
+		cuda.stream_destroy(stream)
+		assert false, 'malloc_device(f32) failed: ${err}'
+		return
+	}
+	d_arena := cuda.malloc_device(arena_bytes) or {
+		cuda.free_device(d_f32)
+		cuda.free_device(d_f16)
+		cuda.stream_destroy(stream)
+		assert false, 'malloc_device(arena) failed: ${err}'
+		return
+	}
+	mut m := NemoChonkEngine{
+		ptrs:     &q4rt.ArenaScratchPtrs{}
+		bias:     &infra.LogitBiasState{}
+		aux_ring: &infra.AuxH2dRing{}
+		streams:  cuda.StreamPair{
+			compute: stream
+		}
+	}
+	m.cfg.spec_leviathan_enabled = true
+	m.nc.scratch.logits_f16_buf = d_f16
+	m.nc.scratch.logits_f32_buf = unsafe { &f32(d_f32) }
+	d_out := unsafe { &i32(u64(d_arena) + u64(can_bytes)) }
+	defer {
+		_ := cuda.stream_synchronize(stream)
+		if m.ptrs.d_lev_draft != unsafe { nil } {
+			cuda.free_device(voidptr(m.ptrs.d_lev_draft))
+		}
+		if m.ptrs.d_lev_acc != unsafe { nil } {
+			cuda.free_device(voidptr(m.ptrs.d_lev_acc))
+		}
+		if m.ptrs.d_bitmask != unsafe { nil } {
+			cuda.free_device(voidptr(m.ptrs.d_bitmask))
+		}
+		if m.bias.d_ids != unsafe { nil } {
+			cuda.free_device(voidptr(m.bias.d_ids))
+		}
+		if m.bias.d_deltas != unsafe { nil } {
+			cuda.free_device(voidptr(m.bias.d_deltas))
+		}
+		if m.bias.ids_pinned != unsafe { nil } {
+			cuda.free_host_pinned(m.bias.ids_pinned)
+		}
+		if m.bias.deltas_pinned != unsafe { nil } {
+			cuda.free_host_pinned(m.bias.deltas_pinned)
+		}
+		for i := 0; i < m.aux_ring.pinned.len; i++ {
+			if m.aux_ring.pinned[i] != unsafe { nil } {
+				cuda.free_host_pinned(m.aux_ring.pinned[i])
+			}
+			if m.aux_ring.ev[i] != unsafe { nil } {
+				cuda.event_destroy(m.aux_ring.ev[i])
+			}
+		}
+		cuda.free_device(d_arena)
+		cuda.free_device(d_f32)
+		cuda.free_device(d_f16)
+		cuda.stream_destroy(stream)
+	}
+
+	// Case A: early rejection at row 0; draft0=5 has logit -100 while token 17 has +10.
+	draft_toks := [i32(5), 6, 7]
+	mut h_f16 := []u16{len: rows * vocab}
+	for r := 0; r < rows; r++ {
+		for v := 0; v < vocab; v++ {
+			h_f16[r * vocab + v] = nc_vb_f32_to_f16(f32(-10.0) + f32(v % 5) * f32(0.1))
+		}
+		h_f16[r * vocab + 17] = nc_vb_f32_to_f16(f32(10.0))
+	}
+	h_f16[int(draft_toks[0])] = nc_vb_f32_to_f16(f32(-100.0))
+	assert cuda.memcpy_sync(d_f16, voidptr(h_f16.data), f16_bytes,
+		cuda.cuda_memcpy_host_to_device) == 0
+
+	lev_batch := infra.ForwardBatch{
+		is_prefill:          false
+		sample_last_n:       rows
+		temperature:         0.7
+		rep_penalty:         1.0
+		top_p:               1.0
+		verify_draft_tokens: draft_toks
+	}
+	assert m.can_nc_leviathan_verify(rows, &lev_batch, 0, unsafe { &f32(nil) })
+	nc_vb_poison_arena(stream, d_arena, rows, can_bytes, can_val)
+	lev_meta := m.sample_nemochonk_leviathan_to(rows, vocab, &lev_batch, d_out, stream) or {
+		assert false, 'early-reject sample_nemochonk_leviathan_to failed: ${err}'
+		return
+	}
+	assert lev_meta.leviathan_used
+	assert lev_meta.leviathan_accepted == 0
+	assert lev_meta.leviathan_bonus >= 0
+	assert lev_meta.leviathan_bonus != draft_toks[0]
+	out_tokens := nc_vb_read_tokens_checked(stream, d_arena, rows, can_bytes, can_val)
+	assert out_tokens.len == rows
+	assert out_tokens[0] == lev_meta.leviathan_bonus
+	assert out_tokens[1] == -1
+	assert out_tokens[2] == -1
+	assert out_tokens[3] == -1
+	validate_nc_forward_out_tokens(out_tokens, lev_meta) or {
+		assert false, 'validate_nc_forward_out_tokens rejected valid early-reject output: ${err}'
+	}
+
+	// Case B: all-NaN bonus row 0 (FP16 quiet NaN 0x7e00) must fail closed on sentinel -1.
+	for v := 0; v < vocab; v++ {
+		h_f16[v] = u16(0x7e00)
+	}
+	assert cuda.memcpy_sync(d_f16, voidptr(h_f16.data), f16_bytes,
+		cuda.cuda_memcpy_host_to_device) == 0
+	nc_vb_poison_arena(stream, d_arena, rows, can_bytes, can_val)
+	mut nan_err := ''
+	if _ := m.sample_nemochonk_leviathan_to(rows, vocab, &lev_batch, d_out, stream) {
+		assert false, 'all-NaN bonus row must fail closed'
+	} else {
+		nan_err = err.msg()
+	}
+	assert nan_err.contains('invalid bonus sentinel token -1'), 'unexpected error: ${nan_err}'
+	nan_toks := nc_vb_read_tokens_checked(stream, d_arena, rows, can_bytes, can_val)
+	assert nan_toks[0] == -1
+	assert nan_toks[1] == -1
+	assert nan_toks[2] == -1
+	assert nan_toks[3] == -1
 }

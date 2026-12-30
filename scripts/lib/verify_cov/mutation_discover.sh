@@ -1033,3 +1033,367 @@ equiv_triage_note() {
             printf 'inspect site manually (do not suppress without proof of equivalence)' ;;
     esac
 }
+
+# Emit SHA256 hex digest of `git diff -U0 HEAD -- <rel_file>` (or NOHEAD when not a git repo
+# or HEAD does not exist). Fails closed on git diff rc>=2 or sha256sum errors.
+prefer_diff_target_sha() {
+    local repo_root="$1"
+    local rel_file="$2"
+    local head_rc=0
+    git -C "${repo_root}" rev-parse --verify HEAD >/dev/null 2>&1 || head_rc=$?
+    if [[ "${head_rc}" -ne 0 ]]; then
+        printf 'NOHEAD\n'
+        return 0
+    fi
+    (
+        set -euo pipefail
+        local diff_file="" err_file=""
+        trap 'rm -f -- ${diff_file:+"${diff_file}"} ${err_file:+"${err_file}"}' EXIT
+        diff_file="$(mktemp "${TMPDIR:-/tmp}/esv_pdiff_sha.XXXXXX")"
+        err_file="$(mktemp "${TMPDIR:-/tmp}/esv_pdiff_sha_err.XXXXXX")"
+        local diff_rc=0
+        git -C "${repo_root}" -c core.quotepath=false diff --no-color --no-ext-diff --src-prefix=a/ --dst-prefix=b/ -U0 HEAD -- "${rel_file}" > "${diff_file}" 2> "${err_file}" || diff_rc=$?
+        case "${diff_rc}" in
+            0|1) ;;
+            *)
+                echo "FATAL: git diff failed (rc=${diff_rc}) in ${repo_root}" >&2
+                [[ -s "${err_file}" ]] && cat "${err_file}" >&2
+                exit "${diff_rc}"
+                ;;
+        esac
+        sha256sum < "${diff_file}" | awk '{print $1}'
+    )
+}
+
+# Restrict discovered mutants TSV to lines touched in `git diff -U0 HEAD`.
+# Falls back to copying in_tsv unchanged when not a git repo, no HEAD, clean tree,
+# untracked-only files, or zero discovered mutants intersect touched lines.
+# Fails closed on git diff rc>=2 or awk errors.
+prefer_diff_mutants() {
+    local repo_root="$1"
+    local in_tsv="$2"
+    local out_tsv="$3"
+    if [[ ! -s "${in_tsv}" ]]; then
+        cp -f "${in_tsv}" "${out_tsv}"
+        return 0
+    fi
+    local head_rc=0
+    git -C "${repo_root}" rev-parse --verify HEAD >/dev/null 2>&1 || head_rc=$?
+    if [[ "${head_rc}" -ne 0 ]]; then
+        cp -f "${in_tsv}" "${out_tsv}"
+        return 0
+    fi
+    local -a files=()
+    mapfile -t files < <(LC_ALL=C awk -F '\t' '$1 != "" { if (!seen[$1]++) print $1 }' "${in_tsv}")
+    if [[ "${#files[@]}" -eq 0 ]]; then
+        cp -f "${in_tsv}" "${out_tsv}"
+        return 0
+    fi
+    (
+        set -euo pipefail
+        local diff_file="" err_file="" matched_tsv=""
+        trap 'rm -f -- ${diff_file:+"${diff_file}"} ${err_file:+"${err_file}"} ${matched_tsv:+"${matched_tsv}"}' EXIT
+        diff_file="$(mktemp "${TMPDIR:-/tmp}/esv_pdiff.XXXXXX")"
+        err_file="$(mktemp "${TMPDIR:-/tmp}/esv_pdiff_err.XXXXXX")"
+        matched_tsv="$(mktemp "${TMPDIR:-/tmp}/esv_pdiff_out.XXXXXX")"
+        local diff_rc=0
+        git -C "${repo_root}" -c core.quotepath=false diff --no-color --no-ext-diff --src-prefix=a/ --dst-prefix=b/ -U0 HEAD -- "${files[@]}" > "${diff_file}" 2> "${err_file}" || diff_rc=$?
+        case "${diff_rc}" in
+            0|1) ;;
+            *)
+                echo "FATAL: git diff failed (rc=${diff_rc}) in ${repo_root}" >&2
+                [[ -s "${err_file}" ]] && cat "${err_file}" >&2
+                exit "${diff_rc}"
+                ;;
+        esac
+        if [[ ! -s "${diff_file}" ]]; then
+            cp -f "${in_tsv}" "${out_tsv}"
+            exit 0
+        fi
+        LC_ALL=C awk -F '\t' '
+            function norm_path(p) {
+                sub(/^\.\//, "", p)
+                return p
+            }
+            function parse_count(rng,    cpos) {
+                cpos = index(rng, ",")
+                return (cpos > 0) ? (substr(rng, cpos + 1) + 0) : 1
+            }
+            function parse_start(rng,    cpos) {
+                cpos = index(rng, ",")
+                return (cpos > 0) ? (substr(rng, 1, cpos - 1) + 0) : (rng + 0)
+            }
+            FNR == 1 { fidx++ }
+            fidx == 1 {
+                line = $0
+                sub(/\r$/, "", line)
+                if (rem_old > 0 || rem_new > 0) {
+                    ch = substr(line, 1, 1)
+                    if (ch == "-" && rem_old > 0) rem_old--
+                    else if (ch == "+" && rem_new > 0) rem_new--
+                    next
+                }
+                if (substr(line, 1, 11) == "diff --git ") {
+                    cur_file = ""
+                    next
+                }
+                if (line == "+++ /dev/null") {
+                    cur_file = ""
+                    next
+                }
+                if (substr(line, 1, 6) == "+++ b/") {
+                    f = substr(line, 7)
+                    sub(/\t.*$/, "", f)
+                    cur_file = norm_path(f)
+                    next
+                }
+                if (cur_file != "" && match(line, /^@@ -[0-9]+(,[0-9]+)? \+[0-9]+(,[0-9]+)? @@/)) {
+                    hdr = substr(line, 4, RLENGTH - 6)
+                    sp = index(hdr, " ")
+                    old_rng = substr(hdr, 2, sp - 2)
+                    new_rng = substr(hdr, sp + 2)
+                    rem_old = parse_count(old_rng)
+                    rem_new = parse_count(new_rng)
+                    start_ln = parse_start(new_rng)
+                    if (rem_new > 0 && start_ln > 0) {
+                        for (ln = start_ln; ln < start_ln + rem_new; ln++) {
+                            touched[cur_file SUBSEP ln] = 1
+                        }
+                    }
+                }
+                next
+            }
+            {
+                if ((norm_path($1) SUBSEP ($2 + 0)) in touched) {
+                    print
+                }
+            }
+        ' "${diff_file}" "${in_tsv}" > "${matched_tsv}"
+        if [[ -s "${matched_tsv}" ]]; then
+            mv -f "${matched_tsv}" "${out_tsv}"
+        else
+            cp -f "${in_tsv}" "${out_tsv}"
+        fi
+    )
+}
+
+# Self-test for prefer_diff_mutants and prefer_diff_target_sha covering positive filtering,
+# clean/comment/delete-only/non-git/no-HEAD fallbacks, space-containing filenames,
+# header-like content lines, target-sha HEAD-move sensitivity, temp cleanup, and git rc>=2.
+run_prefer_diff_selftest() {
+    local st_dir="${1:-}"
+    local own_tmp=0
+    if [[ -z "${st_dir}" ]]; then
+        st_dir="$(mktemp -d "${TMPDIR:-/tmp}/esv_pdiff_st.XXXXXX")"
+        own_tmp=1
+    else
+        mkdir -p "${st_dir}"
+    fi
+    (
+        set -euo pipefail
+        if [[ "${own_tmp}" -eq 1 ]]; then
+            trap 'rm -rf "${st_dir}"' EXIT
+        fi
+        local leak_tmp="${st_dir}/tmpleak"
+        mkdir -p "${leak_tmp}"
+        export TMPDIR="${leak_tmp}"
+
+        local repo="${st_dir}/repo"
+        mkdir -p "${repo}/src/pdiff"
+        cat > "${repo}/src/pdiff/a.v" <<'EOF'
+module pdiff
+pub fn calc(x int) int {
+	if x > 0 { return 1 }
+	return 0
+}
+pub fn tail(y int) bool {
+	// pad
+	return y < 10
+}
+EOF
+        git -C "${repo}" init -q
+        git -C "${repo}" config user.email "selftest@example.invalid"
+        git -C "${repo}" config user.name "selftest"
+        git -C "${repo}" add src/pdiff/a.v
+        git -C "${repo}" commit -q -m "baseline"
+
+        local base_tsv="${st_dir}/base.tsv"
+        local out_tsv="${st_dir}/out.tsv"
+        discover_mutants "${repo}" "src/pdiff/a.v" > "${base_tsv}"
+        if ! awk -F '\t' '$2 == 3 { l3 = 1 } $2 == 8 { l8 = 1 } END { exit !(l3 && l8) }' "${base_tsv}"; then
+            echo "SELF-TEST FAIL [prefer_diff]: baseline missing expected L3/L8 mutants" >&2
+            cat "${base_tsv}" >&2
+            exit 1
+        fi
+        local base_cnt
+        base_cnt="$(wc -l < "${base_tsv}" | tr -d ' ')"
+
+        # 0. Non-git directory and no-HEAD repo fallbacks preserve all discovered mutants.
+        local nongit="${st_dir}/nongit" nohead="${st_dir}/nohead"
+        mkdir -p "${nongit}/src/pdiff" "${nohead}/src/pdiff"
+        cp -f "${repo}/src/pdiff/a.v" "${nongit}/src/pdiff/a.v"
+        cp -f "${repo}/src/pdiff/a.v" "${nohead}/src/pdiff/a.v"
+        git -C "${nohead}" init -q
+        prefer_diff_mutants "${nongit}" "${base_tsv}" "${out_tsv}"
+        if ! cmp -s "${base_tsv}" "${out_tsv}" || [[ "$(prefer_diff_target_sha "${nongit}" "src/pdiff/a.v")" != "NOHEAD" ]]; then
+            echo "SELF-TEST FAIL [prefer_diff]: non-git fallback failed" >&2
+            exit 1
+        fi
+        prefer_diff_mutants "${nohead}" "${base_tsv}" "${out_tsv}"
+        if ! cmp -s "${base_tsv}" "${out_tsv}" || [[ "$(prefer_diff_target_sha "${nohead}" "src/pdiff/a.v")" != "NOHEAD" ]]; then
+            echo "SELF-TEST FAIL [prefer_diff]: no-HEAD fallback failed" >&2
+            exit 1
+        fi
+
+        # 1. Clean tree fallback preserves all discovered mutants (both L3 and L8).
+        prefer_diff_mutants "${repo}" "${base_tsv}" "${out_tsv}"
+        if ! cmp -s "${base_tsv}" "${out_tsv}"; then
+            echo "SELF-TEST FAIL [prefer_diff]: clean tree did not preserve all mutants" >&2
+            exit 1
+        fi
+
+        # 2. Positive: modify L8 only -> output contains ONLY L8 mutant(s) (zero L3 rows).
+        sed -i 's/y < 10/y < 20/' "${repo}/src/pdiff/a.v"
+        discover_mutants "${repo}" "src/pdiff/a.v" > "${st_dir}/l8.tsv"
+        prefer_diff_mutants "${repo}" "${st_dir}/l8.tsv" "${out_tsv}"
+        if [[ ! -s "${out_tsv}" ]] || ! awk -F '\t' '$2 != 8 { bad = 1 } END { exit bad + 0 }' "${out_tsv}"; then
+            echo "SELF-TEST FAIL [prefer_diff]: L8-only diff leaked non-L8 mutant(s)" >&2
+            cat "${out_tsv}" >&2
+            exit 1
+        fi
+
+        # 3. Sabotage: column-2 guard must catch L3 leaking into L8-only output.
+        if awk -F '\t' '$2 != 8 { bad = 1 } END { exit bad + 0 }' "${base_tsv}"; then
+            echo "SELF-TEST FAIL [prefer_diff]: column-2 leak check failed to catch L3 row" >&2
+            exit 1
+        fi
+
+        # 4. Comment-only diff fallback preserves all discovered mutants.
+        git -C "${repo}" checkout -q -- src/pdiff/a.v
+        printf '// comment only\n' >> "${repo}/src/pdiff/a.v"
+        discover_mutants "${repo}" "src/pdiff/a.v" > "${st_dir}/cmt.tsv"
+        prefer_diff_mutants "${repo}" "${st_dir}/cmt.tsv" "${out_tsv}"
+        if [[ "$(wc -l < "${out_tsv}" | tr -d ' ')" -ne "${base_cnt}" ]] || ! cmp -s "${st_dir}/cmt.tsv" "${out_tsv}"; then
+            echo "SELF-TEST FAIL [prefer_diff]: comment-only diff did not preserve all mutants" >&2
+            exit 1
+        fi
+
+        # 5. Deletion-only hunk (count=0, e.g. @@ -4 +3,0 @@) paired with a.v:8 edit must emit ONLY a.v:8.
+        git -C "${repo}" checkout -q -- src/pdiff/a.v
+        cat > "${repo}/src/pdiff/del.v" <<'EOF'
+module pdiff
+pub fn del_probe(a int, b int) bool {
+	x := a == 1
+	y := b == 2
+	return x && y
+}
+EOF
+        git -C "${repo}" add src/pdiff/del.v
+        git -C "${repo}" commit -q -m "add del probe"
+        sed -i '4d' "${repo}/src/pdiff/del.v"
+        sed -i 's/y < 10/y < 20/' "${repo}/src/pdiff/a.v"
+        discover_mutants "${repo}" "src/pdiff/a.v" "src/pdiff/del.v" > "${st_dir}/del.tsv"
+        prefer_diff_mutants "${repo}" "${st_dir}/del.tsv" "${out_tsv}"
+        if [[ ! -s "${out_tsv}" ]] || ! awk -F '\t' '$1 != "src/pdiff/a.v" || $2 != 8 { bad = 1 } END { exit bad + 0 }' "${out_tsv}"; then
+            echo "SELF-TEST FAIL [prefer_diff]: count=0 deletion hunk leaked non-a.v:8 mutant(s)" >&2
+            cat "${out_tsv}" >&2
+            exit 1
+        fi
+        git -C "${repo}" checkout -q -- src/pdiff/a.v src/pdiff/del.v
+
+        # 6. Sabotage: added literal `++ b/src/pdiff/a.v` (diff line `+++ b/src/pdiff/a.v`) must not hijack cur_file.
+        cat > "${repo}/src/pdiff/hdr.v" <<'EOF'
+module pdiff
+pub fn hdr_probe(x int) bool {
+	_ = '
+placeholder
+'
+	// spacer
+	// pad
+	return x > 1
+}
+EOF
+        git -C "${repo}" add src/pdiff/hdr.v
+        git -C "${repo}" commit -q -m "add hdr probe"
+        sed -i 's/^placeholder$/++ b\/src\/pdiff\/a.v/; s/x > 1/x > 2/' "${repo}/src/pdiff/hdr.v"
+        discover_mutants "${repo}" "src/pdiff/a.v" "src/pdiff/hdr.v" > "${st_dir}/hdr_all.tsv"
+        prefer_diff_mutants "${repo}" "${st_dir}/hdr_all.tsv" "${out_tsv}"
+        if [[ ! -s "${out_tsv}" ]] || ! awk -F '\t' '$1 != "src/pdiff/hdr.v" || $2 != 8 { bad = 1 } END { exit bad + 0 }' "${out_tsv}"; then
+            echo "SELF-TEST FAIL [prefer_diff]: diff header-like content line corrupted cur_file" >&2
+            cat "${out_tsv}" >&2
+            exit 1
+        fi
+        git -C "${repo}" checkout -q -- src/pdiff/hdr.v
+
+        # 7. Space-containing filename filtered cleanly alongside another file.
+        cat > "${repo}/src/pdiff/with space.v" <<'EOF'
+module pdiff
+pub fn sp_probe(z int) int {
+	if z > 0 { return 1 }
+	return 0
+}
+EOF
+        git -C "${repo}" add "src/pdiff/with space.v"
+        git -C "${repo}" commit -q -m "add space probe"
+        sed -i 's/z > 0/z > 5/' "${repo}/src/pdiff/with space.v"
+        discover_mutants "${repo}" "src/pdiff/a.v" "src/pdiff/with space.v" > "${st_dir}/sp_all.tsv"
+        prefer_diff_mutants "${repo}" "${st_dir}/sp_all.tsv" "${out_tsv}"
+        if [[ ! -s "${out_tsv}" ]] || ! awk -F '\t' '$1 != "src/pdiff/with space.v" || $2 != 3 { bad = 1 } END { exit bad + 0 }' "${out_tsv}"; then
+            echo "SELF-TEST FAIL [prefer_diff]: space-containing filename filtering failed" >&2
+            cat "${out_tsv}" >&2
+            exit 1
+        fi
+        git -C "${repo}" checkout -q -- "src/pdiff/with space.v"
+
+        # 8. Target diff SHA changes when HEAD moves while working-tree file bytes stay identical.
+        sed -i 's/y < 10/y < 20/' "${repo}/src/pdiff/a.v"
+        local sha1 sha2 sha3
+        sha1="$(prefer_diff_target_sha "${repo}" "src/pdiff/a.v")"
+        git -C "${repo}" add src/pdiff/a.v
+        git -C "${repo}" commit -q -m "advance HEAD"
+        sha2="$(prefer_diff_target_sha "${repo}" "src/pdiff/a.v")"
+        git -C "${repo}" reset -q --soft HEAD~1
+        sha3="$(prefer_diff_target_sha "${repo}" "src/pdiff/a.v")"
+        if [[ ! "${sha1}" =~ ^[0-9a-f]{64}$ || ! "${sha2}" =~ ^[0-9a-f]{64}$ || "${sha1}" == "${sha2}" || "${sha1}" != "${sha3}" ]]; then
+            echo "SELF-TEST FAIL [prefer_diff]: target sha HEAD-move sensitivity failed (sha1=${sha1} sha2=${sha2} sha3=${sha3})" >&2
+            exit 1
+        fi
+
+        # 9. Sabotage: git diff rc=2 must fail closed for both helpers and leak zero temp files.
+        local real_git mock_git git_err_rc=0 git_err_out=""
+        real_git="$(command -v git)"
+        mock_git="${st_dir}/mock_git"
+        mkdir -p "${mock_git}"
+        cat > "${mock_git}/git" <<MOCK
+#!/usr/bin/env bash
+for a in "\$@"; do
+    if [[ "\${a}" == "diff" ]]; then
+        echo "simulated git diff failure" >&2
+        exit 2
+    fi
+done
+exec "${real_git}" "\$@"
+MOCK
+        chmod +x "${mock_git}/git"
+        PATH="${mock_git}:${PATH}" prefer_diff_mutants "${repo}" "${st_dir}/l8.tsv" "${out_tsv}" 2>"${st_dir}/git_err.log" || git_err_rc=$?
+        git_err_out="$(cat "${st_dir}/git_err.log")"
+        if [[ "${git_err_rc}" -eq 0 ]] || [[ "${git_err_out}" != *"git diff failed (rc=2)"* ]]; then
+            echo "SELF-TEST FAIL [prefer_diff]: prefer_diff_mutants git diff rc=2 did not fail closed (rc=${git_err_rc}): ${git_err_out}" >&2
+            exit 1
+        fi
+        git_err_rc=0
+        PATH="${mock_git}:${PATH}" prefer_diff_target_sha "${repo}" "src/pdiff/a.v" >"${st_dir}/sha_err.out" 2>"${st_dir}/sha_err.log" || git_err_rc=$?
+        git_err_out="$(cat "${st_dir}/sha_err.log")"
+        if [[ "${git_err_rc}" -eq 0 ]] || [[ "${git_err_out}" != *"git diff failed (rc=2)"* ]]; then
+            echo "SELF-TEST FAIL [prefer_diff]: prefer_diff_target_sha git diff rc=2 did not fail closed (rc=${git_err_rc}): ${git_err_out}" >&2
+            exit 1
+        fi
+        local leaked
+        leaked="$(find "${leak_tmp}" -maxdepth 1 -name 'esv_pdiff*' | LC_ALL=C sort)"
+        if [[ -n "${leaked}" ]]; then
+            echo "SELF-TEST FAIL [prefer_diff]: leaked temp files in TMPDIR: ${leaked}" >&2
+            exit 1
+        fi
+    )
+    printf '  prefer_diff_mutants: PASS\n'
+}
