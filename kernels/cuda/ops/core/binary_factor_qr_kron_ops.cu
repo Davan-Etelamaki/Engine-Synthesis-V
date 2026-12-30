@@ -308,7 +308,7 @@ __global__ void moe_swiglu_kronecker_had_nvfp4_kernel(
         for (int j = 0; j < 16; ++j) {
             amax = fmaxf(amax, fabsf(buf_b[base + j]));
         }
-        const uint8_t sc_u8 = es_internal::es_nvfp4_f32_to_ue4m3(__fdiv_rn(amax, 6.0f));
+        const uint8_t sc_u8 = es_internal::es_nvfp4_f32_to_ue4m3(es_internal::es_fdiv6_rn_fast(amax));
         const float sc_f32 = es_internal::es_nvfp4_ue4m3_to_f32(sc_u8);
         const float inv_sc = (sc_f32 > 0.0f) ? (1.0f / sc_f32) : 0.0f;
         sc_row_out[b] = sc_u8;

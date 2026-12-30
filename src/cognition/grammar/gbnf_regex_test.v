@@ -70,6 +70,14 @@ fn test_gbnf_escape_printable_ascii_boundaries() {
 	assert gbnf_escape_class_char(u8(0x7f)) == '\\x7f'
 }
 
+fn test_byte_class_to_gbnf_atom_not_newline() {
+	mut cls := dfa.ByteClassAtom{}
+	for b in 0 .. dfa.dfa_byte_alpha {
+		cls.allowed[b] = b != int(`\n`)
+	}
+	assert byte_class_to_gbnf_atom(&cls) == '[^\\n]'
+}
+
 fn test_regex_matches_full_fast_linear_and_fallback() {
 	// Linear fast-path patterns handled by LinearByteDfa.
 	assert regex_matches_full_fast('[0-9]+', '42') or { panic(err) }
@@ -307,50 +315,50 @@ fn test_b4_all_ten_sub_issues_and_b15_overflow() {
 
 fn test_regex_matches_pattern_anchor_modes_and_reverse_fast_reject() {
 	// 1. Full anchored (^...$).
-	assert (regex_matches_pattern('^[0-9]+$', '12345') or { panic(err) })
+	assert regex_matches_pattern('^[0-9]+$', '12345') or { panic(err) }
 	assert !(regex_matches_pattern('^[0-9]+$', 'abc123def') or { panic(err) })
 	assert !(regex_matches_pattern('^$', 'x') or { panic(err) })
-	assert (regex_matches_pattern('^$', '') or { panic(err) })
+	assert regex_matches_pattern('^$', '') or { panic(err) }
 
 	// 2. Unanchored (JSON Schema substring semantics).
-	assert (regex_matches_pattern('[0-9]+', 'abc123def') or { panic(err) })
+	assert regex_matches_pattern('[0-9]+', 'abc123def') or { panic(err) }
 	assert !(regex_matches_pattern('[0-9]+', 'abcdef') or { panic(err) })
-	assert (regex_matches_pattern('[A-Z]{2}-[0-9]{3}', 'xxAB-123yy') or { panic(err) })
+	assert regex_matches_pattern('[A-Z]{2}-[0-9]{3}', 'xxAB-123yy') or { panic(err) }
 	assert !(regex_matches_pattern('[A-Z]{2}-[0-9]{3}', 'xxab-123yy') or { panic(err) })
 
 	// 3. Start-anchored only (^pat).
-	assert (regex_matches_pattern('^id_[0-9]+', 'id_42_tail') or { panic(err) })
+	assert regex_matches_pattern('^id_[0-9]+', 'id_42_tail') or { panic(err) }
 	assert !(regex_matches_pattern('^id_[0-9]+', 'xxid_42') or { panic(err) })
-	assert (regex_matches_pattern('^([a-z]{2})', 'ab99') or { panic(err) })
+	assert regex_matches_pattern('^([a-z]{2})', 'ab99') or { panic(err) }
 	assert !(regex_matches_pattern('^([a-z]{2})', '99ab') or { panic(err) })
 
 	// 4. End-anchored only (pat$).
-	assert (regex_matches_pattern('[0-9]+_end$', 'lead_77_end') or { panic(err) })
+	assert regex_matches_pattern('[0-9]+_end$', 'lead_77_end') or { panic(err) }
 	assert !(regex_matches_pattern('[0-9]+_end$', 'lead_77_endx') or { panic(err) })
-	assert (regex_matches_pattern('[A-Z]{2}$', 'abcXY') or { panic(err) })
+	assert regex_matches_pattern('[A-Z]{2}$', 'abcXY') or { panic(err) }
 	assert !(regex_matches_pattern('[A-Z]{2}$', 'abcXYz') or { panic(err) })
 
 	// 5. Escaped anchors and negated char classes stay literal (not anchors).
-	assert (regex_matches_pattern('\\^abc', 'x^abcy') or { panic(err) })
+	assert regex_matches_pattern('\\^abc', 'x^abcy') or { panic(err) }
 	assert !(regex_matches_pattern('\\^abc', 'abc') or { panic(err) })
-	assert (regex_matches_pattern('abc\\$', 'xabc$y') or { panic(err) })
+	assert regex_matches_pattern('abc\\$', 'xabc$y') or { panic(err) }
 	assert !(regex_matches_pattern('abc\\$', 'abc') or { panic(err) })
-	assert (regex_matches_pattern('[^0-9]+$', '123abc') or { panic(err) })
+	assert regex_matches_pattern('[^0-9]+$', '123abc') or { panic(err) }
 	assert !(regex_matches_pattern('[^0-9]+$', 'abc123') or { panic(err) })
-	assert (regex_matches_pattern('[a$]$', 'zz$') or { panic(err) })
-	assert (regex_matches_pattern('[a$]', 'z$z') or { panic(err) })
+	assert regex_matches_pattern('[a$]$', 'zz$') or { panic(err) }
+	assert regex_matches_pattern('[a$]', 'z$z') or { panic(err) }
 
 	// 6. Top-level alternation preserves per-branch anchors.
-	assert (regex_matches_pattern('^foo|bar$', 'fooxxx') or { panic(err) })
-	assert (regex_matches_pattern('^foo|bar$', 'xxxbar') or { panic(err) })
+	assert regex_matches_pattern('^foo|bar$', 'fooxxx') or { panic(err) }
+	assert regex_matches_pattern('^foo|bar$', 'xxxbar') or { panic(err) }
 	assert !(regex_matches_pattern('^foo|bar$', 'xfooxbarx') or { panic(err) })
 
 	// 7. Trailing-literal fast-reject via matches_reverse in regex_matches_full_fast.
-	assert (regex_matches_full_fast('a*b', 'aaaaaab') or { panic(err) })
+	assert regex_matches_full_fast('a*b', 'aaaaaab') or { panic(err) }
 	assert !(regex_matches_full_fast('a*b', 'a'.repeat(128) + 'X') or { panic(err) })
-	assert (regex_matches_full_fast('[a-z]+_ok', 'alpha_ok') or { panic(err) })
+	assert regex_matches_full_fast('[a-z]+_ok', 'alpha_ok') or { panic(err) }
 	assert !(regex_matches_full_fast('[a-z]+_ok', 'alpha_no') or { panic(err) })
-	assert (regex_matches_full_fast('^[0-9]+X$', '9X') or { panic(err) })
+	assert regex_matches_full_fast('^[0-9]+X$', '9X') or { panic(err) }
 	assert !(regex_matches_full_fast('^[0-9]+X$', '9Y') or { panic(err) })
 
 	// Sabotage check: empty pattern fails closed.

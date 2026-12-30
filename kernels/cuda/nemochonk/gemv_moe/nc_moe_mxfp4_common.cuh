@@ -323,13 +323,10 @@ __device__ __forceinline__ void nc_mxfp4_st_v2_f32(float* addr, float v0, float 
 
 __device__ __forceinline__ uint8_t nc_mxfp4_ue8m0_for_e2m1(float amax) {
     if (!(amax > 0.0f) || !isfinite(amax)) return 0u;
-    const float target = __fdiv_rn(amax, 6.0f);
-    const uint32_t bits = __float_as_uint(target);
-    uint32_t exp = (bits >> 23) & 0xFFu;
-    if ((bits & 0x7FFFFFu) != 0u) ++exp;
-    if (exp == 0u) exp = 1u;
-    if (exp >= 255u) exp = 254u;
-    return static_cast<uint8_t>(exp);
+    const uint32_t e_raw = (__float_as_uint(amax) + 0x3FFFFFu) >> 23;
+    if (e_raw <= 3u) return 1u;
+    const uint32_t exp = e_raw - 2u;
+    return static_cast<uint8_t>(exp >= 255u ? 254u : exp);
 }
 
 __device__ __forceinline__ float nc_mxfp4_ue8m0_inv_f32(uint8_t sf) {

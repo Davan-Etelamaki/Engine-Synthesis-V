@@ -103,7 +103,7 @@ __device__ __forceinline__ void moe_warp_quant128_nvfp4_dynamic(
         // Ensure ceiling invariant on the chosen scale so peak elements never clip.
         float amax4 = fmaxf(fmaxf(fabsf(o0), fabsf(o1)), fmaxf(fabsf(o2), fabsf(o3)));
         amax4 = moe_group4_max_nonneg(amax4);
-        const float need_sf = __fdiv_rn(amax4 * inv_token_scale, 6.0f);
+        const float need_sf = es_internal::es_fdiv6_rn_fast(amax4 * inv_token_scale);
         const float cur_sf = es_internal::es_nvfp4_ue4m3_to_f32(sf_u8);
         if (cur_sf < need_sf && sf_u8 < 0x7Eu) {
             sf_u8 = moe_f32_to_ue4m3_ceil(need_sf);
@@ -115,7 +115,7 @@ __device__ __forceinline__ void moe_warp_quant128_nvfp4_dynamic(
     } else {
         float amax4 = fmaxf(fmaxf(fabsf(o0), fabsf(o1)), fmaxf(fabsf(o2), fabsf(o3)));
         amax4 = moe_group4_max_nonneg(amax4);
-        const uint16_t m3 = moe_f32_to_m3bf16_ceil(__fdiv_rn(amax4, 6.0f));
+        const uint16_t m3 = moe_f32_to_m3bf16_ceil(es_internal::es_fdiv6_rn_fast(amax4));
         const float scaled_m3 = moe_m3bf16_to_f32(m3) * inv_token_scale;
         sf_u8 = moe_f32_to_ue4m3_ceil(scaled_m3);
         const float s_ceil = es_internal::es_nvfp4_ue4m3_to_f32(sf_u8);

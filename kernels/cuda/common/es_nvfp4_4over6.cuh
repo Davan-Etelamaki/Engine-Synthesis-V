@@ -73,6 +73,19 @@ __device__ __forceinline__ float2 es_nvfp4_dequant_e2m1x2(uint8_t q) {
     return __half22float2(es_nvfp4_dequant_e2m1x2_h2(q));
 }
 
+// Zero-division bit-exact IEEE-754 RN(x / 6.0f) helper (including subnormals, +/-0, +/-Inf, NaN).
+// Only subnormal-grid inputs |x| < 2^-125 with |u| % 12 == 9 hit an exact halfway tie where
+// |r| == 3 * 2^-149 and q is even; because kInv6 > 1/6, returning q preserves round-to-nearest-even.
+__device__ __forceinline__ float es_fdiv6_rn_fast(float x) {
+    constexpr float kInv6 = 1.0f / 6.0f;
+    const float q = __fmul_rn(x, kInv6);
+    const float r = __fmaf_rn(-6.0f, q, x);
+    const bool keep_q = (!isfinite(r)) || (x == 0.0f) ||
+                        (((__float_as_uint(r) & 0x7FFFFFFFu) == 3u) &&
+                         ((__float_as_uint(q) & 1u) == 0u));
+    return keep_q ? q : __fmaf_rn(r, kInv6, q);
+}
+
 __device__ __forceinline__ uint8_t es_nvfp4_f32_to_ue4m3(float v) {
     float c = (v == v) ? fminf(fmaxf(v, 0.0f), 448.0f) : 0.0f;
     __nv_fp8_e4m3 f8(c);
@@ -134,7 +147,7 @@ __device__ __forceinline__ void es_nvfp4_quant4_warp_raw(
     const float amax = amax_raw * global_scale;
 
     if (!use_4over6) {
-        const uint8_t sf6 = es_nvfp4_f32_to_ue4m3(__fdiv_rn(amax, 6.0f));
+        const uint8_t sf6 = es_nvfp4_f32_to_ue4m3(es_fdiv6_rn_fast(amax));
         const float s6 = es_nvfp4_ue4m3_to_f32(sf6);
         const float inv6_g = (s6 > 0.0f) ? (global_scale * __frcp_rn(s6)) : 0.0f;
         out_sf = sf6;
@@ -145,7 +158,7 @@ __device__ __forceinline__ void es_nvfp4_quant4_warp_raw(
 
     uint8_t sf6 = 0, sf4 = 0;
     float s6 = 0.0f, s4 = 0.0f;
-    es_nvfp4_f32x2_to_ue4m3x2(__fdiv_rn(amax, 6.0f), amax * (1.0f / 4.0f), sf6, sf4, s6, s4);
+    es_nvfp4_f32x2_to_ue4m3x2(es_fdiv6_rn_fast(amax), amax * (1.0f / 4.0f), sf6, sf4, s6, s4);
 
     const float inv6_g = (s6 > 0.0f) ? (global_scale * __frcp_rn(s6)) : 0.0f;
     const float inv4_g = (s4 > 0.0f) ? (global_scale * __frcp_rn(s4)) : 0.0f;
@@ -235,7 +248,7 @@ __device__ __forceinline__ void es_nvfp4_quant16_thread(
     }
 
     if (!use_4over6) {
-        const uint8_t sf6 = es_nvfp4_f32_to_ue4m3(__fdiv_rn(amax, 6.0f));
+        const uint8_t sf6 = es_nvfp4_f32_to_ue4m3(es_fdiv6_rn_fast(amax));
         const float s6 = es_nvfp4_ue4m3_to_f32(sf6);
         const float inv6 = (s6 > 0.0f) ? __frcp_rn(s6) : 0.0f;
         out_sf = sf6;
@@ -248,7 +261,7 @@ __device__ __forceinline__ void es_nvfp4_quant16_thread(
 
     uint8_t sf6 = 0, sf4 = 0;
     float s6 = 0.0f, s4 = 0.0f;
-    es_nvfp4_f32x2_to_ue4m3x2(__fdiv_rn(amax, 6.0f), amax * (1.0f / 4.0f), sf6, sf4, s6, s4);
+    es_nvfp4_f32x2_to_ue4m3x2(es_fdiv6_rn_fast(amax), amax * (1.0f / 4.0f), sf6, sf4, s6, s4);
     const float inv6 = (s6 > 0.0f) ? __frcp_rn(s6) : 0.0f;
     const float inv4 = (s4 > 0.0f) ? __frcp_rn(s4) : 0.0f;
 
@@ -289,7 +302,7 @@ __device__ __forceinline__ void es_nvfp4_quant16_4over6(
     __nv_fp8_e4m3& out_scale,
     uint8_t out_packed[8])
 {
-    const __nv_fp8_e4m3 sf6 = __nv_fp8_e4m3(fminf(__fdiv_rn(amax, 6.0f), 448.0f));
+    const __nv_fp8_e4m3 sf6 = __nv_fp8_e4m3(fminf(es_fdiv6_rn_fast(amax), 448.0f));
     const float s6 = (float)sf6;
     const float inv6 = (s6 > 0.0f) ? (1.0f / s6) : 0.0f;
 

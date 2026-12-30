@@ -126,7 +126,9 @@ fn (v &JVal) is_truthy() bool {
 fn (v &JVal) to_str() string {
 	return match v.kind {
 		.j_none, .j_undef { '' }
-		.j_bool { if v.b { 'True' } else { 'False' } }
+		.j_bool {
+			if v.b { 'True' } else { 'False' }
+		}
 		.j_int { v.i.str() }
 		.j_float { v.f.str() }
 		.j_str { v.s }
@@ -252,16 +254,34 @@ fn jval_eq(a &JVal, b &JVal) bool {
 
 fn jval_cmp(a &JVal, b &JVal) int {
 	if a.kind == .j_int && b.kind == .j_int {
-		return if a.i < b.i { -1 } else if a.i > b.i { 1 } else { 0 }
+		return if a.i < b.i {
+			-1
+		} else if a.i > b.i {
+			1
+		} else {
+			0
+		}
 	}
 	if (a.kind == .j_int || a.kind == .j_float) && (b.kind == .j_int || b.kind == .j_float) {
 		af := if a.kind == .j_int { f64(a.i) } else { a.f }
 		bf := if b.kind == .j_int { f64(b.i) } else { b.f }
-		return if af < bf { -1 } else if af > bf { 1 } else { 0 }
+		return if af < bf {
+			-1
+		} else if af > bf {
+			1
+		} else {
+			0
+		}
 	}
 	sa := a.to_str()
 	sb := b.to_str()
-	return if sa < sb { -1 } else if sa > sb { 1 } else { 0 }
+	return if sa < sb {
+		-1
+	} else if sa > sb {
+		1
+	} else {
+		0
+	}
 }
 
 // ===== Template Tokenizer (Text / Expr / Stmt / Comment) =====
@@ -292,20 +312,16 @@ fn tokenize_jinja_template(src string) ![]JTplTok {
 				break
 			}
 		}
-		if next_i > pos {
-			mut txt := src[pos..next_i]
-			if strip_next_leading_ws {
-				txt = txt.trim_left(' \t\r\n')
-				strip_next_leading_ws = false
-			}
-			if txt.len > 0 {
-				toks << JTplTok{
-					kind: .text
-					body: txt
-				}
-			}
-		} else if strip_next_leading_ws {
+		mut txt := src[pos..next_i]
+		if strip_next_leading_ws {
+			txt = txt.trim_left(' \t\r\n')
 			strip_next_leading_ws = false
+		}
+		if txt.len > 0 {
+			toks << JTplTok{
+				kind: .text
+				body: txt
+			}
 		}
 		if next_i >= src.len {
 			break
@@ -490,7 +506,7 @@ fn lex_jinja_expr(src string) ![]JExpTok {
 			start := i
 			for i < src.len
 				&& ((src[i] >= `a` && src[i] <= `z`) || (src[i] >= `A` && src[i] <= `Z`)
-				|| (src[i] >= `0` && src[i] <= `9`) || src[i] == `_`) {
+					|| (src[i] >= `0` && src[i] <= `9`) || src[i] == `_`) {
 				i++
 			}
 			out << JExpTok{
