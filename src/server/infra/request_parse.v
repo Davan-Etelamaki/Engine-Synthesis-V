@@ -772,26 +772,42 @@ pub fn parse_decode_mode_opt(req_map map[string]json2.Any) !string {
 	return error('invalid decode_mode "${mode}": expected default, spec, or nospec')
 }
 
-pub fn parse_prompt_logprobs_opt(req_map map[string]json2.Any) int {
-	if plp := req_map['prompt_logprobs'] {
-		match plp {
-			bool {
-				return if plp { 1 } else { 0 }
+// parse_prompt_logprobs_opt_validated enforces strict JSON integer validation
+// (matching parse_logprobs_opts top_logprobs semantics): absent/null -> 0,
+// non-negative integer clamped to <= 20, rejecting bool, string, array, object,
+// fractional/non-finite float, and negative values.
+pub fn parse_prompt_logprobs_opt_validated(req_map map[string]json2.Any) !int {
+	plp := req_map['prompt_logprobs'] or { return 0 }
+	match plp {
+		json2.Null {
+			return 0
+		}
+		int, i64, f64, f32 {
+			n := parse_strict_int_any(plp) or {
+				return error('prompt_logprobs must be a non-negative integer')
 			}
-			int, i64, f64 {
-				mut n := plp.int()
-				if n < 0 {
-					n = 0
-				}
-				if n > 20 {
-					n = 20
-				}
-				return n
+			if n < 0 {
+				return error('prompt_logprobs must be >= 0')
 			}
-			else {}
+			if n > 20 {
+				return 20
+			}
+			return n
+		}
+		else {
+			return error('prompt_logprobs must be a non-negative integer')
 		}
 	}
-	return 0
+}
+
+// parse_prompt_logprobs_opt is a compatibility wrapper for unmigrated callers
+// (e.g. server/http); invalid values log one of the two constant parser error
+// literals (no raw user payload, per Rule 43) and fall back to 0.
+pub fn parse_prompt_logprobs_opt(req_map map[string]json2.Any) int {
+	return parse_prompt_logprobs_opt_validated(req_map) or {
+		eprintln('[server] warn=invalid_prompt_logprobs err=${err.msg()}')
+		return 0
+	}
 }
 
 pub fn parse_reasoning_effort_opt(req_map map[string]json2.Any) string {

@@ -150,16 +150,15 @@ fn test_live_wiring_vision_cache_and_multimodal_radix_isolation() {
 // 3. PageTable + HostKvStreamPool + DiskTier + Scheduler + ServicePrice + SuffixPolicy
 // =========================================================================
 fn test_live_wiring_pagetable_host_kv_disk_tier_and_scheduler() {
-	// HostKvStreamPool put_page -> get_page_tracked + get_page_h2d_async + remove_page
+	// HostKvStreamPool put_page -> get_page_tracked + get_page_h2d_async_sync_info + remove_page
 	mut pool := alloc.new_host_kv_stream_pool(16, 4)
 	payload := []u8{len: 128, init: u8(index & 0xff)}
 	pool.put_page(u64(7), 0, payload) or { panic(err) }
 	got := pool.get_page_tracked(u64(7), 0) or { panic(err) }
 	assert got == payload
-	n_h2d := pool.get_page_h2d_async(u64(7), 0, unsafe { nil }, cuda.Stream(unsafe { nil })) or {
-		panic(err)
-	}
-	assert n_h2d == 128
+	n_h2d, did_sync := pool.get_page_h2d_async_sync_info(u64(7), 0, unsafe { nil },
+		cuda.Stream(unsafe { nil })) or { panic(err) }
+	assert n_h2d == 128 && !did_sync
 	st := pool.stats()
 	assert st.hits > 0 && st.restores > 0
 
@@ -342,7 +341,11 @@ fn test_live_wiring_handler_grammar_repair_auth_and_mcp() {
 			graph, relayout := csr_graph.ldg_partition_and_relayout(&raw_graph, contracts.LdgPartitionConfig{})!
 			mut relayout_passages := [][]u8{cap: raw_passages.len}
 			for new_id in 0 .. raw_passages.len {
-				orig_id := if new_id < relayout.new_to_old.len { relayout.new_to_old[new_id] } else { new_id }
+				orig_id := if new_id < relayout.new_to_old.len {
+					relayout.new_to_old[new_id]
+				} else {
+					new_id
+				}
 				relayout_passages << raw_passages[orig_id]
 			}
 			pmap := csr_graph.build_passage_offset_map(relayout_passages)

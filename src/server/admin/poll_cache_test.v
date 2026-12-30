@@ -1,5 +1,5 @@
 // Scope: Unit tests for admin poll cache keys, health/metrics/expert-heat builders, cached poll responses, and staged host RSS watchdog eviction.
-// Targets: poll_mix_bool, poll_mix_str, compute_expert_heat_cache_key, compute_poll_cache_key, health_hardware_json, owner_loop_metrics_prometheus, expert_heatmap_metrics_json, build_expert_heat_json_body, build_health_full_body_json, serve_cached_poll_resp, run_host_rss_watchdog_eviction, host_rss_soft_trim_watermark_bytes, should_run_host_rss_soft_trim_with_gc, is_image_subsystem_idle, run_host_rss_soft_trim.
+// Targets: poll_mix_bool, poll_mix_str, compute_expert_heat_cache_key, compute_poll_cache_key, health_hardware_json, owner_loop_metrics_prometheus, expert_heatmap_metrics_json, build_expert_heat_json_body, build_health_full_body_json, serve_cached_poll_resp, run_host_rss_watchdog_eviction, host_rss_soft_trim_watermark_bytes, should_run_host_rss_soft_trim_with_gc, is_image_subsystem_idle, run_host_rss_soft_trim, canonical_trace_route_template, is_readonly_poll_path, fast_trace_route_label, parse_cluster_hosts_json.
 // Invariants: nil-safe fail-closed behavior, key sensitivity across all PollKeyRefs/options, A-B-A post-render cache skip, Content-Type parity, idle/stopping guards, and Stage 1/2/3 eviction.
 // Roofline: host CPU unit tests; health/owner checks read local /proc and probe_hardware_resources_cached with zero model loads, network, or CUDA kernel launches.
 module admin
@@ -998,4 +998,47 @@ fn test_host_rss_soft_trim_watermark_cooldown_and_zero_thrash() {
 		100_000 + 2 * host_rss_soft_trim_cooldown_ms, 100_000 + host_rss_soft_trim_cooldown_ms,
 		host_rss_soft_trim_cooldown_ms)
 	assert res_gc_delta.did_trim && locks[0] == 3
+}
+
+fn test_route_labels_readonly_poll_and_cluster_hosts_json() {
+	assert is_readonly_poll_path(.get, '/health')
+	assert is_readonly_poll_path(.head, '/metrics')
+	assert is_readonly_poll_path(.get, '/health/live')
+	assert !is_readonly_poll_path(.post, '/health')
+	assert !is_readonly_poll_path(.get, '/v1/chat/completions')
+
+	assert canonical_trace_route_template('/v1/chat/completions') == '/v1/chat/completions'
+	assert canonical_trace_route_template('/admin/hosts') == '/admin/hosts'
+	assert canonical_trace_route_template('/admin/assets/app.css') == '/admin/assets/*'
+	assert canonical_trace_route_template('/v1/models/qwen') == '/v1/models/:id'
+	assert canonical_trace_route_template('/v1/cache/run/run42') == '/v1/cache/run/:id'
+	assert canonical_trace_route_template('/slots/3') == '/slots/:id'
+	assert canonical_trace_route_template('/v1/responses/resp9') == '/v1/responses/:id'
+	assert canonical_trace_route_template('/v1/image/ops') == '/v1/image/*'
+	assert canonical_trace_route_template('/v1/images/generations') == '/v1/images/*'
+	assert canonical_trace_route_template('/sdapi/v1/txt2img') == '/sdapi/*'
+	assert canonical_trace_route_template('/does/not/exist') == '/unmatched'
+
+	assert fast_trace_route_label(.get, '/health') == 'GET /health'
+	assert fast_trace_route_label(.get, '/metrics') == 'GET /metrics'
+	assert fast_trace_route_label(.get, '/v1/telemetry') == 'GET /v1/telemetry'
+	assert fast_trace_route_label(.get, '/v1/status') == 'GET /v1/status'
+	assert fast_trace_route_label(.get, '/props') == 'GET /props'
+	assert fast_trace_route_label(.get, '/api/expert-heat') == 'GET /api/expert-heat'
+	assert fast_trace_route_label(.get, '/ready') == 'GET /ready'
+	assert fast_trace_route_label(.get, '/health/ready') == 'GET /health/ready'
+	assert fast_trace_route_label(.get, '/health/live') == 'GET /health/live'
+	assert fast_trace_route_label(.get, '/health/startup') == 'GET /health/startup'
+	assert fast_trace_route_label(.get, '/ping') == 'GET /ping'
+	assert fast_trace_route_label(.post, '/health') == 'POST /health'
+	assert fast_trace_route_label(.post, '/v1/models/qwen') == 'POST /v1/models/:id'
+	assert fast_trace_route_label(.get, '/admin/assets/app.css') == 'GET /admin/assets/*'
+	assert fast_trace_route_label(.get, '/does/not/exist') == 'GET /unmatched'
+
+	assert parse_cluster_hosts_json('') == '{"hosts":[]}'
+	assert parse_cluster_hosts_json('   ,  ') == '{"hosts":[]}'
+	assert parse_cluster_hosts_json('[]') == '{"hosts":[]}'
+	assert parse_cluster_hosts_json('ftp://bad.host,http://bad host,ok\nline=http://good.local,ok\rline=http://good.local') == '{"hosts":[]}'
+	got := parse_cluster_hosts_json('gpu1=http://127.0.0.1:8889,https://example.org/api,=http://bare.local:9000,UP1=HTTP://up1.local,UP2=HTTPS://up2.local,a"b\\c=http://esc.local/q"x\\y')
+	assert got == '{"hosts":[{"label":"gpu1","url":"http://127.0.0.1:8889"},{"label":"example.org","url":"https://example.org/api"},{"label":"http://bare.local:9000","url":"http://bare.local:9000"},{"label":"UP1","url":"HTTP://up1.local"},{"label":"UP2","url":"HTTPS://up2.local"},{"label":"a\\"b\\\\c","url":"http://esc.local/q\\"x\\\\y"}]}'
 }

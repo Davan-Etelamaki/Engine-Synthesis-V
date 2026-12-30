@@ -120,6 +120,12 @@ pub fn handle_completions(mut ctx OpenAiProtocolState, req http.Request) http.Re
 	want_logprobs, top_logprobs := infra.parse_logprobs_opts(req_map) or {
 		return wire.err_resp(.bad_request, err.msg(), 'invalid_logprobs')
 	}
+	prompt_logprobs_n := infra.parse_prompt_logprobs_opt_validated(req_map) or {
+		return wire.err_resp(.bad_request, err.msg(), 'invalid_prompt_logprobs')
+	}
+	if stream && prompt_logprobs_n > 0 {
+		return wire.err_resp(.bad_request, 'prompt_logprobs is not supported when stream=true', 'invalid_prompt_logprobs')
+	}
 	if logit_bias.len > 0 {
 		stop_ids_check := ctx.cached_stop_ids(false)
 		for sid in stop_ids_check {
@@ -475,6 +481,14 @@ pub fn stream_chat_completions_map(mut ctx OpenAiProtocolState, raw_map map[stri
 	logit_bias := ctx.parse_logit_bias_with_text(req_map)
 	want_logprobs, top_logprobs := infra.parse_logprobs_opts(req_map) or {
 		infra.write_http_response_logged(mut conn, wire.err_resp(.bad_request, err.msg(), 'invalid_logprobs'), false, '/v1/chat/completions')
+		return
+	}
+	prompt_logprobs_n := infra.parse_prompt_logprobs_opt_validated(req_map) or {
+		infra.write_http_response_logged(mut conn, wire.err_resp(.bad_request, err.msg(), 'invalid_prompt_logprobs'), false, '/v1/chat/completions')
+		return
+	}
+	if prompt_logprobs_n > 0 {
+		infra.write_http_response_logged(mut conn, wire.err_resp(.bad_request, 'prompt_logprobs is not supported when stream=true', 'invalid_prompt_logprobs'), false, '/v1/chat/completions')
 		return
 	}
 	if logit_bias.len > 0 {
@@ -1114,6 +1128,14 @@ pub fn stream_completions_map(mut ctx OpenAiProtocolState, raw_map map[string]js
 	logit_bias := ctx.parse_logit_bias_with_text(req_map)
 	want_logprobs, top_logprobs := infra.parse_logprobs_opts(req_map) or {
 		infra.write_http_response_logged(mut conn, wire.err_resp(.bad_request, err.msg(), 'invalid_logprobs'), false, '/v1/completions')
+		return
+	}
+	prompt_logprobs_n := infra.parse_prompt_logprobs_opt_validated(req_map) or {
+		infra.write_http_response_logged(mut conn, wire.err_resp(.bad_request, err.msg(), 'invalid_prompt_logprobs'), false, '/v1/completions')
+		return
+	}
+	if prompt_logprobs_n > 0 {
+		infra.write_http_response_logged(mut conn, wire.err_resp(.bad_request, 'prompt_logprobs is not supported when stream=true', 'invalid_prompt_logprobs'), false, '/v1/completions')
 		return
 	}
 	if logit_bias.len > 0 {

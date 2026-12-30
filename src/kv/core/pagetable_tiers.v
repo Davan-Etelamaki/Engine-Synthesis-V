@@ -501,11 +501,11 @@ pub fn (mut pt PageTable) restore_page_from_host(seq_id u64, page_idx int, is_si
 // async H2D copy when CUDA is enabled and dst_dev is non-nil, plus CPU buffer restore.
 pub fn (mut pt PageTable) restore_page_from_host_h2d(seq_id u64, page_idx int, is_sink bool, dst_dev voidptr, stream cuda.Stream) !int {
 	if cuda.is_cuda_enabled() && dst_dev != unsafe { nil } {
-		was_compressed := pt.host_kv_pool.is_page_compressed(seq_id, page_idx)
-		nbytes := pt.host_kv_pool.get_page_h2d_async(seq_id, page_idx, dst_dev, stream)!
-		// Compressed restores already synchronize inside get_page_h2d_async before
+		nbytes, did_sync := pt.host_kv_pool.get_page_h2d_async_sync_info(seq_id, page_idx, dst_dev,
+			stream)!
+		// Compressed restores already synchronize inside get_page_h2d_async_sync_info before
 		// freeing pinned staging memory; only uncompressed async H2D needs sync here.
-		if !was_compressed {
+		if !did_sync {
 			sync_rc := cuda.stream_synchronize(stream)
 			if sync_rc != 0 {
 				return error('cudaStreamSynchronize after H2D restore failed for seq=${seq_id} page=${page_idx} (rc=${sync_rc})')

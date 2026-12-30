@@ -145,17 +145,77 @@ fn test_d1_07_prompt_logprobs_chunked_and_invariants() {
 	assert plp_arr[0] is json2.Null
 	assert plp_arr[1] is map[string]json2.Any
 
-	r_cmpl := h.handle(rlc_cov_post('/v1/completions', '{"model":"qwen4-test","prompt":"hello world","prompt_logprobs":true}'))
+	r_cmpl := h.handle(rlc_cov_post('/v1/completions', '{"model":"qwen4-test","prompt":"hello world","prompt_logprobs":1}'))
 	assert r_cmpl.status_code == 200
 	assert r_cmpl.body.contains('"prompt_logprobs":[null,')
 
-	// 3. Adversarial edge cases: empty prompt_ids, negative/huge prompt_logprobs clamped, NaN chunk sanitized
+	// 2b. Strict prompt_logprobs validation & streaming contract on /v1/completions and /v1/chat/completions (H512).
+	for bad_plp in [
+		'true',
+		'false',
+		'-5',
+		'1.5',
+		'"2"',
+		'[]',
+		'{}',
+	] {
+		r_bad := h.handle(rlc_cov_post('/v1/completions', '{"model":"qwen4-test","prompt":"hello","prompt_logprobs":${bad_plp}}'))
+		assert r_bad.status_code == 400, 'expected 400 for /v1/completions prompt_logprobs=${bad_plp}, got ${r_bad.status_code}'
+		assert r_bad.body.contains('invalid_prompt_logprobs'), 'missing invalid_prompt_logprobs for ${bad_plp}: ${r_bad.body}'
+		r_chat_bad := h.handle(rlc_cov_post('/v1/chat/completions', '{"model":"qwen4-test","messages":[{"role":"user","content":"hello"}],"prompt_logprobs":${bad_plp}}'))
+		assert r_chat_bad.status_code == 400, 'expected 400 for /v1/chat/completions prompt_logprobs=${bad_plp}, got ${r_chat_bad.status_code}'
+		assert r_chat_bad.body.contains('invalid_prompt_logprobs'), 'missing invalid_prompt_logprobs for chat ${bad_plp}: ${r_chat_bad.body}'
+	}
+	r_stream_plp := h.handle(rlc_cov_post('/v1/completions', '{"model":"qwen4-test","prompt":"hello","stream":true,"prompt_logprobs":1}'))
+	assert r_stream_plp.status_code == 400
+	assert r_stream_plp.body.contains('invalid_prompt_logprobs')
+	r_chat_stream_plp := h.handle(rlc_cov_post('/v1/chat/completions', '{"model":"qwen4-test","messages":[{"role":"user","content":"hello"}],"stream":true,"prompt_logprobs":1}'))
+	assert r_chat_stream_plp.status_code == 400
+	assert r_chat_stream_plp.body.contains('invalid_prompt_logprobs')
+
+	// Live TCP streaming endpoints reject prompt_logprobs > 0 and invalid types with HTTP 400 (never silently drop).
+	for tc in [
+		['chat',
+			'{"model":"qwen4-test","stream":true,"messages":[{"role":"user","content":"hi"}],"prompt_logprobs":1}'],
+		['chat',
+			'{"model":"qwen4-test","stream":true,"messages":[{"role":"user","content":"hi"}],"prompt_logprobs":true}'],
+		['cmpl', '{"model":"qwen4-test","stream":true,"prompt":"hi","prompt_logprobs":1}'],
+		['cmpl', '{"model":"qwen4-test","stream":true,"prompt":"hi","prompt_logprobs":-5}'],
+	] {
+		req_m := infra.decode_json_object(tc[1]) or { panic(err) }
+		mut ln := net.listen_tcp(.ip, '127.0.0.1:0') or { panic(err) }
+		port := ln.addr() or { panic(err) }.port() or { panic(err) }
+		mut cli := net.dial_tcp('127.0.0.1:${port}') or { panic(err) }
+		cli.set_read_timeout(2 * time.second)
+		mut srv := ln.accept() or { panic(err) }
+		if tc[0] == 'chat' {
+			openai.stream_chat_completions_map(mut h.openai_st, req_m, mut srv)
+		} else {
+			openai.stream_completions_map(mut h.openai_st, req_m, mut srv)
+		}
+		srv.close() or {}
+		ln.close() or {}
+		mut buf := []u8{len: 2048}
+		nr := cli.read(mut buf) or { 0 }
+		cli.close() or {}
+		raw_resp := buf[..nr].bytestr()
+		assert raw_resp.starts_with('HTTP/1.1 400'), 'expected HTTP 400 for ${tc[0]} ${tc[1]}, got: ${raw_resp}'
+		assert raw_resp.contains('invalid_prompt_logprobs'), 'missing error code for ${tc[0]}: ${raw_resp}'
+	}
+
+	// 3. Adversarial edge cases: empty prompt_ids, negative prompt_logprobs rejected by validated parser
+	//    (no contract documents clamping < 0; compat wrapper warns and returns 0 for unmigrated callers),
+	//    huge value clamped to 20, NaN chunk sanitized.
 	assert srv_http.extract_chunked_prompt_logprobs([]u32{}, 64, fn (c []u32, _ int) []f32 {
 		return []f32{len: c.len}
 	}).len == 0
 	neg_m := infra.decode_json_object('{"prompt_logprobs":-5}') or { panic(err) }
+	if _ := infra.parse_prompt_logprobs_opt_validated(neg_m) {
+		assert false, 'expected parse_prompt_logprobs_opt_validated to reject -5'
+	}
 	assert srv_http.parse_prompt_logprobs_opt(neg_m) == 0
 	huge_m := infra.decode_json_object('{"prompt_logprobs":999}') or { panic(err) }
+	assert (infra.parse_prompt_logprobs_opt_validated(huge_m) or { panic(err) }) == 20
 	assert srv_http.parse_prompt_logprobs_opt(huge_m) == 20
 	h.infra_st.transport_cfg = infra.TransportConfig{
 		...h.infra_st.transport_cfg

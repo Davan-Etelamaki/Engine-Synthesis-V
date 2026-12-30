@@ -1,6 +1,6 @@
 module http
-import contracts
 
+import contracts
 import scheduler
 import server.admin
 import server.infra
@@ -38,7 +38,7 @@ pub fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params
 	mut tpl_ctrl := scheduler.DynamicTemplateController{}
 	mut has_tpl := false
 	if tools_json.len > 0 || response_format_json.len > 0 {
-		if tc := build_template_controller(tools_json, response_format_json, loop_dec.enable_thinking) {
+		if tc := admin.build_template_controller(tools_json, response_format_json, loop_dec.enable_thinking) {
 			tpl_ctrl = tc
 			if extras.prefilled_tpl_prefix.len > 0 && tpl_ctrl.active {
 				_ = tpl_ctrl.next_fast_forward_chunk()
@@ -79,7 +79,7 @@ pub fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params
 	cfg_snap := h.cfg_store.snapshot()
 	ps := if cfg_snap.page_size > 0 { cfg_snap.page_size } else { 256 }
 	radix_tokens := build_request_radix_tokens(prompt_ids, extras.image_spans)
-	bypass_mm_cache := should_bypass_prefix_cache_for_model(extras.image_spans, h.opts.model) || extras.guest_request
+	bypass_mm_cache := admin.should_bypass_prefix_cache_for_model(extras.image_spans, h.opts.model) || extras.guest_request
 	mut has_sched_fwd := false
 	mut cached_prefix := 0
 	if !via_owner {
@@ -139,7 +139,11 @@ pub fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params
 			h.answer_now.unregister(an_req_id)
 		}
 	}
-	mut cap := if extras.capture != unsafe { nil } { unsafe { &JobCapture(extras.capture) } } else { &JobCapture{} }
+	mut cap := if extras.capture != unsafe { nil } {
+		unsafe { &JobCapture(extras.capture) }
+	} else {
+		&JobCapture{}
+	}
 	seed_state := JobForwardState{
 		kv_synced_len:          0
 		params:                 *params

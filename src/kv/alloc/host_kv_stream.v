@@ -5,6 +5,7 @@ import cuda
 import kv.codecs
 import math
 import os
+import sync
 import sys
 
 pub const host_kv_slab_bytes = u64(2 * 1024 * 1024)
@@ -259,6 +260,8 @@ pub mut:
 	swap_compressed_puts     u64
 	swap_bypass_puts         u64
 	swap_stored_bytes        u64
+mut:
+	mu &sync.Mutex = sync.new_mutex()
 }
 
 pub fn new_host_kv_stream_pool(resident_budget_pages int, max_host_mb int) HostKvStreamPool {
@@ -275,6 +278,7 @@ pub fn new_host_kv_stream_pool(resident_budget_pages int, max_host_mb int) HostK
 		staged_prefill:           map[u64][]int{}
 		spill_threshold:          codecs.host_spill_threshold(7.0, 64.0)
 		swap_compression_enabled: os.getenv('ES_HOST_KV_SWAP_COMPRESS') == '1'
+		mu:                       sync.new_mutex()
 	}
 }
 
@@ -294,9 +298,7 @@ fn (p &HostKvStreamPool) slab_alloc_size(min_size u64) !u64 {
 	}
 }
 
-// can_ever_fit reports whether an entry of `size` bytes can fit in this pool
-// after evicting existing entries, matching alloc_slab's slab_bytes rounding.
-pub fn (p &HostKvStreamPool) can_ever_fit(size u64) bool {
+fn (p &HostKvStreamPool) can_ever_fit_locked(size u64) bool {
 	if size == 0 {
 		return false
 	}
@@ -314,6 +316,17 @@ pub fn (p &HostKvStreamPool) can_ever_fit(size u64) bool {
 		return false
 	}
 	return alloc_sz <= eff_max
+}
+
+// can_ever_fit reports whether an entry of `size` bytes can fit in this pool
+// after evicting existing entries, matching alloc_slab's slab_bytes rounding.
+pub fn (p &HostKvStreamPool) can_ever_fit(size u64) bool {
+	mut mp := unsafe { &HostKvStreamPool(p) }
+	mp.mu.@lock()
+	defer {
+		mp.mu.unlock()
+	}
+	return mp.can_ever_fit_locked(size)
 }
 
 fn (mut p HostKvStreamPool) alloc_slab(min_size u64) !int {
@@ -371,6 +384,10 @@ fn (mut p HostKvStreamPool) alloc_slab(min_size u64) !int {
 }
 
 pub fn (mut p HostKvStreamPool) set_page_phash(seq_id u64, page_idx int, phash u64) {
+	p.mu.@lock()
+	defer {
+		p.mu.unlock()
+	}
 	key := host_kv_page_key(seq_id, page_idx)
 	if key in p.pages {
 		p.pages[key].phash = phash
@@ -378,8 +395,13 @@ pub fn (mut p HostKvStreamPool) set_page_phash(seq_id u64, page_idx int, phash u
 }
 
 pub fn (p &HostKvStreamPool) page_phash(seq_id u64, page_idx int) u64 {
+	mut mp := unsafe { &HostKvStreamPool(p) }
+	mp.mu.@lock()
+	defer {
+		mp.mu.unlock()
+	}
 	key := host_kv_page_key(seq_id, page_idx)
-	entry := p.pages[key] or { return 0 }
+	entry := mp.pages[key] or { return 0 }
 	return entry.phash
 }
 
@@ -429,6 +451,10 @@ pub fn (mut p HostKvStreamPool) put_page(seq_id u64, page_idx int, data []u8) ! 
 	if data.len <= 0 {
 		return error('cannot store empty host KV page')
 	}
+	p.mu.@lock()
+	defer {
+		p.mu.unlock()
+	}
 	key := host_kv_page_key(seq_id, page_idx)
 	mut compressed_buf := []u8{}
 	mut is_compressed := false
@@ -458,7 +484,7 @@ pub fn (mut p HostKvStreamPool) put_page(seq_id u64, page_idx int, data []u8) ! 
 	stored_len := if is_compressed { compressed_buf.len } else { data.len }
 	stored_ptr := if is_compressed { voidptr(compressed_buf.data) } else { voidptr(data.data) }
 	need := u64(stored_len)
-	if !p.can_ever_fit(need) {
+	if !p.can_ever_fit_locked(need) {
 		return error('HostKvStreamPool host RAM budget exceeded for size ${need} (effective_max=${p.effective_max_host_bytes()})')
 	}
 	p.access_tick++
@@ -585,7 +611,7 @@ pub fn (mut p HostKvStreamPool) put_page(seq_id u64, page_idx int, data []u8) ! 
 	}
 }
 
-pub fn (p &HostKvStreamPool) get_page(seq_id u64, page_idx int) ![]u8 {
+fn (p &HostKvStreamPool) get_page_locked(seq_id u64, page_idx int) ![]u8 {
 	key := host_kv_page_key(seq_id, page_idx)
 	entry := p.pages[key] or {
 		return error('host KV page not found for seq=${seq_id} page=${page_idx}')
@@ -607,17 +633,23 @@ pub fn (p &HostKvStreamPool) get_page(seq_id u64, page_idx int) ![]u8 {
 	return out
 }
 
-// gdsf_priority returns H_p = L + (freq * cost) / size for a host-resident page.
-pub fn (p &HostKvStreamPool) gdsf_priority(seq_id u64, page_idx int) ?f64 {
+pub fn (p &HostKvStreamPool) get_page(seq_id u64, page_idx int) ![]u8 {
+	mut mp := unsafe { &HostKvStreamPool(p) }
+	mp.mu.@lock()
+	defer {
+		mp.mu.unlock()
+	}
+	return mp.get_page_locked(seq_id, page_idx)
+}
+
+fn (p &HostKvStreamPool) gdsf_priority_locked(seq_id u64, page_idx int) ?f64 {
 	entry := p.pages[host_kv_page_key(seq_id, page_idx)] or { return none }
 	freq := if entry.access_count > 0 { entry.access_count } else { u32(1) }
 	size_p := if entry.length > 0 { entry.length } else { 1 }
 	return codecs.compute_gdsf_priority(entry.gdsf_base_l, freq, 1.0, size_p)
 }
 
-// promote_page_gdsf increments access frequency and refreshes the GDSF base clock
-// for a host-resident page upon hit or restore.
-pub fn (mut p HostKvStreamPool) promote_page_gdsf(seq_id u64, page_idx int) f64 {
+fn (mut p HostKvStreamPool) promote_page_gdsf_locked(seq_id u64, page_idx int) f64 {
 	key := host_kv_page_key(seq_id, page_idx)
 	if key !in p.pages {
 		return 0.0
@@ -631,10 +663,7 @@ pub fn (mut p HostKvStreamPool) promote_page_gdsf(seq_id u64, page_idx int) f64 
 	return codecs.compute_gdsf_priority(entry.gdsf_base_l, entry.access_count, 1.0, size_p)
 }
 
-// peek_lowest_gdsf returns the (seq_id, page_idx) of the host-resident page
-// with the lowest GDSF priority without removing it so callers can spill it to
-// DiskTier before eviction.
-pub fn (p &HostKvStreamPool) peek_lowest_gdsf() ?(u64, int) {
+fn (p &HostKvStreamPool) peek_lowest_gdsf_locked() ?(u64, int) {
 	if p.pages.len == 0 {
 		return none
 	}
@@ -644,7 +673,7 @@ pub fn (p &HostKvStreamPool) peek_lowest_gdsf() ?(u64, int) {
 	mut best_tick := u64(0xffffffffffffffff)
 	mut found := false
 	for _, entry in p.pages {
-		h_p := p.gdsf_priority(entry.seq_id, entry.page_idx) or { continue }
+		h_p := p.gdsf_priority_locked(entry.seq_id, entry.page_idx) or { continue }
 		if !found || h_p < best_h || (h_p == best_h && entry.last_access < best_tick) {
 			best_h = h_p
 			best_tick = entry.last_access
@@ -659,16 +688,26 @@ pub fn (p &HostKvStreamPool) peek_lowest_gdsf() ?(u64, int) {
 	return best_seq, best_pi
 }
 
-// evict_lowest_gdsf evicts the host-resident page with the lowest GDSF priority
-// (tie-breaking on oldest last_access), advances gdsf_clock, and returns its key tuple.
-pub fn (mut p HostKvStreamPool) evict_lowest_gdsf() ?(u64, int) {
-	if best_seq, best_pi := p.peek_lowest_gdsf() {
-		if h_p := p.gdsf_priority(best_seq, best_pi) {
+// peek_lowest_gdsf returns the (seq_id, page_idx) of the host-resident page
+// with the lowest GDSF priority without removing it so callers can spill it to
+// DiskTier before eviction.
+pub fn (p &HostKvStreamPool) peek_lowest_gdsf() ?(u64, int) {
+	mut mp := unsafe { &HostKvStreamPool(p) }
+	mp.mu.@lock()
+	defer {
+		mp.mu.unlock()
+	}
+	return mp.peek_lowest_gdsf_locked()
+}
+
+fn (mut p HostKvStreamPool) evict_lowest_gdsf_locked() ?(u64, int) {
+	if best_seq, best_pi := p.peek_lowest_gdsf_locked() {
+		if h_p := p.gdsf_priority_locked(best_seq, best_pi) {
 			if h_p > p.gdsf_clock {
 				p.gdsf_clock = h_p
 			}
 		}
-		if p.remove_page(best_seq, best_pi) {
+		if p.remove_page_locked(best_seq, best_pi) {
 			p.gdsf_evictions++
 			return best_seq, best_pi
 		}
@@ -676,41 +715,66 @@ pub fn (mut p HostKvStreamPool) evict_lowest_gdsf() ?(u64, int) {
 	return none
 }
 
+// evict_lowest_gdsf evicts the host-resident page with the lowest GDSF priority
+// (tie-breaking on oldest last_access), advances gdsf_clock, and returns its key tuple.
+pub fn (mut p HostKvStreamPool) evict_lowest_gdsf() ?(u64, int) {
+	p.mu.@lock()
+	defer {
+		p.mu.unlock()
+	}
+	return p.evict_lowest_gdsf_locked()
+}
+
 pub fn (mut p HostKvStreamPool) get_page_tracked(seq_id u64, page_idx int) ![]u8 {
-	bytes := p.get_page(seq_id, page_idx) or {
+	p.mu.@lock()
+	defer {
+		p.mu.unlock()
+	}
+	bytes := p.get_page_locked(seq_id, page_idx) or {
 		p.misses++
 		return err
 	}
-	_ = p.promote_page_gdsf(seq_id, page_idx)
 	p.hits++
 	p.restores++
+	_ = p.promote_page_gdsf_locked(seq_id, page_idx)
 	return bytes
 }
 
-pub fn (mut p HostKvStreamPool) get_page_h2d_async(seq_id u64, page_idx int, dst_dev voidptr, stream cuda.Stream) !int {
+// get_page_h2d_async_sync_info looks up the page once under p.mu and returns
+// (nbytes, did_sync). did_sync is true iff this call already synchronized
+// `stream` (compressed CUDA H2D path before releasing pinned staging memory).
+pub fn (mut p HostKvStreamPool) get_page_h2d_async_sync_info(seq_id u64, page_idx int, dst_dev voidptr, stream cuda.Stream) !(int, bool) {
 	key := host_kv_page_key(seq_id, page_idx)
+	p.mu.@lock()
 	entry := p.pages[key] or {
 		p.misses++
+		p.mu.unlock()
 		return error('host KV page not found for seq=${seq_id} page=${page_idx}')
 	}
+	mut out_len := 0
+	mut did_sync := false
 	if entry.compressed {
 		if p.swap_codec == unsafe { nil } {
 			p.misses++
+			p.mu.unlock()
 			return error('host KV page seq=${seq_id} page=${page_idx} is compressed but swap_codec is nil')
 		}
 		if cuda.is_cuda_enabled() && cuda.stream_is_capturing(stream) {
 			p.misses++
-			return error('compressed get_page_h2d_async unsupported during CUDA-graph capture')
+			p.mu.unlock()
+			return error('compressed get_page_h2d_async_sync_info unsupported during CUDA-graph capture')
 		}
 		mut frame := []u8{len: entry.length}
 		src_raw := unsafe { voidptr(u64(p.slabs[entry.slab_idx].base) + u64(entry.offset)) }
 		unsafe { sys.c_memcpy(frame.data, src_raw, u64(entry.length)) }
 		decoded := p.swap_codec.decompress_page(frame) or {
 			p.misses++
+			p.mu.unlock()
 			return err
 		}
 		if entry.raw_length > 0 && decoded.len != entry.raw_length {
 			p.misses++
+			p.mu.unlock()
 			return error('compressed host KV page seq=${seq_id} page=${page_idx} decoded length mismatch: ${decoded.len} != ${entry.raw_length}')
 		}
 		if cuda.is_cuda_enabled() && dst_dev != unsafe { nil } {
@@ -718,6 +782,7 @@ pub fn (mut p HostKvStreamPool) get_page_h2d_async(seq_id u64, page_idx int, dst
 			// touches pageable or freed memory.
 			pinned := cuda.malloc_host_pinned(u64(decoded.len)) or {
 				p.misses++
+				p.mu.unlock()
 				return err
 			}
 			unsafe { sys.c_memcpy(pinned, decoded.data, u64(decoded.len)) }
@@ -730,40 +795,47 @@ pub fn (mut p HostKvStreamPool) get_page_h2d_async(seq_id u64, page_idx int, dst
 			rc := cuda.memcpy_async(dst_dev, pinned, u64(decoded.len), 1, stream)
 			if rc != 0 {
 				p.misses++
+				p.mu.unlock()
 				return error('cudaMemcpyAsync H2D failed for compressed seq=${seq_id} page=${page_idx} (rc=${rc})')
 			}
 			dma_in_flight = true
+			// Release p.mu across blocking GPU sync so unrelated pool ops are not stalled.
+			p.mu.unlock()
 			sync_rc := cuda.stream_synchronize(stream)
+			p.mu.@lock()
 			if sync_rc != 0 {
 				// Quarantine pinned staging buffer on sync failure to prevent DMA UAF.
 				eprintln('[host_kv_stream] ERROR: stream_synchronize failed after compressed H2D seq=${seq_id} page=${page_idx} (rc=${sync_rc}); retaining pinned staging buffer')
 				p.misses++
+				p.mu.unlock()
 				return error('stream_synchronize failed after compressed H2D seq=${seq_id} page=${page_idx} (rc=${sync_rc})')
 			}
 			dma_in_flight = false
 			p.h2d_bytes_copied += u64(decoded.len)
+			did_sync = true
 		}
-		_ = p.promote_page_gdsf(seq_id, page_idx)
-		p.hits++
-		p.restores++
-		return decoded.len
-	}
-	src := unsafe { voidptr(u64(p.slabs[entry.slab_idx].base) + u64(entry.offset)) }
-	if cuda.is_cuda_enabled() && dst_dev != unsafe { nil } {
-		// kind=1 is cudaMemcpyHostToDevice
-		rc := cuda.memcpy_async(dst_dev, src, u64(entry.length), 1, stream)
-		if rc != 0 {
-			return error('cudaMemcpyAsync H2D failed for seq=${seq_id} page=${page_idx} (rc=${rc})')
+		out_len = decoded.len
+	} else {
+		src := unsafe { voidptr(u64(p.slabs[entry.slab_idx].base) + u64(entry.offset)) }
+		if cuda.is_cuda_enabled() && dst_dev != unsafe { nil } {
+			// kind=1 is cudaMemcpyHostToDevice
+			rc := cuda.memcpy_async(dst_dev, src, u64(entry.length), 1, stream)
+			if rc != 0 {
+				p.mu.unlock()
+				return error('cudaMemcpyAsync H2D failed for seq=${seq_id} page=${page_idx} (rc=${rc})')
+			}
+			p.h2d_bytes_copied += u64(entry.length)
 		}
-		p.h2d_bytes_copied += u64(entry.length)
+		out_len = entry.length
 	}
-	_ = p.promote_page_gdsf(seq_id, page_idx)
 	p.hits++
 	p.restores++
-	return entry.length
+	_ = p.promote_page_gdsf_locked(seq_id, page_idx)
+	p.mu.unlock()
+	return out_len, did_sync
 }
 
-pub fn (mut p HostKvStreamPool) remove_page(seq_id u64, page_idx int) bool {
+fn (mut p HostKvStreamPool) remove_page_locked(seq_id u64, page_idx int) bool {
 	key := host_kv_page_key(seq_id, page_idx)
 	if entry := p.pages[key] {
 		_ = p.extent_alloc.free_extent(entry.slab_idx, entry.offset, u64(entry.length)) or {
@@ -791,30 +863,41 @@ pub fn (mut p HostKvStreamPool) remove_page(seq_id u64, page_idx int) bool {
 	return false
 }
 
+pub fn (mut p HostKvStreamPool) remove_page(seq_id u64, page_idx int) bool {
+	p.mu.@lock()
+	defer {
+		p.mu.unlock()
+	}
+	return p.remove_page_locked(seq_id, page_idx)
+}
+
 pub fn (p &HostKvStreamPool) stats() HostKvPoolStats {
+	mut mp := unsafe { &HostKvStreamPool(p) }
+	mp.mu.@lock()
+	defer {
+		mp.mu.unlock()
+	}
 	return HostKvPoolStats{
-		resident_pages:   p.hot_tracker.resident_count()
-		stored_pages:     p.pages.len
-		used_host_bytes:  p.used_host_bytes
-		max_host_bytes:   p.max_host_bytes
-		puts:             p.puts
-		hits:             p.hits
-		misses:           p.misses
-		restores:         p.restores
-		h2d_bytes_copied: p.h2d_bytes_copied
-		gdsf_evictions:   p.gdsf_evictions
+		resident_pages:   mp.hot_tracker.resident_count()
+		stored_pages:     mp.pages.len
+		used_host_bytes:  mp.used_host_bytes
+		max_host_bytes:   mp.max_host_bytes
+		puts:             mp.puts
+		hits:             mp.hits
+		misses:           mp.misses
+		restores:         mp.restores
+		h2d_bytes_copied: mp.h2d_bytes_copied
+		gdsf_evictions:   mp.gdsf_evictions
 	}
 }
 
 pub fn (p &HostKvStreamPool) has_page(seq_id u64, page_idx int) bool {
-	return host_kv_page_key(seq_id, page_idx) in p.pages
-}
-
-// is_page_compressed reports whether a stored host page is zstd-compressed
-// (meaning get_page_h2d_async already synchronizes before releasing pinned staging).
-pub fn (p &HostKvStreamPool) is_page_compressed(seq_id u64, page_idx int) bool {
-	entry := p.pages[host_kv_page_key(seq_id, page_idx)] or { return false }
-	return entry.compressed
+	mut mp := unsafe { &HostKvStreamPool(p) }
+	mp.mu.@lock()
+	defer {
+		mp.mu.unlock()
+	}
+	return host_kv_page_key(seq_id, page_idx) in mp.pages
 }
 
 // should_spill_to_disk reports whether host RAM usage plus extra_bytes crosses
@@ -822,29 +905,46 @@ pub fn (p &HostKvStreamPool) is_page_compressed(seq_id u64, page_idx int) bool {
 // Faster SSDs (threshold near 1.0) trigger proactive spilling earlier (75% of
 // budget), while slow SSDs (threshold near 4/3) wait until 100% of budget.
 pub fn (p &HostKvStreamPool) should_spill_to_disk(extra_bytes u64) bool {
-	eff_max_bytes := p.effective_max_host_bytes()
+	mut mp := unsafe { &HostKvStreamPool(p) }
+	mp.mu.@lock()
+	defer {
+		mp.mu.unlock()
+	}
+	eff_max_bytes := mp.effective_max_host_bytes()
 	if eff_max_bytes == 0 {
 		return false
 	}
 	max_thresh := 1.0 + 1.0 / 3.0
-	mut thresh := p.spill_threshold
+	mut thresh := mp.spill_threshold
 	if math.is_nan(thresh) || math.is_inf(thresh, 0) || thresh < 1.0 {
 		thresh = 1.0
 	} else if thresh > max_thresh {
 		thresh = max_thresh
 	}
 	trigger_bytes := u64(f64(eff_max_bytes) * (thresh / max_thresh))
-	effective_bytes := p.used_host_bytes + extra_bytes
+	effective_bytes := mp.used_host_bytes + extra_bytes
 	return effective_bytes > 0 && effective_bytes >= trigger_bytes
 }
 
 pub fn (mut p HostKvStreamPool) touch_hot_slot(seq_id u64, page_idx int) (bool, ?u64) {
+	p.mu.@lock()
+	defer {
+		p.mu.unlock()
+	}
 	return p.hot_tracker.touch(host_kv_page_key(seq_id, page_idx))
 }
 
 // reclaim_empty_slabs unmaps/frees fully unused slabs back to the OS, remaps
 // surviving page and free-extent slab indices, and returns (freed_slabs, freed_bytes).
 pub fn (mut p HostKvStreamPool) reclaim_empty_slabs() (int, u64) {
+	p.mu.@lock()
+	defer {
+		p.mu.unlock()
+	}
+	return p.reclaim_empty_slabs_locked()
+}
+
+fn (mut p HostKvStreamPool) reclaim_empty_slabs_locked() (int, u64) {
 	if p.slabs.len == 0 || p.extent_alloc.stats().active_reserves > 0 {
 		return 0, 0
 	}
@@ -945,37 +1045,50 @@ pub fn (mut p HostKvStreamPool) reclaim_empty_slabs() (int, u64) {
 // fully empty slabs back to the OS. Returns (evicted_pages, reclaimed_bytes)
 // without double-counting evicted page bytes against freed slab bytes.
 pub fn (mut p HostKvStreamPool) evict_for_pressure_with_hook(target_free_bytes u64, on_evict fn (u64, int)) (int, u64) {
+	mut evicted_seqs := []u64{}
+	mut evicted_pis := []int{}
 	mut evicted_pages := 0
 	mut reclaimed_page_bytes := u64(0)
+	mut max_hot_ts := u64(0)
+	p.mu.@lock()
 	for reclaimed_page_bytes < target_free_bytes && p.pages.len > 0 {
-		seq_id, page_idx := p.peek_lowest_gdsf() or { break }
+		seq_id, page_idx := p.peek_lowest_gdsf_locked() or { break }
 		entry := p.pages[host_kv_page_key(seq_id, page_idx)] or { break }
-		if ev_seq, ev_pi := p.evict_lowest_gdsf() {
-			if voidptr(on_evict) != unsafe { nil } {
-				on_evict(ev_seq, ev_pi)
-			}
+		if ev_seq, ev_pi := p.evict_lowest_gdsf_locked() {
+			evicted_seqs << ev_seq
+			evicted_pis << ev_pi
 			evicted_pages++
 			reclaimed_page_bytes += u64(entry.length)
 		} else {
 			break
 		}
 	}
-	_, reclaimed_slab_bytes := p.reclaim_empty_slabs()
+	_, reclaimed_slab_bytes := p.reclaim_empty_slabs_locked()
+	if evicted_pages > 0 && p.hot_tracker.hot_shards != unsafe { nil } {
+		max_hot_ts = p.hot_tracker.hot_shards.max_stamp()
+	}
+	p.mu.unlock()
 	reclaimed_bytes := if reclaimed_slab_bytes > reclaimed_page_bytes {
 		reclaimed_slab_bytes
 	} else {
 		reclaimed_page_bytes
 	}
-	if evicted_pages > 0 && p.hot_tracker.hot_shards != unsafe { nil } {
-		max_hot_ts := p.hot_tracker.hot_shards.max_stamp()
-		if max_hot_ts > 0 {
-			eprintln('[host_kv_stream] pressure evicted=${evicted_pages} reclaimed_bytes=${reclaimed_bytes} max_hot_shard_ts=${max_hot_ts}')
+	if evicted_pages > 0 && max_hot_ts > 0 {
+		eprintln('[host_kv_stream] pressure evicted=${evicted_pages} reclaimed_bytes=${reclaimed_bytes} max_hot_shard_ts=${max_hot_ts}')
+	}
+	if voidptr(on_evict) != unsafe { nil } {
+		for i in 0 .. evicted_seqs.len {
+			on_evict(evicted_seqs[i], evicted_pis[i])
 		}
 	}
 	return evicted_pages, reclaimed_bytes
 }
 
 pub fn (mut p HostKvStreamPool) free_all() {
+	p.mu.@lock()
+	defer {
+		p.mu.unlock()
+	}
 	for mut s in p.slabs {
 		if s.base != unsafe { nil } {
 			if s.cuda_mapped {

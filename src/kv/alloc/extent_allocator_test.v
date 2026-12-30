@@ -56,19 +56,34 @@ fn test_extent_allocator_fail_closed_overlap_bounds_and_write_latch() {
 
 	// Double-free / overlap with predecessor and successor fail closed.
 	mut err_dup := false
-	_ = a.free_extent(0, 100, 50) or { err_dup = true; ExtentSpan{} }
+	_ = a.free_extent(0, 100, 50) or {
+		err_dup = true
+		ExtentSpan{}
+	}
 	assert err_dup
 	mut err_left := false
-	_ = a.free_extent(0, 150, 100) or { err_left = true; ExtentSpan{} }
+	_ = a.free_extent(0, 150, 100) or {
+		err_left = true
+		ExtentSpan{}
+	}
 	assert err_left
 	mut err_right := false
-	_ = a.free_extent(0, 50, 60) or { err_right = true; ExtentSpan{} }
+	_ = a.free_extent(0, 50, 60) or {
+		err_right = true
+		ExtentSpan{}
+	}
 	assert err_right
 	mut err_zero := false
-	_ = a.free_extent(0, 500, 0) or { err_zero = true; ExtentSpan{} }
+	_ = a.free_extent(0, 500, 0) or {
+		err_zero = true
+		ExtentSpan{}
+	}
 	assert err_zero
 	mut err_neg := false
-	_ = a.free_extent(-1, 0, 64) or { err_neg = true; ExtentSpan{} }
+	_ = a.free_extent(-1, 0, 64) or {
+		err_neg = true
+		ExtentSpan{}
+	}
 	assert err_neg
 
 	// Transactional reservation commit + abort with coalescing.
@@ -83,7 +98,10 @@ fn test_extent_allocator_fail_closed_overlap_bounds_and_write_latch() {
 	a.latch_write_error()
 	assert a.alloc_best_fit(16) == none
 	mut latched_err := false
-	_ = a.reserve_best_fit(16) or { latched_err = true; ExtentReservation{} }
+	_ = a.reserve_best_fit(16) or {
+		latched_err = true
+		ExtentReservation{}
+	}
 	assert latched_err
 }
 
@@ -145,7 +163,10 @@ fn test_extent_allocator_transactional_free_preserves_pred_on_succ_overlap() {
 	// [100, 250) touches pred [0, 100) cleanly but overlaps succ [200, 300).
 	// Must fail closed WITHOUT deleting pred [0, 100) or bumping coalesce_merges.
 	mut failed := false
-	_ = a.free_extent(0, 100, 150) or { failed = true; ExtentSpan{} }
+	_ = a.free_extent(0, 100, 150) or {
+		failed = true
+		ExtentSpan{}
+	}
 	assert failed
 
 	st := a.stats()
@@ -184,8 +205,26 @@ fn test_host_kv_stream_pool_evict_reclaim_and_chats_clear_for_pressure() {
 	pool.put_page(1, 0, p_a) or { panic(err) }
 	pool.put_page(2, 0, p_b) or { panic(err) }
 	// Promote page (1, 0) so page (2, 0) has lower GDSF priority and is evicted first.
-	_ = pool.promote_page_gdsf(1, 0)
+	_ = pool.get_page_tracked(1, 0) or { panic(err) }
 	assert pool.slabs.len == 2
+
+	// White-box checks on locked GDSF helpers (missing key + monotonic priority ordering).
+	assert pool.gdsf_priority_locked(9999, 0) == none
+	assert pool.promote_page_gdsf_locked(9999, 0) == 0.0
+	mut prio_pool := new_host_kv_stream_pool(8, 4)
+	defer {
+		prio_pool.free_all()
+	}
+	prio_pool.put_page(10, 0, []u8{len: 16, init: u8(0x01)}) or { panic(err) }
+	prio_pool.put_page(20, 0, []u8{len: 16, init: u8(0x02)}) or { panic(err) }
+	prio_pool.put_page(30, 0, []u8{len: 16, init: u8(0x03)}) or { panic(err) }
+	_ = prio_pool.promote_page_gdsf_locked(20, 0)
+	_ = prio_pool.promote_page_gdsf_locked(20, 0)
+	_ = prio_pool.promote_page_gdsf_locked(30, 0)
+	h_cold := prio_pool.gdsf_priority_locked(10, 0) or { panic('missing cold') }
+	h_mid := prio_pool.gdsf_priority_locked(30, 0) or { panic('missing mid') }
+	h_hot := prio_pool.gdsf_priority_locked(20, 0) or { panic('missing hot') }
+	assert h_cold < h_mid && h_mid < h_hot
 
 	ev1, freed1 := pool.evict_for_pressure_with_hook(u64(1024 * 1024), fn (_ u64, _ int) {})
 	assert ev1 == 1

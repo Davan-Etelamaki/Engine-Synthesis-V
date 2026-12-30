@@ -5,6 +5,7 @@
 module cuda
 
 import math
+import sys
 
 fn make_test_graph_key(bucket_rows int, max_seq_pages int, slot_id int) GraphBucketKey {
 	return GraphBucketKey{
@@ -421,4 +422,22 @@ fn test_retired_entries_retained_on_sync_fail_and_drained() {
 	}
 	r.destroy()
 	assert r.retired_entries.len == 0
+}
+
+fn test_page_align_host_pinned_bytes_plain() {
+	pg := sys.page_size()
+	page_sz := if pg > 0 { u64(pg) } else { u64(4096) }
+	assert (page_align_host_pinned_bytes(0) or { panic(err) }) == 0
+	assert (page_align_host_pinned_bytes(1) or { panic(err) }) == page_sz
+	assert (page_align_host_pinned_bytes(page_sz - 1) or { panic(err) }) == page_sz
+	assert (page_align_host_pinned_bytes(page_sz) or { panic(err) }) == page_sz
+	assert (page_align_host_pinned_bytes(page_sz + 1) or { panic(err) }) == page_sz * 2
+	max_aligned := max_u64 - page_sz + 1
+	assert (page_align_host_pinned_bytes(max_aligned) or { panic(err) }) == max_aligned
+	if _ := page_align_host_pinned_bytes(max_aligned + 1) {
+		assert false, 'expected overflow error for max_u64 - page_sz + 2'
+	}
+	if _ := page_align_host_pinned_bytes(max_u64) {
+		assert false, 'expected overflow error for max_u64'
+	}
 }

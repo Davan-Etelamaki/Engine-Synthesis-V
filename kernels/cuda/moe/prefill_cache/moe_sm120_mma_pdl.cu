@@ -1,5 +1,6 @@
 #include "es_kernels/moe.h"
 #include "common/es_pdl.cuh"
+#include "common/es_pdl_restrict.cuh"
 #include <atomic>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -478,14 +479,14 @@ __device__ __forceinline__ void self_rearming_grid_barrier(
 // guaranteed co-resident for deadlock-free grid barrier.
 __global__ __launch_bounds__(128)
 void moe_sublayer_pdl_megakernel_f16_kernel(
-    const half* __restrict__ x_f16,
-    const half* __restrict__ norm_w_f16,
-    const half* __restrict__ gate_w_f16,
-    const half* __restrict__ up_w_f16,
-    const half* __restrict__ down_w_f16,
-    half* __restrict__ out_f16,
-    float* __restrict__ scratch_inter_f32,
-    uint32_t* __restrict__ sentinel_epoch_buf,
+    const half* ES_PDL_RESTRICT x_f16,
+    const half* ES_PDL_RESTRICT norm_w_f16,
+    const half* ES_PDL_RESTRICT gate_w_f16,
+    const half* ES_PDL_RESTRICT up_w_f16,
+    const half* ES_PDL_RESTRICT down_w_f16,
+    half* ES_PDL_RESTRICT out_f16,
+    float* ES_PDL_RESTRICT scratch_inter_f32,
+    uint32_t* ES_PDL_RESTRICT sentinel_epoch_buf,
     int32_t rows,
     int32_t hidden_dim,
     int32_t inter_dim,
@@ -499,18 +500,18 @@ void moe_sublayer_pdl_megakernel_f16_kernel(
     const int warp = tid >> 5;
     constexpr int WARPS = 4;
 
-    // Pre-wait prefetch of first weight cache line before fenced PDL wait
-    if (tid == 0 && hidden_dim > 0) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        asm volatile("prefetch.global.L2 [%0];\n" :: "l"(norm_w_f16));
-#endif
-    }
     es_internal::es_pdl_wait();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("fence.acq_rel.gpu;\n" ::: "memory");
 #else
     __threadfence();
 #endif
+    // Prefetch first weight cache line after fenced PDL wait so zero memory ops precede ACQBULK.
+    if (tid == 0 && hidden_dim > 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        asm volatile("prefetch.global.L2 [%0];\n" :: "l"(norm_w_f16));
+#endif
+    }
 
     // Sublayer 1: persistent strided loop over (row, inter_col)
     // Each CTA computes RMSNorm factor for the current row and its assigned inter_dim columns.

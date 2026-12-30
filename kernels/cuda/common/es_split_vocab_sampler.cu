@@ -1,5 +1,6 @@
 #include "es_kernels/common.h"
 #include "es_pdl.cuh"
+#include "es_pdl_restrict.cuh"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cmath>
@@ -59,9 +60,9 @@ __device__ __forceinline__ bool sv_better_f64(double va, int32_t ia, double vb, 
 
 // Stage 1: 128 CTAs per batch row compute partial max logit.
 __global__ __launch_bounds__(SV_THREADS) void sv_stage1_max_kernel(
-    const float* __restrict__ logits,
-    const uint32_t* __restrict__ grammar_mask,
-    float* __restrict__ partial_max,
+    const float* ES_PDL_RESTRICT logits,
+    const uint32_t* ES_PDL_RESTRICT grammar_mask,
+    float* ES_PDL_RESTRICT partial_max,
     int V)
 {
     const int b = (int)blockIdx.y;
@@ -108,16 +109,16 @@ __global__ __launch_bounds__(SV_THREADS) void sv_stage1_max_kernel(
 // Stage 2: 128 CTAs per batch row build 256-bin histogram of scaled logits & exp sums,
 // plus warp-ballot sparse-tail candidate compaction (__any_sync + __ballot_sync + single-lane atomicAdd).
 __global__ __launch_bounds__(SV_THREADS) void sv_stage2_hist_kernel(
-    const float* __restrict__ logits,
-    const uint32_t* __restrict__ grammar_mask,
-    const float* __restrict__ partial_max,
-    float* __restrict__ global_max_out,
-    uint32_t* __restrict__ hist_counts,
-    float* __restrict__ hist_exps,
-    uint32_t* __restrict__ cand_cnt,
-    float* __restrict__ cand_z_sum,
-    int32_t* __restrict__ cand_ids,
-    float* __restrict__ cand_vals,
+    const float* ES_PDL_RESTRICT logits,
+    const uint32_t* ES_PDL_RESTRICT grammar_mask,
+    const float* ES_PDL_RESTRICT partial_max,
+    float* ES_PDL_RESTRICT global_max_out,
+    uint32_t* ES_PDL_RESTRICT hist_counts,
+    float* ES_PDL_RESTRICT hist_exps,
+    uint32_t* ES_PDL_RESTRICT cand_cnt,
+    float* ES_PDL_RESTRICT cand_z_sum,
+    int32_t* ES_PDL_RESTRICT cand_ids,
+    float* ES_PDL_RESTRICT cand_vals,
     int V,
     float inv_temp)
 {
@@ -235,13 +236,13 @@ __global__ __launch_bounds__(SV_THREADS) void sv_stage2_hist_kernel(
 // via 8-step parallel inclusive prefix sum (Eberly, GPGPU Programming, Ch. 7 §7.4)
 // and verifies the exact sparse-tail mass certificate (Z_cand >= req_mass * Z_full && cnt <= cap).
 __global__ __launch_bounds__(SV_HIST_BINS) void sv_stage3_cutoff_kernel(
-    const float* __restrict__ global_max,
-    const uint32_t* __restrict__ hist_counts,
-    const float* __restrict__ hist_exps,
-    const uint32_t* __restrict__ cand_cnt,
-    const float* __restrict__ cand_z_sum,
-    float* __restrict__ cutoff_out,
-    int32_t* __restrict__ sparse_ok_out,
+    const float* ES_PDL_RESTRICT global_max,
+    const uint32_t* ES_PDL_RESTRICT hist_counts,
+    const float* ES_PDL_RESTRICT hist_exps,
+    const uint32_t* ES_PDL_RESTRICT cand_cnt,
+    const float* ES_PDL_RESTRICT cand_z_sum,
+    float* ES_PDL_RESTRICT cutoff_out,
+    int32_t* ES_PDL_RESTRICT sparse_ok_out,
     int top_k,
     float top_p,
     float inv_temp)
@@ -330,20 +331,20 @@ __global__ __launch_bounds__(SV_HIST_BINS) void sv_stage3_cutoff_kernel(
 // Stage 4: 128 CTAs per batch row perform 64-bit position-keyed Gumbel-max over passing tokens.
 // Uses sparse-tail compacted candidates when the exact mass certificate holds; exact full-V fallback otherwise.
 __global__ __launch_bounds__(SV_THREADS) void sv_stage4_gumbel_chunk_kernel(
-    const float* __restrict__ logits,
-    const uint32_t* __restrict__ grammar_mask,
-    const float* __restrict__ cutoff_in,
-    const int32_t* __restrict__ sparse_ok_in,
-    const uint32_t* __restrict__ cand_cnt,
-    const int32_t* __restrict__ cand_ids,
-    const float* __restrict__ cand_vals,
-    double* __restrict__ chunk_best_score,
-    int32_t* __restrict__ chunk_best_id,
+    const float* ES_PDL_RESTRICT logits,
+    const uint32_t* ES_PDL_RESTRICT grammar_mask,
+    const float* ES_PDL_RESTRICT cutoff_in,
+    const int32_t* ES_PDL_RESTRICT sparse_ok_in,
+    const uint32_t* ES_PDL_RESTRICT cand_cnt,
+    const int32_t* ES_PDL_RESTRICT cand_ids,
+    const float* ES_PDL_RESTRICT cand_vals,
+    double* ES_PDL_RESTRICT chunk_best_score,
+    int32_t* ES_PDL_RESTRICT chunk_best_id,
     int V,
     float inv_temp,
     uint64_t seed,
-    const uint64_t* __restrict__ seq_ids,
-    const uint64_t* __restrict__ token_positions,
+    const uint64_t* ES_PDL_RESTRICT seq_ids,
+    const uint64_t* ES_PDL_RESTRICT token_positions,
     int greedy_mode)
 {
     es_internal::es_pdl_wait();
@@ -436,10 +437,10 @@ __global__ __launch_bounds__(SV_THREADS) void sv_stage4_gumbel_chunk_kernel(
 
 // Stage 5: Final 1-CTA reduction across 128 chunks.
 __global__ __launch_bounds__(128) void sv_stage5_final_kernel(
-    const double* __restrict__ chunk_best_score,
-    const int32_t* __restrict__ chunk_best_id,
-    int32_t* __restrict__ out_token_ids,
-    double* __restrict__ out_scores)
+    const double* ES_PDL_RESTRICT chunk_best_score,
+    const int32_t* ES_PDL_RESTRICT chunk_best_id,
+    int32_t* ES_PDL_RESTRICT out_token_ids,
+    double* ES_PDL_RESTRICT out_scores)
 {
     es_internal::es_pdl_wait();
     const int b = (int)blockIdx.y;

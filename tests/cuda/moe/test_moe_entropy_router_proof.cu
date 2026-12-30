@@ -8,6 +8,7 @@
 #include "test_common.cuh"
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -203,6 +204,63 @@ void test_moe_warp_top8(const TestArgs& args, int& fails) {
                 row[77] = 3.0f;  row[2] = 3.0f;                   // tie: 2, 77
                 row[0] = std::numeric_limits<float>::quiet_NaN();
                 row[1] = std::numeric_limits<float>::quiet_NaN();
+            } else if (c.renorm != 0 && t == 2) {
+                // Subnormal positive row -> continuous sum / (sum + 1e-20f), NO 0.125f jump or Inf/NaN.
+                for (int32_t e = 0; e < c.experts; ++e) row[e] = (e == 11) ? 2e-40f : 1e-40f;
+            } else if (c.renorm != 0 && t == 3) {
+                // Near-floor positive row (sum = 8e-20f) -> continuous 1/9 weights.
+                for (int32_t e = 0; e < c.experts; ++e) row[e] = 1e-20f;
+            } else if (c.renorm != 0 && t == 4) {
+                // Exact zero row -> explicit 0.125f uniform fallback.
+                for (int32_t e = 0; e < c.experts; ++e) row[e] = 0.0f;
+            } else if (c.renorm != 0 && t == 5) {
+                // All-NaN row -> explicit 0.125f uniform fallback, zero NaN/Inf.
+                for (int32_t e = 0; e < c.experts; ++e) row[e] = std::numeric_limits<float>::quiet_NaN();
+            } else if (c.renorm != 0 && t == 6) {
+                // Partial +Inf row -> non-finite slot gets 0.0f, 7 finite positive slots normalize to 1/7.
+                for (int32_t e = 0; e < c.experts; ++e) row[e] = (e == 7) ? std::numeric_limits<float>::infinity() : 1.0f;
+            } else if (c.renorm != 0 && t == 7) {
+                // All-negative row -> sum <= 0 -> explicit 0.125f uniform fallback.
+                for (int32_t e = 0; e < c.experts; ++e) row[e] = -1.0f;
+            } else if (c.renorm != 0 && t == 8) {
+                // Exact FLT_MAX row -> avoids subnormal inv_sum truncation.
+                for (int32_t e = 0; e < c.experts; ++e) row[e] = (e == 5) ? FLT_MAX : 0.0f;
+            } else if (c.renorm != 0 && t == 9) {
+                // Above-floor positive row (sum = 8e-19f) -> monotonic continuity check vs t=2, t=3.
+                for (int32_t e = 0; e < c.experts; ++e) row[e] = 1e-19f;
+            } else if (c.renorm != 0 && t == 10) {
+                // Mixed-sign cancellation #1: {1,1,1,1,-1,-1,-1,-0.99999994f} -> 0.125f fallback.
+                const float vals[8] = {1.0f, 1.0f, 1.0f, 1.0f, -1.0f, -1.0f, -1.0f, -0.99999994f};
+                for (int32_t e = 0; e < c.experts; ++e) row[e] = (e < 8) ? vals[e] : -10.0f;
+            } else if (c.renorm != 0 && t == 11) {
+                // Mixed-sign cancellation #2: {0.7,0.7,0.7,0.7,-0.09,-0.9,-0.9,-0.9} -> 0.125f fallback.
+                const float vals[8] = {0.7f, 0.7f, 0.7f, 0.7f, -0.09f, -0.9f, -0.9f, -0.9f};
+                for (int32_t e = 0; e < c.experts; ++e) row[e] = (e < 8) ? vals[e] : -10.0f;
+            } else if (c.renorm != 0 && t == 12) {
+                // Partial-NaN row: 5 finite positive + 3 NaNs in top-8 -> NaN slots get 0.0f, never 0.125f.
+                for (int32_t e = 0; e < c.experts; ++e) {
+                    row[e] = (e < 5) ? static_cast<float>(5 - e) : std::numeric_limits<float>::quiet_NaN();
+                }
+            } else if (c.renorm != 0 && t == 13) {
+                // Partial-NaN row with 5 finite zeros + 3 NaNs -> finite get 0.2f, NaN slots get 0.0f.
+                for (int32_t e = 0; e < c.experts; ++e) {
+                    row[e] = (e < 5) ? 0.0f : std::numeric_limits<float>::quiet_NaN();
+                }
+            } else if (c.renorm != 0 && t == 14) {
+                // Finite-overflowing sum: 8 x 5e37f -> FP32 sum overflows to +Inf -> 0.125f fallback.
+                for (int32_t e = 0; e < c.experts; ++e) row[e] = (e < 8) ? 5.0e37f : 0.0f;
+            } else if (c.renorm != 0 && t == 15) {
+                // Near FLT_MIN positive row -> continuous damped weights, no 0.125f jump.
+                for (int32_t e = 0; e < c.experts; ++e) row[e] = FLT_MIN;
+            } else if (c.renorm != 0 && t == 16) {
+                // -0.0f row -> explicit 0.125f uniform fallback.
+                for (int32_t e = 0; e < c.experts; ++e) row[e] = -0.0f;
+            } else if (c.renorm != 0 && t == 17) {
+                // Partial-NaN + negative finite entries -> finite get 0.2f, NaN slots get 0.0f.
+                const float vals[5] = {1.0f, 2.0f, -1.0f, -2.0f, -3.0f};
+                for (int32_t e = 0; e < c.experts; ++e) {
+                    row[e] = (e < 5) ? vals[e] : std::numeric_limits<float>::quiet_NaN();
+                }
             } else {
                 for (int32_t e = 0; e < c.experts; ++e) row[e] = rng.next_f32(0.01f, 4.0f);
             }
@@ -223,15 +281,37 @@ void test_moe_warp_top8(const TestArgs& args, int& fails) {
                 if (sa != sb) return sa > sb;
                 return a < b;
             });
+            bool any_bad = false;
+            bool any_neg = false;
+            int fin_cnt = 0;
             double sum = 0.0;
             for (int r = 0; r < 8; ++r) {
-                h_ref_ids[static_cast<size_t>(t) * 8u + r] = idx[static_cast<size_t>(r)];
-                sum += static_cast<double>(score_of(idx[static_cast<size_t>(r)]));
+                const int32_t eid = idx[static_cast<size_t>(r)];
+                const float v = score_of(eid);
+                h_ref_ids[static_cast<size_t>(t) * 8u + r] = eid;
+                if (!std::isfinite(v)) {
+                    any_bad = true;
+                } else {
+                    ++fin_cnt;
+                    if (v < 0.0f) any_neg = true;
+                    else sum += static_cast<double>(v);
+                }
             }
+            const bool pos_sum_ok = (!any_neg) && (sum > 0.0) && std::isfinite(static_cast<float>(sum));
+            const double denom = sum + 1e-20;
             for (int r = 0; r < 8; ++r) {
                 const float v = score_of(idx[static_cast<size_t>(r)]);
-                h_ref_w[static_cast<size_t>(t) * 8u + r] =
-                    (c.renorm != 0) ? static_cast<float>(static_cast<double>(v) / sum) : v;
+                float ref_w = v;
+                if (c.renorm != 0) {
+                    if (pos_sum_ok) {
+                        ref_w = (std::isfinite(v) && v > 0.0f) ? static_cast<float>(static_cast<double>(v) / denom) : 0.0f;
+                    } else if (any_bad && fin_cnt > 0) {
+                        ref_w = std::isfinite(v) ? (1.0f / static_cast<float>(fin_cnt)) : 0.0f;
+                    } else {
+                        ref_w = 0.125f;
+                    }
+                }
+                h_ref_w[static_cast<size_t>(t) * 8u + r] = ref_w;
             }
         }
 
@@ -256,6 +336,55 @@ void test_moe_warp_top8(const TestArgs& args, int& fails) {
         for (size_t i = 0; i < h_ref_ids.size(); ++i) {
             if (h_got_ids[i] != h_ref_ids[i]) ++id_mismatches;
         }
+        bool edge_ok = true;
+        if (c.renorm != 0) {
+            const float exp_fmin = static_cast<float>(static_cast<double>(FLT_MIN) / (8.0 * static_cast<double>(FLT_MIN) + 1e-20));
+            for (int r = 0; r < 8; ++r) {
+                const float ws = h_got_w[2u * 8u + r];
+                const float exp_ws = (r == 0) ? 2e-20f : 1e-20f;
+                if (!std::isfinite(ws) || ws <= 0.0f || ws >= 1e-15f || std::fabs(ws - exp_ws) > 1e-24f) {
+                    edge_ok = false;
+                }
+                const float wf = h_got_w[3u * 8u + r];
+                if (!std::isfinite(wf) || std::fabs(wf - (1.0f / 9.0f)) > 1e-6f) {
+                    edge_ok = false;
+                }
+                for (int t_fb : {4, 5, 7, 10, 11, 14, 16}) {
+                    const float wu = h_got_w[static_cast<size_t>(t_fb) * 8u + r];
+                    if (!std::isfinite(wu) || wu != 0.125f) edge_ok = false;
+                }
+                const float wp_inf = h_got_w[6u * 8u + r];
+                const float exp_inf = (r == 0) ? 0.0f : (1.0f / 7.0f);
+                if (!std::isfinite(wp_inf) || std::fabs(wp_inf - exp_inf) > 1e-6f) edge_ok = false;
+                const float wl = h_got_w[8u * 8u + r];
+                const float exp_wl = (r == 0) ? 1.0f : 0.0f;
+                if (!std::isfinite(wl) || std::fabs(wl - exp_wl) > 1e-6f) edge_ok = false;
+                const float wa = h_got_w[9u * 8u + r];
+                if (!std::isfinite(wa) || std::fabs(wa - (10.0f / 81.0f)) > 1e-6f) edge_ok = false;
+                const float wn12 = h_got_w[12u * 8u + r];
+                const float exp_n12 = (r < 5) ? (static_cast<float>(5 - r) / 15.0f) : 0.0f;
+                if (!std::isfinite(wn12) || std::fabs(wn12 - exp_n12) > 1e-6f) edge_ok = false;
+                if (r >= 5 && wn12 != 0.0f) edge_ok = false;
+                for (int t_pn : {13, 17}) {
+                    const float wn = h_got_w[static_cast<size_t>(t_pn) * 8u + r];
+                    const float exp_n = (r < 5) ? 0.2f : 0.0f;
+                    if (!std::isfinite(wn) || std::fabs(wn - exp_n) > 1e-6f) edge_ok = false;
+                    if (r >= 5 && wn != 0.0f) edge_ok = false;
+                }
+                const float wfm = h_got_w[15u * 8u + r];
+                if (!std::isfinite(wfm) || wfm <= 0.0f || wfm >= 1e-17f || std::fabs(wfm - exp_fmin) > 1e-22f) {
+                    edge_ok = false;
+                }
+            }
+            const float w_sub_ratio = h_got_w[2u * 8u + 0] / h_got_w[2u * 8u + 1];
+            if (!std::isfinite(w_sub_ratio) || std::fabs(w_sub_ratio - 2.0f) > 1e-4f) edge_ok = false;
+            if (!(h_got_w[2u * 8u + 1] < h_got_w[15u * 8u + 0] &&
+                  h_got_w[15u * 8u + 0] < h_got_w[3u * 8u + 0] &&
+                  h_got_w[3u * 8u + 0] < h_got_w[9u * 8u + 0] &&
+                  h_got_w[9u * 8u + 0] < 0.125f)) {
+                edge_ok = false;
+            }
+        }
         const ErrStats err_w = compute_err_f32(h_got_w.data(), h_ref_w.data(), h_ref_w.size());
 
         const double bytes = static_cast<double>(h_scores.size() + h_ref_ids.size() + h_ref_w.size()) * 4.0;
@@ -263,7 +392,7 @@ void test_moe_warp_top8(const TestArgs& args, int& fails) {
             ES_CHECK(es_moe_warp_top8_f32(d_scores.cptr(), d_ids.ptr(), d_w.ptr(),
                                           c.tokens, c.experts, c.renorm, nullptr));
         });
-        const bool ok = can_ok && id_mismatches == 0 && err_w.max_abs < 1e-6f;
+        const bool ok = can_ok && id_mismatches == 0 && edge_ok && err_w.max_abs < 1e-6f;
         law33::report_roofline(c.name, ok,
                                id_mismatches > 0 ? static_cast<float>(id_mismatches) : err_w.max_abs,
                                err_w.rel_l2, rm, "moe_warp_top8", fails);

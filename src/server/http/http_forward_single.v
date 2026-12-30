@@ -12,23 +12,11 @@ import time
 import tokenizer
 
 pub fn prefill_chunk_forward_len(unsynced_len int, has_more bool) int {
-	if unsynced_len <= 0 {
-		return 0
-	}
-	if has_more {
-		return unsynced_len
-	}
-	return unsynced_len - 1
+	return admin.prefill_chunk_forward_len(unsynced_len, has_more)
 }
 
-// record_forward_hidden_taps stamps logical position start_pos+k for rows 0..row_count-1.
 pub fn record_forward_hidden_taps(mut dw &scheduler.DraftWindowRuntime, mdl &scheduler.Qwen4ExpModel, slot int, start_pos i64, row_count int) {
-	if dw == unsafe { nil } || slot < 0 || row_count <= 0 || start_pos < 0 {
-		return
-	}
-	for row_idx in 0 .. row_count {
-		dw.record_hidden_tap(mdl, slot, start_pos + i64(row_idx), row_idx)
-	}
+	admin.record_forward_hidden_taps(mut dw, mdl, slot, start_pos, row_count)
 }
 
 fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler.PageTable, sched_in &scheduler.Scheduler, fwd_state_in &LiveForwardState, metrics_in &infra.ServerMetrics, watchdog_in &telemetry.KernelCoverageWatchdog, heat_in &telemetry.ExpertHeatTracker, heatmap_in &telemetry.ExpertHeatmap, admin_in &admin.AdminHandler, cancel_in &infra.CancelPipe, cs_ref &config.ConfigStore, is_dry bool, stop_ids []u32, tok_opt ?&tokenizer.BpeTokenizer, vocab_strs []string, vocab_sig u64, vocab_trie scheduler.TokenizerPrefixTree) scheduler.ForwardFn {
@@ -654,7 +642,7 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 			return scheduler.ForwardVerifyOutput{ accepted_count: acc_tree.len, accepted_tokens: acc_tree, next_token: bonus_tree, extra_emitted_tokens: extra_tree, mtp_tokens: tree_mtp_toks, mtp_parents: tree_mtp_parents, finished: stop_tree }
 		}
 		if st.candidate_token_ids.len > 0 {
-			validate_candidate_token_ids(st.candidate_token_ids, mdl.manifest.cfg.vocab_size) or {
+			admin.validate_candidate_token_ids(st.candidate_token_ids, mdl.manifest.cfg.vocab_size) or {
 				return scheduler.ForwardVerifyOutput{
 					finished:    true
 					fault_stage: 'invalid_candidate_token_ids'
@@ -926,7 +914,7 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 						has_replay_logprob = true
 					}
 					if rep.top_logprobs.len > 0 {
-						replay_top_tokens = to_server_top_logprobs(rep.top_logprobs[0])
+						replay_top_tokens = admin.to_server_top_logprobs(rep.top_logprobs[0])
 					}
 				}
 			}
@@ -935,7 +923,7 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 		if st.want_logprobs && (res.logprobs.len > 0 || has_replay_logprob) {
 			for k := 0; k < accepted && k < res.logprobs.len; k++ {
 				tops_k := if k < res.top_logprobs.len {
-					to_server_top_logprobs(res.top_logprobs[k])
+					admin.to_server_top_logprobs(res.top_logprobs[k])
 				} else {
 					[]infra.TopLogprobEntry{}
 				}
@@ -954,7 +942,7 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 					}
 				} else if accepted < res.logprobs.len {
 					tops_a := if accepted < res.top_logprobs.len {
-						to_server_top_logprobs(res.top_logprobs[accepted])
+						admin.to_server_top_logprobs(res.top_logprobs[accepted])
 					} else {
 						[]infra.TopLogprobEntry{}
 					}
@@ -1413,40 +1401,12 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 	}
 }
 
-// lm_head_logits_chunk_cap mirrors scheduler.Qwen4ExpModel.forward_step's LM-head
-// chunk capacity bound so callers never index past the single-chunk logits buffer
-// when a prefill spans multiple LM-head chunks.
 pub fn lm_head_logits_chunk_cap(mdl &scheduler.Qwen4ExpModel, vocab_size int) int {
-	if vocab_size <= 0 {
-		return 0
-	}
-	mut chunk_cap := (32 * 1024 * 1024) / (vocab_size * 4)
-	if chunk_cap < 1 {
-		chunk_cap = 1
-	}
-	if mdl != unsafe { nil } && mdl.arenas != unsafe { nil } && mdl.arenas.prefill_head_alias_plan.enabled
-		&& mdl.arenas.prefill_head_alias_plan.aliased {
-		alias_rows := int(mdl.arenas.prefill_head_alias_plan.scratch_bytes / (u64(vocab_size) * 2 + 1))
-		if alias_rows > 0 && alias_rows < chunk_cap {
-			chunk_cap = alias_rows
-		}
-	}
-	return chunk_cap
+	return admin.lm_head_logits_chunk_cap(mdl, vocab_size)
 }
 
-// can_read_full_prompt_logits_row returns true iff row k of mdl.act.logits holds
-// the live, non-overwritten f32 logits for prefill position start_pos + k.
 pub fn can_read_full_prompt_logits_row(is_dry bool, cuda_enabled bool, logits_ptr voidptr, stream voidptr, vocab_size int, pre_toks_len int, chunk_cap int, start_pos int, k int) bool {
-	if is_dry || !cuda_enabled || logits_ptr == unsafe { nil } || stream == unsafe { nil } {
-		return false
-	}
-	if vocab_size <= 0 || chunk_cap <= 0 || pre_toks_len <= 0 || pre_toks_len > chunk_cap {
-		return false
-	}
-	if k < 0 || k >= pre_toks_len || start_pos + k < 0 {
-		return false
-	}
-	return true
+	return admin.can_read_full_prompt_logits_row(is_dry, cuda_enabled, logits_ptr, stream, vocab_size, pre_toks_len, chunk_cap, start_pos, k)
 }
 
 // gbnf_should_allow_stop_on_complete returns false while a tag-scoped grammar
@@ -1456,23 +1416,6 @@ pub fn gbnf_should_allow_stop_on_complete(st &JobForwardState) bool {
 	return !(st.tag_gbnf_engaged && st.tag_close_tag.len > 0)
 }
 
-// allow_stop_tokens_if_gbnf_complete enables EOS/stop token IDs once a GBNF state
-// is accepting (e.g. trailing optional whitespace after `}` in JSON grammars),
-// cloning `mask` before setting bits so cached bitmask slices remain immutable.
 pub fn allow_stop_tokens_if_gbnf_complete(mask []u32, g &scheduler.GbnfGrammar, st scheduler.GbnfState, stop_ids []u32, vocab_len int) []u32 {
-	if mask.len == 0 || stop_ids.len == 0 || vocab_len <= 0 || g == unsafe { nil }
-		|| !g.is_complete(st) {
-		return mask
-	}
-	mut out := mask.clone()
-	for sid in stop_ids {
-		if sid < u32(vocab_len) {
-			idx := int(sid)
-			word_idx := idx >> 5
-			if word_idx < out.len {
-				out[word_idx] |= u32(1) << u32(idx & 31)
-			}
-		}
-	}
-	return out
+	return admin.allow_stop_tokens_if_gbnf_complete(mask, g, st, stop_ids, vocab_len)
 }

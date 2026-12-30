@@ -579,6 +579,12 @@ pub fn handle_chat_completions(mut ctx OpenAiProtocolState, req http.Request) ht
 	want_logprobs, top_logprobs := infra.parse_logprobs_opts(req_map) or {
 		return wire.err_resp(.bad_request, err.msg(), 'invalid_logprobs')
 	}
+	prompt_logprobs_n := infra.parse_prompt_logprobs_opt_validated(req_map) or {
+		return wire.err_resp(.bad_request, err.msg(), 'invalid_prompt_logprobs')
+	}
+	if stream && prompt_logprobs_n > 0 {
+		return wire.err_resp(.bad_request, 'prompt_logprobs is not supported when stream=true', 'invalid_prompt_logprobs')
+	}
 	// Accept banned_strings, banned_tokens, logit_bias (OpenAI-compatible extensions)
 	if logit_bias.len > 0 {
 		stop_ids_check := ctx.cached_stop_ids(false)

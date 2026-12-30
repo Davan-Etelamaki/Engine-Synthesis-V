@@ -59,9 +59,139 @@ pub fn strip_shell_comments(cmd string) string {
 	return sb.str()
 }
 
+fn is_ps_stop_parse_at(s string, i int) bool {
+	if i + 2 >= s.len || s[i] != `-` || s[i + 1] != `-` || s[i + 2] != `%` {
+		return false
+	}
+	if i > 0 && s[i - 1] !in [u8(` `), `\t`, `\n`, `\r`, `;`, `&`, `|`, `(`, `{`, `"`, `'`] {
+		return false
+	}
+	if i + 3 >= s.len {
+		return true
+	}
+	next := s[i + 3]
+	return !((next >= `a` && next <= `z`) || (next >= `A` && next <= `Z`)
+		|| (next >= `0` && next <= `9`) || next == `_`)
+}
+
+fn win_cmd_basename(raw string) string {
+	mut s := raw
+	if idx := s.last_index('/') {
+		s = s[idx + 1..]
+	}
+	if idx := s.last_index('\\') {
+		s = s[idx + 1..]
+	}
+	low := s.to_lower()
+	return if low.ends_with('.exe') { low[..low.len - 4] } else { low }
+}
+
+fn is_unstripped_ps_launcher(base string) bool {
+	return base in ['wine', 'wine64', 'wsl', 'ssh', 'mosh', 'docker', 'podman', 'kubectl', 'chroot',
+		'nsenter', 'runuser', 'unshare', 'strace', 'ltrace', 'script', 'watch', 'screen', 'tmux']
+}
+
+fn is_powershell_encoded_cmd_flag(tok string) bool {
+	low := tok.to_lower()
+	if low.starts_with('--') {
+		fl := low[2..].all_before(':').all_before('=')
+		return fl.len >= 4 && 'encodedcommand'.starts_with(fl)
+	}
+	if !low.starts_with('-') && !low.starts_with('/') {
+		return false
+	}
+	fl := low[1..].all_before(':').all_before('=')
+	return fl == 'ec' || fl == 'e' || (fl.len >= 2 && 'encodedcommand'.starts_with(fl))
+}
+
+fn has_ps_stop_parse_in_arg(arg string) bool {
+	for j := 0; j + 2 < arg.len; j++ {
+		if is_ps_stop_parse_at(arg, j) {
+			return true
+		}
+	}
+	return false
+}
+
+fn seg_invokes_powershell(raw_argv []string) bool {
+	argv := strip_shell_wrappers(raw_argv)
+	if argv.len == 0 {
+		return false
+	}
+	b0 := win_cmd_basename(argv[0])
+	if b0 in ['powershell', 'pwsh', 'cmd'] {
+		return true
+	}
+	if is_unstripped_ps_launcher(b0) {
+		return argv[1..].any(win_cmd_basename(it) in ['powershell', 'pwsh', 'cmd'])
+	}
+	return false
+}
+
+fn scan_powershell_argv_hazard(raw_argv []string, depth int) ?CausalDecision {
+	if depth > 2 {
+		return none
+	}
+	argv := strip_shell_wrappers(raw_argv)
+	if argv.len == 0 {
+		return none
+	}
+	b0 := win_cmd_basename(argv[0])
+	start_idx := if b0 in ['powershell', 'pwsh', 'cmd'] {
+		0
+	} else if is_unstripped_ps_launcher(b0) {
+		1
+	} else {
+		return none
+	}
+	for i := start_idx; i < argv.len; i++ {
+		bi := win_cmd_basename(argv[i])
+		if bi in ['powershell', 'pwsh', 'cmd'] {
+			for arg in argv[i + 1..] {
+				if bi in ['powershell', 'pwsh'] && is_powershell_encoded_cmd_flag(arg) {
+					return CausalDecision{
+						kind:    .deny
+						rule_id: 'deny_shell_dialect_ambiguity'
+						reason:  'immutable_deny_powershell_encoded_command'
+					}
+				}
+				if has_ps_stop_parse_in_arg(arg) {
+					return CausalDecision{
+						kind:    .deny
+						rule_id: 'deny_shell_dialect_ambiguity'
+						reason:  'immutable_deny_powershell_stop_parse'
+					}
+				}
+			}
+			continue
+		}
+		if start_idx == 1 && (argv[i].contains(' ') || argv[i].contains('\t')) {
+			low := argv[i].to_lower()
+			if low.contains('powershell') || low.contains('pwsh') || low.contains('cmd') {
+				for sub in lex_shell_command_raw(argv[i]) {
+					if hit := scan_powershell_argv_hazard(sub.argv, depth + 1) {
+						return hit
+					}
+				}
+			}
+		}
+	}
+	return none
+}
+
+fn scan_powershell_segment_hazards(scan_cmd string) ?CausalDecision {
+	for seg in lex_shell_command_raw(scan_cmd) {
+		if hit := scan_powershell_argv_hazard(seg.argv, 0) {
+			return hit
+		}
+	}
+	return none
+}
+
 fn is_interpreter_or_eval_name(base string) bool {
-	return base in ['sh', 'bash', 'dash', 'zsh', 'ash', 'ksh', 'python', 'python2', 'python3',
-		'node', 'nodejs', 'perl', 'ruby', 'eval', 'source', '.']
+	wb := win_cmd_basename(base)
+	return wb in ['sh', 'bash', 'dash', 'zsh', 'ash', 'ksh', 'python', 'python2', 'python3', 'node',
+		'nodejs', 'perl', 'ruby', 'eval', 'source', '.', 'powershell', 'pwsh', 'cmd']
 }
 
 fn extract_nested_wrapper_payloads(argv []string) []string {
@@ -96,16 +226,23 @@ fn extract_nested_wrapper_payloads(argv []string) []string {
 					payloads << tok[10..]
 				}
 			}
-		} else if is_shell_interpreter(wb) {
+		} else if is_shell_interpreter(wb) || win_cmd_basename(argv[wi]) in [
+			'powershell',
+			'pwsh',
+			'cmd',
+		] {
+			is_ps := win_cmd_basename(argv[wi]) in ['powershell', 'pwsh', 'cmd']
 			for ai := wi + 1; ai < argv.len; ai++ {
 				tok := argv[ai]
+				low_tok := tok.to_lower()
 				if tok == '--' {
 					break
 				}
 				if tok.starts_with('--command=') && tok.len > 10 {
 					payloads << tok[10..]
 				} else if (tok == '--command' || has_combined_short_flag(tok, `c`)
-					|| tok == '<<<') && ai + 1 < argv.len {
+					|| tok == '<<<' || (is_ps && low_tok in ['-c', '-command', '/c', '/k']))
+					&& ai + 1 < argv.len {
 					payloads << argv[ai + 1]
 					ai++
 				} else if tok.starts_with('<<<') && tok.len > 3 {
@@ -131,7 +268,7 @@ fn line_targets_interpreter_depth(line string, depth int, mut budget ShellScanBu
 		if argv.len == 0 {
 			continue
 		}
-		if is_interpreter_or_eval_name(cmd_basename(argv[0])) {
+		if is_interpreter_or_eval_name(cmd_basename(argv[0])) || seg_invokes_powershell(argv) {
 			return true
 		}
 	}
@@ -817,6 +954,12 @@ fn check_immutable_shell_deny_budget(raw_cmd string, enabled_rules []string, dep
 	if hazard := scan_shell_dialect_hazards_raw(scan_cleaned) {
 		return hazard
 	}
+	norm_cmd, had_unicode_quote := normalize_unicode_quotes(scan_cleaned)
+	if had_unicode_quote {
+		if denied := check_immutable_shell_deny_budget(norm_cmd, enabled_rules, depth + 1, mut budget) {
+			return denied
+		}
+	}
 	compact := cleaned.replace(' ', '').replace('\t', '').replace('\n', '').replace('\r', '')
 	if compact.contains(':(){:|:&};:') {
 		return deny_if_enabled(enabled_rules, 'deny_fork_bomb', 'immutable_deny_fork_bomb')
@@ -947,6 +1090,12 @@ fn check_immutable_shell_deny_budget(raw_cmd string, enabled_rules []string, dep
 				if force && main_ref {
 					return deny_if_enabled(enabled_rules, 'deny_git_force_push_main', 'immutable_deny_git_force_push_main')
 				}
+			}
+		}
+		if (base == 'echo' || base == 'printf') && seg.op == '|' && si + 1 < segs.len
+			&& seg_invokes_powershell(segs[si + 1].argv) && argv.len > 1 {
+			if denied := check_immutable_shell_deny_budget(argv[1..].join(' '), enabled_rules, depth + 1, mut budget) {
+				return denied
 			}
 		}
 		if (base == 'curl' || base == 'wget') && seg.op == '|' && si + 1 < segs.len {

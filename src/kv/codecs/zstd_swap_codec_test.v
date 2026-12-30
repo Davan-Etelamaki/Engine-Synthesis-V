@@ -256,4 +256,22 @@ fn test_zstd_swap_raw_frame_and_header_validation_plain() {
 	assert sc.scratch.len == 16 && sc.scratch[0] == 0x5a
 	sc.ensure_scratch(32)
 	assert sc.scratch.len == 32
+	sc.scratch[0] = 0x7b
+	// Defense-in-depth: validate exact scratch bound helper and ensure_scratch guards.
+	assert !is_valid_scratch_bound(0)
+	assert is_valid_scratch_bound(1)
+	assert is_valid_scratch_bound(u64(max_i32))
+	assert !is_valid_scratch_bound(u64(max_i32) + 1)
+	assert should_bypass_compress_bound(0)
+	if sys.zstd_available() {
+		assert !should_bypass_compress_bound(1) && !should_bypass_compress_bound(u64(max_i32))
+	} else {
+		assert should_bypass_compress_bound(1) && should_bypass_compress_bound(u64(max_i32))
+	}
+	assert should_bypass_compress_bound(u64(max_i32) + 1)
+	assert should_bypass_compress_bound(u64(0xffffffffffffffff))
+	sc.ensure_scratch(0)
+	assert sc.scratch.len == 32 && sc.scratch[0] == 0x7b
+	sc.ensure_scratch(u64(max_i32) + 1)
+	assert sc.scratch.len == 32 && sc.scratch[0] == 0x7b
 }

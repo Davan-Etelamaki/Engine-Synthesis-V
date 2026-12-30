@@ -1,8 +1,20 @@
 module cuda
 
+import sync
+import sys
+
 #flag linux -ldl
+#flag linux -D_GNU_SOURCE
 #include <dlfcn.h>
 #include <sched.h>
+
+$if linux {
+	#include <sys/mman.h>
+
+	@[nonnull: 'name']
+	@[noescape: 'name']
+	fn C.memfd_create(name &char, flags u32) int
+}
 
 @[nonnull: 'filename']
 @[noescape: 'filename']
@@ -49,6 +61,10 @@ $if cuda ? {
 	@[nonnull: 'pHost']
 	@[noescape: 'pHost']
 	fn C.cudaHostAlloc(pHost &voidptr, size u64, flags u32) int
+	@[nonnull: 'ptr']
+	fn C.cudaHostRegister(ptr voidptr, size u64, flags u32) int
+	@[nonnull: 'ptr']
+	fn C.cudaHostUnregister(ptr voidptr) int
 	fn C.cudaFreeHost(ptr voidptr) int
 	fn C.cudaMemcpyAsync(dst voidptr, src voidptr, count u64, kind int, stream voidptr) int
 	fn C.cudaMemcpy2DAsync(dst voidptr, dpitch u64, src voidptr, spitch u64, width u64, height u64, kind int, stream voidptr) int
@@ -504,21 +520,128 @@ pub fn free_device(ptr voidptr) {
 	}
 }
 
+const host_pinned_memfd_threshold = u64(64 * 1024 * 1024)
+const host_pinned_mfd_cloexec = u32(0x0001)
+
+struct HostPinnedAllocEntry {
+	ptr          voidptr
+	bytes        u64
+	is_memfd_reg bool
+}
+
+struct HostPinnedAllocRegistry {
+mut:
+	mu      &sync.Mutex = sync.new_mutex()
+	entries map[u64]HostPinnedAllocEntry
+}
+
+const g_host_pinned_reg = &HostPinnedAllocRegistry{
+	mu:      sync.new_mutex()
+	entries: map[u64]HostPinnedAllocEntry{}
+}
+
+fn page_align_host_pinned_bytes(bytes u64) !u64 {
+	pg := sys.page_size()
+	page_sz := if pg > 0 { u64(pg) } else { u64(4096) }
+	rem := bytes % page_sz
+	if rem == 0 {
+		return bytes
+	}
+	pad := page_sz - rem
+	if bytes > max_u64 - pad {
+		return error('host pinned size ${bytes} overflows page alignment (${page_sz})')
+	}
+	return bytes + pad
+}
+
+fn alloc_host_pinned_memfd(map_bytes u64) !voidptr {
+	$if cuda ? {
+		$if linux {
+			if map_bytes > u64(max_i64) {
+				return error('memfd host pinned size ${map_bytes} exceeds off_t max')
+			}
+			fd := C.memfd_create(&char(c'es_host_pinned'), host_pinned_mfd_cloexec)
+			if fd < 0 {
+				return error('memfd_create failed (errno=${sys.last_errno()})')
+			}
+			if sys.ftruncate(fd, i64(map_bytes)) != 0 {
+				err_no := sys.last_errno()
+				_ = sys.close(fd)
+				return error('ftruncate(${map_bytes}) failed (errno=${err_no})')
+			}
+			ptr := sys.mmap(unsafe { nil }, map_bytes, sys.prot_read | sys.prot_write,
+				sys.map_shared, fd, 0)
+			mmap_err := sys.last_errno()
+			close_rc := sys.close(fd)
+			close_err := sys.last_errno()
+			if ptr == sys.map_failed || ptr == unsafe { nil } {
+				return error('mmap(MAP_SHARED, ${map_bytes}) failed (errno=${mmap_err})')
+			}
+			if close_rc != 0 {
+				_ = sys.munmap(ptr, map_bytes)
+				return error('close(memfd) failed (errno=${close_err})')
+			}
+			reg_rc := C.cudaHostRegister(ptr, map_bytes, 0)
+			if reg_rc != 0 {
+				_ = C.cudaGetLastError()
+				_ = sys.munmap(ptr, map_bytes)
+				return error('cudaHostRegister(${map_bytes}) failed: rc=${reg_rc}')
+			}
+			return ptr
+		}
+	}
+	return error('memfd host pinned allocation unsupported on this build/platform')
+}
+
 pub fn malloc_host_pinned(bytes u64) !voidptr {
 	if bytes == 0 {
 		return unsafe { nil }
 	}
 	$if cuda ? {
-		reserved := reserve_host_ram(bytes, 'cuda.malloc_host_pinned')!
+		mut use_memfd := false
+		mut map_bytes := bytes
+		$if linux {
+			if bytes >= host_pinned_memfd_threshold {
+				if aligned := page_align_host_pinned_bytes(bytes) {
+					map_bytes = aligned
+					use_memfd = true
+				} else {
+					eprintln('[cuda] WARN: memfd alignment failed for ${bytes} B (${err}); falling back to cudaHostAlloc')
+				}
+			}
+		}
+		reserved := reserve_host_ram(map_bytes, 'cuda.malloc_host_pinned')!
 		defer {
 			release_host_ram_reservation(reserved)
 		}
 		mut ptr := voidptr(unsafe { nil })
-		rc := C.cudaHostAlloc(&ptr, bytes, 0)
-		if rc != 0 {
-			return error('cudaHostAlloc(${bytes}) failed: rc=${rc}')
+		mut entry_bytes := bytes
+		mut is_memfd_reg := false
+		if use_memfd {
+			if mp := alloc_host_pinned_memfd(map_bytes) {
+				ptr = mp
+				entry_bytes = map_bytes
+				is_memfd_reg = true
+			} else {
+				eprintln('[cuda] WARN: memfd pinned alloc (${map_bytes} B) failed (${err}); falling back to cudaHostAlloc')
+			}
 		}
-		track_pinned_alloc(ptr, bytes)
+		if !is_memfd_reg {
+			rc := C.cudaHostAlloc(&ptr, bytes, 0)
+			if rc != 0 {
+				return error('cudaHostAlloc(${bytes}) failed: rc=${rc}')
+			}
+			entry_bytes = bytes
+		}
+		mut reg := unsafe { g_host_pinned_reg }
+		reg.mu.lock()
+		reg.entries[u64(ptr)] = HostPinnedAllocEntry{
+			ptr:          ptr
+			bytes:        entry_bytes
+			is_memfd_reg: is_memfd_reg
+		}
+		reg.mu.unlock()
+		track_pinned_alloc(ptr, entry_bytes)
 		return ptr
 	}
 	return error('cudaHostAlloc unavailable in CPU stub build')
@@ -529,6 +652,35 @@ pub fn free_host_pinned(ptr voidptr) {
 		return
 	}
 	$if cuda ? {
+		key := u64(ptr)
+		mut reg := unsafe { g_host_pinned_reg }
+		reg.mu.lock()
+		mut found := false
+		mut entry := HostPinnedAllocEntry{}
+		if e := reg.entries[key] {
+			found = true
+			entry = e
+			reg.entries.delete(key)
+		}
+		reg.mu.unlock()
+		if found && entry.is_memfd_reg {
+			$if linux {
+				unreg_rc := C.cudaHostUnregister(ptr)
+				if unreg_rc != 0 {
+					_ = C.cudaGetLastError()
+					eprintln('[cuda] ERROR: cudaHostUnregister(${entry.bytes} B) failed: rc=${unreg_rc}; retaining mapping')
+					reg.mu.lock()
+					reg.entries[key] = entry
+					reg.mu.unlock()
+					return
+				}
+				if sys.munmap(ptr, entry.bytes) != 0 {
+					eprintln('[cuda] ERROR: munmap(${entry.bytes} B) failed after cudaHostUnregister')
+				}
+				track_pinned_free(ptr)
+				return
+			}
+		}
 		track_pinned_free(ptr)
 		C.cudaFreeHost(ptr)
 	}

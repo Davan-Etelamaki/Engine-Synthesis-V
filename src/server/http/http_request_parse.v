@@ -4,6 +4,7 @@ import json2
 import net.http as nhttp
 import scheduler
 import contracts
+import server.admin
 import server.infra
 import server.protocols.anthropic
 import server.security
@@ -17,59 +18,7 @@ const image_detail_low_max_pixels = 512 * 512
 pub type MediaAttachment = infra.MediaAttachment
 
 pub fn build_image_tokens_and_spans(enc &contracts.EncodedImageTokens, v_start u32, v_end u32, merge int, is_pixtral bool, img_break u32, base_pos int) ([]u32, []contracts.ImageEmbedSpan) {
-	mut out_ids := []u32{}
-	mut spans := []contracts.ImageEmbedSpan{}
-	if v_start != 0 {
-		out_ids << v_start
-	}
-	mh := if merge > 1 && enc.grid_h >= merge && (enc.grid_h / merge) * (enc.grid_w / merge) * enc.grid_t == enc.num_tokens {
-		enc.grid_h / merge
-	} else {
-		enc.grid_h
-	}
-	mw := if merge > 1 && enc.grid_w >= merge && (enc.grid_h / merge) * (enc.grid_w / merge) * enc.grid_t == enc.num_tokens {
-		enc.grid_w / merge
-	} else {
-		enc.grid_w
-	}
-	all_syn := scheduler.image_synthetic_token_ids(enc.img_hash, enc.num_tokens)
-	if is_pixtral && img_break > 0 && mh > 1 && mw > 0 && mh * mw == enc.num_tokens && enc.hidden_size > 0 && enc.embeds_f16.len >= enc.num_tokens * enc.hidden_size {
-		row_elems := mw * enc.hidden_size
-		for r := 0; r < mh; r++ {
-			span_start := base_pos + out_ids.len
-			tok_lo := r * mw
-			tok_hi := tok_lo + mw
-			out_ids << all_syn[tok_lo..tok_hi]
-			emb_lo := r * row_elems
-			emb_hi := emb_lo + row_elems
-			spans << contracts.ImageEmbedSpan{
-				start_pos:  span_start
-				num_tokens: mw
-				grid_t:     enc.grid_t
-				grid_h:     1
-				grid_w:     mw
-				embeds_f16: enc.embeds_f16[emb_lo..emb_hi].clone()
-				img_hash:   enc.img_hash
-			}
-			if r + 1 < mh {
-				out_ids << img_break
-			}
-		}
-	} else {
-		span_start := base_pos + out_ids.len
-		out_ids << all_syn
-		spans << contracts.ImageEmbedSpan{
-			start_pos:  span_start
-			num_tokens: enc.num_tokens
-			grid_t:     enc.grid_t
-			grid_h:     mh
-			grid_w:     mw
-			embeds_f16: enc.embeds_f16
-			img_hash:   enc.img_hash
-		}
-	}
-	out_ids << v_end
-	return out_ids, spans
+	return admin.build_image_tokens_and_spans(enc, v_start, v_end, merge, is_pixtral, img_break, base_pos)
 }
 
 pub fn (mut h Handler) prepare_multimodal_tokens(prompt string, media []infra.MediaAttachment) !([]u32, []contracts.ImageEmbedSpan) {
@@ -252,46 +201,6 @@ pub fn (h &Handler) parse_logit_bias_with_text(req_map map[string]json2.Any) map
 	return parse_logit_bias_with_text_for_vocab(h.vocab_strs, req_map)
 }
 
-fn parse_weight_edits_from_req(req_map map[string]json2.Any) []contracts.EphemeralUnitEdit {
-	if we := req_map['weight_edits'] {
-		return scheduler.parse_ephemeral_edits_any(we)
-	}
-	return []contracts.EphemeralUnitEdit{}
-}
-
-fn build_template_controller(tools_json string, response_format_json string, enable_thinking bool) ?scheduler.DynamicTemplateController {
-	if tools_json.len == 0 && response_format_json.len == 0 {
-		return none
-	}
-	mut ctrl := scheduler.new_dynamic_template_controller(map[string]contracts.ResponseTemplate{})
-	mut added := 0
-	if tools_json.len > 0 {
-		added += ctrl.register_from_json(tools_json)
-	}
-	mut auto_schema_name := ''
-	if response_format_json.len > 0 {
-		rf_templates := scheduler.parse_tools_to_templates(response_format_json)
-		for k, v in rf_templates {
-			ctrl.register(v)
-			added++
-			if auto_schema_name.len == 0 && response_format_json.contains('"json_schema"') {
-				auto_schema_name = k
-			}
-		}
-	}
-	if added == 0 {
-		return none
-	}
-	ctrl.set_thinking_enabled(enable_thinking)
-	if auto_schema_name.len > 0 {
-		ctrl.set_auto_activate(auto_schema_name)
-		if !enable_thinking {
-			ctrl.activate(auto_schema_name)
-		}
-	}
-	return ctrl
-}
-
 fn (mut h Handler) advance_template_fast_forward(mut tpl_ctrl scheduler.DynamicTemplateController, delta string) (string, []u32) {
 	if delta.len == 0 {
 		return '', []u32{}
@@ -410,7 +319,7 @@ pub fn parse_request_budget_extras_with_draft_confidence(req_map map[string]json
 		grammar_src:            grammar_src
 		has_loopcd_omega:       has_l_omega
 		loopcd_omega:           l_omega
-		weight_edits:           parse_weight_edits_from_req(req_map)
+		weight_edits:           admin.parse_weight_edits_from_req(req_map)
 		has_loopcd_ref:         has_l_ref
 		loopcd_ref:             l_ref
 		return_progress:        ret_prog

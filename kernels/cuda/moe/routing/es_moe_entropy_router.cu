@@ -202,19 +202,55 @@ __global__ void __launch_bounds__(128) moe_warp_top8_f32_kernel(
     }
 
     if (lane == 0) {
-        float inv_sum = 1.0f;
-        if (renorm != 0) {
-            float sum = 0.0f;
-            #pragma unroll
-            for (int r = 0; r < 8; ++r) sum += sel_vals[r];
-            inv_sum = (sum > 0.0f && isfinite(sum)) ? (1.0f / sum) : 0.0f;
-        }
         int32_t* dst_ids = out_ids_i32 + static_cast<size_t>(tok) * 8u;
         float* dst_w = out_weights_f32 + static_cast<size_t>(tok) * 8u;
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            dst_ids[r] = sel_ids[r];
-            dst_w[r] = (renorm != 0) ? ((inv_sum > 0.0f) ? (sel_vals[r] * inv_sum) : 0.125f) : sel_vals[r];
+        if (renorm == 0) {
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                dst_ids[r] = sel_ids[r];
+                dst_w[r] = sel_vals[r];
+            }
+        } else {
+            bool any_bad = false;
+            bool any_neg = false;
+            int fin_cnt = 0;
+            float sum = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const float v = sel_vals[r];
+                if (!isfinite(v)) {
+                    any_bad = true;
+                } else {
+                    ++fin_cnt;
+                    if (v < 0.0f) {
+                        any_neg = true;
+                    } else {
+                        sum += v;
+                    }
+                }
+            }
+            if (!any_neg && sum > 0.0f && isfinite(sum)) {
+                const float denom = sum + 1e-20f;
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const float v = sel_vals[r];
+                    dst_ids[r] = sel_ids[r];
+                    dst_w[r] = (isfinite(v) && v > 0.0f) ? (v / denom) : 0.0f;
+                }
+            } else if (any_bad && fin_cnt > 0) {
+                const float u = 1.0f / static_cast<float>(fin_cnt);
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    dst_ids[r] = sel_ids[r];
+                    dst_w[r] = isfinite(sel_vals[r]) ? u : 0.0f;
+                }
+            } else {
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    dst_ids[r] = sel_ids[r];
+                    dst_w[r] = 0.125f;
+                }
+            }
         }
     }
 }
@@ -289,6 +325,19 @@ es_status_t es_moe_entropy_temp_route_f32(
     return (cudaGetLastError() == cudaSuccess) ? ES_OK : ES_ERR_CUDA;
 }
 
+/* 8-round warp-shuffle warp_max_idx top-8 MoE selector with deterministic
+ * lowest-ID tie-breaking.
+ * scores_f32:      [num_tokens, num_experts] router scores/probabilities (num_experts >= 8);
+ *                  NaN inputs are treated as -INFINITY during selection.
+ * out_ids_i32:     [num_tokens, 8]           selected top-8 expert IDs.
+ * out_weights_f32: [num_tokens, 8]           selected top-8 weights.
+ * renorm:          non-zero to normalize non-negative top-8 weights via
+ *                  v / (sum + 1e-20f) (continuous damping floor across subnormals,
+ *                  exact +0.0f on zero/NaN/Inf slots when finite non-negative sum > 0);
+ *                  if any selected slot is non-finite with no valid positive sum,
+ *                  assigns 0.0f to non-finite slots and 1.0f / finite_count to finite
+ *                  slots; otherwise falls back to uniform 0.125f on negative/mixed-sign,
+ *                  exact-zero, -0.0f, overflowing-sum, or all-invalid rows. */
 es_status_t es_moe_warp_top8_f32(
     const float* scores_f32,
     int32_t* out_ids_i32,

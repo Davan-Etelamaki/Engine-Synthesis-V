@@ -118,7 +118,7 @@ fn extract_calls_from_stripped(path string, stripped []u8, is_cuda_dir bool, is_
 			}
 			if lstr.contains('host_kv_pool.get_page(')
 				|| lstr.contains('host_kv_pool.get_page_tracked(')
-				|| lstr.contains('host_kv_pool.get_page_h2d_async(') {
+				|| lstr.contains('host_kv_pool.get_page_h2d_async_sync_info(') {
 				out.kv_gets = true
 			}
 		}
@@ -508,13 +508,13 @@ fn run_zero_unwired(repo_root string, report_only bool, json_out bool) int {
 
 	mut watchdogs := []string{}
 	if fork_hits.len > 0 {
-		watchdogs << 'raw C.fork() in production src/: ${fork_hits.join(", ")}'
+		watchdogs << 'raw C.fork() in production src/: ${fork_hits.join(', ')}'
 	}
 	if managed_hits.len > 0 {
-		watchdogs << 'cudaMallocManaged found in kernels/cuda/: ${managed_hits.join(", ")}'
+		watchdogs << 'cudaMallocManaged found in kernels/cuda/: ${managed_hits.join(', ')}'
 	}
 	if empty_disp.len > 0 {
-		watchdogs << 'empty-struct no-op dispatcher call in production src/: ${empty_disp.join(", ")}'
+		watchdogs << 'empty-struct no-op dispatcher call in production src/: ${empty_disp.join(', ')}'
 	}
 	if kv_puts.len > 0 && !kv_gets {
 		watchdogs << 'HostKvStreamPool.put_page called without get_page* reader in production src/'

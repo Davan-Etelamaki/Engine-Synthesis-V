@@ -160,7 +160,18 @@ pub fn (mut c ZstdSwapCodec) rollback_stats(raw_len u64, frame_len u64, was_comp
 	}
 }
 
+fn is_valid_scratch_bound(bound u64) bool {
+	return bound > 0 && bound <= u64(max_i32)
+}
+
+fn should_bypass_compress_bound(bound u64) bool {
+	return sys.zstd_is_error(bound) || !is_valid_scratch_bound(bound)
+}
+
 fn (mut c ZstdSwapCodec) ensure_scratch(bound u64) {
+	if !is_valid_scratch_bound(bound) {
+		return
+	}
 	if u64(c.scratch.len) < bound {
 		c.scratch = []u8{len: int(bound)}
 	}
@@ -192,7 +203,7 @@ pub fn (mut c ZstdSwapCodec) compress_page(raw []u8) ![]u8 {
 		return frame
 	}
 	bound := sys.zstd_compress_bound(raw_len)
-	if sys.zstd_is_error(bound) || bound == 0 || bound > u64(max_i32) {
+	if should_bypass_compress_bound(bound) {
 		frame := build_zstd_swap_raw_frame(raw)
 		c.pages_bypassed++
 		c.bytes_out += u64(frame.len)

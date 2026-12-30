@@ -1,6 +1,6 @@
 module http
-import contracts
 
+import contracts
 import config
 import scheduler
 import server.admin
@@ -361,7 +361,8 @@ pub fn build_batch_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref schedu
 		mut elig_draft_lens := []int{cap: cand_idx.len}
 		for ci, orig_i in cand_idx {
 			if cand_states[ci].candidate_token_ids.len > 0 {
-				validate_candidate_token_ids(cand_states[ci].candidate_token_ids,
+				validate_cand := cand_states[ci].candidate_token_ids
+				admin.validate_candidate_token_ids(validate_cand,
 					mdl.manifest.cfg.vocab_size) or {
 					eprintln('[engine-synthesis] job=${inputs[orig_i].job_id} invalid candidate_token_ids: ${err.msg()}')
 					if cand_states[ci].capture != unsafe { nil } {

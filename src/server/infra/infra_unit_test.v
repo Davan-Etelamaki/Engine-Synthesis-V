@@ -1245,6 +1245,59 @@ fn test_w11c1_w12c1_parse_strict_i64_template_logprobs_and_logit_bias() {
 		}
 	}
 
+	// 3b. parse_prompt_logprobs_opt_validated strictly rejects non-int/bool/neg/float values (H512).
+	for ok_plp in ['{}', '{"prompt_logprobs":null}', '{"prompt_logprobs":0}'] {
+		assert (parse_prompt_logprobs_opt_validated(decode_json_object(ok_plp) or { panic(err) }) or { panic('${ok_plp}: ${err}') }) == 0
+	}
+	assert (parse_prompt_logprobs_opt_validated(decode_json_object('{"prompt_logprobs":2}') or { panic(err) }) or { panic(err) }) == 2
+	assert (parse_prompt_logprobs_opt_validated(decode_json_object('{"prompt_logprobs":999}') or { panic(err) }) or { panic(err) }) == 20
+	assert (parse_prompt_logprobs_opt_validated({
+		'prompt_logprobs': json2.Any(f64(2.0))
+	}) or { panic(err) }) == 2
+	assert (parse_prompt_logprobs_opt_validated({
+		'prompt_logprobs': json2.Any(f32(2.0))
+	}) or { panic(err) }) == 2
+	assert (parse_prompt_logprobs_opt_validated({
+		'prompt_logprobs': json2.Any(f64(-0.0))
+	}) or { panic(err) }) == 0
+	for bad_plp in [
+		'{"prompt_logprobs":-1}',
+		'{"prompt_logprobs":-5}',
+		'{"prompt_logprobs":1.5}',
+		'{"prompt_logprobs":true}',
+		'{"prompt_logprobs":false}',
+		'{"prompt_logprobs":"2"}',
+		'{"prompt_logprobs":"abc"}',
+		'{"prompt_logprobs":[]}',
+		'{"prompt_logprobs":{}}',
+	] {
+		bm := decode_json_object(bad_plp) or { panic(err) }
+		if _ := parse_prompt_logprobs_opt_validated(bm) {
+			assert false, 'expected parse_prompt_logprobs_opt_validated to reject ${bad_plp}'
+		}
+		assert parse_prompt_logprobs_opt(bm) == 0
+	}
+	for bad_plp_any in [
+		json2.Any(math.nan()),
+		json2.Any(math.inf(1)),
+		json2.Any(math.inf(-1)),
+		json2.Any(f32(math.nan())),
+		json2.Any(f32(math.inf(1))),
+		json2.Any(f32(math.inf(-1))),
+		json2.Any(f32(1.5)),
+		json2.Any(i64(1) << 40),
+		json2.Any(-(i64(1) << 40)),
+		json2.Any(i64(2147483648)),
+	] {
+		bm := {
+			'prompt_logprobs': bad_plp_any
+		}
+		if _ := parse_prompt_logprobs_opt_validated(bm) {
+			assert false, 'expected parse_prompt_logprobs_opt_validated to reject ${bad_plp_any}'
+		}
+		assert parse_prompt_logprobs_opt(bm) == 0
+	}
+
 	// 4. validate_logit_bias_field / parse_logit_bias_value / parse_logit_bias (W12C1-02).
 	for ok_lb in ['{}', '{"logit_bias":null}', '{"logit_bias":{"0":1.5}}'] {
 		validate_logit_bias_field(decode_json_object(ok_lb) or { panic(err) }) or {

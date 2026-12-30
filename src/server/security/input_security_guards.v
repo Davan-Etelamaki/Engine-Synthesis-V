@@ -1078,10 +1078,7 @@ fn is_sensitive_json_key(key string) bool {
 	}
 }
 
-fn redact_flat_secrets(text string, scrubber &SecretScrubber) string {
-	if text.len == 0 {
-		return text
-	}
+fn redact_core_secrets(text string, scrubber &SecretScrubber) string {
 	mut cur := if scrubber != unsafe { nil } {
 		scrubber.scrub(text)
 	} else {
@@ -1093,6 +1090,14 @@ fn redact_flat_secrets(text string, scrubber &SecretScrubber) string {
 	return cur
 }
 
+fn redact_flat_secrets(text string, scrubber &SecretScrubber) string {
+	if text.len == 0 {
+		return text
+	}
+	cur := redact_url_credentials(text, scrubber)
+	return redact_core_secrets(cur, scrubber)
+}
+
 fn redact_json_any(val json2.Any, scrubber &SecretScrubber, depth int, container_depth int) (json2.Any, bool) {
 	if container_depth > max_embed_bracket_depth || depth > max_redact_recursion_depth {
 		return json2.Any('[REDACTED_DEEP_JSON]'), true
@@ -1102,7 +1107,7 @@ fn redact_json_any(val json2.Any, scrubber &SecretScrubber, depth int, container
 			mut changed := false
 			mut out := map[string]json2.Any{}
 			for k, v in val {
-				if is_sensitive_json_key(k) {
+				if is_sensitive_json_key_or_encoded(k) {
 					if v is string {
 						if v.len >= 4 && !v.starts_with('[REDACTED') {
 							out[k] = json2.Any('[REDACTED_SECRET]')
@@ -1410,57 +1415,10 @@ const repetition_dos_chunk_max = 100
 const repetition_dos_min_repeats = 3
 
 // detect_repetition_dos_loop detects degenerate single-token / short-phrase repetition
-// storms (> 2000 chars) and repeated 10..100-char chunks (>= 3x) without regex backtracking.
+// storms (> 2000 chars), blank-line-separated repeated paragraphs (>= 24 normalized chars),
+// repeated 10..100-char chunks (>= 3x), and periodic 101..512-char tail loops in O(N).
 pub fn detect_repetition_dos_loop(text string) RepetitionDosResult {
-	n := text.len
-	if n < repetition_dos_chunk_min * repetition_dos_min_repeats {
-		return RepetitionDosResult{}
-	}
-	// Check 1: contiguous short-unit (1..9 char) repetition storm exceeding 2000 chars.
-	if n > repetition_dos_storm_threshold {
-		for unit_len := 1; unit_len < repetition_dos_chunk_min; unit_len++ {
-			mut run_bytes := unit_len
-			mut i := unit_len
-			for i < n {
-				if text[i] == text[i - unit_len] {
-					run_bytes++
-					if run_bytes > repetition_dos_storm_threshold {
-						return RepetitionDosResult{
-							detected:     true
-							reason:       'long_repetition_storm'
-							chunk_len:    unit_len
-							repeat_count: run_bytes / unit_len
-						}
-					}
-				} else {
-					run_bytes = unit_len
-				}
-				i++
-			}
-		}
-	}
-	// Check 2: repeated 10..100-char chunk appearing >= 3x consecutively.
-	max_p := int_min(n / repetition_dos_min_repeats, repetition_dos_chunk_max)
-	for p := repetition_dos_chunk_min; p <= max_p; p++ {
-		mut match_run := 0
-		need := p * (repetition_dos_min_repeats - 1)
-		for i := p; i < n; i++ {
-			if text[i] == text[i - p] {
-				match_run++
-				if match_run >= need {
-					return RepetitionDosResult{
-						detected:     true
-						reason:       'repeated_chunk_loop'
-						chunk_len:    p
-						repeat_count: (match_run / p) + 1
-					}
-				}
-			} else {
-				match_run = 0
-			}
-		}
-	}
-	return RepetitionDosResult{}
+	return detect_repetition_dos_loop_mode(text, false)
 }
 
 // is_server_tool reports whether a tool name identifies a server-executed tool

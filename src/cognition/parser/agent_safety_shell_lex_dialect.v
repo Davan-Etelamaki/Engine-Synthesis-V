@@ -1,6 +1,7 @@
 // Shared shell quote-state machine (incl. ANSI-C $'...'), work budget,
-// dialect-ambiguity hazards (Dash &>, continuation-split operators, Zsh globsubst),
-// and delayed indirect arithmetic/variable-sink taint checks.
+// dialect-ambiguity hazards (Dash &>, continuation-split operators, Zsh globsubst,
+// PowerShell --% stop-parsing, Unicode smart-quote smuggling), and delayed
+// indirect arithmetic/variable-sink taint checks.
 module parser
 
 import strings
@@ -540,9 +541,58 @@ fn read_shell_keyword_at(s string, i int) string {
 	return s[i..end]
 }
 
+fn normalize_unicode_quotes(s string) (string, bool) {
+	mut qs := ShellQuoteState{}
+	mut changed := false
+	mut sb := strings.new_builder(0)
+	mut i := 0
+	for i < s.len {
+		b0 := s[i]
+		in_ascii_single := qs.in_single || qs.in_ansi_single
+		mut repl := u8(0)
+		if i + 2 < s.len && b0 == 0xe2 && s[i + 1] == 0x80 {
+			match s[i + 2] {
+				0x98, 0xb2 { repl = `'` } // U+2018, U+2032
+				0x99 {
+					if !in_ascii_single {
+						repl = `'` // U+2019 (preserve inside ASCII single quotes)
+					}
+				}
+				0x9c, 0x9d, 0xb3 { repl = `"` } // U+201C, U+201D, U+2033
+				else {}
+			}
+		} else if i + 2 < s.len && b0 == 0xef && s[i + 1] == 0xbc {
+			match s[i + 2] {
+				0x82 { repl = `"` } // U+FF02
+				0x87 { repl = `'` } // U+FF07
+				else {}
+			}
+		}
+		if repl != 0 {
+			if !changed {
+				sb = strings.new_builder(s.len)
+				if i > 0 {
+					sb.write_string(s[..i])
+				}
+				changed = true
+			}
+			sb.write_u8(repl)
+			i += 3
+			continue
+		}
+		_, next_i := qs.advance(s, i)
+		if changed {
+			sb.write_string(s[i..next_i])
+		}
+		i = next_i
+	}
+	return if changed { sb.str() } else { s }, changed
+}
+
 // scan_shell_dialect_hazards_raw detects continuation-split operators, Dash `&>` / `$'...'`
 // divergence, POSIX `((...))` dual-subshell ambiguity, Zsh `${(f)~...}` / `${(e)...}` flags,
-// and Bash `${name@E}` / `${name@P}` expansions on already-heredoc-masked input.
+// Bash `${name@E}` / `${name@P}` expansions, and PowerShell `--%` / `-EncodedCommand`
+// on heredoc-masked input (Unicode smart-quote re-scan runs in check_immutable_shell_deny_budget).
 fn scan_shell_dialect_hazards_raw(scan_cmd string) ?CausalDecision {
 	mut qs := ShellQuoteState{}
 	mut quote_stack := []ShellQuoteState{}
@@ -635,6 +685,13 @@ fn scan_shell_dialect_hazards_raw(scan_cmd string) ?CausalDecision {
 						reason:  'immutable_deny_bash_prompt_eval'
 					}
 				}
+			}
+		}
+		if was_unquoted && ch == `-` && is_ps_stop_parse_at(scan_cmd, i) {
+			return CausalDecision{
+				kind:    .deny
+				rule_id: 'deny_shell_dialect_ambiguity'
+				reason:  'immutable_deny_powershell_stop_parse'
 			}
 		}
 		if was_unquoted && ch >= `a` && ch <= `z` {
@@ -731,6 +788,12 @@ fn scan_shell_dialect_hazards_raw(scan_cmd string) ?CausalDecision {
 			prev_op = 0
 		}
 		i = next_i
+	}
+	low_scan := scan_cmd.to_lower()
+	if scan_cmd.contains('--%') || low_scan.contains('powershell') || low_scan.contains('pwsh') {
+		if hit := scan_powershell_segment_hazards(scan_cmd) {
+			return hit
+		}
 	}
 	return none
 }

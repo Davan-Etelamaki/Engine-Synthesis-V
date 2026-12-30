@@ -173,3 +173,197 @@ fn test_parser_json_scan_and_schema_ref_helpers() {
 	resolved := resolve_schema_ref(doc.as_map(), '#/\$defs/item') or { panic('missing ref') }
 	assert (resolved['type'] or { json2.Any('') }).str() == 'string'
 }
+
+fn test_unrecognized_structured_tool_call_suppressed_while_prose_preserved() {
+	closed_cases := [
+		'before <tool_call>{"cmd":"secret"}</tool_call> after',
+		'before <tool_call>{"a":1}</tool_call> after',
+		'before <tool_call>{"name":"","arguments":{"x":1}}</tool_call> after',
+		'before <tool_call>[{"cmd":"secret"}]</tool_call> after',
+		'before <tool_call>[1, {"cmd":"secret"}]</tool_call> after',
+		'before <tool_call>[true, {"cmd":"secret"}]</tool_call> after',
+		'before <tool_call>[null, {"cmd":"secret"}]</tool_call> after',
+		'before <tool_call>[-1, {"cmd":"secret"}]</tool_call> after',
+		'before <tool_call>```json\n{"cmd":"secret"}\n```</tool_call> after',
+		'before <tool_call>``` json\n{"cmd":"secret"}\n```</tool_call> after',
+		'before <tool_call>```json {"cmd":"secret"}```</tool_call> after',
+		'before <tool_call>``` json {"cmd":"secret"}```</tool_call> after',
+		'before <tool_call>``` {"cmd":"secret"}```</tool_call> after',
+		'before <tool_call>```json\r{"cmd":"secret"}\r```</tool_call> after',
+		'before <tool_call>```json\r"cmd":"secret"\r```</tool_call> after',
+		'before <tool_call>\xef\xbb\xbf{"cmd":"secret"}</tool_call> after',
+		'before <tool_call>\v\f\xc2\xa0{"cmd":"secret"}</tool_call> after',
+	]
+	unclosed_cases := [
+		'before <tool_call>{"cmd":"secret"}',
+		'before <tool_call>[{"cmd":"secret"}',
+		'before <tool_call>[1, {"cmd":"secret"}',
+	]
+	for raw in closed_cases {
+		mut p := new_streaming_tool_parser()
+		mut content := ''
+		mut calls := 0
+		mut starts := 0
+		mut ends := 0
+		for i := 0; i < raw.len; i += 3 {
+			end := if i + 3 < raw.len { i + 3 } else { raw.len }
+			for d in p.feed(raw[i..end]) {
+				content += d.content
+				if _ := d.tool_call {
+					calls++
+				}
+				if td := d.tool_call_delta {
+					if td.is_start {
+						starts++
+					}
+					if td.is_end {
+						ends++
+					}
+				}
+			}
+		}
+		for d in p.flush() {
+			content += d.content
+			if _ := d.tool_call {
+				calls++
+			}
+			if td := d.tool_call_delta {
+				if td.is_start {
+					starts++
+				}
+				if td.is_end {
+					ends++
+				}
+			}
+		}
+		assert calls == 0, 'unrecognized payload must not execute: ${raw}'
+		assert starts == 0 && ends == 0, 'nameless payload emitted deltas for ${raw}: ${starts}/${ends}'
+		assert content == 'before  after', 'expected exact stripped output for ${raw}, got "${content}"'
+	}
+	for raw in unclosed_cases {
+		mut p := new_streaming_tool_parser()
+		mut content := ''
+		mut calls := 0
+		mut starts := 0
+		mut ends := 0
+		for i := 0; i < raw.len; i += 3 {
+			end := if i + 3 < raw.len { i + 3 } else { raw.len }
+			for d in p.feed(raw[i..end]) {
+				content += d.content
+				if _ := d.tool_call {
+					calls++
+				}
+				if td := d.tool_call_delta {
+					if td.is_start {
+						starts++
+					}
+					if td.is_end {
+						ends++
+					}
+				}
+			}
+		}
+		for d in p.flush() {
+			content += d.content
+			if _ := d.tool_call {
+				calls++
+			}
+			if td := d.tool_call_delta {
+				if td.is_start {
+					starts++
+				}
+				if td.is_end {
+					ends++
+				}
+			}
+		}
+		assert calls == 0 && starts == 0 && ends == 0
+		assert content == 'before ', 'expected exact unclosed stripped output for ${raw}, got "${content}"'
+	}
+
+	// Trailing content after a closed unrecognized JSON payload still streams normally.
+	mut p_tail := new_streaming_tool_parser()
+	mut c_tail := ''
+	for d in p_tail.feed('pre <tool_call>{"cmd":"secret"}</tool_call> post') {
+		c_tail += d.content
+	}
+	for d in p_tail.flush() {
+		c_tail += d.content
+	}
+	assert c_tail == 'pre  post'
+
+	// Legitimate prose and bracketed placeholder mentions remain intact.
+	mut p_prose := new_streaming_tool_parser()
+	mut c_prose := ''
+	for d in p_prose.feed('Use <tool_call> for tool syntax and <tool_call>[note]</tool_call> as label.') {
+		c_prose += d.content
+	}
+	for d in p_prose.flush() {
+		c_prose += d.content
+	}
+	assert c_prose == 'Use <tool_call> for tool syntax and <tool_call>[note]</tool_call> as label.'
+
+	// Split bracketed prose across chunk boundaries does not get dropped.
+	mut p_split_prose := new_streaming_tool_parser()
+	mut c_split_prose := ''
+	for ch in ['See <tool_call>[', 'note]</tool_call> ok'] {
+		for d in p_split_prose.feed(ch) {
+			c_split_prose += d.content
+		}
+	}
+	for d in p_split_prose.flush() {
+		c_split_prose += d.content
+	}
+	assert c_split_prose == 'See <tool_call>[note]</tool_call> ok'
+
+	// Direct structured-payload helper checks (incl. BOM, CR-only, single-line fence, post-fence fragment).
+	assert looks_like_structured_tool_payload('{"cmd":"secret"}')
+	assert looks_like_structured_tool_payload('[1, {"x":1}]')
+	assert looks_like_structured_tool_payload('```json\n{"function":"x"}\n```')
+	assert looks_like_structured_tool_payload('```json {"cmd":"secret"}```')
+	assert looks_like_structured_tool_payload('``` json\n{"cmd":"secret"}\n```')
+	assert looks_like_structured_tool_payload('``` json {"cmd":"secret"}```')
+	assert strip_tool_code_fence_variants('```{"a":1}```') == '{"a":1}'
+	assert looks_like_structured_tool_payload('```json\r"cmd":"secret"\r```')
+	assert looks_like_structured_tool_payload('\xef\xbb\xbf\v\f{"a":1}')
+	assert trim_left_tool_ws('\xef\xbb') == '\xef\xbb'
+	assert trim_left_tool_ws('\xc2') == '\xc2'
+	assert trim_left_tool_ws('\xef\xbb\xbf\xc2\xa0ok') == 'ok'
+	assert looks_like_structured_tool_payload('prefix "arguments": {}')
+	assert looks_like_structured_tool_payload('{"a":1}')
+	assert looks_like_structured_tool_payload('{}')
+	assert !looks_like_structured_tool_payload('{not valid json')
+	assert !looks_like_structured_tool_payload('[not valid')
+	assert !looks_like_structured_tool_payload('plain English note')
+	assert !looks_like_structured_tool_payload('   ')
+
+	// has_tools == false leaves literal `<tool_call>{"cmd":"secret"}</tool_call>` untouched as prose.
+	mut p_no_tools := StreamParser{
+		has_tools: false
+	}
+	mut c_no_tools := ''
+	for d in p_no_tools.feed('<tool_call>{"cmd":"secret"}</tool_call>') {
+		c_no_tools += d.content
+	}
+	for d in p_no_tools.flush() {
+		c_no_tools += d.content
+	}
+	assert c_no_tools == '<tool_call>{"cmd":"secret"}</tool_call>'
+
+	// Empty and whitespace-only closed/unclosed `<tool_call>` emit zero content deltas.
+	for empty_tc in ['<tool_call></tool_call>', '<tool_call>   </tool_call>', '<tool_call>   '] {
+		mut p_empty := new_streaming_tool_parser()
+		mut empty_deltas := p_empty.feed(empty_tc)
+		empty_deltas << p_empty.flush()
+		assert empty_deltas.len == 0, 'empty tool_call must emit zero deltas: ${empty_tc}'
+	}
+
+	// EOF branch with in_tool=true and has_tools=false preserves raw payload instead of suppressing.
+	mut p_nt_eof := StreamParser{
+		in_tool:   true
+		has_tools: false
+		buf:       '{"cmd":"secret"}'
+	}
+	nt_eof_deltas := p_nt_eof.flush()
+	assert nt_eof_deltas.len == 1 && nt_eof_deltas[0].content == '{"cmd":"secret"}'
+}

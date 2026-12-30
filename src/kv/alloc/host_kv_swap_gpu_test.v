@@ -1,5 +1,5 @@
-// Scope: Fail-closed local CUDA GPU test for HostKvStreamPool.get_page_h2d_async pinned staging, D2H readback parity, and CUDA-graph capture rejection.
-// Targets: HostKvStreamPool.put_page, get_page_h2d_async, is_page_compressed, free_all.
+// Scope: Fail-closed local CUDA GPU test for HostKvStreamPool.get_page_h2d_async_sync_info pinned staging, D2H readback parity, and CUDA-graph capture rejection.
+// Targets: HostKvStreamPool.put_page, get_page_h2d_async_sync_info, free_all.
 // Invariants: fail-closed CUDA check, exact D2H byte parity on non-zero pattern with trailing canary, CUDA-graph capture rejects compressed H2D with misses++, raw_length mismatch fails closed with misses++.
 // Roofline: real H2D DMA + stream sync on pinned staging buffer (compressed) and async H2D (uncompressed).
 module alloc
@@ -35,9 +35,12 @@ fn test_host_kv_h2d_gpu_uncompressed_and_compressed_pinned_staging() {
 		raw_pool.free_all()
 	}
 	raw_pool.put_page(7, 0, raw) or { panic(err) }
-	assert !raw_pool.is_page_compressed(7, 0)
-	copied_raw := raw_pool.get_page_h2d_async(7, 0, d_buf, stream) or { panic(err) }
+	assert !raw_pool.pages[host_kv_page_key(7, 0)].compressed
+	copied_raw, raw_did_sync := raw_pool.get_page_h2d_async_sync_info(7, 0, d_buf, stream) or {
+		panic(err)
+	}
 	assert copied_raw == raw_len
+	assert !raw_did_sync
 	assert cuda.stream_synchronize(stream) == 0
 	mut host_raw := []u8{len: raw_len + canary_bytes}
 	assert cuda.memcpy_sync(host_raw.data, d_buf, u64(host_raw.len), 2) == 0
@@ -59,11 +62,13 @@ fn test_host_kv_h2d_gpu_uncompressed_and_compressed_pinned_staging() {
 			assert cuda.stream_synchronize(stream) == 0
 
 			comp_pool.put_page(1, 0, raw) or { panic(err) }
-			assert comp_pool.is_page_compressed(1, 0)
+			assert comp_pool.pages[host_kv_page_key(1, 0)].compressed
 			assert comp_pool.pages[host_kv_page_key(1, 0)].length < raw_len / 2
 
-			copied_comp := comp_pool.get_page_h2d_async(1, 0, d_buf, stream) or { panic(err) }
+			copied_comp, comp_did_sync := comp_pool.get_page_h2d_async_sync_info(1, 0, d_buf,
+				stream) or { panic(err) }
 			assert copied_comp == raw_len
+			assert comp_did_sync
 			assert comp_pool.h2d_bytes_copied == u64(raw_len)
 			mut host_comp := []u8{len: raw_len + canary_bytes}
 			assert cuda.memcpy_sync(host_comp.data, d_buf, u64(host_comp.len), 2) == 0
@@ -72,14 +77,14 @@ fn test_host_kv_h2d_gpu_uncompressed_and_compressed_pinned_staging() {
 				assert host_comp[i] == u8(0xa5), 'trailing GPU canary corrupted after compressed H2D at byte ${i}'
 			}
 
-			// CUDA-graph capture must reject compressed get_page_h2d_async fail-closed.
+			// CUDA-graph capture must reject compressed get_page_h2d_async_sync_info fail-closed.
 			misses_before_cap := comp_pool.misses
 			cap_rc := cuda.stream_begin_capture(stream)
 			assert cap_rc == 0, 'stream_begin_capture failed: rc=${cap_rc}'
 			assert cuda.stream_is_capturing(stream)
 			mut cap_rejected := false
 			mut cap_err := ''
-			if _ := comp_pool.get_page_h2d_async(1, 0, d_buf, stream) {
+			if _, _ := comp_pool.get_page_h2d_async_sync_info(1, 0, d_buf, stream) {
 				cap_rejected = false
 			} else {
 				cap_rejected = true
@@ -104,7 +109,7 @@ fn test_host_kv_h2d_gpu_uncompressed_and_compressed_pinned_staging() {
 				raw_length: raw_len + 16
 			}
 			misses_before_len := comp_pool.misses
-			if _ := comp_pool.get_page_h2d_async(1, 0, d_buf, stream) {
+			if _, _ := comp_pool.get_page_h2d_async_sync_info(1, 0, d_buf, stream) {
 				assert false, 'expected raw_length mismatch error'
 			}
 			assert comp_pool.misses == misses_before_len + 1
@@ -114,7 +119,7 @@ fn test_host_kv_h2d_gpu_uncompressed_and_compressed_pinned_staging() {
 			saved_codec := comp_pool.swap_codec
 			comp_pool.swap_codec = unsafe { nil }
 			misses_before_nil := comp_pool.misses
-			if _ := comp_pool.get_page_h2d_async(1, 0, d_buf, stream) {
+			if _, _ := comp_pool.get_page_h2d_async_sync_info(1, 0, d_buf, stream) {
 				comp_pool.swap_codec = saved_codec
 				assert false, 'expected nil swap_codec error'
 			}

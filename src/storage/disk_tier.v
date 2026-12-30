@@ -22,6 +22,7 @@ const disk_tier_index_trailer_bytes = 36 // crc32c(4) + sha256(32)
 const disk_tier_index_file = 'index.bin'
 const disk_tier_persist_interval = u64(512)
 const storage_name_max = 255
+const aligned_pool_max_bytes = u64(8 * 1024 * 1024)
 
 fn unique_temp_path(target_path string) string {
 	trimmed := target_path.trim_right('/')
@@ -638,7 +639,13 @@ fn (mut dt DiskTier) release_aligned_buf(ptr voidptr, cap int) {
 		dt.aligned_pool_mu.unlock()
 		return
 	}
-	if dt.aligned_pool.len < 8 {
+	mut pool_bytes := u64(0)
+	for b in dt.aligned_pool {
+		pool_bytes += u64(b.cap)
+	}
+	cap_u64 := u64(cap)
+	if dt.aligned_pool.len < 8 && cap_u64 <= aligned_pool_max_bytes
+		&& pool_bytes <= aligned_pool_max_bytes - cap_u64 {
 		dt.aligned_pool << AlignedBounceBuf{
 			ptr: ptr
 			cap: cap

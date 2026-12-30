@@ -1,7 +1,6 @@
 module http
 
 import contracts
-import math
 import scheduler
 import server.admin
 import server.infra
@@ -28,101 +27,14 @@ pub fn (mut h Handler) compute_http_budget(prompt_tokens int, cached_prefix_toke
 	})
 }
 
-// Validate requested candidate token IDs fit within vocab_size when vocab_size > 0.
-fn validate_candidate_token_ids(candidate_token_ids []u32, vocab_size int) ! {
-	if vocab_size <= 0 {
-		return
-	}
-	for tid in candidate_token_ids {
-		if u64(tid) >= u64(vocab_size) {
-			return error('candidate token id ${tid} out of range for vocab size ${vocab_size}')
-		}
-	}
-}
-
-fn ensure_finite_candidate_logits(vals []f32, requested_ids []u32) ![]f32 {
-	mut out := []f32{len: vals.len}
-	for i, v in vals {
-		vf := f64(v)
-		if math.is_nan(vf) || math.is_inf(vf, 0) {
-			tid := if i < requested_ids.len { requested_ids[i] } else { u32(i) }
-			return error('candidate logit for token id ${tid} is non-finite')
-		}
-		out[i] = v
-	}
-	return out
-}
-
 // Extract logits for requested_ids (full-vocab or packed), failing closed on OOB/non-finite.
 pub fn extract_candidate_logits_for_ids(raw_logits []f32, requested_ids []u32, packed_idx_map map[u32]int, packed_len int, is_full_vocab bool) ![]f32 {
-	if requested_ids.len == 0 {
-		return error('candidate_token_ids must not be empty')
-	}
-	if raw_logits.len == 0 {
-		return error('candidate logits unavailable (got 0, want ${requested_ids.len})')
-	}
-	if is_full_vocab {
-		mut out := []f32{len: requested_ids.len}
-		for ci, tid in requested_ids {
-			if u64(tid) >= u64(raw_logits.len) {
-				return error('candidate token id ${tid} out of range for logits len ${raw_logits.len}')
-			}
-			v := raw_logits[int(tid)]
-			vf := f64(v)
-			if math.is_nan(vf) || math.is_inf(vf, 0) {
-				return error('candidate logit for token id ${tid} is non-finite')
-			}
-			out[ci] = v
-		}
-		return out
-	}
-	if packed_len > 0 && raw_logits.len == packed_len {
-		if packed_idx_map.len > 0 {
-			mut out := []f32{len: requested_ids.len}
-			for ci, tid in requested_ids {
-				uidx := packed_idx_map[tid] or {
-					return error('candidate token id ${tid} missing from packed_idx_map')
-				}
-				if uidx < 0 || uidx >= raw_logits.len {
-					return error('candidate token id ${tid} mapped to out-of-range packed idx ${uidx} (len ${raw_logits.len})')
-				}
-				v := raw_logits[uidx]
-				vf := f64(v)
-				if math.is_nan(vf) || math.is_inf(vf, 0) {
-					return error('candidate logit for token id ${tid} is non-finite')
-				}
-				out[ci] = v
-			}
-			return out
-		}
-		if raw_logits.len == requested_ids.len {
-			return ensure_finite_candidate_logits(raw_logits, requested_ids)
-		}
-	}
-	if packed_len == 0 && packed_idx_map.len == 0 && raw_logits.len == requested_ids.len {
-		return ensure_finite_candidate_logits(raw_logits, requested_ids)
-	}
-	return error('candidate logits unavailable (got ${raw_logits.len}, want ${requested_ids.len})')
+	return admin.extract_candidate_logits_for_ids(raw_logits, requested_ids, packed_idx_map, packed_len, is_full_vocab)
 }
 
 // Resolve single-lane candidate logits; batch row is authoritative, NemoChonk requires full-vocab len.
 pub fn resolve_single_candidate_logits(res_cand []f32, res_batch [][]f32, req_ids []u32, is_nemochonk bool, vocab_size int) ![]f32 {
-	if req_ids.len == 0 {
-		return error('candidate_token_ids must not be empty')
-	}
-	if res_batch.len > 0 {
-		if res_batch[0].len != req_ids.len {
-			return error('batch candidate logits row len mismatch (got ${res_batch[0].len}, want ${req_ids.len})')
-		}
-		return extract_candidate_logits_for_ids(res_batch[0], req_ids, map[u32]int{}, 0, false)
-	}
-	if is_nemochonk && res_cand.len > 0 {
-		if vocab_size <= 0 || res_cand.len != vocab_size {
-			return error('nemochonk candidate logits len ${res_cand.len} does not match vocab size ${vocab_size}')
-		}
-		return extract_candidate_logits_for_ids(res_cand, req_ids, map[u32]int{}, 0, true)
-	}
-	return extract_candidate_logits_for_ids(res_cand, req_ids, map[u32]int{}, 0, false)
+	return admin.resolve_single_candidate_logits(res_cand, res_batch, req_ids, is_nemochonk, vocab_size)
 }
 
 fn fail_single_candidate_logits(mut fwd_state LiveForwardState, capture &JobCapture, mdl &scheduler.Qwen4ExpModel, gdn_slot int, is_dry bool) {
@@ -143,7 +55,7 @@ pub fn (mut h Handler) run_decision_logits(prompt string, candidate_token_ids []
 		return error('candidate_token_ids must not be empty')
 	}
 	if h.opts.model != unsafe { nil } {
-		validate_candidate_token_ids(candidate_token_ids, h.opts.model.manifest.cfg.vocab_size)!
+		admin.validate_candidate_token_ids(candidate_token_ids, h.opts.model.manifest.cfg.vocab_size)!
 	}
 	params := contracts.SamplerParams{
 		temperature: 0.0
@@ -180,7 +92,7 @@ pub fn (mut h Handler) run_decision_logits(prompt string, candidate_token_ids []
 		return error('decision request failed (finish_reason=${finish_reason})')
 	}
 	if cand_logits.len == candidate_token_ids.len {
-		checked := ensure_finite_candidate_logits(cand_logits, candidate_token_ids)!
+		checked := admin.ensure_finite_candidate_logits(cand_logits, candidate_token_ids)!
 		return checked, prompt_tokens, max_ctx, res_pages
 	}
 	if cand_logits.len > candidate_token_ids.len {
@@ -232,55 +144,12 @@ fn (mut h Handler) cached_stop_ids(ban_eos bool) []u32 {
 	return resolve_stop_tokens_from_tok(none)
 }
 
-fn to_radix_image_spans(image_spans []contracts.ImageEmbedSpan) []contracts.RadixImageSpan {
-	if image_spans.len == 0 {
-		return []contracts.RadixImageSpan{}
-	}
-	mut spans := []contracts.RadixImageSpan{cap: image_spans.len}
-	for sp in image_spans {
-		spans << contracts.RadixImageSpan{
-			start_pos:  sp.start_pos
-			num_tokens: sp.num_tokens
-			grid_t:     sp.grid_t
-			grid_h:     sp.grid_h
-			grid_w:     sp.grid_w
-			img_hash:   sp.img_hash
-			embeds_f16: sp.embeds_f16
-		}
-	}
-	return spans
-}
-
 pub fn build_request_radix_tokens(prompt_ids []u32, image_spans []contracts.ImageEmbedSpan) []u32 {
-	if image_spans.len == 0 {
-		return prompt_ids
-	}
-	return scheduler.build_multimodal_radix_tokens(prompt_ids, to_radix_image_spans(image_spans))
+	return admin.build_request_radix_tokens(prompt_ids, image_spans)
 }
 
 pub fn build_request_radix_keys_u64(prompt_ids []u32, image_spans []contracts.ImageEmbedSpan) []u64 {
-	return scheduler.build_multimodal_radix_keys_u64(prompt_ids, to_radix_image_spans(image_spans))
-}
-
-fn should_bypass_prefix_cache_for_model(spans []contracts.ImageEmbedSpan, mdl &scheduler.Qwen4ExpModel) bool {
-	if spans.len == 0 {
-		return false
-	}
-	force_bypass := mdl != unsafe { nil } && mdl.vision_enc != unsafe { nil }
-		&& mdl.vision_enc.vcfg.bypass_prefix_cache
-	mut metas := []contracts.ImageSpanMeta{cap: spans.len}
-	for sp in spans {
-		metas << contracts.ImageSpanMeta{
-			start_pos:       sp.start_pos
-			num_tokens:      sp.num_tokens
-			grid_t:          sp.grid_t
-			grid_h:          sp.grid_h
-			grid_w:          sp.grid_w
-			img_hash:        sp.img_hash
-			bypass_kv_cache: force_bypass
-		}
-	}
-	return scheduler.should_bypass_prefix_cache(metas, force_bypass)
+	return admin.build_request_radix_keys_u64(prompt_ids, image_spans)
 }
 
 fn (mut h Handler) match_radix_prefix_tokens(prompt_ids []u32) int {
@@ -403,7 +272,7 @@ pub fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &co
 	mut tpl_ctrl := scheduler.DynamicTemplateController{}
 	mut has_tpl := false
 	if tools_json.len > 0 || response_format_json.len > 0 {
-		if tc := build_template_controller(tools_json, response_format_json, loop_dec.enable_thinking) {
+		if tc := admin.build_template_controller(tools_json, response_format_json, loop_dec.enable_thinking) {
 			tpl_ctrl = tc
 			if extras.prefilled_tpl_prefix.len > 0 && tpl_ctrl.active {
 				_ = tpl_ctrl.next_fast_forward_chunk()
@@ -445,7 +314,7 @@ pub fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &co
 	cfg_snap := h.cfg_store.snapshot()
 	ps := if cfg_snap.page_size > 0 { cfg_snap.page_size } else { 256 }
 	radix_tokens := build_request_radix_tokens(prompt_ids, extras.image_spans)
-	bypass_mm_cache := should_bypass_prefix_cache_for_model(extras.image_spans, h.opts.model) || extras.guest_request
+	bypass_mm_cache := admin.should_bypass_prefix_cache_for_model(extras.image_spans, h.opts.model) || extras.guest_request
 	mut has_sched_fwd := false
 	mut cached_prefix := 0
 	if !via_owner {

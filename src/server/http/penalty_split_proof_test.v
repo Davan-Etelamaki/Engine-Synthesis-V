@@ -635,9 +635,9 @@ fn test_extract_candidate_logits_for_ids_full_vocab_and_packed() {
 		[]f32{}
 	}
 	assert overflow_failed
-	validate_candidate_token_ids([u32(262143)], 262144) or { panic(err) }
+	admin.validate_candidate_token_ids([u32(262143)], 262144) or { panic(err) }
 	mut pre_oob_failed := false
-	validate_candidate_token_ids([u32(262144)], 262144) or { pre_oob_failed = true }
+	admin.validate_candidate_token_ids([u32(262144)], 262144) or { pre_oob_failed = true }
 	assert pre_oob_failed
 
 	// (d) Empty raw_logits and empty requested_ids fail closed.
@@ -788,12 +788,12 @@ fn test_w6c2_02_duplicate_host_origin_smuggling_and_trace_label() {
 	}
 
 	// fast_trace_route_label returns static literals for GET readonly poll paths.
-	assert fast_trace_route_label(.get, '/health') == 'GET /health'
-	assert fast_trace_route_label(.get, '/health/live') == 'GET /health/live'
-	assert fast_trace_route_label(.get, '/health/startup') == 'GET /health/startup'
-	assert fast_trace_route_label(.get, '/metrics') == 'GET /metrics'
-	assert fast_trace_route_label(.get, '/v1/telemetry') == 'GET /v1/telemetry'
-	assert fast_trace_route_label(.post, '/v1/models/foo') == 'POST /v1/models/:id'
+	assert admin.fast_trace_route_label(.get, '/health') == 'GET /health'
+	assert admin.fast_trace_route_label(.get, '/health/live') == 'GET /health/live'
+	assert admin.fast_trace_route_label(.get, '/health/startup') == 'GET /health/startup'
+	assert admin.fast_trace_route_label(.get, '/metrics') == 'GET /metrics'
+	assert admin.fast_trace_route_label(.get, '/v1/telemetry') == 'GET /v1/telemetry'
+	assert admin.fast_trace_route_label(.post, '/v1/models/foo') == 'POST /v1/models/:id'
 
 	// Empty live_cidr_rules skips cloning and returns empty slice.
 	assert h.live_cidr_rules().len == 0

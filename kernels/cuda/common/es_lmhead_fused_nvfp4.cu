@@ -1,6 +1,7 @@
 #include "es_kernels/common.h"
 #include "es_nvfp4_4over6.cuh"
 #include "es_pdl.cuh"
+#include "es_pdl_restrict.cuh"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <float.h>
@@ -31,15 +32,15 @@ __device__ __forceinline__ bool lmh_mask_allowed(const uint32_t* mask_row, int32
 // Pass 1: Fused W4A4 NVFP4 LM-head dot product + grammar bitmask + per-CTA Top-32 selection.
 // Zero [B, V] FP32 logit tensor is ever materialized in global memory.
 __global__ __launch_bounds__(LMH_THREADS) void lmhead_nvfp4_fused_pass1_kernel(
-    const uint8_t* __restrict__ x_q,
-    const uint8_t* __restrict__ x_sf,
-    const float* __restrict__ x_gs,
-    const uint8_t* __restrict__ w_q,
-    const uint8_t* __restrict__ w_sf,
+    const uint8_t* ES_PDL_RESTRICT x_q,
+    const uint8_t* ES_PDL_RESTRICT x_sf,
+    const float* ES_PDL_RESTRICT x_gs,
+    const uint8_t* ES_PDL_RESTRICT w_q,
+    const uint8_t* ES_PDL_RESTRICT w_sf,
     float w_gs,
-    const uint32_t* __restrict__ grammar_mask,
-    float* __restrict__ scratch_vals,
-    int32_t* __restrict__ scratch_ids,
+    const uint32_t* ES_PDL_RESTRICT grammar_mask,
+    float* ES_PDL_RESTRICT scratch_vals,
+    int32_t* ES_PDL_RESTRICT scratch_ids,
     int V,
     int K,
     int num_chunks)
@@ -262,10 +263,10 @@ __global__ __launch_bounds__(LMH_THREADS) void lmhead_nvfp4_fused_pass1_kernel(
 
 // Pass 2: Merge num_chunks * 32 candidates into exact global Top-32 per batch row.
 __global__ __launch_bounds__(LMH_THREADS) void lmhead_nvfp4_fused_pass2_kernel(
-    const float* __restrict__ scratch_vals,
-    const int32_t* __restrict__ scratch_ids,
-    float* __restrict__ out_top32_vals,
-    int32_t* __restrict__ out_top32_ids,
+    const float* ES_PDL_RESTRICT scratch_vals,
+    const int32_t* ES_PDL_RESTRICT scratch_ids,
+    float* ES_PDL_RESTRICT out_top32_vals,
+    int32_t* ES_PDL_RESTRICT out_top32_ids,
     int num_chunks)
 {
     es_internal::es_pdl_wait();

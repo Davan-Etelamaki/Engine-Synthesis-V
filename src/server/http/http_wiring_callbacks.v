@@ -250,7 +250,11 @@ fn bind_extended_component_callbacks(mut sec_st security.AuthSecurityState, mut 
 	}
 	sec_st.replica_identity_proof_fn = fn [mut sec_ref, cs_ref, mdl_ref, tok_opt, ns_hash, cache_mode] () security.ReplicaIdentityProof {
 		cfg := cs_ref.snapshot()
-		arch := if mdl_ref != unsafe { nil } && mdl_ref.manifest.cfg.arch.len > 0 { mdl_ref.manifest.cfg.arch } else { 'qwen4_exp' }
+		arch := if mdl_ref != unsafe { nil } && mdl_ref.manifest.cfg.arch.len > 0 {
+			mdl_ref.manifest.cfg.arch
+		} else {
+			'qwen4_exp'
+		}
 		mc_layers, mc_kvh, mc_hd, mc_vocab := if mdl_ref != unsafe { nil } {
 			mc := mdl_ref.manifest.cfg
 			mc.num_hidden_layers, mc.num_key_value_heads, mc.head_dim, mc.vocab_size
@@ -261,7 +265,9 @@ fn bind_extended_component_callbacks(mut sec_st security.AuthSecurityState, mut 
 		if tk := tok_opt {
 			mut psb := strings.new_builder(128)
 			mut ptoks := 0
-			for p in ['Hello, world!', '{"tool":"read_file","args":{"path":"/tmp/a.txt"}}', 'def fib(n): return n if n < 2 else fib(n-1) + fib(n-2)', 'The quick brown fox jumps over 12345 lazy dogs.'] {
+			for p in ['Hello, world!', '{"tool":"read_file","args":{"path":"/tmp/a.txt"}}',
+				'def fib(n): return n if n < 2 else fib(n-1) + fib(n-2)',
+				'The quick brown fox jumps over 12345 lazy dogs.'] {
 				ids := tk.encode_readonly(p)
 				ptoks += ids.len
 				for id in ids {
@@ -379,11 +385,25 @@ fn bind_extended_component_callbacks(mut sec_st security.AuthSecurityState, mut 
 		ve.encoder_cache.mu.unlock()
 		vc := ve.vcfg
 		return infra.InfraMultimodalSnapshot{
-			model_attached: true, vision_attached: true, mm_enabled: mm_en, mm_cache_mb: mc_mb
-			mm_used_bytes: mu_b, cached_images: ci, cached_embeds: ce, cached_videos: cv
-			ve_entries: ve_n, ve_max_entries: ve_me, ve_used_bytes: ve_ub, ve_max_bytes: ve_mb
-			ve_hits: ve_h, ve_misses: ve_m, ve_evictions: ve_e
-			is_pixtral: vc.is_pixtral, patch_size: vc.patch_size, max_pixels: vc.max_pixels, max_tokens: vc.max_tokens
+			model_attached:  true
+			vision_attached: true
+			mm_enabled:      mm_en
+			mm_cache_mb:     mc_mb
+			mm_used_bytes:   mu_b
+			cached_images:   ci
+			cached_embeds:   ce
+			cached_videos:   cv
+			ve_entries:      ve_n
+			ve_max_entries:  ve_me
+			ve_used_bytes:   ve_ub
+			ve_max_bytes:    ve_mb
+			ve_hits:         ve_h
+			ve_misses:       ve_m
+			ve_evictions:    ve_e
+			is_pixtral:      vc.is_pixtral
+			patch_size:      vc.patch_size
+			max_pixels:      vc.max_pixels
+			max_tokens:      vc.max_tokens
 		}
 	}
 
@@ -393,7 +413,7 @@ fn bind_extended_component_callbacks(mut sec_st security.AuthSecurityState, mut 
 	}
 	oai_st.should_keep_decoded_stream_fn = should_keep_decoded_stream
 	oai_st.system_one_template_fast_forward_fn = fn (tools_json string, rf_json string, en_think bool) string {
-		if mut tc := build_template_controller(tools_json, rf_json, en_think) {
+		if mut tc := admin.build_template_controller(tools_json, rf_json, en_think) {
 			return tc.next_fast_forward_chunk()
 		}
 		return ''

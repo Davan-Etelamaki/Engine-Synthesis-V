@@ -47,16 +47,16 @@ fn parse_digest128_hex(s string) ?infra.Digest128 {
 
 fn infra_to_sched_metrics(im &infra.InfraSchedMetrics) scheduler.SchedulerMetrics {
 	return scheduler.SchedulerMetrics{
-		active_jobs:        im.active_jobs
-		prefill_jobs:       im.prefill_jobs
-		decode_jobs:        im.decode_jobs
-		completed_jobs:     im.completed_jobs
-		cancelled_jobs:     im.cancelled_jobs
+		active_jobs:         im.active_jobs
+		prefill_jobs:        im.prefill_jobs
+		decode_jobs:         im.decode_jobs
+		completed_jobs:      im.completed_jobs
+		cancelled_jobs:      im.cancelled_jobs
 		faulted_jobs:        im.faulted_jobs
 		preemptions:         im.preemptions
 		total_decode_tokens: im.total_decode_tokens
 		acc_a:               im.acc_a
-		acc_w:              im.acc_w
+		acc_w:               im.acc_w
 		draft_accept_rate:   im.draft_accept_rate
 		gs_hits:             im.gs_hits
 		gs_misses:           im.gs_misses
@@ -183,18 +183,18 @@ fn bind_heap_component_callbacks(mut sec_st security.AuthSecurityState, mut infr
 			u64(0)
 		}
 		return admin.AdminMetricsSnapshot{
-			active_jobs:             ms.active_jobs
-			requests_total:          ms.requests_total
-			prompt_tokens_total:     ms.prompt_tokens_total
-			completion_tokens_total: ms.completion_tokens_total
-			decode_ms_sum:           ms.decode_ms_sum
-			ttft_ms_sum:             ms.ttft_ms_sum
-			ttft_samples:            ms.ttft_samples
-			last_ttft_ms:            ms.last_ttft_ms
-			last_decode_tps:         ms.last_decode_tps
-			last_prefill_tps:        ms.last_prefill_tps
-			hook_accepted_draft:     ms.hook_accepted_draft
-			hook_proposed_draft:     ms.hook_proposed_draft
+			active_jobs:                 ms.active_jobs
+			requests_total:              ms.requests_total
+			prompt_tokens_total:         ms.prompt_tokens_total
+			completion_tokens_total:     ms.completion_tokens_total
+			decode_ms_sum:               ms.decode_ms_sum
+			ttft_ms_sum:                 ms.ttft_ms_sum
+			ttft_samples:                ms.ttft_samples
+			last_ttft_ms:                ms.last_ttft_ms
+			last_decode_tps:             ms.last_decode_tps
+			last_prefill_tps:            ms.last_prefill_tps
+			hook_accepted_draft:         ms.hook_accepted_draft
+			hook_proposed_draft:         ms.hook_proposed_draft
 			hook_gs_hits:                ms.hook_gs_hits
 			hook_gs_lookups:             ms.hook_gs_lookups
 			hook_gs_misses:              misses
@@ -600,9 +600,13 @@ pub fn (mut h Handler) bind_handler_callbacks() {
 		}
 		ov := h_ref.owner.overlap_stats()
 		return infra.InfraOwnerSnapshot{
-			attached: true, owner_mode: h_ref.owner.sched_mode().mode_str()
-			preemption_debt: h_ref.owner.preemption_debt(), ctrl_exec: h_ref.owner.control_jobs_executed()
-			step_index: h_ref.owner.step_index(), overlap_rounds: ov.total_rounds, bubbles_avoided: ov.bubbles_avoided
+			attached:        true
+			owner_mode:      h_ref.owner.sched_mode().mode_str()
+			preemption_debt: h_ref.owner.preemption_debt()
+			ctrl_exec:       h_ref.owner.control_jobs_executed()
+			step_index:      h_ref.owner.step_index()
+			overlap_rounds:  ov.total_rounds
+			bubbles_avoided: ov.bubbles_avoided
 		}
 	}
 	h.infra_st.check_loopback_fn = fn [h_ref] (req nhttp.Request, path string) bool {

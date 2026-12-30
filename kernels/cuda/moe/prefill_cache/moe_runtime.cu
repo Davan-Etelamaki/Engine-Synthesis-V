@@ -1,6 +1,7 @@
 #include "es_kernels/moe.h"
 #include "moe_runtime_internal.cuh"
 #include "common/es_stream_scratch.cuh"
+#include "common/es_pdl_restrict.cuh"
 #include <atomic>
 #include <mutex>
 #include <stdio.h>
@@ -280,8 +281,8 @@ void moe_svh_scatter_add_padded_f16_kernel(
 
 __global__ __launch_bounds__(256)
 void moe_f32_to_f16_vec4_kernel(
-    float* __restrict__ src,
-    half* __restrict__ dst,
+    float* ES_PDL_RESTRICT src,
+    half* ES_PDL_RESTRICT dst,
     size_t n_elems)
 {
     es_internal::es_pdl_wait();
@@ -328,10 +329,10 @@ static cudaError_t ensure_out_f32_zeroed(MoeRuntimeWorkspace& ws, size_t need_fl
 // FP32 accumulation and FP16 rounding identical to the scalar 0..top_k-1 loop.
 __global__ __launch_bounds__(32)
 void moe_det_reduce_f16_to_f16_vec8_kernel(
-    const half* __restrict__ det_partials,
-    const int32_t* __restrict__ d_expert_ids,
-    const float* __restrict__ d_weights,
-    half* __restrict__ out_f16,
+    const half* ES_PDL_RESTRICT det_partials,
+    const int32_t* ES_PDL_RESTRICT d_expert_ids,
+    const float* ES_PDL_RESTRICT d_weights,
+    half* ES_PDL_RESTRICT out_f16,
     int32_t rows,
     int32_t top_k,
     int32_t hidden_dim)
@@ -412,10 +413,10 @@ void moe_det_reduce_f16_to_f16_vec8_kernel(
 
 __global__ __launch_bounds__(256)
 void moe_det_reduce_f16_to_f16_kernel(
-    const half* __restrict__ det_partials,
-    const int32_t* __restrict__ d_expert_ids,
-    const float* __restrict__ d_weights,
-    half* __restrict__ out_f16,
+    const half* ES_PDL_RESTRICT det_partials,
+    const int32_t* ES_PDL_RESTRICT d_expert_ids,
+    const float* ES_PDL_RESTRICT d_weights,
+    half* ES_PDL_RESTRICT out_f16,
     int32_t rows,
     int32_t top_k,
     int32_t hidden_dim)
@@ -441,9 +442,9 @@ void moe_det_reduce_f16_to_f16_kernel(
 }
 
 __global__ void moe_group_count_kernel(
-    const int32_t* __restrict__ d_expert_ids,
-    const float* __restrict__ d_weights,
-    int32_t* __restrict__ counts,
+    const int32_t* ES_PDL_RESTRICT d_expert_ids,
+    const float* ES_PDL_RESTRICT d_weights,
+    int32_t* ES_PDL_RESTRICT counts,
     int32_t total_pairs)
 {
     int p = (int)(blockIdx.x * blockDim.x + threadIdx.x);
@@ -457,13 +458,13 @@ __global__ void moe_group_count_kernel(
 }
 
 __global__ void moe_group_scan_tiles_kernel(
-    const int32_t* __restrict__ counts,
-    int32_t* __restrict__ offsets,
-    int32_t* __restrict__ write_pos,
-    int32_t* __restrict__ tile_eid,
-    int32_t* __restrict__ tile_start,
-    int32_t* __restrict__ tile_len,
-    int32_t* __restrict__ d_num_tiles,
+    const int32_t* ES_PDL_RESTRICT counts,
+    int32_t* ES_PDL_RESTRICT offsets,
+    int32_t* ES_PDL_RESTRICT write_pos,
+    int32_t* ES_PDL_RESTRICT tile_eid,
+    int32_t* ES_PDL_RESTRICT tile_start,
+    int32_t* ES_PDL_RESTRICT tile_len,
+    int32_t* ES_PDL_RESTRICT d_num_tiles,
     int32_t tile_tm = MOE_GROUP_TM)
 {
     // Single-CTA scan over MOE_MAX_EXPERTS (2048 ints -> 8 per thread for 256 threads).
@@ -526,10 +527,10 @@ __global__ void moe_group_scan_tiles_kernel(
 // ascending chunk order without atomicAdd(&write_pos[eid], 1) so every expert
 // bucket receives its pairs in identical, strictly ascending pair-index order.
 __global__ __launch_bounds__(256) void moe_group_scatter_kernel(
-    const int32_t* __restrict__ d_expert_ids,
-    const float* __restrict__ d_weights,
-    int32_t* __restrict__ write_pos,
-    int32_t* __restrict__ sorted_pairs,
+    const int32_t* ES_PDL_RESTRICT d_expert_ids,
+    const float* ES_PDL_RESTRICT d_weights,
+    int32_t* ES_PDL_RESTRICT write_pos,
+    int32_t* ES_PDL_RESTRICT sorted_pairs,
     int32_t total_pairs)
 {
     __shared__ int32_t sh_eid[256];

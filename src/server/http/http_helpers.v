@@ -1,5 +1,6 @@
 module http
 
+import server.admin
 import server.infra
 import server.security
 import server.wire
@@ -120,30 +121,7 @@ pub fn parse_prompt_logprobs_opt(req_map map[string]json2.Any) int {
 }
 
 pub fn extract_chunked_prompt_logprobs(prompt_ids []u32, chunk_size int, eval_chunk fn (chunk_toks []u32, start_pos int) []f32) []infra.TokenLogprob {
-	if prompt_ids.len == 0 {
-		return []infra.TokenLogprob{}
-	}
-	cs := if chunk_size > 0 { chunk_size } else { 128 }
-	mut out := []infra.TokenLogprob{cap: prompt_ids.len}
-	out << infra.TokenLogprob{
-		token_id: prompt_ids[0]
-		logprob:  f32(0.0)
-	}
-	mut pos := 0
-	for pos < prompt_ids.len - 1 {
-		end := if pos + cs < prompt_ids.len - 1 { pos + cs } else { prompt_ids.len - 1 }
-		chunk := prompt_ids[pos..end]
-		lps := eval_chunk(chunk, pos)
-		for i := 0; i < chunk.len; i++ {
-			lp_val := if i < lps.len { wire.sanitize_f32(lps[i]) } else { f32(0.0) }
-			out << infra.TokenLogprob{
-				token_id: prompt_ids[pos + i + 1]
-				logprob:  lp_val
-			}
-		}
-		pos = end
-	}
-	return out
+	return admin.extract_chunked_prompt_logprobs(prompt_ids, chunk_size, eval_chunk)
 }
 
 // ===== D1-20: Per-request LoopCD Override Parsing =====

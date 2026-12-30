@@ -1,5 +1,5 @@
 // Scope: CPU-only proofs for HostKvStreamPool GDSF priority and PageTable restore wiring.
-// Targets: HostKvStreamPool.get_page/gdsf_priority/evict_lowest_gdsf and PageTable restore paths.
+// Targets: HostKvStreamPool.get_page/get_page_tracked/peek_lowest_gdsf/evict_lowest_gdsf and PageTable restore paths.
 // Invariants: exact byte round-trip on put_page -> evict -> get_page, monotonic GDSF promotion,
 // cold-first eviction ordering, and accurate evicted-page offloading under resident budget overflow.
 module core
@@ -74,21 +74,20 @@ fn test_host_kv_put_evict_get_and_gdsf_priority_order() {
 	pt.host_kv_pool.put_page(u64(200), 0, p_hot) or { panic(err) }
 	pt.host_kv_pool.put_page(u64(300), 0, p_mid) or { panic(err) }
 
-	// Promote hot twice and mid once via get_page_tracked (calls get_page + promote_page_gdsf).
+	// Promote hot twice and mid once via get_page_tracked (calls get_page_locked + promote_page_gdsf_locked).
 	got_hot1 := pt.host_kv_pool.get_page_tracked(u64(200), 0) or { panic(err) }
 	got_hot2 := pt.host_kv_pool.get_page_tracked(u64(200), 0) or { panic(err) }
 	got_mid := pt.host_kv_pool.get_page_tracked(u64(300), 0) or { panic(err) }
 	assert got_hot1 == p_hot && got_hot2 == p_hot && got_mid == p_mid
 
-	h_cold := pt.host_kv_pool.gdsf_priority(u64(100), 0) or { panic('missing cold') }
-	h_mid := pt.host_kv_pool.gdsf_priority(u64(300), 0) or { panic('missing mid') }
-	h_hot := pt.host_kv_pool.gdsf_priority(u64(200), 0) or { panic('missing hot') }
-	assert h_cold < h_mid && h_mid < h_hot
-
-	// First eviction must drop sequence 7 page 0 (freq 2, oldest) or cold 100 (freq 1).
+	// Cold page 100 (freq 1) must be selected and evicted first, advancing gdsf_clock monotonically.
+	peek1_seq, peek1_pi := pt.host_kv_pool.peek_lowest_gdsf() or { panic('expected peek 1') }
+	assert peek1_seq == u64(100) && peek1_pi == 0
+	prev_clock := pt.host_kv_pool.gdsf_clock
 	ev1_seq, ev1_pi := pt.host_kv_pool.evict_lowest_gdsf() or { panic('expected eviction 1') }
 	assert ev1_seq == u64(100) && ev1_pi == 0
-	assert pt.host_kv_pool.gdsf_clock >= h_cold
+	assert pt.host_kv_pool.gdsf_clock > prev_clock
+	assert pt.host_kv_pool_stats().gdsf_evictions == 1
 
 	// Hot page 200 remains restorable with exact bytes and promoted priority.
 	restored_hot := restore_evicted_page_gdsf(mut pt, u64(200), 0, false) or { panic(err) }
@@ -119,10 +118,12 @@ fn test_load_offloaded_prefix_page_updates_lru_and_restores() {
 	assert pt.ram_lru_head == 502 && pt.ram_lru_tail == 501
 	assert pt.restores == 1
 	assert pt.prefix_ram_hits == 1
-	assert pt.host_kv_pool.gdsf_priority(501, 0) or { 0.0 } > pt.host_kv_pool.gdsf_priority(502,
-		0) or { 0.0 }
-	assert pt.host_kv_pool.promote_page_gdsf(9999, 0) == 0.0
-	assert pt.host_kv_pool.gdsf_priority(9999, 0) == none
+	lowest_seq, lowest_pi := pt.host_kv_pool.peek_lowest_gdsf() or { panic('expected lowest page') }
+	assert lowest_seq == u64(502) && lowest_pi == 0
+	assert pt.host_kv_pool_stats().hits >= 1
+	if _ := pt.host_kv_pool.get_page_tracked(9999, 0) {
+		assert false, 'expected missing page error for key 9999'
+	}
 
 	// Single-item batch load must not double-count restores.
 	batch_res, r_hits, d_hits := pt.load_offloaded_prefix_pages_batch([u64(502)])

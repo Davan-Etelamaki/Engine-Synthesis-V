@@ -289,7 +289,11 @@ pub fn observe_step_guards(mut st JobForwardState, draft_toks []u32, accepted in
 				st.loop_scan_off = 0
 			} else {
 				if !loop_hit || !st.guard_toks_single {
-					chunk := if tok_ptr != unsafe { nil } { tok_ptr.decode(st.loop_pending_toks) } else { '' }
+					chunk := if tok_ptr != unsafe { nil } {
+						tok_ptr.decode(st.loop_pending_toks)
+					} else {
+						''
+					}
 					abort_text = chunk
 					if !st.guard_toks_single {
 						update_guard_tags_from_text(mut st, chunk)
@@ -308,7 +312,11 @@ pub fn observe_step_guards(mut st JobForwardState, draft_toks []u32, accepted in
 				abort_text = st.loop_text_sb.str()
 			}
 			if !st.has_think_ctrl && !st.guard_toks_single && st.loop_pending_toks.len > 0 {
-				chunk := if tok_ptr != unsafe { nil } { tok_ptr.decode(st.loop_pending_toks) } else { '' }
+				chunk := if tok_ptr != unsafe { nil } {
+					tok_ptr.decode(st.loop_pending_toks)
+				} else {
+					''
+				}
 				abort_text = chunk
 				update_guard_tags_from_text(mut st, chunk)
 				st.loop_pending_toks.clear()
@@ -400,31 +408,7 @@ pub fn compute_batch_spec_draft_width(draft_lens []int, max_logit_rows int) int 
 }
 
 pub fn verify_batch_spec_lane(res_tokens []i32, lane_idx int, stride int, drafts []u32, min_draft int, stop_ids []u32) (int, u32, bool, i32) {
-	base := lane_idx * stride
-	mut accepted := 0
-	mut stop_hit := false
-	for k := 0; k < min_draft && k < drafts.len && base + k < res_tokens.len; k++ {
-		if res_tokens[base + k] >= 0 && u32(res_tokens[base + k]) == drafts[k] {
-			accepted++
-			if drafts[k] in stop_ids {
-				stop_hit = true
-				break
-			}
-		} else {
-			break
-		}
-	}
-	next_tok := if base + accepted < res_tokens.len && res_tokens[base + accepted] >= 0 {
-		u32(res_tokens[base + accepted])
-	} else if base < res_tokens.len && res_tokens[base] >= 0 {
-		u32(res_tokens[base])
-	} else {
-		u32(0)
-	}
-	if next_tok in stop_ids {
-		stop_hit = true
-	}
-	return accepted, next_tok, stop_hit, i32(1 + accepted)
+	return admin.verify_batch_spec_lane(res_tokens, lane_idx, stride, drafts, min_draft, stop_ids)
 }
 
 pub type HttpRouter = Handler

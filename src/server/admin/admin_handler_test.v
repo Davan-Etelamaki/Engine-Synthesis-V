@@ -1,5 +1,5 @@
 // Scope: Unit tests for AdminHandler, admin routes/KV callbacks, runtime probes, telemetry snapshot/bus helpers, and DSA/prefix-ring eviction invalidation.
-// Targets: new_admin_handler, record_expert_heat_by_layer, close, run_runtime_cognition_probe, run_runtime_parser_splade_probe, sched_metrics_to_infra, publish_telemetry_snapshot, collect_telemetry_snapshot_from_refs, collect_telemetry_snapshot_from_refs_ex, refresh_telemetry_bus_from_refs, refresh_telemetry_bus_from_refs_ex, read_process_rss_plus_swap_bytes, render_host_memory_prometheus, host_memory_json, poll_mix_str, release_prefix_ring_entry, invalidate_evicted_dsa_pages, advance_alarm_hysteresis, evaluate_health_phase_state, evaluate_health_phase_state_with_readiness, handle_health_live, handle_health_startup, handle_health_ready, try_handle_health_probe, observe_latency_histograms, observe_vllm_latency, render_vllm_prometheus_histograms, asap_smooth_sma, handle_telemetry, handle_metrics.
+// Targets: new_admin_handler, record_expert_heat_by_layer, close, run_runtime_cognition_probe, run_runtime_parser_splade_probe, sched_metrics_to_infra, publish_telemetry_snapshot, collect_telemetry_snapshot_from_refs, collect_telemetry_snapshot_from_refs_ex, refresh_telemetry_bus_from_refs, refresh_telemetry_bus_from_refs_ex, read_process_rss_plus_swap_bytes, render_host_memory_prometheus, host_memory_json, poll_mix_str, release_prefix_ring_entry, invalidate_evicted_dsa_pages, advance_alarm_hysteresis, evaluate_health_phase_state, evaluate_health_phase_state_with_readiness, handle_health_live, handle_health_startup, handle_health_ready, try_handle_health_probe, observe_latency_histograms, observe_vllm_latency, render_vllm_prometheus_histograms, asap_smooth_sma, handle_telemetry, handle_metrics, to_server_top_logprobs, ensure_finite_candidate_logits, should_bypass_prefix_cache_for_model, parse_weight_edits_from_req, build_template_controller.
 // Invariants: safe no-op on nil trackers, real probe execution, bus state updates, digest-checked ring release, and stale portfolio cleanup on DSA eviction.
 module admin
 
@@ -10,6 +10,7 @@ import json2
 import kv.codecs as kv_codecs
 import kv.core as kv_core
 import math
+import multimodal
 import net.http
 import scheduler
 import scheduler.core as sched_core
@@ -934,4 +935,114 @@ fn test_theorem_xliii_host_memory_telemetry_and_json_injection() {
 	}
 	after_trim, _ := sys.trigger_host_gc_and_malloc_trim()
 	assert after_trim.rss_bytes > 0 && after_trim.rss_anon_bytes > 0
+}
+
+fn test_runtime_guard_helpers_moved_to_admin() {
+	assert to_server_top_logprobs([]contracts.ModelTopLogprob{}).len == 0
+	tops := to_server_top_logprobs([
+		contracts.ModelTopLogprob{
+			token_id: u32(7)
+			logprob:  f32(-0.5)
+		},
+		contracts.ModelTopLogprob{
+			token_id: u32(3)
+			logprob:  f32(-1.25)
+		},
+	])
+	assert tops.len == 2
+	assert tops[0].token_id == u32(7) && tops[0].logprob == f32(-0.5)
+	assert tops[1].token_id == u32(3) && tops[1].logprob == f32(-1.25)
+
+	fin := ensure_finite_candidate_logits([f32(1.0), f32(-2.5)], [u32(3), u32(4)]) or { panic(err) }
+	assert fin.len == 2 && fin[0] == f32(1.0) && fin[1] == f32(-2.5)
+	mut nonfin_msg := ''
+	_ = ensure_finite_candidate_logits([f32(math.nan())], [u32(9)]) or {
+		nonfin_msg = err.msg()
+		[]f32{}
+	}
+	assert nonfin_msg.contains('token id 9')
+	mut pos_inf_failed := false
+	_ = ensure_finite_candidate_logits([f32(math.inf(1))], [u32(11)]) or {
+		pos_inf_failed = err.msg().contains('token id 11')
+		[]f32{}
+	}
+	assert pos_inf_failed
+	mut neg_inf_failed := false
+	_ = ensure_finite_candidate_logits([f32(math.inf(-1))], [u32(12)]) or {
+		neg_inf_failed = err.msg().contains('token id 12')
+		[]f32{}
+	}
+	assert neg_inf_failed
+	mut fallback_tid_msg := ''
+	_ = ensure_finite_candidate_logits([f32(1.0), f32(math.nan())], [u32(9)]) or {
+		fallback_tid_msg = err.msg()
+		[]f32{}
+	}
+	assert fallback_tid_msg.contains('token id 1')
+
+	spans := [
+		contracts.ImageEmbedSpan{
+			start_pos:  0
+			num_tokens: 4
+			img_hash:   u64(42)
+		},
+	]
+	assert !should_bypass_prefix_cache_for_model([]contracts.ImageEmbedSpan{}, unsafe { nil })
+	assert !should_bypass_prefix_cache_for_model(spans, unsafe { nil })
+	mdl_no_ve := scheduler.Qwen4ExpModel{}
+	assert !should_bypass_prefix_cache_for_model(spans, &mdl_no_ve)
+	mut ve_false := multimodal.VisionEncoder{
+		vcfg: multimodal.VisionModelConfig{
+			bypass_prefix_cache: false
+		}
+	}
+	mdl_bypass_false := scheduler.Qwen4ExpModel{
+		vision_enc: &ve_false
+	}
+	assert !should_bypass_prefix_cache_for_model(spans, &mdl_bypass_false)
+	mut ve_true := multimodal.VisionEncoder{
+		vcfg: multimodal.VisionModelConfig{
+			bypass_prefix_cache: true
+		}
+	}
+	mdl_bypass_true := scheduler.Qwen4ExpModel{
+		vision_enc: &ve_true
+	}
+	assert should_bypass_prefix_cache_for_model(spans, &mdl_bypass_true)
+
+	assert parse_weight_edits_from_req(map[string]json2.Any{}).len == 0
+	we_empty := json2.decode[json2.Any]('{"weight_edits":[]}') or { panic(err) }
+	assert parse_weight_edits_from_req(we_empty.as_map()).len == 0
+	we_valid := json2.decode[json2.Any]('{"weight_edits":[{"layer":2,"unit":5,"class":"mlp","scale_gate":0.75,"mix_up_to_gate":0.25,"scale_down":1.5}]}') or {
+		panic(err)
+	}
+	parsed_we := parse_weight_edits_from_req(we_valid.as_map())
+	assert parsed_we.len == 1
+	assert parsed_we[0].layer == 2
+	assert parsed_we[0].unit == 5
+	assert parsed_we[0].class_name == 'mlp'
+	assert parsed_we[0].scale_gate == f32(0.75)
+	assert parsed_we[0].mix_up_to_gate == f32(0.25)
+	assert parsed_we[0].scale_down == f32(1.5)
+
+	assert build_template_controller('', '', false) == none
+	assert build_template_controller('not-json', '{}', false) == none
+	tools_json := '[{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}}}]'
+	rf_json := '{"type":"json_schema","json_schema":{"name":"res","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}}}'
+	tc_tools_only := build_template_controller(tools_json, '', false) or {
+		panic('expected tools-only template controller')
+	}
+	assert !tc_tools_only.active
+	tc_rf_only := build_template_controller('', rf_json, false) or {
+		panic('expected response_format-only template controller')
+	}
+	assert tc_rf_only.active
+	tc_both := build_template_controller(tools_json, rf_json, false) or {
+		panic('expected combined template controller')
+	}
+	assert tc_both.active
+	tc_think := build_template_controller(tools_json, rf_json, true) or {
+		panic('expected thinking template controller')
+	}
+	assert !tc_think.active
 }

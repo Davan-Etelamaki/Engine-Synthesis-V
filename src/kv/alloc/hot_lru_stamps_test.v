@@ -1,5 +1,5 @@
 // Scope: Unit and concurrency tests for 64-byte-padded lock-free fetch_max LRU shards (H342+H409) and HostKvStreamPool zstd_1 swap integration (H412).
-// Targets: PaddedLruStampSlot, PaddedLruShardTracker, HotSlotTracker.touch/remove, HostKvStreamPool.put_page/get_page/get_page_h2d_async/reclaim_empty_slabs/free_all.
+// Targets: PaddedLruStampSlot, PaddedLruShardTracker, HotSlotTracker.touch/remove, HostKvStreamPool.put_page/get_page/get_page_h2d_async_sync_info/reclaim_empty_slabs/free_all.
 // Invariants: exact 64 B alignment and stride, shard cap <= 4096, zero-safety, max_u64 saturation without wrap, zero regressive or torn timestamps under 8-thread contention, unframed bypass, live swap_stored_bytes accounting, transactional overwrite, raw_length validation.
 // Roofline: O(1) lock-free per-shard timestamping and single reusable CCtx/DCtx across pages.
 module alloc
@@ -237,12 +237,10 @@ fn test_host_kv_stream_pool_zstd_swap_roundtrip_and_reclaim() {
 			k_s := host_kv_page_key(1, 0)
 			k_d := host_kv_page_key(1, 1)
 			assert pool.pages[k_s].compressed
-			assert pool.is_page_compressed(1, 0)
 			assert pool.pages[k_s].length < structured.len / 2
 			assert pool.swap_stored_bytes == u64(pool.pages[k_s].length)
 			// Incompressible bypass stores unframed raw bytes (zero +24 B header overhead).
 			assert !pool.pages[k_d].compressed
-			assert !pool.is_page_compressed(1, 1)
 			assert pool.pages[k_d].length == dense.len
 
 			got_s := pool.get_page(1, 0) or { panic(err) }
@@ -250,9 +248,10 @@ fn test_host_kv_stream_pool_zstd_swap_roundtrip_and_reclaim() {
 			assert got_s == structured
 			assert got_d == dense
 
-			// Verify compressed get_page_h2d_async CPU path decodes raw length cleanly.
-			h2d_len := pool.get_page_h2d_async(1, 0, unsafe { nil }, cuda.Stream{}) or { panic(err) }
-			assert h2d_len == structured.len
+			// Verify compressed get_page_h2d_async_sync_info CPU path decodes raw length cleanly without GPU sync.
+			h2d_len, h2d_did_sync := pool.get_page_h2d_async_sync_info(1, 0, unsafe { nil },
+				cuda.Stream{}) or { panic(err) }
+			assert h2d_len == structured.len && !h2d_did_sync
 
 			// Raw length mismatch fails closed and increments misses.
 			orig_len := pool.pages[k_s].length
@@ -264,8 +263,8 @@ fn test_host_kv_stream_pool_zstd_swap_roundtrip_and_reclaim() {
 				assert false, 'expected raw_length mismatch error from get_page'
 			}
 			prev_misses := pool.misses
-			if _ := pool.get_page_h2d_async(1, 0, unsafe { nil }, cuda.Stream{}) {
-				assert false, 'expected raw_length mismatch error from get_page_h2d_async'
+			if _, _ := pool.get_page_h2d_async_sync_info(1, 0, unsafe { nil }, cuda.Stream{}) {
+				assert false, 'expected raw_length mismatch error from get_page_h2d_async_sync_info'
 			}
 			assert pool.misses == prev_misses + 1
 			pool.pages[k_s] = HostPageEntry{

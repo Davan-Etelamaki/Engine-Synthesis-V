@@ -198,6 +198,194 @@ pub fn (mut p StreamParser) flush() []StreamDelta {
 	return out
 }
 
+fn trim_left_tool_ws(s string) string {
+	mut i := 0
+	for i < s.len {
+		b := s[i]
+		if b == ` ` || b == `\t` || b == `\r` || b == `\n` || b == `\v` || b == `\f` {
+			i++
+			continue
+		}
+		if b == 0xC2 && i + 1 < s.len && s[i + 1] == 0xA0 {
+			i += 2
+			continue
+		}
+		if b == 0xEF && i + 2 < s.len && s[i + 1] == 0xBB && s[i + 2] == 0xBF {
+			i += 3
+			continue
+		}
+		break
+	}
+	return s[i..]
+}
+
+fn trim_tool_ws(s string) string {
+	mut end := s.len
+	for end > 0 {
+		b := s[end - 1]
+		if b == ` ` || b == `\t` || b == `\r` || b == `\n` || b == `\v` || b == `\f` {
+			end--
+			continue
+		}
+		if end >= 2 && s[end - 2] == 0xC2 && b == 0xA0 {
+			end -= 2
+			continue
+		}
+		if end >= 3 && s[end - 3] == 0xEF && s[end - 2] == 0xBB && b == 0xBF {
+			end -= 3
+			continue
+		}
+		break
+	}
+	return trim_left_tool_ws(s[..end])
+}
+
+fn code_fence_header_end(trimmed string) int {
+	if !trimmed.starts_with('```') {
+		return -1
+	}
+	mut k := 3
+	for k < trimmed.len && (trimmed[k] == ` ` || trimmed[k] == `\t`) {
+		k++
+	}
+	if k >= trimmed.len {
+		return -1
+	}
+	if trimmed[k] == `\n` || trimmed[k] == `\r` {
+		return k + 1
+	}
+	if trimmed[k] == `{` || trimmed[k] == `[` || trimmed[k] == `"` {
+		return k
+	}
+	for k < trimmed.len {
+		ch := trimmed[k]
+		if ch == `\n` || ch == `\r` {
+			return k + 1
+		}
+		if ch == ` ` || ch == `\t` {
+			mut m := k + 1
+			for m < trimmed.len && (trimmed[m] == ` ` || trimmed[m] == `\t`) {
+				m++
+			}
+			if m < trimmed.len {
+				return m
+			}
+			return -1
+		}
+		if ch == `{` || ch == `[` || ch == `"` {
+			return k
+		}
+		k++
+	}
+	return -1
+}
+
+fn strip_tool_code_fence_variants(raw string) string {
+	mut s := trim_tool_ws(raw)
+	if s.starts_with('```') {
+		hdr_end := code_fence_header_end(s)
+		if hdr_end >= 3 {
+			s = trim_tool_ws(s[hdr_end..])
+			if s.ends_with('```') {
+				s = trim_tool_ws(s[..s.len - 3])
+			}
+			return s
+		}
+	}
+	return trim_tool_ws(strip_markdown_code_fence(s))
+}
+
+fn is_json_array_tool_cand(trimmed string, is_eof bool) bool {
+	if !trimmed.starts_with('[') {
+		return false
+	}
+	mut j := 1
+	for j < trimmed.len && trimmed[j] in [` `, `\t`, `\r`, `\n`, `\v`, `\f`] {
+		j++
+	}
+	if j >= trimmed.len {
+		return !is_eof
+	}
+	first := trimmed[j]
+	if first == `{` || first == `"` || first == `[` {
+		return true
+	}
+	// Primitive-leading JSON array (e.g. [1, {"cmd":"secret"}], [true, ...], [null, ...], [-1, ...]).
+	mut k := j
+	if first == `-` || (first >= `0` && first <= `9`) {
+		k++
+		for k < trimmed.len && ((trimmed[k] >= `0` && trimmed[k] <= `9`)
+			|| trimmed[k] in [`.`, `e`, `E`, `+`, `-`]) {
+			k++
+		}
+	} else {
+		mut matched_kw := ''
+		for kw in ['true', 'false', 'null'] {
+			if trimmed[j..].starts_with(kw) {
+				matched_kw = kw
+				break
+			}
+			if !is_eof && kw.starts_with(trimmed[j..]) {
+				return true
+			}
+		}
+		if matched_kw.len == 0 {
+			return false
+		}
+		k = j + matched_kw.len
+	}
+	for k < trimmed.len && trimmed[k] in [` `, `\t`, `\r`, `\n`, `\v`, `\f`] {
+		k++
+	}
+	if k >= trimmed.len {
+		return !is_eof
+	}
+	return trimmed[k] == `,` || trimmed[k] == `{` || trimmed[k] == `[`
+}
+
+fn is_structured_tool_key_cand(trimmed string, is_eof bool) bool {
+	if !trimmed.starts_with('"') {
+		return false
+	}
+	for key in ['"name"', '"arguments"', '"parameters"', '"cmd"', '"function"'] {
+		if trimmed.starts_with(key) {
+			mut k := key.len
+			for k < trimmed.len && trimmed[k] in [` `, `\t`, `\r`, `\n`, `\v`, `\f`] {
+				k++
+			}
+			if k >= trimmed.len {
+				return !is_eof
+			}
+			return trimmed[k] == `:`
+		}
+		if !is_eof && key.starts_with(trimmed) {
+			return true
+		}
+	}
+	return false
+}
+
+fn looks_like_structured_tool_payload(raw string) bool {
+	unwrapped := strip_tool_code_fence_variants(raw)
+	if unwrapped.len == 0 {
+		return false
+	}
+	if unwrapped.starts_with('{') {
+		after := trim_left_tool_ws(unwrapped[1..])
+		if after.len > 0 && (after[0] == `"` || after[0] == `}`) {
+			return true
+		}
+	} else if unwrapped.starts_with('[') && is_json_array_tool_cand(unwrapped, true) {
+		return true
+	}
+	for key in ['"name"', '"arguments"', '"parameters"', '"cmd"', '"function"'] {
+		if unwrapped.contains(key) {
+			return true
+		}
+	}
+	return false
+}
+
 fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 	mut out := []StreamDelta{}
 	for p.buf.len > 0 {
@@ -511,16 +699,20 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 		} else {
 			// Inside <tool_call>...</tool_call>: support both XML <function=NAME> and JSON {...}.
 			if p.tool_name.len == 0 {
-				trimmed_tc := p.buf.trim_left(' \n\r\t')
+				trimmed_tc := trim_left_tool_ws(p.buf)
+				if !is_eof
+					&& (trimmed_tc == '\xef' || trimmed_tc == '\xef\xbb' || trimmed_tc == '\xc2') {
+					break
+				}
 				stut_tc := match_tool_call_opener_len(trimmed_tc)
 				if stut_tc > 0 {
 					p.buf = trimmed_tc[stut_tc..]
 					continue
 				}
 				if trimmed_tc.starts_with('```') {
-					nl := trimmed_tc.index_u8(`\n`)
-					if nl >= 0 {
-						p.buf = trimmed_tc[nl + 1..]
+					hdr_end := code_fence_header_end(trimmed_tc)
+					if hdr_end >= 3 {
+						p.buf = trimmed_tc[hdr_end..]
 						continue
 					}
 					if !is_eof {
@@ -530,6 +722,7 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 					break
 				}
 				mut is_json_cand := false
+				mut is_json_obj_cand := false
 				if trimmed_tc.len > 0 {
 					is_xml_cand := trimmed_tc.starts_with('<function=')
 						|| '<function='.starts_with(trimmed_tc)
@@ -543,7 +736,9 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 						|| '</tool_calls>'.starts_with(trimmed_tc)
 						|| '</toolcall>'.starts_with(trimmed_tc)
 						|| '</function_call>'.starts_with(trimmed_tc)
-					is_json_cand = trimmed_tc.starts_with('{')
+					is_json_obj_cand = trimmed_tc.starts_with('{')
+					is_json_cand = is_json_obj_cand || is_json_array_tool_cand(trimmed_tc, is_eof)
+						|| is_structured_tool_key_cand(trimmed_tc, is_eof)
 					if !is_xml_cand && !is_json_cand {
 						// Literal `<tool_call>` mention in prose/code, not an actual tool call.
 						p.in_tool = false
@@ -582,7 +777,7 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 					}
 					continue
 				}
-				if p.stream_tool_deltas && is_json_cand
+				if p.stream_tool_deltas && is_json_obj_cand
 					&& (close_tc >= 0 || p.buf.len <= stream_parser_max_tool_buf_bytes) {
 					p.scan_json_tool_call_deltas(if close_tc >= 0 { close_tc } else { p.buf.len }, mut out)
 				}
@@ -607,7 +802,8 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 							out << StreamDelta{ tool_call_delta: ToolCallDelta{ index: p.tool_call_index, name: json_name, is_end: true } }
 							p.tool_call_index++
 						}
-						if inner.trim_space().len > 0 {
+						if inner.trim_space().len > 0
+							&& !(p.has_tools && looks_like_structured_tool_payload(inner)) {
 							out << StreamDelta{
 								content: inner
 							}
@@ -663,7 +859,8 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 							}
 							p.tool_call_index++
 						}
-						if p.buf.len > 0 {
+						if p.buf.trim_space().len > 0
+							&& !(p.has_tools && looks_like_structured_tool_payload(p.buf)) {
 							out << StreamDelta{
 								content: p.buf
 							}

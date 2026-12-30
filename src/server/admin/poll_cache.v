@@ -504,3 +504,103 @@ pub fn serve_cached_poll_resp(cache &AdminPollCache, slot int, want_json bool, k
 	}
 	return resp
 }
+
+fn canonical_trace_route_template(path string) string {
+	match path {
+		'/ping', '/ready', '/health/ready', '/health/live', '/health/startup',
+		'/v1/consensus/select', '/health', '/',
+		'/api/version', '/api/status', '/api/tags', '/api/ps', '/api/show', '/v1/model',
+		'/v1/models', '/v1/chat/completions', '/v1/completions', '/v1/responses',
+		'/v1/responses/input_tokens', '/v1/responses/compact', '/v1/messages', '/v1/messages/',
+		'/v1/v1/messages', '/v1/v1/messages/', '/v1/messages/count_tokens',
+		'/v1/messages/count_tokens/', '/v1/v1/messages/count_tokens',
+		'/v1/v1/messages/count_tokens/', '/v1/embeddings', '/v1/rerank', '/v1/systemone',
+		'/evaluate', '/api/system-one/config', '/v1/decisions', '/tokenize', '/v1/tokenize',
+		'/detokenize', '/v1/detokenize', '/apply-template', '/v1/apply-template', '/props',
+		'/v1/status', '/v1/snapshots', '/v1/kv/export', '/v1/kv/import', '/v1/kv/pivot',
+		'/v1/telemetry', '/v1/prewarm', '/api/expert-heat', '/debug/kernel-coverage', '/mcp',
+		'/v1/ws/prefill', '/slots', '/sleep', '/wake', '/compact', '/v1/compact',
+		'/v1/cache/peek', '/v1/cache/release', '/v1/cache/clear', '/v1/answer_now',
+		'/v1/admin/hibernate', '/v1/admin/trace/activity', '/v1/admin/trace/treemap',
+		'/v1/admin/trace/account', '/v1/admin/trace/export', '/v1/admin/trace/toggle',
+		'/v1/cache/memory', '/v1/replica/identity', '/admin/knobs', '/knobs', '/v1/knobs',
+		'/admin/reallocate', '/admin/loop_count', '/loop_count', '/admin/benchmark', '/metrics',
+		'/favicon.ico', '/admin', '/admin/app.js', '/admin/config-schema', '/admin/session',
+		'/admin/remote-ctl/plan', '/api/events', '/admin/hosts' {
+			return path
+		}
+		else {
+			return if path.starts_with('/admin/assets/') {
+				'/admin/assets/*'
+			} else if path.starts_with('/v1/models/') {
+				'/v1/models/:id'
+			} else if path.starts_with('/v1/cache/run/') {
+				'/v1/cache/run/:id'
+			} else if path.starts_with('/slots/') {
+				'/slots/:id'
+			} else if path.starts_with('/v1/responses/') {
+				'/v1/responses/:id'
+			} else if path.starts_with('/v1/image/') {
+				'/v1/image/*'
+			} else if path.starts_with('/v1/images/') {
+				'/v1/images/*'
+			} else if path.starts_with('/sdapi/') {
+				'/sdapi/*'
+			} else {
+				'/unmatched'
+			}
+		}
+	}
+}
+
+pub fn is_readonly_poll_path(method nhttp.Method, path string) bool {
+	if method != .get && method != .head {
+		return false
+	}
+	return path in ['/health', '/metrics', '/v1/telemetry', '/v1/status', '/props', '/api/expert-heat',
+		'/ready', '/health/ready', '/health/live', '/health/startup', '/ping']
+}
+
+pub fn fast_trace_route_label(method nhttp.Method, path string) string {
+	if method == .get {
+		match path {
+			'/health' { return 'GET /health' }
+			'/metrics' { return 'GET /metrics' }
+			'/v1/telemetry' { return 'GET /v1/telemetry' }
+			'/v1/status' { return 'GET /v1/status' }
+			'/props' { return 'GET /props' }
+			'/api/expert-heat' { return 'GET /api/expert-heat' }
+			'/ready' { return 'GET /ready' }
+			'/health/ready' { return 'GET /health/ready' }
+			'/health/live' { return 'GET /health/live' }
+			'/health/startup' { return 'GET /health/startup' }
+			'/ping' { return 'GET /ping' }
+			else {}
+		}
+	}
+	return '${method.str()} ${canonical_trace_route_template(path)}'
+}
+
+pub fn parse_cluster_hosts_json(raw string) string {
+	trimmed := raw.trim_space()
+	mut items := []string{}
+	for part in trimmed.split(',') {
+		p := part.trim_space()
+		if p.len == 0 || p.contains('\r') || p.contains('\n') {
+			continue
+		}
+		url := if p.contains('=') { p.all_after('=').trim_space() } else { p }
+		raw_label := if p.contains('=') {
+			p.all_before('=').trim_space()
+		} else {
+			url.all_after('://').all_before('/')
+		}
+		low := url.to_lower()
+		if !(low.starts_with('http://') || low.starts_with('https://')) || url.contains(' ') {
+			continue
+		}
+		label := if raw_label.len > 0 { raw_label } else { url }
+		items << '{"label":${infra.jstr(label)},"url":${infra.jstr(url)}}'
+	}
+	return '{"hosts":[${items.join(',')}]}'
+}

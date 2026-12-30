@@ -620,7 +620,7 @@ run_verify() {
                         gpu_run_jobs=1
                         if [[ "${build_lane_mode}" == "v_bin" ]]; then
                             build_jobs=1
-                            comp_jobs=$(( max_total_jobs <= 6 ? 1 : 2 ))
+                            comp_jobs=$(( max_total_jobs < 6 ? 1 : 2 ))
                         else
                             build_jobs=0
                             comp_jobs=2
