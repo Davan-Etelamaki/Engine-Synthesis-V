@@ -133,9 +133,12 @@ __device__ __forceinline__ double block_dual_bound(
     const float* __restrict__ s_q,
     int32_t dim,
     double q_norm,
-    double slack,
+    double gamma_leaf,
+    double rad_rel_eps,
     double* s_red_ball,
-    double* s_red_box)
+    double* s_red_box,
+    double* s_red_ball_abs,
+    double* s_red_box_abs)
 {
     const int tid = static_cast<int>(threadIdx.x);
     const size_t off = static_cast<size_t>(node_id) * dim;
@@ -145,27 +148,62 @@ __device__ __forceinline__ double block_dual_bound(
 
     double dot_c = 0.0;
     double box_ub = 0.0;
+    double dot_c_abs = 0.0;
+    double box_abs = 0.0;
     for (int32_t j = tid; j < dim; j += kKdThreads) {
         const double qj = static_cast<double>((dim <= kKdSmemQueryDim) ? s_q[j] : q_ptr[j]);
-        dot_c += static_cast<double>(cent[j]) * qj;
-        const double corner = (qj >= 0.0) ? static_cast<double>(bmax[j]) : static_cast<double>(bmin[j]);
-        box_ub += qj * corner;
+        const double cj = static_cast<double>(cent[j]);
+        const double lo = static_cast<double>(bmin[j]);
+        const double hi = static_cast<double>(bmax[j]);
+        const double aq = fabs(qj);
+        dot_c = __dadd_ru(dot_c, __dmul_ru(cj, qj));
+        dot_c_abs = __dadd_ru(dot_c_abs, __dmul_ru(fabs(cj), aq));
+        const double corner = (qj >= 0.0) ? hi : lo;
+        box_ub = __dadd_ru(box_ub, __dmul_ru(qj, corner));
+        const double max_abs_b = (lo <= hi) ? fmax(fabs(lo), fabs(hi)) : INFINITY;
+        box_abs = __dadd_ru(box_abs, __dmul_ru(max_abs_b, aq));
     }
     s_red_ball[tid] = dot_c;
     s_red_box[tid] = box_ub;
+    s_red_ball_abs[tid] = dot_c_abs;
+    s_red_box_abs[tid] = box_abs;
     __syncthreads();
 
     for (int s = kKdThreads >> 1; s > 0; s >>= 1) {
         if (tid < s) {
-            s_red_ball[tid] += s_red_ball[tid + s];
-            s_red_box[tid] += s_red_box[tid + s];
+            s_red_ball[tid] = __dadd_ru(s_red_ball[tid], s_red_ball[tid + s]);
+            s_red_box[tid] = __dadd_ru(s_red_box[tid], s_red_box[tid + s]);
+            s_red_ball_abs[tid] = __dadd_ru(s_red_ball_abs[tid], s_red_ball_abs[tid + s]);
+            s_red_box_abs[tid] = __dadd_ru(s_red_box_abs[tid], s_red_box_abs[tid + s]);
         }
         __syncthreads();
     }
 
-    const double ub_ball = s_red_ball[0] + node_radii[node_id] * q_norm;
-    const double ub_box = s_red_box[0];
-    return fmin(ub_ball, ub_box) + slack;
+    // Directed-rounding upper bounds plus Higham gamma_n leaf dot-product error margin
+    // scaled by node magnitude (handles outliers 1e6..1e12 and catastrophic cancellation).
+    // Trailing __syncthreads() eliminates SMEM WAR races across back-to-back calls.
+    double out_ub = INFINITY;
+    if (tid == 0) {
+        const double rad = node_radii[node_id];
+        double ub_ball = INFINITY;
+        if (isfinite(s_red_ball[0]) && isfinite(s_red_ball_abs[0]) &&
+            isfinite(rad) && rad >= 0.0 && isfinite(q_norm) && isfinite(gamma_leaf)) {
+            const double rad_hi = __dmul_ru(rad, __dadd_ru(1.0, rad_rel_eps));
+            const double rq_hi = __dmul_ru(rad_hi, q_norm);
+            const double err_ball = __dmul_ru(gamma_leaf, __dadd_ru(s_red_ball_abs[0], rq_hi));
+            ub_ball = __dadd_ru(__dadd_ru(s_red_ball[0], rq_hi), err_ball);
+        }
+        double ub_box = INFINITY;
+        if (isfinite(s_red_box[0]) && isfinite(s_red_box_abs[0]) && isfinite(gamma_leaf)) {
+            const double err_box = __dmul_ru(gamma_leaf, s_red_box_abs[0]);
+            ub_box = __dadd_ru(s_red_box[0], err_box);
+        }
+        if (isnan(ub_ball)) ub_ball = INFINITY;
+        if (isnan(ub_box)) ub_box = INFINITY;
+        out_ub = fmin(ub_ball, ub_box);
+    }
+    __syncthreads();
+    return out_ub;
 }
 
 __global__ void kv_kdtree_dual_bound_prune_f32_kernel(
@@ -199,10 +237,13 @@ __global__ void kv_kdtree_dual_bound_prune_f32_kernel(
     __shared__ int32_t s_best_id[kKdMaxTopK];
     __shared__ double s_red_a[kKdThreads];
     __shared__ double s_red_b[kKdThreads];
+    __shared__ double s_red_c[kKdThreads];
+    __shared__ double s_red_d[kKdThreads];
     __shared__ float s_q[kKdSmemQueryDim];
 
     __shared__ double s_q_norm;
-    __shared__ double s_slack;
+    __shared__ double s_gamma_leaf;
+    __shared__ double s_rad_rel_eps;
     __shared__ int32_t s_pending_sz;
     __shared__ int32_t s_best_sz;
     __shared__ int32_t s_cur_node;
@@ -213,22 +254,26 @@ __global__ void kv_kdtree_dual_bound_prune_f32_kernel(
 
     const float* q_ptr = queries + static_cast<size_t>(q_idx) * dim;
 
-    // Load query and compute FP64 ||q||_2.
+    // Load query and compute directed-rounding FP64 upper bound on ||q||_2.
     double q_sq = 0.0;
     for (int32_t j = tid; j < dim; j += kKdThreads) {
         const float qv = q_ptr[j];
         if (dim <= kKdSmemQueryDim) s_q[j] = qv;
-        q_sq += static_cast<double>(qv) * static_cast<double>(qv);
+        const double qd = static_cast<double>(qv);
+        q_sq = __dadd_ru(q_sq, __dmul_ru(qd, qd));
     }
     s_red_a[tid] = q_sq;
     __syncthreads();
     for (int s = kKdThreads >> 1; s > 0; s >>= 1) {
-        if (tid < s) s_red_a[tid] += s_red_a[tid + s];
+        if (tid < s) s_red_a[tid] = __dadd_ru(s_red_a[tid], s_red_a[tid + s]);
         __syncthreads();
     }
     if (tid == 0) {
-        s_q_norm = sqrt(s_red_a[0]);
-        s_slack = 1e-11 * (1.0 + s_q_norm) * static_cast<double>(dim);
+        s_q_norm = __dsqrt_ru(s_red_a[0]);
+        const double u = 1.1102230246251565e-16;  // 2^-53 (IEEE-754 binary64 unit roundoff)
+        const double nu = __dmul_ru(static_cast<double>(dim) + 8.0, u);
+        s_gamma_leaf = (nu < 0.5) ? __ddiv_ru(nu, __dsub_rd(1.0, nu)) : INFINITY;
+        s_rad_rel_eps = __dmul_ru(2.0 * (static_cast<double>(dim) + 4.0), u);
         s_pending_sz = 0;
         s_best_sz = 0;
         s_done = 0;
@@ -241,14 +286,15 @@ __global__ void kv_kdtree_dual_bound_prune_f32_kernel(
     // Seed root node (node 0).
     const double root_ub = block_dual_bound(
         0, node_centroids, node_radii, node_aabb_min, node_aabb_max,
-        q_ptr, s_q, dim, s_q_norm, s_slack, s_red_a, s_red_b);
+        q_ptr, s_q, dim, s_q_norm, s_gamma_leaf, s_rad_rel_eps,
+        s_red_a, s_red_b, s_red_c, s_red_d);
     if (tid == 0) {
         pending_push(s_pending_ub, s_pending_node, s_pending_sz, root_ub, 0);
     }
     __syncthreads();
 
     while (true) {
-        if (tid == 0) {
+        if (tid == 0 && s_done == 0) {
             if (s_pending_sz <= 0) {
                 s_done = 1;
             } else {
@@ -276,10 +322,12 @@ __global__ void kv_kdtree_dual_bound_prune_f32_kernel(
         if (left >= 0 && right >= 0) {
             const double ub_l = block_dual_bound(
                 left, node_centroids, node_radii, node_aabb_min, node_aabb_max,
-                q_ptr, s_q, dim, s_q_norm, s_slack, s_red_a, s_red_b);
+                q_ptr, s_q, dim, s_q_norm, s_gamma_leaf, s_rad_rel_eps,
+                s_red_a, s_red_b, s_red_c, s_red_d);
             const double ub_r = block_dual_bound(
                 right, node_centroids, node_radii, node_aabb_min, node_aabb_max,
-                q_ptr, s_q, dim, s_q_norm, s_slack, s_red_a, s_red_b);
+                q_ptr, s_q, dim, s_q_norm, s_gamma_leaf, s_rad_rel_eps,
+                s_red_a, s_red_b, s_red_c, s_red_d);
             if (tid == 0) {
                 if (s_best_sz == top_k && ub_l < s_best_score[0]) {
                     ++s_pruned;

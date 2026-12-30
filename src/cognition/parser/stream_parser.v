@@ -55,6 +55,43 @@ pub fn new_streaming_tool_parser() StreamParser {
 }
 
 const stream_parser_max_buf_bytes = 16 * 1024 * 1024
+const stream_parser_max_tool_buf_bytes = 131072
+
+fn (mut p StreamParser) reset_tool_state() {
+	p.in_tool = false
+	p.bare_fn_tool = false
+	p.mistral_v15_tool = false
+	p.tool_name = ''
+	p.tool_call_id = ''
+	p.cur_param = ''
+	p.param_depth = 0
+	p.args = map[string]string{}
+	p.arg_order = []string{}
+	p.reset_param_scan()
+	p.close_scan_pos = 0
+	p.reset_json_tc_scan()
+}
+
+fn (mut p StreamParser) emit_tool_truncation_error(mut out []StreamDelta, code string, max_bytes int) {
+	if p.stream_tool_deltas
+		&& ((p.tool_name.len > 0 && !(p.mistral_v15_tool && !p.json_tc_started))
+			|| p.json_tc_started) {
+		end_name := if p.tool_name.len > 0 { p.tool_name } else { p.json_tc_name }
+		out << StreamDelta{
+			tool_call_delta: ToolCallDelta{
+				index:  p.tool_call_index
+				id:     p.tool_call_id
+				name:   end_name
+				is_end: true
+			}
+		}
+		p.tool_call_index++
+	}
+	err_code := if max_bytes > 0 { '${code}:${max_bytes}' } else { code }
+	out << StreamDelta{
+		error_code: err_code
+	}
+}
 
 pub fn (mut p StreamParser) feed(chunk string) []StreamDelta {
 	if chunk.len == 0 {
@@ -68,8 +105,11 @@ pub fn (mut p StreamParser) feed(chunk string) []StreamDelta {
 	}
 	mut deltas := p.drain(false)
 	if p.buf.len > stream_parser_max_buf_bytes {
-		eprintln('[stream_parser] WARNING: buffer exceeded ${stream_parser_max_buf_bytes} bytes (${p.buf.len}); flushing bounded chunk')
-		if p.in_think {
+		eprintln('[stream_parser] WARNING: buffer exceeded ${stream_parser_max_buf_bytes} bytes (${p.buf.len}); in_tool=${p.in_tool} in_think=${p.in_think}')
+		if p.in_tool {
+			p.emit_tool_truncation_error(mut deltas, 'tool_call_truncated', stream_parser_max_buf_bytes)
+			p.reset_tool_state()
+		} else if p.in_think {
 			deltas << StreamDelta{
 				reasoning: p.buf
 			}
@@ -109,34 +149,14 @@ pub fn (mut p StreamParser) flush() []StreamDelta {
 			}
 			p.tool_call_index++
 		}
-		eprintln('[stream_parser] WARNING: dropping unclosed tool_call "${p.tool_name}" at EOF')
-		p.in_tool = false
-		p.bare_fn_tool = false
-		p.mistral_v15_tool = false
-		p.tool_name = ''
-		p.cur_param = ''
-		p.param_depth = 0
-		p.args = map[string]string{}
-		p.arg_order = []string{}
-		p.reset_param_scan()
+		eprintln('[stream_parser] WARNING: dropping unclosed tool_call (name_len=${p.tool_name.len}) at EOF')
+		p.reset_tool_state()
 		p.buf = ''
-		p.close_scan_pos = 0
-		p.reset_json_tc_scan()
 		return out
 	}
 	if p.in_tool {
 		// Residual partial/malformed tool opener (no tool name) at EOF: fail closed and reset.
-		p.in_tool = false
-		p.bare_fn_tool = false
-		p.mistral_v15_tool = false
-		p.tool_name = ''
-		p.cur_param = ''
-		p.param_depth = 0
-		p.args = map[string]string{}
-		p.arg_order = []string{}
-		p.reset_param_scan()
-		p.close_scan_pos = 0
-		p.reset_json_tc_scan()
+		p.reset_tool_state()
 		p.buf = ''
 	}
 	if p.json_tc_started {
@@ -537,7 +557,8 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 					}
 					continue
 				}
-				if p.stream_tool_deltas && is_json_cand {
+				if p.stream_tool_deltas && is_json_cand
+					&& (close_tc >= 0 || p.buf.len <= stream_parser_max_tool_buf_bytes) {
 					p.scan_json_tool_call_deltas(if close_tc >= 0 { close_tc } else { p.buf.len }, mut out)
 				}
 				if close_tc >= 0 {
@@ -572,28 +593,52 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 				if p.buf.len > p.close_scan_pos {
 					p.close_scan_pos = p.buf.len
 				}
-				if is_eof || p.buf.len > 131072 || (!is_eof && detect_arg_repetition_loop(p.buf)) {
-					was_json_started := p.json_tc_started
-					json_name := p.json_tc_name
-					p.in_tool = false
-					p.close_scan_pos = 0
-					p.reset_json_tc_scan()
+				if !is_eof && p.buf.len > stream_parser_max_tool_buf_bytes {
+					// Fail closed immediately without running JSON decoding/repair on oversized buffers.
+					p.emit_tool_truncation_error(mut out, 'tool_call_truncated', stream_parser_max_tool_buf_bytes)
+					p.reset_tool_state()
+					p.buf = ''
+					break
+				}
+				if is_eof || (!is_eof && detect_arg_repetition_loop(p.buf)) {
 					if tc := parse_json_tool_call(p.buf) {
+						was_json_started := p.json_tc_started
+						p.reset_tool_state()
 						if p.stream_tool_deltas {
 							if was_json_started {
-								out << StreamDelta{ tool_call_delta: ToolCallDelta{ index: p.tool_call_index, name: tc.name, is_end: true } }
+								out << StreamDelta{
+									tool_call_delta: ToolCallDelta{
+										index:  p.tool_call_index
+										name:   tc.name
+										is_end: true
+									}
+								}
 							}
 							p.tool_call_index++
 						}
-						out << StreamDelta{ tool_call: tc }
+						out << StreamDelta{
+							tool_call: tc
+						}
+					} else if !is_eof {
+						p.emit_tool_truncation_error(mut out, 'tool_call_repetition_loop', 0)
+						p.reset_tool_state()
 					} else {
+						was_json_started := p.json_tc_started
+						json_name := p.json_tc_name
+						p.reset_tool_state()
 						if p.stream_tool_deltas && was_json_started {
-							out << StreamDelta{ tool_call_delta: ToolCallDelta{ index: p.tool_call_index, name: json_name, is_end: true } }
+							out << StreamDelta{
+								tool_call_delta: ToolCallDelta{
+									index:  p.tool_call_index
+									name:   json_name
+									is_end: true
+								}
+							}
 							p.tool_call_index++
 						}
 						if p.buf.len > 0 {
 							out << StreamDelta{
-								content: if is_eof { p.buf } else { '<tool_call>' + p.buf }
+								content: p.buf
 							}
 						}
 					}
@@ -601,31 +646,15 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 				}
 				break
 			}
-			if !is_eof && (p.buf.len > 131072 || detect_arg_repetition_loop(p.buf)) {
-				// Runaway unclosed or repeating tool-call safety cap: flush cleanly instead of looping forever.
-				if p.stream_tool_deltas && p.tool_name.len > 0 {
-					out << StreamDelta{
-						tool_call_delta: ToolCallDelta{
-							index:  p.tool_call_index
-							name:   p.tool_name
-							is_end: true
-						}
-					}
-					p.tool_call_index++
+			if !is_eof && (p.buf.len > stream_parser_max_tool_buf_bytes
+				|| detect_arg_repetition_loop(p.buf)) {
+				// Runaway unclosed or repeating tool-call safety cap: reset state and emit structured error.
+				if p.buf.len > stream_parser_max_tool_buf_bytes {
+					p.emit_tool_truncation_error(mut out, 'tool_call_truncated', stream_parser_max_tool_buf_bytes)
+				} else {
+					p.emit_tool_truncation_error(mut out, 'tool_call_repetition_loop', 0)
 				}
-				p.in_tool = false
-				p.bare_fn_tool = false
-				p.tool_name = ''
-				p.cur_param = ''
-				p.param_depth = 0
-				p.args = map[string]string{}
-				p.arg_order = []string{}
-				p.close_scan_pos = 0
-				p.reset_param_scan()
-				p.reset_json_tc_scan()
-				out << StreamDelta{
-					content: p.buf
-				}
+				p.reset_tool_state()
 				p.buf = ''
 				continue
 			}

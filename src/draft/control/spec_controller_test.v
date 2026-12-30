@@ -491,7 +491,8 @@ fn test_spec_controller_nan_inf_guards_and_anchor_round() {
 
 	// NaN and +/-Inf probabilities must be rejected in update_calibration and calibrate_prob.
 	sc.update_calibration([math.nan(), math.inf(1), math.inf(-1), 0.7], 3)
-	assert !math.is_nan(sc.obs_pred_ema) && !math.is_nan(sc.cal_alpha)
+	assert !math.is_nan(sc.obs_pred_ema) && !math.is_nan(sc.bi_cal.platt_a)
+		&& !math.is_nan(sc.bi_cal.platt_b)
 	assert sc.calibrate_prob(math.nan()) == 0.0
 	assert sc.calibrate_prob(math.inf(1)) == 0.0
 	assert sc.calibrate_prob(math.inf(-1)) == 0.0
@@ -569,4 +570,39 @@ fn test_spec_controller_record_tie_fallback_counters() {
 	assert chk_nan.is_nonfinite && chk_nan.needs_fallback
 	chk_inf := compute_logit_tie_margin([f32(1.0), 0.0], true, f32(math.inf(1)))
 	assert chk_inf.is_nonfinite && chk_inf.needs_fallback
+
+	// Exact tie on top2 must preserve the first index (kills v > top2_v -> >= mutant).
+	chk_tie2 := compute_logit_tie_margin([f32(5.0), 3.0, 3.0], true, f32(0.15))
+	assert chk_tie2.top1_idx == 0 && chk_tie2.top2_idx == 1 && chk_tie2.delta == f32(2.0)
+
+	// Exact boundary marginal_ring.count == 6 must trigger tile-boundary refinement (kills < 6 -> <= 6 mutant).
+	mut sc_b := new_spec_controller(12, true, true)
+	sc_b.observations = 8
+	sc_b.q = [0.95, 0.92, 0.90, 0.88, 0.85, 0.82, 0.80, 0.05, 0.05, 0.05, 0.05, 0.05]
+	sc_b.marginal_ring.ema.update(1.0)
+	sc_b.marginal_ring.count = 6
+	assert sc_b.refine_width_tile_boundary(.dflash, 12, 1) < 12
+	sc_b.marginal_ring.count = 5
+	assert sc_b.refine_width_tile_boundary(.dflash, 12, 1) == 12
+
+	// Batch scaling must increase predicted step latency for batch_size > 1 (kills + 0.05 -> - 0.05 mutant).
+	mut sc_bs := new_spec_controller(8, true, false)
+	sc_bs.base_decode_ms = 10.0
+	sc_bs.gamma = 0.06
+	sc_bs.dflash_draft_cost_ms = 0.20
+	ms_b1 := sc_bs.predict_step_ms(.dflash, 4, 1)
+	ms_b3 := sc_bs.predict_step_ms(.dflash, 4, 3)
+	assert ms_b3 > ms_b1
+	assert math.abs(ms_b3 - 13.44) < 1e-9
+
+	// Canonicalize -0.0 and clamp out-of-range ratios strictly to [+0.0, 1.0].
+	mut pd_nz := new_prob_deciles()
+	pd_nz.total[0] = f32(1.0)
+	pd_nz.hits[0] = f32(-0.0)
+	res_nz := pd_nz.calibrate(f32(0.0))
+	assert res_nz == f32(0.0) && !math.signbit(f64(res_nz))
+	pd_nz.hits[0] = f32(-0.1)
+	assert pd_nz.calibrate(f32(0.0)) == f32(0.0)
+	pd_nz.hits[0] = f32(1.5)
+	assert pd_nz.calibrate(f32(0.0)) == f32(1.0)
 }

@@ -70,6 +70,16 @@ fn test_shared_graph_pool_guard_invariants_and_lru() {
 	if _ := bad_range.validate_pool_invariants() {
 		assert false, 'out-of-range full_attn_layer must fail'
 	}
+	bad_layers := SharedGraphPoolGuard{
+		capture_stream_id:  1
+		shared_pool_handle: 1
+		max_tokens:         64
+		static_kv_seq_cap:  64
+		num_model_layers:   0
+	}
+	mut layers_err := ''
+	bad_layers.validate_pool_invariants() or { layers_err = err.msg() }
+	assert layers_err.contains('num_model_layers=0'), 'expected num_model_layers=0 error, got "${layers_err}"'
 }
 
 fn test_validate_exl3_linear_launch_all_codes() {

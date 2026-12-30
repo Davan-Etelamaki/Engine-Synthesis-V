@@ -628,46 +628,9 @@ fn resolve_compiler_path(cc string) string {
 
 struct WorkCursor {
 mut:
-	idx int
-}
-
-fn dynamic_pool_jobs(base_jobs int, max_jobs int, work_tmp string, lane_pid int) int {
-	if work_tmp == '' || max_jobs <= base_jobs
-		|| !os.is_file(os.join_path(work_tmp, 'lanes_recorded')) {
-		return base_jobs
-	}
-	raw := os.read_file(os.join_path(work_tmp, 'lane_slots')) or { return base_jobs }
-	mut active_other := 0
-	for line in raw.split_into_lines() {
-		trimmed := line.trim_space()
-		if trimmed == '' {
-			continue
-		}
-		parts := trimmed.fields()
-		if parts.len < 2 {
-			continue
-		}
-		lp := parts[0].int()
-		ls := parts[1].int()
-		if lp <= 0 || ls <= 0 || lp == lane_pid {
-			continue
-		}
-		stat := os.read_file('/proc/${lp}/stat') or { '' }
-		if stat.len > 0 && !stat.contains(') Z ') {
-			active_other += ls
-		}
-	}
-	mut avail := max_jobs - active_other
-	if avail < base_jobs {
-		avail = base_jobs
-	}
-	if avail > max_jobs {
-		avail = max_jobs
-	}
-	if avail < 1 {
-		avail = 1
-	}
-	return avail
+	idx            int
+	last_slot_poll i64
+	cached_slots   int
 }
 
 fn run_compile_pool_cached(tasks []CompileTask, jobs int, mut shc StatHashCache) ! {
@@ -688,8 +651,13 @@ fn run_compile_pool_cached(tasks []CompileTask, jobs int, mut shc StatHashCache)
 	if max_jobs > hard_cap {
 		max_jobs = hard_cap
 	}
+	defer {
+		release_pool_slots(base_jobs, work_tmp, lane_pid)
+	}
 	worker_count := if max_jobs < tasks.len { max_jobs } else { tasks.len }
-	mut cursor := &WorkCursor{}
+	mut cursor := &WorkCursor{
+		cached_slots: base_jobs
+	}
 	mut idx_mu := sync.new_mutex()
 	mut results := []TaskResult{len: tasks.len}
 	shc_void := voidptr(&shc)
@@ -697,10 +665,26 @@ fn run_compile_pool_cached(tasks []CompileTask, jobs int, mut shc StatHashCache)
 	for w in 0 .. worker_count {
 		threads << spawn fn [w, base_jobs, max_jobs, work_tmp, lane_pid, shc_void] (tasks []CompileTask, mut cursor &WorkCursor, mut idx_mu &sync.Mutex, mut results []TaskResult) {
 			for {
-				for w >= dynamic_pool_jobs(base_jobs, max_jobs, work_tmp, lane_pid) {
+				for {
 					idx_mu.lock()
+					now_ns := time.sys_mono_now()
+					need_poll := cursor.last_slot_poll == 0
+						|| now_ns - cursor.last_slot_poll >= 150_000_000
+					if need_poll {
+						cursor.last_slot_poll = now_ns
+					}
+					mut cur_slots := cursor.cached_slots
 					done := cursor.idx >= tasks.len
 					idx_mu.unlock()
+					if need_poll {
+						cur_slots = dynamic_pool_jobs(base_jobs, max_jobs, work_tmp, lane_pid)
+						idx_mu.lock()
+						cursor.cached_slots = cur_slots
+						idx_mu.unlock()
+					}
+					if w < cur_slots {
+						break
+					}
 					if done {
 						return
 					}

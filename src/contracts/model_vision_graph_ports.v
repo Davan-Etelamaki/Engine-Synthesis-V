@@ -640,6 +640,7 @@ pub struct StreamDelta {
 pub:
 	content         string
 	reasoning       string
+	error_code      string
 	tool_call       ?ParsedToolCall
 	tool_call_delta ?ToolCallDelta
 }

@@ -86,7 +86,10 @@ fn test_intent_journal_torn_tail_tolerated_but_midstream_corruption_fails_closed
 	bad[intent_wal_header_len + 15] ^= u8(0xff)
 	os.write_file_array(path, bad) or { panic(err) }
 	mut failed := false
-	_ = recover_intent_journal(path) or { failed = true; JournalRecoveryReport{} }
+	_ = recover_intent_journal(path) or {
+		failed = true
+		JournalRecoveryReport{}
+	}
 	assert failed
 }
 
@@ -402,4 +405,114 @@ fn test_intent_journal_truncated_begin_prefix_and_directory_read_error() {
 		}
 		assert got_err.contains(bc.want_err), 'expected error containing "${bc.want_err}", got "${got_err}"'
 	}
+}
+
+fn test_intent_journal_invalid_op_raw_abort_cap_and_broken_backup() {
+	dir := os.join_path(os.temp_dir(), 'es_intent_wal_op_cap_${os.getpid()}')
+	os.rmdir_all(dir) or {}
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+
+	// 1. Valid-CRC32C begin record with op_raw=255 MUST fail closed before IntentOpKind conversion.
+	bad_op_path := os.join_path(dir, 'bad_op.wal')
+	mut bad_op := build_raw_wal_header()
+	bad_payload := encode_begin_payload('k', 'b'.bytes(), 'a'.bytes())
+	bad_op << encode_wal_record(wal_rec_begin, u8(255), u64(1), bad_payload)
+	os.write_file_array(bad_op_path, bad_op) or { panic(err) }
+	mut bad_op_err := ''
+	_ := recover_intent_journal(bad_op_path) or {
+		bad_op_err = err.msg()
+		JournalRecoveryReport{}
+	}
+	assert bad_op_err.contains('invalid op_kind 255'), 'got: ${bad_op_err}'
+
+	// 2. Corrupt WAL opened via new_intent_journal writes a .broken backup and fails closed.
+	mut opened_bad := false
+	_ := new_intent_journal(bad_op_path) or {
+		opened_bad = err.msg().contains('invalid op_kind 255')
+		IntentJournal{}
+	}
+	assert opened_bad
+	broken_path := '${bad_op_path}.broken'
+	assert os.exists(broken_path)
+	assert (os.read_bytes(broken_path) or { panic(err) }) == bad_op
+
+	// 3. Oversized wal_rec_abort reason is rejected on replay; abort_intent caps writes cleanly.
+	abort_bad_path := os.join_path(dir, 'bad_abort.wal')
+	mut bad_abort := build_raw_wal_header()
+	bad_abort << encode_wal_record(wal_rec_abort, u8(IntentOpKind.state_mutation), u64(1),
+		[]u8{len: int(intent_max_abort_reason_bytes) + 1, init: u8(`x`)})
+	os.write_file_array(abort_bad_path, bad_abort) or { panic(err) }
+	mut abort_err := ''
+	_ := recover_intent_journal(abort_bad_path) or {
+		abort_err = err.msg()
+		JournalRecoveryReport{}
+	}
+	assert abort_err.contains('corrupt abort reason length'), 'got: ${abort_err}'
+
+	abort_ok_path := os.join_path(dir, 'ok_abort.wal')
+	mut j := new_intent_journal(abort_ok_path) or { panic(err) }
+	tx := j.begin_intent(.state_mutation, 'k', 'b'.bytes(), 'a'.bytes()) or { panic(err) }
+	// Multi-byte UTF-8 reason crossing intent_max_abort_reason_bytes must truncate on a rune boundary.
+	utf8_reason := 'a'.repeat(int(intent_max_abort_reason_bytes) - 1) + '😀' + 'z'.repeat(100)
+	trunc_utf8 := wal_truncate_utf8_safe(utf8_reason, int(intent_max_abort_reason_bytes))
+	assert trunc_utf8.len == int(intent_max_abort_reason_bytes) - 1
+	assert trunc_utf8.ends_with('a')
+	j.abort_intent(tx, utf8_reason) or { panic(err) }
+	rep_ok := recover_intent_journal(abort_ok_path) or { panic(err) }
+	assert rep_ok.aborted_tx_ids == [tx]
+
+	// 4. Torn tail WAL rotates bounded .broken..broken.3 backups preserving exact newest-first contents.
+	torn_path := os.join_path(dir, 'torn.wal')
+	mut jt := new_intent_journal(torn_path) or { panic(err) }
+	tx_t := jt.begin_intent(.state_mutation, 'kt', 'b'.bytes(), 'a'.bytes()) or { panic(err) }
+	jt.commit_intent(tx_t) or { panic(err) }
+	mut rounds := [][]u8{}
+	for round in 0 .. intent_max_broken_backups + 2 {
+		mut raw := os.read_bytes(torn_path) or { panic(err) }
+		raw << [u8(wal_rec_begin), u8(IntentOpKind.state_mutation), 64, 0, 0, 0, u8(round)]
+		rounds << raw.clone()
+		os.write_file_array(torn_path, raw) or { panic(err) }
+		_ = new_intent_journal(torn_path) or { panic(err) }
+		assert os.exists('${torn_path}.broken')
+		assert (os.read_bytes('${torn_path}.broken') or { panic(err) }) == raw
+	}
+	assert (os.read_bytes('${torn_path}.broken') or { panic(err) }) == rounds[rounds.len - 1]
+	assert (os.read_bytes('${torn_path}.broken.1') or { panic(err) }) == rounds[rounds.len - 2]
+	assert (os.read_bytes('${torn_path}.broken.2') or { panic(err) }) == rounds[rounds.len - 3]
+	assert (os.read_bytes('${torn_path}.broken.3') or { panic(err) }) == rounds[rounds.len - 4]
+	assert !os.exists('${torn_path}.broken.${intent_max_broken_backups}')
+	rep_t := recover_intent_journal(torn_path) or { panic(err) }
+	assert rep_t.torn_tail_bytes == 0
+	assert rep_t.committed_txs.len == 1
+
+	// 5. Symlink .broken slot fails closed without touching symlink target.
+	sym_dir := os.join_path(dir, 'sym_slot')
+	os.mkdir_all(sym_dir) or { panic(err) }
+	victim := os.join_path(sym_dir, 'victim.dat')
+	os.write_file(victim, 'keep-me') or { panic(err) }
+	sym_wal := os.join_path(sym_dir, 's.wal')
+	os.symlink(victim, '${sym_wal}.broken') or { panic(err) }
+	mut sym_err := ''
+	_ := wal_save_broken_backup(sym_wal, sym_dir, 'new-bad'.bytes()) or {
+		sym_err = err.msg()
+		''
+	}
+	assert sym_err.contains('symlink backup slot'), 'got: ${sym_err}'
+	assert (os.read_file(victim) or { panic(err) }) == 'keep-me'
+
+	// 6. Over-32 MiB WAL fails closed in new_intent_journal and caps .broken backup to 32 MiB.
+	big_path := os.join_path(dir, 'big.wal')
+	mut big_data := []u8{len: intent_max_broken_backup_bytes + 1024, init: u8(0x41)}
+	os.write_file_array(big_path, big_data) or { panic(err) }
+	mut big_err := ''
+	_ := new_intent_journal(big_path) or {
+		big_err = err.msg()
+		IntentJournal{}
+	}
+	assert big_err.contains('byte cap'), 'got: ${big_err}'
+	assert os.exists('${big_path}.broken')
+	assert os.file_size('${big_path}.broken') == u64(intent_max_broken_backup_bytes)
 }

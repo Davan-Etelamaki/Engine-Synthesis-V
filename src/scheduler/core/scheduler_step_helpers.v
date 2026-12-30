@@ -345,6 +345,9 @@ fn (mut s Scheduler) finalize_step_batch_epilogue(step_t0 i64, step_now i64, dec
 	s.last_step_ms = step_ms
 	concurrent_active := pre_count + dec_n
 	suffix_toks := prefill_toks_step + decode_toks_step
+	if s.stage_prof.enabled && s.should_sample_telemetry(s.step_counter, 0.25) {
+		s.stage_prof.record_stage('step_qmc_sample', f64(step_ms) * 1000.0, suffix_toks)
+	}
 	if step_ms > 0.0 && concurrent_active == 1 && suffix_toks > 0 && s.jobs.len == 1 {
 		if mut bmgr := s.active_braid_mgr() {
 			raw_prefix := s.jobs[0].tokens.len - suffix_toks

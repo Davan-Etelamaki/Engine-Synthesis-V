@@ -367,7 +367,7 @@ fn (mut infra_st ServerInfraState) live_cidr_rules() []security.CidrRule {
 
 fn (mut infra_st ServerInfraState) serve_prefill_websocket(req http.Request, mut reader io.BufferedReader, mut conn net.TcpConn) {
 	if infra_st.serve_prefill_ws_fn == unsafe { nil } {
-		write_http_response_pooled_logged(infra_st, mut conn, mut infra_st.buf_pool, err_resp(.service_unavailable,
+		write_http_response_pooled_logged(infra_st, mut conn, mut infra_st.buf_pool, sec_err_resp(.service_unavailable,
 			'prefill websocket callback is not wired', 'ws_unwired'), false, 'ws_prefill_unwired')
 		return
 	}
@@ -376,7 +376,7 @@ fn (mut infra_st ServerInfraState) serve_prefill_websocket(req http.Request, mut
 
 fn (mut infra_st ServerInfraState) serve_responses_websocket(req http.Request, mut reader io.BufferedReader, mut conn net.TcpConn) {
 	if infra_st.serve_responses_ws_fn == unsafe { nil } {
-		write_http_response_pooled_logged(infra_st, mut conn, mut infra_st.buf_pool, err_resp(.service_unavailable,
+		write_http_response_pooled_logged(infra_st, mut conn, mut infra_st.buf_pool, sec_err_resp(.service_unavailable,
 			'responses websocket callback is not wired', 'ws_unwired'), false, 'ws_responses_unwired')
 		return
 	}
@@ -385,7 +385,7 @@ fn (mut infra_st ServerInfraState) serve_responses_websocket(req http.Request, m
 
 fn (mut infra_st ServerInfraState) handle_with_peer_admitted(req http.Request, peer_ip string, already_admitted bool) http.Response {
 	if infra_st.handle_request_fn == unsafe { nil } {
-		return err_resp(.service_unavailable, 'request handler callback is not wired', 'handler_unwired')
+		return sec_err_resp(.service_unavailable, 'request handler callback is not wired', 'handler_unwired')
 	}
 	return infra_st.handle_request_fn(req, peer_ip, already_admitted)
 }
@@ -404,6 +404,12 @@ pub mut:
 	out_sb       strings.Builder = strings.new_builder(512)
 }
 
+fn sec_err_resp(status http.Status, msg string, code string) http.Response {
+	mut r := err_resp(status, msg, code)
+	security.apply_http_security_headers(mut r, '', '')
+	return r
+}
+
 fn sse_headers_string_for_req(req http.Request) string {
 	raw_path := req.url.all_before('?')
 	path := if raw_path.len > 1 { raw_path.trim_right('/') } else { raw_path }
@@ -417,7 +423,7 @@ fn sse_headers_string_for_req(req http.Request) string {
 			''
 		}
 	}
-	return 'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n${cors_hdr}\r\n'
+	return "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'; base-uri 'none'\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n${cors_hdr}\r\n"
 }
 
 pub fn sse_headers_string() string {
@@ -546,7 +552,11 @@ pub fn write_http_response_pooled_ex(box &RequestIdStateBox, mut conn net.TcpCon
 		500
 	}
 	status_msg := if orig.status_code >= 100 && orig.status_code <= 599 {
-		if orig.status_msg != '' { orig.status_msg } else { http.status_from_int(status_code).str() }
+		if orig.status_msg != '' {
+			orig.status_msg
+		} else {
+			http.status_from_int(status_code).str()
+		}
 	} else {
 		http.status_from_int(status_code).str()
 	}
@@ -781,7 +791,11 @@ fn resolve_idle_keepalive_timeout_ms(infra_st &ServerInfraState) int {
 	if read_sec > 0 {
 		read_ms := read_sec * 1000
 		if read_ms < http_idle_keepalive_timeout_ms {
-			return if read_ms < http_idle_keepalive_min_ms { http_idle_keepalive_min_ms } else { read_ms }
+			return if read_ms < http_idle_keepalive_min_ms {
+				http_idle_keepalive_min_ms
+			} else {
+				read_ms
+			}
 		}
 	}
 	if http_idle_keepalive_timeout_ms > http_idle_keepalive_max_ms {
@@ -906,8 +920,8 @@ fn read_http1_request_checked_ex(mut infra_st ServerInfraState, mut reader io.Bu
 	}
 	if path != '/health' && infra_st.rate_limiter != unsafe { nil }
 		&& !security.rate_limit_allow_client_with_state(mut infra_st.rate_limiter,
-		security.request_client_key_trusted(req, peer_ip, infra_st.trusted_proxies),
-		infra_st.rate_limit_rps) {
+			security.request_client_key_trusted(req, peer_ip, infra_st.trusted_proxies),
+			infra_st.rate_limit_rps) {
 		return req, wire.strip_cors_if_sensitive(err_resp(.too_many_requests, 'Rate limit exceeded', 'rate_limit_exceeded'),
 			path), true
 	}
@@ -1057,7 +1071,7 @@ pub fn serve_tcp_conn_status(mut infra_st ServerInfraState, mut conn net.TcpConn
 	peer_ip := conn.peer_ip() or { 'local' }
 	cidr_rules := infra_st.live_cidr_rules()
 	if cidr_rules.len > 0 && !security.cidr_allows_ip(cidr_rules, peer_ip) {
-		write_http_response_pooled_logged(infra_st, mut conn, mut infra_st.buf_pool, err_resp(.forbidden, 'Forbidden: client IP not allowed', 'ip_not_allowed'), false, 'cidr_reject')
+		write_http_response_pooled_logged(infra_st, mut conn, mut infra_st.buf_pool, sec_err_resp(.forbidden, 'Forbidden: client IP not allowed', 'ip_not_allowed'), false, 'cidr_reject')
 		return 403
 	}
 
@@ -1086,10 +1100,12 @@ pub fn serve_tcp_conn_status(mut infra_st ServerInfraState, mut conn net.TcpConn
 			return last_status
 		}
 		if err_r := err_opt {
-			if write_http_response_pooled_ex_logged(infra_st, mut conn, mut infra_st.buf_pool, err_r, false, req.method == .head, 'parse_err') {
+			mut sec_r := err_r
+			security.apply_http_security_headers(mut sec_r, '', '')
+			if write_http_response_pooled_ex_logged(infra_st, mut conn, mut infra_st.buf_pool, sec_r, false, req.method == .head, 'parse_err') {
 				drain_before_close_checked(infra_st, mut conn, 65536)
 			}
-			return err_r.status_code
+			return sec_r.status_code
 		}
 		req_count++
 		raw_path := req.url.all_before('?')
@@ -1097,7 +1113,7 @@ pub fn serve_tcp_conn_status(mut infra_st ServerInfraState, mut conn net.TcpConn
 
 		if is_websocket_upgrade(req, path) {
 			if !infra_st.check_loopback_dns_rebinding(req, path) {
-				write_http_response_logged(mut conn, err_resp(.forbidden, 'Forbidden: non-loopback Host/Origin on loopback-bound endpoint', 'dns_rebinding_blocked'), false, 'ws_dns_rebinding')
+				write_http_response_logged(mut conn, sec_err_resp(.forbidden, 'Forbidden: non-loopback Host/Origin on loopback-bound endpoint', 'dns_rebinding_blocked'), false, 'ws_dns_rebinding')
 				drain_before_close_checked(infra_st, mut conn, 65536)
 				return 403
 			}
@@ -1108,7 +1124,7 @@ pub fn serve_tcp_conn_status(mut infra_st ServerInfraState, mut conn net.TcpConn
 				} else {
 					'Unauthorized'
 				}
-				write_http_response_logged(mut conn, err_resp(ws_auth_status, ws_auth_msg, ws_auth_code),
+				write_http_response_logged(mut conn, sec_err_resp(ws_auth_status, ws_auth_msg, ws_auth_code),
 					false, 'ws_auth')
 				drain_before_close_checked(infra_st, mut conn, 65536)
 				return int(ws_auth_status)
@@ -1122,13 +1138,13 @@ pub fn serve_tcp_conn_status(mut infra_st ServerInfraState, mut conn net.TcpConn
 			if infra_st.tenant_quotas.tenants.len > 0 {
 				presented := wire.extract_presented_api_key(req)
 				if presented.len == 0 {
-					write_http_response_logged(mut conn, err_resp(.unauthorized, 'Tenant API key required', 'missing_api_key'), false, 'ws_tenant_missing')
+					write_http_response_logged(mut conn, sec_err_resp(.unauthorized, 'Tenant API key required', 'missing_api_key'), false, 'ws_tenant_missing')
 					drain_before_close_checked(infra_st, mut conn, 65536)
 					return 401
 				}
 				dec := infra_st.tenant_quotas.authenticate_and_acquire_at(presented, '', i64(time.sys_mono_now()))
 				if !dec.allowed {
-					write_http_response_logged(mut conn, err_resp(dec.status, 'Tenant quota or authentication rejected', dec.error_code), false, 'ws_tenant_denied')
+					write_http_response_logged(mut conn, sec_err_resp(dec.status, 'Tenant quota or authentication rejected', dec.error_code), false, 'ws_tenant_denied')
 					drain_before_close_checked(infra_st, mut conn, 65536)
 					return int(dec.status)
 				}
@@ -1146,16 +1162,18 @@ pub fn serve_tcp_conn_status(mut infra_st ServerInfraState, mut conn net.TcpConn
 				if res := infra_st.lane_admission.admit('inference', 1) {
 					ws_lane = res
 					if ws_lane.outcome == .shed_enforced {
-						write_http_response_logged(mut conn, err_resp(.too_many_requests, 'Inference lane overloaded', 'lane_admission_shed'), false, 'ws_lane_shed')
+						write_http_response_logged(mut conn, sec_err_resp(.too_many_requests, 'Inference lane overloaded', 'lane_admission_shed'), false, 'ws_lane_shed')
 						drain_before_close_checked(infra_st, mut conn, 65536)
 						return 429
 					}
 				}
 			}
 			if sup_resp := infra_st.check_supervisor_inference_gate(path) {
-				write_http_response_logged(mut conn, sup_resp, false, 'ws_supervisor_gate')
+				mut sec_sup := sup_resp
+				security.apply_http_security_headers(mut sec_sup, path, '')
+				write_http_response_logged(mut conn, sec_sup, false, 'ws_supervisor_gate')
 				drain_before_close_checked(infra_st, mut conn, 65536)
-				return sup_resp.status_code
+				return sec_sup.status_code
 			}
 			if path == '/v1/ws/prefill' {
 				infra_st.serve_prefill_websocket(req, mut reader, mut conn)
@@ -1169,7 +1187,7 @@ pub fn serve_tcp_conn_status(mut infra_st ServerInfraState, mut conn net.TcpConn
 		is_sse, mut sse_map := detect_streaming_sse_request(req, path)
 		if is_sse {
 			if !infra_st.check_loopback_dns_rebinding(req, path) {
-				write_http_response_pooled_logged(infra_st, mut conn, mut infra_st.buf_pool, err_resp(.forbidden, 'Forbidden: non-loopback Host/Origin on loopback-bound endpoint', 'dns_rebinding_blocked'), false, 'sse_dns_rebinding')
+				write_http_response_pooled_logged(infra_st, mut conn, mut infra_st.buf_pool, sec_err_resp(.forbidden, 'Forbidden: non-loopback Host/Origin on loopback-bound endpoint', 'dns_rebinding_blocked'), false, 'sse_dns_rebinding')
 				drain_before_close_checked(infra_st, mut conn, 65536)
 				return 403
 			}
@@ -1180,14 +1198,14 @@ pub fn serve_tcp_conn_status(mut infra_st ServerInfraState, mut conn net.TcpConn
 				} else {
 					'Unauthorized'
 				}
-				write_http_response_pooled_logged(infra_st, mut conn, mut infra_st.buf_pool, err_resp(sse_auth_status, sse_auth_msg, sse_auth_code),
+				write_http_response_pooled_logged(infra_st, mut conn, mut infra_st.buf_pool, sec_err_resp(sse_auth_status, sse_auth_msg, sse_auth_code),
 					false, 'sse_auth')
 				drain_before_close_checked(infra_st, mut conn, 65536)
 				return int(sse_auth_status)
 			}
 			if path == '/v1/image/agent/edit' {
 				if _ := sse_map['__es_invalid_json'] {
-					write_http_response_pooled_logged(infra_st, mut conn, mut infra_st.buf_pool, err_resp(.bad_request, 'Invalid JSON body', 'invalid_json'), false, 'sse_invalid_json')
+					write_http_response_pooled_logged(infra_st, mut conn, mut infra_st.buf_pool, sec_err_resp(.bad_request, 'Invalid JSON body', 'invalid_json'), false, 'sse_invalid_json')
 					drain_before_close_checked(infra_st, mut conn, 65536)
 					return 400
 				}
@@ -1196,13 +1214,13 @@ pub fn serve_tcp_conn_status(mut infra_st ServerInfraState, mut conn net.TcpConn
 			if infra_st.tenant_quotas.tenants.len > 0 {
 				presented := wire.extract_presented_api_key(req)
 				if presented.len == 0 {
-					write_http_response_pooled_logged(infra_st, mut conn, mut infra_st.buf_pool, err_resp(.unauthorized, 'Tenant API key required', 'missing_api_key'), false, 'sse_tenant_missing')
+					write_http_response_pooled_logged(infra_st, mut conn, mut infra_st.buf_pool, sec_err_resp(.unauthorized, 'Tenant API key required', 'missing_api_key'), false, 'sse_tenant_missing')
 					drain_before_close_checked(infra_st, mut conn, 65536)
 					return 401
 				}
 				dec := infra_st.tenant_quotas.authenticate_and_acquire_at(presented, '', i64(time.sys_mono_now()))
 				if !dec.allowed {
-					write_http_response_pooled_logged(infra_st, mut conn, mut infra_st.buf_pool, err_resp(dec.status, 'Tenant quota or authentication rejected', dec.error_code), false, 'sse_tenant_denied')
+					write_http_response_pooled_logged(infra_st, mut conn, mut infra_st.buf_pool, sec_err_resp(dec.status, 'Tenant quota or authentication rejected', dec.error_code), false, 'sse_tenant_denied')
 					drain_before_close_checked(infra_st, mut conn, 65536)
 					return int(dec.status)
 				}
@@ -1220,7 +1238,7 @@ pub fn serve_tcp_conn_status(mut infra_st ServerInfraState, mut conn net.TcpConn
 						if sse_tenant_key.len > 0 {
 							infra_st.tenant_quotas.release_slot(sse_tenant_key)
 						}
-						write_http_response_pooled_logged(infra_st, mut conn, mut infra_st.buf_pool, err_resp(.too_many_requests, 'Inference lane overloaded', 'lane_admission_shed'), false, 'sse_lane_shed')
+						write_http_response_pooled_logged(infra_st, mut conn, mut infra_st.buf_pool, sec_err_resp(.too_many_requests, 'Inference lane overloaded', 'lane_admission_shed'), false, 'sse_lane_shed')
 						drain_before_close_checked(infra_st, mut conn, 65536)
 						return 429
 					}
@@ -1233,9 +1251,11 @@ pub fn serve_tcp_conn_status(mut infra_st ServerInfraState, mut conn net.TcpConn
 				if sse_tenant_key.len > 0 {
 					infra_st.tenant_quotas.release_slot(sse_tenant_key)
 				}
-				write_http_response_pooled_logged(infra_st, mut conn, mut infra_st.buf_pool, sup_resp, false, 'sse_supervisor_gate')
+				mut sec_sup := sup_resp
+				security.apply_http_security_headers(mut sec_sup, path, '')
+				write_http_response_pooled_logged(infra_st, mut conn, mut infra_st.buf_pool, sec_sup, false, 'sse_supervisor_gate')
 				drain_before_close_checked(infra_st, mut conn, 65536)
-				return sup_resp.status_code
+				return sec_sup.status_code
 			}
 			if prog_hdr := req.header.get_custom('X-ES-Include-Progress') {
 				hv := prog_hdr.trim_space().to_lower()

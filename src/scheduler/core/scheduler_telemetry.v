@@ -4,6 +4,9 @@ module core
 
 import contracts
 import cuda
+import json2
+import math
+import os
 
 // kv_tier_telemetry_snapshot returns authoritative 3-tier KV accounting + DiskTier encryption flag.
 pub fn (s &Scheduler) kv_tier_telemetry_snapshot() contracts.KvTierTelemetrySnapshot {
@@ -162,10 +165,107 @@ pub fn (s &Scheduler) expert_heat_sampling_mode() string {
 	return 'unavailable'
 }
 
+// QmcSequenceMode selects the low-discrepancy sequence used for periodic-safe
+// telemetry sampling (base-2 Hammersley is forbidden due to power-of-2 aliasing).
+pub enum QmcSequenceMode {
+	vdc_base3
+	weyl_golden
+}
+
+const qmc_max_unit_f64 = 0.9999999999999998
+const qmc_fib_mult = u64(0x9E3779B97F4A7C15)
+const qmc_inv_2p53 = 1.0 / f64(u64(1) << 53)
+
+// vdc_base3 computes the base-3 Van der Corput radical inverse strictly in [0, 1).
+pub fn vdc_base3(index u64) f64 {
+	mut n := index
+	mut inv := 1.0 / 3.0
+	mut res := 0.0
+	for n > 0 {
+		res += f64(n % u64(3)) * inv
+		n /= u64(3)
+		inv /= 3.0
+	}
+	if res < 0.0 {
+		return 0.0
+	}
+	if res >= 1.0 {
+		return qmc_max_unit_f64
+	}
+	return res
+}
+
+// weyl_golden computes the golden-ratio Weyl sequence via exact u64 Fibonacci
+// multiplication so all 64-bit indices stay exact and strictly in [0, 1).
+pub fn weyl_golden(index u64) f64 {
+	return f64((index * qmc_fib_mult) >> 11) * qmc_inv_2p53
+}
+
+// qmc_sample_value evaluates the selected aliasing-resistant QMC sequence at index.
+pub fn qmc_sample_value(index u64, mode QmcSequenceMode) f64 {
+	return match mode {
+		.vdc_base3 { vdc_base3(index) }
+		.weyl_golden { weyl_golden(index) }
+	}
+}
+
+// qmc_should_sample gates telemetry sampling at step using vdc_base3 or weyl_golden.
+pub fn qmc_should_sample(index u64, rate f64, mode QmcSequenceMode) bool {
+	if math.is_nan(rate) || math.is_inf(rate, 0) || rate <= 0.0 {
+		return false
+	}
+	if rate >= 1.0 {
+		return true
+	}
+	return qmc_sample_value(index, mode) < rate
+}
+
+// telemetry_qmc_mode reports the active low-discrepancy sequence identifier.
+pub fn (s &Scheduler) telemetry_qmc_mode() string {
+	_ = s
+	return 'vdc_base3'
+}
+
+// should_sample_telemetry checks whether step should emit sampled telemetry via vdc_base3 QMC.
+pub fn (s &Scheduler) should_sample_telemetry(step u64, rate f64) bool {
+	_ = s
+	return qmc_should_sample(step, rate, .vdc_base3)
+}
+
 // vision_cache_len returns cached vision encoder entry count from the live probe (0 when unwired).
 pub fn (s &Scheduler) vision_cache_len() int {
 	if cb := s.on_vision_cache_len {
 		return cb()
 	}
 	return 0
+}
+
+const max_awq_config_bytes = u64(4 * 1024 * 1024)
+
+// detect_awq_quant_config inspects model_dir/config.json quantization_config.quant_method
+// so speculative control engages the AWQ-MTP 32K backoff guard only for AWQ checkpoints.
+fn detect_awq_quant_config(model_dir string) bool {
+	if model_dir.len == 0 {
+		return false
+	}
+	cfg_path := os.join_path(model_dir, 'config.json')
+	if !os.is_file(cfg_path) {
+		return false
+	}
+	if os.file_size(cfg_path) > max_awq_config_bytes {
+		eprintln('[scheduler] WARN: err=awq_config_oversize')
+		return false
+	}
+	raw := os.read_file(cfg_path) or {
+		eprintln('[scheduler] WARN: err=awq_config_read_failed')
+		return false
+	}
+	val := json2.decode[json2.Any](raw) or {
+		eprintln('[scheduler] WARN: err=invalid_config_json')
+		return false
+	}
+	root := val.as_map()
+	qcfg := (root['quantization_config'] or { return false }).as_map()
+	method := (qcfg['quant_method'] or { return false }).str().trim_space().to_lower()
+	return method == 'awq'
 }

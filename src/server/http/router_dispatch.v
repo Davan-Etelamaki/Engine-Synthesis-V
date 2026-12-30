@@ -1,6 +1,6 @@
 module http
-import scheduler
 
+import scheduler
 import config
 import json2
 import net.http as nhttp
@@ -22,10 +22,6 @@ pub fn rate_limit_allow_client_with_state(mut rl RateLimiter, client_key string,
 }
 
 pub type HttpNonceReplayState = security.HttpNonceReplayState
-
-pub fn check_http_nonce_replay_with_state(mut st HttpNonceReplayState, nonce string) bool {
-	return security.check_http_nonce_replay_with_state(mut st, nonce)
-}
 
 pub fn rate_limit_reset_state(mut rl RateLimiter) {
 	security.rate_limit_reset_state(mut rl)
@@ -172,22 +168,50 @@ fn (h &Handler) resolve_req_cors_origin(req nhttp.Request) string {
 	return wire.resolve_cors_origin(req)
 }
 
+fn (h &Handler) cached_admin_html_and_csp() (string, string) {
+	mut st := h.security_st
+	st.admin_csp_mu.@lock()
+	defer {
+		st.admin_csp_mu.unlock()
+	}
+	if st.admin_html_csp.len == 0 {
+		html := admin.admin_html()
+		st.admin_html_body = html
+		st.admin_html_csp = security.compute_admin_html_csp(html)
+	}
+	return st.admin_html_body, st.admin_html_csp
+}
+
 fn (h &Handler) apply_cors_inplace(mut r nhttp.Response, req nhttp.Request, path string) {
 	if is_sensitive_cors_path(path) {
 		if r.header.contains(.access_control_allow_origin) {
 			r.header.delete(.access_control_allow_origin)
 		}
-		return
-	}
-	orig := h.resolve_req_cors_origin(req)
-	if orig.len == 0 {
-		if r.header.contains(.access_control_allow_origin) {
-			r.header.delete(.access_control_allow_origin)
-		}
 	} else {
-		r.header.set(.access_control_allow_origin, orig)
-		r.header.set(.vary, 'Origin')
+		orig := h.resolve_req_cors_origin(req)
+		if orig.len == 0 {
+			if r.header.contains(.access_control_allow_origin) {
+				r.header.delete(.access_control_allow_origin)
+			}
+		} else {
+			r.header.set(.access_control_allow_origin, orig)
+			r.header.set(.vary, 'Origin')
+		}
 	}
+	mut ct := ''
+	if raw_ct := r.header.get(.content_type) {
+		ct = raw_ct.to_lower()
+	}
+	csp := if path == '/admin' && ct.contains('text/html') {
+		_, cached_csp := h.cached_admin_html_and_csp()
+		cached_csp
+	} else if path == '/admin/app.js' || path.starts_with('/admin/assets/') {
+		"default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
+	} else {
+		''
+	}
+	security.apply_http_security_headers(mut r, path, csp)
+	security.apply_allow_header_on_405(mut r, path)
 }
 
 fn (h &Handler) apply_cors(resp nhttp.Response, req nhttp.Request, path string) nhttp.Response {
@@ -323,12 +347,16 @@ fn (mut h Handler) handle_with_peer_admitted(req nhttp.Request, peer_ip string, 
 	raw_path := req.url.all_before('?')
 	if !already_admitted {
 		validate_request_path(raw_path) or {
-			return infra.err_resp(.bad_request, err.msg(), 'invalid_request_path')
+			mut bad_resp := infra.err_resp(.bad_request, err.msg(), 'invalid_request_path')
+			security.apply_http_security_headers(mut bad_resp, raw_path, '')
+			return bad_resp
 		}
 	}
 	path := if raw_path.len > 1 { raw_path.trim_right('/') } else { raw_path }
 	if req.method == .options {
-		return h.cors_preflight_resp(req, path)
+		mut preflight := h.cors_preflight_resp(req, path)
+		security.apply_http_security_headers(mut preflight, path, '')
+		return preflight
 	}
 	query := if req.url.contains('?') { parse_query_params(req.url) } else { map[string]string{} }
 	if !already_admitted {
@@ -362,8 +390,14 @@ fn (mut h Handler) handle_with_peer_admitted(req nhttp.Request, peer_ip string, 
 	}
 	if req.method in [.post, .put, .patch, .delete] {
 		req_nonce := infra.header_get_custom_opt(req.header, 'X-ESV-Nonce').trim_space()
-		if req_nonce.len > 0 && !check_http_nonce_replay_with_state(mut h.security_st.nonce_replay, req_nonce) {
-			return h.apply_cors(infra.err_resp(.conflict, 'Duplicate X-ESV-Nonce detected', 'replay_detected'), req, path)
+		if req_nonce.len > 0 {
+			req_ts := infra.header_get_custom_opt(req.header, 'X-ESV-Timestamp').trim_space()
+			if req_ts.len == 0 {
+				return h.apply_cors(infra.err_resp(.bad_request, 'X-ESV-Timestamp header is required with X-ESV-Nonce', 'missing_nonce_timestamp'), req, path)
+			}
+			if !security.check_http_nonce_replay_with_ts(mut h.security_st.nonce_replay, req_nonce, req_ts, time.now().unix(), security.default_anti_replay_ttl_s) {
+				return h.apply_cors(infra.err_resp(.conflict, 'Duplicate or expired X-ESV-Nonce detected', 'replay_detected'), req, path)
+			}
 		}
 	}
 	mut acquired_tenant_key := ''
@@ -675,7 +709,8 @@ pub fn (mut h Handler) handle_route(req nhttp.Request, path string, query map[st
 			}
 			return h.handle_anthropic_messages(req)
 		}
-		'/v1/messages/count_tokens', '/v1/messages/count_tokens/', '/v1/v1/messages/count_tokens', '/v1/v1/messages/count_tokens/' {
+		'/v1/messages/count_tokens', '/v1/messages/count_tokens/', '/v1/v1/messages/count_tokens',
+		'/v1/v1/messages/count_tokens/' {
 			return h.handle_anthropic_count_tokens(req)
 		}
 		'/v1/embeddings' {
@@ -1074,7 +1109,8 @@ pub fn (mut h Handler) handle_route(req nhttp.Request, path string, query map[st
 		}
 		'/admin' {
 			if req.method == .get {
-				mut r := infra.text_resp(.ok, 'text/html; charset=utf-8', admin.admin_html())
+				html, _ := h.cached_admin_html_and_csp()
+				mut r := infra.text_resp(.ok, 'text/html; charset=utf-8', html)
 				r.header.set(.cache_control, 'no-cache, no-store, must-revalidate')
 				return r
 			}
@@ -1190,7 +1226,7 @@ pub fn (mut h Handler) handle_route(req nhttp.Request, path string, query map[st
 				}
 				mut r := infra.text_resp(.ok, asset.content_type, asset.body)
 				r.header.set(.cache_control, 'no-cache, no-store, must-revalidate')
-				infra.header_add_custom_logged(mut r.header, 'X-Content-Type-Options', 'nosniff')
+				r.header.set(.x_content_type_options, 'nosniff')
 				return r
 			}
 			if path.starts_with('/v1/models/') {

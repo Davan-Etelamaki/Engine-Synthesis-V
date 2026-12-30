@@ -14,16 +14,16 @@ import sys
 // infra.InfraSchedMetrics DTO used by infra.TelemetrySnapshot.
 pub fn sched_metrics_to_infra(sm scheduler.SchedulerMetrics) infra.InfraSchedMetrics {
 	return infra.InfraSchedMetrics{
-		active_jobs:        sm.active_jobs
-		prefill_jobs:       sm.prefill_jobs
-		decode_jobs:        sm.decode_jobs
-		completed_jobs:     sm.completed_jobs
-		cancelled_jobs:     sm.cancelled_jobs
+		active_jobs:         sm.active_jobs
+		prefill_jobs:        sm.prefill_jobs
+		decode_jobs:         sm.decode_jobs
+		completed_jobs:      sm.completed_jobs
+		cancelled_jobs:      sm.cancelled_jobs
 		faulted_jobs:        sm.faulted_jobs
 		preemptions:         sm.preemptions
 		total_decode_tokens: sm.total_decode_tokens
 		acc_a:               sm.acc_a
-		acc_w:              sm.acc_w
+		acc_w:               sm.acc_w
 		draft_accept_rate:   sm.draft_accept_rate
 		gs_hits:             sm.gs_hits
 		gs_misses:           sm.gs_misses
@@ -73,6 +73,7 @@ pub fn collect_telemetry_snapshot_from_refs_ex(sched &scheduler.Scheduler, cfg_s
 	mut mtp_skips := u64(0)
 	mut sb := contracts.StageBreakdownDto{}
 	mut expert_mode := 'unavailable'
+	mut qmc_mode := 'unavailable'
 	mut vis_cache_entries := 0
 	mut slots := []infra.ActiveSlotTelemetry{}
 	if sched != unsafe { nil } {
@@ -110,6 +111,7 @@ pub fn collect_telemetry_snapshot_from_refs_ex(sched &scheduler.Scheduler, cfg_s
 		} else {
 			'unavailable'
 		}
+		qmc_mode = sched.telemetry_qmc_mode()
 		vis_cache_entries = if vis_st == .active {
 			sched.vision_cache_len()
 		} else {
@@ -162,6 +164,7 @@ pub fn collect_telemetry_snapshot_from_refs_ex(sched &scheduler.Scheduler, cfg_s
 		page_size:             page_sz
 		disk_encrypted:        disk_encrypted
 		expert_heat_mode:      expert_mode
+		telemetry_qmc_mode:    qmc_mode
 		vision_cache_entries:  vis_cache_entries
 	}
 }

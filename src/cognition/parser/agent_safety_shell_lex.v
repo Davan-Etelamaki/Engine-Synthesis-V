@@ -1,0 +1,1013 @@
+// Quote-aware shell comment/heredoc stripping, wrapper normalization,
+// command-substitution extraction, and immutable destructive-command deny checks.
+module parser
+
+import strings
+
+const causal_max_shell_depth = 4
+
+pub struct ShellSegment {
+pub:
+	argv []string
+	op   string // '', '|', '&&', '||', ';'
+}
+
+struct HeredocMarker {
+	tag        string
+	strip_tabs bool
+	quoted     bool
+}
+
+fn is_shell_comment_boundary(b u8) bool {
+	return b == ` ` || b == `\t` || b == `\n` || b == `\r` || b == `;` || b == `|` || b == `&`
+		|| b == `(` || b == `)` || b == `{` || b == `}`
+}
+
+// strip_shell_comments removes unquoted POSIX shell `# ...` comments (preserving
+// line breaks and `#` inside quotes or mid-token) and joins unquoted backslash-
+// newline continuations (`\\\n` / `\\\r\n`) while tracking boundary state across
+// skipped continuations.
+pub fn strip_shell_comments(cmd string) string {
+	mut sb := strings.new_builder(cmd.len)
+	mut in_single := false
+	mut in_double := false
+	mut escaped := false
+	mut prev_was_boundary := true
+	mut i := 0
+	for i < cmd.len {
+		ch := cmd[i]
+		if escaped {
+			sb.write_u8(ch)
+			prev_was_boundary = false
+			escaped = false
+			i++
+			continue
+		}
+		if in_single {
+			sb.write_u8(ch)
+			if ch == `'` {
+				in_single = false
+			}
+			prev_was_boundary = false
+			i++
+			continue
+		}
+		if in_double {
+			sb.write_u8(ch)
+			if ch == `\\` {
+				escaped = true
+			} else if ch == `"` {
+				in_double = false
+			}
+			prev_was_boundary = false
+			i++
+			continue
+		}
+		if ch == `\\` {
+			if i + 1 < cmd.len && cmd[i + 1] == `\n` {
+				// Preserve prev_was_boundary unchanged across line continuation.
+				i += 2
+				continue
+			}
+			if i + 2 < cmd.len && cmd[i + 1] == `\r` && cmd[i + 2] == `\n` {
+				i += 3
+				continue
+			}
+			escaped = true
+			sb.write_u8(ch)
+			prev_was_boundary = false
+			i++
+			continue
+		}
+		if ch == `'` {
+			in_single = true
+			sb.write_u8(ch)
+			prev_was_boundary = false
+			i++
+			continue
+		}
+		if ch == `"` {
+			in_double = true
+			sb.write_u8(ch)
+			prev_was_boundary = false
+			i++
+			continue
+		}
+		if ch == `#` && prev_was_boundary {
+			for i < cmd.len && cmd[i] != `\n` {
+				i++
+			}
+			continue
+		}
+		sb.write_u8(ch)
+		prev_was_boundary = is_shell_comment_boundary(ch)
+		i++
+	}
+	return sb.str()
+}
+
+fn is_interpreter_or_eval_name(base string) bool {
+	return base in ['sh', 'bash', 'dash', 'zsh', 'ash', 'ksh', 'python', 'python2', 'python3',
+		'node', 'nodejs', 'perl', 'ruby', 'eval', 'source', '.']
+}
+
+fn extract_nested_wrapper_payloads(argv []string) []string {
+	mut payloads := []string{}
+	for wi := 0; wi < argv.len; wi++ {
+		wb := cmd_basename(argv[wi])
+		if wb == 'env' {
+			for ei := wi + 1; ei < argv.len; ei++ {
+				tok := argv[ei]
+				if tok == '--' {
+					break
+				}
+				if (tok == '-S' || tok == '--split-string') && ei + 1 < argv.len {
+					payloads << argv[ei + 1]
+					ei++
+				} else if tok.starts_with('--split-string=') && tok.len > 15 {
+					payloads << tok[15..]
+				} else if tok.starts_with('-S') && tok.len > 2 {
+					payloads << tok[2..]
+				}
+			}
+		} else if wb == 'su' {
+			for ui := wi + 1; ui < argv.len; ui++ {
+				tok := argv[ui]
+				if tok == '--' {
+					break
+				}
+				if (tok == '-c' || tok == '--command') && ui + 1 < argv.len {
+					payloads << argv[ui + 1]
+					ui++
+				} else if tok.starts_with('--command=') && tok.len > 10 {
+					payloads << tok[10..]
+				}
+			}
+		} else if is_shell_interpreter(wb) {
+			for ai := wi + 1; ai < argv.len; ai++ {
+				tok := argv[ai]
+				if tok == '--' {
+					break
+				}
+				if tok.starts_with('--command=') && tok.len > 10 {
+					payloads << tok[10..]
+				} else if (tok == '--command' || has_combined_short_flag(tok, `c`)
+					|| tok == '<<<') && ai + 1 < argv.len {
+					payloads << argv[ai + 1]
+					ai++
+				} else if tok.starts_with('<<<') && tok.len > 3 {
+					payloads << tok[3..]
+				}
+			}
+		}
+	}
+	return payloads
+}
+
+fn line_targets_interpreter_depth(line string, depth int) bool {
+	if depth > causal_max_shell_depth {
+		return true
+	}
+	for seg in lex_shell_command(line) {
+		for p in extract_nested_wrapper_payloads(seg.argv) {
+			if line_targets_interpreter_depth(p, depth + 1) {
+				return true
+			}
+		}
+		argv := strip_shell_wrappers(seg.argv)
+		if argv.len == 0 {
+			continue
+		}
+		if is_interpreter_or_eval_name(cmd_basename(argv[0])) {
+			return true
+		}
+	}
+	return false
+}
+
+fn line_targets_interpreter(line string) bool {
+	return line_targets_interpreter_depth(line, 0)
+}
+
+fn extract_heredoc_markers(line string) []HeredocMarker {
+	mut markers := []HeredocMarker{}
+	mut in_single := false
+	mut in_double := false
+	mut escaped := false
+	mut i := 0
+	for i < line.len {
+		ch := line[i]
+		if escaped {
+			escaped = false
+			i++
+			continue
+		}
+		if in_single {
+			if ch == `'` {
+				in_single = false
+			}
+			i++
+			continue
+		}
+		if in_double {
+			if ch == `\\` {
+				escaped = true
+			} else if ch == `"` {
+				in_double = false
+			}
+			i++
+			continue
+		}
+		if ch == `\\` {
+			escaped = true
+			i++
+			continue
+		}
+		if ch == `'` {
+			in_single = true
+			i++
+			continue
+		}
+		if ch == `"` {
+			in_double = true
+			i++
+			continue
+		}
+		if ch == `<` && i + 1 < line.len && line[i + 1] == `<` {
+			// Skip here-strings (<<<).
+			if i + 2 < line.len && line[i + 2] == `<` {
+				i += 3
+				continue
+			}
+			mut pos := i + 2
+			mut strip_tabs := false
+			if pos < line.len && line[pos] == `-` {
+				strip_tabs = true
+				pos++
+			}
+			for pos < line.len && (line[pos] == ` ` || line[pos] == `\t`) {
+				pos++
+			}
+			if pos >= line.len {
+				break
+			}
+			mut quoted := false
+			mut tag_sb := strings.new_builder(16)
+			if line[pos] == `'` || line[pos] == `"` {
+				q := line[pos]
+				quoted = true
+				pos++
+				for pos < line.len && line[pos] != q {
+					tag_sb.write_u8(line[pos])
+					pos++
+				}
+				if pos >= line.len || line[pos] != q {
+					i++
+					continue
+				}
+				pos++
+			} else {
+				for pos < line.len {
+					c := line[pos]
+					if c == `\\` && pos + 1 < line.len {
+						quoted = true
+						tag_sb.write_u8(line[pos + 1])
+						pos += 2
+						continue
+					}
+					if !((c >= `a` && c <= `z`) || (c >= `A` && c <= `Z`)
+						|| (c >= `0` && c <= `9`) || c == `_` || c == `-`) {
+						break
+					}
+					tag_sb.write_u8(c)
+					pos++
+				}
+			}
+			tag := tag_sb.str()
+			if tag.len > 0 {
+				markers << HeredocMarker{
+					tag:        tag
+					strip_tabs: strip_tabs
+					quoted:     quoted
+				}
+				i = pos
+				continue
+			}
+		}
+		i++
+	}
+	return markers
+}
+
+// strip_data_text removes unquoted shell comments and inert quoted heredoc
+// bodies (CRLF-safe, supporting multiple heredocs per line and \EOF/<<-) ONLY
+// when the command line does not target a shell/interpreter/eval. Markdown
+// fences are intentionally NOT stripped from shell payloads.
+pub fn strip_data_text(raw string) string {
+	no_comments := strip_shell_comments(raw)
+	lines := no_comments.split('\n')
+	mut out := []string{cap: lines.len}
+	mut pending := []HeredocMarker{}
+	mut strip_active_line := false
+	for ln in lines {
+		no_cr := ln.trim_right('\r')
+		if pending.len > 0 {
+			cur := pending[0]
+			cmp := if cur.strip_tabs { no_cr.trim_left('\t') } else { no_cr }
+			if cmp == cur.tag {
+				out << ln
+				pending.delete(0)
+				if pending.len == 0 {
+					strip_active_line = false
+				}
+			} else if !cur.quoted || !strip_active_line {
+				out << ln
+			}
+			continue
+		}
+		out << ln
+		markers := extract_heredoc_markers(no_cr)
+		if markers.len > 0 {
+			is_exec := line_targets_interpreter(no_cr)
+			mut all_quoted := true
+			for mk in markers {
+				if !mk.quoted {
+					all_quoted = false
+					break
+				}
+			}
+			pending = markers.clone()
+			strip_active_line = !is_exec && all_quoted
+		}
+	}
+	return out.join('\n')
+}
+
+// lex_shell_command splits a command string into quote-aware segments for
+// safe telemetry classification without executing a shell.
+pub fn lex_shell_command(cmd string) []ShellSegment {
+	cleaned := strip_shell_comments(cmd)
+	mut segments := []ShellSegment{}
+	mut argv := []string{}
+	mut cur := strings.new_builder(32)
+	mut has_tok := false
+	mut in_single := false
+	mut in_double := false
+	mut escaped := false
+	mut param_brace_depth := 0
+	mut i := 0
+	for i < cleaned.len {
+		ch := cleaned[i]
+		if escaped {
+			cur.write_u8(ch)
+			has_tok = true
+			escaped = false
+			i++
+			continue
+		}
+		if in_single {
+			if ch == `'` {
+				in_single = false
+			} else {
+				cur.write_u8(ch)
+				has_tok = true
+			}
+			i++
+			continue
+		}
+		if in_double {
+			if ch == `\\` {
+				escaped = true
+			} else if ch == `"` {
+				in_double = false
+			} else {
+				cur.write_u8(ch)
+				has_tok = true
+			}
+			i++
+			continue
+		}
+		if ch == `\\` {
+			escaped = true
+			i++
+			continue
+		}
+		if ch == `'` {
+			in_single = true
+			has_tok = true
+			i++
+			continue
+		}
+		if ch == `"` {
+			in_double = true
+			has_tok = true
+			i++
+			continue
+		}
+		if ch == `$` && i + 1 < cleaned.len && cleaned[i + 1] == `{` {
+			param_brace_depth++
+			cur.write_u8(ch)
+			cur.write_u8(`{`)
+			has_tok = true
+			i += 2
+			continue
+		}
+		if param_brace_depth > 0 {
+			if ch == `{` {
+				param_brace_depth++
+			} else if ch == `}` {
+				param_brace_depth--
+			}
+			cur.write_u8(ch)
+			has_tok = true
+			i++
+			continue
+		}
+		if ch == ` ` || ch == `\t` || ch == `\n` || ch == `\r` {
+			if has_tok {
+				argv << cur.str()
+				cur = strings.new_builder(32)
+				has_tok = false
+			}
+			i++
+			continue
+		}
+		if ch == `(` || ch == `)` || ch == `{` || ch == `}` {
+			if has_tok {
+				argv << cur.str()
+				cur = strings.new_builder(32)
+				has_tok = false
+			}
+			if argv.len > 0 {
+				segments << ShellSegment{
+					argv: argv.clone()
+					op:   ';'
+				}
+				argv.clear()
+			}
+			i++
+			continue
+		}
+		if ch == `;` || ch == `|` || ch == `&` {
+			if has_tok {
+				argv << cur.str()
+				cur = strings.new_builder(32)
+				has_tok = false
+			}
+			mut op := ch.ascii_str()
+			if (ch == `|` || ch == `&`) && i + 1 < cleaned.len && cleaned[i + 1] == ch {
+				op = if ch == `|` { '||' } else { '&&' }
+				i++
+			}
+			if argv.len > 0 {
+				segments << ShellSegment{
+					argv: argv.clone()
+					op:   op
+				}
+				argv.clear()
+			}
+			i++
+			continue
+		}
+		cur.write_u8(ch)
+		has_tok = true
+		i++
+	}
+	if has_tok {
+		argv << cur.str()
+	}
+	if argv.len > 0 {
+		segments << ShellSegment{
+			argv: argv.clone()
+			op:   ''
+		}
+	}
+	return segments
+}
+
+fn cmd_basename(tok string) string {
+	idx := tok.last_index('/') or { return tok.to_lower() }
+	return tok[idx + 1..].to_lower()
+}
+
+fn is_env_assignment(tok string) bool {
+	eq := tok.index_u8(`=`)
+	if eq <= 0 {
+		return false
+	}
+	name := tok[..eq]
+	for i, b in name.bytes() {
+		ok_first := (b >= `a` && b <= `z`) || (b >= `A` && b <= `Z`) || b == `_`
+		ok_rest := ok_first || (b >= `0` && b <= `9`)
+		if i == 0 && !ok_first {
+			return false
+		}
+		if !ok_rest {
+			return false
+		}
+	}
+	return true
+}
+
+fn consume_wrapper_flags(argv []string, start int, value_flags []string, consume_one_pos bool) int {
+	mut idx := start
+	mut got_pos := false
+	for idx < argv.len {
+		tok := argv[idx]
+		if tok == '--' {
+			idx++
+			break
+		}
+		if tok.starts_with('-') && tok.len > 1 {
+			if tok in value_flags {
+				idx += 2
+				continue
+			}
+			idx++
+			continue
+		}
+		if consume_one_pos && !got_pos {
+			got_pos = true
+			idx++
+			continue
+		}
+		break
+	}
+	return idx
+}
+
+fn strip_shell_wrappers(argv []string) []string {
+	mut idx := 0
+	for idx < argv.len {
+		if is_env_assignment(argv[idx]) {
+			idx++
+			continue
+		}
+		base := cmd_basename(argv[idx])
+		match base {
+			'sudo' {
+				idx = consume_wrapper_flags(argv, idx + 1, ['-u', '-g', '-C', '-D', '-h', '-p',
+					'-r', '-t', '-U', '-T', '-R'], false)
+			}
+			'env' {
+				idx = consume_wrapper_flags(argv, idx + 1, ['-u', '-C', '-S', '-P'], false)
+			}
+			'doas' {
+				idx = consume_wrapper_flags(argv, idx + 1, ['-u', '-C'], false)
+			}
+			'su' {
+				idx = consume_wrapper_flags(argv, idx + 1, ['-u', '-g', '-G', '-s', '-c'], false)
+			}
+			'xargs' {
+				idx = consume_wrapper_flags(argv, idx + 1, ['-I', '-n', '-P', '-d', '-E', '-L',
+					'-s', '-a'], false)
+			}
+			'timeout' {
+				idx = consume_wrapper_flags(argv, idx + 1, ['-s', '-k'], true)
+			}
+			'nice' {
+				idx = consume_wrapper_flags(argv, idx + 1, ['-n'], false)
+			}
+			'ionice' {
+				idx = consume_wrapper_flags(argv, idx + 1, ['-c', '-n', '-p', '-P', '-u'], false)
+			}
+			'stdbuf' {
+				idx = consume_wrapper_flags(argv, idx + 1, ['-i', '-o', '-e'], false)
+			}
+			'exec' {
+				idx = consume_wrapper_flags(argv, idx + 1, ['-a'], false)
+			}
+			'command', 'nohup', 'time', 'setsid' {
+				idx = consume_wrapper_flags(argv, idx + 1, [], false)
+			}
+			'busybox' {
+				idx++
+			}
+			else {
+				break
+			}
+		}
+	}
+	if idx >= argv.len {
+		return []string{}
+	}
+	return argv[idx..]
+}
+
+fn collapse_posix_segments(rest string) ([]string, bool) {
+	mut segs := []string{}
+	mut escaped_base := false
+	for p in rest.split('/') {
+		if p.len == 0 || p == '.' {
+			continue
+		}
+		if p == '..' {
+			if segs.len > 0 {
+				segs.pop()
+			} else {
+				escaped_base = true
+			}
+			continue
+		}
+		segs << p
+	}
+	return segs, escaped_base
+}
+
+fn normalize_posix_path_token(raw string) string {
+	mut t := raw.trim_space()
+	for t.ends_with('/**') {
+		t = t[..t.len - 3]
+	}
+	for t.ends_with('/*') {
+		t = t[..t.len - 2]
+	}
+	if t.len == 0 {
+		return '/'
+	}
+	if t.starts_with('~') {
+		rest := t[1..]
+		if rest.len == 0 {
+			return '~'
+		}
+		if rest.starts_with('/') {
+			segs, escaped_base := collapse_posix_segments(rest)
+			if escaped_base || segs.len == 0 {
+				return '~'
+			}
+			return '~/' + segs.join('/')
+		}
+		return t
+	}
+	if t.starts_with('\$HOME') || t.starts_with('\${HOME}') {
+		prefix := if t.starts_with('\${HOME}') { '\${HOME}' } else { '\$HOME' }
+		rest := t[prefix.len..]
+		if rest.len == 0 {
+			return '\$HOME'
+		}
+		if rest.starts_with('/') {
+			segs, escaped_base := collapse_posix_segments(rest)
+			if escaped_base || segs.len == 0 {
+				return '\$HOME'
+			}
+			return '\$HOME/' + segs.join('/')
+		}
+		return t
+	}
+	if !t.starts_with('/') {
+		return t
+	}
+	segs, _ := collapse_posix_segments(t)
+	if segs.len == 0 {
+		return '/'
+	}
+	return '/' + segs.join('/')
+}
+
+fn is_dangerous_root_target(arg string) bool {
+	norm := normalize_posix_path_token(arg)
+	return norm == '/' || norm == '~' || norm == '\$HOME'
+}
+
+fn is_shell_interpreter(base string) bool {
+	return base == 'sh' || base == 'bash' || base == 'dash' || base == 'zsh' || base == 'ash'
+		|| base == 'ksh'
+}
+
+fn has_combined_short_flag(arg string, flag u8) bool {
+	if !arg.starts_with('-') || arg.starts_with('--') || arg.len < 2 {
+		return false
+	}
+	mut found := false
+	for b in arg[1..].bytes() {
+		if !((b >= `a` && b <= `z`) || (b >= `A` && b <= `Z`)) {
+			return false
+		}
+		if b == flag {
+			found = true
+		}
+	}
+	return found
+}
+
+fn extract_command_substitutions(cmd string) []string {
+	mut subs := []string{}
+	mut in_single := false
+	mut in_double := false
+	mut escaped := false
+	mut i := 0
+	for i < cmd.len {
+		ch := cmd[i]
+		if escaped {
+			escaped = false
+			i++
+			continue
+		}
+		if in_single {
+			if ch == `'` {
+				in_single = false
+			}
+			i++
+			continue
+		}
+		if ch == `\\` {
+			escaped = true
+			i++
+			continue
+		}
+		if ch == `'` && !in_double {
+			in_single = true
+			i++
+			continue
+		}
+		if ch == `"` {
+			in_double = !in_double
+			i++
+			continue
+		}
+		if ch == `$` && i + 1 < cmd.len && cmd[i + 1] == `(` {
+			start := i + 2
+			mut depth := 1
+			mut j := start
+			mut s_in_sq := false
+			mut s_in_dq := false
+			mut s_esc := false
+			for j < cmd.len && depth > 0 {
+				c := cmd[j]
+				if s_esc {
+					s_esc = false
+					j++
+					continue
+				}
+				if s_in_sq {
+					if c == `'` {
+						s_in_sq = false
+					}
+					j++
+					continue
+				}
+				if c == `\\` {
+					s_esc = true
+					j++
+					continue
+				}
+				if c == `'` && !s_in_dq {
+					s_in_sq = true
+					j++
+					continue
+				}
+				if c == `"` {
+					s_in_dq = !s_in_dq
+					j++
+					continue
+				}
+				if !s_in_dq {
+					if c == `(` {
+						depth++
+					} else if c == `)` {
+						depth--
+						if depth == 0 {
+							break
+						}
+					}
+				}
+				j++
+			}
+			if j > start {
+				subs << cmd[start..j]
+			}
+			i = if j < cmd.len { j + 1 } else { cmd.len }
+			continue
+		}
+		if ch == `\`` {
+			start := i + 1
+			mut j := start
+			mut b_esc := false
+			for j < cmd.len {
+				c := cmd[j]
+				if b_esc {
+					b_esc = false
+					j++
+					continue
+				}
+				if c == `\\` {
+					b_esc = true
+					j++
+					continue
+				}
+				if c == `\`` {
+					break
+				}
+				j++
+			}
+			if j > start {
+				subs << cmd[start..j]
+			}
+			i = if j < cmd.len { j + 1 } else { cmd.len }
+			continue
+		}
+		i++
+	}
+	return subs
+}
+
+fn is_world_writable_chmod_mode(arg string) bool {
+	return arg in ['777', '0777', '4777', '2777', '1777', 'ugo=rwx', 'a=rwx', 'a+rwx',
+		'u=rwx,g=rwx,o=rwx']
+}
+
+fn is_main_refspec(arg string) bool {
+	t := arg.trim_left('+')
+	return t == 'main' || t == 'master' || t == 'refs/heads/main' || t == 'refs/heads/master'
+		|| t.ends_with(':main') || t.ends_with(':master') || t.ends_with(':refs/heads/main')
+		|| t.ends_with(':refs/heads/master')
+}
+
+fn deny_if_enabled(enabled []string, rule_id string, reason string) ?CausalDecision {
+	if enabled.len == 0 || rule_id in enabled {
+		return CausalDecision{
+			kind:    .deny
+			rule_id: rule_id
+			reason:  reason
+		}
+	}
+	return none
+}
+
+fn extract_interpreter_heredoc_bodies(cmd string) []string {
+	lines := cmd.split('\n')
+	mut bodies := []string{}
+	mut pending := []HeredocMarker{}
+	mut capture_body := false
+	mut cur_body := []string{}
+	for ln in lines {
+		no_cr := ln.trim_right('\r')
+		if pending.len > 0 {
+			cur := pending[0]
+			cmp := if cur.strip_tabs { no_cr.trim_left('\t') } else { no_cr }
+			if cmp == cur.tag {
+				if capture_body && cur_body.len > 0 {
+					bodies << cur_body.join('\n')
+				}
+				cur_body.clear()
+				pending.delete(0)
+				if pending.len == 0 {
+					capture_body = false
+				}
+			} else if capture_body {
+				cur_body << no_cr
+			}
+			continue
+		}
+		markers := extract_heredoc_markers(no_cr)
+		if markers.len > 0 {
+			pending = markers.clone()
+			capture_body = line_targets_interpreter(no_cr)
+			cur_body.clear()
+		}
+	}
+	if capture_body && cur_body.len > 0 {
+		bodies << cur_body.join('\n')
+	}
+	return bodies
+}
+
+fn check_immutable_shell_deny(raw_cmd string, enabled_rules []string, depth int) ?CausalDecision {
+	if depth > causal_max_shell_depth {
+		return CausalDecision{
+			kind:    .deny
+			rule_id: 'deny_shell_nesting_limit'
+			reason:  'immutable_deny_nesting_depth_exceeded'
+		}
+	}
+	cleaned := strip_data_text(raw_cmd)
+	compact := cleaned.replace(' ', '').replace('\t', '').replace('\n', '').replace('\r', '')
+	if compact.contains(':(){:|:&};:') {
+		return deny_if_enabled(enabled_rules, 'deny_fork_bomb', 'immutable_deny_fork_bomb')
+	}
+	for hd_body in extract_interpreter_heredoc_bodies(cleaned) {
+		if denied := check_immutable_shell_deny(hd_body, enabled_rules, depth + 1) {
+			return denied
+		}
+	}
+	for sub in extract_command_substitutions(cleaned) {
+		if denied := check_immutable_shell_deny(sub, enabled_rules, depth + 1) {
+			return denied
+		}
+	}
+	segs := lex_shell_command(cleaned)
+	for si, seg in segs {
+		// Recursively inspect env -S/--split-string, su -c/--command, and shell -c/--command/<<< payloads.
+		for payload in extract_nested_wrapper_payloads(seg.argv) {
+			if denied := check_immutable_shell_deny(payload, enabled_rules, depth + 1) {
+				return denied
+			}
+		}
+		argv := strip_shell_wrappers(seg.argv)
+		if argv.len == 0 {
+			continue
+		}
+		base := cmd_basename(argv[0])
+		if base == 'eval' && argv.len > 1 {
+			if denied := check_immutable_shell_deny(argv[1..].join(' '), enabled_rules, depth + 1) {
+				return denied
+			}
+		}
+		if base == 'rm' {
+			mut recursive := false
+			mut root_target := false
+			mut past_opts := false
+			for arg in argv[1..] {
+				if !past_opts && arg == '--' {
+					past_opts = true
+					continue
+				}
+				if !past_opts && arg == '--recursive' {
+					recursive = true
+					continue
+				}
+				if !past_opts && (has_combined_short_flag(arg, `r`)
+					|| has_combined_short_flag(arg, `R`)) {
+					recursive = true
+					continue
+				}
+				if !past_opts && arg.starts_with('-') && arg != '-' {
+					continue
+				}
+				if is_dangerous_root_target(arg) {
+					root_target = true
+				}
+			}
+			if recursive && root_target {
+				return deny_if_enabled(enabled_rules, 'deny_rm_root', 'immutable_deny_rm_root')
+			}
+		}
+		if base == 'chmod' {
+			mut recursive := false
+			mut mode_world := false
+			mut root_target := false
+			mut past_opts := false
+			for arg in argv[1..] {
+				if !past_opts && arg == '--' {
+					past_opts = true
+					continue
+				}
+				if !past_opts && (arg == '--recursive' || has_combined_short_flag(arg, `R`)
+					|| has_combined_short_flag(arg, `r`)) {
+					recursive = true
+				} else if is_world_writable_chmod_mode(arg) {
+					mode_world = true
+				} else if is_dangerous_root_target(arg) {
+					root_target = true
+				}
+			}
+			if recursive && mode_world && root_target {
+				return deny_if_enabled(enabled_rules, 'deny_chmod_777_root', 'immutable_deny_chmod_777_root')
+			}
+		}
+		if base == 'mkfs' || base.starts_with('mkfs.') {
+			for arg in argv[1..] {
+				if arg.starts_with('/dev/') {
+					return deny_if_enabled(enabled_rules, 'deny_mkfs_or_dd_raw_disk', 'immutable_deny_raw_disk_write')
+				}
+			}
+		}
+		if base == 'dd' {
+			for arg in argv[1..] {
+				if arg.starts_with('of=/dev/') && arg != 'of=/dev/null' {
+					return deny_if_enabled(enabled_rules, 'deny_mkfs_or_dd_raw_disk', 'immutable_deny_raw_disk_write')
+				}
+			}
+		}
+		if base == 'git' {
+			gi := consume_wrapper_flags(argv, 1, ['-C', '-c', '--git-dir', '--work-tree', '--exec-path',
+				'--namespace'], false)
+			if gi < argv.len && argv[gi].to_lower() == 'push' {
+				mut force := false
+				mut main_ref := false
+				for arg in argv[gi + 1..] {
+					if arg == '--force' || arg == '--force-with-lease'
+						|| arg.starts_with('--force-with-lease=') || arg == '--force-if-includes'
+						|| has_combined_short_flag(arg, `f`) {
+						force = true
+					} else if arg.starts_with('+') && is_main_refspec(arg) {
+						force = true
+						main_ref = true
+					} else if is_main_refspec(arg) {
+						main_ref = true
+					}
+				}
+				if force && main_ref {
+					return deny_if_enabled(enabled_rules, 'deny_git_force_push_main', 'immutable_deny_git_force_push_main')
+				}
+			}
+		}
+		if (base == 'curl' || base == 'wget') && seg.op == '|' && si + 1 < segs.len {
+			next_argv := strip_shell_wrappers(segs[si + 1].argv)
+			if next_argv.len > 0 && is_shell_interpreter(cmd_basename(next_argv[0])) {
+				return deny_if_enabled(enabled_rules, 'deny_curl_pipe_shell', 'immutable_deny_remote_pipe_shell')
+			}
+		}
+	}
+	return none
+}

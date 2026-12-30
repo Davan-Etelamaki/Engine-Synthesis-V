@@ -405,3 +405,221 @@ fn test_stream_parser_dst_fuzz_chunk_boundaries() {
 	}
 	assert total_streams == 480
 }
+
+struct CollectedStream {
+	content    string
+	reasoning  string
+	error_code string
+	calls      []ParsedToolCall
+	starts     int
+	ends       int
+	markers    []string
+	arg_chunks map[string]string
+}
+
+fn collect_parsed_stream(chunks []string) CollectedStream {
+	mut p := new_streaming_tool_parser()
+	mut deltas := []StreamDelta{}
+	for ch in chunks {
+		deltas << p.feed(ch)
+	}
+	deltas << p.flush()
+	mut content_sb := strings.new_builder(64)
+	mut reason_sb := strings.new_builder(64)
+	mut err_code := ''
+	mut calls := []ParsedToolCall{}
+	mut starts := 0
+	mut ends := 0
+	mut markers := []string{}
+	mut arg_chunks := map[string]string{}
+	for d in deltas {
+		if d.content.len > 0 {
+			content_sb.write_string(d.content)
+		}
+		if d.reasoning.len > 0 {
+			reason_sb.write_string(d.reasoning)
+		}
+		if d.error_code.len > 0 {
+			err_code = d.error_code
+		}
+		if tcd := d.tool_call_delta {
+			if tcd.is_start {
+				starts++
+				markers << 'S:${tcd.index}:${tcd.id}:${tcd.name}'
+			}
+			if tcd.arg_key.len > 0 && tcd.arg_delta.len > 0 {
+				ak := '${tcd.index}:${tcd.arg_key}'
+				arg_chunks[ak] = (arg_chunks[ak] or { '' }) + tcd.arg_delta
+			}
+			if tcd.is_end {
+				ends++
+				markers << 'E:${tcd.index}:${tcd.id}:${tcd.name}'
+			}
+		}
+		if tc := d.tool_call {
+			calls << tc
+		}
+	}
+	return CollectedStream{
+		content:    content_sb.str()
+		reasoning:  reason_sb.str()
+		error_code: err_code
+		calls:      calls
+		starts:     starts
+		ends:       ends
+		markers:    markers
+		arg_chunks: arg_chunks
+	}
+}
+
+fn slice_fixed_bytes(s string, step int) []string {
+	mut out := []string{}
+	for i := 0; i < s.len; i += step {
+		end := if i + step < s.len { i + step } else { s.len }
+		out << s[i..end]
+	}
+	return out
+}
+
+fn slice_mid_utf8(s string, mut rng SplitMix64) []string {
+	mut out := []string{}
+	mut pos := 0
+	for pos < s.len {
+		mut step := 1 + rng.next_int(5)
+		if pos + 1 < s.len && (s[pos] & 0xC0) == 0xC0 {
+			step = 1 + rng.next_int(2)
+		}
+		end := if pos + step < s.len { pos + step } else { s.len }
+		out << s[pos..end]
+		pos = end
+	}
+	return out
+}
+
+fn assert_no_tool_leak(deltas []StreamDelta, want_err string) {
+	mut content := ''
+	mut starts := 0
+	mut ends := 0
+	mut got_err := ''
+	for d in deltas {
+		content += d.content
+		assert d.tool_call == none, 'overflow must not emit a fabricated tool_call'
+		if d.error_code.len > 0 {
+			got_err = d.error_code
+		}
+		if tcd := d.tool_call_delta {
+			if tcd.is_start {
+				starts++
+			}
+			if tcd.is_end {
+				ends++
+			}
+		}
+	}
+	assert starts == ends, 'unbalanced tool_call_delta ${starts}/${ends}'
+	assert got_err == want_err, 'expected error_code=${want_err}, got=${got_err}'
+	assert content == '', 'expected empty content on tool overflow, got len=${content.len}'
+	assert !content.contains('secret_tool')
+	assert !content.contains('<tool_call>')
+	assert !content.contains('<function=')
+	assert !content.contains('<parameter=')
+}
+
+fn test_stream_parser_unclosed_tool_call_16mib_overflow_no_leak() {
+	// 1. >16 MiB unclosed XML <tool_call> hits the exact tool overflow guard cleanly.
+	mut p_xml := new_streaming_tool_parser()
+	xml_payload := '<tool_call><function=secret_tool><parameter=code>' +
+		'X'.repeat(stream_parser_max_buf_bytes + 64)
+	xml_deltas := p_xml.feed(xml_payload)
+	assert !p_xml.in_tool && p_xml.tool_name == '' && p_xml.buf == ''
+	assert_no_tool_leak(xml_deltas, 'tool_call_truncated:${stream_parser_max_tool_buf_bytes}')
+
+	// 2. >16 MiB unclosed JSON <tool_call> fails closed BEFORE JSON decode/repair.
+	mut p_json := new_streaming_tool_parser()
+	json_payload := '<tool_call>{"name":"secret_tool","arguments":{"buf":"' +
+		'Y'.repeat(stream_parser_max_buf_bytes + 64)
+	json_deltas := p_json.feed(json_payload)
+	assert !p_json.in_tool && p_json.tool_name == '' && p_json.buf == ''
+	assert_no_tool_leak(json_deltas, 'tool_call_truncated:${stream_parser_max_tool_buf_bytes}')
+
+	// 3. Started JSON tool call interrupted mid-stream stays delta-balanced with zero content leak.
+	mut p_mid := new_streaming_tool_parser()
+	mut mid_deltas := p_mid.feed('<tool_call>{"name":"secret_tool","arguments":{"buf":"abc')
+	mid_deltas << p_mid.feed('Z'.repeat(stream_parser_max_buf_bytes + 32))
+	assert !p_mid.in_tool && p_mid.tool_name == '' && p_mid.buf == ''
+	assert_no_tool_leak(mid_deltas, 'tool_call_truncated:${stream_parser_max_tool_buf_bytes}')
+
+	// 4. Direct >16 MiB repetition-loop case emits tool_call_repetition_loop with no max_bytes suffix.
+	mut p_rep := new_streaming_tool_parser()
+	rep_deltas := p_rep.feed('<tool_call><function=secret_tool><parameter=p>' +
+		'repeat_pattern_0123456789ABCDEF!'.repeat(4))
+	assert !p_rep.in_tool && p_rep.tool_name == '' && p_rep.buf == ''
+	assert_no_tool_leak(rep_deltas, 'tool_call_repetition_loop')
+
+	// 5. Post-drain >16 MiB guard inside feed() (un-newlined ``` inside <tool_call> breaks out of drain).
+	mut p_post := new_streaming_tool_parser()
+	post_deltas := p_post.feed('<tool_call>```' + 'W'.repeat(stream_parser_max_buf_bytes + 32))
+	assert !p_post.in_tool && p_post.tool_name == '' && p_post.buf == ''
+	assert_no_tool_leak(post_deltas, 'tool_call_truncated:${stream_parser_max_buf_bytes}')
+}
+
+fn test_stream_parser_utf8_chunk_splice_invariance_2000_vectors() {
+	utf8_samples := ['café', '日本語', '😀🚀', 'naïve—中', 'Ω≈ç√', 'αβγ🎉']
+	mut rng := new_splitmix64(u64(0x202612302b00feed))
+	for i in 0 .. 2000 {
+		u1 := utf8_samples[rng.next_int(utf8_samples.len)]
+		u2 := utf8_samples[rng.next_int(utf8_samples.len)]
+		name := fuzz_tool_names[rng.next_int(fuzz_tool_names.len)]
+		mode_id := i % 4
+		mut want_calls := 1
+		mut want_r := ''
+		mut want_c := ''
+		stream := match mode_id {
+			0 {
+				want_r = 'plan ${u1}'
+				want_c = 'Reply ${u2}  end ${u1}'
+				'<think>plan ${u1}</think>\nReply ${u2} <tool_call>{"name":"${name}","arguments":{"note":"${u1}-${u2}","id":${i}}}</tool_call> end ${u1}'
+			}
+			1 {
+				want_r = 'check ${u1}'
+				want_c = 'Hello ${u2} '
+				'[THINK]check ${u1}[/THINK]\nHello ${u2} [TOOL_CALLS]${name}[CALL_ID]abc123456[ARGS]{"note":"${u2}","path":"/${u1}/${i}"}'
+			}
+			2 {
+				want_c = '\nDone ${u2}'
+				'<tool_call><function=${name}><parameter=note>${u1} ${u2}</parameter></function></tool_call>\nDone ${u2}'
+			}
+			else {
+				want_calls = 0
+				want_c = 'Prose ${u1} with `</think>` and\n```xml\n<think>${u2}</think>\n``` tail ${u1}-${i}'
+				want_c
+			}
+		}
+		ref := collect_parsed_stream([stream])
+		assert ref.starts == ref.ends, 'vec=${i} ref unbalanced deltas ${ref.starts}/${ref.ends}'
+		assert ref.calls.len == want_calls, 'vec=${i} ref calls=${ref.calls.len} want=${want_calls}'
+		assert ref.reasoning == want_r, 'vec=${i} ref reasoning mismatch'
+		assert ref.content == want_c, 'vec=${i} ref content mismatch'
+		assert ref.error_code == '', 'vec=${i} unexpected error_code=${ref.error_code}'
+		for mode in 0 .. 3 {
+			chunks := match mode {
+				0 { slice_fixed_bytes(stream, 1) }
+				1 { slice_fixed_bytes(stream, 2) }
+				else { slice_mid_utf8(stream, mut rng) }
+			}
+			got := collect_parsed_stream(chunks)
+			assert got.starts == got.ends, 'vec=${i} mode=${mode} unbalanced deltas ${got.starts}/${got.ends}'
+			assert got.content == ref.content, 'vec=${i} mode=${mode} content mismatch'
+			assert got.reasoning == ref.reasoning, 'vec=${i} mode=${mode} reasoning mismatch'
+			assert got.error_code == ref.error_code, 'vec=${i} mode=${mode} error_code mismatch'
+			assert got.markers == ref.markers, 'vec=${i} mode=${mode} delta markers mismatch'
+			assert got.arg_chunks == ref.arg_chunks, 'vec=${i} mode=${mode} arg_delta mismatch'
+			assert got.calls.len == ref.calls.len, 'vec=${i} mode=${mode} tool call count mismatch'
+			for j, rtc in ref.calls {
+				assert got.calls[j].id == rtc.id, 'vec=${i} mode=${mode} call ${j} id mismatch'
+				assert got.calls[j].name == rtc.name, 'vec=${i} mode=${mode} call ${j} name mismatch'
+				assert got.calls[j].args == rtc.args, 'vec=${i} mode=${mode} call ${j} args mismatch'
+			}
+		}
+	}
+}

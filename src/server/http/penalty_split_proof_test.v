@@ -14,6 +14,7 @@ import scheduler
 import scheduler.core as sched_core
 import server.admin
 import server.infra
+import server.security
 import server.web_tools
 import sys
 
@@ -126,8 +127,10 @@ fn test_http_misc_helpers_and_delegators() {
 	h.bind_handler_callbacks()
 	assert h.callbacks_bound_ptr == voidptr(&h)
 	mut nr := HttpNonceReplayState{}
-	assert check_http_nonce_replay_with_state(mut nr, 'http-r1')
-	assert !check_http_nonce_replay_with_state(mut nr, 'http-r1')
+	now_s := i64(1_700_000_000)
+	assert security.check_http_nonce_replay_with_ts(mut nr, 'http-r1', '${now_s}', now_s, security.default_anti_replay_ttl_s)
+	assert !security.check_http_nonce_replay_with_ts(mut nr, 'http-r1', '${now_s}', now_s, security.default_anti_replay_ttl_s)
+	assert !security.check_http_nonce_replay_with_ts(mut nr, 'http-r2', '${now_s - security.default_anti_replay_ttl_s - 1}', now_s, security.default_anti_replay_ttl_s)
 	assert h.get_thread_conn_fd() == -1
 	mut ran := [false]
 	h.run_serialized(fn [mut ran] () { ran[0] = true })

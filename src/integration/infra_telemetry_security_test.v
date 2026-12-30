@@ -6,9 +6,12 @@ import cognition.parser
 import config
 import crypto.hmac
 import crypto.sha256
+import kv.core as kv_core
 import math
+import net.http as nhttp
 import os
 import es_cli
+import server.http as srv_http
 import server.security
 import sys.telemetry
 
@@ -633,7 +636,7 @@ fn test_d11_06_enterprise_auth_cidr_hmac_ratelimit_tls_spake2_ssh() {
 		assert rl.allow_attempt('203.0.113.9', 1000 + i)
 	}
 	assert !rl.allow_attempt('203.0.113.9', 1010) // 6th attempt within 60s blocked
-	assert rl.allow_attempt('203.0.113.9', 1061)  // after window slides, allowed
+	assert rl.allow_attempt('203.0.113.9', 1061) // after window slides, allowed
 
 	// 5. TLS validator: half-configured cert/key rejected
 	security.validate_tls_config(security.TlsConfig{ cert_path: '/etc/esv/cert.pem', key_path: '/etc/esv/key.pem', min_version: '1.3' }) or { panic(err) }
@@ -642,17 +645,30 @@ fn test_d11_06_enterprise_auth_cidr_hmac_ratelimit_tls_spake2_ssh() {
 	assert bad_tls
 
 	// 6. SPAKE2 LAN pairing + mDNS + SSH remote control plane injection guard
-	pair := security.Spake2PairingSession{
+	srv_pair := security.Spake2PairingSession{
 		pin_code:     '482913'
 		client_nonce: 'client-nonce-001'
 		server_nonce: 'server-nonce-002'
 		service_name: 'esv-node-a'
 		port:         8888
+		role:         .server
 	}
-	commit := pair.transcript_commitment() or { panic(err) }
-	assert pair.verify_peer_commitment(commit)
-	assert !pair.verify_peer_commitment('0'.repeat(64))
-	assert pair.mdns_service_record().contains('._esv._tcp.local.')
+	cli_pair := security.Spake2PairingSession{
+		pin_code:     '482913'
+		client_nonce: 'client-nonce-001'
+		server_nonce: 'server-nonce-002'
+		service_name: 'esv-node-a'
+		port:         8888
+		role:         .client
+	}
+	srv_commit := srv_pair.transcript_commitment() or { panic(err) }
+	cli_commit := cli_pair.transcript_commitment() or { panic(err) }
+	assert !srv_pair.verify_peer_commitment(srv_commit)
+	assert !cli_pair.verify_peer_commitment(cli_commit)
+	assert srv_pair.verify_peer_commitment(cli_commit)
+	assert cli_pair.verify_peer_commitment(srv_commit)
+	assert !srv_pair.verify_peer_commitment('0'.repeat(64))
+	assert srv_pair.mdns_service_record().contains('._esv._tcp.local.')
 
 	ssh_args := security.build_engine_ctl_ssh_args('node-a.example.org', 'esvops', 2222, .drain) or { panic(err) }
 	assert ssh_args.contains('BatchMode=yes') && ssh_args.last() == 'drain'
@@ -729,4 +745,70 @@ fn test_d11_07_packaging_lifeline_signed_update_and_build_gates() {
 	assert g_ok.passed && g_ok.violations.len == 0
 	g_bad := es_cli.evaluate_build_gates(2, 5, 38, 131072)
 	assert !g_bad.passed && g_bad.violations.len == 4
+}
+
+fn test_lane_2a_http_handler_security_headers_and_nonce_routes() {
+	mut cs := config.new_config_store(config.RuntimeConfig{})
+	mut pt := kv_core.new_page_table(16, 256, true, true)
+	mut h := srv_http.new_handler(mut cs, mut pt, srv_http.ServerOptions{})
+	defer {
+		h.close_resources()
+	}
+
+	// 1. Mutating request with X-ESV-Nonce and missing/whitespace X-ESV-Timestamp -> 400.
+	mut hdr_missing := nhttp.new_header()
+	hdr_missing.add_custom('X-ESV-Nonce', 'nonce-missing-ts-001') or { panic(err) }
+	resp_missing := h.handle(nhttp.Request{
+		method: .post
+		url:    '/v1/chat/completions'
+		header: hdr_missing
+		data:   '{}'
+	})
+	assert resp_missing.status_code == 400
+	assert resp_missing.body.contains('missing_nonce_timestamp')
+
+	mut hdr_ws := nhttp.new_header()
+	hdr_ws.add_custom('X-ESV-Nonce', 'nonce-ws-ts-002') or { panic(err) }
+	hdr_ws.add_custom('X-ESV-Timestamp', '   ') or { panic(err) }
+	resp_ws := h.handle(nhttp.Request{
+		method: .post
+		url:    '/v1/chat/completions'
+		header: hdr_ws
+		data:   '{}'
+	})
+	assert resp_ws.status_code == 400
+	assert resp_ws.body.contains('missing_nonce_timestamp')
+
+	// 2. OPTIONS preflight returns mandatory security headers.
+	resp_opt := h.handle(nhttp.Request{
+		method: .options
+		url:    '/v1/chat/completions'
+	})
+	assert (resp_opt.header.get(.x_content_type_options) or { '' }) == 'nosniff'
+	assert (resp_opt.header.get(.x_frame_options) or { '' }) == 'DENY'
+	assert (resp_opt.header.get(.content_security_policy) or { '' }).len > 0
+
+	// 3. GET /admin returns no-cache directive and deterministic non-empty CSP header.
+	resp_adm1 := h.handle(nhttp.Request{
+		method: .get
+		url:    '/admin'
+	})
+	assert resp_adm1.status_code == 200
+	assert (resp_adm1.header.get(.cache_control) or { '' }) == 'no-cache, no-store, must-revalidate'
+	csp1 := resp_adm1.header.get(.content_security_policy) or { '' }
+	assert csp1.contains("default-src 'self'")
+	resp_adm2 := h.handle(nhttp.Request{
+		method: .get
+		url:    '/admin'
+	})
+	assert resp_adm2.status_code == 200
+	assert (resp_adm2.header.get(.content_security_policy) or { '' }) == csp1
+
+	// 4. Non-GET on /v1/telemetry returns 405 with Allow: GET.
+	resp_tel_405 := h.handle(nhttp.Request{
+		method: .post
+		url:    '/v1/telemetry'
+	})
+	assert resp_tel_405.status_code == 405
+	assert (resp_tel_405.header.get(.allow) or { '' }) == 'GET'
 }

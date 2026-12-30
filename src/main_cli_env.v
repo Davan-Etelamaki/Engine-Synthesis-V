@@ -1,6 +1,7 @@
 module main
 
 import config
+import crypto.rand as crand
 import cuda
 import draft.store as draft_store
 import es_cli
@@ -21,6 +22,7 @@ import sys
 import sys.telemetry
 import time
 import tokenizer
+
 fn sync_cache_mode_checked(mut cfg config.RuntimeConfig, mut opts srv_http.ServerOptions, raw_mode string) ! {
 	config.validate_startup_kv_codec(raw_mode)!
 	low := raw_mode.trim_space().to_lower()
@@ -196,6 +198,7 @@ fn apply_security_env_overrides(mut store security.HotTokenStore, api_rot_csv st
 		security.validate_socket_family_allowed(fam)!
 	}
 }
+
 fn validate_and_build_security_opts(snap &config.RuntimeConfig) (security.HotTokenStore, []security.CidrRule, []security.CidrRule) {
 	if snap.tls_cert_path.len > 0 || snap.tls_key_path.len > 0 {
 		eprintln('[engine-synthesis] TLS config error: --tls-cert/--tls-key are not supported on the plain TCP HTTP listener (terminate TLS at a reverse proxy)')
@@ -1306,8 +1309,16 @@ fn run_inspect_mode(cfg &config.RuntimeConfig) ! {
 		row := ple.read_row_bytes(0, 64)!
 		ple_sz := os.file_size(m.ple_path)
 		ple_cfg := loader_ple.PlePlannerConfig{
-			total_host_ram_bytes: if ple_sz > 0 { ple_sz * 2 } else { loader_ple.ple_min_headroom_bytes * 2 }
-			avail_host_ram_bytes: if ple_sz > 0 { ple_sz * 2 } else { loader_ple.ple_min_headroom_bytes * 2 }
+			total_host_ram_bytes: if ple_sz > 0 {
+				ple_sz * 2
+			} else {
+				loader_ple.ple_min_headroom_bytes * 2
+			}
+			avail_host_ram_bytes: if ple_sz > 0 {
+				ple_sz * 2
+			} else {
+				loader_ple.ple_min_headroom_bytes * 2
+			}
 			ple_shard_bytes:      if ple_sz > 0 { ple_sz } else { u64(row.len) }
 			row_bytes:            u32(row.len)
 			num_threads:          1
@@ -1396,4 +1407,62 @@ fn capture_activation_class(mut qm &qwen4.Qwen4ExpModel, mut tok tokenizer.BpeTo
 	}
 	qm.steering.end_activation_capture()
 	return captured
+}
+
+// init_lan_pairing_from_env runs SPAKE2 LAN pairing bootstrap with a CSPRNG server nonce.
+// Active MITM resistance requires running pairing over TLS and setting
+// ESV_LAN_PAIRING_TLS_EXPORTER to the TLS exporter value (leaving it unset uses
+// tls_bind='none' and does NOT bind a TLS exporter). Never log raw PINs, secrets, or exporters.
+fn init_lan_pairing_from_env(pair_pin string, served_name string, port int) {
+	pair_client_nonce := os.getenv('ESV_LAN_PAIRING_CLIENT_NONCE').trim_space()
+	if pair_client_nonce.len < 8 {
+		eprintln('[engine-synthesis] LAN pairing requires ESV_LAN_PAIRING_CLIENT_NONCE with at least 8 characters')
+		exit(2)
+	}
+	pair_service := if served_name.len > 0 { served_name } else { 'engine-synthesis' }
+	pair_port := if port > 0 { port } else { 8888 }
+	nonce_bytes := crand.bytes(32) or {
+		mut rf := os.open('/dev/urandom') or {
+			eprintln('[engine-synthesis] LAN pairing CSPRNG unavailable')
+			exit(2)
+		}
+		mut b := []u8{len: 32}
+		for off := 0; off < 32; {
+			n := rf.read(mut b[off..]) or {
+				eprintln('[engine-synthesis] LAN pairing CSPRNG read failed')
+				exit(2)
+			}
+			if n <= 0 {
+				eprintln('[engine-synthesis] LAN pairing CSPRNG unexpected EOF')
+				exit(2)
+			}
+			off += n
+		}
+		rf.close()
+		b
+	}
+	pair_server_nonce := nonce_bytes.hex()
+	pair_tls_exporter := os.getenv('ESV_LAN_PAIRING_TLS_EXPORTER').trim_space()
+	pair_session := security.Spake2PairingSession{
+		pin_code:         pair_pin
+		client_nonce:     pair_client_nonce
+		server_nonce:     pair_server_nonce
+		service_name:     pair_service
+		port:             pair_port
+		role:             .server
+		tls_exporter_hex: pair_tls_exporter
+	}
+	pair_commit := pair_session.transcript_commitment() or {
+		eprintln('[engine-synthesis] LAN pairing error: ${err}')
+		exit(2)
+	}
+	println('[engine-synthesis] LAN pairing service="${pair_session.mdns_service_record()}" commitment=${pair_commit}')
+	pair_peer := os.getenv('ESV_LAN_PAIRING_PEER').trim_space()
+	if pair_peer.len > 0 {
+		if !pair_session.verify_peer_commitment(pair_peer) {
+			eprintln('[engine-synthesis] LAN pairing rejected peer commitment')
+			exit(2)
+		}
+		println('[engine-synthesis] LAN pairing verified peer commitment')
+	}
 }

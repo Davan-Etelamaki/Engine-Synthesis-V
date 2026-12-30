@@ -2,6 +2,7 @@ module sys
 
 import math
 import os
+import strconv
 import strings
 import sync
 import sync.stdatomic
@@ -14,10 +15,13 @@ import time
 @[nonnull: 'filename']
 @[noescape: 'filename']
 fn C.dlopen(filename &char, flags int) voidptr
+
 @[nonnull: 'symbol']
 @[noescape: 'handle, symbol']
 fn C.dlsym(handle voidptr, symbol &char) voidptr
+
 fn C.dlclose(handle voidptr) int
+
 @[nonnull: 'path']
 @[noescape: 'path']
 fn C.chmod(path &char, mode u32) int
@@ -53,17 +57,20 @@ type FnNvmlDeviceGetThrottleReasons = fn (voidptr, &u64) int
 
 pub struct NvmlSample {
 pub:
-	available      bool
-	gated_reason   string
-	gpu_util_pct   int
-	mem_util_pct   int
-	temp_c         int
-	power_w        f64
-	power_limit_w  f64
-	sm_clock_mhz   int
-	vram_used_mib  u64
-	vram_total_mib u64
-	throttle_mask  u64
+	available       bool
+	gated_reason    string
+	source          string
+	gpu_util_pct    int
+	mem_util_pct    int
+	temp_c          int
+	power_w         f64
+	power_limit_w   f64
+	sm_clock_mhz    int
+	emc_clock_mhz   int
+	vram_used_mib   u64
+	vram_total_mib  u64
+	power_mode_name string
+	throttle_mask   u64
 }
 
 pub struct NvmlProbeConfig {
@@ -72,7 +79,12 @@ pub:
 	wayland_display_env string
 	disable_nvml        bool
 	enable_nvml         bool
+	tegra_sysfs_root    string
 }
+
+const tegra_throttle_sw_power_cap = u64(0x04)
+const tegra_throttle_sw_thermal = u64(0x20)
+const tegra_throttle_hw_thermal = u64(0x40)
 
 pub struct RuntimeDirConfig {
 pub:
@@ -264,6 +276,424 @@ fn (mut p NvmlProbe) init_locked(device_index u32) bool {
 	return true
 }
 
+const tegra_max_leaf_bytes = 4096
+const tegra_max_meminfo_bytes = 65536
+
+fn tegra_path_within_root(root_real string, target_real string) bool {
+	if root_real == '/' {
+		return target_real.starts_with('/')
+	}
+	return target_real == root_real || target_real.starts_with(root_real + '/')
+}
+
+fn tegra_read_confined(root_real string, rel_path string, max_bytes int) (string, bool) {
+	full := os.join_path(root_real, rel_path)
+	if !os.exists(full) {
+		return '', false
+	}
+	target := os.real_path(full)
+	if !tegra_path_within_root(root_real, target) {
+		eprintln('[telemetry_ecu] WARN: tegra_sysfs_escape_blocked')
+		return '', false
+	}
+	if !os.is_file(target) {
+		return '', false
+	}
+	mut f := os.open(target) or {
+		if err.code() != C.ENOENT {
+			eprintln('[telemetry_ecu] WARN: tegra_sysfs_open_failed code=${err.code()}')
+		}
+		return '', false
+	}
+	defer {
+		f.close()
+	}
+	lim := if max_bytes > 0 { max_bytes } else { tegra_max_leaf_bytes }
+	mut buf := []u8{len: lim}
+	n := f.read(mut buf) or {
+		if err !is os.Eof && err.code() != C.ENOENT {
+			eprintln('[telemetry_ecu] WARN: tegra_sysfs_read_failed code=${err.code()}')
+		}
+		return '', false
+	}
+	if n <= 0 {
+		return '', false
+	}
+	return buf[..n].bytestr().trim_space(), true
+}
+
+fn tegra_ls_confined(root_real string, rel_dir string) []string {
+	full := os.join_path(root_real, rel_dir)
+	if !os.exists(full) {
+		return []string{}
+	}
+	target := os.real_path(full)
+	if !tegra_path_within_root(root_real, target) {
+		eprintln('[telemetry_ecu] WARN: tegra_sysfs_dir_escape_blocked')
+		return []string{}
+	}
+	if !os.is_dir(target) {
+		return []string{}
+	}
+	entries := os.ls(target) or {
+		if err.code() != C.ENOENT {
+			eprintln('[telemetry_ecu] WARN: tegra_sysfs_ls_failed code=${err.code()}')
+		}
+		return []string{}
+	}
+	return entries
+}
+
+fn tegra_read_trimmed(root_real string, rel_path string) string {
+	txt, ok := tegra_read_confined(root_real, rel_path, tegra_max_leaf_bytes)
+	return if ok { txt } else { '' }
+}
+
+fn tegra_parse_i64(root_real string, rel_path string) ?i64 {
+	txt, ok := tegra_read_confined(root_real, rel_path, tegra_max_leaf_bytes)
+	if !ok || txt.len == 0 {
+		return none
+	}
+	if val := strconv.parse_int(txt, 10, 64) {
+		return val
+	} else {
+		eprintln('[telemetry_ecu] WARN: tegra_parse_int_failed')
+		return none
+	}
+}
+
+fn tegra_parse_u64_str(raw string) ?u64 {
+	if raw.len == 0 {
+		return none
+	}
+	if val := strconv.parse_uint(raw, 10, 64) {
+		return val
+	} else {
+		eprintln('[telemetry_ecu] WARN: tegra_parse_uint_failed')
+		return none
+	}
+}
+
+fn tegra_permille_to_pct(ld i64) ?int {
+	if ld < 0 || ld > 1000 {
+		return none
+	}
+	return int((ld + 5) / 10)
+}
+
+fn tegra_sanitize_mode_name(raw string) string {
+	mut sb := strings.new_builder(raw.len)
+	for i := 0; i < raw.len; i++ {
+		c := raw[i]
+		is_ok := (c >= `a` && c <= `z`) || (c >= `A` && c <= `Z`) || (c >= `0` && c <= `9`)
+			|| c == `_` || c == `-` || c == `.` || c == `:`
+		if is_ok {
+			sb.write_u8(c)
+		} else if c == ` ` || c == `\t` {
+			if sb.len > 0 {
+				sb.write_u8(`_`)
+			}
+		}
+	}
+	res := sb.str()
+	return if res.len > 48 { res[..48] } else { res }
+}
+
+fn tegra_parse_watts_from_mode(mode_name string) f64 {
+	upper := mode_name.to_upper()
+	mut last_w := 0.0
+	mut i := 0
+	for i < upper.len {
+		if upper[i] >= `0` && upper[i] <= `9` {
+			start := i
+			for i < upper.len && upper[i] >= `0` && upper[i] <= `9` {
+				i++
+			}
+			if i < upper.len && upper[i] == `W` {
+				val := strconv.parse_int(upper[start..i], 10, 64) or { i64(0) }
+				if val >= 1 && val <= 200 {
+					last_w = f64(val)
+				}
+			}
+		} else {
+			i++
+		}
+	}
+	return last_w
+}
+
+fn tegra_read_thermal_c(root_real string) (int, bool, bool) {
+	entries := tegra_ls_confined(root_real, 'sys/class/thermal')
+	if entries.len == 0 {
+		return 0, false, false
+	}
+	mut best_temp := -1000
+	mut found_any := false
+	mut found_gpu := false
+	mut best_gpu_temp := -1000
+	for e in entries {
+		if !e.starts_with('thermal_zone') {
+			continue
+		}
+		zrel := os.join_path('sys/class/thermal', e)
+		raw := tegra_parse_i64(root_real, os.join_path(zrel, 'temp')) or { continue }
+		// Linux kernel thermal_zone*/temp contract is strictly millidegrees Celsius.
+		temp_c := int(raw / 1000)
+		if temp_c < -40 || temp_c > 150 {
+			continue
+		}
+		if !found_any || temp_c > best_temp {
+			best_temp = temp_c
+			found_any = true
+		}
+		ztype := tegra_read_trimmed(root_real, os.join_path(zrel, 'type')).to_lower()
+		if ztype.contains('gpu') || ztype.contains('soc') || ztype.contains('tj')
+			|| ztype.contains('tegra') || ztype.contains('tboard') {
+			if !found_gpu || temp_c > best_gpu_temp {
+				best_gpu_temp = temp_c
+				found_gpu = true
+			}
+		}
+	}
+	if found_gpu {
+		return best_gpu_temp, true, true
+	}
+	if found_any {
+		return best_temp, true, false
+	}
+	return 0, false, false
+}
+
+fn tegra_read_ina3221_power(root_real string) (f64, f64, bool) {
+	entries := tegra_ls_confined(root_real, 'sys/class/hwmon')
+	if entries.len == 0 {
+		return 0.0, 0.0, false
+	}
+	mut best_w := 0.0
+	mut total_rail_w := 0.0
+	mut has_total_rail := false
+	mut power_lim_w := 0.0
+	mut found := false
+	for e in entries {
+		hrel := os.join_path('sys/class/hwmon', e)
+		name := tegra_read_trimmed(root_real, os.join_path(hrel, 'name')).to_lower()
+		if !name.contains('ina3221') {
+			continue
+		}
+		found = true
+		for ch := 1; ch <= 6; ch++ {
+			lbl := tegra_read_trimmed(root_real, os.join_path(hrel, 'in${ch}_label')).to_upper()
+			mut ch_w := 0.0
+			mut has_ch := false
+			if p_uw := tegra_parse_i64(root_real, os.join_path(hrel, 'power${ch}_input')) {
+				if p_uw >= 0 {
+					ch_w = f64(p_uw) / 1_000_000.0
+					has_ch = true
+				}
+			} else {
+				mv := tegra_parse_i64(root_real, os.join_path(hrel, 'in${ch}_input')) or { i64(-1) }
+				ma := tegra_parse_i64(root_real, os.join_path(hrel, 'curr${ch}_input')) or { i64(-1) }
+				if mv >= 0 && ma >= 0 {
+					ch_w = (f64(mv) * f64(ma)) / 1_000_000.0
+					has_ch = true
+				}
+			}
+			if lim_uw := tegra_parse_i64(root_real, os.join_path(hrel, 'power${ch}_crit')) {
+				lim_w := f64(lim_uw) / 1_000_000.0
+				if lim_w > power_lim_w {
+					power_lim_w = lim_w
+				}
+			} else if lim_uw := tegra_parse_i64(root_real, os.join_path(hrel, 'power${ch}_max')) {
+				lim_w := f64(lim_uw) / 1_000_000.0
+				if lim_w > power_lim_w {
+					power_lim_w = lim_w
+				}
+			}
+			if !has_ch {
+				continue
+			}
+			if lbl.contains('VDD_IN') || lbl.contains('VIN_SYS_5V0') || lbl == 'TOTAL'
+				|| lbl == 'POM_5V_IN' {
+				total_rail_w = ch_w
+				has_total_rail = true
+			} else if ch_w > best_w {
+				best_w = ch_w
+			}
+		}
+	}
+	if !found {
+		return 0.0, 0.0, false
+	}
+	eff_w := if has_total_rail { total_rail_w } else { best_w }
+	return eff_w, power_lim_w, true
+}
+
+fn tegra_read_devfreq_clocks(root_real string) (int, int, int, bool, bool) {
+	mut sm_mhz := 0
+	mut emc_mhz := 0
+	mut gpu_util := 0
+	mut found := false
+	mut found_tegra_gpu := false
+	entries := tegra_ls_confined(root_real, 'sys/class/devfreq')
+	for e in entries {
+		drel := os.join_path('sys/class/devfreq', e)
+		low := e.to_lower()
+		hz := tegra_parse_i64(root_real, os.join_path(drel, 'cur_freq')) or { continue }
+		if hz <= 0 {
+			continue
+		}
+		mhz := if hz >= 1_000_000 { int(hz / 1_000_000) } else { int(hz) }
+		is_tegra_gpu := low.contains('17000000.gpu') || low.contains('ga10b') || low.contains('gv11b')
+			|| low.contains('gp10b') || low.contains('tegra')
+		if is_tegra_gpu || low.contains('gpu') {
+			sm_mhz = mhz
+			found = true
+			if is_tegra_gpu {
+				found_tegra_gpu = true
+			}
+			if ld := tegra_parse_i64(root_real, os.join_path(drel, 'load')) {
+				if pct := tegra_permille_to_pct(ld) {
+					gpu_util = pct
+				}
+			}
+		} else if low.contains('emc') {
+			emc_mhz = mhz
+			found = true
+		}
+	}
+	if emc_mhz == 0 {
+		for rel in ['sys/kernel/debug/bpmp/debug/clk/emc/rate', 'sys/kernel/debug/clk/emc/clk_rate'] {
+			if hz := tegra_parse_i64(root_real, rel) {
+				if hz > 0 {
+					emc_mhz = if hz >= 1_000_000 { int(hz / 1_000_000) } else { int(hz) }
+					found = true
+					break
+				}
+			}
+		}
+	}
+	if gpu_util == 0 {
+		if ld := tegra_parse_i64(root_real, 'sys/devices/gpu.0/load') {
+			if pct := tegra_permille_to_pct(ld) {
+				gpu_util = pct
+				found = true
+				found_tegra_gpu = true
+			}
+		}
+	}
+	return sm_mhz, emc_mhz, gpu_util, found, found_tegra_gpu
+}
+
+fn tegra_read_meminfo_mib(root_real string) (u64, u64, int, bool) {
+	content, ok := tegra_read_confined(root_real, 'proc/meminfo', tegra_max_meminfo_bytes)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	mut total_kib := u64(0)
+	mut avail_kib := u64(0)
+	mut has_total := false
+	mut has_avail := false
+	for line in content.split_into_lines() {
+		trimmed := line.trim_space()
+		if trimmed.starts_with('MemTotal:') {
+			fields := trimmed.all_after(':').trim_space().fields()
+			if fields.len > 0 {
+				if parsed := tegra_parse_u64_str(fields[0]) {
+					total_kib = parsed
+					has_total = total_kib > 0
+				}
+			}
+		} else if trimmed.starts_with('MemAvailable:') {
+			fields := trimmed.all_after(':').trim_space().fields()
+			if fields.len > 0 {
+				if parsed := tegra_parse_u64_str(fields[0]) {
+					avail_kib = parsed
+					has_avail = true
+				}
+			}
+		}
+	}
+	if !has_total || !has_avail {
+		return 0, 0, 0, false
+	}
+	used_kib := if total_kib > avail_kib { total_kib - avail_kib } else { u64(0) }
+	mem_util := int((used_kib * u64(100)) / total_kib)
+	return used_kib / u64(1024), total_kib / u64(1024), mem_util, true
+}
+
+fn tegra_read_nvpmodel(root_real string) (string, f64, bool) {
+	for rel in ['var/lib/nvpmodel/status', 'sys/kernel/nvpmodel/status', 'etc/nvpmodel/mode'] {
+		txt := tegra_read_trimmed(root_real, rel)
+		if txt.len == 0 {
+			continue
+		}
+		first_line := txt.split_into_lines()[0].trim_space()
+		if first_line.len == 0 {
+			continue
+		}
+		clean := tegra_sanitize_mode_name(first_line)
+		// JetPack 5/6 numeric IDs (e.g. pmode:0002) keep the ID with 0.0W (never fabricate wattage).
+		watts := if clean.to_lower().starts_with('pmode:') {
+			0.0
+		} else {
+			tegra_parse_watts_from_mode(clean)
+		}
+		return clean, watts, true
+	}
+	return '', 0.0, false
+}
+
+// sample_tegra_sysfs reads Tegra sm_87 telemetry from sysfs/procfs under root
+// (defaulting to '/' when empty) so thermal/power control works without NVML.
+pub fn sample_tegra_sysfs(root string) NvmlSample {
+	eff_root := if root.trim_space().len > 0 { root.trim_space() } else { '/' }
+	root_real := os.real_path(eff_root)
+	if !os.is_dir(root_real) {
+		return NvmlSample{
+			available:    false
+			gated_reason: 'tegra_sysfs_missing'
+		}
+	}
+	has_release := tegra_read_trimmed(root_real, 'etc/nv_tegra_release').len > 0
+	temp_c, _, _ := tegra_read_thermal_c(root_real)
+	power_w, ina_lim_w, has_ina := tegra_read_ina3221_power(root_real)
+	sm_mhz, emc_mhz, gpu_util, _, has_tegra_gpu := tegra_read_devfreq_clocks(root_real)
+	used_mib, total_mib, mem_util, _ := tegra_read_meminfo_mib(root_real)
+	mode_name, mode_lim_w, has_nvp := tegra_read_nvpmodel(root_real)
+	is_tegra := has_release || has_nvp || has_ina || has_tegra_gpu
+	if !is_tegra {
+		return NvmlSample{
+			available:    false
+			gated_reason: 'tegra_sysfs_missing'
+		}
+	}
+	power_lim_w := if ina_lim_w > 0.0 { ina_lim_w } else { mode_lim_w }
+	mut throttle_mask := u64(0)
+	if temp_c > 82 {
+		throttle_mask |= tegra_throttle_hw_thermal | tegra_throttle_sw_thermal
+	} else if temp_c > 75 {
+		throttle_mask |= tegra_throttle_sw_thermal
+	}
+	if power_lim_w > 0.0 && power_w >= 0.95 * power_lim_w {
+		throttle_mask |= tegra_throttle_sw_power_cap
+	}
+	return NvmlSample{
+		available:       true
+		source:          'tegra_sysfs'
+		gpu_util_pct:    gpu_util
+		mem_util_pct:    mem_util
+		temp_c:          temp_c
+		power_w:         power_w
+		power_limit_w:   power_lim_w
+		sm_clock_mhz:    sm_mhz
+		emc_clock_mhz:   emc_mhz
+		vram_used_mib:   used_mib
+		vram_total_mib:  total_mib
+		power_mode_name: mode_name
+		throttle_mask:   throttle_mask
+	}
+}
+
 pub fn (mut p NvmlProbe) sample() NvmlSample {
 	p.mu.@lock()
 	defer {
@@ -272,13 +702,30 @@ pub fn (mut p NvmlProbe) sample() NvmlSample {
 	if !p.initialized {
 		p.init_locked(0)
 	}
+	now_ns := time.sys_mono_now()
 	if !p.available || p.dev_handle == unsafe { nil } {
+		reason := if p.gated_reason.len > 0 { p.gated_reason } else { 'desktop_safe' }
+		can_fallback := reason == 'libnvidia_ml_missing' || reason == 'nvml_symbols_missing'
+			|| reason == 'nvml_init_failed' || reason == 'nvml_device_missing'
+		if can_fallback {
+			if p.has_cached && now_ns >= p.cached_mono_ns
+				&& (now_ns - p.cached_mono_ns) < nvml_sample_cache_ttl_ns {
+				return p.cached_sample
+			}
+			eff_cfg := p.cfg or { current_nvml_probe_config() }
+			tegra := sample_tegra_sysfs(eff_cfg.tegra_sysfs_root)
+			if tegra.available {
+				p.cached_sample = tegra
+				p.cached_mono_ns = now_ns
+				p.has_cached = true
+				return tegra
+			}
+		}
 		return NvmlSample{
 			available:    false
-			gated_reason: if p.gated_reason.len > 0 { p.gated_reason } else { 'desktop_safe' }
+			gated_reason: reason
 		}
 	}
-	now_ns := time.sys_mono_now()
 	if p.has_cached && now_ns >= p.cached_mono_ns
 		&& (now_ns - p.cached_mono_ns) < nvml_sample_cache_ttl_ns {
 		return p.cached_sample
@@ -345,6 +792,7 @@ pub fn (mut p NvmlProbe) sample() NvmlSample {
 	}
 	sample := NvmlSample{
 		available:      true
+		source:         'nvml'
 		gpu_util_pct:   gpu_util
 		mem_util_pct:   mem_util
 		temp_c:         temp_c
@@ -391,7 +839,7 @@ pub fn (mut p NvmlProbe) close() {
 }
 
 pub fn (s &NvmlSample) to_json() string {
-	return '{"available":${s.available},"gated_reason":"${s.gated_reason}","gpu_util_pct":${s.gpu_util_pct},"mem_util_pct":${s.mem_util_pct},"temp_c":${s.temp_c},"power_w":${s.power_w:.1f},"power_limit_w":${s.power_limit_w:.1f},"sm_clock_mhz":${s.sm_clock_mhz},"vram_used_mib":${s.vram_used_mib},"vram_total_mib":${s.vram_total_mib},"throttle_mask":${s.throttle_mask}}'
+	return '{"available":${s.available},"gated_reason":"${s.gated_reason}","source":"${s.source}","gpu_util_pct":${s.gpu_util_pct},"mem_util_pct":${s.mem_util_pct},"temp_c":${s.temp_c},"power_w":${s.power_w:.1f},"power_limit_w":${s.power_limit_w:.1f},"sm_clock_mhz":${s.sm_clock_mhz},"emc_clock_mhz":${s.emc_clock_mhz},"vram_used_mib":${s.vram_used_mib},"vram_total_mib":${s.vram_total_mib},"power_mode_name":"${s.power_mode_name}","throttle_mask":${s.throttle_mask}}'
 }
 
 // ---------- Zero-VRAM /dev/shm 4 KiB Lock-Free Telemetry Snapshot ----------

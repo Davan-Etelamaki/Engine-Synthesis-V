@@ -464,7 +464,6 @@ pub fn (mut b TelemetrySnapshotBus) read() ?TelemetrySnapshot {
 // Pure OHS+ACL config DTOs and composed ServerInfraState owning all server
 // infrastructure subsystems without process-global singletons or os.getenv reads.
 
-
 // LogConfig carries pre-resolved logging knobs injected by the composition root.
 pub struct LogConfig {
 pub:
@@ -732,22 +731,22 @@ pub:
 // InfraDiskSnapshot carries NVMe/disk-tier KV cache stats.
 pub struct InfraDiskSnapshot {
 pub:
-	attached                bool
-	total_pages             int
-	used_bytes              u64
-	max_bytes               u64
-	segment_count           int
-	hits                    u64
-	misses                  u64
-	writes                  u64
-	evictions               u64
-	flushes                 u64
-	admit_after             int
-	admission_admitted      u64
-	admission_rejected      u64
-	branch_anchor_admits    u64
-	io_uring_reads          u64
-	io_uring_fallbacks      u64
+	attached             bool
+	total_pages          int
+	used_bytes           u64
+	max_bytes            u64
+	segment_count        int
+	hits                 u64
+	misses               u64
+	writes               u64
+	evictions            u64
+	flushes              u64
+	admit_after          int
+	admission_admitted   u64
+	admission_rejected   u64
+	branch_anchor_admits u64
+	io_uring_reads       u64
+	io_uring_fallbacks   u64
 }
 
 // InfraMultimodalSnapshot carries vision encoder cache stats without importing model.
@@ -800,6 +799,7 @@ pub:
 	page_size             int
 	disk_encrypted        bool
 	expert_heat_mode      string = 'unavailable'
+	telemetry_qmc_mode    string = 'unavailable'
 	vision_cache_entries  int
 }
 
@@ -911,89 +911,89 @@ pub fn (mut _ UnwiredLoopBreaker) check_with_session(_ string, _ []contracts.Loo
 @[heap]
 pub struct ServerInfraState {
 pub mut:
-	tel_snap_mu                 sync.Mutex
-	mu                          sync.Mutex
-	admin_events                &AdminEventHub              = &AdminEventHub{}
-	live_trace                  &LiveTraceCollector         = new_live_trace_collector()
-	req_id_state                &RequestIdStateBox          = &RequestIdStateBox{}
-	http_bytes_pool             &HttpBytesPool              = &HttpBytesPool{}
-	outbound_conn_pool          &OutboundConnPool           = &OutboundConnPool{}
-	outbound_dns_policy         &DnsPolicyCache             = &DnsPolicyCache{}
-	outbound_robots_cache       &RobotsTxtCache             = &RobotsTxtCache{}
-	async_close_queue           &AsyncCloseQueue            = &AsyncCloseQueue{}
-	buf_pool                    &ServerBufferPool           = new_server_buffer_pool()
-	cancel_pipe                 &CancelPipe                 = unsafe { nil }
-	lane_admission              &LaneAdmissionController    = new_lane_admission_controller()
-	tel_bus                     &TelemetrySnapshotBus       = new_telemetry_snapshot_bus()
-	draft_windows_close_fn      fn ()                                                                                                                        = unsafe { nil }
-	runtime_cognition_fn        fn (req http.Request) http.Response                                                                                          = unsafe { nil }
-	runtime_parser_splade_fn    fn (req http.Request) http.Response                                                                                          = unsafe { nil }
-	cognition_ops               contracts.CognitionProtocolHooks
-	canonicalize_tools_fn       fn ([]tokenizer.ChatTool) []tokenizer.ChatTool                                                                               = unsafe { nil }
-	resp_store                  &ResponseStateStore         = new_response_state_store()
-	req_logger                  &telemetry.RotatingRequestLogger  = unsafe { nil }
-	metrics                     &ServerMetrics              = unsafe { nil }
-	recent_reqs                 []RecentRequestEntry
-	kernel_watchdog             &sys.KernelCoverageWatchdog = unsafe { nil }
-	expert_heat                 &sys.ExpertHeatTracker      = unsafe { nil }
-	nvml_probe                  &sys.NvmlProbe              = unsafe { nil }
-	ecu                         &sys.AdaptiveEcu            = unsafe { nil }
-	scoped_auth                 security.ScopedApiKeyStore
-	cidr_rules                  []security.CidrRule
-	trusted_proxies             []security.CidrRule
-	tenant_quotas               security.MultiKeyQuotaRegistry = security.new_multi_key_quota_registry()
-	compaction_secret           []u8
-	owner_mode                  string
-	tok                         ?tokenizer.BpeTokenizer
-	vocab_strs                  []string
-	vocab_sig                   u64
-	vocab_trie                  contracts.VocabPrefixTreePort = contracts.VocabPrefixTreePort(&EmptyVocabPrefixTree{})
-	stop_ids                    []u32
-	api_monitor_mu              sync.Mutex
-	api_monitor                 telemetry.ApiMonitorRing = telemetry.new_api_monitor_ring(128)
-	conn_fds_mu                 sync.Mutex
-	conn_fds                    map[u64]int
-	shutdown_flag               i64
-	cjk_head_block_enabled      bool
-	drain_ch                    chan bool = chan bool{cap: 1}
-	log_cfg                     LogConfig
-	transport_cfg               TransportConfig
-	tool_cfg                    ServerToolConfig
-	tool_parser_hooks           ToolParserHooks
-	vision_cfg                  contracts.VisionModelConfig
-	cfg_store                   &config.ConfigStore          = unsafe { nil }
-	loop_breaker                contracts.LoopBreakerPort     = contracts.LoopBreakerPort(&UnwiredLoopBreaker{})
-	answer_now                  &AnswerNowRegistry           = new_answer_now_registry(default_answer_now_max_entries)
-	check_loopback_fn                  fn (http.Request, string) bool                                                                                               = unsafe { nil }
-	check_scoped_auth_fn               fn (http.Request, string) (bool, http.Status, string)                                                                        = unsafe { nil }
-	check_supervisor_inference_gate_fn fn (string) ?http.Response                                                                                                   = unsafe { nil }
-	live_cidr_rules_fn          fn () []security.CidrRule                                                                                                    = unsafe { nil }
-	serve_prefill_ws_fn         fn (http.Request, voidptr, mut net.TcpConn)                                                                                  = unsafe { nil }
-	serve_responses_ws_fn       fn (http.Request, voidptr, mut net.TcpConn)                                                                                  = unsafe { nil }
-	dispatch_sse_fn             fn (http.Request, string, map[string]json2.Any, mut net.TcpConn)                                                             = unsafe { nil }
-	handle_request_fn           fn (http.Request, string, bool) http.Response                                                                                = unsafe { nil }
-	get_telemetry_snapshot_fn   fn () TelemetrySnapshot                                                                                                      = unsafe { nil }
-	collect_wiring_alarms_fn    fn (&config.RuntimeConfig, &InfraSchedMetrics, u64, u64, u64, u64, u64, bool) []string                                       = unsafe { nil }
-	owner_run_barrier_fn        fn (fn ())                                                                                                                   = unsafe { nil }
-	owner_snapshot_fn           fn (int) InfraOwnerSnapshot                                                                                                  = unsafe { nil }
-	sched_snapshot_fn           fn () InfraSchedSnapshot                                                                                                     = unsafe { nil }
-	store_snapshot_fn           fn (bool) InfraStoreSnapshot                                                                                                 = unsafe { nil }
-	kv_snapshot_fn              fn (string) InfraKvSnapshot                                                                                                  = unsafe { nil }
-	disk_snapshot_fn            fn () InfraDiskSnapshot                                                                                                      = unsafe { nil }
-	multimodal_snapshot_fn      fn () InfraMultimodalSnapshot                                                                                                = unsafe { nil }
-	encode_prompt_fn            fn (string) []u32                                                                                                            = unsafe { nil }
-	prepare_responses_prompt_fn fn (http.Request, map[string]json2.Any, bool) !InfraPreparedResponsesRequest                                                 = unsafe { nil }
-	compute_budget_fn           fn (int, &contracts.SamplerParams, bool, &RequestForwardExtras) InfraRequestBudget                                           = unsafe { nil }
-	prepare_server_tools_fn     fn (mut map[string]json2.Any, string, string)                                                                                = unsafe { nil }
-	default_chat_template_fn    fn (string) string                                                                                                           = unsafe { nil }
-	run_scheduled_request_fn    fn (string, &contracts.SamplerParams, contracts.LoopDecision, bool, string, string, &RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int) = unsafe { nil }
-	rate_limiter                   &security.RateLimiter                                                                                                      = security.new_rate_limiter()
-	rate_limit_rps                 i64
-	effective_compaction_secret_fn fn () []u8                                                                                                                 = unsafe { nil }
-	parse_anthropic_messages_fn    fn (map[string]json2.Any) !([]tokenizer.ChatMessage, []MediaAttachment, []int)                                             = unsafe { nil }
-	parse_anthropic_tools_fn       fn (map[string]json2.Any) []tokenizer.ChatTool                                                                             = unsafe { nil }
-	next_hex_id_fn                 fn (string) !string                                                                                                        = unsafe { nil }
-	parse_request_budget_extras_fn fn (map[string]json2.Any, map[int]f32, bool, int) !RequestForwardExtras                                                    = unsafe { nil }
+	tel_snap_mu                        sync.Mutex
+	mu                                 sync.Mutex
+	admin_events                       &AdminEventHub                      = &AdminEventHub{}
+	live_trace                         &LiveTraceCollector                 = new_live_trace_collector()
+	req_id_state                       &RequestIdStateBox                  = &RequestIdStateBox{}
+	http_bytes_pool                    &HttpBytesPool                      = &HttpBytesPool{}
+	outbound_conn_pool                 &OutboundConnPool                   = &OutboundConnPool{}
+	outbound_dns_policy                &DnsPolicyCache                     = &DnsPolicyCache{}
+	outbound_robots_cache              &RobotsTxtCache                     = &RobotsTxtCache{}
+	async_close_queue                  &AsyncCloseQueue                    = &AsyncCloseQueue{}
+	buf_pool                           &ServerBufferPool                   = new_server_buffer_pool()
+	cancel_pipe                        &CancelPipe                         = unsafe { nil }
+	lane_admission                     &LaneAdmissionController            = new_lane_admission_controller()
+	tel_bus                            &TelemetrySnapshotBus               = new_telemetry_snapshot_bus()
+	draft_windows_close_fn             fn ()                               = unsafe { nil }
+	runtime_cognition_fn               fn (req http.Request) http.Response = unsafe { nil }
+	runtime_parser_splade_fn           fn (req http.Request) http.Response = unsafe { nil }
+	cognition_ops                      contracts.CognitionProtocolHooks
+	canonicalize_tools_fn              fn ([]tokenizer.ChatTool) []tokenizer.ChatTool = unsafe { nil }
+	resp_store                         &ResponseStateStore              = new_response_state_store()
+	req_logger                         &telemetry.RotatingRequestLogger = unsafe { nil }
+	metrics                            &ServerMetrics                   = unsafe { nil }
+	recent_reqs                        []RecentRequestEntry
+	kernel_watchdog                    &sys.KernelCoverageWatchdog = unsafe { nil }
+	expert_heat                        &sys.ExpertHeatTracker      = unsafe { nil }
+	nvml_probe                         &sys.NvmlProbe              = unsafe { nil }
+	ecu                                &sys.AdaptiveEcu            = unsafe { nil }
+	scoped_auth                        security.ScopedApiKeyStore
+	cidr_rules                         []security.CidrRule
+	trusted_proxies                    []security.CidrRule
+	tenant_quotas                      security.MultiKeyQuotaRegistry = security.new_multi_key_quota_registry()
+	compaction_secret                  []u8
+	owner_mode                         string
+	tok                                ?tokenizer.BpeTokenizer
+	vocab_strs                         []string
+	vocab_sig                          u64
+	vocab_trie                         contracts.VocabPrefixTreePort = contracts.VocabPrefixTreePort(&EmptyVocabPrefixTree{})
+	stop_ids                           []u32
+	api_monitor_mu                     sync.Mutex
+	api_monitor                        telemetry.ApiMonitorRing = telemetry.new_api_monitor_ring(128)
+	conn_fds_mu                        sync.Mutex
+	conn_fds                           map[u64]int
+	shutdown_flag                      i64
+	cjk_head_block_enabled             bool
+	drain_ch                           chan bool = chan bool{cap: 1}
+	log_cfg                            LogConfig
+	transport_cfg                      TransportConfig
+	tool_cfg                           ServerToolConfig
+	tool_parser_hooks                  ToolParserHooks
+	vision_cfg                         contracts.VisionModelConfig
+	cfg_store                          &config.ConfigStore                                   = unsafe { nil }
+	loop_breaker                       contracts.LoopBreakerPort                             = contracts.LoopBreakerPort(&UnwiredLoopBreaker{})
+	answer_now                         &AnswerNowRegistry                                    = new_answer_now_registry(default_answer_now_max_entries)
+	check_loopback_fn                  fn (http.Request, string) bool                        = unsafe { nil }
+	check_scoped_auth_fn               fn (http.Request, string) (bool, http.Status, string) = unsafe { nil }
+	check_supervisor_inference_gate_fn fn (string) ?http.Response                                       = unsafe { nil }
+	live_cidr_rules_fn                 fn () []security.CidrRule                                        = unsafe { nil }
+	serve_prefill_ws_fn                fn (http.Request, voidptr, mut net.TcpConn)                      = unsafe { nil }
+	serve_responses_ws_fn              fn (http.Request, voidptr, mut net.TcpConn)                      = unsafe { nil }
+	dispatch_sse_fn                    fn (http.Request, string, map[string]json2.Any, mut net.TcpConn) = unsafe { nil }
+	handle_request_fn                  fn (http.Request, string, bool) http.Response                    = unsafe { nil }
+	get_telemetry_snapshot_fn          fn () TelemetrySnapshot = unsafe { nil }
+	collect_wiring_alarms_fn           fn (&config.RuntimeConfig, &InfraSchedMetrics, u64, u64, u64, u64, u64, bool) []string = unsafe { nil }
+	owner_run_barrier_fn               fn (fn ())                    = unsafe { nil }
+	owner_snapshot_fn                  fn (int) InfraOwnerSnapshot   = unsafe { nil }
+	sched_snapshot_fn                  fn () InfraSchedSnapshot      = unsafe { nil }
+	store_snapshot_fn                  fn (bool) InfraStoreSnapshot  = unsafe { nil }
+	kv_snapshot_fn                     fn (string) InfraKvSnapshot   = unsafe { nil }
+	disk_snapshot_fn                   fn () InfraDiskSnapshot       = unsafe { nil }
+	multimodal_snapshot_fn             fn () InfraMultimodalSnapshot = unsafe { nil }
+	encode_prompt_fn                   fn (string) []u32             = unsafe { nil }
+	prepare_responses_prompt_fn        fn (http.Request, map[string]json2.Any, bool) !InfraPreparedResponsesRequest       = unsafe { nil }
+	compute_budget_fn                  fn (int, &contracts.SamplerParams, bool, &RequestForwardExtras) InfraRequestBudget = unsafe { nil }
+	prepare_server_tools_fn            fn (mut map[string]json2.Any, string, string) = unsafe { nil }
+	default_chat_template_fn           fn (string) string = unsafe { nil }
+	run_scheduled_request_fn           fn (string, &contracts.SamplerParams, contracts.LoopDecision, bool, string, string, &RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int) = unsafe { nil }
+	rate_limiter                       &security.RateLimiter = security.new_rate_limiter()
+	rate_limit_rps                     i64
+	effective_compaction_secret_fn     fn () []u8 = unsafe { nil }
+	parse_anthropic_messages_fn        fn (map[string]json2.Any) !([]tokenizer.ChatMessage, []MediaAttachment, []int) = unsafe { nil }
+	parse_anthropic_tools_fn           fn (map[string]json2.Any) []tokenizer.ChatTool = unsafe { nil }
+	next_hex_id_fn                     fn (string) !string = unsafe { nil }
+	parse_request_budget_extras_fn     fn (map[string]json2.Any, map[int]f32, bool, int) !RequestForwardExtras = unsafe { nil }
 }
 
 pub fn new_server_infra_state(log_cfg LogConfig, transport_cfg TransportConfig, tool_cfg ServerToolConfig, req_logger &telemetry.RotatingRequestLogger) &ServerInfraState {

@@ -43,6 +43,66 @@ const intent_max_payload_bytes = u32(16 * 1024 * 1024)
 const wal_rec_begin = u8(1)
 const wal_rec_commit = u8(2)
 const wal_rec_abort = u8(3)
+const intent_max_abort_reason_bytes = u32(4096)
+const intent_max_broken_backups = 4
+const intent_max_broken_backup_bytes = 32 * 1024 * 1024
+
+fn parse_intent_op_kind(op_raw u8) !IntentOpKind {
+	return match op_raw {
+		u8(IntentOpKind.quarantine_file) { IntentOpKind.quarantine_file }
+		u8(IntentOpKind.fault_job) { IntentOpKind.fault_job }
+		u8(IntentOpKind.clear_fault) { IntentOpKind.clear_fault }
+		u8(IntentOpKind.graph_fallback) { IntentOpKind.graph_fallback }
+		u8(IntentOpKind.state_mutation) { IntentOpKind.state_mutation }
+		else { error('intent journal: invalid op_kind ${op_raw}') }
+	}
+}
+
+fn wal_truncate_utf8_safe(s string, max_bytes int) string {
+	if s.len <= max_bytes {
+		return s
+	}
+	mut end := max_bytes
+	for end > 0 && (s[end] & 0xc0) == 0x80 {
+		end--
+	}
+	return s[..end]
+}
+
+fn wal_save_broken_backup(path string, parent string, raw []u8) !string {
+	base := '${path}.broken'
+	capped := if raw.len > intent_max_broken_backup_bytes {
+		raw[..intent_max_broken_backup_bytes]
+	} else {
+		raw
+	}
+	// Write and verify the new temp backup BEFORE shifting any existing .broken slots,
+	// so a write/fsync failure never drops prior backups.
+	tmp_path := wal_write_temp_verified(base, capped, 'broken_backup')!
+	for i := 0; i < intent_max_broken_backups; i++ {
+		slot := if i == 0 { base } else { '${base}.${i}' }
+		if os.is_link(slot) {
+			wal_remove_tmp_checked(tmp_path, 'broken_backup')
+			return error('intent journal: refusing symlink backup slot ${slot}')
+		}
+	}
+	for i := intent_max_broken_backups - 1; i >= 1; i-- {
+		src := if i == 1 { base } else { '${base}.${i - 1}' }
+		dst := '${base}.${i}'
+		if os.exists(src) {
+			os.mv(src, dst) or {
+				wal_remove_tmp_checked(tmp_path, 'broken_backup')
+				return error('intent journal: rotate broken backup ${src} -> ${dst} failed: ${err}')
+			}
+		}
+	}
+	os.mv(tmp_path, base) or {
+		wal_remove_tmp_checked(tmp_path, 'broken_backup')
+		return error('intent journal: rename broken backup ${tmp_path} -> ${base} failed: ${err}')
+	}
+	wal_fsync_dir(parent)!
+	return base
+}
 
 pub enum IntentOpKind {
 	quarantine_file = 1
@@ -112,15 +172,18 @@ fn wal_remove_tmp_checked(path string, label string) {
 	}
 }
 
-fn wal_read_all_safe(path string) ![]u8 {
+fn wal_read_bounded_safe(path string, max_bytes i64) !([]u8, bool) {
 	fd := sys.open(path, sys.o_rdonly | wal_open_safe_flags())
 	if fd < 0 {
 		return error('intent journal: safe open failed for ${path} (errno=${sys.last_errno()})')
 	}
 	mut out := []u8{}
 	mut buf := []u8{len: 8192}
+	mut truncated := false
 	for {
-		n := sys.read(fd, buf.data, u64(buf.len))
+		rem := max_bytes - i64(out.len)
+		want := if rem + 1 < i64(buf.len) { u64(rem + 1) } else { u64(buf.len) }
+		n := sys.read(fd, buf.data, want)
 		if n < 0 {
 			err_no := sys.last_errno()
 			if err_no == sys.eintr {
@@ -135,15 +198,31 @@ fn wal_read_all_safe(path string) ![]u8 {
 		if n == 0 {
 			break
 		}
+		if i64(out.len) + i64(n) > max_bytes {
+			take := int(max_bytes - i64(out.len))
+			if take > 0 {
+				out << buf[..take]
+			}
+			truncated = true
+			break
+		}
 		out << buf[..int(n)]
 	}
 	if sys.close(fd) != 0 {
 		return error('intent journal: close failed after read on ${path} (errno=${sys.last_errno()})')
 	}
-	return out
+	return out, truncated
 }
 
-fn wal_write_temp_atomic(target_path string, parent string, data []u8, label string) ! {
+fn wal_read_all_safe(path string) ![]u8 {
+	data, truncated := wal_read_bounded_safe(path, i64(intent_max_broken_backup_bytes))!
+	if truncated {
+		return error('intent journal: file exceeds ${intent_max_broken_backup_bytes} byte cap: ${path}')
+	}
+	return data
+}
+
+fn wal_write_temp_verified(target_path string, data []u8, label string) !string {
 	tmp_path := wal_unique_temp_path(target_path)!
 	fd := sys.open_mode(tmp_path, sys.o_wronly | sys.o_creat | sys.o_excl | wal_open_safe_flags(),
 		u32(0o600))
@@ -178,6 +257,11 @@ fn wal_write_temp_atomic(target_path string, parent string, data []u8, label str
 		wal_remove_tmp_checked(tmp_path, label)
 		return error('intent journal ${label}: readback CRC32C/length mismatch on ${tmp_path}')
 	}
+	return tmp_path
+}
+
+fn wal_write_temp_atomic(target_path string, parent string, data []u8, label string) ! {
+	tmp_path := wal_write_temp_verified(target_path, data, label)!
 	os.mv(tmp_path, target_path) or {
 		wal_remove_tmp_checked(tmp_path, label)
 		return error('intent journal ${label}: rename failed ${tmp_path} -> ${target_path}: ${err}')
@@ -339,9 +423,23 @@ pub fn new_intent_journal(path string) !IntentJournal {
 		os.mkdir_all(parent)!
 	}
 	if os.exists(path) {
-		rep := recover_intent_journal(path)!
+		rep := recover_intent_journal(path) or {
+			raw_bad, _ := wal_read_bounded_safe(path, i64(intent_max_broken_backup_bytes)) or {
+				eprintln('[recovery] WARN: corrupt WAL backup skipped (unreadable) for ${path}: ${err}')
+				return err
+			}
+			if raw_bad.len > 0 {
+				wal_save_broken_backup(path, parent, raw_bad) or {
+					eprintln('[recovery] WARN: failed to save corrupt WAL backup for ${path}: ${err}')
+				}
+			} else {
+				eprintln('[recovery] WARN: corrupt WAL backup skipped (empty) for ${path}: ${err}')
+			}
+			return err
+		}
 		if rep.torn_tail_bytes > 0 {
-			raw := wal_read_all_safe(path)!
+			raw, _ := wal_read_bounded_safe(path, i64(intent_max_broken_backup_bytes))!
+			wal_save_broken_backup(path, parent, raw)!
 			valid_prefix := raw[..int(rep.valid_bytes)]
 			wal_write_temp_atomic(path, parent, valid_prefix, 'torn_tail_repair')!
 		}
@@ -433,7 +531,8 @@ pub fn (mut j IntentJournal) abort_intent(tx_id u64, reason string) ! {
 	intent := j.active_intents[tx_id] or {
 		return error('intent journal: abort unknown or already finalized tx_id=${tx_id}')
 	}
-	rec := encode_wal_record(wal_rec_abort, u8(intent.op_kind), tx_id, reason.bytes())
+	bounded_reason := wal_truncate_utf8_safe(reason, int(intent_max_abort_reason_bytes))
+	rec := encode_wal_record(wal_rec_abort, u8(intent.op_kind), tx_id, bounded_reason.bytes())
 	j.append_durable(rec)!
 	j.active_intents.delete(tx_id)
 	j.aborted_count++
@@ -479,16 +578,29 @@ fn validate_begin_prefix_matches_plen(tail []u8, plen u32) ! {
 // at EOF while rejecting invalid headers or mid-stream corruption, and builds
 // a LIFO rollback plan for all uncommitted intents.
 pub fn recover_intent_journal(path string) !JournalRecoveryReport {
-	raw := wal_read_all_safe(path)!
+	rep, _, err_msg := recover_intent_journal_internal(path)
+	if err_msg.len > 0 {
+		return error(err_msg)
+	}
+	return rep
+}
+
+fn recover_intent_journal_internal(path string) (JournalRecoveryReport, []u8, string) {
+	raw, truncated := wal_read_bounded_safe(path, i64(intent_max_broken_backup_bytes)) or {
+		return JournalRecoveryReport{}, []u8{}, err.msg()
+	}
+	if truncated {
+		return JournalRecoveryReport{}, raw, 'intent journal: file exceeds ${intent_max_broken_backup_bytes} byte cap'
+	}
 	if raw.len < intent_wal_header_len {
-		return error('intent journal: truncated header (${raw.len} bytes)')
+		return JournalRecoveryReport{}, raw, 'intent journal: truncated header (${raw.len} bytes)'
 	}
 	if raw[0..8].bytestr() != intent_wal_magic {
-		return error('intent journal: invalid magic')
+		return JournalRecoveryReport{}, raw, 'intent journal: invalid magic'
 	}
 	ver := wal_read_u32_le(raw, 8)
 	if ver != intent_wal_version {
-		return error('intent journal: unsupported version ${ver}')
+		return JournalRecoveryReport{}, raw, 'intent journal: unsupported version ${ver}'
 	}
 
 	mut pos := intent_wal_header_len
@@ -510,18 +622,23 @@ pub fn recover_intent_journal(path string) !JournalRecoveryReport {
 		plen := wal_read_u32_le(raw, pos + 2)
 		tx_id := wal_read_u64_le(raw, pos + 6)
 		if rec_kind != wal_rec_begin && rec_kind != wal_rec_commit && rec_kind != wal_rec_abort {
-			return error('intent journal: unknown record kind ${rec_kind} at offset ${pos}')
+			return JournalRecoveryReport{}, raw, 'intent journal: unknown record kind ${rec_kind} at offset ${pos}'
 		}
 		if plen > intent_max_payload_bytes {
-			return error('intent journal: corrupt payload length ${plen} > max ${intent_max_payload_bytes} at offset ${pos}')
+			return JournalRecoveryReport{}, raw, 'intent journal: corrupt payload length ${plen} > max ${intent_max_payload_bytes} at offset ${pos}'
 		}
 		if rec_kind == wal_rec_commit && plen != 0 {
-			return error('intent journal: corrupt commit payload length ${plen} at offset ${pos}')
+			return JournalRecoveryReport{}, raw, 'intent journal: corrupt commit payload length ${plen} at offset ${pos}'
+		}
+		if rec_kind == wal_rec_abort && plen > intent_max_abort_reason_bytes {
+			return JournalRecoveryReport{}, raw, 'intent journal: corrupt abort reason length ${plen} > max ${intent_max_abort_reason_bytes} at offset ${pos}'
 		}
 		total_rec := intent_rec_hdr_len + int(plen) + intent_rec_crc_len
 		if rem < total_rec {
 			if rec_kind == wal_rec_begin {
-				validate_begin_prefix_matches_plen(raw[pos + intent_rec_hdr_len..], plen)!
+				validate_begin_prefix_matches_plen(raw[pos + intent_rec_hdr_len..], plen) or {
+					return JournalRecoveryReport{}, raw, err.msg()
+				}
 			}
 			torn_tail = u64(rem)
 			break
@@ -536,18 +653,20 @@ pub fn recover_intent_journal(path string) !JournalRecoveryReport {
 				torn_tail = u64(rem)
 				break
 			}
-			return error('intent journal: mid-stream CRC32C mismatch at offset ${pos}')
+			return JournalRecoveryReport{}, raw, 'intent journal: mid-stream CRC32C mismatch at offset ${pos}'
 		}
 		payload := raw[pos + intent_rec_hdr_len..pos + intent_rec_hdr_len + int(plen)]
 		if tx_id > highest_tx {
 			highest_tx = tx_id
 		}
+		op_k := parse_intent_op_kind(op_raw) or {
+			return JournalRecoveryReport{}, raw, '${err.msg()} at offset ${pos}'
+		}
 		match rec_kind {
 			wal_rec_begin {
 				key, before, after := decode_begin_payload(payload) or {
-					return error('intent journal: corrupt begin payload at offset ${pos}: ${err}')
+					return JournalRecoveryReport{}, raw, 'intent journal: corrupt begin payload at offset ${pos}: ${err}'
 				}
-				op_k := unsafe { IntentOpKind(op_raw) }
 				active_map[tx_id] = IntentRecord{
 					tx_id:        tx_id
 					op_kind:      op_k
@@ -570,7 +689,7 @@ pub fn recover_intent_journal(path string) !JournalRecoveryReport {
 				}
 			}
 			else {
-				return error('intent journal: unknown record kind ${rec_kind} at offset ${pos}')
+				return JournalRecoveryReport{}, raw, 'intent journal: unknown record kind ${rec_kind} at offset ${pos}'
 			}
 		}
 		pos += total_rec
@@ -597,7 +716,7 @@ pub fn recover_intent_journal(path string) !JournalRecoveryReport {
 		valid_bytes:     u64(pos)
 		torn_tail_bytes: torn_tail
 		highest_tx_id:   highest_tx
-	}
+	}, raw, ''
 }
 
 // Atomic .tmp + fsync + rename compaction preserving only committed intents

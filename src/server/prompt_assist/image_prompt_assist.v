@@ -1,7 +1,7 @@
 module prompt_assist
+
 import server.infra
 import server.wire
-
 import encoding.base64
 import json2
 import math
@@ -801,22 +801,22 @@ pub fn format_prompt_assist_response_typed(action string, raw_content string, fa
 			raw_cns << raw_single_cn
 		}
 		norm := normalize_plan_edit(&PlanEditRawInput{
-			raw_steps:         raw_steps
-			has_steps:         has_steps
-			raw_cfg:           raw_cfg
-			has_cfg:           has_cfg
-			raw_strength:      raw_strength
-			has_strength:      has_strength
-			raw_sampler:       raw_sampler
-			raw_scheduler:     raw_scheduler
-			raw_clip_skip:     raw_clip_skip
-			has_clip_skip:     has_clip_skip
-			raw_guidance:      raw_guidance
-			raw_edit_mode:     raw_edit_mode
-			raw_mask_params:   raw_mask_params
-			raw_controlnets:   raw_cns
-			raw_loras:         raw_loras
-			regions:           regions
+			raw_steps:          raw_steps
+			has_steps:          has_steps
+			raw_cfg:            raw_cfg
+			has_cfg:            has_cfg
+			raw_strength:       raw_strength
+			has_strength:       has_strength
+			raw_sampler:        raw_sampler
+			raw_scheduler:      raw_scheduler
+			raw_clip_skip:      raw_clip_skip
+			has_clip_skip:      has_clip_skip
+			raw_guidance:       raw_guidance
+			raw_edit_mode:      raw_edit_mode
+			raw_mask_params:    raw_mask_params
+			raw_controlnets:    raw_cns
+			raw_loras:          raw_loras
+			regions:            regions
 			has_mask_shapes:    top_mask_shapes.len > 0
 			has_composite_ops:  comp_ops.len > 0
 			has_editor_ops:     editor_ops.len > 0
@@ -1174,6 +1174,25 @@ pub fn (mut st PromptAssistState) handle_image_prompt_assist_status(req http.Req
 	return infra.image_json_resp(.ok, '{"configured":${configured},"model":${wire.jstr(model)},"supports_vision":true}')
 }
 
+pub fn is_prompt_assist_rate_limit_status(status int, err_code string) bool {
+	if status == 429 {
+		return true
+	}
+	if status != 0 {
+		return false
+	}
+	lc := err_code.trim_space().to_lower()
+	return lc == 'upstream_http_429' || lc == 'rate_limit_exceeded' || lc == 'too_many_requests'
+}
+
+pub fn is_prompt_assist_context_overflow(status int, err_code string) bool {
+	lc := err_code.trim_space().to_lower()
+	if lc.contains('string_above_max_length') {
+		return false
+	}
+	return status == 413 || lc == 'context_length_exceeded' || lc == 'context_overflow'
+}
+
 pub fn (mut st PromptAssistState) handle_image_prompt_assist(req http.Request) http.Response {
 	if req.method != .post {
 		return infra.image_err_resp(.method_not_allowed, 'POST required on /v1/image/prompt-assist', 'method_not_allowed')
@@ -1393,7 +1412,7 @@ pub fn (mut st PromptAssistState) handle_image_prompt_assist(req http.Request) h
 	if action in ['describe', 'detect_regions'] && img_b64.len == 0 {
 		return infra.image_err_resp(.bad_request, '${action} action requires image_b64', 'missing_image_b64')
 	}
-	ctx := PromptAssistModelContext{...resolve_prompt_assist_model_context_with_state(st, req_model, arch, has_mask, client_cns, client_loras), auto_mask_active: auto_mask_active}
+	ctx := PromptAssistModelContext{ ...resolve_prompt_assist_model_context_with_state(st, req_model, arch, has_mask, client_cns, client_loras), auto_mask_active: auto_mask_active }
 	// Strictly ignore any URL/endpoint field present in request body (SSRF defense).
 	upstream_body := build_prompt_assist_upstream_body_ex(model, action, &ctx, prompt, neg,
 		instruction, target_label, img_mime, img_b64, orig_img_mime, orig_img_b64, &rev)
@@ -1404,12 +1423,19 @@ pub fn (mut st PromptAssistState) handle_image_prompt_assist(req http.Request) h
 	}
 	if status < 200 || status >= 300 {
 		err_code := extract_upstream_error_code(resp_body)
+		kind := if is_prompt_assist_rate_limit_status(status, err_code) {
+			'rate_limited'
+		} else if is_prompt_assist_context_overflow(status, err_code) {
+			'context_overflow'
+		} else {
+			'prompt_assist_upstream_status'
+		}
 		msg := if err_code.len > 0 {
 			'Prompt assist upstream returned HTTP ${status} (code=${err_code})'
 		} else {
 			'Prompt assist upstream returned HTTP ${status}'
 		}
-		return infra.image_err_resp(.bad_gateway, msg, 'prompt_assist_upstream_status')
+		return infra.image_err_resp(.bad_gateway, msg, kind)
 	}
 	content, finish_reason := extract_chat_completion_content_with_reason(resp_body) or {
 		return infra.image_err_resp(.bad_gateway, err.msg(), 'prompt_assist_parse_error')

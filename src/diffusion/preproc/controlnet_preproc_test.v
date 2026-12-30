@@ -6,6 +6,7 @@ module preproc
 
 import cuda
 import diffusion.core
+import math
 
 fn make_step_edge_rgb(h int, w int) []u8 {
 	mut img := []u8{len: h * w * 3}
@@ -123,6 +124,22 @@ fn test_preprocess_validation_and_gpu_guards() {
 	}
 	assert bad_rad
 
+	// Asymmetric Canny threshold validation (one invalid condition at a time).
+	img4_thr := make_step_edge_rgb(4, 4)
+	for bad_p in [
+		core.PreprocParams{ low_thresh: f32(-0.1), high_thresh: 0.3 },
+		core.PreprocParams{ low_thresh: 0.4, high_thresh: 0.2 },
+		core.PreprocParams{ low_thresh: f32(math.nan()), high_thresh: 0.3 },
+		core.PreprocParams{ low_thresh: 0.1, high_thresh: f32(math.inf(1)) },
+	] {
+		mut rejected := false
+		_ := preprocess_rgb_cpu(.canny, img4_thr, 4, 4, &bad_p) or {
+			rejected = true
+			[]u8{}
+		}
+		assert rejected, 'expected canny rejection for low=${bad_p.low_thresh} high=${bad_p.high_thresh}'
+	}
+
 	mut gpu_rejected := false
 	dummy := u8(0)
 	preprocess_rgb_gpu(.invert, &dummy, &dummy, unsafe { nil }, 4, 4, &core.PreprocParams{},
@@ -140,8 +157,8 @@ fn test_preprocess_validation_and_gpu_guards() {
 
 	// Neural preprocessors fail fast when checkpoint paths are absent (except mlsd fallback).
 	img4 := make_step_edge_rgb(4, 4)
-	for kind in [core.PreprocessorKind.depth, core.PreprocessorKind.normal, core.PreprocessorKind.openpose,
-		core.PreprocessorKind.seg] {
+	for kind in [core.PreprocessorKind.depth, core.PreprocessorKind.normal,
+		core.PreprocessorKind.openpose, core.PreprocessorKind.seg] {
 		mut missing_err := false
 		_ := preprocess_rgb_cpu_with_neural(kind, img4, 4, 4, &core.PreprocParams{},
 			&NeuralPreprocPaths{}) or {

@@ -442,14 +442,198 @@ build-cpu: $(V_SRCS) $(ES_KERNEL_HDRS) src/server/admin/admin_assets.v
 		fi; \
 	fi
 
-# Opt-in ASan/UBSan host C oracle check (A2-B29).
+# Opt-in ASan/UBSan host C oracle check (A2-B29): header syntax + real C11 driver + 1-byte overrun sabotage.
 test-asan:
-	@mkdir -p build/asan
-	@for h in kernels/include/es_kernels/*.h kernels/include/es_kernels/detail/*.h; do \
+	@set -eu; \
+	for h in kernels/include/es_kernels/*.h kernels/include/es_kernels/detail/*.h; do \
 		[ -f "$$h" ] || continue; \
 		$(CC) -std=c11 -O1 -g -fno-omit-frame-pointer $(CPU_ORACLE_FLAGS) -fsanitize=address,undefined -I kernels/include -fsyntax-only "$$h" || exit 1; \
-	done
-	@echo "[test-asan] PASS: ASan/UBSan flags verified on kernels/include/es_kernels/{,detail/}*.h"
+	done; \
+	tmp=$$(mktemp -d /tmp/es_asan_XXXXXX); trap 'rm -rf "$$tmp"' EXIT INT TERM; \
+	printf '%s\n' \
+		'#include "es_cpu_kernels.h"' \
+		'#include "es_image_ops_cpu.h"' \
+		'#include "es_preproc_kernels.h"' \
+		'#include <math.h>' \
+		'#include <stdint.h>' \
+		'#include <stdio.h>' \
+		'#include <stdlib.h>' \
+		'#include <string.h>' \
+		'static void* xmalloc(size_t n) {' \
+		'    void* p = malloc(n > 0 ? n : 1);' \
+		'    if (!p) { fprintf(stderr, "xmalloc failed\n"); exit(2); }' \
+		'    return p;' \
+		'}' \
+		'static void check_cpu_kernels(void) {' \
+		'    const int32_t out_dims[4] = {0, 1, 7, 257};' \
+		'    const int32_t in_dims[4] = {0, 1, 13, 33};' \
+		'    for (int i = 0; i < 4; ++i) {' \
+		'        int32_t od = out_dims[i], id = in_dims[i];' \
+		'        size_t wn = (size_t)(od > 0 ? od : 1) * (size_t)(id > 0 ? id : 1);' \
+		'        uint16_t* w = (uint16_t*)xmalloc(wn * sizeof(uint16_t));' \
+		'        float* x = (float*)xmalloc((size_t)(id > 0 ? id : 1) * sizeof(float));' \
+		'        float* o = (float*)xmalloc((size_t)(od > 0 ? od : 1) * sizeof(float));' \
+		'        for (size_t j = 0; j < wn; ++j) w[j] = 0x3C00u;' \
+		'        for (int32_t j = 0; j < (id > 0 ? id : 1); ++j) x[j] = (float)(j % 7) * 0.25f - 0.5f;' \
+		'        memset(o, 0, (size_t)(od > 0 ? od : 1) * sizeof(float));' \
+		'        es_cpu_bf16_gemv(w, x, o, od, id);' \
+		'        int32_t idx = es_cpu_bf16_argmax(w, x, od, id);' \
+		'        if (od > 0 && id > 0 && (idx < 0 || idx >= od || !isfinite(o[0]))) exit(1);' \
+		'        free(w); free(x); free(o);' \
+		'    }' \
+		'    const float xs[7] = {-1.0f, 0.0f, 1e-6f, 0.25f, 1.0f, 13.7f, 1e6f};' \
+		'    for (int i = 0; i < 7; ++i) {' \
+		'        float y = es_cpu_fast_invsqrt_f32(xs[i]);' \
+		'        if (xs[i] <= 0.0f ? (y != 0.0f) : (!isfinite(y) || y <= 0.0f)) exit(1);' \
+		'    }' \
+		'    if (!isnan(es_cpu_fast_invsqrt_f32(NAN))) exit(1);' \
+		'    if (es_cpu_fast_invsqrt_f32(INFINITY) != 0.0f) exit(1);' \
+		'    float y_sub = es_cpu_fast_invsqrt_f32(1e-40f);' \
+		'    if (!isfinite(y_sub) || y_sub <= 0.0f) exit(1);' \
+		'}' \
+		'static void check_image_ops(void) {' \
+		'    const int32_t ws[5] = {0, 1, 7, 13, 33};' \
+		'    const int32_t hs[5] = {0, 1, 5, 11, 3};' \
+		'    float p24[24] = {0};' \
+		'    float p12[12] = {0.2f, 0.5f, 0.4f, 0.5f, 3.0f, 0.5f, 0.5f, 0.2f, 0.0f, 0.8f, 0.3f, 0.6f};' \
+		'    float p8[8] = {1.0f, 10.0f, 20.0f, 0.2f, 0.1f, 0.0f, 0.0f, 0.0f};' \
+		'    float inv_h[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};' \
+		'    float stroke[7] = {0, 1.0f, 1.0f, 0.5f, -0.5f, 3.0f, 0.8f};' \
+		'    float pts[4] = {0.0f, 0.0f, 2.0f, 1.0f};' \
+		'    uint8_t lut[768];' \
+		'    for (int i = 0; i < 768; ++i) lut[i] = (uint8_t)(i & 255);' \
+		'    for (int i = 0; i < 5; ++i) {' \
+		'        int32_t w = ws[i], h = hs[i];' \
+		'        size_t npix = (w > 0 && h > 0) ? (size_t)w * (size_t)h : 1u;' \
+		'        uint8_t* src = (uint8_t*)xmalloc(npix * 4u);' \
+		'        uint8_t* dst = (uint8_t*)xmalloc(npix * 4u);' \
+		'        uint8_t* ma = (uint8_t*)xmalloc(npix);' \
+		'        uint8_t* mb = (uint8_t*)xmalloc(npix);' \
+		'        uint8_t* dm = (uint8_t*)xmalloc(npix);' \
+		'        for (size_t k = 0; k < npix * 4u; ++k) src[k] = (uint8_t)((k * 37u + 13u) & 255u);' \
+		'        for (size_t k = 0; k < npix; ++k) { ma[k] = (uint8_t)(k * 17u); mb[k] = (uint8_t)(255u - (k * 11u)); }' \
+		'        int32_t zero_dim = (w == 0 || h == 0);' \
+		'        if (zero_dim ? (es_img_tone_rgba_u8(src, dst, ma, w, h, p24, lut) == 0) : (es_img_tone_rgba_u8(src, dst, ma, w, h, p24, lut) != 0)) exit(1);' \
+		'        for (int m = 0; m <= 3; ++m) {' \
+		'            int32_t r = es_img_blur_sharpen_rgba_u8(src, dst, ma, w, h, m, 1.5f, 0.8f, 0.1f, 30.0f);' \
+		'            if (zero_dim ? (r == 0) : (r != 0)) exit(1);' \
+		'        }' \
+		'        if (!zero_dim && es_img_blur_sharpen_rgba_u8(dst, dst, NULL, w, h, 0, 1.0f, 0.5f, 0.1f, 0.0f) != 0) exit(1);' \
+		'        for (int m = 0; m <= 6; ++m) {' \
+		'            int32_t r = es_img_fx_rgba_u8(src, dst, ma, w, h, m, p12, lut);' \
+		'            if (zero_dim ? (r == 0) : (r != 0)) exit(1);' \
+		'        }' \
+		'        if (zero_dim != (es_img_warp_rgba_u8(src, dst, w, h, 0, inv_h, NULL, 0) != 0)) exit(1);' \
+		'        if (zero_dim != (es_img_warp_rgba_u8(src, dst, w, h, 1, NULL, stroke, 1) != 0)) exit(1);' \
+		'        for (int m = 0; m <= 8; ++m) {' \
+		'            int32_t r = es_img_select_morph_u8(src, ma, mb, dm, w, h, m, p8);' \
+		'            if (zero_dim ? (r == 0) : (r != 0)) exit(1);' \
+		'        }' \
+		'        for (int m = 0; m <= 7; ++m) {' \
+		'            int32_t r = es_img_retouch_rgba_u8(src, dst, ma, w, h, m, p12, pts, 2);' \
+		'            if (zero_dim ? (r == 0) : (r != 0)) exit(1);' \
+		'        }' \
+		'        free(src); free(dst); free(ma); free(mb); free(dm);' \
+		'    }' \
+		'}' \
+		'static void check_preproc(void) {' \
+		'    float x0[1] = {0};' \
+		'    if (es_preproc_linear_f32(x0, 0, 1, x0, NULL, 1, x0) == 0) exit(1);' \
+		'    if (es_preproc_conv2d_nchw_f32(x0, 0, 1, 1, x0, NULL, 1, 1, 1, 1, 0, 1, x0) == 0) exit(1);' \
+		'    if (es_preproc_conv_transpose2d_nchw_f32(x0, 0, 1, 1, x0, NULL, 1, 1, 1, 1, 0, x0) == 0) exit(1);' \
+		'    if (es_preproc_mhsa_f32(x0, 1, x0, 1, x0, 1, 0, 1, 1, 1, x0) == 0) exit(1);' \
+		'    if (es_preproc_im2col_nhwc_f32(x0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, x0) == 0) exit(1);' \
+		'    if (es_preproc_transpose_add_bias_f32(x0, 0, 1, NULL, 0, 1, x0) == 0) exit(1);' \
+		'    if (es_preproc_col2im_nhwc_f32(x0, 0, 1, 1, 1, 1, 1, 1, 1, 0, NULL, x0) == 0) exit(1);' \
+		'    const int32_t dims[3][3] = {{1, 1, 1}, {7, 5, 3}, {13, 11, 7}};' \
+		'    for (int i = 0; i < 3; ++i) {' \
+		'        int32_t r = dims[i][0], id = dims[i][1], od = dims[i][2];' \
+		'        float* lx = (float*)xmalloc((size_t)r * id * sizeof(float));' \
+		'        float* lw = (float*)xmalloc((size_t)od * id * sizeof(float));' \
+		'        float* lb = (float*)xmalloc((size_t)od * sizeof(float));' \
+		'        float* lo = (float*)xmalloc((size_t)r * od * sizeof(float));' \
+		'        for (int32_t k = 0; k < r * id; ++k) lx[k] = 0.1f * (float)(k % 5);' \
+		'        for (int32_t k = 0; k < od * id; ++k) lw[k] = 0.05f * (float)(k % 7);' \
+		'        for (int32_t k = 0; k < od; ++k) lb[k] = 0.01f * (float)k;' \
+		'        if (es_preproc_linear_f32(lx, r, id, lw, lb, od, lo) != 0) exit(1);' \
+		'        if (es_preproc_linear_f32(lx, r, id, lw, NULL, od, lo) != 0) exit(1);' \
+		'        free(lx); free(lw); free(lb); free(lo);' \
+		'    }' \
+		'    int32_t c_in = 4, h = 5, w = 7, c_out = 6, kh = 3, kw = 3, groups = 2;' \
+		'    float* cx = (float*)xmalloc((size_t)c_in * h * w * sizeof(float));' \
+		'    float* cw = (float*)xmalloc((size_t)c_out * (c_in / groups) * kh * kw * sizeof(float));' \
+		'    float* cb = (float*)xmalloc((size_t)c_out * sizeof(float));' \
+		'    float* co = (float*)xmalloc((size_t)c_out * h * w * sizeof(float));' \
+		'    for (int32_t k = 0; k < c_in * h * w; ++k) cx[k] = (float)(k % 9) * 0.1f;' \
+		'    for (int32_t k = 0; k < c_out * (c_in / groups) * kh * kw; ++k) cw[k] = 0.05f;' \
+		'    for (int32_t k = 0; k < c_out; ++k) cb[k] = 0.02f;' \
+		'    if (es_preproc_conv2d_nchw_f32(cx, c_in, h, w, cw, cb, c_out, kh, kw, 1, 1, groups, co) != 0) exit(1);' \
+		'    float* dw_w = (float*)xmalloc((size_t)c_in * kh * kw * sizeof(float));' \
+		'    float* dw_o = (float*)xmalloc((size_t)c_in * h * w * sizeof(float));' \
+		'    for (int32_t k = 0; k < c_in * kh * kw; ++k) dw_w[k] = 0.1f;' \
+		'    if (es_preproc_conv2d_nchw_f32(cx, c_in, h, w, dw_w, NULL, c_in, kh, kw, 1, 1, c_in, dw_o) != 0) exit(1);' \
+		'    int32_t oh = (h - 1) * 2 - 2 + 3, ow = (w - 1) * 2 - 2 + 3;' \
+		'    float* tw = (float*)xmalloc((size_t)c_in * 2 * 3 * 3 * sizeof(float));' \
+		'    float* to = (float*)xmalloc((size_t)2 * oh * ow * sizeof(float));' \
+		'    float tb[2] = {0.1f, -0.1f};' \
+		'    for (int32_t k = 0; k < c_in * 2 * 9; ++k) tw[k] = 0.05f;' \
+		'    if (es_preproc_conv_transpose2d_nchw_f32(cx, c_in, h, w, tw, tb, 2, 3, 3, 2, 1, to) != 0) exit(1);' \
+		'    float* col_t = (float*)xmalloc((size_t)5 * (c_in / groups) * 9 * sizeof(float));' \
+		'    if (es_preproc_im2col_nhwc_f32(cx, c_in / groups, h, w, h, w, 3, 3, 1, 1, 3, 5, col_t) != 0) exit(1);' \
+		'    float* yt = (float*)xmalloc((size_t)5 * 3 * sizeof(float));' \
+		'    float* yg = (float*)xmalloc((size_t)3 * 11 * sizeof(float));' \
+		'    for (int32_t k = 0; k < 15; ++k) yt[k] = 0.25f;' \
+		'    if (es_preproc_transpose_add_bias_f32(yt, 5, 3, cb, 3, 11, yg) != 0) exit(1);' \
+		'    float* c2i = (float*)xmalloc((size_t)h * w * 2 * 9 * sizeof(float));' \
+		'    for (int32_t k = 0; k < h * w * 18; ++k) c2i[k] = 0.05f;' \
+		'    if (es_preproc_col2im_nhwc_f32(c2i, h, w, 2, oh, ow, 3, 3, 2, 1, tb, to) != 0) exit(1);' \
+		'    float* qkv = (float*)xmalloc((size_t)5 * 12 * sizeof(float));' \
+		'    float* mo = (float*)xmalloc((size_t)3 * 12 * sizeof(float));' \
+		'    for (int32_t k = 0; k < 60; ++k) qkv[k] = 0.1f * (float)(k % 7);' \
+		'    if (es_preproc_mhsa_f32(qkv, 12, qkv, 12, qkv, 12, 3, 5, 12, 3, mo) != 0) exit(1);' \
+		'    free(cx); free(cw); free(cb); free(co); free(dw_w); free(dw_o);' \
+		'    free(tw); free(to); free(col_t); free(yt); free(yg); free(c2i); free(qkv); free(mo);' \
+		'}' \
+		'int main(void) {' \
+		'    check_cpu_kernels(); check_image_ops(); check_preproc();' \
+		'    printf("[test-asan] driver OK\n");' \
+		'    return 0;' \
+		'}' \
+		> "$$tmp/driver.c"; \
+	printf '%s\n' \
+		'#include <stdint.h>' \
+		'#include <stdlib.h>' \
+		'int main(void) {' \
+		'    volatile size_t idx = 7;' \
+		'    volatile uint8_t* p = (volatile uint8_t*)malloc(7);' \
+		'    if (!p) return 2;' \
+		'    p[idx] = 0x5Au;' \
+		'    free((void*)p);' \
+		'    return 0;' \
+		'}' \
+		> "$$tmp/sabotage.c"; \
+	asan_flags="-std=c11 -O1 -g -fno-omit-frame-pointer $(CPU_ORACLE_FLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all"; \
+	nice_pfx=""; if command -v nice >/dev/null 2>&1; then nice_pfx="nice -n 15"; fi; \
+	if command -v ionice >/dev/null 2>&1; then nice_pfx="$$nice_pfx ionice -c 3"; fi; \
+	$$nice_pfx $(CC) $$asan_flags -I kernels/include -I kernels/cpu \
+		"$$tmp/driver.c" kernels/cpu/es_cpu_kernels.c kernels/cpu/es_image_ops_cpu.c kernels/cpu/es_preproc_kernels.c \
+		-lm -lpthread -o "$$tmp/driver"; \
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:abort_on_error=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 "$$tmp/driver"; \
+	if [ -n "$(CPU_AVX2_ISA_FLAGS)" ] && [ -r /proc/cpuinfo ] && grep -qm1 -E '\bavx2\b' /proc/cpuinfo && grep -qm1 -E '\bfma\b' /proc/cpuinfo; then \
+		$$nice_pfx $(CC) $$asan_flags $(CPU_AVX2_ISA_FLAGS) -I kernels/include -I kernels/cpu \
+			"$$tmp/driver.c" kernels/cpu/es_cpu_kernels.c kernels/cpu/es_image_ops_cpu.c kernels/cpu/es_preproc_kernels.c \
+			-lm -lpthread -o "$$tmp/driver_avx2"; \
+		ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:abort_on_error=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 "$$tmp/driver_avx2"; \
+	fi; \
+	$$nice_pfx $(CC) -std=c11 -O1 -g -fno-omit-frame-pointer -fsanitize=address "$$tmp/sabotage.c" -o "$$tmp/sabotage"; \
+	sab_rc=0; \
+	ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:abort_on_error=0 "$$tmp/sabotage" >"$$tmp/sab.log" 2>&1 || sab_rc=$$?; \
+	if [ "$$sab_rc" -eq 0 ] || ! grep -q "heap-buffer-overflow" "$$tmp/sab.log"; then \
+		echo "[test-asan] FAIL: 1-byte overrun sabotage did not trigger ASan heap-buffer-overflow (rc=$$sab_rc)" >&2; \
+		cat "$$tmp/sab.log" >&2; \
+		exit 1; \
+	fi; \
+	echo "[test-asan] PASS: ASan/UBSan headers + real C11 driver (0/1/odd/non-aligned dims) + 1-byte overrun sabotage aborted (rc=$$sab_rc)"
 
 # Exported ABI-only stub shared library for minimal relink testing (A2-B11).
 bin/libes_kernels_stub.so: $(ARCH_SO)

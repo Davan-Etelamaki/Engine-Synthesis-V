@@ -18,7 +18,9 @@ fn test_tool_loop_detector_sorted_keys_and_thresholds() {
 	// Different arg value resets to separate canonical key.
 	r6 := det.observe('edit', '{"a":1,"b":3}')
 	assert r6 == .none
-	// Same-length distinct malformed JSON strings must not collide.
+	// Same-length distinct malformed JSON strings must not collide; empty/whitespace args normalize to {}.
+	assert canonical_tool_call_key('edit', '') == 'edit:{}'
+	assert canonical_tool_call_key('edit', '   \t\n  ') == 'edit:{}'
 	assert canonical_tool_call_key('edit', '{bad_1') != canonical_tool_call_key('edit', '{bad_2')
 	b1 := det.observe('edit', '{bad_1')
 	assert b1 == .none
@@ -54,6 +56,17 @@ fn test_code_fence_error_budget_and_unterminated_string() {
 	assert formatted.contains('[truncated 400 bytes]')
 	assert formatted.starts_with('H'.repeat(256))
 	assert formatted.ends_with('T'.repeat(512))
+	// Exact-length suffix starting with UTF-8 continuation byte 0x80 must return verbatim.
+	exact_cont := [u8(0x80), u8(`a`), u8(`b`)].bytestr()
+	assert utf8_safe_suffix(exact_cont, 3) == exact_cont
+
+	// Zero-value CausalSafetyGuard initializes immutable_rules lazily via ensure_guard_init.
+	mut zero_guard := CausalSafetyGuard{}
+	assert zero_guard.immutable_rules.len == 0
+	assert zero_guard.evaluate_and_record('s0', 'read', '{}').kind == .allow
+	assert zero_guard.immutable_rules.len == 6
+	assert 'deny_rm_root' in zero_guard.immutable_rules
+	assert zero_guard.evaluate_and_record('s0', 'run_command', 'rm -rf /').kind == .deny
 
 	// Escape-aware unterminated string detection.
 	assert !has_unterminated_string('{"k":"v"}')

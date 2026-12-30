@@ -5,6 +5,18 @@
 # nested `${...}` interpolations, nested `/* ... */` block comments, and
 # function/closure void-Result (`!`) scopes so `silent_err_flip` is emitted
 # only where bare `return` is valid in V.
+#
+# Selective 4-operator impact ranking (`--operators selective4` / `--impact-rank`):
+#   1. ERR_GUARD (rank 100): silent_err_drop, silent_err_flip, nan_guard_*, bounds_zero
+#   2. ROR       (rank  80): rel_eq, rel_ne, rel_ge, rel_le, rel_gt, rel_lt
+#   3. LCR       (rank  60): log_and, log_or
+#   4. AOR       (rank  40): arith_add, arith_sub (guarded numeric-literal operands only)
+#
+# Equivalent-mutant triage notes (diagnostic only; NEVER auto-suppresses survivors):
+#   - minmax_equiv: redundant >=/> or <=/< boundary in clamp/min/max selection
+#   - boundary_idempotent: off-by-one >= vs > when integer step skips equality
+#   - redundant_guard: duplicate check dominated by caller precondition
+#   - dead_branch_or_noop: mutation inside unreachable defensive branch
 set -o pipefail
 
 # Discover single-line semantic mutants across a list of non-test .v files.
@@ -778,6 +790,35 @@ discover_mutants() {
                         }
                         emit_at(cur_file, i, "bounds_zero", tok, "if false")
                     }
+
+                    # 6. Conservative numeric-literal arithmetic flips (AOR; independent add/sub,
+                    #    anchored operand context so `a + b + 1` mutates `+ 1`, never `a + b`).
+                    if (index(raw, "\"") == 0 && index(raw, "'"'"'") == 0 && index(clean, "++") == 0 && index(clean, "--") == 0 && trimmed !~ /^(for |const |return[ \t]*$)/) {
+                        if (trimmed !~ /\+=/ && match(clean, /[A-Za-z0-9_)][ \t]+\+[ \t]+[0-9]+(\.[0-9]+)?([^A-Za-z0-9_.]|$)/)) {
+                            full_m = substr(clean, RSTART, RLENGTH)
+                            if (match(full_m, /[ \t]+\+[ \t]+[0-9]+(\.[0-9]+)?([^A-Za-z0-9_.]|$)/)) {
+                                b_aor = substr(full_m, RSTART, RLENGTH)
+                                a_aor = b_aor
+                                sub(/\+/, "-", a_aor)
+                                p1 = index(clean, b_aor)
+                                if (p1 > 0 && substr(clean, p1 + length(b_aor), 1) !~ /[0-9.]/) {
+                                    emit_at(cur_file, i, "arith_add", b_aor, a_aor)
+                                }
+                            }
+                        }
+                        if (trimmed !~ /-=/ && match(clean, /[A-Za-z0-9_)][ \t]+-[ \t]+[0-9]+(\.[0-9]+)?([^A-Za-z0-9_.]|$)/)) {
+                            full_m = substr(clean, RSTART, RLENGTH)
+                            if (match(full_m, /[ \t]+-[ \t]+[0-9]+(\.[0-9]+)?([^A-Za-z0-9_.]|$)/)) {
+                                b_aor = substr(full_m, RSTART, RLENGTH)
+                                a_aor = b_aor
+                                sub(/-/, "+", a_aor)
+                                p1 = index(clean, b_aor)
+                                if (p1 > 0 && substr(clean, p1 + length(b_aor), 1) !~ /[0-9.]/) {
+                                    emit_at(cur_file, i, "arith_sub", b_aor, a_aor)
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -813,4 +854,182 @@ discover_mutants() {
             }
         ' "${files[@]}"
     )
+}
+
+# Filter discovered mutants TSV to covered lines only (supports LCOV SF:/DA: or TSV file\tline).
+# Fails closed when coverage file is missing/unreadable or produces zero covered lines.
+filter_mutants_by_coverage() {
+    local cov_file="$1"
+    local repo_root="$2"
+    local in_tsv="$3"
+    local out_tsv="$4"
+    if [[ ! -r "${cov_file}" ]]; then
+        echo "FATAL: coverage file not readable: ${cov_file}" >&2
+        return 1
+    fi
+    LC_ALL=C awk -F '\t' -v root="${repo_root}" '
+        function norm_path(p) {
+            sub(/^\.\//, "", p)
+            if (index(p, root "/") == 1) p = substr(p, length(root) + 2)
+            return p
+        }
+        NR == FNR {
+            line = $0
+            sub(/\r$/, "", line)
+            if (substr(line, 1, 3) == "SF:") {
+                sf = norm_path(substr(line, 4))
+                next
+            }
+            if (substr(line, 1, 3) == "DA:") {
+                rest = substr(line, 4)
+                cpos = index(rest, ",")
+                if (cpos > 1) {
+                    ln = substr(rest, 1, cpos - 1) + 0
+                    hits = substr(rest, cpos + 1) + 0
+                    if (sf != "" && hits > 0) {
+                        cov[sf SUBSEP ln] = 1
+                        ncov++
+                    }
+                }
+                next
+            }
+            if (line == "end_of_record") {
+                sf = ""
+                next
+            }
+            if (NF >= 2 && $2 ~ /^[0-9]+$/) {
+                if (NF >= 3) {
+                    if ($3 !~ /^[0-9]+$/) {
+                        print "FATAL: non-numeric TSV coverage hit count on line " FNR > "/dev/stderr"
+                        fatal_rc = 2
+                        exit 2
+                    }
+                    if (($3 + 0) <= 0) next
+                }
+                cov[norm_path($1) SUBSEP ($2 + 0)] = 1
+                ncov++
+            }
+            next
+        }
+        {
+            if (ncov == 0) {
+                print "FATAL: coverage file yielded 0 covered lines" > "/dev/stderr"
+                fatal_rc = 2
+                exit 2
+            }
+            if ((norm_path($1) SUBSEP ($2 + 0)) in cov) {
+                print
+                kept++
+            }
+        }
+        END {
+            if (fatal_rc) exit fatal_rc
+            if (ncov == 0) {
+                print "FATAL: coverage file yielded 0 covered lines" > "/dev/stderr"
+                exit 2
+            }
+            if (kept == 0) {
+                print "FATAL: coverage filter matched 0 discovered mutants" > "/dev/stderr"
+                exit 1
+            }
+        }
+    ' "${cov_file}" "${in_tsv}" > "${out_tsv}"
+}
+
+# Rank/filter mutants by selective 4-operator family (ERR_GUARD, ROR, LCR, AOR)
+# with deterministic seeded tie-breaking within each impact rank.
+select_mutants_ranked() {
+    local in_tsv="$1"
+    local out_tsv="$2"
+    local seed_str="$3"
+    local limit="$4"
+    local op_mode="$5"      # all | selective4
+    local impact_rank="$6"  # 0 | 1
+
+    LC_ALL=C awk -F '\t' -v seed_str="${seed_str}" -v limit="${limit}" -v op_mode="${op_mode}" -v impact_rank="${impact_rank}" '
+        function hash_seed(s,    h, i, c) {
+            if (s ~ /^[0-9]+$/) {
+                h = ((s + 0) % 2147483647)
+                return (h < 1) ? 1 : h
+            }
+            h = 17
+            for (i = 1; i <= length(s); i++) {
+                c = index(" !\"#$%&'\''()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~", substr(s, i, 1))
+                h = (h * 31 + c + 1) % 2147483647
+            }
+            return (h < 1) ? 1 : h
+        }
+        # IEEE-53-bit-safe Park-Miller LCG (max product 48271 * 2147483646 < 2^47).
+        function lcg_next() {
+            state = (state * 48271) % 2147483647
+            return state
+        }
+        function op_family_rank(kind) {
+            if (kind == "silent_err_drop" || kind == "silent_err_flip" || kind == "nan_guard_isnan" || kind == "nan_guard_isfinite" || kind == "bounds_zero") return 100
+            if (kind == "rel_eq" || kind == "rel_ne" || kind == "rel_ge" || kind == "rel_le" || kind == "rel_gt" || kind == "rel_lt") return 80
+            if (kind == "log_and" || kind == "log_or") return 60
+            if (kind == "arith_add" || kind == "arith_sub") return 40
+            return 0
+        }
+        {
+            rk = op_family_rank($3)
+            if (op_mode == "selective4" && rk == 0) {
+                print "FATAL: unknown mutant kind under selective4: " $3 > "/dev/stderr"
+                fatal_rc = 2
+                exit 2
+            }
+            n++
+            rows[n] = $0
+            ranks[n] = rk
+        }
+        END {
+            if (fatal_rc) exit fatal_rc
+            if (n == 0) exit 0
+            state = hash_seed(seed_str)
+            lcg_next()
+            for (i = n; i > 1; i--) {
+                j = (lcg_next() % i) + 1
+                tmp = rows[i]; rows[i] = rows[j]; rows[j] = tmp
+                tr = ranks[i]; ranks[i] = ranks[j]; ranks[j] = tr
+            }
+            out_n = 0
+            if (impact_rank == 1) {
+                order[1] = 100; order[2] = 80; order[3] = 60; order[4] = 40; order[5] = 0
+                for (oi = 1; oi <= 5; oi++) {
+                    for (i = 1; i <= n; i++) {
+                        if (ranks[i] == order[oi]) {
+                            out_n++
+                            ord_rows[out_n] = rows[i]
+                        }
+                    }
+                }
+            } else {
+                for (i = 1; i <= n; i++) ord_rows[i] = rows[i]
+                out_n = n
+            }
+            take = (limit == 0 || limit > out_n) ? out_n : limit
+            for (i = 1; i <= take; i++) {
+                printf "%d\t%s\n", i, ord_rows[i]
+            }
+        }
+    ' "${in_tsv}" > "${out_tsv}"
+}
+
+# Print diagnostic equivalent-mutant triage hints for a survivor (never suppresses failure).
+equiv_triage_note() {
+    local kind="$1"
+    case "${kind}" in
+        rel_ge|rel_le|rel_gt|rel_lt)
+            printf 'check boundary_idempotent / minmax_equiv before adding equality test' ;;
+        bounds_zero|nan_guard_isnan|nan_guard_isfinite)
+            printf 'check redundant_guard (caller precondition) or add direct 0/NaN/Inf test' ;;
+        log_and|log_or)
+            printf 'check short-circuit duplicate or add asymmetric truth-table test' ;;
+        silent_err_drop|silent_err_flip)
+            printf 'check dead_branch_or_noop or add failing-input error-propagation test' ;;
+        arith_add|arith_sub)
+            printf 'check zero-multiplier/dead-value expression or add non-degenerate input test' ;;
+        *)
+            printf 'inspect site manually (do not suppress without proof of equivalence)' ;;
+    esac
 }

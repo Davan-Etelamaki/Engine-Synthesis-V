@@ -1,18 +1,20 @@
 // Cognition safety & tool-boundary guards:
 //   - Sorted-key JSON tool-loop detector (soft=3 / hard=5)
+//   - Session-scoped causal arming rules (pi-warden) + immutable deny rules
+//   - Canonical strip_shell_comments / strip_data_text pre-match stripping (agent_safety_shell_lex.v)
 //   - Code-fence suppression state (inCodeBlock)
 //   - Zero-raw-text stall enum
 //   - ErrorContextBudget (256 B head / 512 B tail, UTF-8 safe)
 //   - 6 tool exposure tiers + reserved names + banned broad prefixes
 //   - Escape-aware has_unterminated_string
-//   - Shell telemetry lexer
+//   - Shell telemetry lexer (agent_safety_shell_lex.v)
 //   - Outgoing-only PII redaction guard
 //   - PostToolUse is_error non-masking normalizer
 module parser
 
 import crypto.sha256
 import json2
-import strings
+import sync
 
 const loop_soft_threshold = 3
 const loop_hard_threshold = 5
@@ -38,11 +40,69 @@ pub enum ToolExposureTier {
 }
 
 const tool_loop_max_keys = 1024
+const causal_guard_max_sessions = 1024
+
+pub enum CausalDecisionKind {
+	allow
+	warn
+	deny
+}
+
+pub enum CausalArmKind {
+	file_edited
+	network_tainted
+}
+
+pub struct CausalDecision {
+pub:
+	kind    CausalDecisionKind
+	rule_id string
+	reason  string
+}
+
+struct CausalSessionState {
+mut:
+	file_edited     bool
+	network_tainted bool
+}
+
+// CausalSafetyGuard enforces immutable destructive-command deny rules and
+// session-scoped two-step causal arming rules (e.g., edit->apply and
+// network-fetch->exfil). Immutable rules are always evaluated first and
+// cannot be cleared by disarm_session_unlocked().
+pub struct CausalSafetyGuard {
+pub mut:
+	max_sessions int = causal_guard_max_sessions
+mut:
+	mu              &sync.Mutex = sync.new_mutex()
+	immutable_rules []string
+	sessions        map[string]CausalSessionState
+	order           []string
+	order_head      int
+}
+
+pub fn new_causal_safety_guard() CausalSafetyGuard {
+	return CausalSafetyGuard{
+		max_sessions:    causal_guard_max_sessions
+		mu:              sync.new_mutex()
+		immutable_rules: [
+			'deny_rm_root',
+			'deny_mkfs_or_dd_raw_disk',
+			'deny_fork_bomb',
+			'deny_curl_pipe_shell',
+			'deny_git_force_push_main',
+			'deny_chmod_777_root',
+		]
+		sessions:        map[string]CausalSessionState{}
+		order:           []string{}
+	}
+}
 
 pub struct ToolLoopDetector {
 mut:
 	counts map[string]int
 	order  []string
+	causal CausalSafetyGuard = new_causal_safety_guard()
 }
 
 fn canonicalize_json_any(v json2.Any) string {
@@ -84,6 +144,12 @@ pub fn canonical_tool_call_key(tool_name string, args_json string) string {
 // observe records one tool call using sorted-key canonical JSON and returns
 // StallKind.loop_soft at 3 repeats or StallKind.loop_hard at 5 repeats.
 pub fn (mut d ToolLoopDetector) observe(tool_name string, args_json string) StallKind {
+	d.causal.ensure_guard_init()
+	decision := d.causal.evaluate_and_record('default', tool_name, args_json)
+	if decision.kind == .deny {
+		eprintln('[agent_safety] causal_deny rule=${decision.rule_id} reason=${decision.reason}')
+		return .loop_hard
+	}
 	key := canonical_tool_call_key(tool_name, args_json)
 	if key in d.counts {
 		idx := d.order.index(key)
@@ -200,115 +266,277 @@ pub fn has_unterminated_string(s string) bool {
 	return in_str
 }
 
-pub struct ShellSegment {
-pub:
-	argv []string
-	op   string // '', '|', '&&', '||', ';'
+fn extract_shell_command_arg(args_or_cmd string) string {
+	trimmed := args_or_cmd.trim_space()
+	if trimmed.starts_with('{') {
+		if dec := json2.decode[json2.Any](trimmed) {
+			if dec is map[string]json2.Any {
+				m := dec.as_map()
+				for k in ['command', 'cmd', 'script'] {
+					if v := m[k] {
+						if v is string {
+							return v
+						}
+					}
+				}
+				return ''
+			}
+		}
+	}
+	return args_or_cmd
 }
 
-// lex_shell_command splits a command string into quote-aware segments for
-// safe telemetry classification without executing a shell.
-pub fn lex_shell_command(cmd string) []ShellSegment {
-	mut segments := []ShellSegment{}
-	mut argv := []string{}
-	mut cur := strings.new_builder(32)
-	mut has_tok := false
-	mut in_single := false
-	mut in_double := false
-	mut escaped := false
-	mut i := 0
-	for i < cmd.len {
-		ch := cmd[i]
-		if escaped {
-			cur.write_u8(ch)
-			has_tok = true
-			escaped = false
-			i++
+fn is_shell_exec_tool(tool string) bool {
+	return tool in ['run_command', 'bash', 'shell', 'exec', 'sh', 'execute_command', 'terminal',
+		'run_shell', '']
+}
+
+fn is_causal_edit_action(tool string) bool {
+	return tool in ['edit', 'edit_file', 'write_file', 'apply_patch', 'multi_edit', 'patch',
+		'save_config']
+}
+
+fn has_dry_run_test_flag(args []string) bool {
+	for a in args {
+		if a in ['--version', '-version', '--help', '-h', '-list', '--list', '--no-run', '-n',
+			'--dry-run', '--collect-only', '--co', '-c'] {
+			return true
+		}
+	}
+	return false
+}
+
+fn is_causal_verify_action(tool string, cmd string) bool {
+	if tool in ['verify', 'verify_edit', 'run_tests', 'check_build', 'review_diff'] {
+		return true
+	}
+	if !is_shell_exec_tool(tool) || cmd.len == 0 {
+		return false
+	}
+	for seg in lex_shell_command(cmd) {
+		argv := strip_shell_wrappers(seg.argv)
+		if argv.len == 0 {
 			continue
 		}
-		if in_single {
-			if ch == `'` {
-				in_single = false
-			} else {
-				cur.write_u8(ch)
-				has_tok = true
+		base := cmd_basename(argv[0])
+		if argv.len >= 2 {
+			sub := argv[1].to_lower()
+			if (base == 'v' || base == 'go' || base == 'cargo' || base == 'make') && sub == 'test'
+				&& !has_dry_run_test_flag(argv[2..]) {
+				return true
 			}
-			i++
+		}
+		if base == 'pytest' && !has_dry_run_test_flag(argv[1..]) {
+			return true
+		}
+	}
+	return false
+}
+
+fn is_causal_apply_action(tool string, cmd string) bool {
+	if tool in ['apply', 'apply_changes', 'deploy', 'promote', 'promote_prod', 'restart',
+		'systemctl_restart'] {
+		return true
+	}
+	if !is_shell_exec_tool(tool) || cmd.len == 0 {
+		return false
+	}
+	for seg in lex_shell_command(cmd) {
+		argv := strip_shell_wrappers(seg.argv)
+		if argv.len == 0 {
 			continue
 		}
-		if in_double {
-			if ch == `\\` {
-				escaped = true
-			} else if ch == `"` {
-				in_double = false
-			} else {
-				cur.write_u8(ch)
-				has_tok = true
+		base := cmd_basename(argv[0])
+		if base == 'promote_prod.sh' {
+			return true
+		}
+		if argv.len >= 2 {
+			sub := argv[1].to_lower()
+			if (base == 'kubectl' || base == 'terraform') && sub == 'apply' {
+				return true
 			}
-			i++
-			continue
-		}
-		if ch == `\\` {
-			escaped = true
-			i++
-			continue
-		}
-		if ch == `'` {
-			in_single = true
-			has_tok = true
-			i++
-			continue
-		}
-		if ch == `"` {
-			in_double = true
-			has_tok = true
-			i++
-			continue
-		}
-		if ch == ` ` || ch == `\t` || ch == `\n` || ch == `\r` {
-			if has_tok {
-				argv << cur.str()
-				cur = strings.new_builder(32)
-				has_tok = false
+			if base == 'systemctl' && sub == 'restart' {
+				return true
 			}
-			i++
+			if base == 'git' && sub == 'push' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+fn is_causal_exfil_action(tool string, cmd string) bool {
+	if tool in ['upload', 'send_http', 'http_post'] {
+		return true
+	}
+	if !is_shell_exec_tool(tool) || cmd.len == 0 {
+		return false
+	}
+	for seg in lex_shell_command(cmd) {
+		argv := strip_shell_wrappers(seg.argv)
+		if argv.len == 0 {
 			continue
 		}
-		if ch == `;` || ch == `|` || ch == `&` {
-			if has_tok {
-				argv << cur.str()
-				cur = strings.new_builder(32)
-				has_tok = false
-			}
-			mut op := ch.ascii_str()
-			if (ch == `|` || ch == `&`) && i + 1 < cmd.len && cmd[i + 1] == ch {
-				op = if ch == `|` { '||' } else { '&&' }
-				i++
-			}
-			if argv.len > 0 {
-				segments << ShellSegment{
-					argv: argv.clone()
-					op:   op
+		base := cmd_basename(argv[0])
+		if base in ['nc', 'netcat', 'ncat', 'scp', 'rsync'] {
+			return true
+		}
+		if base == 'curl' {
+			for i, arg in argv[1..] {
+				if arg in ['-d', '--data', '--data-raw', '--data-urlencode', '--data-ascii',
+					'--data-binary', '-F', '--form', '--json', '-T', '--upload-file']
+					|| arg.starts_with('-d') || arg.starts_with('-F') || arg.starts_with('-T')
+					|| arg.starts_with('--data=') || arg.starts_with('--data-raw=')
+					|| arg.starts_with('--data-urlencode=') || arg.starts_with('--data-ascii=')
+					|| arg.starts_with('--data-binary=') || arg.starts_with('--form=')
+					|| arg.starts_with('--json=') || arg.starts_with('--upload-file=')
+					|| arg in ['-XPOST', '-XPUT', '--request=POST', '--request=PUT'] {
+					return true
 				}
-				argv.clear()
+				if (arg == '-X' || arg == '--request') && i + 2 < argv.len {
+					method := argv[i + 2].to_upper()
+					if method == 'POST' || method == 'PUT' || method == 'PATCH' {
+						return true
+					}
+				}
 			}
-			i++
+		} else if base == 'wget' {
+			for arg in argv[1..] {
+				if arg in ['--post-data', '--post-file', '--body-data', '--body-file']
+					|| arg.starts_with('--post-data=') || arg.starts_with('--post-file=')
+					|| arg.starts_with('--body-data=') || arg.starts_with('--body-file=')
+					|| arg == '--method=POST' || arg == '--method=PUT' {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+fn (mut g CausalSafetyGuard) ensure_guard_init() {
+	if g.mu == unsafe { nil } {
+		g.mu = sync.new_mutex()
+	}
+	if g.immutable_rules.len == 0 {
+		g.immutable_rules = [
+			'deny_rm_root',
+			'deny_mkfs_or_dd_raw_disk',
+			'deny_fork_bomb',
+			'deny_curl_pipe_shell',
+			'deny_git_force_push_main',
+			'deny_chmod_777_root',
+		]
+	}
+}
+
+fn (mut g CausalSafetyGuard) ensure_session_unlocked(sid string) {
+	if sid in g.sessions {
+		return
+	}
+	limit := if g.max_sessions > 0 { g.max_sessions } else { causal_guard_max_sessions }
+	for g.sessions.len >= limit && g.order_head < g.order.len {
+		old_sid := g.order[g.order_head]
+		g.order[g.order_head] = ''
+		g.order_head++
+		if old_sid.len == 0 {
 			continue
 		}
-		cur.write_u8(ch)
-		has_tok = true
-		i++
+		g.sessions.delete(old_sid)
 	}
-	if has_tok {
-		argv << cur.str()
+	if i64(g.order.len) >= i64(limit) * 2 {
+		mut compacted := []string{cap: g.sessions.len}
+		for i := g.order_head; i < g.order.len; i++ {
+			k := g.order[i]
+			if k.len > 0 && k in g.sessions {
+				compacted << k
+			}
+		}
+		g.order.clear()
+		if compacted.len > 0 {
+			g.order << compacted
+		}
+		g.order_head = 0
 	}
-	if argv.len > 0 {
-		segments << ShellSegment{
-			argv: argv.clone()
-			op:   ''
+	g.sessions[sid] = CausalSessionState{}
+	g.order << sid
+}
+
+fn (g &CausalSafetyGuard) is_armed_unlocked(sid string, arm CausalArmKind) bool {
+	st := g.sessions[sid] or { return false }
+	return match arm {
+		.file_edited { st.file_edited }
+		.network_tainted { st.network_tainted }
+	}
+}
+
+fn (mut g CausalSafetyGuard) disarm_session_unlocked(sid string, arm CausalArmKind) {
+	if mut st := g.sessions[sid] {
+		match arm {
+			.file_edited { st.file_edited = false }
+			.network_tainted { st.network_tainted = false }
+		}
+		g.sessions[sid] = st
+	}
+}
+
+// evaluate_and_record checks immutable deny rules first, then session-scoped
+// causal arming rules (edit->apply, network-fetch->exfil), and updates the
+// caller session's causal arm state under g.mu.
+pub fn (mut g CausalSafetyGuard) evaluate_and_record(session_id string, tool_name string, args_or_cmd string) CausalDecision {
+	g.ensure_guard_init()
+	sid := if session_id.trim_space().len > 0 { session_id.trim_space() } else { 'default' }
+	tool := tool_name.trim_space().to_lower()
+	shell_cmd := if is_shell_exec_tool(tool) {
+		strip_data_text(extract_shell_command_arg(args_or_cmd))
+	} else {
+		''
+	}
+	g.mu.@lock()
+	defer {
+		g.mu.unlock()
+	}
+	if shell_cmd.len > 0 {
+		if denied := check_immutable_shell_deny(shell_cmd, g.immutable_rules, 0) {
+			return denied
 		}
 	}
-	return segments
+	if g.is_armed_unlocked(sid, .file_edited) && is_causal_apply_action(tool, shell_cmd) {
+		return CausalDecision{
+			kind:    .deny
+			rule_id: 'causal_edit_then_apply'
+			reason:  'unverified_edit_armed_session'
+		}
+	}
+	if g.is_armed_unlocked(sid, .network_tainted) && is_causal_exfil_action(tool, shell_cmd) {
+		return CausalDecision{
+			kind:    .deny
+			rule_id: 'causal_network_taint_then_exfil'
+			reason:  'network_taint_armed_session'
+		}
+	}
+	if is_causal_verify_action(tool, shell_cmd) {
+		g.disarm_session_unlocked(sid, .file_edited)
+		return CausalDecision{
+			kind: .allow
+		}
+	}
+	if is_causal_edit_action(tool) {
+		g.ensure_session_unlocked(sid)
+		mut st := g.sessions[sid] or { CausalSessionState{} }
+		st.file_edited = true
+		g.sessions[sid] = st
+	}
+	if tool in ['web_fetch', 'fetch_url', 'http_get', 'browse', 'web_search'] {
+		g.ensure_session_unlocked(sid)
+		mut st := g.sessions[sid] or { CausalSessionState{} }
+		st.network_tainted = true
+		g.sessions[sid] = st
+	}
+	return CausalDecision{
+		kind: .allow
+	}
 }
 
 fn is_token_char_pii(b u8) bool {

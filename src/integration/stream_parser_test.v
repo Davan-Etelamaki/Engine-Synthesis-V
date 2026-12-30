@@ -62,7 +62,8 @@ fn make_non_repeating_chunk(chunk_idx int, size int) string {
 
 fn test_stream_parser_runaway_unclosed_tool_call_flushes_incrementally() {
 	// Runaway unclosed XML `<tool_call><function=write_file><parameter=content>`
-	// exceeding 128 KiB must flush during `feed()` instead of buffering forever.
+	// exceeding 128 KiB must fail closed during `feed()` with a structured error_code
+	// and zero raw markup leaked as `content`.
 	mut p := parser.StreamParser{}
 	d0 := p.feed('<tool_call><function=write_file><parameter=content>')
 	assert d0.len == 0
@@ -70,56 +71,97 @@ fn test_stream_parser_runaway_unclosed_tool_call_flushes_incrementally() {
 	assert p.tool_name == 'write_file'
 	assert p.cur_param == 'content'
 
-	mut flushed_during_feed := false
-	mut flushed_bytes := 0
+	mut truncated_during_feed := false
+	mut starts := 0
+	mut ends := 0
 	for i in 0 .. 33 {
 		chunk := make_non_repeating_chunk(i, 4096)
 		deltas := p.feed(chunk)
+		for d in deltas {
+			if tcd := d.tool_call_delta {
+				if tcd.is_start {
+					starts++
+				}
+				if tcd.is_end {
+					ends++
+				}
+			}
+		}
 		if i < 32 {
 			// Up to and including 128 KiB (32 * 4096 = 131072) stays buffered.
 			assert deltas.len == 0
 		} else {
-			// Chunk 33 crosses 128 KiB -> must flush immediately during `feed()`.
+			// Chunk 33 crosses 128 KiB -> must emit structured truncation error immediately.
 			assert deltas.len == 1
 			assert deltas[0].tool_call == none
-			assert deltas[0].content.len == 33 * 4096
-			flushed_during_feed = true
-			flushed_bytes += deltas[0].content.len
+			assert deltas[0].error_code == 'tool_call_truncated:131072'
+			assert deltas[0].content == ''
+			truncated_during_feed = true
 		}
 	}
-	assert flushed_during_feed
-	assert flushed_bytes == 33 * 4096
+	assert truncated_during_feed
+	assert starts == ends
 	assert !p.in_tool
 	assert p.tool_name == ''
 	assert p.cur_param == ''
 	assert p.buf.len == 0
 	assert p.close_scan_pos == 0
 
-	// Subsequent chunks after cap recovery stream immediately as `content`.
+	// Subsequent chunks after cap recovery stream immediately as `content` with zero prior leak.
 	tail_deltas := p.feed('trailing prose after cap')
 	assert tail_deltas.len == 1
 	assert tail_deltas[0].content == 'trailing prose after cap'
+	assert tail_deltas[0].error_code == ''
 	assert p.flush().len == 0
 
-	// Runaway unclosed JSON `<tool_call>{...` exceeding 128 KiB also flushes during `feed()`.
-	mut pj := parser.StreamParser{}
-	assert pj.feed('<tool_call>{"name":"write_file","arguments":{"content":"').len == 0
+	// Runaway unclosed JSON `<tool_call>{...` exceeding 128 KiB also fails closed cleanly
+	// and keeps streaming tool_call_delta start/end balanced.
+	mut pj := parser.new_streaming_tool_parser()
+	mut j_starts := 0
+	mut j_ends := 0
+	for d in pj.feed('<tool_call>{"name":"write_file","arguments":{"content":"') {
+		if tcd := d.tool_call_delta {
+			if tcd.is_start {
+				j_starts++
+			}
+			if tcd.is_end {
+				j_ends++
+			}
+		}
+	}
 	assert pj.in_tool
-	mut json_flushed := false
+	mut json_truncated := false
 	for i in 0 .. 33 {
 		chunk := make_non_repeating_chunk(100 + i, 4096)
 		deltas := pj.feed(chunk)
-		if deltas.len > 0 {
-			assert deltas[0].tool_call == none
-			assert deltas[0].content.starts_with('<tool_call>{"name":"write_file"')
-			json_flushed = true
+		mut got_err := false
+		for d in deltas {
+			assert d.tool_call == none
+			assert d.content == ''
+			if tcd := d.tool_call_delta {
+				if tcd.is_start {
+					j_starts++
+				}
+				if tcd.is_end {
+					j_ends++
+				}
+			}
+			if d.error_code.len > 0 {
+				assert d.error_code == 'tool_call_truncated:131072'
+				got_err = true
+			}
+		}
+		if got_err {
+			json_truncated = true
 			break
 		}
 	}
-	assert json_flushed
+	assert json_truncated
+	assert j_starts == j_ends && j_starts == 1
 	assert !pj.in_tool
 	assert pj.close_scan_pos == 0
-	assert pj.feed('after_json_cap').len == 1
+	after_j := pj.feed('after_json_cap')
+	assert after_j.len == 1 && after_j[0].content == 'after_json_cap'
 	assert pj.flush().len == 0
 }
 
@@ -312,12 +354,13 @@ fn test_detect_arg_repetition_loop_and_parser_wiring() {
 	flushed_x := px.feed(loop_unit)
 	assert flushed_x.len == 1
 	assert flushed_x[0].tool_call == none
-	assert flushed_x[0].content.contains(loop_unit)
+	assert flushed_x[0].content == ''
+	assert flushed_x[0].error_code == 'tool_call_repetition_loop'
 	assert !px.in_tool
 	assert px.close_scan_pos == 0
 	assert px.feed('recovered').len == 1
 
-	// Wired into StreamParser (JSON open tool call): aborts/flushes cleanly.
+	// Wired into StreamParser (JSON open tool call): fails closed cleanly with zero leak.
 	mut pj := parser.StreamParser{}
 	assert pj.feed('<tool_call>{"name":"edit","arguments":{"text":"').len == 0
 	assert pj.in_tool
@@ -325,7 +368,8 @@ fn test_detect_arg_repetition_loop_and_parser_wiring() {
 	flushed_j := pj.feed(loop_unit)
 	assert flushed_j.len == 1
 	assert flushed_j[0].tool_call == none
-	assert flushed_j[0].content.starts_with('<tool_call>{"name":"edit"')
+	assert flushed_j[0].content == ''
+	assert flushed_j[0].error_code == 'tool_call_repetition_loop'
 	assert !pj.in_tool
 	assert pj.close_scan_pos == 0
 }

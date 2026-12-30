@@ -331,12 +331,20 @@ fn test_b2_cross_gen_seal_open_crash_consistency_and_v1_compat() {
 	}
 	assert gen_tamper_err, 'tampered envelope obj_gen must fail authentication'
 
-	// Backwards-compat v1 idx_page decode path (44-byte header, unframed GCM ct).
+	// Backwards-compat v1 unframed ciphertext and v1 idx_page rejected by default (allow_legacy_v1 == false).
+	assert !ctx.allow_legacy_v1
 	mut v1_ctx := new_cold_tier_aead_context(key, 0x555, 1) or { panic(err) }
 	v1_aad := idx_page_aad_v1(1, idx_page_flag_encrypted, 'disk_tier', 0)
 	v1_subkey := v1_ctx.derive_subkey_for_gen('disk_tier', 0, 1) or { panic(err) }
 	v1_epoch, v1_nonce := v1_ctx.next_nonce_and_epoch() or { panic(err) }
 	import_gcm := aes_encrypt_v1_helper(v1_subkey, v1_nonce, v1_aad, 'legacy-v1-index'.bytes())
+	mut unframed_reject_err := false
+	_ := ctx.open_buffer('disk_tier', 0, v1_aad, v1_nonce, import_gcm) or {
+		unframed_reject_err = true
+		[]u8{}
+	}
+	assert unframed_reject_err, 'unframed legacy v1 ciphertext must be rejected when allow_legacy_v1=false'
+	assert ctx.legacy_v1_rejects() == 1 && ctx.legacy_v1_fallbacks() == 0
 	mut v1_page := []u8{len: idx_page_bytes}
 	for i := 0; i < 8; i++ {
 		v1_page[i] = idx_page_magic[i]
@@ -354,8 +362,47 @@ fn test_b2_cross_gen_seal_open_crash_consistency_and_v1_compat() {
 	for i := 0; i < import_gcm.len; i++ {
 		v1_page[idx_page_header_bytes_v1 + i] = import_gcm[i]
 	}
+	mut v1_page_reject_err := false
+	_, _ = decode_idx_page(&ctx, 'disk_tier', 0, v1_page) or {
+		v1_page_reject_err = true
+		u64(0), []u8{}
+	}
+	assert v1_page_reject_err, 'v1 idx_page must be rejected when allow_legacy_v1=false'
+	assert ctx.legacy_v1_rejects() == 2 && ctx.legacy_v1_fallbacks() == 0
+	// Explicit opt-in enables legacy v1 decode and increments fallback alarm counter exactly once.
+	ctx.allow_legacy_v1 = true
 	dec_v1_ep, dec_v1 := decode_idx_page(&ctx, 'disk_tier', 0, v1_page) or { panic(err) }
 	assert dec_v1_ep == 1 && dec_v1 == 'legacy-v1-index'.bytes()
+	assert ctx.legacy_v1_fallbacks() == 1
+	// Unencrypted legacy v1 idx_page also increments legacy_v1_fallbacks when allow_legacy_v1=true.
+	plain_v1_body := 'plain-v1-index'.bytes()
+	mut plain_v1_page := []u8{len: idx_page_bytes}
+	for i := 0; i < 8; i++ {
+		plain_v1_page[i] = idx_page_magic[i]
+	}
+	mut plain_v1_tail := []u8{cap: idx_page_header_bytes_v1 - 8}
+	append_u32_le(mut plain_v1_tail, idx_page_version_v1)
+	append_u32_le(mut plain_v1_tail, u32(0))
+	append_u64_le(mut plain_v1_tail, u64(1))
+	plain_v1_tail << []u8{len: cold_aead_nonce_len}
+	append_u32_le(mut plain_v1_tail, u32(plain_v1_body.len))
+	append_u32_le(mut plain_v1_tail, crc32c(plain_v1_body))
+	for i := 0; i < plain_v1_tail.len; i++ {
+		plain_v1_page[8 + i] = plain_v1_tail[i]
+	}
+	for i := 0; i < plain_v1_body.len; i++ {
+		plain_v1_page[idx_page_header_bytes_v1 + i] = plain_v1_body[i]
+	}
+	mut plain_v1_ctx := ColdTierAeadContext{
+		enabled:         false
+		allow_legacy_v1: true
+	}
+	_, dec_plain_v1 := decode_idx_page(&plain_v1_ctx, 'disk_tier', 0, plain_v1_page) or {
+		panic(err)
+	}
+	assert dec_plain_v1 == plain_v1_body
+	assert plain_v1_ctx.legacy_v1_fallbacks() == 1
+	ctx.allow_legacy_v1 = false
 	v1_ctx.close()
 
 	// v2 header/envelope obj_gen mismatch (even with valid CRC32C) must fail closed.
@@ -368,6 +415,24 @@ fn test_b2_cross_gen_seal_open_crash_consistency_and_v1_compat() {
 		u64(0), []u8{}
 	}
 	assert hdr_mismatch_err, 'v2 header/envelope generation mismatch must fail closed'
+
+	// Fixed-frame no-mixed-compression invariant: disallow extra flag bits and non-zero trailing bytes.
+	mut comp_flag_page := v2_page.clone()
+	comp_flag_page[12] |= u8(0x02)
+	mut comp_flag_err := false
+	_, _ = decode_idx_page(&ctx, 'disk_tier', 0, comp_flag_page) or {
+		comp_flag_err = true
+		u64(0), []u8{}
+	}
+	assert comp_flag_err, 'compression flag bit must be rejected in fixed-frame idx_page'
+	mut dirty_pad_page := v2_page.clone()
+	dirty_pad_page[idx_page_bytes - 1] = u8(0x42)
+	mut dirty_pad_err := false
+	_, _ = decode_idx_page(&ctx, 'disk_tier', 0, dirty_pad_page) or {
+		dirty_pad_err = true
+		u64(0), []u8{}
+	}
+	assert dirty_pad_err, 'non-zero trailing frame padding must be rejected'
 	ctx.close()
 
 	// 2. Crash consistency: index.bin sealed under gen=2 while index.gen still shows committed_gen=1.

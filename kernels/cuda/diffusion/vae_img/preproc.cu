@@ -19,9 +19,9 @@ __device__ __forceinline__ float rgb_to_gray(const uint8_t* rgb_in, int32_t h, i
     const int32_t cy = clamp_i32(y, 0, h - 1);
     const int32_t cx = clamp_i32(x, 0, w - 1);
     const int64_t off = (static_cast<int64_t>(cy) * w + cx) * 3;
-    return 0.299f * static_cast<float>(rgb_in[off + 0]) +
-           0.587f * static_cast<float>(rgb_in[off + 1]) +
-           0.114f * static_cast<float>(rgb_in[off + 2]);
+    return 0.2126f * static_cast<float>(rgb_in[off + 0]) +
+           0.7152f * static_cast<float>(rgb_in[off + 1]) +
+           0.0722f * static_cast<float>(rgb_in[off + 2]);
 }
 
 __device__ __forceinline__ float binom5_weight(int32_t d) {
@@ -96,46 +96,72 @@ __global__ __launch_bounds__(256) void preproc_canny_gauss_kernel(
     }
 }
 
-__global__ void preproc_canny_sobel_kernel(
+__global__ __launch_bounds__(256) void preproc_canny_sobel_kernel(
     const float* __restrict__ blur_in,
     float* __restrict__ mag_out,
     float* __restrict__ dir_out,
     int32_t h,
     int32_t w)
 {
-    const int32_t x = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
-    const int32_t y = static_cast<int32_t>(blockIdx.y * blockDim.y + threadIdx.y);
+    // 18x18 SMEM halo tile with clamp-to-edge eliminates redundant 3x3 global reads.
+    constexpr int TILE = 16;
+    constexpr int SM_W = TILE + 2;  // 18
+    __shared__ float sh[SM_W][SM_W];
+
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int tid = ty * TILE + tx;
+    const int32_t x0 = static_cast<int32_t>(blockIdx.x) * TILE - 1;
+    const int32_t y0 = static_cast<int32_t>(blockIdx.y) * TILE - 1;
+
+    for (int idx = tid; idx < SM_W * SM_W; idx += TILE * TILE) {
+        const int sy = idx / SM_W;
+        const int sx = idx - sy * SM_W;
+        const int32_t gy = clamp_i32(y0 + sy, 0, h - 1);
+        const int32_t gx = clamp_i32(x0 + sx, 0, w - 1);
+        sh[sy][sx] = blur_in[static_cast<int64_t>(gy) * w + gx];
+    }
+    __syncthreads();
+
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * TILE + tx;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * TILE + ty;
     if (x >= w || y >= h) return;
 
-    const int32_t ym = clamp_i32(y - 1, 0, h - 1);
-    const int32_t yp = clamp_i32(y + 1, 0, h - 1);
-    const int32_t xm = clamp_i32(x - 1, 0, w - 1);
-    const int32_t xp = clamp_i32(x + 1, 0, w - 1);
-
-    const float p00 = blur_in[static_cast<int64_t>(ym) * w + xm];
-    const float p01 = blur_in[static_cast<int64_t>(ym) * w + x];
-    const float p02 = blur_in[static_cast<int64_t>(ym) * w + xp];
-    const float p10 = blur_in[static_cast<int64_t>(y) * w + xm];
-    const float p12 = blur_in[static_cast<int64_t>(y) * w + xp];
-    const float p20 = blur_in[static_cast<int64_t>(yp) * w + xm];
-    const float p21 = blur_in[static_cast<int64_t>(yp) * w + x];
-    const float p22 = blur_in[static_cast<int64_t>(yp) * w + xp];
+    const float p00 = sh[ty + 0][tx + 0];
+    const float p01 = sh[ty + 0][tx + 1];
+    const float p02 = sh[ty + 0][tx + 2];
+    const float p10 = sh[ty + 1][tx + 0];
+    const float p12 = sh[ty + 1][tx + 2];
+    const float p20 = sh[ty + 2][tx + 0];
+    const float p21 = sh[ty + 2][tx + 1];
+    const float p22 = sh[ty + 2][tx + 2];
 
     const float gx = -p00 + p02 - 2.0f * p10 + 2.0f * p12 - p20 + p22;
     const float gy = -p00 - 2.0f * p01 - p02 + p20 + 2.0f * p21 + p22;
     const float mag = sqrtf(fmaf(gx, gx, gy * gy));
 
-    constexpr float RAD_TO_DEG = 57.29577951308232f;
-    float ang = atan2f(gy, gx) * RAD_TO_DEG;
-    if (ang < 0.0f) ang += 180.0f;
+    // Branch/ratio-free octant NMS using tan(22.5 deg) = sqrt(2)-1 and tan(67.5 deg) = sqrt(2)+1.
+    constexpr float kTan225 = 0.4142135623730950488f;
+    constexpr float kTan675 = 2.4142135623730950488f;
+    const float agx = fabsf(gx);
+    const float agy = fabsf(gy);
+    const bool same_sign = ((gx > 0.0f) == (gy > 0.0f)) || (gx == 0.0f) || (gy == 0.0f);
 
     float d = 0.0f;
-    if (ang >= 22.5f && ang < 67.5f) {
-        d = 1.0f;
-    } else if (ang >= 67.5f && ang < 112.5f) {
-        d = 2.0f;
-    } else if (ang >= 112.5f && ang < 157.5f) {
-        d = 3.0f;
+    if (agx == 0.0f && agy == 0.0f) {
+        d = 0.0f;
+    } else if (same_sign) {
+        if (agy >= kTan675 * agx) {
+            d = 2.0f;
+        } else if (agy >= kTan225 * agx) {
+            d = 1.0f;
+        }
+    } else {
+        if (agy > kTan675 * agx) {
+            d = 2.0f;
+        } else if (agy > kTan225 * agx) {
+            d = 3.0f;
+        }
     }
 
     const int64_t idx = static_cast<int64_t>(y) * w + x;

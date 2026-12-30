@@ -4,6 +4,9 @@
 // confinement (max_symlink_hops=40), and zero-alloc backwards in-place JSON escaping.
 module security
 
+import crypto.hmac
+import crypto.sha256
+import net.http
 import os
 import x.json2
 
@@ -281,9 +284,12 @@ fn test_security_auth_replay_proxy_manifest_and_utf8_helpers() {
 	assert ar.check_and_insert('nonce-2')
 
 	mut nr := new_http_nonce_replay_state()
-	assert check_http_nonce_replay_with_state(mut nr, '')
-	assert check_http_nonce_replay_with_state(mut nr, 'http-n1')
-	assert !check_http_nonce_replay_with_state(mut nr, 'http-n1')
+	now_s := i64(1_700_000_000)
+	assert !check_http_nonce_replay_with_ts(mut nr, '', '${now_s}', now_s, default_anti_replay_ttl_s)
+	assert check_http_nonce_replay_with_ts(mut nr, 'http-n1', '${now_s}', now_s,
+		default_anti_replay_ttl_s)
+	assert !check_http_nonce_replay_with_ts(mut nr, 'http-n1', '${now_s}', now_s,
+		default_anti_replay_ttl_s)
 
 	mut owns := new_ephemeral_run_owner_registry()
 	assert owns.owners.len == 0
@@ -488,10 +494,13 @@ fn test_auth_key_rotation_named_admin_keys_and_security_subset() {
 			assert !ar_small.check_and_insert(prev), 'prior/kicked/rotated nonce ${prev} must be rejected after inserting ${n}'
 		}
 	}
-	// Verify alternate-index hash matches lookup and kick path identically.
-	fp_test := cuckoo_fingerprint('alt-hash-check', 1)
-	assert cuckoo_alt_index_hash(fp_test) == cuckoo_alt_index_hash(fp_test)
-	assert cuckoo_alt_index_hash(fp_test) != 0
+	// Verify alternate-index hash produces distinct non-zero mixed values across inputs.
+	fp_test := cuckoo_fingerprint(ar_small.prf_key, 'alt-hash-check', 1)
+	fp_other := cuckoo_fingerprint(ar_small.prf_key, 'alt-hash-other', 1)
+	alt_a := cuckoo_alt_index_hash(fp_test)
+	alt_b := cuckoo_alt_index_hash(fp_other)
+	assert alt_a != 0 && alt_b != 0
+	assert alt_a != fp_test && alt_a != alt_b
 
 	// NO_PROXY loopback bypass + domain suffix + CIDR.
 	assert should_bypass_proxy_for_host('localhost:8080', '')
@@ -555,4 +564,408 @@ fn test_auth_key_rotation_named_admin_keys_and_security_subset() {
 	// Promoting back to writable must remove stale entry from admin_read_keys.
 	tier_store.register_named_admin_key('ops', tk, true) or { panic(err) }
 	assert tier_store.admin_write_keys.len == 1 && tier_store.admin_read_keys.len == 0
+}
+
+fn test_anti_replay_cuckoo_2cycle_prf_and_ttl_enforcement() {
+	// Per-boot CSPRNG PRF keys must differ across instances.
+	mut w_a := new_anti_replay_window(32)
+	w_b := new_anti_replay_window(32)
+	assert w_a.prf_key.len == 32 && w_b.prf_key.len == 32
+	assert w_a.prf_key != w_b.prf_key
+	assert cuckoo_fingerprint(w_a.prf_key, 'same-nonce', 1) != cuckoo_fingerprint(w_b.prf_key,
+		'same-nonce', 1)
+
+	// >= 45% total load (30 / 64 slots = 46.9%) with zero rotations/wipes.
+	for i in 0 .. 30 {
+		assert w_a.check_and_insert('load-nonce-${i}')
+	}
+	assert w_a.rotations == 0
+	for i in 0 .. 30 {
+		assert !w_a.check_and_insert('load-nonce-${i}')
+	}
+
+	// Forced 2-cycle collision on cap=16 (mask=15):
+	// seed t0[i0]=fa and t1[i1(fa)]=res_r (where res_r has i0(res_r) != i0),
+	// then insert cand_p sharing both i0 and i1(fa). The old always-t0 loop
+	// bounces cand_p <-> fa at t0[i0] forever; alternating kick & 1 evicts
+	// res_r from t1[i1(fa)] on kick 1 and places it at t0[i0(res_r)] with 0 wipes.
+	mut cyc := new_anti_replay_window(16)
+	target_i0 := 3
+	mut alt_cand := ''
+	for k := 0; k < 5000; k++ {
+		cand := 'alt-${k}'
+		fp := cuckoo_fingerprint(cyc.prf_key, cand, 1)
+		if int(fp & cyc.mask) == target_i0 && int(cuckoo_alt_index_hash(fp) & cyc.mask) != target_i0 {
+			alt_cand = cand
+			break
+		}
+	}
+	assert alt_cand.len > 0
+	fa := cuckoo_fingerprint(cyc.prf_key, alt_cand, 1)
+	i1_a := int(cuckoo_alt_index_hash(fa) & cyc.mask)
+	mut cand_p := ''
+	for k := 0; k < 20000; k++ {
+		cand := 'p2-${k}'
+		fp := cuckoo_fingerprint(cyc.prf_key, cand, 1)
+		if fp != fa && int(fp & cyc.mask) == target_i0
+			&& int(cuckoo_alt_index_hash(fp) & cyc.mask) == i1_a {
+			cand_p = cand
+			break
+		}
+	}
+	assert cand_p.len > 0
+	fp_p := cuckoo_fingerprint(cyc.prf_key, cand_p, 1)
+	mut res_cand := ''
+	mut res_r := u64(0)
+	for k := 0; k < 5000; k++ {
+		cand := 'res-${k}'
+		fp := cuckoo_fingerprint(cyc.prf_key, cand, 1)
+		if int(fp & cyc.mask) != target_i0
+			&& int(cuckoo_alt_index_hash(fp) & cyc.mask) == i1_a {
+			res_cand = cand
+			res_r = fp
+			break
+		}
+	}
+	assert res_r != 0 && res_cand.len > 0
+	mut old_t0 := []u64{len: cyc.cap}
+	mut old_t1 := []u64{len: cyc.cap}
+	old_t0[target_i0] = fa
+	old_t1[i1_a] = res_r
+	mut old_cur := fp_p
+	mut old_placed := false
+	for _ in 0 .. 8 {
+		ii0 := int(old_cur & cyc.mask)
+		if old_t0[ii0] == 0 {
+			old_t0[ii0] = old_cur
+			old_placed = true
+			break
+		}
+		ii1 := int(cuckoo_alt_index_hash(old_cur) & cyc.mask)
+		if old_t1[ii1] == 0 {
+			old_t1[ii1] = old_cur
+			old_placed = true
+			break
+		}
+		ev := old_t0[ii0]
+		old_t0[ii0] = old_cur
+		old_cur = ev
+	}
+	assert !old_placed, 'old always-t0 kick loop must hit a 2-cycle here'
+	cyc.t0[target_i0] = fa
+	cyc.t1[i1_a] = res_r
+	cyc.used = 2
+	assert cyc.check_and_insert(cand_p)
+	assert cyc.rotations == 0, 'alternating kick & 1 must break 2-cycle without wiping'
+	assert !cyc.check_and_insert(cand_p)
+	assert !cyc.check_and_insert(alt_cand)
+	assert !cyc.check_and_insert(res_cand)
+
+	// Timestamp TTL enforcement rejects stale, future, zero, and malformed timestamps before insertion.
+	mut tw := new_anti_replay_window(16)
+	now := i64(1_700_000_000)
+	assert !tw.check_and_insert_with_ts('stale', now - 301, now, 300)
+	assert !tw.check_and_insert_with_ts('future', now + 301, now, 300)
+	assert !tw.check_and_insert_with_ts('zero-ts', 0, now, 300)
+	assert !tw.check_and_insert_with_ts('bad-ttl', now, now, 0)
+	// Rejected stale nonce must NOT have been inserted.
+	assert tw.check_and_insert_with_ts('stale', now - 300, now, 300)
+	assert !tw.check_and_insert_with_ts('stale', now - 300, now, 300)
+	assert tw.check_and_insert_with_ts('edge-hi', now + 300, now, 300)
+
+	mut nr := new_http_nonce_replay_state()
+	assert !check_http_nonce_replay_with_ts(mut nr, 'n-empty', '', now, 300)
+	assert !check_http_nonce_replay_with_ts(mut nr, 'n-lead0', '01700000000', now, 300)
+	assert !check_http_nonce_replay_with_ts(mut nr, 'n-ovf', '9999999999999999999', now, 300)
+	assert !check_http_nonce_replay_with_ts(mut nr, 'n-bad', '1700000000x', now, 300)
+	assert !check_http_nonce_replay_with_ts(mut nr, 'n-bad', '-1700000000', now, 300)
+	assert !check_http_nonce_replay_with_ts(mut nr, 'n-old', '${now - 301}', now, 300)
+	assert check_http_nonce_replay_with_ts(mut nr, 'n-ok', '${now - 10}', now, 300)
+	assert !check_http_nonce_replay_with_ts(mut nr, 'n-ok', '${now - 10}', now, 300)
+
+	// ensure_initialized_locked repairs non-power-of-two cap, bad mask, and mismatched p0/p1 lengths.
+	mut damaged := new_anti_replay_window(16)
+	damaged.cap = 18
+	damaged.mask = 99
+	damaged.p0 = []u64{len: 3}
+	damaged.p1 = []u64{len: 5}
+	assert damaged.check_and_insert('repaired-nonce')
+	assert damaged.cap == 16 && damaged.mask == 15
+	assert damaged.t0.len == 16 && damaged.t1.len == 16
+	assert damaged.p0.len == 16 && damaged.p1.len == 16
+	assert !damaged.check_and_insert('repaired-nonce')
+}
+
+fn test_pairing_directional_reflection_tls_binding_and_lockout() {
+	tls_exp := '0123456789abcdef0123456789abcdef'
+	srv := Spake2PairingSession{
+		pin_code:         '482913'
+		client_nonce:     'client-nonce-001'
+		server_nonce:     'server-nonce-002'
+		service_name:     'esv-node-a'
+		port:             8888
+		role:             .server
+		tls_exporter_hex: tls_exp
+	}
+	cli := Spake2PairingSession{
+		pin_code:         '482913'
+		client_nonce:     'client-nonce-001'
+		server_nonce:     'server-nonce-002'
+		service_name:     'esv-node-a'
+		port:             8888
+		role:             .client
+		tls_exporter_hex: tls_exp
+	}
+	assert voidptr(srv.attempts) != voidptr(cli.attempts)
+	srv_commit := srv.transcript_commitment() or { panic(err) }
+	cli_commit := cli.transcript_commitment() or { panic(err) }
+	assert srv_commit != cli_commit
+
+	// Reflection attack (echoing own role commitment) MUST fail on both sides.
+	assert !srv.verify_peer_commitment(srv_commit)
+	assert !cli.verify_peer_commitment(cli_commit)
+
+	// Opposite role commitment succeeds.
+	assert srv.verify_peer_commitment(cli_commit)
+	assert cli.verify_peer_commitment(srv_commit)
+
+	// Mismatched TLS exporter binding must fail.
+	bad_tls := Spake2PairingSession{
+		pin_code:         '482913'
+		client_nonce:     'client-nonce-001'
+		server_nonce:     'server-nonce-002'
+		service_name:     'esv-node-a'
+		port:             8888
+		role:             .client
+		tls_exporter_hex: 'fedcba9876543210fedcba9876543210'
+	}
+	bad_tls_commit := bad_tls.transcript_commitment() or { panic(err) }
+	assert !srv.verify_peer_commitment(bad_tls_commit)
+
+	// Identical client/server nonces and invalid TLS exporter hex must error.
+	same_nonce := Spake2PairingSession{
+		pin_code:     '482913'
+		client_nonce: 'identical-nonce'
+		server_nonce: 'identical-nonce'
+		service_name: 'esv-node-a'
+		port:         8888
+	}
+	if _ := same_nonce.transcript_commitment() {
+		assert false, 'identical nonces must be rejected'
+	}
+	bad_hex := Spake2PairingSession{
+		pin_code:         '482913'
+		client_nonce:     'client-nonce-001'
+		server_nonce:     'server-nonce-002'
+		service_name:     'esv-node-a'
+		port:             8888
+		tls_exporter_hex: 'not-hex!'
+	}
+	if _ := bad_hex.transcript_commitment() {
+		assert false, 'invalid tls_exporter_hex must be rejected'
+	}
+	for bad_port in [0, -1, 65536] {
+		bp_sess := Spake2PairingSession{
+			pin_code:     '482913'
+			client_nonce: 'client-nonce-001'
+			server_nonce: 'server-nonce-002'
+			service_name: 'esv-node-a'
+			port:         bad_port
+		}
+		if _ := bp_sess.transcript_commitment() {
+			assert false, 'invalid port ${bad_port} must be rejected'
+		}
+	}
+
+	// Attempt lockout: 5 failed attempts permanently lock out this session even for the valid commitment.
+	locked := Spake2PairingSession{
+		pin_code:         '482913'
+		client_nonce:     'client-nonce-001'
+		server_nonce:     'server-nonce-002'
+		service_name:     'esv-node-a'
+		port:             8888
+		role:             .server
+		tls_exporter_hex: tls_exp
+	}
+	for i in 0 .. pairing_max_failed_attempts {
+		assert !locked.verify_peer_commitment('${i}'.repeat(64))
+	}
+	assert !locked.verify_peer_commitment(cli_commit), 'locked-out session must reject valid commitment'
+	// Separate session remains unaffected.
+	assert srv.verify_peer_commitment(cli_commit)
+}
+
+fn sign_raw_cookie_for_test(secret string, payload string) string {
+	mac := hmac.new(secret.bytes(), payload.bytes(), sha256.sum, sha256.block_size).hex()
+	return '${payload}.${mac}'
+}
+
+fn test_hmac_cookie_versioned_format_injection_overflow_and_epoch() {
+	secret := '0123456789abcdef-hmac-key-v1'
+	signer := HmacCookieSigner{
+		secret: secret
+		epoch:  7
+	}
+	ck := signer.sign_session('alice.ops', 2000) or { panic(err) }
+	assert ck.starts_with('v1|7|alice.ops|2000.')
+	assert signer.verify_session(ck, 1500)
+	assert !signer.verify_session(ck, 2000)
+	assert !signer.verify_session(ck, 2500)
+
+	// Epoch rotation invalidates prior-epoch cookies.
+	next_epoch := HmacCookieSigner{
+		secret: secret
+		epoch:  8
+	}
+	assert !next_epoch.verify_session(ck, 1500)
+
+	// sign_session rejects delimiters, CRLF, NUL, RFC 6265 Set-Cookie chars, whitespace, empty user, non-positive exp, and >512B payload.
+	for bad_user in ['', '   ', 'a:b', 'a|b', 'a\rb', 'a\nb', 'a\x00b', 'alice; Domain=evil', 'a=b',
+		'a,b', 'a"b', 'a\\b', 'alice\x80', 'u'.repeat(512)] {
+		if _ := signer.sign_session(bad_user, 2000) {
+			assert false, 'sign_session must reject bad user len=${bad_user.len}'
+		}
+	}
+	if _ := signer.sign_session('alice', 0) {
+		assert false, 'sign_session must reject non-positive expiry'
+	}
+
+	// verify_session rejects malformed, injected, non-ASCII-digit, leading-zero, overflow, legacy, and >512B payloads even when validly signed.
+	bad_payloads := [
+		'alice:2000',
+		'v2|7|alice|2000',
+		'v1|00|alice|2000',
+		'v1|07|alice|2000',
+		'v1|7|ali:ce|2000',
+		'v1|7|ali|ce|2000',
+		'v1|7|alice; Domain=evil|2000',
+		'v1|7|   |2000',
+		'v1|7|a=b|2000',
+		'v1|7|a,b|2000',
+		'v1|7|a"b|2000',
+		'v1|7|a\\b|2000',
+		'v1|7|alice\x80|2000',
+		'v1|7|alice\r|2000',
+		'v1|7|alice\n|2000',
+		'v1|7|alice\x00|2000',
+		'v1|7|alice|2000a',
+		'v1|7|alice|02000',
+		'v1|7|alice|9999999999999999999',
+		'v1|7|alice|+2000',
+		'v1|7|alice|-2000',
+		'v1|7|alice| 2000',
+		'v1|7a|alice|2000',
+		'v1|7|' + 'u'.repeat(510) + '|2000',
+	]
+	prev_secret := 'prev-secret-16-bytes-old-key'
+	rot_signer := HmacCookieSigner{
+		secret:       secret
+		prev_secrets: [prev_secret]
+		epoch:        7
+	}
+	for p in bad_payloads {
+		raw_ck := sign_raw_cookie_for_test(secret, p)
+		assert !signer.verify_session(raw_ck, 1500), 'verify_session must reject signed bad payload len=${p.len}'
+		prev_ck := sign_raw_cookie_for_test(prev_secret, p)
+		assert !rot_signer.verify_session(prev_ck, 1500), 'prev_secrets must reject signed bad payload len=${p.len}'
+	}
+	// Single-epoch semantics: rotating epoch revokes cookies signed with prev_secrets too.
+	valid_prev := sign_raw_cookie_for_test(prev_secret, 'v1|7|alice|2000')
+	assert rot_signer.verify_session(valid_prev, 1500)
+	revoked_rot := HmacCookieSigner{
+		secret:       secret
+		prev_secrets: [prev_secret]
+		epoch:        8
+	}
+	assert !revoked_rot.verify_session(valid_prev, 1500)
+
+	// Tampered signature byte rejected.
+	sig := ck.all_after_last('.')
+	flip := if sig[0] == `0` { '1' } else { '0' }
+	assert !signer.verify_session('${ck.all_before_last('.')}.${flip}${sig[1..]}', 1500)
+}
+
+fn test_http_security_headers_and_405_allow_contract() {
+	// 1. /admin HTML preserves no-cache + no-store and applies custom CSP + nosniff + DENY.
+	mut adm_hdr := http.new_header()
+	adm_hdr.set(.content_type, 'text/html; charset=utf-8')
+	mut adm_resp := http.new_response(status: .ok, header: adm_hdr, body: '<html></html>')
+	custom_csp := "default-src 'self'; script-src 'self' 'sha256-test'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
+	apply_http_security_headers(mut adm_resp, '/admin', custom_csp)
+	assert (adm_resp.header.get(.x_content_type_options) or { '' }) == 'nosniff'
+	assert (adm_resp.header.get(.x_frame_options) or { '' }) == 'DENY'
+	assert (adm_resp.header.get(.content_security_policy) or { '' }) == custom_csp
+	adm_cc := adm_resp.header.get(.cache_control) or { '' }
+	assert adm_cc.contains('no-cache') && adm_cc.contains('no-store')
+
+	// Case-insensitive inline <script> hashing skips src= external scripts and <scriptx>, hashes data-src=.
+	sample_html := '<scriptx>bad</scriptx><SCRIPT type="text/javascript">window.a=1;</SCRIPT><script type="module" src="/a.js"></script><script data-src="x">window.b=2;</script><script />'
+	csp_computed := compute_admin_html_csp(sample_html)
+	assert csp_computed.count("'sha256-") == 2
+	assert !csp_computed.contains('unsafe-eval')
+
+	// 2. /v1/admin/*, /admin/remote-ctl/plan, and authed JSON routes emit all 4 headers with no-store.
+	for route in ['/v1/admin/trace/activity', '/admin/remote-ctl/plan', '/v1/models', '/admin/hosts'] {
+		mut jhdr := http.new_header()
+		jhdr.set(.content_type, 'application/json')
+		mut jresp := http.new_response(status: .ok, header: jhdr, body: '{}')
+		apply_http_security_headers(mut jresp, route, '')
+		assert (jresp.header.get(.x_content_type_options) or { '' }) == 'nosniff'
+		assert (jresp.header.get(.x_frame_options) or { '' }) == 'DENY'
+		assert (jresp.header.get(.content_security_policy) or { '' }) == "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+		assert (jresp.header.get(.cache_control) or { '' }) == 'no-store'
+	}
+
+	// 3. OPTIONS preflight receives security headers; /favicon.ico preserves public caching.
+	mut opt_resp := http.new_response(status: .no_content, header: http.new_header(), body: '')
+	apply_http_security_headers(mut opt_resp, '/admin/knobs', '')
+	assert (opt_resp.header.get(.x_content_type_options) or { '' }) == 'nosniff'
+	assert (opt_resp.header.get(.x_frame_options) or { '' }) == 'DENY'
+	assert (opt_resp.header.get(.content_security_policy) or { '' }) == "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+	assert (opt_resp.header.get(.cache_control) or { '' }) == 'no-store'
+
+	mut fav_hdr := http.new_header()
+	fav_hdr.set(.cache_control, 'public, max-age=86400')
+	mut fav_resp := http.new_response(status: .no_content, header: fav_hdr, body: '')
+	apply_http_security_headers(mut fav_resp, '/favicon.ico', '')
+	assert (fav_resp.header.get(.cache_control) or { '' }) == 'public, max-age=86400'
+	assert (fav_resp.header.get(.x_content_type_options) or { '' }) == 'nosniff'
+	assert (fav_resp.header.get(.x_frame_options) or { '' }) == 'DENY'
+
+	// 4. 405 responses receive accurate Allow: headers without overwriting explicit Allow or non-405.
+	cases := {
+		'/health':                'GET, HEAD'
+		'/v1/telemetry':          'GET'
+		'/admin/session':         'POST'
+		'/admin/knobs':           'GET, HEAD, POST'
+		'/admin/remote-ctl/plan': 'GET, POST'
+		'/v1/responses/r1':       'GET, DELETE'
+		'/v1/cache/run/run1':     'GET, PUT, DELETE'
+	}
+	for route, want in cases {
+		mut r405 := http.new_response(
+			status: .method_not_allowed
+			header: http.new_header()
+			body:   ''
+		)
+		apply_allow_header_on_405(mut r405, route)
+		assert (r405.header.get(.allow) or { '' }) == want, 'route ${route} expected Allow: ${want}'
+	}
+	mut r_infer := http.new_response(
+		status: .method_not_allowed
+		header: http.new_header()
+		body:   'POST required on /custom'
+	)
+	apply_allow_header_on_405(mut r_infer, '/custom')
+	assert (r_infer.header.get(.allow) or { '' }) == 'POST'
+	mut r_200 := http.new_response(status: .ok, header: http.new_header(), body: '')
+	apply_allow_header_on_405(mut r_200, '/health')
+	assert !r_200.header.contains(.allow)
+	mut r_preset := http.new_response(
+		status: .method_not_allowed
+		header: http.new_header(key: .allow, value: 'OPTIONS')
+		body:   ''
+	)
+	apply_allow_header_on_405(mut r_preset, '/health')
+	assert (r_preset.header.get(.allow) or { '' }) == 'OPTIONS'
 }

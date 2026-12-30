@@ -106,6 +106,14 @@ fn poll_mix_f64(acc u64, v f64) u64 {
 	return poll_mix_u64(acc, math.f64_bits(v))
 }
 
+fn poll_mix_str(acc u64, s string) u64 {
+	mut h := poll_mix_u64(acc, u64(s.len))
+	for b in s {
+		h = (h ^ u64(b)) * poll_fnv_prime
+	}
+	return h
+}
+
 pub struct PollKeyOptions {
 pub:
 	include_p3_hist     bool
@@ -208,7 +216,8 @@ pub fn compute_poll_cache_key(slot int, cfg_epoch u64, kopts PollKeyOptions, ref
 	acc = poll_mix_u64(acc, u64(tel.active_slots.len))
 	acc = poll_mix_u64(acc, u64(tel.vision_cache_entries))
 	acc = poll_mix_u64(acc, u64(tel.rider_prom.len))
-	acc = poll_mix_u64(acc, u64(tel.expert_heat_mode.len))
+	acc = poll_mix_str(acc, tel.expert_heat_mode)
+	acc = poll_mix_str(acc, tel.telemetry_qmc_mode)
 	acc = poll_mix_u64(acc, u64(sm.active_jobs))
 	acc = poll_mix_u64(acc, u64(sm.prefill_jobs))
 	acc = poll_mix_u64(acc, u64(sm.decode_jobs))

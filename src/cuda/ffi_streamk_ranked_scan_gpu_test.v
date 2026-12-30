@@ -509,7 +509,8 @@ fn test_ranked_scan_reap_kdtree_lut_kernels_gpu() {
 	srs_assert_f32_finite_nz('quant_fragility_metrics', h_qm)
 
 	// 10. es_mtp_chain_graph_stage_meta_i32 (active_bs=2, padded_bs=4, num_steps=2)
-	h_pi := [i64(0), i64(1), i64(3), i64(3), i64(2), i64(1), i64(0), i64(0), i64(0), i64(0), i64(0), i64(0)]
+	h_pi := [i64(0), i64(1), i64(3), i64(3), i64(2), i64(1), i64(0), i64(0), i64(0), i64(0), i64(0),
+		i64(0)]
 	mut h_pt := []i32{len: 4 * 8}
 	for i in 0 .. h_pt.len {
 		h_pt[i] = i32(10 + i)
@@ -566,7 +567,7 @@ fn test_ranked_scan_reap_kdtree_lut_kernels_gpu() {
 	for k in 0 .. 4 {
 		mut d2 := f64(0.0)
 		for d in 0 .. 16 {
-			diff := f64(h_kdkeys[k * 16 + d] - h_nc[d])
+			diff := f64(h_kdkeys[k * 16 + d]) - f64(h_nc[d])
 			d2 += diff * diff
 		}
 		if math.sqrt(d2) > h_nrad {

@@ -365,7 +365,7 @@ es_status_t es_diff_f16_to_bf16_row_unscale(
     es_stream_t stream);
 
 /* Edge-detector conditioning preprocessor on interleaved RGB uint8 [h, w, 3].
- * Pipeline: BT.601 grayscale -> 5x5 Gaussian -> 3x3 Sobel mag/dir -> NMS + double
+ * Pipeline: BT.709 grayscale -> 5x5 Gaussian -> 3x3 Sobel mag/dir -> NMS + double
  * threshold -> 16-pass 8-neighbor hysteresis -> binary edge replicated to RGB.
  * scratch_f32: caller-owned FP32 buffer of at least 3 * h * w elements. */
 es_status_t es_diff_preproc_canny_u8(
@@ -379,7 +379,7 @@ es_status_t es_diff_preproc_canny_u8(
     es_stream_t stream);
 
 /* Binary scribble conditioning preprocessor on interleaved RGB uint8 [h, w, 3].
- * Sobel magnitude on BT.601 grayscale thresholded at >= threshold, optional square
+ * Sobel magnitude on BT.709 grayscale thresholded at >= threshold, optional square
  * dilation with radius in [0, 16], optional invert (0 or 255 -> 255 or 0), RGB out. */
 es_status_t es_diff_preproc_scribble_u8(
     const uint8_t* rgb_in,

@@ -8,6 +8,7 @@ import draft.store
 import draft.template
 import kv.core as kv_core
 import kv.gdn
+import math
 import os
 import scheduler.infra
 import storage
@@ -701,6 +702,59 @@ fn test_a5_finished_then_cancel_does_not_double_release_reused_slot() {
 	_, _ = sched.gpu_mem_info_bytes()
 	_ = sched.kv_tier_telemetry_snapshot()
 	_ = sched.model_stage_breakdown()
+	assert sched.telemetry_qmc_mode() == 'vdc_base3'
+	assert !sched.should_sample_telemetry(1, 0.0)
+	assert !sched.should_sample_telemetry(1, math.nan())
+	assert sched.should_sample_telemetry(1, 1.0)
+}
+
+fn vdc_base2_oracle(index u64) f64 {
+	mut n := index
+	mut inv := 0.5
+	mut res := 0.0
+	for n > 0 {
+		res += f64(n & u64(1)) * inv
+		n >>= 1
+		inv *= 0.5
+	}
+	return res
+}
+
+fn test_scheduler_telemetry_qmc_beats_base2_aliasing_oracle() {
+	rate := 0.25
+	n_samples := 256
+	// Power-of-2 periodic burst workload (periods 8, 16, 32, 64): base-2 VDC aliases severely.
+	for period in [u64(8), u64(16), u64(32), u64(64)] {
+		mut hits_b2 := 0
+		mut hits_b3 := 0
+		mut hits_wg := 0
+		for k := u64(0); k < u64(n_samples); k++ {
+			idx := k * period
+			if vdc_base2_oracle(idx) < rate {
+				hits_b2++
+			}
+			if qmc_should_sample(idx, rate, .vdc_base3) {
+				hits_b3++
+			}
+			if qmc_should_sample(idx, rate, .weyl_golden) {
+				hits_wg++
+			}
+		}
+		err_b2 := math.abs(f64(hits_b2) / f64(n_samples) - rate)
+		err_b3 := math.abs(f64(hits_b3) / f64(n_samples) - rate)
+		err_wg := math.abs(f64(hits_wg) / f64(n_samples) - rate)
+		assert err_b2 >= 0.50, 'expected base-2 aliasing on period=${period}, got err=${err_b2}'
+		assert err_b3 <= 0.05, 'vdc_base3 aliased on period=${period}, err=${err_b3}'
+		assert err_wg <= 0.05, 'weyl_golden aliased on period=${period}, err=${err_wg}'
+		assert err_b3 * 5.0 < err_b2 && err_wg * 5.0 < err_b2
+	}
+	// Verify QMC bounds strictly in [0, 1), including extreme u64 indices.
+	for i in [u64(0), u64(1), u64(63), u64(1_000_000_000), u64(0xFFFF_FFFF_FFFF_0001)] {
+		vb3 := qmc_sample_value(i, .vdc_base3)
+		wg := qmc_sample_value(i, .weyl_golden)
+		assert vb3 >= 0.0 && vb3 < 1.0
+		assert wg >= 0.0 && wg < 1.0
+	}
 }
 
 fn test_mtp_desync_skips_isolated_from_batch_mtp_skipped_steps() {

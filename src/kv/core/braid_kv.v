@@ -5,262 +5,6 @@ import math
 
 // BraidKV (arXiv:2612.16196): Bandwidth-demand-aware 3-tier KV placement & eviction.
 
-const braid_rls_default_l_star = 64
-const braid_rls_default_lambda = 0.96
-const braid_rls_scale_ps = 1.0e5
-const braid_rls_scale_s2 = 1.0e4
-const braid_rls_scale_s = 1.0e2
-const braid_rls_p_init = 1.0e4
-const braid_rls_p_trace_max = 1.0e8
-const braid_rls_p_diag_min = 1.0e-9
-const braid_rls_theta_bound = 1.0e9
-const braid_rls_warmup_steps = 12
-const braid_rls_mad_window = 9
-const braid_rls_mad_to_sigma = 1.4826
-const braid_rls_ewma_alpha = 0.15
-const braid_rls_shift_consec = 3
-
-pub struct BraidRlsPhase {
-pub mut:
-	theta           [4]f64
-	cov             [16]f64
-	bias_ewma       f64
-	bias_mad        f64
-	res_hist        [9]f64
-	res_count       int
-	res_head        int
-	consec_outliers int
-	outlier_sign    int
-	warmup_seen     int
-	obs_count       u64
-	initialized     bool
-}
-
-fn braid_rls_reset_cov(mut phase BraidRlsPhase) {
-	for i := 0; i < 16; i++ {
-		phase.cov[i] = 0.0
-	}
-	phase.cov[0] = braid_rls_p_init
-	phase.cov[5] = braid_rls_p_init
-	phase.cov[10] = braid_rls_p_init
-	phase.cov[15] = braid_rls_p_init
-}
-
-fn braid_rls_init_phase(a f64, b f64, c f64, d f64) BraidRlsPhase {
-	mut ph := BraidRlsPhase{
-		initialized: true
-	}
-	ph.theta[0] = a * braid_rls_scale_ps
-	ph.theta[1] = b * braid_rls_scale_s2
-	ph.theta[2] = c * braid_rls_scale_s
-	ph.theta[3] = d
-	braid_rls_reset_cov(mut ph)
-	return ph
-}
-
-fn braid_rls_scaled_features(prefix_toks int, suffix_toks int) [4]f64 {
-	p := math.max(0.0, f64(prefix_toks))
-	s := math.max(0.0, f64(suffix_toks))
-	return [
-		(p * s) / braid_rls_scale_ps,
-		(s * s) / braid_rls_scale_s2,
-		s / braid_rls_scale_s,
-		1.0,
-	]!
-}
-
-fn braid_rls_dot(theta [4]f64, x [4]f64) f64 {
-	return theta[0] * x[0] + theta[1] * x[1] + theta[2] * x[2] + theta[3] * x[3]
-}
-
-fn braid_is_finite(v f64) bool {
-	return !math.is_nan(v) && !math.is_inf(v, 0)
-}
-
-fn braid_clamp_f64(v f64, lo f64, hi f64) f64 {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
-}
-
-fn braid_phase_sigma(phase &BraidRlsPhase, y_hat f64) f64 {
-	mut mad := 0.0
-	if phase.res_count >= 3 {
-		mut abs_vals := [9]f64{}
-		n := if phase.res_count < braid_rls_mad_window {
-			phase.res_count
-		} else {
-			braid_rls_mad_window
-		}
-		for i := 0; i < n; i++ {
-			abs_vals[i] = math.abs(phase.res_hist[i])
-		}
-		for i := 1; i < n; i++ {
-			key := abs_vals[i]
-			mut j := i - 1
-			for j >= 0 && abs_vals[j] > key {
-				abs_vals[j + 1] = abs_vals[j]
-				j--
-			}
-			abs_vals[j + 1] = key
-		}
-		mad = abs_vals[n / 2]
-	}
-	mad_sigma := braid_rls_mad_to_sigma * mad
-	ewma_sigma := if phase.bias_mad > 0.0 { phase.bias_mad } else { 0.0 }
-	rel_floor := 0.02 * math.max(y_hat, 1.0)
-	return math.max(rel_floor, math.max(mad_sigma, ewma_sigma))
-}
-
-fn braid_rls_push_residual(mut phase BraidRlsPhase, err f64) {
-	phase.res_hist[phase.res_head] = err
-	phase.res_head = (phase.res_head + 1) % braid_rls_mad_window
-	if phase.res_count < braid_rls_mad_window {
-		phase.res_count++
-	}
-}
-
-fn braid_rls_enforce_cov_bounds(mut phase BraidRlsPhase) {
-	mut trace := 0.0
-	mut bad := false
-	for i := 0; i < 4; i++ {
-		for j := i + 1; j < 4; j++ {
-			avg := 0.5 * (phase.cov[i * 4 + j] + phase.cov[j * 4 + i])
-			if !braid_is_finite(avg) {
-				bad = true
-			}
-			phase.cov[i * 4 + j] = avg
-			phase.cov[j * 4 + i] = avg
-		}
-		diag := phase.cov[i * 4 + i]
-		if !braid_is_finite(diag) || diag < 0.0 {
-			bad = true
-		}
-		trace += diag
-	}
-	if bad || !braid_is_finite(trace) {
-		braid_rls_reset_cov(mut phase)
-		return
-	}
-	// Prevent covariance windup under forgetting factor lambda < 1 on singular inputs.
-	if trace > braid_rls_p_trace_max {
-		scale := braid_rls_p_trace_max / trace
-		for i := 0; i < 16; i++ {
-			phase.cov[i] *= scale
-		}
-	}
-	for i := 0; i < 4; i++ {
-		if phase.cov[i * 4 + i] < braid_rls_p_diag_min {
-			phase.cov[i * 4 + i] = braid_rls_p_diag_min
-		}
-	}
-}
-
-fn braid_rls_update_phase(mut phase BraidRlsPhase, x [4]f64, y f64, lambda f64) bool {
-	y_lin := braid_rls_dot(phase.theta, x)
-	y_hat := math.max(0.0, y_lin + phase.bias_ewma)
-	err := y - y_hat
-	if !braid_is_finite(err) || !braid_is_finite(y_hat) {
-		braid_rls_reset_cov(mut phase)
-		return false
-	}
-
-	sigma := braid_phase_sigma(phase, y_hat)
-	in_warmup := phase.warmup_seen < braid_rls_warmup_steps
-	if !in_warmup && math.abs(err) > 3.0 * sigma {
-		sign := if err >= 0.0 { 1 } else { -1 }
-		if sign == phase.outlier_sign {
-			phase.consec_outliers++
-		} else {
-			phase.outlier_sign = sign
-			phase.consec_outliers = 1
-		}
-		// Reject isolated 10x spikes; only treat >= 3 same-sign outliers as a regime shift.
-		if phase.consec_outliers < braid_rls_shift_consec {
-			return false
-		}
-		braid_rls_reset_cov(mut phase)
-		phase.bias_ewma = 0.0
-		phase.bias_mad = 0.0
-		phase.res_count = 0
-		phase.res_head = 0
-		phase.warmup_seen = 0
-		phase.consec_outliers = 0
-		phase.outlier_sign = 0
-	} else {
-		phase.consec_outliers = 0
-		phase.outlier_sign = 0
-	}
-
-	// Numerically safe Sherman-Morrison forgetting-factor RLS update.
-	mut px := [4]f64{}
-	mut xpx := 0.0
-	for i := 0; i < 4; i++ {
-		mut s := 0.0
-		for j := 0; j < 4; j++ {
-			s += phase.cov[i * 4 + j] * x[j]
-		}
-		px[i] = s
-		xpx += x[i] * s
-	}
-	denom := lambda + xpx
-	if !braid_is_finite(xpx) || !braid_is_finite(denom) || xpx < -1e-9 || denom <= 1e-12 {
-		braid_rls_reset_cov(mut phase)
-		return false
-	}
-	inv_denom := 1.0 / denom
-	inv_lambda := 1.0 / lambda
-	e_rls := y - braid_rls_dot(phase.theta, x)
-	mut gain := [4]f64{}
-	mut next_theta := [4]f64{}
-	for i := 0; i < 4; i++ {
-		g := px[i] * inv_denom
-		nt := phase.theta[i] + g * e_rls
-		if !braid_is_finite(g) || !braid_is_finite(nt) {
-			braid_rls_reset_cov(mut phase)
-			return false
-		}
-		gain[i] = g
-		next_theta[i] = braid_clamp_f64(nt, -braid_rls_theta_bound, braid_rls_theta_bound)
-	}
-	mut next_cov := [16]f64{}
-	for i := 0; i < 4; i++ {
-		for j := 0; j < 4; j++ {
-			v := (phase.cov[i * 4 + j] - gain[i] * px[j]) * inv_lambda
-			if !braid_is_finite(v) {
-				braid_rls_reset_cov(mut phase)
-				return false
-			}
-			next_cov[i * 4 + j] = v
-		}
-	}
-	phase.theta = next_theta
-	phase.cov = next_cov
-	braid_rls_enforce_cov_bounds(mut phase)
-
-	// Outlier-clamped (+/- 3*sigma) residual bias EWMA and robust scale tracker.
-	post_err := y - braid_rls_dot(phase.theta, x)
-	if braid_is_finite(post_err) {
-		clamped_post := braid_clamp_f64(post_err, -3.0 * sigma, 3.0 * sigma)
-		phase.bias_ewma = braid_clamp_f64((1.0 - braid_rls_ewma_alpha) * phase.bias_ewma +
-			braid_rls_ewma_alpha * clamped_post, -braid_rls_theta_bound, braid_rls_theta_bound)
-	}
-	if in_warmup {
-		phase.bias_mad = 0.8 * phase.bias_mad + 0.2 * math.min(math.abs(err), 0.5 * math.max(y, 1.0))
-	} else {
-		phase.bias_mad = (1.0 - braid_rls_ewma_alpha) * phase.bias_mad +
-			braid_rls_ewma_alpha * math.min(math.abs(err), 3.0 * sigma)
-	}
-	braid_rls_push_residual(mut phase, err)
-	phase.warmup_seen++
-	phase.obs_count++
-	return true
-}
-
 pub struct BraidComputeModel {
 pub mut:
 	a           f64
@@ -319,15 +63,14 @@ pub fn default_braid_compute_model(gpu_class string) BraidComputeModel {
 	}
 	m.l_star = braid_rls_default_l_star
 	m.lambda = braid_rls_default_lambda
-	m.decode_rls = braid_rls_init_phase(m.a, m.b, m.c, m.d)
-	m.prefill_rls = braid_rls_init_phase(m.a, m.b, m.c, m.d)
+	m.decode_rls = braid_rls_init_phase_mode(m.a, m.b, m.c, m.d, false)
+	m.prefill_rls = braid_rls_init_phase_mode(m.a, m.b, m.c, m.d, true)
 	return m
 }
 
-// observe_compute updates the 2-phase (decode / prefill_fast split at L*) forgetting-factor
-// RLS compute model and +/-3*sigma outlier-clamped residual bias calibrator on clean
-// single-request (concurrent_active == 1) steps only. Initial static priors m.a..m.d
-// remain untouched so neither phase overwrites the other's baseline.
+// observe_compute updates the 2-phase (decode / prefill_fast split at L*) orthonormal
+// Legendre + Givens QR-RLS compute model with 2-guard-cell CA-CFAR and covariate-vs-concept
+// drift gating on clean single-request (concurrent_active == 1) steps only.
 pub fn (mut m BraidComputeModel) observe_compute(prefix_toks int, suffix_toks int, elapsed_us f64, concurrent_active int) bool {
 	if concurrent_active != 1 || !braid_is_finite(elapsed_us) || elapsed_us <= 0.0 {
 		return false
@@ -338,18 +81,18 @@ pub fn (mut m BraidComputeModel) observe_compute(prefix_toks int, suffix_toks in
 	} else {
 		braid_rls_default_lambda
 	}
-	if !m.decode_rls.initialized {
-		m.decode_rls = braid_rls_init_phase(m.a, m.b, m.c, m.d)
+	if !m.decode_rls.initialized || !m.decode_rls.qr_ready {
+		m.decode_rls = braid_rls_init_phase_mode(m.a, m.b, m.c, m.d, false)
 	}
-	if !m.prefill_rls.initialized {
-		m.prefill_rls = braid_rls_init_phase(m.a, m.b, m.c, m.d)
+	if !m.prefill_rls.initialized || !m.prefill_rls.qr_ready {
+		m.prefill_rls = braid_rls_init_phase_mode(m.a, m.b, m.c, m.d, true)
 	}
-	x := braid_rls_scaled_features(prefix_toks, suffix_toks)
 	is_decode := suffix_toks <= eff_l_star
+	x := braid_legendre_features(prefix_toks, suffix_toks, !is_decode)
 	ok := if is_decode {
-		braid_rls_update_phase(mut m.decode_rls, x, elapsed_us, eff_lambda)
+		braid_qr_rls_update_phase(mut m.decode_rls, x, elapsed_us, eff_lambda)
 	} else {
-		braid_rls_update_phase(mut m.prefill_rls, x, elapsed_us, eff_lambda)
+		braid_qr_rls_update_phase(mut m.prefill_rls, x, elapsed_us, eff_lambda)
 	}
 	if ok {
 		m.obs_count++
@@ -357,14 +100,14 @@ pub fn (mut m BraidComputeModel) observe_compute(prefix_toks int, suffix_toks in
 	return ok
 }
 
-// Eq. 1: M_C(p, s) = a*p*s + b*s^2 + c*s + d (+ phase-specific bias when RLS is active)
+// Eq. 1: M_C(p, s) = a*p*s + b*s^2 + c*s + d (+ phase-specific bias when QR-RLS is active)
 pub fn (m BraidComputeModel) predict_us(prefix_toks int, suffix_toks int) f64 {
 	eff_l_star := if m.l_star > 0 { m.l_star } else { braid_rls_default_l_star }
 	is_decode := suffix_toks <= eff_l_star
 	ph := if is_decode { m.decode_rls } else { m.prefill_rls }
-	val := if ph.initialized && ph.obs_count > 0 {
-		x := braid_rls_scaled_features(prefix_toks, suffix_toks)
-		braid_rls_dot(ph.theta, x) + ph.bias_ewma
+	val := if ph.initialized && ph.qr_ready && ph.obs_count > 0 {
+		x := braid_legendre_features(prefix_toks, suffix_toks, !is_decode)
+		braid_legendre_dot(ph.qr_theta, x) + ph.bias_ewma
 	} else {
 		p := if prefix_toks > 0 { f64(prefix_toks) } else { 0.0 }
 		s := if suffix_toks > 0 { f64(suffix_toks) } else { 0.0 }
@@ -459,18 +202,16 @@ pub fn (mut m BraidTierBandwidthModel) update_observed(tier PageLocation, blocks
 				m.dram_alpha_us = (1.0 - alpha) * m.dram_alpha_us + alpha * elapsed_us
 				return
 			}
-			eff_us := elapsed_us - m.dram_alpha_us
-			obs_bw := bytes / eff_us
-			m.dram_bw_bytes_per_us = (1.0 - alpha) * m.dram_bw_bytes_per_us + alpha * obs_bw
+			m.dram_bw_bytes_per_us = (1.0 - alpha) * m.dram_bw_bytes_per_us +
+				alpha * (bytes / (elapsed_us - m.dram_alpha_us))
 		}
 		.disk {
 			if elapsed_us <= m.ssd_alpha_us {
 				m.ssd_alpha_us = (1.0 - alpha) * m.ssd_alpha_us + alpha * elapsed_us
 				return
 			}
-			eff_us := elapsed_us - m.ssd_alpha_us
-			obs_bw := bytes / eff_us
-			m.ssd_bw_bytes_per_us = (1.0 - alpha) * m.ssd_bw_bytes_per_us + alpha * obs_bw
+			m.ssd_bw_bytes_per_us = (1.0 - alpha) * m.ssd_bw_bytes_per_us +
+				alpha * (bytes / (elapsed_us - m.ssd_alpha_us))
 		}
 		.vram {}
 	}
@@ -805,13 +546,7 @@ fn plan_braid_layout_with_budget(num_blocks int, reserve_chunk_pages int, budget
 		dram_bw := if ml.dram_bw_bytes_per_us > 1e-6 { ml.dram_bw_bytes_per_us } else { 1.0 }
 		x_ssd := int(math.floor(((eff_budget - ml.ssd_alpha_us) * ssd_bw) / ml.bytes_per_block))
 		x_dram := int(math.floor(((eff_budget - ml.dram_alpha_us) * dram_bw) / ml.bytes_per_block))
-		mut cand_x := if x_ssd < x_dram { x_ssd } else { x_dram }
-		if cand_x > max_offload {
-			cand_x = max_offload
-		}
-		if cand_x < 0 {
-			cand_x = 0
-		}
+		mut cand_x := int(braid_clamp_f64(f64(if x_ssd < x_dram { x_ssd } else { x_dram }), 0.0, f64(max_offload)))
 		if cand_x > 0 && ml.layout_load_us(n - cand_x, 0, cand_x) > budget {
 			cand_x--
 		} else if cand_x < max_offload && ml.layout_load_us(n - cand_x - 1, 0, cand_x + 1) <= budget {
@@ -819,19 +554,12 @@ fn plan_braid_layout_with_budget(num_blocks int, reserve_chunk_pages int, budget
 		}
 		best_x = cand_x
 	}
-
 	mut best_d := 0
 	rem := max_offload - best_x
 	if rem > 0 && ml.bytes_per_block > 0.0 && eff_budget >= ml.dram_alpha_us {
 		dram_bw := if ml.dram_bw_bytes_per_us > 1e-6 { ml.dram_bw_bytes_per_us } else { 1.0 }
 		max_dx := int(math.floor(((eff_budget - ml.dram_alpha_us) * dram_bw) / ml.bytes_per_block))
-		mut cand_d := max_dx - best_x
-		if cand_d > rem {
-			cand_d = rem
-		}
-		if cand_d < 0 {
-			cand_d = 0
-		}
+		mut cand_d := int(braid_clamp_f64(f64(max_dx - best_x), 0.0, f64(rem)))
 		if cand_d > 0 && ml.layout_load_us(n - best_x - cand_d, cand_d, best_x) > budget {
 			cand_d--
 		} else if cand_d < rem && ml.layout_load_us(n - best_x - cand_d - 1, cand_d + 1, best_x) <= budget {
@@ -1105,18 +833,9 @@ pub fn (mut mgr BraidKvManager) register_request(req_id string, prefix_toks int,
 
 pub fn (mut m BraidKvManager) unregister_request(req_id string) bool {
 	entry := m.requests[req_id] or { return false }
-	m.total_hbm_blocks -= entry.layout.hbm_blocks
-	m.total_dram_blocks -= entry.layout.dram_blocks
-	m.total_ssd_blocks -= entry.layout.ssd_blocks
-	if m.total_hbm_blocks < 0 {
-		m.total_hbm_blocks = 0
-	}
-	if m.total_dram_blocks < 0 {
-		m.total_dram_blocks = 0
-	}
-	if m.total_ssd_blocks < 0 {
-		m.total_ssd_blocks = 0
-	}
+	m.total_hbm_blocks = int(math.max(0.0, f64(m.total_hbm_blocks - entry.layout.hbm_blocks)))
+	m.total_dram_blocks = int(math.max(0.0, f64(m.total_dram_blocks - entry.layout.dram_blocks)))
+	m.total_ssd_blocks = int(math.max(0.0, f64(m.total_ssd_blocks - entry.layout.ssd_blocks)))
 	m.requests.delete(req_id)
 	return true
 }
@@ -1203,6 +922,7 @@ pub fn (mut mgr BraidKvManager) select_eviction(from_tier PageLocation) ?BraidEv
 		return none
 	}
 
+	// Single HBM/RAM layout update.
 	mut updated := mgr.requests[best_req]
 	if from_tier == .vram {
 		updated.layout.hbm_blocks--
@@ -1245,13 +965,8 @@ pub fn (mut mgr BraidKvManager) check_lru_safety_valve(used_blocks int, capacity
 		entries << e
 	}
 	entries.sort(a.last_access < b.last_access)
-	mut evict_n := int(math.ceil(f64(entries.len) * mgr.lru_evict_fraction))
-	if evict_n < 1 {
-		evict_n = 1
-	}
-	if evict_n > entries.len {
-		evict_n = entries.len
-	}
+	mut evict_n := int(braid_clamp_f64(math.ceil(f64(entries.len) * mgr.lru_evict_fraction), 1.0,
+		f64(entries.len)))
 	mut evicted := []string{cap: evict_n}
 	for i := 0; i < evict_n; i++ {
 		rid := entries[i].req_id
@@ -1261,11 +976,7 @@ pub fn (mut mgr BraidKvManager) check_lru_safety_valve(used_blocks int, capacity
 			demote_n := if e.layout.hbm_blocks > 1 { (e.layout.hbm_blocks + 1) / 2 } else { 1 }
 			e.layout.hbm_blocks -= demote_n
 			e.layout.dram_blocks += demote_n
-			mgr.total_hbm_blocks = if mgr.total_hbm_blocks >= demote_n {
-				mgr.total_hbm_blocks - demote_n
-			} else {
-				0
-			}
+			mgr.total_hbm_blocks = int(math.max(0.0, f64(mgr.total_hbm_blocks - demote_n)))
 			mgr.total_dram_blocks += demote_n
 			refresh_entry_penalties(mut e, mgr.mc, &mgr.ml)
 			mgr.requests[rid] = e
@@ -1280,11 +991,11 @@ pub fn (mut mgr BraidKvManager) check_lru_safety_valve(used_blocks int, capacity
 
 // Zero-replica 3-stream layerwise store-load-compute overlapped swap plan.
 pub fn (mgr &BraidKvManager) plan_overlapped_swap_slots(need_prefix_blocks int, free_hbm_slots int) OverlappedSwapPlan {
-	need := if need_prefix_blocks > 0 { need_prefix_blocks } else { 0 }
-	free_slots := if free_hbm_slots > 0 { free_hbm_slots } else { 0 }
-	reserve := if mgr.reserve_chunk_pages > 0 { mgr.reserve_chunk_pages } else { 0 }
-	usable_free := if free_slots > reserve { free_slots - reserve } else { 0 }
-	evict_needed := if need > usable_free { need - usable_free } else { 0 }
+	need := int(math.max(0.0, f64(need_prefix_blocks)))
+	free_slots := int(math.max(0.0, f64(free_hbm_slots)))
+	reserve := int(math.max(0.0, f64(mgr.reserve_chunk_pages)))
+	usable_free := int(math.max(0.0, f64(free_slots - reserve)))
+	evict_needed := int(math.max(0.0, f64(need - usable_free)))
 	return OverlappedSwapPlan{
 		need_prefix_blocks:       need
 		free_hbm_slots:           free_slots

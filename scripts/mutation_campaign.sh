@@ -27,6 +27,12 @@ if [[ ! -f "${REPO_ROOT}/scripts/lib/verify_cov/mutation_discover.sh" ]]; then
 fi
 # shellcheck source=lib/verify_cov/mutation_discover.sh
 source "${REPO_ROOT}/scripts/lib/verify_cov/mutation_discover.sh"
+if [[ ! -f "${REPO_ROOT}/scripts/lib/verify_cov/mutation_baseline.sh" ]]; then
+    echo "FATAL: missing ${REPO_ROOT}/scripts/lib/verify_cov/mutation_baseline.sh" >&2
+    exit 2
+fi
+# shellcheck source=lib/verify_cov/mutation_baseline.sh
+source "${REPO_ROOT}/scripts/lib/verify_cov/mutation_baseline.sh"
 
 DEFAULT_DIRS="src/cognition,src/kv,src/scheduler,src/tokenizer,src/diffusion,src/server,src/loader,src/model,src/draft,src/weight_reader,src/cuda,src/multimodal"
 DIRS_RAW=()
@@ -53,6 +59,9 @@ OUT_FILE="/tmp/esv_mutation_report.jsonl"
 TIMEOUT_SEC=28
 MAX_FALLBACK_TESTS=6
 AFFECTED_TESTS=0
+COVERAGE_FILE=""
+OP_MODE="all"
+IMPACT_RANK=0
 SELF_TEST=0
 INTERNAL_RUN_ONE=0
 INTERNAL_SNAP=""
@@ -78,213 +87,14 @@ Options:
   --out <path>         JSONL output path (default: /tmp/esv_mutation_report.jsonl).
   --timeout <sec>      Per-mutant test timeout in seconds (default: 28; +2s kill grace <= 30s).
   --affected-tests     Prefer solution_graph --affected-tests when available.
+  --coverage <path>    Restrict mutation sites to covered lines (LCOV SF:/DA: or TSV file\tline).
+  --operators <mode>   all (default) or selective4 (ERR_GUARD, ROR, LCR, AOR).
+  --impact-rank        Rank mutants by fault impact (ERR_GUARD > ROR > LCR > AOR) before limit.
+  --repo <dir>         Override repository root (default: parent of scripts/).
   --self-test          Run isolated smoke test proving baseline pass, killed mutant, and cleanup.
   -h, --help           Show this help message.
 EOF
 }
-
-# Build a clean worker sandbox sharing read-only repo artifacts and copying only
-# the target package directory (so V never resolves realpath symlinks back to
-# the unmutated snapshot directory when compiling sibling test/source files).
-setup_worker_sandbox() {
-    local snap_root="$1"
-    local worker_dir="$2"
-    local rel_file="$3"
-    local rel_dir
-    rel_dir="$(dirname "${rel_file}")"
-
-    rm -rf "${worker_dir}/src"
-    mkdir -p "${worker_dir}/src"
-
-    local entry name
-    for entry in "${snap_root}/repo/"*; do
-        [[ -e "${entry}" || -L "${entry}" ]] || continue
-        name="$(basename "${entry}")"
-        if [[ "${name}" == "src" ]]; then
-            continue
-        fi
-        ln -sfn "${entry}" "${worker_dir}/${name}"
-    done
-
-    local src_entry src_name
-    local pkg_name="${rel_dir#src/}"
-    if [[ "${rel_dir}" == "src" ]]; then
-        cp -a "${snap_root}/repo/src/." "${worker_dir}/src/"
-    else
-        local parent_rel="src"
-        local remaining="${pkg_name}"
-        local seg
-        while [[ -n "${remaining}" ]]; do
-            if [[ "${remaining}" == */* ]]; then
-                seg="${remaining%%/*}"
-                remaining="${remaining#*/}"
-            else
-                seg="${remaining}"
-                remaining=""
-            fi
-            for src_entry in "${snap_root}/repo/${parent_rel}/"*; do
-                [[ -e "${src_entry}" || -L "${src_entry}" ]] || continue
-                src_name="$(basename "${src_entry}")"
-                if [[ "${src_name}" == "${seg}" ]]; then
-                    continue
-                fi
-                mkdir -p "${worker_dir}/${parent_rel}"
-                ln -sfn "${src_entry}" "${worker_dir}/${parent_rel}/${src_name}"
-            done
-            parent_rel="${parent_rel}/${seg}"
-        done
-        mkdir -p "$(dirname "${worker_dir}/${rel_dir}")"
-        cp -a "${snap_root}/repo/${rel_dir}" "${worker_dir}/${rel_dir}"
-    fi
-}
-
-# Apply a single mutation (replace 1st occurrence outside strings/comments on line L).
-apply_mutant_to_file() {
-    local src_file="$1"
-    local dst_file="$2"
-    local target_line="$3"
-    local kind="$4"
-    local before_tok="$5"
-    local after_tok="$6"
-
-    LC_ALL=C awk -v tline="${target_line}" -v kind="${kind}" -v btok="${before_tok}" -v atok="${after_tok}" '
-        function replace_outside_strings(line, needle, repl,    out, n, i, ch, nxt, in_sq, in_dq, done, nlen) {
-            out = ""
-            n = length(line)
-            nlen = length(needle)
-            in_sq = 0
-            in_dq = 0
-            done = 0
-            i = 1
-            while (i <= n) {
-                ch = substr(line, i, 1)
-                nxt = (i < n) ? substr(line, i + 1, 1) : ""
-                if (!in_sq && !in_dq && ch == "/" && nxt == "/") {
-                    out = out substr(line, i)
-                    break
-                }
-                if (!in_sq && ch == "\\") {
-                    if (in_dq && i < n) {
-                        out = out ch nxt
-                        i += 2
-                        continue
-                    }
-                }
-                if (!in_dq && ch == "'"'"'") {
-                    in_sq = !in_sq
-                    out = out ch
-                    i++
-                    continue
-                }
-                if (!in_sq && ch == "\"") {
-                    in_dq = !in_dq
-                    out = out ch
-                    i++
-                    continue
-                }
-                if (!in_sq && !in_dq && !done && nlen > 0 && substr(line, i, nlen) == needle) {
-                    out = out repl
-                    i += nlen
-                    done = 1
-                    continue
-                }
-                out = out ch
-                i++
-            }
-            return out
-        }
-        NR == tline {
-            if (kind == "nan_guard_isnan" || kind == "nan_guard_isfinite" || kind == "bounds_zero" || kind == "silent_err_drop" || kind == "silent_err_flip") {
-                print replace_outside_strings($0, btok, atok)
-            } else {
-                print replace_outside_strings($0, btok, atok)
-            }
-            next
-        }
-        { print }
-    ' "${src_file}" > "${dst_file}"
-}
-
-# Check if a compiler/test log looks like a V compile error rather than a test failure.
-classify_result() {
-    local rc="$1"
-    local log_file="$2"
-    if [[ "${rc}" -eq 124 || "${rc}" -eq 137 ]]; then
-        printf 'TIMEOUT'
-        return 0
-    fi
-    if [[ "${rc}" -eq 0 ]]; then
-        printf 'SURVIVED'
-        return 0
-    fi
-    if LC_ALL=C grep -Eq '(^|[^a-zA-Z])error: |builder error:|compilation failed|cannot compile|failed to compile|expected .* but got|undefined ident|cannot assign|mismatched types|cannot use .* as|unknown method or field|unused variable' "${log_file}" 2>/dev/null; then
-        # Exclude pure runtime test assertion lines that happen to say "error:"
-        if ! LC_ALL=C grep -Eq 'FAIL[[:space:]]+\[|left value:|right value:|assert[[:space:]]' "${log_file}" 2>/dev/null; then
-            printf 'COMPILE_ERR'
-            return 0
-        fi
-    fi
-    printf 'KILLED'
-}
-
-# Detect whether target_line lies inside a `$if cuda ? { ... }` block.
-is_line_in_cuda_if_block() {
-    local src_file="$1"
-    local target_line="$2"
-    LC_ALL=C awk -v tline="${target_line}" '
-        function strip_line(raw, state,    n, i, ch, nxt, out, in_sq, in_dq, in_bc) {
-            n = length(raw)
-            out = ""
-            in_sq = 0
-            in_dq = 0
-            in_bc = state[1]
-            i = 1
-            while (i <= n) {
-                ch = substr(raw, i, 1)
-                nxt = (i < n) ? substr(raw, i + 1, 1) : ""
-                if (in_bc) {
-                    if (ch == "*" && nxt == "/") { in_bc = 0; i += 2; continue }
-                    i++; continue
-                }
-                if (!in_sq && !in_dq && ch == "/" && nxt == "/") break
-                if (!in_sq && !in_dq && ch == "/" && nxt == "*") { in_bc = 1; i += 2; continue }
-                if (in_dq && ch == "\\" && i < n) { i += 2; continue }
-                if (!in_dq && ch == "'"'"'") { in_sq = !in_sq; i++; continue }
-                if (!in_sq && ch == "\"") { in_dq = !in_dq; i++; continue }
-                if (!in_sq && !in_dq) out = out ch
-                i++
-            }
-            state[1] = in_bc
-            return out
-        }
-        BEGIN { depth = 0; st[1] = 0; cuda_sp = 0; found = 0 }
-        {
-            clean = strip_line($0, st)
-            if (NR == tline && cuda_sp > 0) {
-                found = 1
-                exit 0
-            }
-            if (clean ~ /\$if[ \t]+cuda([ \t]+\?)?[ \t]*\{/) {
-                cuda_stack[++cuda_sp] = depth + 1
-            }
-            n = length(clean)
-            for (i = 1; i <= n; i++) {
-                c = substr(clean, i, 1)
-                if (c == "{") {
-                    depth++
-                } else if (c == "}") {
-                    if (cuda_sp > 0 && depth == cuda_stack[cuda_sp]) {
-                        cuda_sp--
-                    }
-                    if (depth > 0) depth--
-                }
-            }
-        }
-        END { exit (found ? 0 : 1) }
-    ' "${src_file}"
-}
-
-# Build a single JSONL line safely via jq.
 
 run_one_mutant() {
     set +e
@@ -361,17 +171,7 @@ run_one_mutant() {
                 \( -name "${stem}_gpu_test.v" -o -name "${stem}_*_gpu_test.v" -o -name "${stem}_gpu_integration_test.v" \) \
                 | LC_ALL=C sort
         )
-        if [[ -f "${worker_dir}/build/lib/sm_120/libes_kernels.so" ]]; then
-            cuda_preload="${worker_dir}/build/lib/sm_120/libes_kernels.so"
-        else
-            local cand
-            for cand in "${worker_dir}/build/lib/"*/libes_kernels.so; do
-                if [[ -f "${cand}" ]]; then
-                    cuda_preload="${cand}"
-                    break
-                fi
-            done
-        fi
+        cuda_preload="$(detect_cuda_preload "${worker_dir}")"
     fi
     local -a v_flags=(-cc tcc -enable-globals)
     if [[ "${use_cuda}" -eq 1 ]]; then
@@ -482,6 +282,25 @@ while [[ $# -gt 0 ]]; do
             AFFECTED_TESTS=1
             shift
             ;;
+        --coverage)
+            [[ -n "${2:-}" ]] || { echo "FATAL: --coverage requires a path" >&2; exit 2; }
+            COVERAGE_FILE="${2}"
+            shift 2
+            ;;
+        --operators)
+            [[ "${2:-}" == "all" || "${2:-}" == "selective4" ]] || { echo "FATAL: --operators must be all or selective4" >&2; exit 2; }
+            OP_MODE="${2}"
+            shift 2
+            ;;
+        --impact-rank)
+            IMPACT_RANK=1
+            shift
+            ;;
+        --repo)
+            [[ -n "${2:-}" && -d "${2}" ]] || { echo "FATAL: --repo requires an existing directory" >&2; exit 2; }
+            REPO_ROOT="$(cd "${2}" && pwd)"
+            shift 2
+            ;;
         --self-test)
             SELF_TEST=1
             shift
@@ -551,51 +370,8 @@ trap cleanup EXIT INT TERM
 
 mkdir -p "${SNAP_ROOT}/repo" "${SNAP_ROOT}/workers" "${SNAP_ROOT}/results"
 
-# Deterministic Fisher-Yates shuffle + limit in pure awk.
 select_mutants() {
-    local in_tsv="$1"
-    local out_tsv="$2"
-    local seed_str="$3"
-    local limit="$4"
-
-    LC_ALL=C awk -F '\t' -v seed_str="${seed_str}" -v limit="${limit}" '
-        function hash_seed(s,    h, i, c) {
-            if (s ~ /^[0-9]+$/) {
-                h = s + 0
-                return (h % 2147483647)
-            }
-            h = 17
-            for (i = 1; i <= length(s); i++) {
-                c = index(" !\"#$%&'\''()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~", substr(s, i, 1))
-                h = (h * 31 + c + 1) % 2147483647
-            }
-            return h
-        }
-        function lcg_next() {
-            state = (state * 1103515245 + 12345) % 2147483648
-            return state
-        }
-        {
-            n++
-            rows[n] = $0
-        }
-        END {
-            if (n == 0) exit 0
-            state = hash_seed(seed_str)
-            # Warm up LCG once.
-            lcg_next()
-            for (i = n; i > 1; i--) {
-                j = (lcg_next() % i) + 1
-                tmp = rows[i]
-                rows[i] = rows[j]
-                rows[j] = tmp
-            }
-            take = (limit == 0 || limit > n) ? n : limit
-            for (i = 1; i <= take; i++) {
-                printf "%d\t%s\n", i, rows[i]
-            }
-        }
-    ' "${in_tsv}" > "${out_tsv}"
+    select_mutants_ranked "$1" "$2" "$3" "$4" "${OP_MODE}" "${IMPACT_RANK}"
 }
 
 apply_mutation_gate() {
@@ -677,8 +453,12 @@ print_scorecard() {
     printf 'report:        %s\n' "${report_file}"
 
     if [[ "${survived}" -gt 0 ]]; then
-        printf '\nTop survived sites:\n'
-        jq -r '.top_survived[] | "  - \(.file):\(.line) [\(.kind)] \(.before) -> \(.after) (suite: \(.suite))"' <<< "${stats_json}"
+        printf '\nTop survived sites (equiv triage notes are diagnostic only; gate stays fail-closed):\n'
+        local sf sl sk sb sa ss note
+        while IFS=$'\t' read -r sf sl sk sb sa ss; do
+            note="$(equiv_triage_note "${sk}")"
+            printf '  - %s:%s [%s] %s -> %s (suite: %s | triage: %s)\n' "${sf}" "${sl}" "${sk}" "${sb}" "${sa}" "${ss}" "${note}"
+        done < <(jq -r '.top_survived[] | [.file, (.line | tostring), .kind, .before, .after, .suite] | @tsv' <<< "${stats_json}")
     fi
     printf '===================================\n'
 }
@@ -1153,7 +933,43 @@ EOF
         fi
     done
 
-    printf 'SELF-TEST PASS: baseline clean, %s mutant(s) killed, gate positive (killed -> GREEN) + sabotage (survivor/compile_err/timeout/zero-exec/timeout-29-31-overflow -> RED), snapshot will be cleaned up (%s)\n' "${killed_cnt}" "${SNAP_ROOT}"
+    # 4. Non-self-test baseline-failure sabotage + coverage filter (abs SF, TSV 0-hit, 0-kept fail) + AOR anchor + selective4.
+    local cov_f="${SNAP_ROOT}/cov.info" cov_out="${SNAP_ROOT}/cov_disc.tsv" rk_out="${SNAP_ROOT}/rk_disc.tsv"
+    printf 'SF:%s/src/mut_smoke/sample.v\nDA:6,3\nDA:9,0\nend_of_record\n' "${st_repo}" > "${cov_f}"
+    filter_mutants_by_coverage "${cov_f}" "${st_repo}" "${disc_tsv}" "${cov_out}"
+    if ! awk -F '\t' '$2 != 6 { exit 1 }' "${cov_out}" || [[ ! -s "${cov_out}" ]]; then
+        echo "SELF-TEST FAIL: abs-path LCOV coverage filter did not keep strictly line 6" >&2; exit 1
+    fi
+    printf 'src/mut_smoke/sample.v\t6\t2\nsrc/mut_smoke/sample.v\t9\t0\n' > "${SNAP_ROOT}/cov.tsv"
+    filter_mutants_by_coverage "${SNAP_ROOT}/cov.tsv" "${st_repo}" "${disc_tsv}" "${cov_out}"
+    if ! awk -F '\t' '$2 != 6 { exit 1 }' "${cov_out}" || [[ ! -s "${cov_out}" ]]; then
+        echo "SELF-TEST FAIL: TSV 0-hit coverage filter failed" >&2; exit 1
+    fi
+    printf 'src/mut_smoke/sample.v\t999\t1\n' > "${SNAP_ROOT}/cov_none.tsv"
+    if filter_mutants_by_coverage "${SNAP_ROOT}/cov_none.tsv" "${st_repo}" "${disc_tsv}" "${cov_out}" 2>/dev/null; then
+        echo "SELF-TEST FAIL: 0-kept coverage filter did not fail closed" >&2; exit 1
+    fi
+    printf 'module mut_smoke\npub fn aor_probe(a int, b int) int {\n\treturn a + b + 1 - 2\n}\n' > "${st_repo}/src/mut_smoke/aor_probe.v"
+    discover_mutants "${st_repo}" "src/mut_smoke/aor_probe.v" > "${SNAP_ROOT}/aor_disc.tsv"
+    if ! grep -qE $'\tarith_add\t \+ 1 \t - 1 ' "${SNAP_ROOT}/aor_disc.tsv" || ! grep -qE $'\tarith_sub\t - 2\t \+ 2' "${SNAP_ROOT}/aor_disc.tsv"; then
+        echo "SELF-TEST FAIL: AOR independent anchored + 1 / - 2 discovery failed" >&2; cat "${SNAP_ROOT}/aor_disc.tsv" >&2; exit 1
+    fi
+    select_mutants_ranked "${disc_tsv}" "${rk_out}" 42 2 selective4 1
+    if [[ "$(wc -l < "${rk_out}" | tr -d ' ')" -lt 1 ]]; then
+        echo "SELF-TEST FAIL: selective4 impact rank emitted 0 mutants" >&2; exit 1
+    fi
+    local bad_repo="${SNAP_ROOT}/bad_repo"
+    mkdir -p "${bad_repo}/src/bad_pkg"
+    printf "Module { name: 'bad_pkg' version: '0.1.0' }\n" > "${bad_repo}/v.mod"
+    printf 'module bad_pkg\npub fn f(x int) int {\n\tif x > 0 { return 1 }\n\treturn 0\n}\n' > "${bad_repo}/src/bad_pkg/f.v"
+    printf 'module bad_pkg\nfn test_broken() { assert f(1) == 999 }\n' > "${bad_repo}/src/bad_pkg/f_test.v"
+    local bl_rc=0 bl_out=""
+    bl_out="$(bash "${SCRIPT_PATH}" --repo "${bad_repo}" --file src/bad_pkg/f.v --max-mutants 1 --jobs 1 --out "${SNAP_ROOT}/bad.jsonl" 2>&1)" || bl_rc=$?
+    if [[ "${bl_rc}" -eq 0 ]] || ! grep -q 'baseline suite failed before mutation' <<< "${bl_out}"; then
+        echo "SELF-TEST FAIL: non-self-test broken baseline did not fail closed (rc=${bl_rc}): ${bl_out}" >&2; exit 1
+    fi
+
+    printf 'SELF-TEST PASS: baseline clean, %s mutant(s) killed, non-self-test baseline-fail + cov-filter + selective4 + gate positive/sabotage GREEN (%s)\n' "${killed_cnt}" "${SNAP_ROOT}"
 }
 
 if [[ "${SELF_TEST}" -eq 1 ]]; then
@@ -1240,6 +1056,11 @@ fi
 
 DISC_TSV="${SNAP_ROOT}/discovered.tsv"
 discover_mutants "${SNAP_ROOT}/repo" "${SRC_FILES[@]}" > "${DISC_TSV}"
+if [[ -n "${COVERAGE_FILE}" ]]; then
+    COV_TSV="${SNAP_ROOT}/discovered_cov.tsv"
+    filter_mutants_by_coverage "${COVERAGE_FILE}" "${REPO_ROOT}" "${DISC_TSV}" "${COV_TSV}"
+    mv -f "${COV_TSV}" "${DISC_TSV}"
+fi
 DISC_COUNT="$(wc -l < "${DISC_TSV}" | tr -d ' ')"
 if [[ "${DISC_COUNT}" -eq 0 ]]; then
     echo "FATAL: zero mutation sites discovered" >&2
@@ -1264,8 +1085,17 @@ while IFS=$'\t' read -r mid rel_file line_num kind before_tok after_tok; do
 done < "${SEL_RAW}"
 
 SEL_COUNT="$(wc -l < "${SEL_TSV}" | tr -d ' ')"
-printf 'mutation_campaign: discovered=%s selected=%s jobs=%s seed=%s timeout=%ss\n' \
-    "${DISC_COUNT}" "${SEL_COUNT}" "${JOBS}" "${SEED}" "${TIMEOUT_SEC}"
+if [[ "${SEL_COUNT}" -eq 0 ]]; then
+    echo "FATAL: zero mutants selected (operators=${OP_MODE} coverage=${COVERAGE_FILE:-none})" >&2
+    exit 1
+fi
+printf 'mutation_campaign: discovered=%s selected=%s jobs=%s seed=%s timeout=%ss operators=%s impact_rank=%s\n' \
+    "${DISC_COUNT}" "${SEL_COUNT}" "${JOBS}" "${SEED}" "${TIMEOUT_SEC}" "${OP_MODE}" "${IMPACT_RANK}"
+
+if ! run_baseline_suites "${SNAP_ROOT}" "${SEL_TSV}" "${V_BIN}" "${TIMEOUT_SEC}"; then
+    exit 1
+fi
+printf 'mutation_campaign: baseline PASS\n'
 
 {
     printf 'V_BIN=%q\n' "${V_BIN}"

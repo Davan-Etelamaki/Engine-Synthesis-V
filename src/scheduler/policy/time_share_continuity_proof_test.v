@@ -1,6 +1,6 @@
-// Scope: Unit proof for time-share scheduling policy credit-banking bounds.
-// Targets: new_time_share_policy, record_step.
-// Invariants: quiet decode-only steps never bank unbounded negative prefill credit.
+// Scope: Unit proof for time-share scheduling policy credit-banking bounds and sm_87 SKU calibration.
+// Targets: new_time_share_policy, record_step, read_cgroup_mem_stats, hardware_physics_for_sku, orin_nano_8g_host_ram_bytes.
+// Invariants: quiet decode-only steps never bank unbounded negative prefill credit; sm_87 matches real 7912505344-byte Orin Nano.
 module policy
 
 fn test_time_share_no_negative_credit_banking_after_quiet_decode() {
@@ -64,4 +64,19 @@ fn test_cgroup_mem_stats_utilization_uses_min_nonzero_high_and_max() {
 	}
 	ratio_level := cg_level.utilization_ratio()
 	assert ratio_level > 0.74 && ratio_level < 0.76
+}
+
+fn test_sm87_jetson_orin_nano_calibration() {
+	nano := hardware_physics_for_sku('orin_nano_super_8g')
+	nano_alias := hardware_physics_for_sku('sm_87_nano')
+	assert nano.vram_per_gpu_mb == u64(7546)
+	assert nano_alias.vram_per_gpu_mb == u64(7546)
+	assert nano.hbm_bw_gbps == 98.11
+	assert nano.pcie_bw_gbps == 98.11
+	assert nano.power_mode_watts == 25.0
+	// Cross-check against real Jetson /health host_ram_total_bytes = 7912505344 (~7.37 GiB).
+	derived_mib := (orin_nano_8g_host_ram_bytes + u64(524288)) / u64(1_048_576)
+	assert derived_mib == nano.vram_per_gpu_mb
+	agx := hardware_physics_for_sku('agx_orin_64g')
+	assert agx.power_mode_watts == 60.0
 }

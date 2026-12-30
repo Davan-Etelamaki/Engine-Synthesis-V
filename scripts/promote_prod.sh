@@ -266,7 +266,7 @@ verify_sources_not_newer() {
 	local repo="$1" newer=""
 	local eng="${repo}/bin/engine-synthesis" lib="${repo}/bin/libes_kernels.so"
 	if [[ -d "${repo}/src" ]]; then
-		newer="$(find "${repo}/src" -type f -newer "$eng" -print -quit)"
+		newer="$(find "${repo}/src" -type f ! -name '*_test.v' ! -name '*_gpu_test.v' ! -name '*_gpu_integration_test.v' -newer "$eng" -print -quit)"
 		if [[ -n "$newer" ]]; then
 			echo "ERROR: source file newer than bin/ artifacts: ${newer}" >&2
 			return 1
@@ -594,8 +594,20 @@ run_self_test() {
 	printf 'bin_v1\n' > "${tmp}/bin/engine-synthesis"
 	stamp_receipt "$tmp" >/dev/null
 	assert_swap_refused "$tmp" "release_risk_gate.sh blocked promotion" "--swap refused missing review/verify receipts via release_risk_gate.sh" && pass_cnt=$((pass_cnt + 1)) || fail_cnt=$((fail_cnt + 1))
+	touch -d '+5 seconds' "${tmp}/src/unit_only_test.v" "${tmp}/src/unit_only_gpu_test.v" "${tmp}/src/unit_only_gpu_integration_test.v"
+	if verify_sources_not_newer "$tmp"; then
+		printf '[PASS] self-test verify_sources_not_newer ignored newer src/*_test.v, *_gpu_test.v, *_gpu_integration_test.v\n'
+		pass_cnt=$((pass_cnt + 1))
+	else
+		printf '[FAIL] self-test verify_sources_not_newer rejected newer src test file\n' >&2
+		fail_cnt=$((fail_cnt + 1))
+	fi
 	touch -d '+5 seconds' "${tmp}/src/main.v"
 	assert_swap_refused "$tmp" "newer than bin/ artifacts" "--swap refused stale binary older than src/main.v" && pass_cnt=$((pass_cnt + 1)) || fail_cnt=$((fail_cnt + 1))
+	touch -d '10 seconds ago' "${tmp}/src/main.v"
+	touch -d '+5 seconds' "${tmp}/kernels/op_test.cu"
+	assert_swap_refused "$tmp" "newer than bin/ artifacts" "--swap refused stale binary older than kernels/op_test.cu" && pass_cnt=$((pass_cnt + 1)) || fail_cnt=$((fail_cnt + 1))
+	rm -f "${tmp}/kernels/op_test.cu" "${tmp}/src/unit_only_test.v" "${tmp}/src/unit_only_gpu_test.v" "${tmp}/src/unit_only_gpu_integration_test.v"
 
 	rb_err="${tmp}/.rb_err"
 	if snapshot_live_for_rollback "$tmp" "" 2>"$rb_err"; then

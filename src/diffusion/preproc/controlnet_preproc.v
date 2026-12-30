@@ -261,7 +261,7 @@ fn rgb_luma_f32(rgb []u8, idx int) f32 {
 	r := f32(rgb[idx])
 	g := f32(rgb[idx + 1])
 	b := f32(rgb[idx + 2])
-	return 0.299 * r + 0.587 * g + 0.114 * b
+	return 0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
 fn build_gray_plane(rgb []u8, h int, w int) []f32 {
@@ -453,19 +453,30 @@ fn preproc_canny_cpu(rgb []u8, h int, w int, low_thresh f32, high_thresh f32) []
 		for x in 0 .. w {
 			gx, gy := sobel_at(blur, h, w, y, x)
 			mag[y * w + x] = f32(math.sqrt(f64(gx * gx + gy * gy)))
-			// Exact 4-bin quantization without atan2: tan(22.5°) = sqrt(2)-1, tan(67.5°) = sqrt(2)+1.
+			// Match preproc.cu octant NMS constants and tie-break operators exactly.
 			ax := f32(math.abs(f64(gx)))
 			ay := f32(math.abs(f64(gy)))
-			tan22 := f32(0.41421356)
-			tan67 := f32(2.41421356)
-			if ay <= tan22 * ax {
+			tan22 := f32(0.4142135623730950488)
+			tan67 := f32(2.4142135623730950488)
+			same_sign := ((gx > 0.0) == (gy > 0.0)) || gx == 0.0 || gy == 0.0
+			if ax == 0.0 && ay == 0.0 {
 				dir[y * w + x] = 0
-			} else if ay >= tan67 * ax {
-				dir[y * w + x] = 2
-			} else if (gx >= 0.0 && gy >= 0.0) || (gx < 0.0 && gy < 0.0) {
-				dir[y * w + x] = 1
+			} else if same_sign {
+				if ay >= tan67 * ax {
+					dir[y * w + x] = 2
+				} else if ay >= tan22 * ax {
+					dir[y * w + x] = 1
+				} else {
+					dir[y * w + x] = 0
+				}
 			} else {
-				dir[y * w + x] = 3
+				if ay > tan67 * ax {
+					dir[y * w + x] = 2
+				} else if ay > tan22 * ax {
+					dir[y * w + x] = 3
+				} else {
+					dir[y * w + x] = 0
+				}
 			}
 		}
 	}
@@ -481,16 +492,16 @@ fn preproc_canny_cpu(rgb []u8, h int, w int, low_thresh f32, high_thresh f32) []
 					m2 = mag[y * w + (x + 1)]
 				}
 				1 {
-					m1 = mag[(y - 1) * w + (x + 1)]
-					m2 = mag[(y + 1) * w + (x - 1)]
+					m1 = mag[(y - 1) * w + (x - 1)]
+					m2 = mag[(y + 1) * w + (x + 1)]
 				}
 				2 {
 					m1 = mag[(y - 1) * w + x]
 					m2 = mag[(y + 1) * w + x]
 				}
 				else {
-					m1 = mag[(y - 1) * w + (x - 1)]
-					m2 = mag[(y + 1) * w + (x + 1)]
+					m1 = mag[(y - 1) * w + (x + 1)]
+					m2 = mag[(y + 1) * w + (x - 1)]
 				}
 			}
 			if m >= m1 && m >= m2 {

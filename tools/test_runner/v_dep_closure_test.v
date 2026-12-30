@@ -560,19 +560,71 @@ fn test_legacy_mega_server_admin_rejection_timings_web_admin_slots_and_farm() {
 	loaded := load_timings(cdir)
 	assert loaded['cpu:src/a/a_test.v'].run_ms == 2500
 
-	// 3. Atomic dynamic_runner_jobs never overshoots max_total across two live lanes.
+	// 3. Fair-share dynamic_runner_jobs caps claims across 2, 3, odd, dup-PID, invalid-PID, and 1 live lanes.
 	sdir := os.join_path(dir, 'slots')
 	os.mkdir_all(sdir) or { assert false }
 	my_pid := os.getpid()
-	pp_pid := os.getppid()
+	mut p1 := os.new_process('/bin/cat')
+	p1.set_redirect_stdio()
+	p1.run()
+	mut p2 := os.new_process('/bin/cat')
+	p2.set_redirect_stdio()
+	p2.run()
+	defer {
+		p2.signal_kill()
+		p2.wait()
+		p2.close()
+		p1.signal_kill()
+		p1.wait()
+		p1.close()
+	}
+	assert runner_pid_alive(p1.pid) && runner_pid_alive(p2.pid)
 	os.write_file(os.join_path(sdir, 'lanes_recorded'), '') or { assert false }
-	os.write_file(os.join_path(sdir, 'lane_slots'), '${my_pid} 1\n${pp_pid} 1\n999999999 4\n') or {
+	os.write_file(os.join_path(sdir, 'lane_slots'), '${my_pid} 1\n${p1.pid} 1\n999999999 4\n') or {
 		assert false
 	}
 	g1 := dynamic_runner_jobs(1, 6, sdir, my_pid)
-	g2 := dynamic_runner_jobs(1, 6, sdir, pp_pid)
-	assert g1 == 5 && g2 == 1, 'second lane must see updated claim (expected 5+1=6, got ${g1}+${g2})'
-	assert g1 + g2 <= 6
+	g2 := dynamic_runner_jobs(1, 6, sdir, p1.pid)
+	assert g1 == 3 && g2 == 3 && g1 + g2 == 6, '2-lane fair-share expected 3+3=6, got ${g1}+${g2}'
+
+	// 3 live lanes -> 2+2+2 == 6.
+	os.write_file(os.join_path(sdir, 'lane_slots'), '${my_pid} 1\n${p1.pid} 1\n${p2.pid} 1\n') or {
+		assert false
+	}
+	t1 := dynamic_runner_jobs(1, 6, sdir, my_pid)
+	t2 := dynamic_runner_jobs(1, 6, sdir, p1.pid)
+	t3 := dynamic_runner_jobs(1, 6, sdir, p2.pid)
+	assert t1 == 2 && t2 == 2 && t3 == 2 && t1 + t2 + t3 == 6, '3-lane fair-share expected 2+2+2=6, got ${t1}+${t2}+${t3}'
+
+	// Odd max_jobs=5 with 2 live lanes -> 3+2 == 5.
+	os.write_file(os.join_path(sdir, 'lane_slots'), '${my_pid} 1\n${p1.pid} 1\n') or {
+		assert false
+	}
+	o1 := dynamic_runner_jobs(1, 5, sdir, my_pid)
+	o2 := dynamic_runner_jobs(1, 5, sdir, p1.pid)
+	assert o1 == 3 && o2 == 2 && o1 + o2 == 5, 'odd 2-lane expected 3+2=5, got ${o1}+${o2}'
+
+	// Duplicate sibling rows must not double-count active_other or alive_other_lanes.
+	os.write_file(os.join_path(sdir, 'lane_slots'), '${my_pid} 1\n${p1.pid} 1\n${p1.pid} 4\n') or {
+		assert false
+	}
+	dup_g := dynamic_runner_jobs(1, 6, sdir, my_pid)
+	assert dup_g == 3, 'duplicate sibling PID must dedup to 3, got ${dup_g}'
+	dup_rows := os.read_file(os.join_path(sdir, 'lane_slots')) or { '' }
+	assert dup_rows.split_into_lines().filter(it.starts_with('${p1.pid} ')).len == 1
+
+	// Invalid lane_pid <= 0 returns base_jobs without modifying lane_slots.
+	assert dynamic_runner_jobs(1, 6, sdir, 0) == 1
+	assert dynamic_runner_jobs(1, 6, sdir, -7) == 1
+	after_inv := os.read_file(os.join_path(sdir, 'lane_slots')) or { '' }
+	assert after_inv == dup_rows
+
+	// 1 live lane (dead sibling pruned) -> claims full 6.
+	os.write_file(os.join_path(sdir, 'lane_slots'), '${my_pid} 1\n999999999 4\n') or {
+		assert false
+	}
+	solo := dynamic_runner_jobs(1, 6, sdir, my_pid)
+	assert solo == 6, '1-lane expected 6, got ${solo}'
 
 	// 4. create_mega_symlink_farm_scoped expands ancestor dirs, strips *_test.v, and symlinks sibling dirs.
 	os.mkdir_all(os.join_path(dir, 'src/pkg_a')) or { assert false }

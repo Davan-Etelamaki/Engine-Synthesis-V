@@ -3,10 +3,10 @@
 // retry, and gapless SSE sequence reattach for streaming image-agent sessions.
 // Never logs raw upstream payloads, prompts, tokens, or auth headers.
 module image_agent
+
 import server.infra
 import server.prompt_assist
 import server.wire
-
 import io
 import json2
 import net
@@ -127,13 +127,32 @@ pub fn classify_upstream_error(status_code int, raw_code string, retry_after_ms 
 			retryable:   false
 		}
 	}
-	if status_code == 429 || retry_after_ms > 0 || lc == 'upstream_http_429'
-		|| lc.contains('rate_limit') || lc.contains('too_many_requests') {
+	// Exclude string_above_max_length from context-overflow and rate-limit classification (#11455).
+	if lc.contains('string_above_max_length') {
+		return UpstreamErrorInfo{
+			class:       .client_error
+			status_code: status_code
+			code:        'string_above_max_length'
+			retryable:   false
+		}
+	}
+	// Allowlist only retryable rate-limit/overload statuses for Retry-After;
+	// non-retryable 4xx (400, 404, 405, 406, 409, 410, 413, 414, 415, 422, 451) never retry.
+	is_rate_limit_status := status_code == 429 || (status_code == 0 && lc == 'upstream_http_429')
+	is_retry_after_rl := retry_after_ms > 0
+		&& (status_code == 429 || status_code == 503 || status_code == 0)
+	is_rl_code := (status_code == 0 || status_code == 429)
+		&& (lc.contains('rate_limit') || lc.contains('too_many_requests'))
+	if is_rate_limit_status || is_retry_after_rl || is_rl_code {
 		eff_ra := if retry_after_ms > 0 { retry_after_ms } else { i64(0) }
 		return UpstreamErrorInfo{
 			class:          .rate_limited
 			status_code:    if status_code > 0 { status_code } else { 429 }
-			code:           if status_code > 0 { 'upstream_http_${status_code}' } else { 'upstream_http_429' }
+			code:           if status_code > 0 {
+				'upstream_http_${status_code}'
+			} else {
+				'upstream_http_429'
+			}
 			retry_after_ms: if eff_ra > upstream_retry_after_max_ms {
 				upstream_retry_after_max_ms
 			} else {
@@ -335,9 +354,9 @@ enum UpstreamBreakerState {
 
 pub struct UpstreamAvailabilityTracker {
 mut:
-	mu                sync.Mutex
-	open_until_ns     i64
-	probe_in_flight   bool
+	mu              sync.Mutex
+	open_until_ns   i64
+	probe_in_flight bool
 pub mut:
 	state             UpstreamBreakerState = .closed
 	consecutive_fails int
@@ -438,11 +457,11 @@ pub fn (mut c SseSequenceCursor) should_process(raw_id string) bool {
 }
 
 struct UpstreamAttemptOutcome {
-	res             AgentTurnStreamResult
-	emitted_output  bool
-	retry_after_ms  i64
-	http_status     int
-	last_event_seq  u64
+	res            AgentTurnStreamResult
+	emitted_output bool
+	retry_after_ms i64
+	http_status    int
+	last_event_seq u64
 }
 
 fn allowlisted_upstream_error_code(raw string) string {
@@ -700,6 +719,121 @@ pub fn process_upstream_sse_event_data_ex(data string, turn int, mut reasoning_s
 	return true
 }
 
+const upstream_max_error_body_bytes = 16 * 1024
+
+fn decode_chunked_error_body_prefix(raw []u8, max_out int) (string, bool) {
+	mut out := []u8{}
+	mut pos := 0
+	for {
+		mut nl := -1
+		for k := pos; k + 1 < raw.len; k++ {
+			if raw[k] == `\r` && raw[k + 1] == `\n` {
+				nl = k
+				break
+			}
+		}
+		if nl < 0 {
+			return out.bytestr(), false
+		}
+		sz_str := raw[pos..nl].bytestr().all_before(';').trim_space()
+		if sz_str.len == 0 {
+			return out.bytestr(), true
+		}
+		mut sz := 0
+		for ch in sz_str.to_lower().bytes() {
+			if sz > (0x7fffffff >> 4) {
+				return out.bytestr(), true
+			}
+			sz <<= 4
+			if ch >= `0` && ch <= `9` {
+				sz |= int(ch - `0`)
+			} else if ch >= `a` && ch <= `f` {
+				sz |= int(ch - `a`) + 10
+			} else {
+				return out.bytestr(), true
+			}
+		}
+		pos = nl + 2
+		if sz == 0 {
+			return out.bytestr(), true
+		}
+		if i64(raw.len - pos) < i64(sz) + 2 {
+			return out.bytestr(), false
+		}
+		take := if out.len + sz > max_out { max_out - out.len } else { sz }
+		if take > 0 {
+			out << raw[pos..pos + take]
+		}
+		if out.len >= max_out {
+			return out.bytestr(), true
+		}
+		pos += sz + 2
+	}
+	return out.bytestr(), false
+}
+
+const upstream_max_error_raw_chunk_bytes = upstream_max_error_body_bytes * 4
+
+fn read_bounded_upstream_error_body(initial []u8, is_chunked bool, has_content_len bool, expected_content_len i64, use_ssl bool, mut ssl_conn ssl.SSLConn, mut up_conn net.TcpConn, deadline_ns i64) string {
+	mut raw := initial.clone()
+	mut cap_bytes := i64(upstream_max_error_body_bytes)
+	if has_content_len && expected_content_len >= 0 && expected_content_len < cap_bytes {
+		cap_bytes = expected_content_len
+	}
+	mut read_buf := []u8{len: 2048}
+	for {
+		if is_chunked {
+			decoded, done := decode_chunked_error_body_prefix(raw, upstream_max_error_body_bytes)
+			if done || raw.len >= upstream_max_error_raw_chunk_bytes {
+				return decoded
+			}
+		} else if i64(raw.len) >= cap_bytes {
+			if raw.len > upstream_max_error_body_bytes {
+				return raw[..upstream_max_error_body_bytes].bytestr()
+			}
+			return raw.bytestr()
+		}
+		if time.sys_mono_now() >= deadline_ns {
+			break
+		}
+		n := if use_ssl {
+			ssl_conn.read(mut read_buf) or {
+				msg := err.msg().to_lower()
+				if msg.contains('timeout') || msg.contains('timed out') {
+					continue
+				}
+				break
+			}
+		} else {
+			up_conn.read(mut read_buf) or {
+				msg := err.msg().to_lower()
+				if msg.contains('timeout') || msg.contains('timed out') {
+					continue
+				}
+				break
+			}
+		}
+		if n <= 0 {
+			break
+		}
+		mut take := n
+		if !is_chunked && i64(raw.len + take) > cap_bytes {
+			take = int(cap_bytes - i64(raw.len))
+		}
+		if take > 0 {
+			raw << read_buf[..take]
+		}
+	}
+	if is_chunked {
+		decoded, _ := decode_chunked_error_body_prefix(raw, upstream_max_error_body_bytes)
+		return decoded
+	}
+	if raw.len > upstream_max_error_body_bytes {
+		return raw[..upstream_max_error_body_bytes].bytestr()
+	}
+	return raw.bytestr()
+}
+
 fn stream_agent_turn_http_once(target prompt_assist.PromptAssistUrl, api_key string, body string, turn int, deadline_ns i64, entry_epoch i64, last_event_id u64, epoch_fn fn () i64, mut client_conn net.TcpConn) (UpstreamAttemptOutcome, string) {
 	mut outcome := UpstreamAttemptOutcome{
 		last_event_seq: last_event_id
@@ -893,8 +1027,20 @@ fn stream_agent_turn_http_once(target prompt_assist.PromptAssistUrl, api_key str
 			status_code, is_chunked, has_content_len, expected_content_len, retry_after_ms = parse_upstream_response_headers(hdr,
 				time.now().unix()) or { return outcome, err.msg() }
 			if status_code < 200 || status_code >= 300 {
-				info := classify_upstream_error(status_code, 'upstream_http_${status_code}',
-					retry_after_ms)
+				body_code := if status_code == 400 || status_code == 413 {
+					err_body := read_bounded_upstream_error_body(pending_buf, is_chunked,
+						has_content_len, expected_content_len, use_ssl, mut ssl_conn, mut up_conn,
+						deadline_ns)
+					prompt_assist.extract_upstream_error_code(err_body)
+				} else {
+					''
+				}
+				err_in := if body_code.len > 0 {
+					body_code
+				} else {
+					'upstream_http_${status_code}'
+				}
+				info := classify_upstream_error(status_code, err_in, retry_after_ms)
 				return UpstreamAttemptOutcome{
 					http_status:    status_code
 					retry_after_ms: info.retry_after_ms
@@ -942,7 +1088,11 @@ fn stream_agent_turn_http_once(target prompt_assist.PromptAssistUrl, api_key str
 						}
 					}
 					if nl < 0 {
-						chunk_scan_off = if chunk_buf.len > 1 { chunk_buf.len - 1 } else { chunk_off }
+						chunk_scan_off = if chunk_buf.len > 1 {
+							chunk_buf.len - 1
+						} else {
+							chunk_off
+						}
 						break
 					}
 					sz_str := chunk_buf[chunk_off..nl].bytestr().all_before(';').trim_space()
@@ -1067,7 +1217,11 @@ fn stream_agent_turn_http_once(target prompt_assist.PromptAssistUrl, api_key str
 			last_event_seq: cursor.last_seq
 		}, err_invalid_stream_unexpected_eof
 	}
-	tail_line := if line_off < line_buf.len { line_buf[line_off..].bytestr().trim_space() } else { '' }
+	tail_line := if line_off < line_buf.len {
+		line_buf[line_off..].bytestr().trim_space()
+	} else {
+		''
+	}
 	if tail_line.starts_with('data:') {
 		sse_data_lines << tail_line[5..].trim_space()
 	}

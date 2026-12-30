@@ -760,6 +760,66 @@ fn test_gpu_preprocess_control_canny_softedge_tile_gpu() {
 			assert max_diff <= 1, 'gpu_preprocess_control(${kind}) vs cpu ref max_diff=${max_diff} > 1'
 		}
 
+		// Chromatic RGB parity cases (r != g != b) testing both diagonal octants
+		// (dir == 3 on x >= y, dir == 1 on x + y >= w - 1) and analytical BT.709
+		// Scharr response (~91 vs BT.601 ~118) so luma or NMS bugs are caught.
+		for diag_mode in 0 .. 2 {
+			mut rgb_chr := []u8{len: h * w * 3}
+			for y in 0 .. h {
+				for x in 0 .. w {
+					base := (y * w + x) * 3
+					hi := if diag_mode == 0 { x >= y } else { x + y >= w - 1 }
+					if hi {
+						rgb_chr[base] = 250
+						rgb_chr[base + 1] = 50
+						rgb_chr[base + 2] = 200
+					} else {
+						rgb_chr[base] = 20
+						rgb_chr[base + 1] = 25
+						rgb_chr[base + 2] = 30
+					}
+				}
+			}
+			for kind in [core.PreprocessorKind.canny, .softedge, .tile] {
+				got := preproc.gpu_preprocess_control(kind, rgb_chr, h, w, &params, stream) or {
+					panic('gpu_preprocess_control chromatic diag=${diag_mode} (${kind}) failed: ${err}')
+				}
+				ref := preproc.preprocess_rgb_cpu(kind, rgb_chr, h, w, &params) or { panic(err) }
+				assert got.len == ref.len
+				if kind == .softedge {
+					probe_x := if diag_mode == 0 { 16 } else { 15 }
+					pidx := (16 * w + probe_x) * 3
+					assert math.abs(int(got[pidx]) - 91) <= 1, 'gpu BT.709 softedge diag=${diag_mode} expected ~91 (BT.601=118), got=${got[pidx]}'
+					assert math.abs(int(ref[pidx]) - 91) <= 1, 'cpu BT.709 softedge diag=${diag_mode} expected ~91 (BT.601=118), ref=${ref[pidx]}'
+				}
+				mut max_diff := 0
+				mut got_nonzero := 0
+				mut ref_nonzero := 0
+				for y in 0 .. h {
+					for x in 0 .. w {
+						if kind == .canny && (y == 0 || y == h - 1 || x == 0 || x == w - 1) {
+							continue
+						}
+						for ch in 0 .. 3 {
+							idx := (y * w + x) * 3 + ch
+							if got[idx] > 0 {
+								got_nonzero++
+							}
+							if ref[idx] > 0 {
+								ref_nonzero++
+							}
+							d := math.abs(int(got[idx]) - int(ref[idx]))
+							if d > max_diff {
+								max_diff = d
+							}
+						}
+					}
+				}
+				assert ref_nonzero > 0 && got_nonzero > 0, 'gpu_preprocess_control chromatic diag=${diag_mode} (${kind}) produced empty output vs cpu ref'
+				assert max_diff <= 1, 'gpu_preprocess_control chromatic diag=${diag_mode} (${kind}) vs cpu ref max_diff=${max_diff} > 1'
+			}
+		}
+
 		gr_assert_no_vram_leak('VRAM leak detected', free_before, fn [stream, rgb, h, w, params] () {
 			_ = preproc.gpu_preprocess_control(.canny, rgb, h, w, &params, stream) or { panic(err) }
 		})

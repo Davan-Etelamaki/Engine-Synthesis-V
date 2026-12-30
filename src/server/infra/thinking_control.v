@@ -42,6 +42,8 @@ mut:
 	mu            sync.Mutex
 	active        map[string]bool
 	order         []string
+	order_head    int
+	order_pos     map[string]int
 	signals_total i64
 }
 
@@ -50,8 +52,44 @@ pub fn new_answer_now_registry(max_entries int) &AnswerNowRegistry {
 	return &AnswerNowRegistry{
 		active:      map[string]bool{}
 		order:       []string{cap: if cap < 64 { cap } else { 64 }}
+		order_pos:   map[string]int{}
 		max_entries: cap
 	}
+}
+
+fn (mut r AnswerNowRegistry) compact_order_unlocked() {
+	if r.active.len == 0 {
+		r.order.clear()
+		r.order_pos.clear()
+		r.order_head = 0
+		return
+	}
+	if r.order_head == 0 {
+		return
+	}
+	if r.order_head < 64 && r.order_head * 2 < r.order.len {
+		return
+	}
+	r.compact_order_force_unlocked()
+}
+
+fn (mut r AnswerNowRegistry) compact_order_force_unlocked() {
+	mut compacted := []string{cap: r.active.len}
+	mut new_pos := map[string]int{}
+	for i := r.order_head; i < r.order.len; i++ {
+		k := r.order[i]
+		if k.len > 0 && k in r.active {
+			new_pos[k] = compacted.len
+			compacted << k
+		}
+	}
+	if compacted.len == 0 {
+		r.order.clear()
+	} else {
+		r.order = compacted
+	}
+	r.order_pos = new_pos
+	r.order_head = 0
 }
 
 pub fn (mut r AnswerNowRegistry) register(request_id string) bool {
@@ -66,13 +104,24 @@ pub fn (mut r AnswerNowRegistry) register(request_id string) bool {
 	if id in r.active {
 		return true
 	}
-	for r.active.len >= r.max_entries && r.order.len > 0 {
-		evict_id := r.order[0]
-		r.order.delete(0)
+	limit := if r.max_entries > 0 { r.max_entries } else { default_answer_now_max_entries }
+	for r.active.len >= limit && r.order_head < r.order.len {
+		evict_id := r.order[r.order_head]
+		r.order[r.order_head] = ''
+		r.order_head++
+		if evict_id.len == 0 {
+			continue
+		}
+		r.order_pos.delete(evict_id)
 		r.active.delete(evict_id)
 	}
+	if i64(r.order.len) >= i64(limit) * 2 {
+		r.compact_order_force_unlocked()
+	}
 	r.active[id] = false
+	r.order_pos[id] = r.order.len
 	r.order << id
+	r.compact_order_unlocked()
 	return true
 }
 
@@ -122,12 +171,13 @@ pub fn (mut r AnswerNowRegistry) unregister(request_id string) {
 		return
 	}
 	r.active.delete(id)
-	for i, k in r.order {
-		if k == id {
-			r.order.delete(i)
-			break
+	if idx := r.order_pos[id] {
+		if idx >= r.order_head && idx < r.order.len {
+			r.order[idx] = ''
 		}
+		r.order_pos.delete(id)
 	}
+	r.compact_order_unlocked()
 }
 
 pub fn (mut r AnswerNowRegistry) active_count() int {

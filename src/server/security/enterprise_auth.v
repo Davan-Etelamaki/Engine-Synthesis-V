@@ -2,7 +2,10 @@ module security
 
 import contracts
 import crypto.hmac
+import crypto.pbkdf2
+import crypto.rand as crand
 import crypto.sha256
+import crypto.subtle
 import os
 import sync
 
@@ -364,28 +367,144 @@ pub fn cidr_allows_ip(rules []CidrRule, ip string) bool {
 	return false
 }
 
+const hmac_cookie_version = 'v1'
+const hmac_cookie_max_payload_bytes = 512
+const hmac_cookie_max_total_bytes = hmac_cookie_max_payload_bytes + 1 + 64
+const max_i64_u = u64(0x7fffffffffffffff)
+const pairing_kdf_iterations = 100_000
+const pairing_max_failed_attempts = 5
+pub const default_anti_replay_ttl_s = i64(300)
+
+fn enterprise_csprng_bytes(n int) []u8 {
+	if n <= 0 {
+		return []u8{}
+	}
+	return crand.bytes(n) or {
+		mut f := os.open('/dev/urandom') or {
+			panic('enterprise_auth: CSPRNG unavailable')
+		}
+		defer {
+			f.close()
+		}
+		mut buf := []u8{len: n}
+		mut off := 0
+		for off < n {
+			got := f.read(mut buf[off..]) or {
+				panic('enterprise_auth: CSPRNG read failed')
+			}
+			if got <= 0 {
+				panic('enterprise_auth: unexpected EOF reading /dev/urandom')
+			}
+			off += got
+		}
+		buf
+	}
+}
+
+fn parse_strict_ascii_u64(s string) !u64 {
+	if s.len == 0 || s.len > 20 {
+		return error('invalid integer length')
+	}
+	if s.len > 1 && s[0] == `0` {
+		return error('leading zero rejected')
+	}
+	mut v := u64(0)
+	max_u := ~u64(0)
+	for b in s.bytes() {
+		if b < `0` || b > `9` {
+			return error('non-ASCII digit')
+		}
+		d := u64(b - `0`)
+		if v > (max_u - d) / 10 {
+			return error('integer overflow')
+		}
+		v = v * 10 + d
+	}
+	return v
+}
+
+fn parse_strict_ascii_i64(s string) !i64 {
+	if s.len == 0 || s.len > 19 {
+		return error('invalid integer length')
+	}
+	if s.len > 1 && s[0] == `0` {
+		return error('leading zero rejected')
+	}
+	mut v := u64(0)
+	for b in s.bytes() {
+		if b < `0` || b > `9` {
+			return error('non-ASCII digit')
+		}
+		d := u64(b - `0`)
+		if v > (max_i64_u - d) / 10 {
+			return error('integer overflow')
+		}
+		v = v * 10 + d
+	}
+	return i64(v)
+}
+
+fn validate_cookie_user(user string) ! {
+	if user.len == 0 || user.trim_space().len == 0 {
+		return error('cookie user must be non-empty')
+	}
+	for b in user.bytes() {
+		// Reject payload delimiters, CRLF/NUL/CTL, and non-ASCII/RFC 6265 Set-Cookie bytes.
+		if b == `:` || b == `|` || b == `;` || b == `=` || b == `,` || b == ` `
+			|| b == `"` || b == `\\` || b == `\r` || b == `\n` || b == 0 || b < 0x20
+			|| b >= 0x7f {
+			return error('cookie user contains forbidden delimiter or control byte')
+		}
+	}
+}
+
+fn is_valid_hex_str(s string) bool {
+	if s.len == 0 || (s.len & 1) != 0 {
+		return false
+	}
+	for b in s.bytes() {
+		ok := (b >= `0` && b <= `9`) || (b >= `a` && b <= `f`) || (b >= `A` && b <= `F`)
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// HmacCookieSigner signs and verifies versioned `v1|epoch|user|exp.<mac>` cookies.
+// Single-epoch semantics: `epoch` applies across both `secret` and `prev_secrets`,
+// so bumping `epoch` immediately revokes cookies signed under prior secrets too.
 pub struct HmacCookieSigner {
 pub:
 	secret       string
 	prev_secrets []string
+	epoch        u64
 }
 
 pub fn (s &HmacCookieSigner) sign_session(user string, expires_unix i64) !string {
 	if s.secret.len < 16 {
 		return error('HMAC cookie secret must be >= 16 bytes')
 	}
-	payload := '${user}:${expires_unix}'
+	if expires_unix <= 0 {
+		return error('session expiry must be positive')
+	}
+	validate_cookie_user(user)!
+	payload := '${hmac_cookie_version}|${s.epoch}|${user}|${expires_unix}'
+	if payload.len > hmac_cookie_max_payload_bytes {
+		return error('session cookie payload exceeds ${hmac_cookie_max_payload_bytes} bytes')
+	}
 	mac := hmac.new(s.secret.bytes(), payload.bytes(), sha256.sum, sha256.block_size)
 	return '${payload}.${mac.hex()}'
 }
 
 pub fn (s &HmacCookieSigner) verify_session(cookie string, now_unix i64) bool {
-	if s.secret.len < 16 || !cookie.contains('.') {
+	if s.secret.len < 16 || cookie.len == 0 || cookie.len > hmac_cookie_max_total_bytes
+		|| !cookie.contains('.') {
 		return false
 	}
 	payload := cookie.all_before_last('.')
 	sig := cookie.all_after_last('.')
-	if payload.len == 0 || sig.len != 64 {
+	if payload.len == 0 || payload.len > hmac_cookie_max_payload_bytes || sig.len != 64 {
 		return false
 	}
 	mut matched := false
@@ -404,11 +523,30 @@ pub fn (s &HmacCookieSigner) verify_session(cookie string, now_unix i64) bool {
 	if !matched {
 		return false
 	}
-	if !payload.contains(':') {
+	for b in payload.bytes() {
+		if b == `:` || b == `\r` || b == `\n` || b == 0 || b < 0x20 || b == 0x7f {
+			return false
+		}
+	}
+	parts := payload.split('|')
+	if parts.len != 4 || parts[0] != hmac_cookie_version {
 		return false
 	}
-	exp_str := payload.all_after_last(':')
-	exp := exp_str.i64()
+	cookie_epoch := parse_strict_ascii_u64(parts[1]) or {
+		eprintln('[auth] err=cookie_epoch_invalid')
+		return false
+	}
+	if cookie_epoch != s.epoch {
+		return false
+	}
+	validate_cookie_user(parts[2]) or {
+		eprintln('[auth] err=cookie_user_invalid')
+		return false
+	}
+	exp := parse_strict_ascii_i64(parts[3]) or {
+		eprintln('[auth] err=cookie_exp_invalid')
+		return false
+	}
 	return exp > now_unix
 }
 
@@ -504,36 +642,107 @@ pub fn validate_tls_config(cfg TlsConfig) ! {
 	}
 }
 
-pub struct Spake2PairingSession {
-pub:
-	pin_code     string
-	client_nonce string
-	server_nonce string
-	service_name string
-	port         int
+pub enum PairingRole {
+	server
+	client
 }
 
-pub fn (p &Spake2PairingSession) transcript_commitment() !string {
+@[heap]
+struct PairingAttemptTracker {
+mut:
+	mu              sync.Mutex
+	failed_attempts int
+	locked_out      bool
+}
+
+// Spake2PairingSession performs directional role-tagged, PBKDF2-HMAC-SHA256
+// stretched pairing commitment verification with attempt lockout and optional
+// TLS exporter channel binding. Pure-V stdlib does not expose group point
+// addition for RFC 9382 SPAKE2+, so callers MUST run pairing over TLS and
+// supply `tls_exporter_hex` for active MITM resistance. Note: `derived` is
+// volatile-zeroed on return, though internal HMAC scratch inside V's stdlib
+// `crypto.pbkdf2` is not volatile-wiped.
+pub struct Spake2PairingSession {
+pub:
+	pin_code         string
+	client_nonce     string
+	server_nonce     string
+	service_name     string
+	port             int
+	role             PairingRole = .server
+	tls_exporter_hex string
+	attempts         &PairingAttemptTracker = &PairingAttemptTracker{}
+}
+
+fn (p &Spake2PairingSession) transcript_commitment_for_role(role PairingRole) !string {
+	if p.port < 1 || p.port > 65535 {
+		return error('pairing port must be in 1..65535')
+	}
 	if p.pin_code.len != 6 {
-		return error('SPAKE2 pairing PIN must be 6 digits')
+		return error('pairing PIN must be 6 digits')
 	}
 	for ch in p.pin_code {
 		if ch < `0` || ch > `9` {
-			return error('SPAKE2 pairing PIN must be numeric')
+			return error('pairing PIN must be numeric')
 		}
 	}
 	if p.client_nonce.len < 8 || p.server_nonce.len < 8 {
-		return error('SPAKE2 nonces must be >= 8 chars')
+		return error('pairing nonces must be >= 8 chars')
 	}
-	return sha256_hex_str('esv-spake2-v1|${p.pin_code}|${p.client_nonce}|${p.server_nonce}')
+	if p.client_nonce == p.server_nonce {
+		return error('pairing client and server nonces must differ')
+	}
+	mut tls_bind := 'none'
+	if p.tls_exporter_hex.len > 0 {
+		if p.tls_exporter_hex.len < 32 || !is_valid_hex_str(p.tls_exporter_hex) {
+			return error('pairing tls_exporter_hex must be >= 32 hex chars')
+		}
+		tls_bind = p.tls_exporter_hex.to_lower()
+	}
+	salt_in := 'esv-pairing-v2-salt|${p.client_nonce.len}:${p.client_nonce}|${p.server_nonce.len}:${p.server_nonce}|${p.service_name.len}:${p.service_name}|${p.port}|${tls_bind}'
+	salt := sha256.sum256(salt_in.bytes())
+	mut derived := pbkdf2.key(p.pin_code.bytes(), salt, pairing_kdf_iterations, 32, sha256.new())!
+	defer {
+		subtle.secure_zero(mut derived)
+	}
+	role_tag := if role == .server { 'server->client' } else { 'client->server' }
+	msg := 'esv-pairing-v2|${role_tag}|${p.client_nonce.len}:${p.client_nonce}|${p.server_nonce.len}:${p.server_nonce}|${p.service_name.len}:${p.service_name}|${p.port}|${tls_bind}'
+	return hmac.new(derived, msg.bytes(), sha256.sum, sha256.block_size).hex()
+}
+
+pub fn (p &Spake2PairingSession) transcript_commitment() !string {
+	return p.transcript_commitment_for_role(p.role)
 }
 
 pub fn (p &Spake2PairingSession) verify_peer_commitment(peer_hex string) bool {
-	mine := p.transcript_commitment() or {
-		eprintln('[auth] err=spake2_commitment_failed')
+	if p.attempts == unsafe { nil } {
 		return false
 	}
-	return constant_time_eq(mine, peer_hex)
+	mut tr := p.attempts
+	tr.mu.@lock()
+	defer {
+		tr.mu.unlock()
+	}
+	if tr.locked_out {
+		return false
+	}
+	peer_role := if p.role == .server { PairingRole.client } else { PairingRole.server }
+	expected := p.transcript_commitment_for_role(peer_role) or {
+		eprintln('[auth] err=pairing_commitment_failed')
+		tr.failed_attempts++
+		if tr.failed_attempts >= pairing_max_failed_attempts {
+			tr.locked_out = true
+		}
+		return false
+	}
+	if constant_time_eq(expected, peer_hex.trim_space().to_lower()) {
+		return true
+	}
+	tr.failed_attempts++
+	if tr.failed_attempts >= pairing_max_failed_attempts {
+		tr.locked_out = true
+	}
+	return false
 }
 
 pub fn (p &Spake2PairingSession) mdns_service_record() string {
@@ -817,12 +1026,12 @@ fn cuckoo_alt_index_hash(fp u64) u64 {
 	return if z == 0 { u64(1) } else { z }
 }
 
-fn cuckoo_fingerprint(nonce string, tag u8) u64 {
+fn cuckoo_fingerprint(key []u8, nonce string, tag u8) u64 {
 	mut pre := []u8{cap: nonce.len + 2}
 	pre << tag
 	pre << u8(0)
 	pre << nonce.bytes()
-	d := sha256.sum256(pre)
+	d := hmac.new(key, pre, sha256.sum, sha256.block_size)
 	mut h0 := u64(0)
 	for i in 0 .. 8 {
 		h0 = (h0 << 8) | u64(d[i])
@@ -830,18 +1039,23 @@ fn cuckoo_fingerprint(nonce string, tag u8) u64 {
 	return if h0 == 0 { u64(1) } else { h0 }
 }
 
-// AntiReplayWindow implements a bounded dual-table cuckoo nonce filter with
-// generation rotation (prevents unbounded map growth while blocking active replays).
+const cuckoo_max_kicks = 64
+
+// AntiReplayWindow implements a bounded dual-table cuckoo nonce filter keyed
+// with a per-boot CSPRNG PRF key, alternating victim tables on kicks to avoid
+// 2-cycles, and generation rotation to retain active + prior window replays.
 pub struct AntiReplayWindow {
 mut:
-	mu   sync.Mutex
-	mask u64
-	t0   []u64
-	t1   []u64
-	p0   []u64
-	p1   []u64
-	used int
-	cap  int
+	mu        sync.Mutex
+	mask      u64
+	prf_key   []u8
+	t0        []u64
+	t1        []u64
+	p0        []u64
+	p1        []u64
+	used      int
+	cap       int
+	rotations u64
 }
 
 pub fn new_anti_replay_window(capacity int) AntiReplayWindow {
@@ -851,12 +1065,13 @@ pub fn new_anti_replay_window(capacity int) AntiReplayWindow {
 		sz <<= 1
 	}
 	return AntiReplayWindow{
-		mask: u64(sz - 1)
-		t0:   []u64{len: sz}
-		t1:   []u64{len: sz}
-		p0:   []u64{len: sz}
-		p1:   []u64{len: sz}
-		cap:  sz
+		mask:    u64(sz - 1)
+		prf_key: enterprise_csprng_bytes(32)
+		t0:      []u64{len: sz}
+		t1:      []u64{len: sz}
+		p0:      []u64{len: sz}
+		p1:      []u64{len: sz}
+		cap:     sz
 	}
 }
 
@@ -866,27 +1081,61 @@ fn cuckoo_contains(t0 []u64, t1 []u64, mask u64, fp u64) bool {
 	return t0[i0] == fp || t1[i1] == fp
 }
 
+fn (mut w AntiReplayWindow) ensure_initialized_locked() {
+	bad_cap := w.cap < 16 || (w.cap & (w.cap - 1)) != 0
+	if bad_cap || w.mask != u64(w.cap - 1) || w.t0.len != w.cap || w.t1.len != w.cap
+		|| w.p0.len != w.cap || w.p1.len != w.cap {
+		sz := 16
+		w.cap = sz
+		w.mask = u64(sz - 1)
+		w.t0 = []u64{len: sz}
+		w.t1 = []u64{len: sz}
+		w.p0 = []u64{len: sz}
+		w.p1 = []u64{len: sz}
+		w.used = 0
+	}
+	if w.prf_key.len != 32 {
+		w.prf_key = enterprise_csprng_bytes(32)
+	}
+}
+
+// check_and_insert_with_ts rejects nonces outside |now_unix - ts_unix| <= ttl_s
+// before probing or inserting into the cuckoo tables.
+pub fn (mut w AntiReplayWindow) check_and_insert_with_ts(nonce string, ts_unix i64, now_unix i64, ttl_s i64) bool {
+	if nonce.len == 0 || ttl_s <= 0 || ts_unix <= 0 || now_unix <= 0 {
+		return false
+	}
+	diff := if now_unix >= ts_unix { now_unix - ts_unix } else { ts_unix - now_unix }
+	if diff > ttl_s {
+		return false
+	}
+	return w.check_and_insert(nonce)
+}
+
 // check_and_insert returns false if nonce was seen in the current or previous window.
 pub fn (mut w AntiReplayWindow) check_and_insert(nonce string) bool {
 	if nonce.len == 0 {
 		return false
 	}
-	fp := cuckoo_fingerprint(nonce, 1)
 	w.mu.@lock()
 	defer {
 		w.mu.unlock()
 	}
+	w.ensure_initialized_locked()
+	fp := cuckoo_fingerprint(w.prf_key, nonce, 1)
 	if cuckoo_contains(w.t0, w.t1, w.mask, fp)
 		|| cuckoo_contains(w.p0, w.p1, w.mask, fp) {
 		return false
 	}
-	if w.used >= w.cap / 2 {
+	// Dual tables hold 2 * w.cap total slots; rotate at 50% total load (w.cap items).
+	if w.used >= w.cap {
 		w.p0 = w.t0.clone()
 		w.p1 = w.t1.clone()
 		w.t0 = []u64{len: w.cap}
 		w.t1 = []u64{len: w.cap}
 		w.t0[int(fp & w.mask)] = fp
 		w.used = 1
+		w.rotations++
 		return true
 	}
 	i0_fast := int(fp & w.mask)
@@ -906,7 +1155,7 @@ pub fn (mut w AntiReplayWindow) check_and_insert(nonce string) bool {
 	orig_t1 := w.t1.clone()
 	mut cur_fp := fp
 	mut placed := false
-	for kick := 0; kick < 8; kick++ {
+	for kick := 0; kick < cuckoo_max_kicks; kick++ {
 		i0 := int(cur_fp & w.mask)
 		if w.t0[i0] == 0 {
 			w.t0[i0] = cur_fp
@@ -919,9 +1168,16 @@ pub fn (mut w AntiReplayWindow) check_and_insert(nonce string) bool {
 			placed = true
 			break
 		}
-		ev := w.t0[i0]
-		w.t0[i0] = cur_fp
-		cur_fp = ev
+		// Alternate victim table (t0 on even kicks, t1 on odd kicks) to break 2-cycles.
+		if (kick & 1) == 0 {
+			ev := w.t0[i0]
+			w.t0[i0] = cur_fp
+			cur_fp = ev
+		} else {
+			ev := w.t1[i1]
+			w.t1[i1] = cur_fp
+			cur_fp = ev
+		}
 	}
 	if !placed {
 		w.p0 = orig_t0
@@ -930,6 +1186,7 @@ pub fn (mut w AntiReplayWindow) check_and_insert(nonce string) bool {
 		w.t1 = []u64{len: w.cap}
 		w.t0[int(fp & w.mask)] = fp
 		w.used = 1
+		w.rotations++
 		return true
 	}
 	w.used++

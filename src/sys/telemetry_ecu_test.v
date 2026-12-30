@@ -199,3 +199,141 @@ fn test_profiler_config_nvtx_gate() {
 	}
 	assert t_direct.enabled
 }
+
+fn test_tegra_sm87_sysfs_fallback_and_ecu_throttle() {
+	root := os.join_path(os.temp_dir(), 'esv_tegra_sysfs_test_${os.getpid()}')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	therm_dir := os.join_path(root, 'sys/class/thermal/thermal_zone0')
+	hwmon_dir := os.join_path(root, 'sys/class/hwmon/hwmon0')
+	gpu_df_dir := os.join_path(root, 'sys/class/devfreq/17000000.gpu')
+	emc_df_dir := os.join_path(root, 'sys/class/devfreq/emc')
+	proc_dir := os.join_path(root, 'proc')
+	nvp_dir := os.join_path(root, 'var/lib/nvpmodel')
+	for d in [therm_dir, hwmon_dir, gpu_df_dir, emc_df_dir, proc_dir, nvp_dir] {
+		os.mkdir_all(d) or { panic(err) }
+	}
+	os.write_file(os.join_path(therm_dir, 'type'), 'gpu-therm\n') or { panic(err) }
+	os.write_file(os.join_path(therm_dir, 'temp'), '85000\n') or { panic(err) }
+	os.write_file(os.join_path(hwmon_dir, 'name'), 'ina3221\n') or { panic(err) }
+	os.write_file(os.join_path(hwmon_dir, 'in1_label'), 'VDD_IN\n') or { panic(err) }
+	os.write_file(os.join_path(hwmon_dir, 'power1_input'), '24500000\n') or { panic(err) }
+	os.write_file(os.join_path(hwmon_dir, 'power1_crit'), '25000000\n') or { panic(err) }
+	os.write_file(os.join_path(gpu_df_dir, 'cur_freq'), '1020000000\n') or { panic(err) }
+	os.write_file(os.join_path(gpu_df_dir, 'load'), '780\n') or { panic(err) }
+	os.write_file(os.join_path(emc_df_dir, 'cur_freq'), '2133000000\n') or { panic(err) }
+	os.write_file(os.join_path(proc_dir, 'meminfo'),
+		'MemTotal:        7727056 kB\nMemAvailable:    2048000 kB\n') or { panic(err) }
+	os.write_file(os.join_path(nvp_dir, 'status'), 'MAXN_SUPER_25W\n') or { panic(err) }
+
+	s := sample_tegra_sysfs(root)
+	assert s.available
+	assert s.source == 'tegra_sysfs'
+	assert s.temp_c == 85
+	assert math.abs(s.power_w - 24.5) < 1e-6
+	assert math.abs(s.power_limit_w - 25.0) < 1e-6
+	assert s.sm_clock_mhz == 1020
+	assert s.emc_clock_mhz == 2133
+	assert s.gpu_util_pct == 78
+	assert s.vram_total_mib == u64(7545)
+	assert s.vram_used_mib == u64(5545)
+	assert s.mem_util_pct == 73
+	assert s.power_mode_name == 'MAXN_SUPER_25W'
+	assert (s.throttle_mask & tegra_throttle_hw_thermal) != 0
+	assert (s.throttle_mask & tegra_throttle_sw_thermal) != 0
+	assert (s.throttle_mask & tegra_throttle_sw_power_cap) != 0
+	js := s.to_json()
+	assert js.contains('"source":"tegra_sysfs"')
+	assert js.contains('"emc_clock_mhz":2133')
+	assert js.contains('"power_mode_name":"MAXN_SUPER_25W"')
+
+	// Closing open-loop thermal blindness: mock sysfs drives AdaptiveEcu hot throttle without NVML.
+	mut ecu := AdaptiveEcu{
+		mode: .auto_mode
+	}
+	act := ecu.evaluate(s.temp_c, 8, false)
+	assert act.throttle_level == 2
+	assert act.target_max_batch == 4
+	assert act.inter_step_yield
+	assert act.reason == 'auto_hot_throttle'
+
+	// Missing tegra sysfs on empty root fails closed.
+	empty_root := os.join_path(os.temp_dir(), 'esv_tegra_empty_${os.getpid()}')
+	os.mkdir_all(empty_root) or { panic(err) }
+	defer {
+		os.rmdir_all(empty_root) or {}
+	}
+	miss := sample_tegra_sysfs(empty_root)
+	assert !miss.available
+	assert miss.gated_reason == 'tegra_sysfs_missing'
+
+	// INA3221 mV * mA fallback when power*_input is absent.
+	os.rm(os.join_path(hwmon_dir, 'power1_input')) or { panic(err) }
+	os.write_file(os.join_path(hwmon_dir, 'in1_input'), '19000\n') or { panic(err) }
+	os.write_file(os.join_path(hwmon_dir, 'curr1_input'), '800\n') or { panic(err) }
+	s_vi := sample_tegra_sysfs(root)
+	assert s_vi.available && math.abs(s_vi.power_w - 15.2) < 1e-6
+
+	// NvmlProbe.sample() falls back to tegra_sysfs when NVML is absent, and disable_nvml blocks it.
+	mut probe_fb := NvmlProbe{
+		cfg:          NvmlProbeConfig{
+			tegra_sysfs_root: root
+		}
+		initialized:  true
+		available:    false
+		gated_reason: 'libnvidia_ml_missing'
+	}
+	sf := probe_fb.sample()
+	assert sf.available && sf.source == 'tegra_sysfs' && sf.temp_c == 85
+	mut probe_dis := NvmlProbe{
+		cfg: NvmlProbeConfig{
+			disable_nvml:     true
+			tegra_sysfs_root: root
+		}
+	}
+	sd := probe_dis.sample()
+	assert !sd.available && sd.gated_reason == 'disabled_by_env'
+
+	// Monotonic permille load: 100 -> 10%, 101 -> 10%, 1000 -> 100% (no jump at 100->101).
+	os.write_file(os.join_path(gpu_df_dir, 'load'), '100\n') or { panic(err) }
+	assert sample_tegra_sysfs(root).gpu_util_pct == 10
+	os.write_file(os.join_path(gpu_df_dir, 'load'), '101\n') or { panic(err) }
+	assert sample_tegra_sysfs(root).gpu_util_pct == 10
+	os.write_file(os.join_path(gpu_df_dir, 'load'), '1000\n') or { panic(err) }
+	assert sample_tegra_sysfs(root).gpu_util_pct == 100
+	assert tegra_permille_to_pct(-1) == none
+	assert tegra_permille_to_pct(1001) == none
+
+	// Malformed sysfs strings fail closed (never coerce "N/A" to 0).
+	os.write_file(os.join_path(therm_dir, 'temp'), 'N/A\n') or { panic(err) }
+	os.write_file(os.join_path(hwmon_dir, 'in1_label'), 'VIN_SYS_5V0\n') or { panic(err) }
+	os.write_file(os.join_path(hwmon_dir, 'power1_input'), 'corrupt\n') or { panic(err) }
+	os.rm(os.join_path(hwmon_dir, 'power1_crit')) or { panic(err) }
+	os.write_file(os.join_path(proc_dir, 'meminfo'),
+		'MemTotal:        bad kB\nMemAvailable:    N/A kB\n') or { panic(err) }
+	os.write_file(os.join_path(nvp_dir, 'status'), 'pmode:0002\n') or { panic(err) }
+	s_bad := sample_tegra_sysfs(root)
+	assert s_bad.temp_c == 0 && s_bad.vram_total_mib == u64(0)
+	assert s_bad.power_mode_name == 'pmode:0002' && s_bad.power_limit_w == 0.0
+	assert tegra_parse_i64(os.real_path(root), 'sys/class/thermal/thermal_zone0/temp') == none
+	assert tegra_parse_u64_str('N/A') == none
+	assert math.abs(tegra_parse_watts_from_mode('MODE_15W_CAP_25W') - 25.0) < 1e-9
+
+	// Uniform millidegree parsing: 85 mC == 0 C (never misread as 85 C).
+	os.write_file(os.join_path(therm_dir, 'temp'), '85\n') or { panic(err) }
+	assert sample_tegra_sysfs(root).temp_c == 0
+
+	// Symlink escaping root is rejected cleanly.
+	outside := os.join_path(os.temp_dir(), 'esv_tegra_outside_${os.getpid()}.txt')
+	os.write_file(outside, '99000\n') or { panic(err) }
+	defer {
+		os.rm(outside) or {}
+	}
+	esc_link := os.join_path(therm_dir, 'temp')
+	os.rm(esc_link) or { panic(err) }
+	os.symlink(outside, esc_link) or { panic(err) }
+	_, esc_ok := tegra_read_confined(os.real_path(root), 'sys/class/thermal/thermal_zone0/temp', 4096)
+	assert !esc_ok
+}

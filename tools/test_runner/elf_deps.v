@@ -254,11 +254,23 @@ mut:
 	val int
 }
 
+fn runner_pid_alive(lp int) bool {
+	if lp <= 0 {
+		return false
+	}
+	stat := os.read_file('/proc/${lp}/stat') or { return false }
+	ridx := stat.last_index(') ') or { return false }
+	if ridx + 2 >= stat.len {
+		return false
+	}
+	return stat[ridx + 2] !in [u8(`Z`), u8(`X`), u8(`x`)]
+}
+
 // dynamic_runner_jobs atomically claims freed worker slots inside [base_jobs, max_jobs]
 // under an exclusive flock on lane_slots.lock and persists the updated slot count
 // so concurrent lanes can never overshoot max_total_jobs.
 fn dynamic_runner_jobs(base_jobs int, max_jobs int, work_tmp string, lane_pid int) int {
-	if work_tmp == '' || max_jobs <= base_jobs
+	if lane_pid <= 0 || work_tmp == '' || max_jobs <= base_jobs
 		|| !os.is_file(os.join_path(work_tmp, 'lanes_recorded')) {
 		return base_jobs
 	}
@@ -270,6 +282,8 @@ fn dynamic_runner_jobs(base_jobs int, max_jobs int, work_tmp string, lane_pid in
 	with_file_lock(lock_path, fn [slots_path, base_jobs, max_jobs, lane_pid, mut box] () ! {
 		raw := os.read_file(slots_path) or { return }
 		mut active_other := 0
+		mut alive_other_lanes := 0
+		mut seen := map[int]bool{}
 		mut kept := []string{}
 		for line in raw.split_into_lines() {
 			trimmed := line.trim_space()
@@ -282,19 +296,25 @@ fn dynamic_runner_jobs(base_jobs int, max_jobs int, work_tmp string, lane_pid in
 			}
 			lp := parts[0].int()
 			ls := parts[1].int()
-			if lp <= 0 || ls <= 0 {
+			if lp <= 0 || ls <= 0 || lp == lane_pid || seen[lp] {
 				continue
 			}
-			if lp == lane_pid {
-				continue
-			}
-			stat := os.read_file('/proc/${lp}/stat') or { '' }
-			if stat.len > 0 && !stat.contains(') Z ') {
+			seen[lp] = true
+			if runner_pid_alive(lp) {
 				active_other += ls
+				alive_other_lanes++
 				kept << '${lp} ${ls}'
 			}
 		}
+		total_lanes := alive_other_lanes + 1
+		mut fair_cap := (max_jobs + total_lanes - 1) / total_lanes
+		if fair_cap < base_jobs {
+			fair_cap = base_jobs
+		}
 		mut avail := max_jobs - active_other
+		if avail > fair_cap {
+			avail = fair_cap
+		}
 		if avail < base_jobs {
 			avail = base_jobs
 		}
@@ -305,13 +325,18 @@ fn dynamic_runner_jobs(base_jobs int, max_jobs int, work_tmp string, lane_pid in
 			avail = 1
 		}
 		box.val = avail
-		if lane_pid > 0 {
-			kept << '${lane_pid} ${avail}'
-			tmp := '${slots_path}.tmp.${os.getpid()}'
-			os.write_file(tmp, kept.join('\n') + '\n') or { return }
-			if C.rename(&char(tmp.str), &char(slots_path.str)) != 0 {
-				os.rm(tmp) or {}
-			}
+		kept << '${lane_pid} ${avail}'
+		new_content := kept.join('\n') + '\n'
+		if new_content == raw {
+			return
+		}
+		tmp := '${slots_path}.tmp.${os.getpid()}'
+		os.write_file(tmp, new_content) or {
+			os.rm(tmp) or {}
+			return
+		}
+		if C.rename(&char(tmp.str), &char(slots_path.str)) != 0 {
+			os.rm(tmp) or {}
 		}
 	}) or { return base_jobs }
 	return box.val
@@ -327,6 +352,7 @@ fn release_lane_slots(base_jobs int, work_tmp string, lane_pid int) {
 	lock_path := os.join_path(work_tmp, 'lane_slots.lock')
 	with_file_lock(lock_path, fn [slots_path, base_jobs, lane_pid] () ! {
 		raw := os.read_file(slots_path) or { return }
+		mut seen := map[int]bool{}
 		mut kept := []string{}
 		for line in raw.split_into_lines() {
 			trimmed := line.trim_space()
@@ -339,17 +365,24 @@ fn release_lane_slots(base_jobs int, work_tmp string, lane_pid int) {
 			}
 			lp := parts[0].int()
 			ls := parts[1].int()
-			if lp <= 0 || ls <= 0 || lp == lane_pid {
+			if lp <= 0 || ls <= 0 || lp == lane_pid || seen[lp] {
 				continue
 			}
-			stat := os.read_file('/proc/${lp}/stat') or { '' }
-			if stat.len > 0 && !stat.contains(') Z ') {
+			seen[lp] = true
+			if runner_pid_alive(lp) {
 				kept << '${lp} ${ls}'
 			}
 		}
 		kept << '${lane_pid} ${if base_jobs > 0 { base_jobs } else { 1 }}'
+		new_content := kept.join('\n') + '\n'
+		if new_content == raw {
+			return
+		}
 		tmp := '${slots_path}.tmp.${os.getpid()}'
-		os.write_file(tmp, kept.join('\n') + '\n') or { return }
+		os.write_file(tmp, new_content) or {
+			os.rm(tmp) or {}
+			return
+		}
 		if C.rename(&char(tmp.str), &char(slots_path.str)) != 0 {
 			os.rm(tmp) or {}
 		}

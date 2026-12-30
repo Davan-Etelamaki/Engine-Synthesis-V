@@ -1,6 +1,6 @@
 module infra
-import contracts
 
+import contracts
 import json2
 import math
 import net
@@ -450,7 +450,7 @@ fn (mut infra_st ServerInfraState) dispatch_sse_cb(fallback_path string, req_id 
 		if infra_st.req_id_state != unsafe { nil } {
 			set_conn_sse_outcome_box(infra_st.req_id_state, conn.handle, 503, 'sse_unwired')
 		}
-		write_http_response_pooled_logged(infra_st, mut conn, mut infra_st.buf_pool, err_resp(.service_unavailable,
+		write_http_response_pooled_logged(infra_st, mut conn, mut infra_st.buf_pool, sec_err_resp(.service_unavailable,
 			'SSE handler callback is not wired', 'sse_unwired'), false, 'sse_unwired')
 		return
 	}

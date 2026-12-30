@@ -72,8 +72,10 @@ fn try_send_bool(ch chan bool) bool {
 
 fn release_slot(ch chan bool) {
 	select {
-		_ := <-ch {}
-		else {}
+		_ := <-ch {
+		}
+		else {
+		}
 	}
 }
 
@@ -309,7 +311,13 @@ fn parse_main_clamped_env(key string, def_val int, lo int, hi int) !int {
 		return def_val
 	}
 	v := strconv.atoi(raw) or { return error('invalid integer env ${key}="${raw}": ${err}') }
-	return if v < lo { lo } else if v > hi { hi } else { v }
+	return if v < lo {
+		lo
+	} else if v > hi {
+		hi
+	} else {
+		v
+	}
 }
 
 fn parse_mtp_hot_blocks_env() int {
@@ -963,34 +971,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 	}
 	pair_pin := os.getenv('ESV_LAN_PAIRING_PIN').trim_space()
 	if pair_pin.len > 0 {
-		pair_client_nonce := os.getenv('ESV_LAN_PAIRING_CLIENT_NONCE').trim_space()
-		if pair_client_nonce.len < 8 {
-			eprintln('[engine-synthesis] LAN pairing requires ESV_LAN_PAIRING_CLIENT_NONCE with at least 8 characters')
-			exit(2)
-		}
-		pair_service := if snap.served_name.len > 0 { snap.served_name } else { 'engine-synthesis' }
-		pair_port := if snap.port > 0 { snap.port } else { 8888 }
-		pair_server_nonce := security.sha256_hex_str('${time.now().unix_nano()}|${os.getpid()}|${pair_service}')
-		pair_session := security.Spake2PairingSession{
-			pin_code:     pair_pin
-			client_nonce: pair_client_nonce
-			server_nonce: pair_server_nonce
-			service_name: pair_service
-			port:         pair_port
-		}
-		pair_commit := pair_session.transcript_commitment() or {
-			eprintln('[engine-synthesis] LAN pairing error: ${err}')
-			exit(2)
-		}
-		println('[engine-synthesis] LAN pairing service="${pair_session.mdns_service_record()}" commitment=${pair_commit}')
-		pair_peer := os.getenv('ESV_LAN_PAIRING_PEER').trim_space()
-		if pair_peer.len > 0 {
-			if !pair_session.verify_peer_commitment(pair_peer) {
-				eprintln('[engine-synthesis] LAN pairing rejected peer commitment')
-				exit(2)
-			}
-			println('[engine-synthesis] LAN pairing verified peer commitment')
-		}
+		init_lan_pairing_from_env(pair_pin, snap.served_name, snap.port)
 	}
 	mut gpu_health := cuda.new_gpu_health_probe(snap.gpu_health_interval_s,
 		snap.stall_sentinel_s, snap.exit_if_gpu_dead, snap.fault_log_path)
@@ -1121,7 +1102,11 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 	allow_private := sopt.pa_allow_private || parse_cpu_env_flag('ES_PROMPT_ASSIST_ALLOW_PRIVATE')
 	if allow_private {
 		priv_cidrs := prompt_assist.build_private_egress_cidrs()
-		pa_allow_nets = if pa_allow_nets.len > 0 { '${pa_allow_nets},${priv_cidrs}' } else { priv_cidrs }
+		pa_allow_nets = if pa_allow_nets.len > 0 {
+			'${pa_allow_nets},${priv_cidrs}'
+		} else {
+			priv_cidrs
+		}
 	}
 	if pa_url.len > 0 || pa_model.len > 0 {
 		prompt_assist.configure_prompt_assist_with_state(mut handler.image_st.prompt_assist_st, pa_url, pa_model, pa_key, pa_allow_nets) or {
@@ -1363,7 +1348,11 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 		handler.spill_vault.close()
 	}
 	flushed_ram := handler.pt.flush_ram_to_disk()
-	flushed_unload := if handler.pt.disk_tier != unsafe { nil } { handler.pt.disk_tier.flush_on_unload() } else { 0 }
+	flushed_unload := if handler.pt.disk_tier != unsafe { nil } {
+		handler.pt.disk_tier.flush_on_unload()
+	} else {
+		0
+	}
 	if persisted_ll > 0 || flushed_ram > 0 || flushed_unload > 0 {
 		println('[engine-synthesis] shutdown: flushed long_lived=${persisted_ll} ram_pages=${flushed_ram} disk_entries=${flushed_unload}')
 	}
@@ -1393,7 +1382,11 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 	handler.metrics.mu.unlock()
 	gpu_snap := gpu_health.snapshot()
 	nvml_sample := if nvml_ready { nvml_probe.sample() } else { sys.NvmlSample{} }
-	vram_pct := if gpu_snap.last_total_bytes > 0 { f64(gpu_snap.last_total_bytes - gpu_snap.last_free_bytes) * 100.0 / f64(gpu_snap.last_total_bytes) } else { 0.0 }
+	vram_pct := if gpu_snap.last_total_bytes > 0 {
+		f64(gpu_snap.last_total_bytes - gpu_snap.last_free_bytes) * 100.0 / f64(gpu_snap.last_total_bytes)
+	} else {
+		0.0
+	}
 	avg_tps := if uptime_s > 0 { f64(run_completion_tokens) / f64(uptime_s) } else { 0.0 }
 	shutdown_cfg := store.snapshot()
 	fired_alerts := hub.ingest(telemetry.NodeTelemetrySample{

@@ -127,7 +127,7 @@ static inline double gray_at(const std::vector<uint8_t>& rgb, int h, int w, int 
     const int cy = clamp_i(y, 0, h - 1);
     const int cx = clamp_i(x, 0, w - 1);
     const size_t off = (static_cast<size_t>(cy) * w + cx) * 3;
-    return 0.299 * rgb[off + 0] + 0.587 * rgb[off + 1] + 0.114 * rgb[off + 2];
+    return 0.2126 * rgb[off + 0] + 0.7152 * rgb[off + 1] + 0.0722 * rgb[off + 2];
 }
 
 static Err compare_f32_vs_f64(const std::vector<float>& got, const std::vector<double>& ref) {

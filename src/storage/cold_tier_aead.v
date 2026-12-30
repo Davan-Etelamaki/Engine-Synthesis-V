@@ -4,6 +4,7 @@ import crypto.aes
 import crypto.hmac
 import crypto.sha256
 import os
+import sync.stdatomic
 import sys
 
 pub const cold_aead_key_len = 32
@@ -60,16 +61,25 @@ pub fn hkdf_sha256(ikm []u8, salt []u8, info []u8, out_len int) ![]u8 {
 	return okm[..out_len].clone()
 }
 
+@[heap]
+pub struct ColdTierAeadMetrics {
+pub mut:
+	legacy_v1_fallbacks u64
+	legacy_v1_rejects   u64
+}
+
 pub struct ColdTierAeadContext {
 pub mut:
 	enabled           bool
 	aead_load_blocked bool
+	allow_legacy_v1   bool
 	namespace_hash    u64
 	generation        u64
 	read_generation   u64
 	write_epoch       u64
 	min_valid_epoch   u64
 	nonce_seq         u64
+	metrics           &ColdTierAeadMetrics = &ColdTierAeadMetrics{}
 mut:
 	master_key []u8
 }
@@ -80,12 +90,14 @@ pub fn new_cold_tier_aead_context(master_key []u8, namespace_hash u64, generatio
 	}
 	return ColdTierAeadContext{
 		enabled:         true
+		allow_legacy_v1: false
 		namespace_hash:  namespace_hash
 		generation:      generation
 		read_generation: generation
 		write_epoch:     0
 		min_valid_epoch: 0
 		nonce_seq:       0
+		metrics:         &ColdTierAeadMetrics{}
 		master_key:      master_key.clone()
 	}
 }
@@ -154,6 +166,34 @@ pub fn (mut ctx ColdTierAeadContext) seal_buffer(tenant string, page_id u64, aad
 	return epoch, nonce, env
 }
 
+fn (ctx &ColdTierAeadContext) record_legacy_v1_reject() {
+	if ctx.metrics != unsafe { nil } {
+		mut m := ctx.metrics
+		stdatomic.add_u64(&m.legacy_v1_rejects, 1)
+	}
+}
+
+fn (ctx &ColdTierAeadContext) record_legacy_v1_fallback() {
+	if ctx.metrics != unsafe { nil } {
+		mut m := ctx.metrics
+		stdatomic.add_u64(&m.legacy_v1_fallbacks, 1)
+	}
+}
+
+pub fn (ctx &ColdTierAeadContext) legacy_v1_rejects() u64 {
+	if ctx.metrics == unsafe { nil } {
+		return 0
+	}
+	return stdatomic.load_u64(&ctx.metrics.legacy_v1_rejects)
+}
+
+pub fn (ctx &ColdTierAeadContext) legacy_v1_fallbacks() u64 {
+	if ctx.metrics == unsafe { nil } {
+		return 0
+	}
+	return stdatomic.load_u64(&ctx.metrics.legacy_v1_fallbacks)
+}
+
 pub fn (ctx &ColdTierAeadContext) open_buffer(tenant string, page_id u64, aad []u8, nonce []u8, ct_with_tag []u8) ![]u8 {
 	if nonce.len != cold_aead_nonce_len {
 		return error('ColdTierAeadContext invalid nonce length ${nonce.len} (want ${cold_aead_nonce_len})')
@@ -169,7 +209,14 @@ pub fn (ctx &ColdTierAeadContext) open_buffer(tenant string, page_id u64, aad []
 		bound_aad := cold_obj_aad_with_gen(obj_gen, aad)
 		return gcm.decrypt(ct_with_tag[cold_obj_header_bytes..], nonce, bound_aad)
 	}
-	// Backwards-compatible decrypt path for legacy v1 unframed ciphertext.
+	// Legacy v1 unframed ciphertext is disabled by default; requires explicit opt-in.
+	if !ctx.allow_legacy_v1 {
+		ctx.record_legacy_v1_reject()
+		eprintln('[cold_tier_aead] wiring_alarm=legacy_v1_rejected version=1 rejects=${ctx.legacy_v1_rejects()}')
+		return error('ColdTierAeadContext legacy v1 unframed ciphertext rejected (allow_legacy_v1=false)')
+	}
+	ctx.record_legacy_v1_fallback()
+	eprintln('[cold_tier_aead] wiring_alarm=legacy_v1_fallback version=1 fallbacks=${ctx.legacy_v1_fallbacks()}')
 	gen := if ctx.read_generation > 0 { ctx.read_generation } else { ctx.generation }
 	mut subkey := ctx.derive_subkey_for_gen(tenant, page_id, gen)!
 	defer {
@@ -266,11 +313,21 @@ pub fn decode_idx_page(ctx &ColdTierAeadContext, tenant string, page_id u64, pag
 	if ver != idx_page_version && ver != idx_page_version_v1 {
 		return error('idx_page unsupported version ${ver}')
 	}
-	hdr_len := if ver == idx_page_version { idx_page_header_bytes } else { idx_page_header_bytes_v1 }
+	if ver == idx_page_version_v1 && !ctx.allow_legacy_v1 {
+		ctx.record_legacy_v1_reject()
+		eprintln('[cold_tier_aead] wiring_alarm=idx_page_legacy_v1_rejected version=1 rejects=${ctx.legacy_v1_rejects()}')
+		return error('idx_page legacy v1 frame rejected (allow_legacy_v1=false)')
+	}
+	hdr_len := if ver == idx_page_version {
+		idx_page_header_bytes
+	} else {
+		idx_page_header_bytes_v1
+	}
 	max_payload := idx_page_bytes - hdr_len
 	flags := read_u32_le(page, 12)
+	// Fixed-frame invariant: only idx_page_flag_encrypted is allowed (no compression or mixed modes).
 	if (flags & ~idx_page_flag_encrypted) != 0 {
-		return error('idx_page unknown flags 0x${flags:08x}')
+		return error('idx_page unknown or disallowed compression flags 0x${flags:08x}')
 	}
 	epoch := read_u64_le(page, 16)
 	if epoch < ctx.min_valid_epoch {
@@ -280,6 +337,12 @@ pub fn decode_idx_page(ctx &ColdTierAeadContext, tenant string, page_id u64, pag
 	plen := int(read_u32_le(page, 36))
 	if plen < 0 || plen > max_payload {
 		return error('idx_page invalid payload_len ${plen}')
+	}
+	// Fixed-frame invariant: trailing padding past hdr_len + plen must stay zeroed.
+	for i := hdr_len + plen; i < idx_page_bytes; i++ {
+		if page[i] != 0 {
+			return error('idx_page non-zero trailing frame padding at offset ${i}')
+		}
 	}
 	want_crc := read_u32_le(page, 40)
 	obj_gen := if ver == idx_page_version { read_u64_le(page, 44) } else { u64(0) }
@@ -309,6 +372,10 @@ pub fn decode_idx_page(ctx &ColdTierAeadContext, tenant string, page_id u64, pag
 		aad := idx_page_aad_v1(epoch, flags, tenant, page_id)
 		pt := ctx.open_buffer(tenant, page_id, aad, nonce, body)!
 		return epoch, pt
+	}
+	if ver == idx_page_version_v1 {
+		ctx.record_legacy_v1_fallback()
+		eprintln('[cold_tier_aead] wiring_alarm=idx_page_legacy_v1_fallback version=1 fallbacks=${ctx.legacy_v1_fallbacks()}')
 	}
 	return epoch, body
 }

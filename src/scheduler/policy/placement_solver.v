@@ -5,6 +5,8 @@ module policy
 // programming placement & schedule solver (PlacementSolver).
 // ---------------------------------------------------------------------------
 
+pub const orin_nano_8g_host_ram_bytes = u64(7_912_505_344)
+
 pub struct HardwarePhysics {
 pub:
 	gpu_count        int = 1
@@ -16,6 +18,7 @@ pub:
 	pcie_bw_gbps     f64 = 64.0
 	nvlink_bw_gbps   f64 = 0.0
 	overhead_us_step f64 = 120.0
+	power_mode_watts f64 = 600.0
 }
 
 // hardware_physics_for_sku returns analytical roofline constants for known GPU
@@ -36,6 +39,7 @@ pub fn hardware_physics_for_sku(sku string) HardwarePhysics {
 				pcie_bw_gbps:     64.0
 				nvlink_bw_gbps:   0.0
 				overhead_us_step: 120.0
+				power_mode_watts: 575.0
 			}
 		}
 		'rtx_4090', 'sm_89', 'ada_sm89' {
@@ -49,6 +53,7 @@ pub fn hardware_physics_for_sku(sku string) HardwarePhysics {
 				pcie_bw_gbps:     32.0
 				nvlink_bw_gbps:   0.0
 				overhead_us_step: 140.0
+				power_mode_watts: 450.0
 			}
 		}
 		'agx_orin_64g', 'agx_orin', 'jetson_agx_orin', 'sm_87_agx', 'sm_87' {
@@ -62,19 +67,21 @@ pub fn hardware_physics_for_sku(sku string) HardwarePhysics {
 				pcie_bw_gbps:     204.8
 				nvlink_bw_gbps:   0.0
 				overhead_us_step: 250.0
+				power_mode_watts: 60.0
 			}
 		}
 		'orin_nano_super_8g', 'orin_nano_super', 'orin_nano', 'jetson_orin_nano', 'sm_87_nano' {
 			HardwarePhysics{
 				gpu_count:        1
-				vram_per_gpu_mb:  8192
+				vram_per_gpu_mb:  7546 // calibrated from /health host_ram_total_bytes=7912505344 (~7.37 GiB)
 				fp16_tflops:      16.7
 				fp4_tflops:       0.0
-				hbm_bw_gbps:      102.0
+				hbm_bw_gbps:      98.11
 				l2_cache_mb:      2.0
-				pcie_bw_gbps:     102.0
+				pcie_bw_gbps:     98.11
 				nvlink_bw_gbps:   0.0
 				overhead_us_step: 300.0
+				power_mode_watts: 25.0
 			}
 		}
 		else {
@@ -223,29 +230,29 @@ pub fn (m &PhysicsCostModel) estimate_decode_step(batch_size int, avg_seq_len in
 
 pub struct SolverConstraints {
 pub:
-	max_batch_upper   int = 16
-	min_chunk         int = 64
-	max_chunk         int = 2048
-	avg_seq_len       int = 4096
-	target_itl_ms     f64 = 35.0
-	vram_reserve_mb   f64 = 1024.0
+	max_batch_upper   int  = 16
+	min_chunk         int  = 64
+	max_chunk         int  = 2048
+	avg_seq_len       int  = 4096
+	target_itl_ms     f64  = 35.0
+	vram_reserve_mb   f64  = 1024.0
 	allow_cpu_offload bool = true
 }
 
 pub struct PlacementSolution {
 pub:
-	feasible         bool
+	feasible          bool
 	infeasible_reason string
-	gpu_layers       int
-	cpu_layers       int
-	per_gpu_layers   []int
-	optimal_batch    int
-	optimal_chunk    int
-	est_decode_ms    f64
-	est_prefill_ms   f64
-	est_vram_used_mb f64
-	objective_score  f64
-	explored_states  int
+	gpu_layers        int
+	cpu_layers        int
+	per_gpu_layers    []int
+	optimal_batch     int
+	optimal_chunk     int
+	est_decode_ms     f64
+	est_prefill_ms    f64
+	est_vram_used_mb  f64
+	objective_score   f64
+	explored_states   int
 }
 
 pub struct PlacementSolver {

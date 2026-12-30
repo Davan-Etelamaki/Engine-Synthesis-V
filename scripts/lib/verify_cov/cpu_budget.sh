@@ -119,41 +119,67 @@ esv_run_lowprio() {
 }
 
 # Atomically claim idle worker slots in [min_floor, max_cap] <= max_total under
-# an exclusive flock on ${work_tmp}/lane_slots.lock and persist ${lane_pid} ${av}.
+# an exclusive flock on ${work_tmp}/lane_slots.lock with fair-share capping and
+# persist ${lane_pid} ${av} when changed.
 esv_claim_lane_slots() {
     local work_tmp="$1" lane_pid="$2" min_floor="$3" max_total="$4" max_cap="${5:-${max_total}}"
     local slots_file="${work_tmp}/lane_slots"
     local lock_file="${work_tmp}/lane_slots.lock"
-    if [[ -z "${work_tmp}" || ! -f "${work_tmp}/lanes_recorded" ]]; then
+    if [[ -z "${work_tmp}" || ! -f "${work_tmp}/lanes_recorded" || ! "${lane_pid}" =~ ^[1-9][0-9]*$ ]]; then
         printf '%d\n' "${min_floor}"
         return 0
     fi
     if command -v flock >/dev/null 2>&1; then
         (
             flock -x 9 || exit 1
-            local ao=0 lp="" ls="" kept=""
+            local ao=0 alive_other=0 lp="" ls="" kept="" raw_prev="" st="" st_tail="" st_ch="" alive=0
+            declare -A seen_lp=()
             if [[ -f "${slots_file}" ]]; then
+                IFS= read -r -d '' raw_prev < "${slots_file}" || :
                 while read -r lp ls; do
-                    [[ -n "${lp}" && "${lp}" =~ ^[0-9]+$ && "${ls}" =~ ^[0-9]+$ ]] || continue
-                    if [[ "${lp}" == "${lane_pid}" ]]; then
+                    [[ "${lp}" =~ ^[1-9][0-9]*$ && "${ls}" =~ ^[1-9][0-9]*$ ]] || continue
+                    if [[ "${lp}" == "${lane_pid}" || -n "${seen_lp[${lp}]:-}" ]]; then
                         continue
                     fi
-                    if kill -0 "${lp}" >/dev/null 2>&1; then
+                    seen_lp["${lp}"]=1
+                    alive=0
+                    if [[ -r "/proc/${lp}/stat" ]]; then
+                        IFS= read -r st < "/proc/${lp}/stat" || st=""
+                        if [[ -n "${st}" ]]; then
+                            st_tail="${st##*) }"
+                            st_ch="${st_tail:0:1}"
+                            if [[ "${st_ch}" != "Z" && "${st_ch}" != "X" && "${st_ch}" != "x" ]]; then
+                                alive=1
+                            fi
+                        fi
+                    elif kill -0 "${lp}" >/dev/null 2>&1; then
+                        alive=1
+                    fi
+                    if (( alive == 1 )); then
                         ao=$((ao + ls))
+                        alive_other=$((alive_other + 1))
                         kept+="${lp} ${ls}"$'\n'
                     fi
                 done < "${slots_file}"
             fi
+            local total_lanes=$((alive_other + 1))
+            local fair_cap=$(( (max_total + total_lanes - 1) / total_lanes ))
+            if (( fair_cap < min_floor )); then fair_cap="${min_floor}"; fi
             local av=$((max_total - ao))
+            if (( av > fair_cap )); then av="${fair_cap}"; fi
             if (( av < min_floor )); then av="${min_floor}"; fi
             if (( av > max_cap )); then av="${max_cap}"; fi
             if (( av > max_total )); then av="${max_total}"; fi
             if (( av < 1 )); then av=1; fi
-            if [[ "${lane_pid}" =~ ^[1-9][0-9]*$ ]]; then
-                kept+="${lane_pid} ${av}"$'\n'
+            kept+="${lane_pid} ${av}"$'\n'
+            if [[ "${kept}" != "${raw_prev}" ]]; then
                 local tmp_sf="${slots_file}.tmp.$$"
                 if printf '%s' "${kept}" > "${tmp_sf}" 2>/dev/null; then
-                    mv -f "${tmp_sf}" "${slots_file}" 2>/dev/null || rm -f "${tmp_sf}" 2>/dev/null || :
+                    if ! mv -f "${tmp_sf}" "${slots_file}" 2>/dev/null; then
+                        rm -f "${tmp_sf}" 2>/dev/null || :
+                    fi
+                else
+                    rm -f "${tmp_sf}" 2>/dev/null || :
                 fi
             fi
             printf '%d\n' "${av}"

@@ -15,13 +15,20 @@ fn bf16_u16_to_f32(b u16) f32 {
 
 fn test_cpu_fast_invsqrt_f32_matches_oracle() {
 	assert cpu_fast_invsqrt_f32(0.0) == 0.0
+	assert cpu_fast_invsqrt_f32(-0.0) == 0.0
 	assert cpu_fast_invsqrt_f32(-4.0) == 0.0
-	samples := [f32(0.25), 0.5, 1.0, 2.0, 4.0, 9.0, 16.0, 100.0, 1024.0]
+	assert cpu_fast_invsqrt_f32(f32(math.inf(-1))) == 0.0
+	assert cpu_fast_invsqrt_f32(f32(math.inf(1))) == 0.0
+	assert math.is_nan(f64(cpu_fast_invsqrt_f32(f32(math.nan()))))
+	samples := [math.f32_from_bits(1), f32(1e-44), 1e-40, f32(1.17549435e-38) / f32(2.0),
+		1.17549435e-38, f32(2.3509887e-38), 0.25, 0.5, 1.0, 2.0, 4.0, 9.0, 16.0, 100.0, 1024.0,
+		1e38, f32(3.40282347e38)]
 	for x in samples {
 		got := f64(cpu_fast_invsqrt_f32(x))
 		want := 1.0 / math.sqrt(f64(x))
+		assert !math.is_nan(got) && !math.is_inf(got, 0), 'non-finite x=${x} got=${got}'
 		rel_err := math.abs(got - want) / want
-		assert rel_err < 1e-5, 'x=${x} got=${got} want=${want} rel_err=${rel_err}'
+		assert rel_err < 1e-6, 'x=${x} got=${got} want=${want} rel_err=${rel_err}'
 	}
 }
 

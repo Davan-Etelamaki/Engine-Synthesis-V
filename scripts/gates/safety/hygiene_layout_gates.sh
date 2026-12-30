@@ -627,7 +627,12 @@ check_gate_16_fullstack_proofs_and_monolith_ratchet() {
                 [[ -f "${_gp}" ]] && g16_inputs+=("${_gp}")
             done
             shopt -u nullglob
-            g16_cache_hash="$(printf '%s\0' "${g16_inputs[@]}" | gate_cache_hash_nul_stdin "${root}" "gate16:${g16_self_hash}")" || g16_cache_hash=""
+            local g16_v_ver="" g16_v_bin="" g16_v_rc=0
+            g16_v_bin="$(command -v v 2>/dev/null)" || g16_v_rc=$?
+            if [[ "${g16_v_rc}" -eq 0 && -n "${g16_v_bin}" ]]; then
+                g16_v_ver="$("${g16_v_bin}" version 2>/dev/null)" || g16_v_ver="unknown"
+            fi
+            g16_cache_hash="$(printf '%s\0' "${g16_inputs[@]}" | gate_cache_hash_nul_stdin "${root}" "gate16:${g16_self_hash}:${g16_v_ver}")" || g16_cache_hash=""
             if [[ -n "${g16_cache_hash}" ]] && gate_cache_try_hit "${root}" "gate16_fullstack_monolith" "${g16_cache_hash}" >/dev/null; then
                 return 0
             fi
@@ -748,7 +753,7 @@ check_gate_16_fullstack_proofs_and_monolith_ratchet() {
         fi
     fi
 
-    # 16c. Zero-new-monolith ratchet (> 1500 LOC) scoped strictly to the 4 globs
+    # 16c. Zero-new-monolith ratchet (> 1500 raw or v fmt-expanded LOC) across nemochonk/tekken globs
     local scanned=()
     local seen="|"
     local p rp
@@ -756,6 +761,7 @@ check_gate_16_fullstack_proofs_and_monolith_ratchet() {
     for p in \
         "${root}"/kernels/cuda/nemochonk/* \
         "${root}"/src/model/nemochonk* \
+        "${root}"/src/model/nemochonk/* \
         "${root}"/src/tokenizer/tekken* \
         "${root}"/tests/cuda/nemochonk/*; do
         [[ -f "${p}" ]] || continue
@@ -769,13 +775,37 @@ check_gate_16_fullstack_proofs_and_monolith_ratchet() {
     if [[ "${#scanned[@]}" -eq 0 ]]; then
         errors+=("monolith ratchet scanned 0 files across guarded nemochonk/tekken globs")
     else
-        local loc rel
+        local v_bin="" v_rc=0
+        v_bin="$(command -v v 2>/dev/null)" || v_rc=$?
+        if (( v_rc >= 2 )); then
+            errors+=("command -v v failed (rc=${v_rc}) during v fmt monolith check")
+        fi
+        local loc rel fmt_out fmt_lc fmt_rc
         for p in "${scanned[@]}"; do
             _es_count_lines "${p}"
             loc="${_ES_LOC}"
+            rel="${p#"${root}/"}"
             if [[ "${loc}" -gt 1500 ]]; then
-                rel="${p#"${root}/"}"
                 errors+=("monolith > 1500 LOC: ${rel} (${loc} lines)")
+            fi
+            if [[ "${p}" == *.v ]]; then
+                if [[ "${v_rc}" -ne 0 || -z "${v_bin}" ]]; then
+                    errors+=("v compiler not found in PATH for v fmt monolith check: ${rel}")
+                    continue
+                fi
+                fmt_rc=0
+                fmt_out="$("${v_bin}" fmt "${p}" 2>&1)" || fmt_rc=$?
+                if [[ "${fmt_rc}" -ne 0 ]]; then
+                    errors+=("v fmt failed (rc=${fmt_rc}) during monolith check: ${rel}")
+                    continue
+                fi
+                fmt_lc="$(printf '%s\n' "${fmt_out}" | wc -l)"
+                fmt_lc="${fmt_lc// /}"
+                if [[ ! "${fmt_lc}" =~ ^[0-9]+$ ]]; then
+                    errors+=("v fmt returned non-numeric line count for ${rel}")
+                elif [[ "${fmt_lc}" -gt 1500 ]]; then
+                    errors+=("v fmt-expanded monolith > 1500 LOC: ${rel} (${loc} raw -> ${fmt_lc} formatted lines)")
+                fi
             fi
         done
     fi
@@ -948,6 +978,22 @@ EOF
     done
     if check_gate_16_fullstack_proofs_and_monolith_ratchet "${sab16b}" >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: Gate 16 monolith arm did not trip RED" >&2
+        return 1
+    fi
+
+    local sab16c="${base}/sab16c"
+    _hl_make_gate16_fixture "${sab16c}"
+    {
+        printf 'module model\npub struct CompactStruct {\n'
+        for ((i = 0; i < 1510; i++)); do
+            printf 'f%d int; ' "${i}"
+        done
+        printf '\n}\n'
+    } > "${sab16c}/src/model/nemochonk/nemochonk_compact.v"
+    local sab16c_out="" sab16c_rc=0
+    sab16c_out="$(check_gate_16_fullstack_proofs_and_monolith_ratchet "${sab16c}" 2>&1)" || sab16c_rc=$?
+    if [[ "${sab16c_rc}" -eq 0 ]] || ! [[ "${sab16c_out}" == *"v fmt-expanded monolith > 1500 LOC"* ]]; then
+        echo "SELF-TEST FAIL: Gate 16 v fmt horizontal-compaction arm did not trip RED (rc=${sab16c_rc}): ${sab16c_out}" >&2
         return 1
     fi
 

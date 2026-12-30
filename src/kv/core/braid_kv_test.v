@@ -76,11 +76,11 @@ fn test_braid_tier_bandwidth_model() {
 
 	// Zero bytes_per_block must yield 0 offloaded blocks (kills > -> >= mutation on bytes_per_block).
 	ml_zero := BraidTierBandwidthModel{
-		bytes_per_block: 0.0
+		bytes_per_block:      0.0
 		dram_bw_bytes_per_us: 32000.0
-		dram_alpha_us: 15.0
-		ssd_bw_bytes_per_us: 7000.0
-		ssd_alpha_us: 60.0
+		dram_alpha_us:        15.0
+		ssd_bw_bytes_per_us:  7000.0
+		ssd_alpha_us:         60.0
 	}
 	mc_z := default_braid_compute_model('ada_sm89')
 	dist_z := [SuffixBucket{ rep_tokens: 128, prob: 1.0 }]
@@ -142,8 +142,8 @@ fn test_layout_stall_and_eviction_penalties() {
 	mc := default_braid_compute_model('ada_sm89')
 	ml := braid_bw_from_probe(5000.0, 50.0, 131072.0)
 	dist := [
-		SuffixBucket{rep_tokens: 128, prob: 0.4},
-		SuffixBucket{rep_tokens: 256, prob: 0.6},
+		SuffixBucket{ rep_tokens: 128, prob: 0.4 },
+		SuffixBucket{ rep_tokens: 256, prob: 0.6 },
 	]
 
 	layout := plan_braid_initial_layout(4096, 64, dist, 0.9, mc, &ml)
@@ -227,7 +227,7 @@ fn test_closed_form_initial_layout_and_reserve() {
 	assert default_dram_bw_for_gpu('ampere_sm87') == 204800.0
 	assert default_dram_bw_for_gpu('uma_shared') == 204800.0
 
-	dist := [SuffixBucket{rep_tokens: 256, prob: 1.0}]
+	dist := [SuffixBucket{ rep_tokens: 256, prob: 1.0 }]
 	n := 128
 	layout := plan_braid_initial_layout(4096, n, dist, 0.9, mc, &ml)
 	assert layout.hbm_blocks + layout.dram_blocks + layout.ssd_blocks == n
@@ -345,9 +345,9 @@ fn test_braid_single_step_eviction_penalty_equivalence() {
 	mc := default_braid_compute_model('ada_sm89')
 	ml := braid_bw_from_probe(5000.0, 50.0, 131072.0)
 	dist := [
-		SuffixBucket{rep_tokens: 64, prob: 0.25},
-		SuffixBucket{rep_tokens: 192, prob: 0.50},
-		SuffixBucket{rep_tokens: 384, prob: 0.25},
+		SuffixBucket{ rep_tokens: 64, prob: 0.25 },
+		SuffixBucket{ rep_tokens: 192, prob: 0.50 },
+		SuffixBucket{ rep_tokens: 384, prob: 0.25 },
 	]
 	layout := plan_braid_initial_layout_reserved(4096, 256, 16, dist, 0.9, mc, &ml)
 	assert layout.hbm_blocks > 0 && layout.dram_blocks > 0
@@ -648,12 +648,19 @@ fn test_braid_rls_singular_covariance_bounds_and_struct_literal_compat() {
 	pred := m.predict_us(1024, 16)
 	assert braid_is_finite(pred) && math.abs(pred - 750.0) < 25.0
 
-	// Exact boundary denom == 1e-12 must fail closed and reset covariance.
+	// Exact boundary lambda == 1e-12 must fail closed and reset both cov AND qr factor.
 	mut deg := BraidRlsPhase{
 		initialized: true
+		qr_ready:    true
 	}
-	assert !braid_rls_update_phase(mut deg, [0.0, 0.0, 0.0, 1.0]!, 100.0, 1e-12)
+	deg.qr_r[0] = 5.0
+	deg.qr_z[0] = 99.0
+	assert !braid_qr_rls_update_phase(mut deg, [1.0, 0.0, 0.0, 0.0, 0.0]!, 100.0, 1e-12)
 	assert deg.cov[0] == braid_rls_p_init
+	assert deg.qr_r[0] == braid_qr_r_init
+	assert deg.qr_z[0] == 0.0
+	assert deg.qr_theta[0] == 0.0
+	assert deg.qr_ready
 
 	// ewma_alpha == 0.0 must fall back to 0.2 and update observed RAM bandwidth.
 	mut bw := braid_bw_from_probe_for_gpu('ada_sm89', 1000.0, 100.0, 16384.0)
@@ -682,4 +689,103 @@ fn test_braid_decay_and_record_rejects_nan_and_prunes_poisoned() {
 	pred.decay_factor = math.nan()
 	pred.observe_turn('read_file', 128)
 	assert braid_is_finite(pred.global_total) && pred.global_total == 1.0
+}
+
+fn test_braid_qr_rls_legendre_conditioning_cfar_and_drift_gate() {
+	// 1. Orthonormal log1p-Legendre Gram matrix stays tightly conditioned vs raw monomials (same metric).
+	mut m := default_braid_compute_model('ampere_sm87')
+	a1, b1, c1, d1 := 0.0005, 0.0003, 4.0, 600.0
+	mut raw_g := [16]f64{}
+	for i := 0; i < 64; i++ {
+		p := 512 + (i * 2371) % 380000
+		s := 2 + (i * 17) % 60
+		y := braid_test_true_us(a1, b1, c1, d1, p, s)
+		assert m.observe_compute(p, s, y, 1)
+		pf := f64(p)
+		sf := f64(s)
+		rx := [(pf * sf) / 1.0e5, (sf * sf) / 1.0e4, sf / 1.0e2, 1.0]!
+		for r := 0; r < 4; r++ {
+			for c := 0; c < 4; c++ {
+				raw_g[r * 4 + c] += rx[r] * rx[c]
+			}
+		}
+	}
+	cond_sq_leg := braid_qr_cond_sq(&m.decode_rls)
+	// Same spectral ratio metric on raw monomial Gram matrix (max/min diagonal lower-bounds kappa^2).
+	mut raw_min := raw_g[0]
+	mut raw_max := raw_g[0]
+	for i := 1; i < 4; i++ {
+		raw_min = math.min(raw_min, raw_g[i * 4 + i])
+		raw_max = math.max(raw_max, raw_g[i * 4 + i])
+	}
+	raw_kappa_lb := raw_max / math.max(raw_min, 1e-12)
+	assert braid_is_finite(cond_sq_leg) && cond_sq_leg < raw_kappa_lb, 'expected Legendre kappa^2 (${cond_sq_leg}) < raw (${raw_kappa_lb})'
+	assert cond_sq_leg < 250.0, 'expected conditioned log1p-Legendre kappa^2 < 250, got ${cond_sq_leg}'
+	assert m.decode_rls.drift_resets == 0
+
+	// Long-context distinctiveness: p > 20K..393K and prefill s > 1280..8192 never saturate.
+	f_20k := braid_legendre_features(20480, 16, false)
+	f_64k := braid_legendre_features(65536, 16, false)
+	f_393k := braid_legendre_features(393216, 16, false)
+	assert math.abs(f_64k[3] - f_20k[3]) > 0.10
+	assert math.abs(f_393k[3] - f_64k[3]) > 0.10
+	fp_1280 := braid_legendre_features(4096, 1280, true)
+	fp_4096 := braid_legendre_features(4096, 4096, true)
+	assert math.abs(fp_4096[1] - fp_1280[1]) > 0.10
+
+	// Explicit cond_sq > 1e8 remediation branch check on step 16.
+	mut ill := braid_rls_init_phase_mode(a1, b1, c1, d1, false)
+	ill.qr_r = [25]f64{}
+	ill.qr_r[0] = 5.0e3
+	ill.qr_r[6] = 1.0e-5
+	ill.qr_r[12] = 1.0e-5
+	ill.qr_r[18] = 1.0e-5
+	ill.qr_r[24] = 1.0e-5
+	ill.obs_count = 16
+	ill.warmup_seen = 0
+	assert braid_qr_rls_update_phase(mut ill, [1.0, 0.0, 0.0, 0.0, 0.0]!, 500.0, 0.96)
+	for i := 0; i < braid_qr_dim; i++ {
+		assert ill.qr_r[i * braid_qr_dim + i] >= 0.05
+	}
+
+	// 2. Covariate shift (OOD high-leverage corner) adapts without false drift resets.
+	mut mc := default_braid_compute_model('ada_sm89')
+	for i := 0; i < 32; i++ {
+		p := 512 + (i * 211) % 3000
+		s := 4 + (i * 7) % 24
+		assert mc.observe_compute(p, s, braid_test_true_us(a1, b1, c1, d1, p, s), 1)
+	}
+	assert mc.decode_rls.drift_resets == 0
+	// High-leverage OOD corner (p=393216, s=64) with elevated true latency -> covariate adapt, 0 resets.
+	ood_y := braid_test_true_us(a1, b1, c1, d1, 393216, 64) * 1.4
+	assert mc.observe_compute(393216, 64, ood_y, 1)
+	assert mc.decode_rls.drift_resets == 0, 'covariate shift triggered false drift reset'
+	assert mc.decode_rls.covariate_adapts >= 1
+
+	// 3. Hard step shock (3x jump in-distribution): lag <= 4 with conditioned kappa^2.
+	mut ms := default_braid_compute_model('blackwell_sm120')
+	for i := 0; i < 32; i++ {
+		p := 1024 + (i * 1987) % 12000
+		s := 4 + (i * 13) % 56
+		jitter := 1.0 + 0.015 * math.sin(f64(i) * 1.3)
+		assert ms.observe_compute(p, s, braid_test_true_us(a1, b1, c1, d1, p, s) * jitter, 1)
+	}
+	resets_pre := ms.decode_rls.drift_resets
+	mut lag := -1
+	shock_pts := [[2048, 12], [11000, 48], [6000, 56], [14000, 8], [3500, 42], [9500, 28]]
+	for idx, sp in shock_pts {
+		p := sp[0]
+		s := sp[1]
+		y_shock := 3.0 * braid_test_true_us(a1, b1, c1, d1, p, s)
+		_ = ms.observe_compute(p, s, y_shock, 1)
+		pred := ms.predict_us(p, s)
+		rel_err := math.abs(pred - y_shock) / y_shock
+		if rel_err <= 0.15 && lag < 0 {
+			lag = idx + 1
+		}
+	}
+	assert ms.decode_rls.drift_resets == resets_pre + 1
+	assert lag > 0 && lag <= 4, 'hard_step_shock lag ${lag} exceeded 4 steps'
+	shock_cond_sq := braid_qr_cond_sq(&ms.decode_rls)
+	assert braid_is_finite(shock_cond_sq) && shock_cond_sq < 1.0e8
 }

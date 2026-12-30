@@ -1152,7 +1152,7 @@ fn test_d8_07_physics_cost_model_and_cp_placement_solver() {
 	p_agx := policy.hardware_physics_for_sku('agx_orin_64g')
 	assert p_agx.vram_per_gpu_mb == 65536 && p_agx.fp4_tflops == 0.0 && p_agx.l2_cache_mb == 4.0 && p_agx.hbm_bw_gbps == 204.8
 	p_nano := policy.hardware_physics_for_sku('orin_nano_super_8g')
-	assert p_nano.vram_per_gpu_mb == 8192 && p_nano.fp4_tflops == 0.0 && p_nano.l2_cache_mb == 2.0 && p_nano.hbm_bw_gbps == 102.0
+	assert p_nano.vram_per_gpu_mb == 7546 && p_nano.fp4_tflops == 0.0 && p_nano.l2_cache_mb == 2.0 && p_nano.hbm_bw_gbps == 98.11
 	cm_agx := policy.new_physics_cost_model(&p_agx, model)
 	assert cm_agx.estimate_prefill(128, 1, 64, 0).compute_ms > 0.0
 	// Unknown SKU falls back cleanly to RTX PRO 6000 WS default.

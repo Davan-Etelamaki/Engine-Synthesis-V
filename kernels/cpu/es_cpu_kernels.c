@@ -542,12 +542,27 @@ static const uint32_t es_invsqrt_seed_tbl[128] = {
 };
 
 float es_cpu_fast_invsqrt_f32(float x) {
+    if (isnan(x)) {
+        return x;
+    }
     if (x <= 0.0f) {
         return 0.0f;
     }
     uint32_t bits;
     memcpy(&bits, &x, sizeof(bits));
-    int32_t exp_unbiased = (int32_t)((bits >> 23) & 0xFFu) - 127;
+    uint32_t exp_bits = bits & 0x7F800000u;
+    if (exp_bits == 0x7F800000u) {
+        return 0.0f; /* +Inf */
+    }
+    float rescale = 1.0f;
+    if (exp_bits <= (1u << 23)) {
+        /* Pre-scale subnormals and exp==1 normals by 2^24 so x and 0.5*x stay normal. */
+        x *= 16777216.0f;
+        rescale = 4096.0f;
+        memcpy(&bits, &x, sizeof(bits));
+        exp_bits = bits & 0x7F800000u;
+    }
+    int32_t exp_unbiased = (int32_t)(exp_bits >> 23) - 127;
     int32_t r = exp_unbiased & 1;
     int32_t k = (exp_unbiased - r) / 2;
     uint32_t mant_hi = (bits >> 17) & 0x3Fu;
@@ -555,7 +570,7 @@ float es_cpu_fast_invsqrt_f32(float x) {
     float y;
     memcpy(&y, &seed_bits, sizeof(y));
     float half_x = 0.5f * x;
-    y = y * (1.5f - half_x * y * y);
-    y = y * (1.5f - half_x * y * y);
-    return y;
+    y = y * (1.5f - (half_x * y) * y);
+    y = y * (1.5f - (half_x * y) * y);
+    return y * rescale;
 }

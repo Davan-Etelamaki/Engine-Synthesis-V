@@ -452,6 +452,10 @@ es_status_t es_qsa_subblock8_max_score_topk_f16(
     int32_t recent_pages,
     es_stream_t stream);
 
+/* Dual-bound KD-tree top-k prune over FP32 keys/queries.
+ * Contract: node_radii must be computed on the host in FP64 by widening
+ * operands before subtraction (f64(key[d]) - f64(centroid[d])) so the
+ * dual-bound ball radius remains conservative and sound. */
 es_status_t es_kv_kdtree_dual_bound_prune_f32(
     const float* node_centroids,
     const double* node_radii,

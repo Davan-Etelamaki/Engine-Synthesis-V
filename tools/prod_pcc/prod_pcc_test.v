@@ -240,14 +240,94 @@ fn test_dynamic_pool_jobs_reclaims_idle_slots() {
 		}
 	}
 	my_pid := os.getpid()
-	live_pid := os.getppid()
+	mut p1 := os.new_process('/bin/cat')
+	p1.set_redirect_stdio()
+	p1.run()
+	mut p2 := os.new_process('/bin/cat')
+	p2.set_redirect_stdio()
+	p2.run()
+	defer {
+		p2.signal_kill()
+		p2.wait()
+		p2.close()
+		p1.signal_kill()
+		p1.wait()
+		p1.close()
+	}
+	assert pcc_pid_alive(p1.pid) && pcc_pid_alive(p2.pid)
 	assert dynamic_pool_jobs(2, 6, dir, my_pid) == 2
-	os.write_file(os.join_path(dir, 'lane_slots'), '${my_pid} 2\n${live_pid} 1\n999999999 3\n') or {
+	os.write_file(os.join_path(dir, 'lane_slots'), '${my_pid} 2\n${p1.pid} 1\n999999999 3\n') or {
 		assert false
 	}
 	assert dynamic_pool_jobs(2, 6, dir, my_pid) == 2
 	os.write_file(os.join_path(dir, 'lanes_recorded'), '') or { assert false }
-	assert dynamic_pool_jobs(2, 6, dir, my_pid) == 5
+	// 2 live lanes -> 3+3 == 6.
+	g1 := dynamic_pool_jobs(1, 6, dir, my_pid)
+	g2 := dynamic_pool_jobs(1, 6, dir, p1.pid)
+	assert g1 == 3 && g2 == 3 && g1 + g2 == 6, '2-lane expected 3+3=6, got ${g1}+${g2}'
+	persisted := os.read_file(os.join_path(dir, 'lane_slots')) or { '' }
+	assert persisted.split_into_lines().contains('${my_pid} 3'), 'expected persisted "${my_pid} 3", got:\n${persisted}'
+	// 3 live lanes -> 2+2+2 == 6.
+	os.write_file(os.join_path(dir, 'lane_slots'), '${my_pid} 1\n${p1.pid} 1\n${p2.pid} 1\n') or {
+		assert false
+	}
+	t1 := dynamic_pool_jobs(1, 6, dir, my_pid)
+	t2 := dynamic_pool_jobs(1, 6, dir, p1.pid)
+	t3 := dynamic_pool_jobs(1, 6, dir, p2.pid)
+	assert t1 == 2 && t2 == 2 && t3 == 2 && t1 + t2 + t3 == 6, '3-lane expected 2+2+2=6, got ${t1}+${t2}+${t3}'
+	// Odd max_jobs=5 with 2 live lanes -> 3+2 == 5.
+	os.write_file(os.join_path(dir, 'lane_slots'), '${my_pid} 1\n${p1.pid} 1\n') or {
+		assert false
+	}
+	o1 := dynamic_pool_jobs(1, 5, dir, my_pid)
+	o2 := dynamic_pool_jobs(1, 5, dir, p1.pid)
+	assert o1 == 3 && o2 == 2 && o1 + o2 == 5, 'odd 2-lane expected 3+2=5, got ${o1}+${o2}'
+	// Duplicate sibling PID rows must not double-count.
+	os.write_file(os.join_path(dir, 'lane_slots'), '${my_pid} 1\n${p1.pid} 1\n${p1.pid} 4\n') or {
+		assert false
+	}
+	assert dynamic_pool_jobs(1, 6, dir, my_pid) == 3
+	dup_rows := os.read_file(os.join_path(dir, 'lane_slots')) or { '' }
+	assert dup_rows.split_into_lines().filter(it.starts_with('${p1.pid} ')).len == 1
+	// Invalid lane_pid <= 0 returns base_jobs without touching lane_slots.
+	assert dynamic_pool_jobs(2, 6, dir, 0) == 2
+	assert dynamic_pool_jobs(2, 6, dir, -3) == 2
+	assert (os.read_file(os.join_path(dir, 'lane_slots')) or { '' }) == dup_rows
+	// Release resets back to base_jobs and preserves live sibling while pruning dead PID.
+	os.write_file(os.join_path(dir, 'lane_slots'), '${my_pid} 3\n${p1.pid} 1\n999999999 3\n') or {
+		assert false
+	}
+	release_pool_slots(2, dir, my_pid)
+	released := os.read_file(os.join_path(dir, 'lane_slots')) or { '' }
+	assert released.split_into_lines().contains('${my_pid} 2'), 'expected released "${my_pid} 2", got:\n${released}'
+	assert released.split_into_lines().contains('${p1.pid} 1'), 'live sibling must be preserved:\n${released}'
+	assert !released.contains('999999999'), 'dead sibling must be pruned:\n${released}'
+	// 0 live siblings -> claims full 6.
+	os.write_file(os.join_path(dir, 'lane_slots'), '${my_pid} 2\n999999999 3\n') or {
+		assert false
+	}
+	assert dynamic_pool_jobs(2, 6, dir, my_pid) == 6
+	solo_persisted := os.read_file(os.join_path(dir, 'lane_slots')) or { '' }
+	assert solo_persisted.split_into_lines().contains('${my_pid} 6'), 'expected solo "${my_pid} 6", got:\n${solo_persisted}'
+	// Concurrent workers claiming across 3 live lanes never overshoot max_jobs=6.
+	os.write_file(os.join_path(dir, 'lane_slots'), '${my_pid} 1\n${p1.pid} 1\n${p2.pid} 1\n') or {
+		assert false
+	}
+	pids := [my_pid, p1.pid, p2.pid]
+	mut ths := []thread int{}
+	for idx in 0 .. pids.len {
+		lp := pids[idx]
+		ths << spawn fn [dir, lp] () int {
+			return dynamic_pool_jobs(1, 6, dir, lp)
+		}()
+	}
+	mut sum_claims := 0
+	for th in ths {
+		v := th.wait()
+		assert v >= 1 && v <= 2, 'concurrent 3-lane claim out of [1,2]: ${v}'
+		sum_claims += v
+	}
+	assert sum_claims == 6, 'concurrent 3-lane sum expected 6, got ${sum_claims}'
 }
 
 fn test_stat_hash_cache_deterministic_across_file_age_and_edits() {

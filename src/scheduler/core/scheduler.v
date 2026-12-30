@@ -886,6 +886,7 @@ pub fn new_scheduler(cfg_store &config.ConfigStore, store &draft_store.MmapStore
 	sched.configure_cognition_guard(&cog_policy.CognitionPolicyGuardConfig{})
 	// Verification acceptance cap bound by the configured speculative width.
 	sched.set_dry_run_accept_cap(spec_max_w)
+	sched.spec_ctrl.awq_mtp_active = detect_awq_quant_config(cfg.model_dir)
 	// Cross-process GPU budget ledger keyed by physical PCI bus id discovered
 	// from the host sysfs; total budget is the configured host state budget.
 	if pci := infra.discover_gpu_pci_bus_id() {

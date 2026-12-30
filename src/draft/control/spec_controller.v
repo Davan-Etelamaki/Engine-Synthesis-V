@@ -54,9 +54,13 @@ pub mut:
 	mtp_vocab_map           MtpVocabPruneMap
 	suffix_policy           replay.SuffixPolicy
 	prob_deciles            ProbDeciles
+	bi_cal                  BidirectionalCalibrator
+	sw_bandit               SwBanditDoubleEst
+	bandit_use_ucb          bool
+	awq_mtp_active          bool
+	awq_mtp_backoffs        u64
 	obs_acc_ema             f64 = 0.5
 	obs_pred_ema            f64 = 0.5
-	cal_alpha               f64 = 1.0
 	row_cost_learner        RowCostLearner
 	session_patterns        template.SessionPatternStore
 	marginal_ring           MarginalCostRing
@@ -196,7 +200,11 @@ pub fn (mut sc SpeculationController) verify_greedy_tie_chain(candidate_logits [
 			if seq_tok < 0 {
 				return error('verify_greedy_tie_chain: invalid sequential token ${seq_tok} at row ${row}')
 			}
-			kept_acc := if step < accepted.len { accepted[..step].clone() } else { accepted.clone() }
+			kept_acc := if step < accepted.len {
+				accepted[..step].clone()
+			} else {
+				accepted.clone()
+			}
 			return GreedyTieGuardResult{ path: path[..step + 1].clone(), accepted: kept_acc, bonus: u32(seq_tok), fell_back: true, stopped_row: row, stopped_step: step, check: chk }
 		}
 	}
@@ -353,6 +361,8 @@ pub fn new_spec_controller(max_width int, has_dflash bool, has_mtp bool) Specula
 		capture_buf:         new_drafter_capture_buffer(1024)
 		suffix_policy:       replay.new_suffix_policy()
 		prob_deciles:        new_prob_deciles()
+		bi_cal:              new_bidirectional_calibrator()
+		sw_bandit:           new_sw_bandit_double_est(.gauss_ts_sw200)
 		session_patterns:    template.new_session_pattern_store(template.lookup_session_default_ttl_ms, 64, 12, 8192)
 		marginal_ring:       new_marginal_cost_ring()
 		adaptive_depth:      new_adaptive_depth_controller(w)
@@ -552,6 +562,10 @@ pub fn (mut sc SpeculationController) recommend(batch_size int, has_lookup_match
 		return sc.make_decision(.plain, 0, plain_tps)
 	}
 	neural_policy := if sc.has_dflash { SpecPolicy.dflash } else { SpecPolicy.mtp }
+	if sc.awq_mtp_active && neural_policy == .mtp && sc.last_seq_pos >= awq_mtp_ctx_backoff_tokens {
+		sc.awq_mtp_backoffs++
+		return sc.make_decision(.plain, 0, plain_tps)
+	}
 	best_w, best_tps, _, _ := sc.best_neural_width(neural_policy, bs)
 
 	if sc.spec_armed {
@@ -566,6 +580,7 @@ pub fn (mut sc SpeculationController) recommend(batch_size int, has_lookup_match
 			return sc.make_decision(.plain, 0, plain_tps)
 		}
 		mut rec_w := best_w
+		mut ad_cap := sc.max_width
 		// 2c. AdaptiveDepthController One-SE parking, 2-round steady probe, and depth refinement.
 		if sc.observations >= 8 && sc.adaptive_depth.trials >= 16
 			&& sc.adaptive_depth.depth_cost_ema.len > 0 && sc.adaptive_depth.depth_cost_ema[0].initialized {
@@ -573,18 +588,39 @@ pub fn (mut sc SpeculationController) recommend(batch_size int, has_lookup_match
 			if ad_k <= 0 {
 				return sc.make_decision(.plain, 0, plain_tps)
 			}
+			ad_cap = if ad_k <= sc.max_width { ad_k } else { sc.max_width }
 			if sc.adaptive_depth.parked && (sc.adaptive_depth.probe_round == 1
 				|| sc.adaptive_depth.probe_round == 2) {
-				rec_w = if ad_k <= sc.max_width { ad_k } else { sc.max_width }
-			} else if ad_k < rec_w {
-				rec_w = ad_k
+				rec_w = ad_cap
+			} else if ad_cap < rec_w {
+				rec_w = ad_cap
 			}
 		}
-		// 2d. GPU tensor-core tile-boundary refinement (staircase_verify_cut + marginal_ring).
+		// 2d. Sliding-window gauss_ts_sw200 / SW-UCB double-estimator width selection.
+		// Skips unpulled arms under the plain_tps gate and respects AdaptiveDepthController cap.
+		if sc.sw_bandit.count >= 32 && sc.sw_bandit.distinct_arms() >= 2 {
+			sc.sw_bandit.mode = if sc.bandit_use_ucb {
+				SwBanditMode.sw_ucb
+			} else {
+				SwBanditMode.gauss_ts_sw200
+			}
+			bw, b_val := sc.sw_bandit.select_arm_gated(ad_cap, plain_tps, false)
+			if b_val > plain_tps && bw >= 1 && bw <= ad_cap {
+				rec_w = bw
+			}
+		}
+		// 2e. GPU tensor-core tile-boundary refinement (staircase_verify_cut + marginal_ring).
 		rec_w = sc.refine_width_tile_boundary(neural_policy, rec_w, bs)
 		if rec_w < sc.max_width {
+			mut eff_stale_interval := sc.stale_probe_interval
+			if sc.bi_cal.pos_w[0] >= 16.0 {
+				_, _, ece0 := sc.calibration_metrics_at_pos(0)
+				if ece0 > 0.25 && eff_stale_interval > 16 {
+					eff_stale_interval = 16
+				}
+			}
 			sc.steps_below_max_width++
-			if sc.stale_probe_interval > 0 && sc.steps_below_max_width >= sc.stale_probe_interval {
+			if eff_stale_interval > 0 && sc.steps_below_max_width >= eff_stale_interval {
 				sc.steps_below_max_width = 0
 				rec_w = rec_w + 1
 			}
@@ -630,6 +666,9 @@ pub fn (sc &SpeculationController) recommend_deterministic(batch_size int, has_l
 		return sc.make_decision(.plain, 0, plain_tps)
 	}
 	neural_policy := if sc.has_dflash { SpecPolicy.dflash } else { SpecPolicy.mtp }
+	if sc.awq_mtp_active && neural_policy == .mtp && sc.last_seq_pos >= awq_mtp_ctx_backoff_tokens {
+		return sc.make_decision(.plain, 0, plain_tps)
+	}
 	best_w, best_tps, _, _ := sc.best_neural_width(neural_policy, bs)
 	if sc.spec_armed {
 		if sc.econ_gate.state == .disabled {
@@ -682,14 +721,6 @@ pub fn (mut sc SpeculationController) observe_at_pos(policy SpecPolicy, proposed
 		sc.econ_gate.observe(verify_rows, 1 + acc, step_ms * 1000.0)
 		vmode := sc.verify_mode_chooser.choose(verify_rows)
 		sc.verify_mode_chooser.observe(verify_rows, vmode, f64(1 + acc) * 1000.0 / step_ms)
-		if extra_rows > 0 {
-			sc.q_cal.observe(sc.expected_extra_tokens(extra_rows), f64(acc))
-			sc.latency_debt.observe(step_ms * 1000.0, acc, sc.base_decode_ms * 1000.0)
-			if (policy == .mtp || policy == .dflash) && seq_pos >= 0 {
-				arb_kind := if policy == .mtp { ArbDrafterKind.mtp } else { ArbDrafterKind.cheap }
-				sc.drafter_arb.observe(seq_pos, arb_kind, f64(1 + acc) / step_ms)
-			}
-		}
 		expected_ms := sc.predict_step_ms(policy, proposed, 1)
 		max_clamp := if expected_ms > 0.1 { 5.0 * expected_ms } else { 500.0 }
 		eff_step_ms := if step_ms > max_clamp {
@@ -698,6 +729,23 @@ pub fn (mut sc SpeculationController) observe_at_pos(policy SpecPolicy, proposed
 			0.05
 		} else {
 			step_ms
+		}
+		if extra_rows > 0 {
+			sc.q_cal.observe(sc.expected_extra_tokens(extra_rows), f64(acc))
+			sc.latency_debt.observe(step_ms * 1000.0, acc, sc.base_decode_ms * 1000.0)
+			if policy == .mtp || policy == .dflash {
+				if extra_rows <= sc.max_width && extra_rows <= sw_bandit_max_arms {
+					sc.sw_bandit.observe(extra_rows, f64(1 + acc) / eff_step_ms)
+				}
+				if seq_pos >= 0 {
+					arb_kind := if policy == .mtp {
+						ArbDrafterKind.mtp
+					} else {
+						ArbDrafterKind.cheap
+					}
+					sc.drafter_arb.observe(seq_pos, arb_kind, f64(1 + acc) / eff_step_ms)
+				}
+			}
 		}
 		if policy == .plain || proposed <= 0 {
 			alpha_d := 0.15
@@ -933,8 +981,8 @@ pub fn (mut sc SpeculationController) observe_suffix(match_len int, proposed int
 	sc.suffix_policy.observe(match_len, proposed, accepted)
 }
 
-// Updates survival-censored log-space power calibration from observed prefix positions only
-// (positions > accepted are right-censored). Clamps cal_alpha strictly to [0.98, 1.45].
+// Updates survival-censored bidirectional IPW Platt-logit + isotonic calibration
+// from observed prefix positions only (positions > accepted are right-censored).
 pub fn (mut sc SpeculationController) update_calibration(pred_probs []f64, accepted int) {
 	if pred_probs.len == 0 {
 		return
@@ -946,65 +994,34 @@ pub fn (mut sc SpeculationController) update_calibration(pred_probs []f64, accep
 	} else {
 		accepted
 	}
-	// Right-censor at first rejection: observe positions 0..min(acc+1, len)-1.
 	n_obs := if acc < pred_probs.len { acc + 1 } else { pred_probs.len }
 	ema_beta := 0.08
+	mut prop := 1.0
 	for i := 0; i < n_obs; i++ {
-		hit := if i < acc { 1.0 } else { 0.0 }
 		mut p := pred_probs[i]
 		if math.is_nan(p) || math.is_inf(p, 0) {
 			continue
 		}
-		if p < 1e-4 {
-			p = 1e-4
-		} else if p > 1.0 - 1e-4 {
-			p = 1.0 - 1e-4
-		}
-		sc.prob_deciles.observe(f32(p), i < acc)
+		p = clamp_f64(p, 1e-4, 1.0 - 1e-4)
+		hit_b := i < acc
+		hit := if hit_b { 1.0 } else { 0.0 }
+		ipw := clamp_f64(1.0 / math.max(prop, 0.125), 0.25, 8.0)
+		sc.bi_cal.observe(i, p, hit_b, ipw)
+		sc.prob_deciles.observe(f32(p), hit_b)
 		sc.obs_acc_ema = (1.0 - ema_beta) * sc.obs_acc_ema + ema_beta * hit
 		sc.obs_pred_ema = (1.0 - ema_beta) * sc.obs_pred_ema + ema_beta * p
-	}
-	acc_c := if sc.obs_acc_ema < 1e-4 {
-		1e-4
-	} else if sc.obs_acc_ema > 1.0 - 1e-4 {
-		1.0 - 1e-4
-	} else {
-		sc.obs_acc_ema
-	}
-	pred_c := if sc.obs_pred_ema < 1e-4 {
-		1e-4
-	} else if sc.obs_pred_ema > 1.0 - 1e-4 {
-		1.0 - 1e-4
-	} else {
-		sc.obs_pred_ema
-	}
-	raw_alpha := math.log(acc_c) / math.log(pred_c)
-	if math.is_nan(raw_alpha) || math.is_inf(raw_alpha, 0) {
-		return
-	}
-	sc.cal_alpha = if raw_alpha < 0.98 {
-		0.98
-	} else if raw_alpha > 1.45 {
-		1.45
-	} else {
-		raw_alpha
+		prop *= p
 	}
 }
 
-// Applies the survival-censored log-space power calibration: p_cal = p_raw ^ cal_alpha.
+// Applies bidirectional IPW Platt-logit + isotonic calibration to p_raw.
 pub fn (sc &SpeculationController) calibrate_prob(p_raw f64) f64 {
-	if math.is_nan(p_raw) || math.is_inf(p_raw, 0) || p_raw <= 0.0 {
-		return 0.0
-	}
-	if p_raw >= 1.0 {
-		return 1.0
-	}
-	alpha := math.clamp(sc.cal_alpha, 0.98, 1.45)
-	cal := math.pow(p_raw, alpha)
-	if math.is_nan(cal) || math.is_inf(cal, 0) {
-		return 0.0
-	}
-	return math.clamp(cal, 0.0, 1.0)
+	return sc.bi_cal.calibrate(p_raw)
+}
+
+// calibration_metrics_at_pos returns stratified prequential (Brier, NLL, ECE) for draft position pos.
+pub fn (sc &SpeculationController) calibration_metrics_at_pos(pos int) (f64, f64, f64) {
+	return sc.bi_cal.metrics_at_pos(pos)
 }
 
 // Online 10-bin probability decile hit-rate calibrator (TandemEngine StairCut / ProbDeciles).
@@ -1059,7 +1076,7 @@ pub fn (pd &ProbDeciles) calibrate(raw_p f32) f32 {
 		}
 	}
 	cal := pd.hits[b] / pd.total[b]
-	return if cal < 0.0 {
+	return if cal <= 0.0 {
 		f32(0.0)
 	} else if cal > 1.0 {
 		f32(1.0)
