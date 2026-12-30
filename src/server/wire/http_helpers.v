@@ -222,6 +222,49 @@ pub fn read_http_header_block_bounded(mut r io.Reader, max_line_bytes int, max_t
 	return lines
 }
 
+fn decode_percent_once_for_path(s string) !(string, bool) {
+	mut out := []u8{cap: s.len}
+	mut changed := false
+	mut i := 0
+	for i < s.len {
+		ch := s[i]
+		if ch == 0 || ch == `\\` {
+			return error('invalid character in request path')
+		}
+		if ch == `%` {
+			// Literal trailing '%' (e.g. from decoding '/v1/files/100%25') is valid;
+			// malformed '%2' or '%ZZ' sequences fail closed.
+			if i + 1 >= s.len || s[i + 1] == `/` || s[i + 1] == `?` || s[i + 1] == `#` {
+				out << ch
+				i++
+				continue
+			}
+			if i + 2 >= s.len {
+				return error('malformed percent-encoding in request path')
+			}
+			hi := hex_digit_val(s[i + 1])
+			lo := hex_digit_val(s[i + 2])
+			if hi < 0 || lo < 0 {
+				return error('malformed percent-encoding in request path')
+			}
+			b := u8((hi << 4) | lo)
+			if b == 0 {
+				return error('null byte in request path')
+			}
+			if b == `/` || b == `\\` {
+				return error('encoded path separator in request path')
+			}
+			out << b
+			changed = true
+			i += 3
+			continue
+		}
+		out << ch
+		i++
+	}
+	return out.bytestr(), changed
+}
+
 pub fn validate_request_path(raw_path string) ! {
 	if raw_path.len == 0 {
 		return error('empty request path')
@@ -262,12 +305,273 @@ pub fn validate_request_path(raw_path string) ! {
 		decoded << ch
 		i++
 	}
-	dec_str := decoded.bytestr()
-	for seg in dec_str.split('/') {
-		if seg == '.' || seg == '..' {
-			return error('path traversal segment not allowed in request path')
+	mut cur := decoded.bytestr()
+	for round := 0; round < 8; round++ {
+		for seg in cur.split('/') {
+			if seg == '.' || seg == '..' {
+				return error('path traversal segment not allowed in request path')
+			}
+		}
+		next, changed := decode_percent_once_for_path(cur)!
+		if !changed {
+			return
+		}
+		cur = next
+	}
+	return error('excessive nested percent-encoding in request path')
+}
+
+struct SchemaFrame {
+mut:
+	is_obj     bool
+	expect_key bool
+	keys       map[string]bool
+}
+
+fn parse_hex4_u32(raw string, pos int) !u32 {
+	if pos + 4 > raw.len {
+		return error('structured_outputs.json has invalid unicode escape')
+	}
+	mut cp := u32(0)
+	for k := 0; k < 4; k++ {
+		d := hex_digit_val(raw[pos + k])
+		if d < 0 {
+			return error('structured_outputs.json has invalid unicode escape')
+		}
+		cp = (cp << 4) | u32(d)
+	}
+	return cp
+}
+
+fn scan_schema_json_string(raw string, start int) !(string, int) {
+	mut sb := []u8{cap: 32}
+	mut i := start + 1
+	for i < raw.len {
+		c := raw[i]
+		if c == `"` {
+			return sb.bytestr(), i + 1
+		}
+		if c == `\\` {
+			if i + 1 >= raw.len {
+				return error('structured_outputs.json has unterminated escape')
+			}
+			esc := raw[i + 1]
+			i += 2
+			match esc {
+				`"`, `\\`, `/` { sb << esc }
+				`b` { sb << 0x08 }
+				`f` { sb << 0x0c }
+				`n` { sb << `\n` }
+				`r` { sb << `\r` }
+				`t` { sb << `\t` }
+				`u` {
+					mut cp := parse_hex4_u32(raw, i)!
+					i += 4
+					if cp >= 0xDC00 && cp <= 0xDFFF {
+						return error('structured_outputs.json has lone low surrogate')
+					}
+					if cp >= 0xD800 && cp <= 0xDBFF {
+						if i + 6 > raw.len || raw[i] != `\\` || raw[i + 1] != `u` {
+							return error('structured_outputs.json has unpaired high surrogate')
+						}
+						lo := parse_hex4_u32(raw, i + 2)!
+						if lo < 0xDC00 || lo > 0xDFFF {
+							return error('structured_outputs.json has invalid low surrogate')
+						}
+						i += 6
+						cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+					}
+					sb << rune(cp).bytes()
+				}
+				else { return error('structured_outputs.json has invalid escape') }
+			}
+			continue
+		}
+		if c < 0x20 {
+			return error('structured_outputs.json has control char in string')
+		}
+		sb << c
+		i++
+	}
+	return error('structured_outputs.json has unterminated string')
+}
+
+fn preflight_json_schema_str(raw string, max_depth int) ! {
+	mut stack := []SchemaFrame{cap: 16}
+	mut i := 0
+	for i < raw.len {
+		c := raw[i]
+		if c == ` ` || c == `\t` || c == `\r` || c == `\n` {
+			i++
+			continue
+		}
+		if c == `{` || c == `[` {
+			if stack.len >= max_depth {
+				return error('structured_outputs.json exceeds max depth ${max_depth}')
+			}
+			if stack.len > 0 && stack[stack.len - 1].is_obj && stack[stack.len - 1].expect_key {
+				return error('structured_outputs.json expected string object key')
+			}
+			stack << SchemaFrame{
+				is_obj:     c == `{`
+				expect_key: c == `{`
+				keys:       map[string]bool{}
+			}
+			i++
+			continue
+		}
+		if c == `}` || c == `]` {
+			if stack.len == 0 || (c == `}`) != stack[stack.len - 1].is_obj {
+				return error('structured_outputs.json has mismatched brackets')
+			}
+			stack.delete_last()
+			if stack.len > 0 && stack[stack.len - 1].is_obj {
+				stack[stack.len - 1].expect_key = false
+			}
+			i++
+			continue
+		}
+		if c == `,` {
+			if stack.len > 0 && stack[stack.len - 1].is_obj {
+				stack[stack.len - 1].expect_key = true
+			}
+			i++
+			continue
+		}
+		if c == `:` {
+			if stack.len > 0 && stack[stack.len - 1].is_obj {
+				stack[stack.len - 1].expect_key = false
+			}
+			i++
+			continue
+		}
+		if c == `"` {
+			s, next_i := scan_schema_json_string(raw, i)!
+			if stack.len > 0 && stack[stack.len - 1].is_obj && stack[stack.len - 1].expect_key {
+				if s in stack[stack.len - 1].keys {
+					return error('structured_outputs.json contains duplicate key')
+				}
+				stack[stack.len - 1].keys[s] = true
+			}
+			i = next_i
+			continue
+		}
+		i++
+	}
+	if stack.len != 0 {
+		return error('structured_outputs.json has unterminated container')
+	}
+}
+
+fn validate_non_empty_schema_any(val json2.Any, field string) ! {
+	if val is map[string]json2.Any {
+		if val.len == 0 {
+			return error('structured_outputs.${field} must not be empty')
+		}
+		return
+	}
+	if val is string {
+		trimmed := val.trim_space()
+		if trimmed.len == 0 {
+			return error('structured_outputs.${field} must not be empty')
+		}
+		preflight_json_schema_str(trimmed, 64)!
+		dec := json2.decode[json2.Any](trimmed) or {
+			return error('structured_outputs.${field} must be valid JSON')
+		}
+		if dec !is map[string]json2.Any || dec.as_map().len == 0 {
+			return error('structured_outputs.${field} must be a non-empty JSON object')
+		}
+		return
+	}
+	return error('structured_outputs.${field} must be an object or JSON string')
+}
+
+// parse_choice_alts validates a guided_choice / structured_outputs.choice array
+// and returns the corresponding GBNF root alternation.
+pub fn parse_choice_alts(arr_any json2.Any, field string) !string {
+	if arr_any !is []json2.Any {
+		return error('${field} must be an array')
+	}
+	if arr_any.len == 0 {
+		return error('${field} must not be empty')
+	}
+	mut alts := []string{cap: arr_any.len}
+	for item in arr_any {
+		if item !is string {
+			return error('${field} entries must be strings')
+		}
+		alts << jstr(item)
+	}
+	return 'root ::= ${alts.join(' | ')}'
+}
+
+// parse_structured_outputs_spec validates `structured_outputs` strictly and
+// returns `(direct_gbnf, regex_pattern)` or an error on degenerate/wrong-typed,
+// conflicting multi-key, or unsupported fields.
+pub fn parse_structured_outputs_spec(so json2.Any) !(string, string) {
+	if so !is map[string]json2.Any {
+		return error('structured_outputs must be an object')
+	}
+	sm := so.as_map()
+	if sm.len == 0 {
+		return error('structured_outputs must not be empty')
+	}
+	for unsupported in ['schema', 'json_schema', 'json_object'] {
+		if unsupported in sm {
+			return error('structured_outputs.${unsupported} is not supported; use grammar, choice, regex, or json')
 		}
 	}
+	mut grammar_out := ''
+	mut choice_out := ''
+	mut regex_out := ''
+	mut active_count := 0
+	if sg := sm['grammar'] {
+		if sg !is string {
+			return error('structured_outputs.grammar must be a string')
+		}
+		s := sg.trim_space()
+		if s.len == 0 {
+			return error('structured_outputs.grammar must not be empty')
+		}
+		grammar_out = s
+		active_count++
+	}
+	if sc := sm['choice'] {
+		choice_out = parse_choice_alts(sc, 'structured_outputs.choice')!
+		active_count++
+	}
+	if sr := sm['regex'] {
+		if sr !is string {
+			return error('structured_outputs.regex must be a string')
+		}
+		s := sr.trim_space()
+		if s.len == 0 {
+			return error('structured_outputs.regex must not be empty')
+		}
+		regex_out = s
+		active_count++
+	}
+	if sj := sm['json'] {
+		validate_non_empty_schema_any(sj, 'json')!
+		active_count++
+	}
+	if active_count == 0 {
+		return error('structured_outputs must specify a valid constraint')
+	}
+	if active_count > 1 {
+		return error('structured_outputs accepts only one constraint key')
+	}
+	if grammar_out.len > 0 {
+		return grammar_out, ''
+	}
+	if choice_out.len > 0 {
+		return choice_out, ''
+	}
+	if regex_out.len > 0 {
+		return '', regex_out
+	}
+	return '', ''
 }
 
 // with_step_header attaches x-esv-step-index: the last step boundary this

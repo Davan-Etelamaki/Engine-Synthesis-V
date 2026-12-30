@@ -229,3 +229,37 @@ fn test_gdsf_evict_clears_ckpt_recycles_leaf_and_refuses_compacted_single_hash_o
 	assert rt2.nodes[cleaf].offloaded_phash == 0 && !rt2.nodes[cleaf].offloaded_to_ram
 	assert rt2.cached_pages() == 0
 }
+
+fn test_mode2_dispatch_guard_asymmetric_truth_table_and_fence_epoch() {
+	// Case A: mode2=true, tenant_id='' must target parent rt (kills radix_evict.v:727 && -> ||
+	// and radix_evict.v:830 > -> >=).
+	mut rt_a := new_radix_tree()
+	rt_a.tenant_isolation_mode2 = true
+	rt_a.tenant_id = ''
+	n_a := rt_a.insert_prefix_with_state([u32(1), 2], [701], 2, -1, 0)
+	assert n_a > 0
+	assert rt_a.set_node_fence_epoch(n_a, 5)
+	assert rt_a.nodes[n_a].fence_epoch == 5
+	_ = rt_a.advance_fence_epoch(5)
+	ev_a, _ := rt_a.evict_portfolio_with_checkpoints(1, u64(0), 2, u64(262144))
+	assert ev_a == [701]
+	assert rt_a.cached_pages() == 0
+
+	// Case B: mode2=false, tenant_id='tenant_m1' must also target parent rt (kills && -> ||).
+	mut rt_b := new_radix_tree()
+	rt_b.tenant_isolation_mode2 = false
+	rt_b.tenant_id = 'tenant_m1'
+	n_b := rt_b.insert_prefix_with_state([u32(3), 4], [702], 2, -1, 0)
+	assert n_b > 0
+	ev_b, _ := rt_b.evict_portfolio_with_checkpoints(1, u64(0), 2, u64(262144))
+	assert ev_b == [702]
+	assert rt_b.cached_pages() == 0
+
+	// Missing named tenant in mode2=true still fails closed on both methods.
+	mut rt_c := new_radix_tree()
+	rt_c.tenant_isolation_mode2 = true
+	rt_c.tenant_id = 'missing_tenant'
+	assert !rt_c.set_node_fence_epoch(1, 5)
+	ev_c, _ := rt_c.evict_portfolio_with_checkpoints(1, u64(0), 2, u64(262144))
+	assert ev_c.len == 0
+}

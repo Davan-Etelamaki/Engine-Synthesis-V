@@ -717,12 +717,96 @@ struct ObscuraRenderResult {
 const obscura_max_timeout_s = 30
 const obscura_max_stdout_bytes = 2 * 1024 * 1024
 const obscura_max_stderr_bytes = 64 * 1024
+const obscura_term_grace_ms = 250
 const obscura_kill_grace_ms = 2000
+const obscura_sigterm = 15 // POSIX SIGTERM (not exported by src/sys)
+const obscura_state_starting = u64(0)
+const obscura_state_running = u64(1)
+const obscura_state_reaping = u64(2)
+const obscura_state_closed = u64(3)
+
+struct ObscuraProcLifecycle {
+mut:
+	mu                sync.Mutex
+	state             u64
+	pid               int
+	waiter_done       bool
+	tmp_home          string
+	cleanup_by_waiter bool
+}
+
+fn (mut l ObscuraProcLifecycle) try_mark_running(pid int) bool {
+	l.mu.@lock()
+	defer {
+		l.mu.unlock()
+	}
+	if l.state != obscura_state_starting {
+		return false
+	}
+	l.pid = pid
+	l.state = obscura_state_running
+	return true
+}
+
+fn (mut l ObscuraProcLifecycle) mark_closed() u64 {
+	l.mu.@lock()
+	defer {
+		l.mu.unlock()
+	}
+	prev := l.state
+	l.state = obscura_state_closed
+	return prev
+}
+
+fn (mut l ObscuraProcLifecycle) kill_pgroup_if_live(sig int) bool {
+	l.mu.@lock()
+	defer {
+		l.mu.unlock()
+	}
+	if l.state != obscura_state_running || l.pid <= 0 {
+		return false
+	}
+	kill_obscura_pgroup_sig(l.pid, sig)
+	return true
+}
+
+fn (mut l ObscuraProcLifecycle) begin_reap() {
+	l.mu.@lock()
+	defer {
+		l.mu.unlock()
+	}
+	if l.state == obscura_state_starting || l.state == obscura_state_running {
+		l.state = obscura_state_reaping
+	}
+}
+
+fn (mut l ObscuraProcLifecycle) finish_waiter() (bool, string) {
+	l.mu.@lock()
+	defer {
+		l.mu.unlock()
+	}
+	l.state = obscura_state_closed
+	l.waiter_done = true
+	return l.cleanup_by_waiter, l.tmp_home
+}
+
+fn (mut l ObscuraProcLifecycle) handoff_tmp_home_if_running() bool {
+	l.mu.@lock()
+	defer {
+		l.mu.unlock()
+	}
+	if l.waiter_done {
+		return false
+	}
+	l.cleanup_by_waiter = true
+	return true
+}
 
 fn drain_obscura_pipe_capped(fd int, max_bytes int) ObscuraPipeRead {
 	if fd < 0 {
 		return ObscuraPipeRead{}
 	}
+	eff_max := if max_bytes > 0 { i64(max_bytes) } else { i64(0) }
 	mut kept := []u8{}
 	mut truncated := false
 	mut buf := []u8{len: 8192}
@@ -738,16 +822,20 @@ fn drain_obscura_pipe_capped(fd int, max_bytes int) ObscuraPipeRead {
 			break
 		}
 		got := int(n)
-		if max_bytes > 0 && kept.len < max_bytes {
-			rem := max_bytes - kept.len
-			take := if got < rem { got } else { rem }
-			kept << buf[..take]
-			if got > rem {
-				truncated = true
-			}
-		} else {
+		// Pre-buffer bound check before slicing/appending so stdout never overflows cap.
+		if eff_max <= 0 || i64(kept.len) >= eff_max {
 			truncated = true
+			continue
 		}
+		if i64(kept.len) > eff_max - i64(got) {
+			rem := int(eff_max - i64(kept.len))
+			if rem > 0 {
+				kept << buf[..rem]
+			}
+			truncated = true
+			continue
+		}
+		kept << buf[..got]
 	}
 	return ObscuraPipeRead{
 		data:      kept.bytestr()
@@ -755,22 +843,31 @@ fn drain_obscura_pipe_capped(fd int, max_bytes int) ObscuraPipeRead {
 	}
 }
 
-fn wait_obscura_proc(mut p os.Process, max_stdout_bytes int, ch chan ObscuraRenderResult) {
+fn wait_obscura_proc(mut p os.Process, max_stdout_bytes int, mut life ObscuraProcLifecycle, ch chan ObscuraRenderResult) {
 	err_ch := chan ObscuraPipeRead{cap: 1}
 	err_fd := p.stdio_fd[2]
 	spawn fn [err_fd, err_ch] () {
 		err_ch <- drain_obscura_pipe_capped(err_fd, obscura_max_stderr_bytes)
 	}()
 	out_res := drain_obscura_pipe_capped(p.stdio_fd[1], max_stdout_bytes)
+	// Always await stderr-drain fiber before reaping process and reading p.code.
 	err_res := <-err_ch
+	// Prevent timeout signaling once reaping starts (avoids PID-reuse kill window).
+	life.begin_reap()
 	p.wait()
 	code := p.code
 	p.close()
+	do_cleanup, handed_tmp_home := life.finish_waiter()
 	ch <- ObscuraRenderResult{
 		code:             code
 		stdout:           out_res.data
 		stdout_truncated: out_res.truncated
 		stderr_bytes:     err_res.data.len
+	}
+	if do_cleanup && handed_tmp_home.len > 0 {
+		os.rmdir_all(handed_tmp_home) or {
+			eprintln('[web_tools] warning: deferred rmdir_all failed on obscura tmp_home ${handed_tmp_home}: ${err}')
+		}
 	}
 }
 
@@ -792,16 +889,53 @@ fn create_obscura_tmp_home() ?string {
 	return tmp_home
 }
 
-fn kill_obscura_pgroup(pid int) {
+fn kill_obscura_pgroup_sig(pid int, sig int) {
 	if pid <= 0 {
 		return
 	}
-	if sys.kill_pid(-pid, sys.sigkill) != 0 {
-		rc := sys.kill_pid(pid, sys.sigkill)
-		if rc != 0 && sys.last_errno() != sys.esrch {
-			eprintln('[web_tools] warn=obscura_kill_failed rc=${rc}')
+	if sys.kill_pid(-pid, sig) != 0 {
+		err_no := sys.last_errno()
+		if err_no == sys.esrch {
+			rc := sys.kill_pid(pid, sig)
+			if rc != 0 && sys.last_errno() != sys.esrch {
+				eprintln('[web_tools] warn=obscura_kill_failed sig=${sig} rc=${rc}')
+			}
+		} else {
+			eprintln('[web_tools] warn=obscura_pgroup_kill_failed sig=${sig} errno=${err_no}')
 		}
 	}
+}
+
+fn kill_obscura_pgroup_escalated(mut life ObscuraProcLifecycle, ch chan ObscuraRenderResult) bool {
+	if !life.kill_pgroup_if_live(obscura_sigterm) {
+		select {
+			_ := <-ch {
+				return false
+			}
+			time.Duration(obscura_kill_grace_ms) * time.millisecond {
+				return life.handoff_tmp_home_if_running()
+			}
+		}
+	}
+	select {
+		_ := <-ch {
+			return false
+		}
+		time.Duration(obscura_term_grace_ms) * time.millisecond {
+		}
+	}
+	_ = life.kill_pgroup_if_live(sys.sigkill)
+	// Join/drain waiter with bounded post-kill grace; on expiry transfer tmp_home cleanup to waiter.
+	select {
+		_ := <-ch {
+			return false
+		}
+		time.Duration(obscura_kill_grace_ms) * time.millisecond {
+			eprintln('[web_tools] warn=obscura_drain_grace_expired grace_ms=${obscura_kill_grace_ms}')
+			return life.handoff_tmp_home_if_running()
+		}
+	}
+	return false
 }
 
 fn close_obscura_stdin(mut p os.Process) {
@@ -832,9 +966,12 @@ fn render_with_obscura_timeout(url string, cfg WebToolsConfig, timeout_ms int, m
 		return none
 	}
 	tmp_home := create_obscura_tmp_home() or { return none }
+	mut tmp_home_handed_off := false
 	defer {
-		os.rmdir_all(tmp_home) or {
-			eprintln('[web_tools] warning: rmdir_all failed on obscura tmp_home ${tmp_home}: ${err}')
+		if !tmp_home_handed_off {
+			os.rmdir_all(tmp_home) or {
+				eprintln('[web_tools] warning: rmdir_all failed on obscura tmp_home ${tmp_home}: ${err}')
+			}
 		}
 	}
 	mut p := os.new_process(binp)
@@ -847,20 +984,27 @@ fn render_with_obscura_timeout(url string, cfg WebToolsConfig, timeout_ms int, m
 	})
 	p.set_redirect_stdio()
 	p.use_pgroup = true
+	mut life := &ObscuraProcLifecycle{
+		tmp_home: tmp_home
+	}
 	p.run()
 	pid := p.pid
 	if pid <= 0 || p.stdio_fd[1] < 0 || p.stdio_fd[2] < 0 {
+		_ = life.mark_closed()
 		if pid > 0 {
-			kill_obscura_pgroup(pid)
+			kill_obscura_pgroup_sig(pid, obscura_sigterm)
+			kill_obscura_pgroup_sig(pid, sys.sigkill)
 			p.wait()
 		}
 		close_obscura_stdin(mut p)
 		p.close()
 		return none
 	}
+	started := life.try_mark_running(pid)
+	assert started
 	close_obscura_stdin(mut p)
 	ch := chan ObscuraRenderResult{cap: 1}
-	spawn wait_obscura_proc(mut p, max_stdout_bytes, ch)
+	spawn wait_obscura_proc(mut p, max_stdout_bytes, mut life, ch)
 	mut res := ObscuraRenderResult{
 		code: -1
 	}
@@ -872,15 +1016,7 @@ fn render_with_obscura_timeout(url string, cfg WebToolsConfig, timeout_ms int, m
 			finished = true
 		}
 		time.Duration(eff_timeout_ms) * time.millisecond {
-			kill_obscura_pgroup(pid)
-			// Join/drain waiter with bounded post-kill grace before defer removes tmp_home.
-			select {
-				_ := <-ch {
-				}
-				time.Duration(obscura_kill_grace_ms) * time.millisecond {
-					eprintln('[web_tools] warning: obscura child drain exceeded kill grace ms=${obscura_kill_grace_ms}')
-				}
-			}
+			tmp_home_handed_off = kill_obscura_pgroup_escalated(mut life, ch)
 			finished = false
 		}
 	}
@@ -988,7 +1124,7 @@ pub fn execute_web_fetch_with_state(args_json string, cfg WebToolsConfig, mut wt
 				got_final = true
 				break
 			}
-			next_url := resolve_redirect_url(cur_url, loc)
+			next_url := resolve_redirect_url_rfc3986(cur_url, loc)
 			validate_outbound_redirect_target(cur_url, next_url) or {
 				_ = cancel_state.cancel_if_pending()
 				return encode_json_error('ssrf_refused', 'fetch refused: ${err.msg()}', {

@@ -516,3 +516,29 @@ fn (mut s Scheduler) handle_terminal_verify_outcome(idx int, vout &ForwardVerify
 	}
 	return none
 }
+
+// should_use_fixed_greedy_spec_width keeps greedy+logprobs proposals independent of mutable
+// global spec_ctrl, ev_draft, session_patterns, mmap n-gram, suffix_drafter, and sibling
+// replay/bandit state so solo and concurrent greedy+logprobs runs produce repeatable widths.
+fn should_use_fixed_greedy_spec_width(sp SampleParams, want_logprobs bool) bool {
+	return sp.is_greedy() && want_logprobs
+}
+
+// fixed_greedy_spec_width computes a request-local, config-derived speculative draft width
+// without folding in sibling jobs' bandit.cap values or mutable controller state.
+fn fixed_greedy_spec_width(cfg &config.RuntimeConfig, draft_enabled bool, skip_mtp bool, dflash_active bool, ctrl_spec_off bool, ctrl_max_draft_width int, has_ctrl bool) int {
+	if !draft_enabled || ctrl_spec_off {
+		return 0
+	}
+	mut w := if skip_mtp {
+		cfg.hybrid_tokens
+	} else if dflash_active && cfg.draft_tokens > cfg.mtp_draft_tokens {
+		cfg.draft_tokens
+	} else {
+		cfg.mtp_draft_tokens
+	}
+	if has_ctrl && ctrl_max_draft_width > 0 && w > ctrl_max_draft_width {
+		w = ctrl_max_draft_width
+	}
+	return w
+}

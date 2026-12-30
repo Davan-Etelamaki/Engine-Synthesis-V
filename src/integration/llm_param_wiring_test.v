@@ -214,6 +214,63 @@ fn test_guided_regex_and_structured_outputs_regex_compile_to_gbnf() {
 	lpw_emit_param_receipt('llm.guided_regex_gbnf', 'test_guided_regex_and_structured_outputs_regex_compile_to_gbnf')
 }
 
+fn test_w9c1_04_structured_outputs_degenerate_and_wrong_types_rejected() {
+	deep_schema := '{"a":'.repeat(70) + '1' + '}'.repeat(70)
+	bad_specs := [
+		'{"structured_outputs":{}}',
+		'{"structured_outputs":{"grammar":""}}',
+		'{"structured_outputs":{"grammar":"   "}}',
+		'{"structured_outputs":{"grammar":42}}',
+		'{"structured_outputs":{"choice":[]}}',
+		'{"structured_outputs":{"choice":"yes"}}',
+		'{"structured_outputs":{"choice":[1,"a"]}}',
+		'{"structured_outputs":{"regex":""}}',
+		'{"structured_outputs":{"regex":"[unclosed"}}',
+		'{"structured_outputs":{"regex":true}}',
+		'{"structured_outputs":{"json":{}}}',
+		'{"structured_outputs":{"json":"{}"}}',
+		'{"structured_outputs":{"json":"{\\"type\\":\\"object\\",\\"type\\":\\"string\\"}"}}',
+		'{"structured_outputs":{"json":"{\\"\\\\uD83D\\\\uDE00\\":1,\\"😀\\":2}"}}',
+		'{"structured_outputs":{"json":"{\\"\\\\uD800\\":1}"}}',
+		'{"structured_outputs":{"json":"{\\"\\\\uDC00\\":1}"}}',
+		'{"structured_outputs":{"json":"{\\"\\\\uD83D\\\\u0041\\":1}"}}',
+		'{"structured_outputs":{"json":"' + deep_schema.replace('"', '\\"') + '"}}',
+		'{"structured_outputs":{"schema":{}}}',
+		'{"structured_outputs":{"schema":{"type":"object"}}}',
+		'{"structured_outputs":{"json_schema":{}}}',
+		'{"structured_outputs":{"json_schema":{"type":"object"}}}',
+		'{"structured_outputs":{"json_object":false}}',
+		'{"structured_outputs":{"json_object":true}}',
+		'{"structured_outputs":{"json_object":"yes"}}',
+		'{"structured_outputs":"not-an-object"}',
+		'{"structured_outputs":[1,2]}',
+		'{"structured_outputs":null}',
+		'{"structured_outputs":{"grammar":"root ::= \\"a\\"","json_object":false}}',
+		'{"structured_outputs":{"grammar":"root ::= \\"a\\"","regex":"[0-9]+"}}',
+		'{"structured_outputs":{"grammar":"root ::= \\"a\\"","regex":"[unclosed"}}',
+		'{"structured_outputs":{"choice":["a"],"json":{"type":"object"}}}',
+		'{"guided_choice":[]}',
+		'{"guided_choice":[1,"a"]}',
+		'{"guided_choice":"not-an-array"}',
+	]
+	_, mut h := make_wiring_test_handler(fn (_ []u32, _ policy.SamplerParams, _ policy.LoopDecision) srv_http.InferenceResult {
+		return srv_http.InferenceResult{
+			chunks:            ['ok']
+			completion_tokens: 1
+		}
+	})
+	for spec in bad_specs {
+		m := infra.decode_json_object(spec) or { panic('decode failed for ${spec}: ${err}') }
+		if _ := srv_http.extract_grammar_spec(m) {
+			assert false, 'expected extract_grammar_spec to reject ${spec}'
+		}
+		chat_body := '{"model":"test-model","messages":[{"role":"user","content":"hi"}],' + spec[1..]
+		resp := h.handle_chat_completions(wiring_post('/v1/chat/completions', chat_body))
+		assert resp.status_code == 400, 'expected HTTP 400 for ${spec}, got ${resp.status_code}: ${resp.body}'
+	}
+	lpw_emit_param_receipt('llm.structured_outputs_fail_closed_400', 'test_w9c1_04_structured_outputs_degenerate_and_wrong_types_rejected')
+}
+
 fn test_audio_input_fails_closed_400_across_endpoints() {
 	_, mut h := make_wiring_test_handler(fn (_ []u32, _ policy.SamplerParams, _ policy.LoopDecision) srv_http.InferenceResult {
 		return srv_http.InferenceResult{

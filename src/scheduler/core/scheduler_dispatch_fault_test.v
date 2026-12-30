@@ -630,3 +630,58 @@ fn test_reset_radix_cache_clears_pending_disk_persists_and_preserves_hooks() {
 	assert voidptr(sa.radix_tree.seal_slot) == voidptr(orig_seal), 'reset_radix_cache must preserve seal_slot'
 	assert sa.radix_tree.on_evict_gdn_ckpt != unsafe { nil }, 'reset_radix_cache must preserve on_evict_gdn_ckpt'
 }
+
+fn test_submit_request_evicts_gdn_slot_zero_when_pool_full() {
+	mut pt := kv_core.new_page_table(16, 16, false, false)
+	mut st := store.new_mmap_store('', 1024)
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		max_batch_size: 4
+		page_size:      16
+		chunk_size:     32
+	})
+	mut sa := new_scheduler(cs, unsafe { &st }, &pt)
+	// Single-slot GDN pool forces slot 0 to be the sole eviction candidate.
+	sa.gdn_mgr = gdn.new_gdn_state_manager(1, 16, false)
+
+	jid1 := sa.submit_request(SubmitReq{
+		prompt_tokens:  [u32(10), 11, 12, 13]
+		max_new_tokens: 4
+	}) or { panic('jid1 submit failed: ${err}') }
+	idx1 := sa.find_job_idx(jid1)
+	assert idx1 >= 0
+	assert sa.jobs[idx1].gdn_slot == 0
+	assert sa.jobs[idx1].seq_len == 0
+
+	// Must include slot 0 (j.gdn_slot >= 0) during eviction ranking and reassign it to jid2.
+	// enforce_cap=false bypasses the batch-size cap (1) so submit reaches GDN slot eviction.
+	jid2 := sa.submit_request_at(SubmitReq{
+		prompt_tokens:  [u32(20), 21, 22, 23]
+		max_new_tokens: 4
+	}, -1, false) or { panic('jid2 submit failed to evict gdn_slot 0: ${err}') }
+	idx1_after := sa.find_job_idx(jid1)
+	idx2 := sa.find_job_idx(jid2)
+	assert idx1_after >= 0 && sa.jobs[idx1_after].gdn_slot == -1
+	assert idx2 >= 0 && sa.jobs[idx2].gdn_slot == 0
+}
+
+fn test_compute_prefix_fill_key_from_accepts_seed_len_equal_page_size() {
+	ps := 4
+	tokens := [u32(1), 2, 3, 4, 5, 6, 7, 8, 9]
+	salt_hash := u64(0x1111)
+	seed_hash := u64(0x2222)
+	// Independent expected hash: page 1 ([5, 6, 7, 8]) chained directly onto seed_hash.
+	mut bh1 := u64(0xcbf29ce484222325)
+	for i := ps; i < 2 * ps; i++ {
+		bh1 ^= u64(tokens[i])
+		bh1 *= u64(0x100000001b3)
+	}
+	mut exp_seeded := kv_core.chain_page_hash(seed_hash, bh1)
+	if exp_seeded == 0 {
+		exp_seeded = 1
+	}
+	h_seeded, tlen_seeded := compute_prefix_fill_key_from(tokens, ps, salt_hash, seed_hash, ps)
+	h_unseeded, tlen_unseeded := compute_prefix_fill_key_from(tokens, ps, salt_hash, 0, 0)
+	assert tlen_seeded == 8 && tlen_unseeded == 8
+	assert h_seeded == exp_seeded
+	assert h_seeded != h_unseeded
+}

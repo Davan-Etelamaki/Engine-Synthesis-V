@@ -229,6 +229,10 @@ fn (mut rt RadixTree) on_node_vram_removed(node_idx int) {
 }
 
 pub fn (mut rt RadixTree) evict_vram_lru_to_offload(need_pages int, phash_fn fn (int, u64) u64) []RadixEvictVictim {
+	if rt.tenant_isolation_mode2 && rt.tenant_id.len > 0 {
+		mut a := rt.lookup_tenant_arena_synced() or { return []RadixEvictVictim{} }
+		return a.evict_vram_lru_to_offload(need_pages, phash_fn)
+	}
 	if need_pages <= 0 || rt.total_pages <= 0 {
 		return []RadixEvictVictim{}
 	}
@@ -262,6 +266,11 @@ pub fn (mut rt RadixTree) evict_vram_lru_to_offload(need_pages int, phash_fn fn 
 }
 
 pub fn (mut rt RadixTree) promote_node_to_vram(node_idx int, pid int) {
+	if rt.tenant_isolation_mode2 && rt.tenant_id.len > 0 {
+		mut a := rt.lookup_tenant_arena_synced() or { return }
+		a.promote_node_to_vram(node_idx, pid)
+		return
+	}
 	if node_idx <= 0 || node_idx >= rt.nodes.len || pid < 0 {
 		return
 	}
@@ -279,6 +288,10 @@ pub fn (mut rt RadixTree) promote_node_to_vram(node_idx int, pid int) {
 pub const radix_max_offloaded_nodes = 4096
 
 pub fn (mut rt RadixTree) drop_offloaded_by_phash(phash u64) int {
+	if rt.tenant_isolation_mode2 && rt.tenant_id.len > 0 {
+		mut a := rt.lookup_tenant_arena_synced() or { return 0 }
+		return a.drop_offloaded_by_phash(phash)
+	}
 	if phash == 0 {
 		return 0
 	}
@@ -306,6 +319,10 @@ pub fn (mut rt RadixTree) drop_offloaded_by_phash(phash u64) int {
 }
 
 pub fn (mut rt RadixTree) prune_orphaned_offloaded_nodes(max_offloaded int) int {
+	if rt.tenant_isolation_mode2 && rt.tenant_id.len > 0 {
+		mut a := rt.lookup_tenant_arena_synced() or { return 0 }
+		return a.prune_orphaned_offloaded_nodes(max_offloaded)
+	}
 	cap_n := if max_offloaded > 0 { max_offloaded } else { radix_max_offloaded_nodes }
 	scoped, active_slot := rt.active_tenant_slot_key()
 	if scoped && (active_slot.len == 0 || (rt.tenant_node_counts[active_slot] or { 0 }) <= 0) {
@@ -392,6 +409,11 @@ pub fn (mut rt RadixTree) prune_orphaned_offloaded_nodes(max_offloaded int) int 
 }
 
 pub fn (mut rt RadixTree) drop_offloaded_node(node_idx int) {
+	if rt.tenant_isolation_mode2 && rt.tenant_id.len > 0 {
+		mut a := rt.lookup_tenant_arena_synced() or { return }
+		a.drop_offloaded_node(node_idx)
+		return
+	}
 	if node_idx <= 0 || node_idx >= rt.nodes.len {
 		return
 	}
@@ -514,6 +536,10 @@ fn (mut rt RadixTree) evict_node_vram_with_checkpoints(node_idx int, mut evicted
 }
 
 pub fn (mut rt RadixTree) evict_lru_with_checkpoints(need_pages int) ([]int, []int) {
+	if rt.tenant_isolation_mode2 && rt.tenant_id.len > 0 {
+		mut a := rt.lookup_tenant_arena_synced() or { return []int{}, []int{} }
+		return a.evict_lru_with_checkpoints(need_pages)
+	}
 	if need_pages <= 0 || rt.total_pages <= 0 {
 		return []int{}, []int{}
 	}
@@ -565,12 +591,19 @@ pub fn (mut rt RadixTree) evict_lru_with_checkpoints(need_pages int) ([]int, []i
 }
 
 pub fn (rt &RadixTree) cached_pages() int {
+	if rt.tenant_isolation_mode2 && rt.tenant_id.len > 0 {
+		return (rt.lookup_tenant_arena() or { return 0 }).cached_pages()
+	}
 	return rt.total_pages
 }
 
 // has_planned_tap_in_range reports whether any planned exponential-ladder tap
 // falls in (prev_pos, cur_pos], guiding checkpoint/prefix milestone selection.
 pub fn (rt &RadixTree) has_planned_tap_in_range(prev_pos int, cur_pos int) bool {
+	if rt.tenant_isolation_mode2 && rt.tenant_id.len > 0 {
+		return (rt.lookup_tenant_arena() or { return false }).has_planned_tap_in_range(prev_pos,
+			cur_pos)
+	}
 	if rt.planned_taps.len == 0 || cur_pos <= prev_pos {
 		return false
 	}
@@ -583,6 +616,9 @@ pub fn (rt &RadixTree) has_planned_tap_in_range(prev_pos int, cur_pos int) bool 
 }
 
 fn (rt &RadixTree) should_preserve_tap_node(node_idx int) bool {
+	if rt.tenant_isolation_mode2 && rt.tenant_id.len > 0 {
+		return (rt.lookup_tenant_arena() or { return false }).should_preserve_tap_node(node_idx)
+	}
 	if rt.planned_taps.len == 0 || node_idx <= 0 || node_idx >= rt.nodes.len {
 		return false
 	}
@@ -603,6 +639,11 @@ fn (rt &RadixTree) should_preserve_tap_node(node_idx int) bool {
 }
 
 pub fn (mut rt RadixTree) remove_portfolio_entry(node_idx int) {
+	if rt.tenant_isolation_mode2 && rt.tenant_id.len > 0 {
+		mut a := rt.lookup_tenant_arena_synced() or { return }
+		a.remove_portfolio_entry(node_idx)
+		return
+	}
 	for i := rt.portfolio.entries.len - 1; i >= 0; i-- {
 		if rt.portfolio.entries[i].id == node_idx {
 			last := rt.portfolio.entries.len - 1
@@ -683,6 +724,11 @@ fn (mut rt RadixTree) tag_node_request_shape(node_idx int, system_tokens []u32, 
 // demand-bitmask portfolio evaluator and request-shape auxiliary gating,
 // delegating physical removal to the canonical evict_node_vram_with_checkpoints.
 fn (mut rt RadixTree) evict_portfolio_with_checkpoints(need_pages int, incoming_shape_hash u64, incoming_prompt_tokens int, bytes_per_page u64) ([]int, []int) {
+	if rt.tenant_isolation_mode2 && rt.tenant_id.len > 0 {
+		mut a := rt.lookup_tenant_arena_synced() or { return []int{}, []int{} }
+		return a.evict_portfolio_with_checkpoints(need_pages, incoming_shape_hash,
+			incoming_prompt_tokens, bytes_per_page)
+	}
 	if need_pages <= 0 || rt.total_pages <= 0 {
 		return []int{}, []int{}
 	}
@@ -766,6 +812,10 @@ pub:
 }
 
 pub fn (mut rt RadixTree) mark_node_offloaded_ram(node_idx int, phash u64) bool {
+	if rt.tenant_isolation_mode2 && rt.tenant_id.len > 0 {
+		mut a := rt.lookup_tenant_arena_synced() or { return false }
+		return a.mark_node_offloaded_ram(node_idx, phash)
+	}
 	if node_idx <= 0 || node_idx >= rt.nodes.len || !rt.nodes[node_idx].alive {
 		return false
 	}
@@ -777,6 +827,10 @@ pub fn (mut rt RadixTree) mark_node_offloaded_ram(node_idx int, phash u64) bool 
 }
 
 pub fn (mut rt RadixTree) set_node_fence_epoch(node_idx int, fence_epoch u64) bool {
+	if rt.tenant_isolation_mode2 && rt.tenant_id.len > 0 {
+		mut a := rt.lookup_tenant_arena_synced() or { return false }
+		return a.set_node_fence_epoch(node_idx, fence_epoch)
+	}
 	if node_idx <= 0 || node_idx >= rt.nodes.len || !rt.nodes[node_idx].alive {
 		return false
 	}
@@ -788,10 +842,24 @@ pub fn (mut rt RadixTree) advance_fence_epoch(completed_epoch u64) u64 {
 	if completed_epoch > rt.completed_fence_epoch {
 		rt.completed_fence_epoch = completed_epoch
 	}
+	if rt.tenant_isolation_mode2 {
+		if rt.tenant_id.len > 0 {
+			if mut a := rt.lookup_tenant_arena_synced() {
+				return a.advance_fence_epoch(completed_epoch)
+			}
+			return rt.completed_fence_epoch
+		}
+		for _, mut a in rt.tenant_arenas {
+			_ = a.advance_fence_epoch(completed_epoch)
+		}
+	}
 	return rt.completed_fence_epoch
 }
 
 pub fn (rt &RadixTree) is_node_fence_retired(node_idx int) bool {
+	if rt.tenant_isolation_mode2 && rt.tenant_id.len > 0 {
+		return (rt.lookup_tenant_arena() or { return false }).is_node_fence_retired(node_idx)
+	}
 	if node_idx <= 0 || node_idx >= rt.nodes.len || !rt.nodes[node_idx].alive {
 		return false
 	}
@@ -882,10 +950,28 @@ fn gdsf_node_priority(n &RadixNode, cfg GdsfEvictConfig) f64 {
 // Greedy-Dual-Size-Frequency (GDSF) clock priority H_p = L + (freq * cost_p) / size_p
 // using the persistent VRAM-leaf candidate set and vram_child_count.
 pub fn (mut rt RadixTree) evict_vram_gdsf(need_pages int, cfg GdsfEvictConfig) GdsfEvictResult {
+	if rt.tenant_isolation_mode2 && rt.tenant_id.len > 0 {
+		mut a := rt.lookup_tenant_arena_synced() or {
+			return GdsfEvictResult{
+				victims:     []RadixEvictVictim{}
+				clock_after: rt.gdsf_clock
+			}
+		}
+		return a.evict_vram_gdsf(need_pages, cfg)
+	}
 	return rt.evict_vram_gdsf_core(need_pages, cfg, false)
 }
 
 fn (mut rt RadixTree) evict_vram_gdsf_core(need_pages int, cfg GdsfEvictConfig, keep_for_offload bool) GdsfEvictResult {
+	if rt.tenant_isolation_mode2 && rt.tenant_id.len > 0 {
+		mut a := rt.lookup_tenant_arena_synced() or {
+			return GdsfEvictResult{
+				victims:     []RadixEvictVictim{}
+				clock_after: rt.gdsf_clock
+			}
+		}
+		return a.evict_vram_gdsf_core(need_pages, cfg, keep_for_offload)
+	}
 	if need_pages <= 0 || rt.total_pages <= 0 {
 		return GdsfEvictResult{
 			victims:     []RadixEvictVictim{}
@@ -1033,6 +1119,10 @@ fn (mut rt RadixTree) evict_vram_gdsf_core(need_pages int, cfg GdsfEvictConfig, 
 // branch points (children.len > 1), pinned nodes (ref_count > 0), and fence-active nodes
 // intact so prefix sharing never fragments and prefix lookup remains exact.
 pub fn (mut rt RadixTree) compact_interior_checkpoints() InteriorCompactionResult {
+	if rt.tenant_isolation_mode2 && rt.tenant_id.len > 0 {
+		mut a := rt.lookup_tenant_arena_synced() or { return InteriorCompactionResult{} }
+		return a.compact_interior_checkpoints()
+	}
 	scoped, active_slot := rt.active_tenant_slot_key()
 	if scoped && (active_slot.len == 0 || (rt.tenant_node_counts[active_slot] or { 0 }) <= 0) {
 		return InteriorCompactionResult{}

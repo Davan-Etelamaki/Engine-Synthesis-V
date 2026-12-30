@@ -396,3 +396,113 @@ fn test_w8c2_02_duplicate_json_keys_rejected_incl_unicode_and_surrogates() {
 	mcp_preflight_json('{' + outer_parts.join(',') + '}') or { total_too_big = true }
 	assert total_too_big
 }
+
+fn test_w9c2_02_mcp_delete_revoke_partition_and_rollback() {
+	pins := new_mcp_session_pin_table()
+	alice_tok := 'alice_del_token_987654'
+	bob_tok := 'bob_del_token_123456'
+	mut alice_ctx := McpCtx{
+		auth_ok:          true
+		active_key:       alice_tok
+		principal_id:     'alice'
+		conn_scope:       'conn-a:1'
+		session_pins:     pins
+		scrubber_factory: mcp_test_scrubber_factory
+	}
+	mut bob_ctx := McpCtx{
+		auth_ok:          true
+		active_key:       bob_tok
+		principal_id:     'bob'
+		conn_scope:       'conn-a:1'
+		session_pins:     pins
+		scrubber_factory: mcp_test_scrubber_factory
+	}
+	// GET /mcp rejected with 405.
+	r_get := handle_mcp(mut alice_ctx, http.Request{
+		method: .get
+		url:    '/mcp'
+	})
+	assert r_get.status_code == 405
+
+	init_r := handle_mcp(mut alice_ctx, mcp_req_with_headers('{"jsonrpc":"2.0","id":1,"method":"initialize"}',
+		alice_tok, ''))
+	assert init_r.status_code == 200
+	sid := init_r.header.get_custom(mcp_session_header) or { panic('missing Mcp-Session-Id') }
+
+	// DELETE without session header fails closed with opaque 403.
+	r_del_missing := handle_mcp(mut alice_ctx, http.Request{
+		method: .delete
+		url:    '/mcp'
+		header: mcp_req_with_headers('', alice_tok, '').header
+	})
+	assert r_del_missing.status_code == 403 && r_del_missing.body.contains('mcp_session_forbidden')
+
+	// Bob cannot revoke Alice's session; Alice's session remains active.
+	r_del_bob := handle_mcp(mut bob_ctx, http.Request{
+		method: .delete
+		url:    '/mcp'
+		header: mcp_req_with_headers('', bob_tok, sid).header
+	})
+	assert r_del_bob.status_code == 403 && r_del_bob.body == r_del_missing.body
+	assert handle_mcp(mut alice_ctx, mcp_req_with_headers('{"jsonrpc":"2.0","id":2,"method":"ping"}',
+		alice_tok, sid)).status_code == 200
+
+	// Alice revokes her own session; subsequent ping and repeat DELETE fail closed 403.
+	r_del_ok := handle_mcp(mut alice_ctx, http.Request{
+		method: .delete
+		url:    '/mcp'
+		header: mcp_req_with_headers('', alice_tok, sid).header
+	})
+	assert r_del_ok.status_code == 200 && r_del_ok.body.contains('"revoked":true')
+	assert handle_mcp(mut alice_ctx, mcp_req_with_headers('{"jsonrpc":"2.0","id":3,"method":"ping"}',
+		alice_tok, sid)).status_code == 403
+	r_del_again := handle_mcp(mut alice_ctx, http.Request{
+		method: .delete
+		url:    '/mcp'
+		header: mcp_req_with_headers('', alice_tok, sid).header
+	})
+	assert r_del_again.status_code == 403 && r_del_again.body == r_del_missing.body
+
+	// Rollback removes issued pin immediately.
+	mut rb_tbl := new_mcp_session_pin_table()
+	id_alice := mcp_caller_identity(&alice_ctx, alice_tok)
+	rb_tbl.issue_at('rb_sid', id_alice, 100)
+	assert rb_tbl.verify_at('rb_sid', id_alice, 101)
+	rb_tbl.revoke_raw('rb_sid')
+	assert !rb_tbl.verify_at('rb_sid', id_alice, 102)
+
+	// Per-caller partitioning: Bob flooding cannot evict Alice under per-caller cap or global cap.
+	mut part := new_mcp_session_pin_table()
+	part.ttl_ns = 1000
+	part.max_per_caller = 2
+	part.max_entries = 10
+	id_bob := mcp_caller_identity(&bob_ctx, bob_tok)
+	part.issue_at('a1', id_alice, 100)
+	part.issue_at('b1', id_bob, 101)
+	part.issue_at('b2', id_bob, 102)
+	part.issue_at('b3', id_bob, 103)
+	assert part.verify_at('a1', id_alice, 110)
+	assert !part.verify_at('b1', id_bob, 110)
+	assert part.verify_at('b2', id_bob, 110) && part.verify_at('b3', id_bob, 110)
+
+	// Even when global cap is reached (3), Bob issuing another session evicts Bob's oldest, not Alice's.
+	part.max_per_caller = 10
+	part.max_entries = 3
+	part.issue_at('b4', id_bob, 111)
+	assert part.verify_at('a1', id_alice, 120), 'Alice single session must survive Bob flood'
+	assert !part.verify_at('b2', id_bob, 120)
+	assert part.verify_at('b3', id_bob, 120) && part.verify_at('b4', id_bob, 120)
+
+	// Re-issuing an existing session ID at full capacity must not evict another caller.
+	part.issue_at('a1', id_alice, 125)
+	assert part.verify_at('a1', id_alice, 130)
+	assert part.verify_at('b3', id_bob, 130) && part.verify_at('b4', id_bob, 130)
+
+	// Locked-clock `none` mode samples time.sys_mono_now() inside t.mu without external ordering races.
+	mut live_tbl := new_mcp_session_pin_table()
+	live_tbl.issue_at('live_sid', id_alice, none)
+	assert live_tbl.verify_at('live_sid', id_alice, none)
+	assert !live_tbl.revoke_at('live_sid', id_bob, none)
+	assert live_tbl.revoke_at('live_sid', id_alice, none)
+	assert !live_tbl.verify_at('live_sid', id_alice, none)
+}

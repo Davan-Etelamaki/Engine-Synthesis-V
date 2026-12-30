@@ -282,6 +282,7 @@ pub fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params
 		checkpoint_positions: extras.checkpoint_positions.clone()
 		grammar_hash:         req_grammar_hash
 		model_fp_hash:        req_model_fp_hash
+		want_logprobs:        extras.want_logprobs
 		on_seed:              if via_owner {
 			fn [mut fs_ref, mut sched_seed_ref, dm_seed, seed_state] (jid int) {
 				if sched_seed_ref != unsafe { nil } {

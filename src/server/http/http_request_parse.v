@@ -165,14 +165,7 @@ pub fn extract_grammar_spec(req_map map[string]json2.Any) !string {
 		}
 	}
 	if gc := req_map['guided_choice'] {
-		arr := gc.as_array()
-		if arr.len > 0 {
-			mut alts := []string{cap: arr.len}
-			for item in arr {
-				alts << wire.jstr(item.str())
-			}
-			return 'root ::= ${alts.join(' | ')}'
-		}
+		return wire.parse_choice_alts(gc, 'guided_choice')!
 	}
 	if gr := req_map['guided_regex'] {
 		s := gr.str().trim_space()
@@ -181,29 +174,11 @@ pub fn extract_grammar_spec(req_map map[string]json2.Any) !string {
 		}
 	}
 	if so := req_map['structured_outputs'] {
-		sm := so.as_map()
-		if sg := sm['grammar'] {
-			s := sg.str().trim_space()
-			if s.len > 0 {
-				return s
-			}
+		g_src, r_src := wire.parse_structured_outputs_spec(so)!
+		if r_src.len > 0 {
+			return scheduler.regex_to_gbnf(r_src)!
 		}
-		if sc := sm['choice'] {
-			arr := sc.as_array()
-			if arr.len > 0 {
-				mut alts := []string{cap: arr.len}
-				for item in arr {
-					alts << wire.jstr(item.str())
-				}
-				return 'root ::= ${alts.join(' | ')}'
-			}
-		}
-		if sr := sm['regex'] {
-			s := sr.str().trim_space()
-			if s.len > 0 {
-				return scheduler.regex_to_gbnf(s)!
-			}
-		}
+		return g_src
 	}
 	return ''
 }

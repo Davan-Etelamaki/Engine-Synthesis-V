@@ -31,6 +31,19 @@ struct TraceEncounter {
 	ts_ms  i64
 }
 
+pub struct LiveTraceCalibrationPoint {
+pub:
+	tsc_ns  u64
+	wall_ns u64
+}
+
+pub struct LiveTraceCalibrationPair {
+pub:
+	start LiveTraceCalibrationPoint
+	stop  LiveTraceCalibrationPoint
+	valid bool
+}
+
 pub struct LiveTraceSpanRecord {
 pub mut:
 	sym_id      int
@@ -41,11 +54,12 @@ pub mut:
 
 struct SpanRingSlot {
 mut:
-	seq         u64
-	sym_id      i32
-	tid         u64
-	start_ns    u64
-	duration_ns u64
+	seq            u64
+	orphan_counted u64
+	sym_id         i32
+	tid            u64
+	start_ns       u64
+	duration_ns    u64
 }
 
 struct LiveTraceAccountRow {
@@ -144,6 +158,18 @@ mut:
 	chunks                      []&TraceChunk
 	span_head                   u64
 	span_slots                  []SpanRingSlot
+	record_rw                   sync.RwMutex
+	freeze_mu                   sync.Mutex
+	frozen                      u64
+	freeze_tsc_ns               u64
+	freeze_wall_ns              u64
+	freeze_reason               string
+	cal_seq                     u64
+	cal_start_tsc_ns            u64
+	cal_start_wall_ns           u64
+	cal_stop_tsc_ns             u64
+	cal_stop_wall_ns            u64
+	orphan_spans_dropped        u64
 }
 
 fn calibrate_trace_overhead_ns() u64 {
@@ -189,7 +215,8 @@ pub fn new_live_trace_collector_with_caps(max_symbols int, num_chunks int, chunk
 			events: []TraceEncounter{len: eff_cap}
 		}
 	}
-	return &LiveTraceCollector{
+	p0 := sample_calibration_point()
+	mut c := &LiveTraceCollector{
 		max_symbols:                 eff_syms
 		span_cap:                    eff_span_cap
 		spans_enabled:               1
@@ -200,6 +227,231 @@ pub fn new_live_trace_collector_with_caps(max_symbols int, num_chunks int, chunk
 		chunks:                      chunks
 		span_slots:                  []SpanRingSlot{len: eff_span_cap}
 	}
+	_ = c.pin_calibration_pair(p0, p0)
+	return c
+}
+
+fn sample_calibration_point() LiveTraceCalibrationPoint {
+	m0 := time.sys_mono_now()
+	w0 := time.now().unix_nano()
+	m1 := time.sys_mono_now()
+	tsc0 := if m0 > 0 { u64(m0) } else { u64(0) }
+	tsc1 := if m1 > 0 { u64(m1) } else { u64(0) }
+	tsc := if tsc1 >= tsc0 { tsc0 + (tsc1 - tsc0) / 2 } else { tsc1 }
+	wall := if w0 > 0 { u64(w0) } else { u64(0) }
+	return LiveTraceCalibrationPoint{
+		tsc_ns:  tsc
+		wall_ns: wall
+	}
+}
+
+fn sanitize_freeze_reason(reason string) string {
+	trimmed := reason.trim_space()
+	mut out := strings.new_builder(if trimmed.len < 64 { trimmed.len } else { 64 })
+	for i := 0; i < trimmed.len && out.len < 64; i++ {
+		ch := trimmed[i]
+		if (ch >= `a` && ch <= `z`) || (ch >= `A` && ch <= `Z`) || (ch >= `0` && ch <= `9`)
+			|| ch == `_` || ch == `-` || ch == `:` {
+			out.write_u8(ch)
+		}
+	}
+	res := out.str()
+	return if res.len > 0 { res } else { 'trigger' }
+}
+
+// pin_calibration_pair pins a wraparound-safe <tsc, wall> start/stop pair
+// outside the chunk/span rings. Returns false if frozen or non-monotonic.
+pub fn (mut c LiveTraceCollector) pin_calibration_pair(start LiveTraceCalibrationPoint, stop LiveTraceCalibrationPoint) bool {
+	if start.tsc_ns == 0 || stop.tsc_ns == 0 || stop.tsc_ns < start.tsc_ns
+		|| stop.wall_ns < start.wall_ns {
+		return false
+	}
+	c.freeze_mu.@lock()
+	defer {
+		c.freeze_mu.unlock()
+	}
+	if stdatomic.load_u64(&c.frozen) != 0 {
+		return false
+	}
+	base_seq := stdatomic.load_u64(&c.cal_seq)
+	odd := if (base_seq & 1) != 0 { base_seq } else { base_seq + 1 }
+	stdatomic.store_u64(&c.cal_seq, odd)
+	stdatomic.store_u64(&c.cal_start_tsc_ns, start.tsc_ns)
+	stdatomic.store_u64(&c.cal_start_wall_ns, start.wall_ns)
+	stdatomic.store_u64(&c.cal_stop_tsc_ns, stop.tsc_ns)
+	stdatomic.store_u64(&c.cal_stop_wall_ns, stop.wall_ns)
+	stdatomic.store_u64(&c.cal_seq, odd + 1)
+	return true
+}
+
+// calibration_pair reads the pinned <tsc, wall> calibration pair tear-free.
+pub fn (mut c LiveTraceCollector) calibration_pair() LiveTraceCalibrationPair {
+	for attempt := 0; attempt < 1024; attempt++ {
+		s1 := stdatomic.load_u64(&c.cal_seq)
+		if s1 == 0 {
+			return LiveTraceCalibrationPair{}
+		}
+		if (s1 & 1) != 0 {
+			if (attempt & 0x3f) == 0x3f {
+				_ = sys.sched_yield()
+			}
+			continue
+		}
+		st_tsc := stdatomic.load_u64(&c.cal_start_tsc_ns)
+		st_wall := stdatomic.load_u64(&c.cal_start_wall_ns)
+		sp_tsc := stdatomic.load_u64(&c.cal_stop_tsc_ns)
+		sp_wall := stdatomic.load_u64(&c.cal_stop_wall_ns)
+		s2 := stdatomic.load_u64(&c.cal_seq)
+		if s1 == s2 {
+			valid := st_tsc > 0 && sp_tsc >= st_tsc && sp_wall >= st_wall
+			return LiveTraceCalibrationPair{
+				start: LiveTraceCalibrationPoint{
+					tsc_ns:  st_tsc
+					wall_ns: st_wall
+				}
+				stop:  LiveTraceCalibrationPoint{
+					tsc_ns:  sp_tsc
+					wall_ns: sp_wall
+				}
+				valid: valid
+			}
+		}
+	}
+	return LiveTraceCalibrationPair{}
+}
+
+fn mul_u64_wide(a u64, b u64) (u64, u64) {
+	a_lo := a & u64(0xffff_ffff)
+	a_hi := a >> 32
+	b_lo := b & u64(0xffff_ffff)
+	b_hi := b >> 32
+	p0 := a_lo * b_lo
+	p1 := a_lo * b_hi
+	p2 := a_hi * b_lo
+	p3 := a_hi * b_hi
+	mid := (p0 >> 32) + (p1 & u64(0xffff_ffff)) + (p2 & u64(0xffff_ffff))
+	lo := (p0 & u64(0xffff_ffff)) | (mid << 32)
+	hi := p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
+	return hi, lo
+}
+
+fn mul_div_u64_exact(a u64, b u64, denom u64) (u64, bool) {
+	if denom == 0 {
+		return u64(0), false
+	}
+	hi, lo := mul_u64_wide(a, b)
+	if hi >= denom {
+		return u64(0), false
+	}
+	if hi == 0 {
+		return lo / denom, true
+	}
+	mut rem := hi
+	mut quot := u64(0)
+	for bit := 63; bit >= 0; bit-- {
+		carry := (rem >> 63) != 0
+		rem = (rem << 1) | ((lo >> u64(bit)) & u64(1))
+		if carry || rem >= denom {
+			rem -= denom
+			quot |= u64(1) << u64(bit)
+		}
+	}
+	return quot, true
+}
+
+// map_tsc_to_wall_ns converts a monotonic TSC timestamp to wall-clock ns using
+// exact 128-bit checked affine interpolation over the pinned calibration pair.
+pub fn (p LiveTraceCalibrationPair) map_tsc_to_wall_ns(tsc_ns u64) (u64, bool) {
+	if !p.valid || p.start.tsc_ns == 0 || p.stop.tsc_ns < p.start.tsc_ns
+		|| p.stop.wall_ns < p.start.wall_ns || tsc_ns < p.start.tsc_ns {
+		return u64(0), false
+	}
+	span_tsc := p.stop.tsc_ns - p.start.tsc_ns
+	if span_tsc == 0 {
+		if tsc_ns != p.start.tsc_ns {
+			return u64(0), false
+		}
+		return p.start.wall_ns, true
+	}
+	span_wall := p.stop.wall_ns - p.start.wall_ns
+	if span_wall == 0 {
+		return u64(0), false
+	}
+	dt := tsc_ns - p.start.tsc_ns
+	delta_wall, ok := mul_div_u64_exact(dt, span_wall, span_tsc)
+	if !ok || p.start.wall_ns > max_u64 - delta_wall {
+		return u64(0), false
+	}
+	return p.start.wall_ns + delta_wall, true
+}
+
+// is_frozen reports whether the flight-recorder is currently frozen on a trigger.
+pub fn (mut c LiveTraceCollector) is_frozen() bool {
+	return stdatomic.load_u64(&c.frozen) != 0
+}
+
+// freeze_on_trigger freezes span/hit recording and pins stop calibration so
+// post-trigger latency-spike or OOM history is preserved without overwrite.
+pub fn (mut c LiveTraceCollector) freeze_on_trigger(reason string) bool {
+	now := sample_calibration_point()
+	clean_reason := sanitize_freeze_reason(reason)
+	c.record_rw.@lock()
+	defer {
+		c.record_rw.unlock()
+	}
+	c.freeze_mu.@lock()
+	defer {
+		c.freeze_mu.unlock()
+	}
+	if stdatomic.load_u64(&c.frozen) != 0 {
+		return false
+	}
+	st_tsc := stdatomic.load_u64(&c.cal_start_tsc_ns)
+	st_wall := stdatomic.load_u64(&c.cal_start_wall_ns)
+	if st_tsc > 0 && now.tsc_ns >= st_tsc && now.wall_ns >= st_wall {
+		base_seq := stdatomic.load_u64(&c.cal_seq)
+		odd := if (base_seq & 1) != 0 { base_seq } else { base_seq + 1 }
+		stdatomic.store_u64(&c.cal_seq, odd)
+		stdatomic.store_u64(&c.cal_stop_tsc_ns, now.tsc_ns)
+		stdatomic.store_u64(&c.cal_stop_wall_ns, now.wall_ns)
+		stdatomic.store_u64(&c.cal_seq, odd + 1)
+	}
+	c.freeze_reason = clean_reason
+	stdatomic.store_u64(&c.freeze_tsc_ns, now.tsc_ns)
+	stdatomic.store_u64(&c.freeze_wall_ns, now.wall_ns)
+	stdatomic.store_u64(&c.frozen, 1)
+	return true
+}
+
+// unfreeze clears the trigger-freeze state so ring/chunk recording resumes.
+pub fn (mut c LiveTraceCollector) unfreeze() bool {
+	c.freeze_mu.@lock()
+	defer {
+		c.freeze_mu.unlock()
+	}
+	if stdatomic.load_u64(&c.frozen) == 0 {
+		return false
+	}
+	c.freeze_reason = ''
+	stdatomic.store_u64(&c.freeze_tsc_ns, 0)
+	stdatomic.store_u64(&c.freeze_wall_ns, 0)
+	stdatomic.store_u64(&c.frozen, 0)
+	return true
+}
+
+fn (c &LiveTraceCollector) is_named_ready_symbol(sym_id int) bool {
+	if sym_id < 0 || sym_id >= c.symbols.len {
+		return false
+	}
+	if stdatomic.load_u64(&c.symbols[sym_id].ready) == 0 {
+		return false
+	}
+	return c.symbols[sym_id].kind.trim_space().len > 0
+		&& c.symbols[sym_id].name.trim_space().len > 0
+}
+
+fn format_calibration_json(p LiveTraceCalibrationPair) string {
+	return '{"start_tsc_ns":${p.start.tsc_ns},"start_wall_ns":${p.start.wall_ns},"stop_tsc_ns":${p.stop.tsc_ns},"stop_wall_ns":${p.stop.wall_ns},"valid":${p.valid}}'
 }
 
 fn live_trace_mix_u64(x u64) u64 {
@@ -327,6 +579,18 @@ fn (mut c LiveTraceCollector) try_enqueue_once(sym_id int, ts_ms i64) bool {
 }
 
 fn (mut c LiveTraceCollector) enqueue_encounter(sym_id int, ts_ms i64) bool {
+	if stdatomic.load_u64(&c.frozen) != 0 {
+		stdatomic.fetch_add_u64(&c.dropped_events, 1)
+		return false
+	}
+	c.record_rw.rlock()
+	defer {
+		c.record_rw.runlock()
+	}
+	if stdatomic.load_u64(&c.frozen) != 0 {
+		stdatomic.fetch_add_u64(&c.dropped_events, 1)
+		return false
+	}
 	if c.chunks.len <= 0 {
 		stdatomic.fetch_add_u64(&c.dropped_events, 1)
 		return false
@@ -438,7 +702,7 @@ pub fn (mut c LiveTraceCollector) snapshot_activity_at(mode string, window_ms i6
 	mut total_hits := i64(0)
 	mut entries := []LiveTraceSnapshotEntry{cap: sym_count}
 	for i := 0; i < sym_count; i++ {
-		if stdatomic.load_u64(&c.symbols[i].ready) == 0 {
+		if !c.is_named_ready_symbol(i) {
 			continue
 		}
 		s := c.symbols[i]
@@ -612,6 +876,10 @@ pub fn (mut c LiveTraceCollector) span_enter(kind string, name string, _tid u64)
 }
 
 pub fn (mut c LiveTraceCollector) span_record_window(span_id int, tid u64, start_ns u64, end_ns u64) bool {
+	if stdatomic.load_u64(&c.frozen) != 0 {
+		stdatomic.fetch_add_u64(&c.dropped_spans, 1)
+		return false
+	}
 	if span_id < 0 || span_id >= c.symbols.len || start_ns == 0 || c.span_cap < 2
 		|| c.span_slots.len < c.span_cap {
 		return false
@@ -620,6 +888,16 @@ pub fn (mut c LiveTraceCollector) span_record_window(span_id int, tid u64, start
 	thresh := stdatomic.load_u64(&c.rewind_threshold_ns)
 	if dur_ns < thresh {
 		stdatomic.fetch_add_u64(&c.rewound_spans, 1)
+		return false
+	}
+	// Hold shared read lock so freeze_on_trigger drains in-flight writers before setting
+	// frozen=1; span_head never advances for a dropped frozen span.
+	c.record_rw.rlock()
+	defer {
+		c.record_rw.runlock()
+	}
+	if stdatomic.load_u64(&c.frozen) != 0 {
+		stdatomic.fetch_add_u64(&c.dropped_spans, 1)
 		return false
 	}
 	cap_u := u64(c.span_cap)
@@ -720,6 +998,13 @@ pub fn (mut c LiveTraceCollector) snapshot_spans() []LiveTraceSpanRecord {
 			}
 			seq2 := stdatomic.load_u64(&slot.seq)
 			if seq1 == seq2 {
+				if !c.is_named_ready_symbol(rec.sym_id) {
+					prev_oc := stdatomic.load_u64(&slot.orphan_counted)
+					if prev_oc < seq1 && stdatomic.compare_and_swap_u64(&slot.orphan_counted, prev_oc, seq1) {
+						stdatomic.fetch_add_u64(&c.orphan_spans_dropped, 1)
+					}
+					break
+				}
 				out << rec
 				break
 			}
@@ -889,9 +1174,12 @@ pub fn (mut c LiveTraceCollector) build_account_json(sort_by string, top int) st
 	thresh := stdatomic.load_u64(&c.rewind_threshold_ns)
 	rewound := stdatomic.load_u64(&c.rewound_spans)
 	dropped_spans := stdatomic.load_u64(&c.dropped_spans)
+	orphan_spans := stdatomic.load_u64(&c.orphan_spans_dropped)
 	overhead_ns := stdatomic.load_u64(&c.trace_overhead_ns_per_event)
-	mut sb := strings.new_builder(256 + sum.rows.len * 128)
-	sb.write_string('{"enabled":${enabled},"rewind_threshold_ns":${thresh},"rewound_spans":${rewound},"dropped_spans":${dropped_spans},"total_spans":${sum.total_spans},"trace_overhead_ns_per_event":${overhead_ns},"wall_window_ns":${sum.wall_window_ns},"attributed_ns":${sum.attributed_ns},"unattributed_ns":${sum.unattributed_ns},"sort":${jstr(norm_sort)},"top":${eff_top},"rows":[')
+	frozen := c.is_frozen()
+	cal := c.calibration_pair()
+	mut sb := strings.new_builder(320 + sum.rows.len * 128)
+	sb.write_string('{"enabled":${enabled},"frozen":${frozen},"rewind_threshold_ns":${thresh},"rewound_spans":${rewound},"dropped_spans":${dropped_spans},"orphan_spans_dropped":${orphan_spans},"total_spans":${sum.total_spans},"trace_overhead_ns_per_event":${overhead_ns},"wall_window_ns":${sum.wall_window_ns},"attributed_ns":${sum.attributed_ns},"unattributed_ns":${sum.unattributed_ns},"calibration":${format_calibration_json(cal)},"sort":${jstr(norm_sort)},"top":${eff_top},"rows":[')
 	for i, r in sum.rows {
 		if i > 0 {
 			sb.write_u8(`,`)
@@ -910,9 +1198,12 @@ pub fn (mut c LiveTraceCollector) build_trace_event_export_json() string {
 			base_ns = sp.start_ns
 		}
 	}
+	cal := c.calibration_pair()
+	base_wall_ns, base_wall_ok := cal.map_tsc_to_wall_ns(base_ns)
+	frozen := c.is_frozen()
 	mut used_frames := map[int]bool{}
 	mut sb := strings.new_builder(512 + spans.len * 128)
-	sb.write_string('{"displayTimeUnit":"ns","traceEvents":[')
+	sb.write_string('{"displayTimeUnit":"ns","frozen":${frozen},"base_wall_ns":${if base_wall_ok { base_wall_ns } else { u64(0) }},"calibration":${format_calibration_json(cal)},"traceEvents":[')
 	mut emitted := 0
 	for sp in spans {
 		if sp.sym_id < 0 || sp.sym_id >= c.symbols.len
@@ -976,9 +1267,17 @@ pub fn (mut c LiveTraceCollector) toggle_state_json() string {
 	thresh := stdatomic.load_u64(&c.rewind_threshold_ns)
 	rewound := stdatomic.load_u64(&c.rewound_spans)
 	dropped_spans := stdatomic.load_u64(&c.dropped_spans)
+	orphan_spans := stdatomic.load_u64(&c.orphan_spans_dropped)
 	dropped := stdatomic.load_u64(&c.dropped_events)
 	overhead_ns := stdatomic.load_u64(&c.trace_overhead_ns_per_event)
-	return '{"enabled":${enabled},"rewind_threshold_ns":${thresh},"rewound_spans":${rewound},"dropped_spans":${dropped_spans},"dropped_events":${dropped},"trace_overhead_ns_per_event":${overhead_ns}}'
+	c.freeze_mu.@lock()
+	frozen := stdatomic.load_u64(&c.frozen) != 0
+	reason := c.freeze_reason
+	freeze_tsc := stdatomic.load_u64(&c.freeze_tsc_ns)
+	freeze_wall := stdatomic.load_u64(&c.freeze_wall_ns)
+	cal := c.calibration_pair()
+	c.freeze_mu.unlock()
+	return '{"enabled":${enabled},"frozen":${frozen},"freeze_reason":${jstr(reason)},"freeze_tsc_ns":${freeze_tsc},"freeze_wall_ns":${freeze_wall},"rewind_threshold_ns":${thresh},"rewound_spans":${rewound},"dropped_spans":${dropped_spans},"orphan_spans_dropped":${orphan_spans},"dropped_events":${dropped},"trace_overhead_ns_per_event":${overhead_ns},"calibration":${format_calibration_json(cal)}}'
 }
 
 pub fn (mut infra_st ServerInfraState) handle_admin_trace_account(req http.Request, query map[string]string) http.Response {
@@ -1038,6 +1337,40 @@ pub fn (mut infra_st ServerInfraState) handle_admin_trace_toggle(req http.Reques
 					'invalid_rewind_threshold_ns')
 			}
 			stdatomic.store_u64(&c.rewind_threshold_ns, u64(parsed))
+		}
+		mut has_freeze_reason := false
+		mut freeze_reason := ''
+		if r := m['freeze_reason'] {
+			if r !is string {
+				return err_resp(.bad_request, 'freeze_reason must be a string',
+					'invalid_freeze_reason')
+			}
+			freeze_reason = r.str()
+			has_freeze_reason = true
+		}
+		mut req_freeze := false
+		mut req_unfreeze := false
+		if fr := m['frozen'] {
+			if fr !is bool {
+				return err_resp(.bad_request, 'frozen must be a boolean', 'invalid_frozen')
+			}
+			if fr.bool() {
+				req_freeze = true
+			} else {
+				req_unfreeze = true
+			}
+		}
+		if req_freeze {
+			reason := if has_freeze_reason && freeze_reason.trim_space().len > 0 {
+				freeze_reason
+			} else {
+				'admin_toggle'
+			}
+			_ = c.freeze_on_trigger(reason)
+		} else if req_unfreeze {
+			_ = c.unfreeze()
+		} else if has_freeze_reason && freeze_reason.trim_space().len > 0 {
+			_ = c.freeze_on_trigger(freeze_reason)
 		}
 	}
 	return json_resp(.ok, c.toggle_state_json())

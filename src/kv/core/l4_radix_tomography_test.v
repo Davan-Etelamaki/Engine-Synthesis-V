@@ -666,3 +666,208 @@ fn test_h73_shared_heap_offload_prune_zero_secret_and_neg_quota() {
 	assert rt.nodes[node_b].alive
 	assert (rt.tenant_node_counts[slot_b] or { 0 }) == 1
 }
+
+fn test_h19_h73_mode2_per_tenant_arena_flood_isolation() {
+	mut rt := new_radix_tree()
+	rt.portfolio_evict_enabled = false
+	rt.tenant_isolation_mode2 = true
+	rt.tenant_node_quota = 3
+	mut evicted_ckpts := []int{}
+	ev_ptr := &evicted_ckpts
+	rt.on_evict_gdn_ckpt = fn [ev_ptr] (cid int) {
+		unsafe {
+			(*ev_ptr) << cid
+		}
+	}
+
+	// Tenant A inserts 3 protected prefix blocks (pages 10, 11, 12) with checkpoint 77.
+	rt.tenant_id = 'tenant_a'
+	a_toks := [u32(101), 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112]
+	a_leaf := rt.insert_prefix_with_state(a_toks, [10, 11, 12], 4, 77, 4)
+	assert a_leaf > 0
+	slot_a := rt.tenant_slot_key('tenant_a')
+	arena_a := rt.tenant_arenas[slot_a] or { panic('missing arena for tenant_a') }
+	assert voidptr(arena_a) != voidptr(&rt)
+	assert rt.total_pages == 0
+	assert arena_a.total_pages == 3
+	a_salt := rt.salt_hash()
+	a_ticks_before := arena_a.access_tick
+	a_free_before := arena_a.free_nodes.len
+
+	// Tenant B inserts 3 blocks then floods 60 distinct blocks under its own quota=3 pressure.
+	rt.tenant_id = 'tenant_b'
+	slot_b := rt.tenant_slot_key('tenant_b')
+	for i := 0; i < 63; i++ {
+		base := u32(1000 + i * 16)
+		toks_b := [base, base + 1, base + 2, base + 3]
+		b_leaf, b_ins := rt.insert_prefix_with_state_tracked(toks_b, [100 + i], 4, 200 + i, 0)
+		assert b_leaf > 0
+		assert b_ins == [100 + i]
+	}
+	arena_b := rt.tenant_arenas[slot_b] or { panic('missing arena for tenant_b') }
+	assert voidptr(arena_b) != voidptr(arena_a)
+	assert arena_b.hmac_secret != arena_a.hmac_secret
+	assert rt.salt_hash() != a_salt
+	assert arena_b.cached_pages() <= 3
+	assert evicted_ckpts.len >= 60
+	assert 77 !in evicted_ckpts, 'noisy Tenant B flood evicted Tenant A checkpoint'
+
+	// Oldest Tenant B blocks were evicted; newest Tenant B block survives.
+	assert rt.match_prefix_full([u32(1000), 1001, 1002, 1003], 4).matched_tokens == 0
+	last_b := u32(1000 + 62 * 16)
+	hit_b := rt.match_prefix_full([last_b, last_b + 1, last_b + 2, last_b + 3], 4)
+	assert hit_b.matched_tokens == 4 && hit_b.page_ids == [162]
+
+	// Oversized single insert (> quota) fails closed without evicting Tenant B or Tenant A.
+	big_b := [u32(9000), 9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008, 9009, 9010, 9011, 9012,
+		9013, 9014, 9015]
+	big_idx, big_ins := rt.insert_prefix_with_state_tracked(big_b, [501, 502, 503, 504], 4, -1, 0)
+	assert big_idx == -1 && big_ins.len == 0
+	assert rt.match_prefix_full([last_b, last_b + 1, last_b + 2, last_b + 3], 4).matched_tokens == 4
+
+	// Unscoped evict cannot touch either isolated tenant arena.
+	rt.tenant_id = ''
+	unscoped_ev, _ := rt.evict_lru_with_checkpoints(10)
+	assert unscoped_ev.len == 0
+
+	// Tenant A arena layout, tick counter, free list, pages, and checkpoint are 100% untouched.
+	assert arena_a.access_tick == a_ticks_before
+	assert arena_a.free_nodes.len == a_free_before
+	assert arena_a.cached_pages() == 3
+	rt.tenant_id = 'tenant_a'
+	hit_a := rt.match_prefix_full(a_toks, 4)
+	assert hit_a.matched_tokens == 12 && hit_a.page_ids == [10, 11, 12]
+	assert hit_a.gdn_checkpoint_id == 77
+
+	// Cold-frame export/validate routes through Tenant A's arena; Tenant B fails closed.
+	mut pay_sha := [32]u8{}
+	pay_sha[0] = u8(0x42)
+	hdr_a := rt.export_node_frame_header(a_leaf, 4, 256, 0, 64, pay_sha) or {
+		panic('mode2 export_node_frame_header failed: ${err.msg()}')
+	}
+	dec_a := rt.validate_node_frame_header(a_leaf, hdr_a[..]) or {
+		panic('mode2 validate_node_frame_header failed: ${err.msg()}')
+	}
+	assert dec_a.depth_pages == 3
+	rt.tenant_id = 'tenant_b'
+	if _ := rt.validate_node_frame_header(a_leaf, hdr_a[..]) {
+		assert false, 'tenant_b must not validate tenant_a mode2 cold frame'
+	}
+
+	// Identical-token cross-tenant cold-frame rejection in Mode 2.
+	rt.tenant_id = 'tenant_b'
+	b_same_leaf := rt.insert_prefix_with_state(a_toks, [701, 702, 703], 4, -1, 0)
+	assert b_same_leaf > 0
+	if _ := rt.validate_node_frame_header(b_same_leaf, hdr_a[..]) {
+		assert false, 'tenant_b identical-token node must reject tenant_a mode2 cold frame'
+	}
+
+	// Mode-2 dispatch in radix_evict.v and pagetable_tiers.v: cached_pages, fences, scoped eviction.
+	rt.tenant_id = 'tenant_a'
+	assert rt.cached_pages() == 3
+	assert rt.set_node_fence_epoch(a_leaf, 5)
+	assert !rt.is_node_fence_retired(a_leaf)
+	rt.tenant_id = ''
+	assert rt.advance_fence_epoch(5) == 5
+	rt.tenant_id = 'tenant_a'
+	assert rt.is_node_fence_retired(a_leaf)
+	ub_nodes := rt.user_branch_nodes_for_pages({
+		10: true
+	})
+	assert ub_nodes.len == 1
+	rt.tenant_id = 'tenant_b'
+	assert rt.cached_pages() == 3
+	ev_vpb, _ := rt.evict_value_per_byte_with_checkpoints(1, PrefixEvictPolicy{}, map[int]bool{})
+	assert ev_vpb.len == 1 && ev_vpb[0] == 703
+	assert rt.cached_pages() == 2
+	ev_gdsf := rt.evict_vram_gdsf(1, GdsfEvictConfig{})
+	assert ev_gdsf.victims.len == 1 && ev_gdsf.victims[0].page_id == 702
+	assert rt.cached_pages() == 1
+	rt.tenant_id = 'tenant_a'
+	assert rt.cached_pages() == 3
+	// Discarded checkpoints from Mode-2 pressure evictions mirrored to rt.discarded_gdn_ckpts (bounded).
+	assert rt.discarded_gdn_ckpts.len > 0 && rt.discarded_gdn_ckpts.len <= radix_max_discarded_gdn_ckpts
+	assert 77 !in rt.discarded_gdn_ckpts
+
+	// Default tenant_isolation_mode2 == false keeps Tenant A/B mode1 and single-tenant untouched.
+	mut rt_m1 := new_radix_tree()
+	assert !rt_m1.tenant_isolation_mode2
+	assert rt_m1.insert_prefix_with_state([u32(1), 2, 3, 4], [1], 4, -1, 0) > 0
+	assert rt_m1.tenant_arenas.len == 0
+	assert rt_m1.active_root_idx() == 0
+
+	// set_cache_salt clears all Mode-2 arenas, fires callbacks, and mirrors checkpoint 77.
+	rt.set_cache_salt(u64(0xbeef), 'lora_m2', 'nvfp4')
+	assert rt.tenant_arenas.len == 0
+	assert 77 in evicted_ckpts
+	assert 77 in rt.discarded_gdn_ckpts
+	assert rt.tenant_isolation_mode2 && rt.tenant_node_quota == 3
+}
+
+fn test_h19_h73_mode2_hot_sibling_no_self_evict_sync_and_arena_cap() {
+	// Repro: quota = 3, 2 hot leaves (worth >= 2) + 1 cold leaf (worth = 1), insert [X, Y].
+	mut rt := new_radix_tree()
+	rt.portfolio_evict_enabled = false
+	rt.tenant_isolation_mode2 = true
+	rt.tenant_node_quota = 3
+	rt.tenant_id = 'tenant_hot'
+	h1 := [u32(10), 11, 12, 13]
+	h2 := [u32(20), 21, 22, 23]
+	c1 := [u32(30), 31, 32, 33]
+	assert rt.insert_prefix_with_state(h1, [1], 4, -1, 0) > 0
+	assert rt.insert_prefix_with_state(h2, [2], 4, -1, 0) > 0
+	assert rt.insert_prefix_with_state(c1, [3], 4, -1, 0) > 0
+	assert rt.match_prefix_full(h1, 4).matched_tokens == 4
+	assert rt.match_prefix_full(h2, 4).matched_tokens == 4
+	xy := [u32(40), 41, 42, 43, 44, 45, 46, 47]
+	xy_idx, xy_ins := rt.insert_prefix_with_state_tracked(xy, [40, 41], 4, -1, 0)
+	assert xy_idx > 0
+	assert xy_ins == [40, 41], 'must not self-evict or duplicate pids: got ${xy_ins}'
+	hit_xy := rt.match_prefix_full(xy, 4)
+	assert hit_xy.matched_tokens == 8 && hit_xy.page_ids == [40, 41]
+	slot_hot := rt.tenant_slot_key('tenant_hot')
+	arena_hot := rt.tenant_arenas[slot_hot] or { panic('missing hot arena') }
+	for n in arena_hot.nodes {
+		if n.alive {
+			assert n.ref_count == 0, 'in-flight pin leaked on node'
+		}
+	}
+
+	// Post-creation config sync propagates to existing arena.
+	rt.refresh_interval = 32
+	rt.planned_taps = [4, 8]
+	rt.portfolio_evict_enabled = true
+	rt.completed_fence_epoch = 99
+	_ = rt.cached_pages()
+	ev_sync, _ := rt.evict_lru_with_checkpoints(0)
+	assert ev_sync.len == 0
+	assert arena_hot.refresh_interval == 32
+	assert arena_hot.planned_taps == [4, 8]
+	assert arena_hot.portfolio_evict_enabled
+	assert arena_hot.completed_fence_epoch == 99
+
+	// radix_max_tenant_arenas cap: 1024 active arenas deny 1025th; reclaiming 1 idle admits 1025th.
+	mut rt_cap := new_radix_tree()
+	rt_cap.portfolio_evict_enabled = false
+	rt_cap.tenant_isolation_mode2 = true
+	rt_cap.tenant_node_quota = 1
+	for i := 0; i < radix_max_tenant_arenas; i++ {
+		rt_cap.tenant_id = 't_${i}'
+		assert rt_cap.insert_prefix_with_state([u32(i + 1), 2, 3, 4], [i], 4, -1, 0) > 0
+	}
+	assert rt_cap.tenant_arenas.len == radix_max_tenant_arenas
+	rt_cap.tenant_id = 't_overflow_blocked'
+	ov_idx, ov_ins := rt_cap.insert_prefix_with_state_tracked([u32(9999), 2, 3, 4], [9999], 4, -1, 0)
+	assert ov_idx == -1 && ov_ins.len == 0
+	// Free t_0 to make exactly one strictly idle arena; overflow tenant now succeeds.
+	rt_cap.tenant_id = 't_0'
+	ev_t0, _ := rt_cap.evict_lru_with_checkpoints(1)
+	assert ev_t0 == [0]
+	assert rt_cap.cached_pages() == 0
+	rt_cap.tenant_id = 't_overflow_ok'
+	ok_idx, ok_ins := rt_cap.insert_prefix_with_state_tracked([u32(9998), 2, 3, 4], [9998], 4, -1, 0)
+	assert ok_idx > 0 && ok_ins == [9998]
+	assert rt_cap.tenant_arenas.len == radix_max_tenant_arenas
+	rt_cap.tenant_id = 't_1'
+	assert rt_cap.match_prefix_full([u32(2), 2, 3, 4], 4).page_ids == [1]
+}

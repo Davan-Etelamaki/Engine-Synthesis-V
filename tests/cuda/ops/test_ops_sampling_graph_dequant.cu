@@ -417,6 +417,56 @@ SamplerBenchResult run_ops_sampler_tests(const TestArgs& args, int& fails) {
         CUDA_CHECK(cudaFree(d_tok));
     }
 
+    // 3m. All-NaN fail-closed sentinel (-1) proof for raw FP16 greedy and top-k paths (incl. scalar tail 5000..5002)
+    {
+        const int32_t vocabs[2] = {4096, 5003};
+        for (int vi = 0; vi < 2; ++vi) {
+            const int32_t v = vocabs[vi];
+            std::vector<half> h_nan((size_t)v, __ushort_as_half(0x7E00u));
+            law33::GuardedBuf<half> d_nan((size_t)v);
+            law33::GuardedBuf<int32_t> d_out(1);
+            d_nan.upload(h_nan);
+
+            d_out.poison_and_verify();
+            es_status_t st0 = es_sample_top_k_p_raw_f16(d_nan.ptr(), v, 0.0f, 0, 1.0f, 42ULL, d_out.ptr(), nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            const int32_t got0 = d_out.download()[0];
+
+            d_out.poison_and_verify(1);
+            es_status_t st1 = es_sample_top_k_p_raw_f16(d_nan.ptr(), v, 0.8f, 1, 0.9f, 42ULL, d_out.ptr(), nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            const int32_t got1 = d_out.download()[0];
+
+            d_out.poison_and_verify(2);
+            es_status_t st2 = es_sample_top_k_p_raw_f16(d_nan.ptr(), v, 0.8f, 8, 0.9f, 42ULL, d_out.ptr(), nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            const int32_t got2 = d_out.download()[0];
+
+            // Positive control: one finite element among NaNs (use scalar tail index v-1 for unaligned vocab).
+            const int32_t want_pos = (v == 5003) ? 5002 : (v - 19);
+            h_nan[(size_t)want_pos] = f32_to_f16(-10.0f);
+            d_nan.upload(h_nan);
+            d_out.poison_and_verify(3);
+            es_status_t stp0 = es_sample_top_k_p_raw_f16(d_nan.ptr(), v, 0.0f, 0, 1.0f, 42ULL, d_out.ptr(), nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            const int32_t got_pos0 = d_out.download()[0];
+
+            d_out.poison_and_verify(4);
+            es_status_t stp2 = es_sample_top_k_p_raw_f16(d_nan.ptr(), v, 0.8f, 8, 0.9f, 42ULL, d_out.ptr(), nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            const int32_t got_pos2 = d_out.download()[0];
+
+            const bool can_ok = d_nan.verify_canaries("raw_f16_all_nan_in") && d_out.verify_canaries("raw_f16_all_nan_out");
+            const bool ok = can_ok && st0 == ES_OK && st1 == ES_OK && st2 == ES_OK &&
+                            stp0 == ES_OK && stp2 == ES_OK &&
+                            got0 == -1 && got1 == -1 && got2 == -1 &&
+                            got_pos0 == want_pos && got_pos2 == want_pos;
+            char name_buf[64];
+            std::snprintf(name_buf, sizeof(name_buf), "ops_raw_f16_all_nan_v%d", v);
+            report_case(name_buf, ok, ok ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0, 0.0, fails);
+        }
+    }
+
     return bench;
 }
 

@@ -330,6 +330,7 @@ pub mut:
 	sighting_need         int = 2
 	use_clock             u64
 	entries               map[string]GraphBucketEntry
+	retired_entries       []&GraphBucketEntry
 	sightings             map[string]int
 	capture_mu            &sync.Mutex = sync.new_mutex()
 	capture_locked        bool
@@ -441,6 +442,100 @@ fn (mut r GraphBucketRunner) release_active_capture_pin() {
 	}
 }
 
+fn entry_has_live_handles(entry &GraphBucketEntry) bool {
+	return entry.exec != unsafe { nil } || entry.graph != unsafe { nil }
+		|| entry.desc.d_cache_seqlens != unsafe { nil }
+		|| entry.desc.d_block_table != unsafe { nil }
+		|| entry.desc.d_row_ids != unsafe { nil }
+		|| entry.pin_held
+}
+
+fn destroy_entry_handles(mut entry GraphBucketEntry) {
+	$if cuda ? {
+		if entry.exec != unsafe { nil } {
+			C.cudaGraphExecDestroy(entry.exec)
+			entry.exec = unsafe { nil }
+		}
+		if entry.graph != unsafe { nil } {
+			C.cudaGraphDestroy(entry.graph)
+			entry.graph = unsafe { nil }
+		}
+		graph_entry_pin_end(mut entry)
+	} $else {
+		entry.exec = unsafe { nil }
+		entry.graph = unsafe { nil }
+		entry.pin_held = false
+		entry.pin_stream = unsafe { nil }
+	}
+	entry.last_launch_stream = unsafe { nil }
+	if entry.desc.d_cache_seqlens != unsafe { nil } {
+		free_device(entry.desc.d_cache_seqlens)
+		entry.desc.d_cache_seqlens = unsafe { nil }
+	}
+	if entry.desc.d_block_table != unsafe { nil } {
+		free_device(entry.desc.d_block_table)
+		entry.desc.d_block_table = unsafe { nil }
+	}
+	if entry.desc.d_row_ids != unsafe { nil } {
+		free_device(entry.desc.d_row_ids)
+		entry.desc.d_row_ids = unsafe { nil }
+	}
+	entry.captured = false
+}
+
+fn (mut r GraphBucketRunner) retain_retired_entry(mut ev GraphBucketEntry) {
+	ev.captured = false
+	if !entry_has_live_handles(&ev) {
+		return
+	}
+	r.retired_entries << &GraphBucketEntry{
+		key:                ev.key
+		graph:              ev.graph
+		exec:               ev.exec
+		desc:               ev.desc
+		captured:           false
+		replay_count:       ev.replay_count
+		last_used:          ev.last_used
+		pin_held:           ev.pin_held
+		pin_stream:         ev.pin_stream
+		last_launch_stream: ev.last_launch_stream
+	}
+	ev.graph = unsafe { nil }
+	ev.exec = unsafe { nil }
+	ev.desc.d_cache_seqlens = unsafe { nil }
+	ev.desc.d_block_table = unsafe { nil }
+	ev.desc.d_row_ids = unsafe { nil }
+	ev.pin_held = false
+	ev.pin_stream = unsafe { nil }
+	ev.last_launch_stream = unsafe { nil }
+}
+
+fn (mut r GraphBucketRunner) drain_retired_entries(sync_ok bool) {
+	if !sync_ok || r.retired_entries.len == 0 {
+		return
+	}
+	for i := 0; i < r.retired_entries.len; i++ {
+		mut ret := r.retired_entries[i]
+		if ret != unsafe { nil } {
+			destroy_entry_handles(mut ret)
+		}
+	}
+	r.retired_entries.clear()
+}
+
+fn (mut r GraphBucketRunner) finalize_evicted_entry(mut ev GraphBucketEntry, sync_ok bool) {
+	if !sync_ok {
+		r.retain_retired_entry(mut ev)
+	} else {
+		destroy_entry_handles(mut ev)
+		r.drain_retired_entries(true)
+	}
+	ev_key := ev.key.str_key()
+	r.sightings.delete(ev_key)
+	r.graph_guard_captured_keys.delete(ev_key)
+	r.clear_fast_cache()
+}
+
 fn (mut r GraphBucketRunner) free_evicted_entry(mut ev GraphBucketEntry) {
 	mut sync_ok := true
 	$if cuda ? {
@@ -449,54 +544,15 @@ fn (mut r GraphBucketRunner) free_evicted_entry(mut ev GraphBucketEntry) {
 			eprintln('[cuda.graph] WARN: free_evicted_entry aux/dma sync failed: rc=${rc_ad}; retaining live handles')
 			sync_ok = false
 		}
-		if ev.exec != unsafe { nil } || ev.graph != unsafe { nil }
-			|| ev.desc.d_cache_seqlens != unsafe { nil }
-			|| ev.desc.d_block_table != unsafe { nil }
-			|| ev.desc.d_row_ids != unsafe { nil } {
+		if entry_has_live_handles(&ev) || r.retired_entries.len > 0 {
 			rc_dev := C.cudaDeviceSynchronize()
 			if rc_dev != 0 {
 				log_cuda_rc('free_evicted_entry device sync', rc_dev)
 				sync_ok = false
 			}
 		}
-		if sync_ok {
-			if ev.exec != unsafe { nil } {
-				C.cudaGraphExecDestroy(ev.exec)
-				ev.exec = unsafe { nil }
-			}
-			if ev.graph != unsafe { nil } {
-				C.cudaGraphDestroy(ev.graph)
-				ev.graph = unsafe { nil }
-			}
-			graph_entry_pin_end(mut ev)
-		}
 	}
-	if !sync_ok {
-		ev.captured = false
-		ev_key := ev.key.str_key()
-		r.sightings.delete(ev_key)
-		r.graph_guard_captured_keys.delete(ev_key)
-		r.clear_fast_cache()
-		return
-	}
-	ev.last_launch_stream = unsafe { nil }
-	if ev.desc.d_cache_seqlens != unsafe { nil } {
-		free_device(ev.desc.d_cache_seqlens)
-		ev.desc.d_cache_seqlens = unsafe { nil }
-	}
-	if ev.desc.d_block_table != unsafe { nil } {
-		free_device(ev.desc.d_block_table)
-		ev.desc.d_block_table = unsafe { nil }
-	}
-	if ev.desc.d_row_ids != unsafe { nil } {
-		free_device(ev.desc.d_row_ids)
-		ev.desc.d_row_ids = unsafe { nil }
-	}
-	ev.captured = false
-	ev_key := ev.key.str_key()
-	r.sightings.delete(ev_key)
-	r.graph_guard_captured_keys.delete(ev_key)
-	r.clear_fast_cache()
+	r.finalize_evicted_entry(mut ev, sync_ok)
 }
 
 // evict_shape_tier_if_full enforces a 2-tier (shape, moving) N-way LRU (default 4 ways
@@ -1095,11 +1151,13 @@ pub fn (mut r GraphBucketRunner) invalidate_captured() {
 		sync_ok = false
 	}
 	$if cuda ? {
-		mut needs_sync := false
-		for _, entry in r.entries {
-			if entry.exec != unsafe { nil } || entry.graph != unsafe { nil } {
-				needs_sync = true
-				break
+		mut needs_sync := r.retired_entries.len > 0
+		if !needs_sync {
+			for _, entry in r.entries {
+				if entry.exec != unsafe { nil } || entry.graph != unsafe { nil } {
+					needs_sync = true
+					break
+				}
 			}
 		}
 		if needs_sync {
@@ -1127,6 +1185,7 @@ pub fn (mut r GraphBucketRunner) invalidate_captured() {
 		}
 		entry.captured = false
 	}
+	r.drain_retired_entries(sync_ok)
 	r.sightings.clear()
 	r.graph_guard_captured_keys.clear()
 	r.graph_guard_next_id = 1
@@ -1141,13 +1200,10 @@ pub fn (mut r GraphBucketRunner) destroy() {
 		sync_ok = false
 	}
 	$if cuda ? {
-		mut needs_sync := r.d_lane_slots != unsafe { nil }
+		mut needs_sync := r.d_lane_slots != unsafe { nil } || r.retired_entries.len > 0
 		if !needs_sync {
 			for _, entry in r.entries {
-				if entry.exec != unsafe { nil } || entry.graph != unsafe { nil }
-					|| entry.desc.d_cache_seqlens != unsafe { nil }
-					|| entry.desc.d_block_table != unsafe { nil }
-					|| entry.desc.d_row_ids != unsafe { nil } {
+				if entry_has_live_handles(&entry) {
 					needs_sync = true
 					break
 				}
@@ -1163,34 +1219,12 @@ pub fn (mut r GraphBucketRunner) destroy() {
 	}
 	for _, mut entry in r.entries {
 		if sync_ok {
-			$if cuda ? {
-				if entry.exec != unsafe { nil } {
-					C.cudaGraphExecDestroy(entry.exec)
-					entry.exec = unsafe { nil }
-				}
-				if entry.graph != unsafe { nil } {
-					C.cudaGraphDestroy(entry.graph)
-					entry.graph = unsafe { nil }
-				}
-				graph_entry_pin_end(mut entry)
-			}
-			entry.last_launch_stream = unsafe { nil }
-			if entry.desc.d_cache_seqlens != unsafe { nil } {
-				free_device(entry.desc.d_cache_seqlens)
-				entry.desc.d_cache_seqlens = unsafe { nil }
-			}
-			if entry.desc.d_block_table != unsafe { nil } {
-				free_device(entry.desc.d_block_table)
-				entry.desc.d_block_table = unsafe { nil }
-			}
-			if entry.desc.d_row_ids != unsafe { nil } {
-				free_device(entry.desc.d_row_ids)
-				entry.desc.d_row_ids = unsafe { nil }
-			}
+			destroy_entry_handles(mut entry)
 		}
 		entry.captured = false
 	}
 	if sync_ok {
+		r.drain_retired_entries(true)
 		r.release_active_capture_pin()
 		r.entries.clear()
 	}

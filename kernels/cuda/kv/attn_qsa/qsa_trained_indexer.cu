@@ -80,10 +80,12 @@ __global__ void qsa_indexer_compress_4tok_f16_kernel(
     half* __restrict__ dst_blocks,
     const half* __restrict__ src_keys,
     int num_blocks,
+    int src_rows,
     int n_heads,
     int head_dim,
     int compress_ratio)
 {
+    if (compress_ratio <= 0) return;
     int64_t token_stride = (int64_t)n_heads * head_dim;
     int64_t total = (int64_t)num_blocks * token_stride;
     int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -91,18 +93,36 @@ __global__ void qsa_indexer_compress_4tok_f16_kernel(
     float inv_cr = 1.0f / (float)compress_ratio;
 
     for (int64_t i = idx; i < total; i += stride) {
+        if (src_rows <= 0) {
+            dst_blocks[i] = __float2half_rn(0.0f);
+            continue;
+        }
         int64_t b = i / token_stride;
         int64_t rem = i - b * token_stride;
-        int64_t base = b * (int64_t)compress_ratio * token_stride + rem;
+        int64_t src_tok_base = b * (int64_t)compress_ratio;
+        if (src_tok_base >= (int64_t)src_rows) {
+            dst_blocks[i] = __float2half_rn(0.0f);
+            continue;
+        }
+        int64_t avail_rows = (int64_t)src_rows - src_tok_base;
+        int t_lim = (avail_rows < (int64_t)compress_ratio) ? (int)avail_rows : compress_ratio;
+        int64_t base = src_tok_base * token_stride + rem;
         float acc = 0.0f;
-        for (int t = 0; t < compress_ratio; ++t) {
+        for (int t = 0; t < t_lim; ++t) {
             acc += __half2float(src_keys[base + (int64_t)t * token_stride]);
         }
-        dst_blocks[i] = __float2half_rn(acc * inv_cr);
+        float scale = (t_lim == compress_ratio) ? inv_cr : (1.0f / (float)t_lim);
+        dst_blocks[i] = __float2half_rn(acc * scale);
     }
 }
 
+__device__ __forceinline__ float qsa_idx_sanitize_score(float s) {
+    return isnan(s) ? -INFINITY : s;
+}
+
 __device__ __forceinline__ bool qsa_idx_better(float sa, int ia, float sb, int ib) {
+    sa = qsa_idx_sanitize_score(sa);
+    sb = qsa_idx_sanitize_score(sb);
     if (sa != sb) return sa > sb;
     return ia < ib;
 }
@@ -196,7 +216,7 @@ __global__ __launch_bounds__(QSA_IDX_BLOCK_THREADS) void qsa_indexer_score_topk_
                     acc += w * relu_dot;
                 }
             }
-            score = acc;
+            score = qsa_idx_sanitize_score(acc);
             bid = b;
         }
         sh_scores[QSA_IDX_MAX_TOPK + tid] = score;
@@ -222,6 +242,39 @@ __global__ __launch_bounds__(QSA_IDX_BLOCK_THREADS) void qsa_indexer_score_topk_
 
 } // namespace
 
+namespace es_internal {
+
+cudaError_t launch_qsa_indexer_compress_4tok_f16(
+    cudaStream_t stream,
+    half* dst_blocks,
+    const half* src_keys,
+    int num_blocks,
+    int src_rows,
+    int n_heads,
+    int head_dim,
+    int compress_ratio)
+{
+    if (!dst_blocks || (src_rows > 0 && !src_keys) || num_blocks <= 0 ||
+        n_heads <= 0 || head_dim <= 0 || compress_ratio <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    int64_t total = (int64_t)num_blocks * n_heads * head_dim;
+    int threads = 256;
+    int64_t blocks64 = (total + threads - 1) / threads;
+    int blocks = (blocks64 > 65535) ? 65535 : (int)blocks64;
+    qsa_indexer_compress_4tok_f16_kernel<<<blocks, threads, 0, stream>>>(
+        dst_blocks,
+        src_keys,
+        num_blocks,
+        src_rows,
+        n_heads,
+        head_dim,
+        compress_ratio);
+    return cudaGetLastError();
+}
+
+} // namespace es_internal
+
 extern "C" int es_qsa_indexer_compress_4tok_f16(
     void* dst_blocks_f16,
     const void* src_keys_f16,
@@ -240,20 +293,17 @@ extern "C" int es_qsa_indexer_compress_4tok_f16(
         return ES_OK;
     }
 
-    int64_t total = (int64_t)num_blocks * n_heads * head_dim;
-    int threads = 256;
-    int64_t blocks64 = (total + threads - 1) / threads;
-    int blocks = (blocks64 > 65535) ? 65535 : (int)blocks64;
-
-    qsa_indexer_compress_4tok_f16_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
+    cudaError_t err = es_internal::launch_qsa_indexer_compress_4tok_f16(
+        (cudaStream_t)stream,
         reinterpret_cast<half*>(dst_blocks_f16),
         reinterpret_cast<const half*>(src_keys_f16),
         num_blocks,
+        num_tokens,
         n_heads,
         head_dim,
         cr);
 
-    return (cudaGetLastError() == cudaSuccess) ? ES_OK : ES_ERR_CUDA;
+    return (err == cudaSuccess) ? ES_OK : ES_ERR_CUDA;
 }
 
 extern "C" int es_qsa_indexer_score_topk_f16(

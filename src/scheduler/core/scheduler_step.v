@@ -583,6 +583,8 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg &config.RuntimeConfig) ![]StepO
 		mut replay_matched := 0
 		draft_t0 := time.sys_mono_now()
 		job_nospec := j.decode_mode == 'nospec'
+		j_sp := j.sample_params()
+		fixed_greedy := should_use_fixed_greedy_spec_width(j_sp, j.want_logprobs)
 		job_draft_on := !job_nospec && (draft_enabled || (j.decode_mode == 'spec' && !ctrl_spec_off && (dflash_active || cfg.draft_tokens > 0 || cfg.mtp_draft_tokens > 0 || cfg.suffix_replay_enabled)))
 		if !job_nospec && j.forced_draft_tokens.len > 0 {
 			replace_u32_slice(mut draft_tokens, j.forced_draft_tokens)
@@ -594,7 +596,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg &config.RuntimeConfig) ![]StepO
 			// proven high-confidence long literal context replay (>= 16 matched tokens),
 			// routed through target_width / effective_replay_cap / merge_drafts.
 			j.ingest_sam_delta(j.tokens.len)
-			if cfg.suffix_replay_enabled {
+			if !fixed_greedy && cfg.suffix_replay_enabled {
 				min_match := if j.bandit.streak >= rcfg.gate_rounds {
 					cfg.hybrid_tokens
 				} else {
@@ -616,7 +618,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg &config.RuntimeConfig) ![]StepO
 				}
 				if sm.matched >= min_match && sm.draft.len > 0 {
 					peel_w := j.bandit.target_width(rcfg, sm.matched, replay_n, dec_n)
-					policy_ok := s.spec_ctrl.should_select_suffix(sm.matched, peel_w, dec_n)
+					policy_ok := !fixed_greedy && s.spec_ctrl.should_select_suffix(sm.matched, peel_w, dec_n)
 					peel_state := replay.RowDraftState{
 						row_id:               idx
 						bandit:               j.bandit
@@ -653,7 +655,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg &config.RuntimeConfig) ![]StepO
 			j.ingest_sam_delta(j.tokens.len)
 			mut sm := replay.SuffixMatch{}
 			mut sticky_relock := false
-			if cfg.suffix_replay_enabled {
+			if !fixed_greedy && cfg.suffix_replay_enabled {
 				if j.sam.follow_pos >= 0 && j.tokens.len >= 4 {
 					recent_start := if j.tokens.len > 128 { j.tokens.len - 128 } else { 0 }
 					sm = j.sam.match_sticky_follow(j.tokens[recent_start..], rcfg.max_tokens)
@@ -682,7 +684,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg &config.RuntimeConfig) ![]StepO
 			}
 			min_gs := if cfg.min_gs_draft_len > 0 { cfg.min_gs_draft_len } else { 3 }
 			mut has_gs_multitok_match := false
-			if !is_dflash && cfg.gs_mmap_enabled && j.tokens.len >= min_gs {
+			if !fixed_greedy && !is_dflash && cfg.gs_mmap_enabled && j.tokens.len >= min_gs {
 				for k in store.gs_ladder {
 					if k >= min_gs && j.tokens.len >= k {
 						if _ := s.store.lookup(store.ngram_key(j.tokens, k)) {
@@ -693,7 +695,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg &config.RuntimeConfig) ![]StepO
 				}
 			}
 			gs_cand.clear()
-			if !is_dflash && cfg.gs_mmap_enabled && (has_gs_multitok_match || (cfg.gs_union && mtp_cand.len > 0)) {
+			if !fixed_greedy && !is_dflash && cfg.gs_mmap_enabled && (has_gs_multitok_match || (cfg.gs_union && mtp_cand.len > 0)) {
 				raw_gs := s.store.predict_chain(j.tokens, cfg.hybrid_tokens)
 				if raw_gs.len >= min_gs
 					&& (has_gs_multitok_match || (mtp_cand.len > 0 && raw_gs[0] == mtp_cand[0])) {
@@ -705,7 +707,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg &config.RuntimeConfig) ![]StepO
 			} else {
 				0
 			}
-			policy_ok := suffix_w > 0 && s.spec_ctrl.should_select_suffix(sm.matched, suffix_w, dec_n)
+			policy_ok := !fixed_greedy && suffix_w > 0 && s.spec_ctrl.should_select_suffix(sm.matched, suffix_w, dec_n)
 			row_state := replay.RowDraftState{
 				row_id:               idx
 				bandit:               j.bandit
@@ -728,7 +730,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg &config.RuntimeConfig) ![]StepO
 			draft_tokens = merged.tokens
 			used_replay = merged.used_replay
 			draft_source = merged.source
-			if s.digit_vocab_map.ready && cfg.suffix_replay_enabled {
+			if !fixed_greedy && s.digit_vocab_map.ready && cfg.suffix_replay_enabled {
 				tpl_draft := j.tpl_extrap.try_propose_over_replay(j.tokens, &s.digit_vocab_map, mtp_cand, draft_tokens, used_replay, j.bandit.full_copy_streak, eff_replay_max)
 				if tpl_draft.len > 0 {
 					replace_u32_slice(mut draft_tokens, tpl_draft)
@@ -736,11 +738,11 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg &config.RuntimeConfig) ![]StepO
 					s.template_hits++
 				}
 			}
-			if !is_dflash && !used_replay && !used_template && draft_tokens.len > 0 && cfg.suffix_replay_enabled {
+			if !fixed_greedy && !is_dflash && !used_replay && !used_template && draft_tokens.len > 0 && cfg.suffix_replay_enabled {
 				vtail_cap := if eff_replay_max >= 31 { 31 } else { 15 }
 				draft_tokens = replay.splice_virtual_tail_suffix(j.tokens, draft_tokens, &j.sam, vtail_cap)
 			}
-			if !is_dflash && sm.draft.len == 0 && gs_cand.len == 0 && draft_tokens.len == 0 {
+			if !fixed_greedy && !is_dflash && sm.draft.len == 0 && gs_cand.len == 0 && draft_tokens.len == 0 {
 				st_cand := s.suffix_drafter.draft(j.tokens, cfg.hybrid_tokens, 0.5)
 				if st_cand.len > 0 {
 					replace_u32_slice(mut draft_tokens, st_cand)
@@ -750,7 +752,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg &config.RuntimeConfig) ![]StepO
 			if draft_tokens.len > 0 && !used_replay {
 				if !is_dflash {
 					// Live lookup-session splice / PLD leaf graft over the verified token context.
-					if cfg.suffix_replay_enabled {
+					if !fixed_greedy && cfg.suffix_replay_enabled {
 						pipeline_out := s.spec_ctrl.execute_pipeline_mode(control.DraftPipelineRequest{
 							mode:            .lookup_session
 							corpus:          j.tokens
@@ -780,7 +782,14 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg &config.RuntimeConfig) ![]StepO
 					}
 					has_lkp := sm.draft.len > 0 || gs_cand.len > 0
 					lkp_len := if sm.draft.len > gs_cand.len { sm.draft.len } else { gs_cand.len }
-					spec_dec := if j.sample_params().is_greedy() {
+					spec_dec := if fixed_greedy {
+						fixed_w := fixed_greedy_spec_width(cfg, draft_enabled, skip_mtp, dflash_active,
+							ctrl_spec_off, ctrl.advice.max_draft_width, ctrl.from_control_plane)
+						control.SpecDecision{
+							policy:      if fixed_w <= 0 { .plain } else if draft_source == .gs_mtp_ride { .lookup } else { .mtp }
+							draft_width: fixed_w
+						}
+					} else if j_sp.is_greedy() {
 						s.spec_ctrl.recommend_deterministic(dec_n, has_lkp, lkp_len)
 					} else if mtp_cand.len > 0 || sm.draft.len > 0 {
 						last_tok := if j.tokens.len > 0 {
@@ -830,7 +839,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg &config.RuntimeConfig) ![]StepO
 						draft_tokens = draft_tokens[..spec_dec.draft_width]
 					}
 					// Registry drafter dispatch constrains the proposal to the selected profile width.
-					if s.spec_ctrl.drafter_registry.profiles.len > 0 && draft_tokens.len > 0 {
+					if !fixed_greedy && s.spec_ctrl.drafter_registry.profiles.len > 0 && draft_tokens.len > 0 {
 						last_tok_d := if j.tokens.len > 0 {
 							j.tokens[j.tokens.len - 1]
 						} else {
@@ -866,14 +875,14 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg &config.RuntimeConfig) ![]StepO
 					}
 				}
 				if !is_dflash {
-					if s.ev_draft.enabled {
+					if !fixed_greedy && s.ev_draft.enabled {
 						opt_w := s.ev_draft.optimal_width(draft_tokens.len)
 						if opt_w < draft_tokens.len {
 							draft_tokens = draft_tokens[..opt_w]
 						}
 					}
-					if s.adapt_k_enabled && draft_tokens.len > 0 {
-						if j.temperature != 0 && s.cohort_bandit.arms.len > 0 && s.counterfactual_evals >= 16 {
+					if !fixed_greedy && s.adapt_k_enabled && draft_tokens.len > 0 {
+						if !j_sp.is_greedy() && s.cohort_bandit.arms.len > 0 && s.counterfactual_evals >= 16 {
 							acc_ratio := if s.acc_w > 0 { f64(s.acc_a) / f64(s.acc_w) } else { 0.5 }
 							ctx_x := [1.0, f64(dec_n) / 8.0, f64(j.seq_len) / 4096.0, acc_ratio]!
 							if arm_idx, _ := s.cohort_bandit.select_arm(ctx_x) {
@@ -890,7 +899,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg &config.RuntimeConfig) ![]StepO
 							}
 						}
 					}
-					if s.ev_draft.enabled && s.smart_tree.enabled && draft_tokens.len > 0 {
+					if !fixed_greedy && s.ev_draft.enabled && s.smart_tree.enabled && draft_tokens.len > 0 {
 						mut keep := 1
 						mut p_acc := f32(1.0)
 						for d := 0; d < draft_tokens.len; d++ {
@@ -1314,14 +1323,14 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg &config.RuntimeConfig) ![]StepO
 					j.bandit.observe(rcfg, proposed, accepted)
 					follow_adv := kept_drafts + if kept_bonus { 1 } else { 0 }
 					j.sam.commit_follow(follow_adv)
-					if j.temperature != 0 {
+					if !j.sample_params().is_greedy() {
 						s.spec_ctrl.observe_suffix(p.matched, proposed, accepted)
 					}
 				}
 			} else {
 				j.bandit.reset_non_replay(cfg.hybrid_tokens)
 				j.sam.commit_follow(0)
-				if s.adapt_k_enabled {
+				if s.adapt_k_enabled && !should_use_fixed_greedy_spec_width(j.sample_params(), j.want_logprobs) {
 					max_k := if cfg.mtp_draft_tokens > 0 {
 						if cfg.mtp_draft_tokens > 8 { 8 } else { cfg.mtp_draft_tokens }
 					} else {
@@ -1330,7 +1339,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg &config.RuntimeConfig) ![]StepO
 					j.observe_adapt_k(proposed, accepted, max_k)
 				}
 			}
-			if !used_replay {
+			if !used_replay && !should_use_fixed_greedy_spec_width(j.sample_params(), j.want_logprobs) {
 				s.ev_draft.observe_accept(proposed, accepted)
 			}
 			tel_vetoed := used_replay && accepted == 0 && proposed > 0
@@ -1343,7 +1352,19 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg &config.RuntimeConfig) ![]StepO
 			// Do not mix unmeasured constant mtp_draft_cost_ms with total wall-clock step_ms.
 			control.record_draft_telemetry(mut j.bandit, mut s.ev_draft, mut s.store, tel_vetoed,
 				0.0, 0.0, tel_hits, tel_misses)
-			if j.temperature != 0 {
+			if s.gdn_mgr.staged_mode && j.gdn_slot >= 0 && j.gdn_slot < s.gdn_mgr.slots.len
+				&& s.gdn_mgr.slots[j.gdn_slot].allocated && s.gdn_mgr.slots[j.gdn_slot].staged_active {
+				if accepted > 0 {
+					s.gdn_mgr.stage_commit(j.gdn_slot, accepted) or {
+						eprintln('[scheduler] WARN: gdn stage_commit failed slot=${j.gdn_slot}: ${err}')
+					}
+				} else {
+					s.gdn_mgr.stage_discard(j.gdn_slot) or {
+						eprintln('[scheduler] WARN: gdn stage_discard failed slot=${j.gdn_slot}: ${err}')
+					}
+				}
+			}
+			if !j.sample_params().is_greedy() {
 				obs_policy := if used_replay {
 					control.SpecPolicy.lookup
 				} else if cfg.draft_mode == 'dflash' || s.spec_ctrl.has_dflash {
@@ -1370,18 +1391,6 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg &config.RuntimeConfig) ![]StepO
 				if j.tokens.len >= 2 && s.failed_pairs.is_failed_pair(j.tokens[j.tokens.len - 2], j.tokens[j.tokens.len - 1]) {
 					// Already recorded in negative ring; skip duplicate suffix re-proposal.
 				}
-				if s.gdn_mgr.staged_mode && j.gdn_slot >= 0 && j.gdn_slot < s.gdn_mgr.slots.len
-					&& s.gdn_mgr.slots[j.gdn_slot].allocated && s.gdn_mgr.slots[j.gdn_slot].staged_active {
-					if accepted > 0 {
-						s.gdn_mgr.stage_commit(j.gdn_slot, accepted) or {
-							eprintln('[scheduler] WARN: gdn stage_commit failed slot=${j.gdn_slot}: ${err}')
-						}
-					} else {
-						s.gdn_mgr.stage_discard(j.gdn_slot) or {
-							eprintln('[scheduler] WARN: gdn stage_discard failed slot=${j.gdn_slot}: ${err}')
-						}
-					}
-				}
 				if s.cohort_bandit.arms.len > 0 {
 					ctx_x := [
 						1.0,
@@ -1406,7 +1415,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg &config.RuntimeConfig) ![]StepO
 		} else {
 			j.bandit.reset_non_replay(cfg.hybrid_tokens)
 			j.sam.commit_follow(0)
-			if j.temperature != 0 && s.last_step_ms > 0.0 {
+			if !j.sample_params().is_greedy() && s.last_step_ms > 0.0 {
 				s.spec_ctrl.observe(.plain, 0, 0, f64(s.last_step_ms))
 			}
 		}

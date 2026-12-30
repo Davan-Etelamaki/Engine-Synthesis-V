@@ -78,7 +78,6 @@ CHECK 11|OwnerLoop.ecu_last_action
 CHECK 11|PageMeta.fp16_slot
 CHECK 11|PleTable.fitq_shard_offsets
 CHECK 11|PleTable.ple_prefix
-CHECK 11|RadixTree.discarded_gdn_ckpts
 CHECK 11|RecoveryManager.watchdog_rollbacks
 CHECK 11|ReplayBandit.accepts
 CHECK 11|ReplayBandit.proposals

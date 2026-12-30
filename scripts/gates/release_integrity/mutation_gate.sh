@@ -288,23 +288,27 @@ choose_targets() {
         return 2
     fi
     local -a candidates=()
-    local p
+    local p host_missed=0 hm_rc=0
     if [[ -s "${touched_file}" ]]; then
         while IFS= read -r p; do
             [[ -n "${p}" ]] || continue
-            if module_has_host_tests "${root}" "${p}"; then
-                candidates+=("${p}")
-            else
+            if ! module_has_host_tests "${root}" "${p}"; then
+                host_missed=$((host_missed + 1))
                 echo "WARN [mutation_gate] touched module has no host-testable suite (skipping as mutation target): ${p}" >&2
+                continue
             fi
+            hm_rc=0; has_cpu_mutants "${root}" "${p}" || hm_rc=$?
+            [[ "${hm_rc}" -le 1 ]] || return 2
+            [[ "${hm_rc}" -ne 0 ]] || candidates+=("${p}")
         done < "${touched_file}"
-        if [[ "${#candidates[@]}" -eq 0 ]]; then
+        if [[ "${#candidates[@]}" -eq 0 && "${host_missed}" -gt 0 ]]; then
             local touched_count=0
             touched_count="$(wc -l < "${touched_file}" | tr -d ' ')"
             echo "FAIL [mutation_gate] insufficient coverage: ${touched_count} touched module(s) but zero host-testable production targets" >&2
             return 2
         fi
-    else
+    fi
+    if [[ "${#candidates[@]}" -eq 0 ]]; then
         # Clean worktree: still run a deterministic representative sample of the
         # project's host-testable modules so the gate is never vacuously green.
         local -A host_test_dirs=()
@@ -366,19 +370,21 @@ choose_targets() {
                 list_var="${sub_expensive[${sub}]:-}"
             fi
             [[ -n "${list_var}" ]] || continue
-            local first
-            first="$(printf '%s\n' "${list_var}" | head -n 1)"
-            [[ -n "${first}" ]] || continue
-            targets+=("${first}")
-            # Remove the selected module from its subsystem list for the next pass.
-            local rest
-            rest="$(printf '%s\n' "${list_var}" | tail -n +2)"
+            local first="" hm_rc=0
+            while [[ -n "${list_var}" ]]; do
+                first="$(printf '%s\n' "${list_var}" | head -n 1)"
+                list_var="$(printf '%s\n' "${list_var}" | tail -n +2)"
+                [[ -n "${first}" ]] || continue
+                hm_rc=0; has_cpu_mutants "${root}" "${first}" || hm_rc=$?
+                [[ "${hm_rc}" -le 1 ]] || return 2
+                [[ "${hm_rc}" -ne 0 ]] || { targets+=("${first}"); break; }
+            done
             if [[ "${pass}" == "primary" ]]; then
-                sub_primary["${sub}"]="${rest}"
+                sub_primary["${sub}"]="${list_var}"
             elif [[ "${pass}" == "fallback" ]]; then
-                sub_fallback["${sub}"]="${rest}"
+                sub_fallback["${sub}"]="${list_var}"
             else
-                sub_expensive["${sub}"]="${rest}"
+                sub_expensive["${sub}"]="${list_var}"
             fi
         done
     done
@@ -1289,12 +1295,12 @@ WRAP
     fi
     echo "SELF-TEST PASS [sibling-prefix]: sibling/GPU/non-underscore isolated from foo.v; empty-root fallback and foo_ext_test.v verified"
     # V comptime $if / } $else $if lines must emit 0 mutants while runtime `if a || b {` emits log_or.
-    if [[ ! -f "${DEFAULT_REPO_ROOT}/scripts/lib/verify_cov/mutation_discover.sh" ]]; then
-        echo "SELF-TEST FAIL [comptime-if]: missing mutation_discover.sh" >&2
+    if [[ ! -f "${DEFAULT_REPO_ROOT}/scripts/lib/verify_cov/mutation_baseline.sh" ]]; then
+        echo "SELF-TEST FAIL [comptime-if]: missing mutation_baseline.sh" >&2
         return 1
     fi
-    # shellcheck source=scripts/lib/verify_cov/mutation_discover.sh
-    source "${DEFAULT_REPO_ROOT}/scripts/lib/verify_cov/mutation_discover.sh"
+    # shellcheck source=scripts/lib/verify_cov/mutation_baseline.sh
+    source "${DEFAULT_REPO_ROOT}/scripts/lib/verify_cov/mutation_baseline.sh"
     cat > "${st_pfx}/src/pkg/ct.v" <<'EOF'
 fn check_ct(a bool, b bool) bool {
 	$if (amd64 && sse42_crc32c ?) || arm64_crc32c ? {
@@ -1315,6 +1321,7 @@ EOF
         echo "SELF-TEST FAIL [comptime-if]: unexpected mutants: ${st_out}" >&2
         return 1
     fi
+    run_cuda_comptime_selftest "${st_pfx}" || return 1
     echo "SELF-TEST VERDICT: GREEN"
     return 0
 }

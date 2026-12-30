@@ -476,3 +476,166 @@ fn test_live_trace_flight_recorder_http_routes() {
 
 	assert h.handle(lt_req(.get, '/v1/admin/trace/export?format=unknown', secret)).status_code == 400
 }
+
+fn test_live_trace_calibration_wraparound_orphan_drop_and_trigger_freeze() {
+	mut c := infra.new_live_trace_collector_with_caps(64, 2, 4)
+	c.rewind_threshold_ns = 0
+	// Pin explicit <tsc, wall> calibration pair and verify wraparound preservation.
+	cal_start := infra.LiveTraceCalibrationPoint{
+		tsc_ns:  u64(1_000_000)
+		wall_ns: u64(1_700_000_000_000_000_000)
+	}
+	cal_stop := infra.LiveTraceCalibrationPoint{
+		tsc_ns:  u64(3_000_000)
+		wall_ns: u64(1_700_000_000_002_000_000)
+	}
+	assert c.pin_calibration_pair(cal_start, cal_stop)
+	assert !c.pin_calibration_pair(cal_stop, cal_start)
+	sid := c.intern_symbol('route', 'GET /wrap')
+	assert sid >= 0
+	// Exceed span_cap (4096) and chunk pool (2x4) to force full wraparound.
+	wrap_total := c.span_cap + 500
+	for i := 0; i < wrap_total; i++ {
+		t0 := u64(1_000_000) + u64(i) * u64(100)
+		assert c.span_record_window(sid, u64(1), t0, t0 + u64(50))
+		_ = c.record_hit_at('route', 'GET /wrap', i64(1_000 + i))
+	}
+	pinned := c.calibration_pair()
+	assert pinned.valid
+	assert pinned.start.tsc_ns == cal_start.tsc_ns
+	assert pinned.start.wall_ns == cal_start.wall_ns
+	assert pinned.stop.tsc_ns == cal_stop.tsc_ns
+	assert pinned.stop.wall_ns == cal_stop.wall_ns
+	mid_wall, mid_ok := pinned.map_tsc_to_wall_ns(u64(2_000_000))
+	assert mid_ok && mid_wall == u64(1_700_000_000_001_000_000)
+	_, bad_ok := pinned.map_tsc_to_wall_ns(u64(500_000))
+	assert !bad_ok
+
+	// Exact 128-bit mul_div math (>2^53), overflow rejection, flat-slope, and stop < start guards.
+	wide_pair := infra.LiveTraceCalibrationPair{
+		start: infra.LiveTraceCalibrationPoint{ tsc_ns: u64(100), wall_ns: u64(1000) }
+		stop:  infra.LiveTraceCalibrationPoint{ tsc_ns: u64(100) + (u64(1) << 62), wall_ns: u64(1000) + (u64(1) << 61) }
+		valid: true
+	}
+	w_mid, w_ok := wide_pair.map_tsc_to_wall_ns(u64(100) + (u64(1) << 61) + u64(2))
+	assert w_ok && w_mid == u64(1000) + (u64(1) << 60) + u64(1)
+	ov_pair := infra.LiveTraceCalibrationPair{
+		start: infra.LiveTraceCalibrationPoint{ tsc_ns: u64(1), wall_ns: max_u64 - u64(5) }
+		stop:  infra.LiveTraceCalibrationPoint{ tsc_ns: u64(11), wall_ns: max_u64 - u64(1) }
+		valid: true
+	}
+	_, ov_ok := ov_pair.map_tsc_to_wall_ns(u64(100))
+	assert !ov_ok
+	flat_wall := infra.LiveTraceCalibrationPair{
+		start: infra.LiveTraceCalibrationPoint{ tsc_ns: u64(10), wall_ns: u64(500) }
+		stop:  infra.LiveTraceCalibrationPoint{ tsc_ns: u64(20), wall_ns: u64(500) }
+		valid: true
+	}
+	_, fw_ok := flat_wall.map_tsc_to_wall_ns(u64(15))
+	assert !fw_ok
+	flat_tsc := infra.LiveTraceCalibrationPair{
+		start: infra.LiveTraceCalibrationPoint{ tsc_ns: u64(10), wall_ns: u64(500) }
+		stop:  infra.LiveTraceCalibrationPoint{ tsc_ns: u64(10), wall_ns: u64(500) }
+		valid: true
+	}
+	ft_eq, ft_eq_ok := flat_tsc.map_tsc_to_wall_ns(u64(10))
+	assert ft_eq_ok && ft_eq == u64(500)
+	_, ft_ne_ok := flat_tsc.map_tsc_to_wall_ns(u64(11))
+	assert !ft_ne_ok
+	inv_pair := infra.LiveTraceCalibrationPair{
+		start: infra.LiveTraceCalibrationPoint{ tsc_ns: u64(20), wall_ns: u64(500) }
+		stop:  infra.LiveTraceCalibrationPoint{ tsc_ns: u64(10), wall_ns: u64(600) }
+		valid: true
+	}
+	_, inv_ok := inv_pair.map_tsc_to_wall_ns(u64(25))
+	assert !inv_ok
+
+	// Orphan non-name entry (uninterned sym_id 45 with ready==0, empty name) is dropped on read
+	// and counted exactly once per resident slot generation across repeated snapshots.
+	mut co := infra.new_live_trace_collector_with_caps(64, 2, 8)
+	co.rewind_threshold_ns = 0
+	valid_sid := co.intern_symbol('route', 'GET /named')
+	assert valid_sid == 0
+	assert co.span_record_window(valid_sid, u64(1), u64(10_000), u64(20_000))
+	assert co.span_record_window(45, u64(1), u64(25_000), u64(35_000))
+	assert co.span_record_window(valid_sid, u64(1), u64(40_000), u64(55_000))
+	kept := co.snapshot_spans()
+	assert kept.len == 2
+	for sp in kept {
+		assert sp.sym_id == valid_sid
+	}
+	assert co.snapshot_spans().len == 2
+	acc_obj := infra.decode_json_object(co.build_account_json('p99', 10)) or {
+		panic('bad orphan account json: ${err}')
+	}
+	assert acc_obj['total_spans'] or { json2.Any(0) }.int() == 2
+	assert acc_obj['orphan_spans_dropped'] or { json2.Any(0) }.i64() == 1
+	assert co.build_folded_export_text().contains('route:GET_/named')
+
+	// Trigger-freeze preserves pre-trigger spans & hits and rejects post-trigger writes until unfreeze.
+	assert co.record_hit_at('route', 'GET /named', 10_000)
+	assert !co.is_frozen()
+	assert co.freeze_on_trigger('latency_spike')
+	assert co.is_frozen()
+	assert !co.freeze_on_trigger('oom')
+	assert !co.pin_calibration_pair(cal_start, cal_stop)
+	tog_frozen := infra.decode_json_object(co.toggle_state_json()) or {
+		panic('bad frozen toggle json: ${err}')
+	}
+	assert tog_frozen['frozen'] or { json2.Any(false) }.bool() == true
+	assert tog_frozen['freeze_reason'] or { json2.Any('') }.str() == 'latency_spike'
+
+	before_spans := co.snapshot_spans()
+	before_hits := co.snapshot_activity_at('all', 60_000, 10_500).total_hits
+	for i := 0; i < co.span_cap + 100; i++ {
+		t0 := u64(100_000) + u64(i) * u64(100)
+		assert !co.span_record_window(valid_sid, u64(2), t0, t0 + u64(80))
+	}
+	assert !co.record_hit_at('route', 'GET /named', 11_000)
+	after_spans := co.snapshot_spans()
+	assert after_spans.len == before_spans.len
+	for i := 0; i < before_spans.len; i++ {
+		assert after_spans[i].start_ns == before_spans[i].start_ns
+		assert after_spans[i].duration_ns == before_spans[i].duration_ns
+	}
+	assert co.snapshot_activity_at('all', 60_000, 11_500).total_hits == before_hits
+
+	// Unfreeze resumes span and hit recording.
+	assert co.unfreeze()
+	assert !co.unfreeze()
+	assert !co.is_frozen()
+	assert co.span_record_window(valid_sid, u64(3), u64(200_000), u64(220_000))
+	assert co.record_hit_at('route', 'GET /named', 12_000)
+	assert co.snapshot_spans().len == before_spans.len + 1
+	assert co.snapshot_activity_at('all', 60_000, 12_500).total_hits == before_hits + 1
+
+	// HTTP /v1/admin/trace/toggle freeze/unfreeze and strict JSON type rejection (400).
+	secret := 'lt-freeze-http-secret'
+	_, mut h := lt_new_handler(secret)
+	defer {
+		h.close_resources()
+	}
+	defer {
+		h.handle(lt_post_json('/v1/admin/trace/toggle', secret, '{"frozen":false}'))
+	}
+	assert h.handle(lt_post_json('/v1/admin/trace/toggle', secret, '{"frozen":null}')).status_code == 400
+	assert h.handle(lt_post_json('/v1/admin/trace/toggle', secret, '{"frozen":"yes"}')).status_code == 400
+	assert h.handle(lt_post_json('/v1/admin/trace/toggle', secret, '{"frozen":1}')).status_code == 400
+	assert h.handle(lt_post_json('/v1/admin/trace/toggle', secret, '{"freeze_reason":123}')).status_code == 400
+	assert h.handle(lt_post_json('/v1/admin/trace/toggle', secret, '{"freeze_reason":null}')).status_code == 400
+	r_fr := h.handle(lt_post_json('/v1/admin/trace/toggle', secret, '{"frozen":true,"freeze_reason":"oom_guard"}'))
+	assert r_fr.status_code == 200
+	fr_obj := infra.decode_json_object(r_fr.body) or { panic('bad freeze resp: ${err}') }
+	assert fr_obj['frozen'] or { json2.Any(false) }.bool() == true
+	assert fr_obj['freeze_reason'] or { json2.Any('') }.str() == 'oom_guard'
+	// Bad type while frozen must return 400 and keep frozen == true.
+	assert h.handle(lt_post_json('/v1/admin/trace/toggle', secret, '{"frozen":"no"}')).status_code == 400
+	r_still := h.handle(lt_post_json('/v1/admin/trace/toggle', secret, '{}'))
+	assert r_still.status_code == 200
+	still_obj := infra.decode_json_object(r_still.body) or { panic('bad still-frozen resp: ${err}') }
+	assert still_obj['frozen'] or { json2.Any(false) }.bool() == true
+	assert h.handle(lt_post_json('/v1/admin/trace/toggle', secret, '{"frozen":false}')).status_code == 200
+	r_un := h.handle(lt_post_json('/v1/admin/trace/toggle', secret, '{"frozen":false}'))
+	un_obj := infra.decode_json_object(r_un.body) or { panic('bad unfreeze resp: ${err}') }
+	assert un_obj['frozen'] or { json2.Any(true) }.bool() == false
+}

@@ -639,3 +639,84 @@ fn test_w8c2_04_obscura_path_guards_tmp_home_pipe_deadlock_and_timeout() {
 	assert res_to == none
 	assert elapsed_ms < 4000, 'timeout kill+drain took too long: ${elapsed_ms}ms'
 }
+
+fn test_w9c2_01_obscura_cap_lifecycle_race_and_sigterm_escalation() {
+	// 1. Pre-buffer pipe cap enforcement (max_bytes=0 and max_bytes=100).
+	tmp_data := os.join_path(os.temp_dir(), 'w9c2-01-data-${os.getpid()}-${time.now().unix_nano()}.bin')
+	os.write_file(tmp_data, strings.repeat(`Z`, 4096)) or { panic(err) }
+	defer {
+		os.rm(tmp_data) or {}
+	}
+	mut f0 := os.open(tmp_data) or { panic(err) }
+	r0 := drain_obscura_pipe_capped(f0.fd, 0)
+	f0.close()
+	assert r0.data.len == 0 && r0.truncated
+	mut f100 := os.open(tmp_data) or { panic(err) }
+	r100 := drain_obscura_pipe_capped(f100.fd, 100)
+	f100.close()
+	assert r100.data.len == 100 && r100.truncated
+
+	// 2. Lifecycle starting -> closed race prevents transition back to running;
+	// begin_reap blocks signaling to prevent PID-reuse kills; tmp_home ownership transfers once.
+	mut life := ObscuraProcLifecycle{}
+	assert life.mark_closed() == obscura_state_starting
+	assert !life.try_mark_running(12345)
+	assert life.state == obscura_state_closed
+
+	mut life_reap := ObscuraProcLifecycle{
+		tmp_home: '/tmp/nonexistent-w9c2-01'
+	}
+	assert life_reap.try_mark_running(999999)
+	life_reap.begin_reap()
+	assert !life_reap.kill_pgroup_if_live(obscura_sigterm)
+	assert life_reap.handoff_tmp_home_if_running()
+	do_clean, th := life_reap.finish_waiter()
+	assert do_clean && th == '/tmp/nonexistent-w9c2-01'
+	assert !life_reap.handoff_tmp_home_if_running()
+
+	// 3. SIGTERM graceful exit runs trap handler before process exits.
+	port, _ := start_mock_http_server(fn (_ string) string {
+		return 'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok'
+	}) or { panic(err) }
+	marker := os.join_path(os.temp_dir(), 'w9c2-01-term-${os.getpid()}-${time.now().unix_nano()}.mark')
+	defer {
+		os.rm(marker) or {}
+	}
+	term_bin := os.join_path(os.temp_dir(), 'w9c2-01-term-${os.getpid()}-${time.now().unix_nano()}.sh')
+	os.write_file(term_bin, '#!/bin/sh\ntrap "echo term > ${marker}; exit 0" TERM\nwhile :; do sleep 1; done\n') or {
+		panic(err)
+	}
+	os.chmod(term_bin, 0o755) or { panic(err) }
+	defer {
+		os.rm(term_bin) or {}
+	}
+	t_term := time.sys_mono_now()
+	res_term := render_with_obscura_timeout('http://127.0.0.1:${port}/t', WebToolsConfig{
+		allowed_nets:   '127.0.0.0/8'
+		obscura_bin:    term_bin
+		enable_obscura: true
+	}, 250, 1024)
+	assert res_term == none
+	term_ms := (time.sys_mono_now() - t_term) / 1_000_000
+	assert os.exists(marker), 'expected SIGTERM trap marker to be written'
+	assert term_ms < 2500, 'graceful SIGTERM exit took too long: ${term_ms}ms'
+
+	// 4. Child ignoring SIGTERM escalates to SIGKILL after grace period.
+	ign_bin := os.join_path(os.temp_dir(), 'w9c2-01-ign-${os.getpid()}-${time.now().unix_nano()}.sh')
+	os.write_file(ign_bin, '#!/bin/sh\ntrap "" TERM\nwhile :; do sleep 1; done\n') or {
+		panic(err)
+	}
+	os.chmod(ign_bin, 0o755) or { panic(err) }
+	defer {
+		os.rm(ign_bin) or {}
+	}
+	t_ign := time.sys_mono_now()
+	res_ign := render_with_obscura_timeout('http://127.0.0.1:${port}/i', WebToolsConfig{
+		allowed_nets:   '127.0.0.0/8'
+		obscura_bin:    ign_bin
+		enable_obscura: true
+	}, 150, 1024)
+	ign_ms := (time.sys_mono_now() - t_ign) / 1_000_000
+	assert res_ign == none
+	assert ign_ms >= 200 && ign_ms < 4000, 'expected SIGTERM grace + SIGKILL escalation window, got ${ign_ms}ms'
+}

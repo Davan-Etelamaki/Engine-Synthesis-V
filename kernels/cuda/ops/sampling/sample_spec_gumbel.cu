@@ -173,7 +173,7 @@ void raw_f16_argmax_stage2_kernel(RawTopkScratch* __restrict__ ws, int32_t* __re
         }
     }
     if (tid == 0) {
-        *d_out_token = (i >= 0) ? i : 0;
+        *d_out_token = (i >= 0) ? i : -1;
     }
 }
 
@@ -470,7 +470,7 @@ void raw_f16_topk_collect_sample_kernel(
         const int chosen_lane = ge_mask ? (__ffs((int)ge_mask) - 1) : 0;
         const int32_t chosen_id = __shfl_sync(0xffffffffu, top_i, chosen_lane);
         if (lane == 0) {
-            *d_out_token = (chosen_id >= 0) ? chosen_id : 0;
+            *d_out_token = (chosen_id >= 0) ? chosen_id : -1;
         }
     }
 }

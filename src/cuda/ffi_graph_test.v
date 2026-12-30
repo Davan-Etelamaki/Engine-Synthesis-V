@@ -330,3 +330,95 @@ fn test_graph_bucket_runner_lock_capture_lazy_init() {
 	assert voidptr(r.capture_mu) == mu_ptr
 	r.capture_mu.unlock()
 }
+
+fn test_retired_entries_retained_on_sync_fail_and_drained() {
+	mut r := new_graph_bucket_runner([2, 4, 8], 16)
+	defer {
+		r.destroy()
+	}
+
+	k1 := make_test_graph_key(2, 16, 1)
+	k2 := make_test_graph_key(4, 16, 2)
+	mut e1 := r.get_or_alloc(k1) or { panic(err) }
+	e1.captured = true
+	g_tag := 101
+	x_tag := 202
+	s_tag := 303
+	b_tag := 404
+	r_tag := 505
+	if !is_cuda_enabled() {
+		e1.graph = Graph(voidptr(&g_tag))
+		e1.exec = GraphExec(voidptr(&x_tag))
+		e1.desc.d_cache_seqlens = unsafe { &i32(voidptr(&s_tag)) }
+		e1.desc.d_block_table = unsafe { &i32(voidptr(&b_tag)) }
+		e1.desc.d_row_ids = unsafe { &i32(voidptr(&r_tag)) }
+		e1.pin_held = true
+	}
+	orig_e1_graph := voidptr(e1.graph)
+	orig_e1_exec := voidptr(e1.exec)
+	orig_e1_seq := voidptr(e1.desc.d_cache_seqlens)
+	orig_e1_bt := voidptr(e1.desc.d_block_table)
+	orig_e1_row := voidptr(e1.desc.d_row_ids)
+	// Simulate !sync_ok eviction: handles must move into retired_entries without loss.
+	r.finalize_evicted_entry(mut e1, false)
+	r.entries.delete(k1.str_key())
+	assert k1.str_key() !in r.entries
+	assert e1.graph == unsafe { nil }
+	assert e1.exec == unsafe { nil }
+	assert e1.desc.d_cache_seqlens == unsafe { nil }
+	assert e1.desc.d_block_table == unsafe { nil }
+	assert e1.desc.d_row_ids == unsafe { nil }
+	assert !e1.pin_held
+	assert r.retired_entries.len == 1
+	assert entry_has_live_handles(r.retired_entries[0])
+	assert voidptr(r.retired_entries[0].graph) == orig_e1_graph
+	assert voidptr(r.retired_entries[0].exec) == orig_e1_exec
+	assert voidptr(r.retired_entries[0].desc.d_cache_seqlens) == orig_e1_seq
+	assert voidptr(r.retired_entries[0].desc.d_block_table) == orig_e1_bt
+	assert voidptr(r.retired_entries[0].desc.d_row_ids) == orig_e1_row
+	if is_cuda_enabled() {
+		assert orig_e1_seq != unsafe { nil }
+		assert orig_e1_bt != unsafe { nil }
+		assert orig_e1_row != unsafe { nil }
+	} else {
+		assert r.retired_entries[0].pin_held
+	}
+
+	// A second failed finalize on the already-transferred entry must not duplicate it.
+	r.finalize_evicted_entry(mut e1, false)
+	assert r.retired_entries.len == 1
+
+	// Re-acquiring the deleted key returns a fresh entry while retired handles remain held.
+	reacq := r.get_or_alloc(k1) or { panic(err) }
+	assert_fresh_entry(reacq, k1)
+	assert r.retired_entries.len == 1
+
+	// A failed drain keeps retired_entries intact.
+	r.drain_retired_entries(false)
+	assert r.retired_entries.len == 1
+
+	// A subsequent successful eviction drains retired_entries cleanly.
+	mut e2 := r.get_or_alloc(k2) or { panic(err) }
+	r.finalize_evicted_entry(mut e2, true)
+	r.entries.delete(k2.str_key())
+	assert r.retired_entries.len == 0
+
+	// destroy() also drains any entry retained by an earlier !sync_ok eviction.
+	mut e3 := r.get_or_alloc(k2) or { panic(err) }
+	if !is_cuda_enabled() {
+		e3.graph = Graph(voidptr(&g_tag))
+		e3.desc.d_cache_seqlens = unsafe { &i32(voidptr(&s_tag)) }
+	}
+	orig_e3_graph := voidptr(e3.graph)
+	orig_e3_seq := voidptr(e3.desc.d_cache_seqlens)
+	r.finalize_evicted_entry(mut e3, false)
+	r.entries.delete(k2.str_key())
+	assert r.retired_entries.len == 1
+	assert voidptr(r.retired_entries[0].graph) == orig_e3_graph
+	assert voidptr(r.retired_entries[0].desc.d_cache_seqlens) == orig_e3_seq
+	if is_cuda_enabled() {
+		assert orig_e3_seq != unsafe { nil }
+	}
+	r.destroy()
+	assert r.retired_entries.len == 0
+}

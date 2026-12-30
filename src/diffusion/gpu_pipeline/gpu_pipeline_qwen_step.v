@@ -25,8 +25,266 @@ mut:
 	w     int
 }
 
-fn qp_h2d_f32(ptr voidptr, host []f32, stream cuda.Stream, label string) ! {
+const qp_h2d_ring_slots = 2
+
+$if cuda ? {
+const qp_pinned_dma_threshold_bytes = u64(1024 * 1024)
+const qp_vmemcpy_chunk_bytes = u64(512 * 1024 * 1024)
+const qp_h2d_max_overalloc_bytes = u64(64 * 1024 * 1024)
+}
+
+struct QpPinnedH2dSlot {
+mut:
+	ptr     voidptr
+	cap     u64
+	ev      cuda.Event
+	has_ev  bool
+	pending bool
+	stream  cuda.Stream
+}
+
+// QpPinnedH2dStage owns a reusable 2-slot pinned host ring for async H2D uploads.
+// Heap-backed and pointer-owned: never copy by value; call free() on teardown.
+@[heap]
+struct QpPinnedH2dStage {
+mut:
+	slots   [2]QpPinnedH2dSlot
+	cursor  int
+	allocs  u64
+	reuses  u64
+	uploads u64
+}
+
+fn new_qp_pinned_h2d_stage() &QpPinnedH2dStage {
+	return &QpPinnedH2dStage{}
+}
+
+$if cuda ? {
+fn qp_copy_host_bytes(dst voidptr, src voidptr, nbytes u64) {
+	mut off := u64(0)
+	for off < nbytes {
+		rem := nbytes - off
+		chunk := if rem > qp_vmemcpy_chunk_bytes { qp_vmemcpy_chunk_bytes } else { rem }
+		unsafe {
+			vmemcpy(voidptr(u64(dst) + off), voidptr(u64(src) + off), int(chunk))
+		}
+		off += chunk
+	}
+}
+}
+
+// sync_slot_strict awaits DMA completion on slot idx. Keeps pending = true if
+// both event and stream sync fail so pinned host memory is never overwritten or freed in flight.
+fn (mut s QpPinnedH2dStage) sync_slot_strict(idx int) ! {
+	if idx < 0 || idx >= qp_h2d_ring_slots || !s.slots[idx].pending {
+		return
+	}
+	$if cuda ? {
+		if s.slots[idx].has_ev {
+			ev_rc := cuda.event_synchronize(s.slots[idx].ev)
+			if ev_rc == 0 {
+				s.slots[idx].pending = false
+				return
+			}
+			st_rc := cuda.stream_synchronize(s.slots[idx].stream)
+			if st_rc == 0 {
+				s.slots[idx].pending = false
+				return error('QpPinnedH2dStage: event_synchronize failed (rc=${ev_rc}), recovered via stream_synchronize')
+			}
+			return error('QpPinnedH2dStage: event_synchronize failed (rc=${ev_rc}) and stream_synchronize failed (rc=${st_rc})')
+		}
+		st_rc := cuda.stream_synchronize(s.slots[idx].stream)
+		if st_rc != 0 {
+			return error('QpPinnedH2dStage: stream_synchronize failed (rc=${st_rc})')
+		}
+	}
+	s.slots[idx].pending = false
+}
+
+fn (mut s QpPinnedH2dStage) sync_all() ! {
+	mut first_err := ''
+	for i := 0; i < qp_h2d_ring_slots; i++ {
+		s.sync_slot_strict(i) or {
+			if first_err.len == 0 {
+				first_err = err.msg()
+			}
+		}
+	}
+	if first_err.len > 0 {
+		return error(first_err)
+	}
+}
+
+fn (mut s QpPinnedH2dStage) ensure_slot(idx int, nbytes u64) !bool {
+	s.sync_slot_strict(idx)!
+	$if cuda ? {
+		if !s.slots[idx].has_ev {
+			ev := cuda.event_create_blocking()!
+			s.slots[idx].ev = ev
+			s.slots[idx].has_ev = true
+		}
+		if s.slots[idx].ptr != unsafe { nil } && s.slots[idx].cap >= nbytes {
+			return true
+		}
+		mut new_cap := nbytes
+		if s.slots[idx].cap > 0 {
+			grow_cap := if s.slots[idx].cap <= qp_h2d_max_overalloc_bytes {
+				if s.slots[idx].cap <= (max_u64 >> 1) { s.slots[idx].cap * 2 } else { max_u64 }
+			} else if s.slots[idx].cap <= max_u64 - qp_h2d_max_overalloc_bytes {
+				s.slots[idx].cap + qp_h2d_max_overalloc_bytes
+			} else {
+				max_u64
+			}
+			if grow_cap > new_cap {
+				max_for_req := if nbytes <= max_u64 - qp_h2d_max_overalloc_bytes {
+					nbytes + qp_h2d_max_overalloc_bytes
+				} else {
+					max_u64
+				}
+				new_cap = if grow_cap < max_for_req { grow_cap } else { max_for_req }
+			}
+		}
+		new_ptr := cuda.malloc_host_pinned(new_cap)!
+		if new_ptr == unsafe { nil } {
+			return error('QpPinnedH2dStage: malloc_host_pinned returned nil for ${new_cap} bytes')
+		}
+		if s.slots[idx].ptr != unsafe { nil } {
+			cuda.free_host_pinned(s.slots[idx].ptr)
+		}
+		s.slots[idx].ptr = new_ptr
+		s.slots[idx].cap = new_cap
+		s.allocs++
+	}
+	return false
+}
+
+fn (mut s QpPinnedH2dStage) upload_bytes(dst voidptr, src voidptr, nbytes u64, stream cuda.Stream, label string) ! {
+	if nbytes == 0 {
+		return
+	}
+	if dst == unsafe { nil } || src == unsafe { nil } {
+		return error('${label}: nil pointer for H2D staging (${nbytes} bytes)')
+	}
+	$if !cuda ? {
+		_ = stream
+		return
+	}
+	$if cuda ? {
+		idx := s.cursor
+		reused := s.ensure_slot(idx, nbytes)!
+		qp_copy_host_bytes(s.slots[idx].ptr, src, nbytes)
+		rc := cuda.memcpy_async(dst, s.slots[idx].ptr, nbytes, cuda.cuda_memcpy_host_to_device,
+			stream)
+		if rc != 0 {
+			st_rc := cuda.stream_synchronize(stream)
+			if st_rc != 0 {
+				s.slots[idx].stream = stream
+				s.slots[idx].pending = true
+				return error('${label}: pinned H2D memcpy_async failed (rc=${rc}) and stream_synchronize failed (rc=${st_rc})')
+			}
+			return error('${label}: pinned H2D memcpy_async failed (rc=${rc})')
+		}
+		ev_rc := cuda.event_record(s.slots[idx].ev, stream)
+		if ev_rc != 0 {
+			s.slots[idx].stream = stream
+			st_rc := cuda.stream_synchronize(stream)
+			if st_rc != 0 {
+				s.slots[idx].pending = true
+				return error('${label}: event_record failed (rc=${ev_rc}) and stream_synchronize failed (rc=${st_rc})')
+			}
+			s.slots[idx].pending = false
+			return error('${label}: event_record after pinned H2D failed (rc=${ev_rc})')
+		}
+		s.slots[idx].pending = true
+		s.slots[idx].stream = stream
+		if reused {
+			s.reuses++
+		}
+		s.cursor = (idx + 1) % qp_h2d_ring_slots
+		s.uploads++
+	}
+}
+
+fn (mut s QpPinnedH2dStage) upload_f32(dst voidptr, host []f32, stream cuda.Stream, label string) ! {
+	if host.len == 0 {
+		return
+	}
 	bytes := core.checked_mul_u64(u64(host.len), u64(sizeof(f32)))!
+	s.upload_bytes(dst, unsafe { voidptr(host.data) }, bytes, stream, label)!
+}
+
+// free waits on all in-flight DMA events via sync_slot_strict before destroying
+// events and releasing pinned host buffers. Retains any slot whose sync fails.
+fn (mut s QpPinnedH2dStage) free() {
+	$if cuda ? {
+		for i := 0; i < qp_h2d_ring_slots; i++ {
+			if s.slots[i].pending {
+				s.sync_slot_strict(i) or {
+					eprintln('ERROR: QpPinnedH2dStage.free retaining pinned slot ${i}: ${err}')
+					continue
+				}
+			}
+			if s.slots[i].has_ev {
+				cuda.event_destroy(s.slots[i].ev)
+				s.slots[i].has_ev = false
+			}
+			if s.slots[i].ptr != unsafe { nil } {
+				cuda.free_host_pinned(s.slots[i].ptr)
+				s.slots[i].ptr = unsafe { nil }
+			}
+			s.slots[i].cap = 0
+			s.slots[i].stream = unsafe { nil }
+		}
+	}
+	s.cursor = 0
+}
+
+$if cuda ? {
+fn qp_h2d_bytes_pinned_sync(dst voidptr, src voidptr, bytes u64, stream cuda.Stream, label string) ! {
+	if bytes == 0 {
+		return
+	}
+	if dst == unsafe { nil } || src == unsafe { nil } {
+		return error('${label}: nil pointer for H2D staging (${bytes} bytes)')
+	}
+	pinned := cuda.malloc_host_pinned(bytes)!
+	if pinned == unsafe { nil } {
+		return error('${label}: malloc_host_pinned returned nil for ${bytes} bytes')
+	}
+	mut dma_safe_to_free := true
+	defer {
+		if dma_safe_to_free {
+			cuda.free_host_pinned(pinned)
+		}
+	}
+	qp_copy_host_bytes(pinned, src, bytes)
+	rc := cuda.memcpy_async(dst, pinned, bytes, cuda.cuda_memcpy_host_to_device, stream)
+	st_rc := cuda.stream_synchronize(stream)
+	if st_rc != 0 {
+		// Retain pinned buffer when sync fails so in-flight DMA never reads freed memory.
+		dma_safe_to_free = false
+		if rc != 0 {
+			return error('${label}: pinned H2D memcpy_async failed (rc=${rc}) and stream_synchronize failed (rc=${st_rc})')
+		}
+		return error('${label}: stream_synchronize after pinned H2D failed (rc=${st_rc})')
+	}
+	if rc != 0 {
+		return error('${label}: pinned H2D memcpy_async failed (rc=${rc})')
+	}
+}
+}
+
+fn qp_h2d_f32(ptr voidptr, host []f32, stream cuda.Stream, label string) ! {
+	if host.len == 0 {
+		return
+	}
+	bytes := core.checked_mul_u64(u64(host.len), u64(sizeof(f32)))!
+	$if cuda ? {
+		if bytes >= qp_pinned_dma_threshold_bytes {
+			qp_h2d_bytes_pinned_sync(ptr, unsafe { voidptr(host.data) }, bytes, stream, label)!
+			return
+		}
+	}
 	if cuda.memcpy_async(ptr, unsafe { voidptr(host.data) }, bytes,
 		cuda.cuda_memcpy_host_to_device, stream) != 0 {
 		core.sync_stream_log(stream, 'qp_h2d_f32.err_cleanup')
@@ -96,9 +354,11 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &core.WorkflowPlan, stag
 		sigmas = resolve_denoise_sigmas_tail(sigmas, stage.denoise, steps)
 	}
 
-	// Build reusable per-stage device arena.
+	// Build reusable per-stage device arena and pinned H2D staging ring.
 	mut step_scope := gpu_weights.GpuBufScope{}
+	mut h2d_stage := new_qp_pinned_h2d_stage()
 	defer {
+		h2d_stage.free()
 		core.sync_stream_log(rt.stream, 'run_qwen_stage_gpu.defer')
 		step_scope.free_all()
 	}
@@ -162,7 +422,7 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &core.WorkflowPlan, stag
 			d_eps_init = step_scope.alloc(lat_bytes)!
 			gpu_qwen.qwen_dit_checked_ok(cuda.memcpy_async(d_z_init, prev_lat.ptr, lat_bytes,
 				cuda.cuda_memcpy_device_to_device, rt.stream), 'stage.prev_lat_d2d')!
-			qp_h2d_f32(d_eps_init, eps_init, rt.stream, 'stage.eps_init')!
+			h2d_stage.upload_f32(d_eps_init, eps_init, rt.stream, 'stage.eps_init')!
 			gpu_qwen.qwen_dit_checked_ok(cuda.diff_edm_precond_f32(unsafe { &f32(d_z_init) },
 				unsafe { &f32(d_eps_init) }, unsafe { &f32(cur_lat) }, n64, one_minus, s0,
 				rt.stream), 'stage.init_blend_d2d')!
@@ -174,7 +434,7 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &core.WorkflowPlan, stag
 			gpu_qwen.qwen_dit_checked_ok(cuda.diff_resize_nchw_bilinear_f32(unsafe { &f32(prev_lat.ptr) },
 				unsafe { &f32(d_z_init) }, i32(z_dim), i32(prev_lat.h), i32(prev_lat.w),
 				i32(lat_h), i32(lat_w), rt.stream), 'stage.prev_lat_resize_gpu')!
-			qp_h2d_f32(d_eps_init, eps_init, rt.stream, 'stage.eps_init')!
+			h2d_stage.upload_f32(d_eps_init, eps_init, rt.stream, 'stage.eps_init')!
 			gpu_qwen.qwen_dit_checked_ok(cuda.diff_edm_precond_f32(unsafe { &f32(d_z_init) },
 				unsafe { &f32(d_eps_init) }, unsafe { &f32(cur_lat) }, n64, one_minus, s0,
 				rt.stream), 'stage.init_blend_resized')!
@@ -195,8 +455,8 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &core.WorkflowPlan, stag
 					}
 					d_z_init = step_scope.alloc(lat_bytes)!
 					d_eps_init = step_scope.alloc(lat_bytes)!
-					qp_h2d_f32(d_z_init, init_lat, rt.stream, 'stage.z_init_vae')!
-					qp_h2d_f32(d_eps_init, eps_init, rt.stream, 'stage.eps_init')!
+					h2d_stage.upload_f32(d_z_init, init_lat, rt.stream, 'stage.z_init_vae')!
+					h2d_stage.upload_f32(d_eps_init, eps_init, rt.stream, 'stage.eps_init')!
 					if use_fun_ctrl || use_ref_req {
 						host_init_lat = init_lat.clone()
 					}
@@ -215,7 +475,7 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &core.WorkflowPlan, stag
 			}
 		}
 		if !have_z_init {
-			qp_h2d_f32(cur_lat, eps_init, rt.stream, 'generate_gpu.init_lat')!
+			h2d_stage.upload_f32(cur_lat, eps_init, rt.stream, 'generate_gpu.init_lat')!
 		}
 	}
 
@@ -230,7 +490,7 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &core.WorkflowPlan, stag
 			mask_bytes := core.checked_mul_u64(u64(lat_h * lat_w), u64(sizeof(f32)))!
 			d_lat_mask = step_scope.alloc(mask_bytes)!
 			d_known = step_scope.alloc(lat_bytes)!
-			qp_h2d_f32(d_lat_mask, raw_mask, rt.stream, 'stage.inpaint_mask_1ch')!
+			h2d_stage.upload_f32(d_lat_mask, raw_mask, rt.stream, 'stage.inpaint_mask_1ch')!
 			use_inpaint_blend = true
 			// Blend known latent before step 0 when stage.denoise == 1.0 so unmasked regions start consistent.
 			if stage.denoise >= 1.0 {
@@ -363,7 +623,7 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &core.WorkflowPlan, stag
 		}
 		d_ctrl_hint = step_scope.alloc(lat_bytes)!
 		d_ctrl_in = step_scope.alloc(lat_bytes)!
-		qp_h2d_f32(d_ctrl_hint, rt.control_hint, rt.stream, 'control_lora.hint_h2d')!
+		h2d_stage.upload_f32(d_ctrl_hint, rt.control_hint, rt.stream, 'control_lora.hint_h2d')!
 	}
 
 	// Per-stage prompt embedding cache for prompt_schedule and regional_zones (zero leaks).
@@ -730,7 +990,7 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &core.WorkflowPlan, stag
 				}
 				blended_cond := core.blend_regional_latents_f32(base_cond_h, zone_preds, zone_masks,
 					z_dim, lat_h, lat_w)!
-				qp_h2d_f32(d_cond_vel, blended_cond, rt.stream, 'regional.blended_cond')!
+				h2d_stage.upload_f32(d_cond_vel, blended_cond, rt.stream, 'regional.blended_cond')!
 			}
 			if use_ref_adain && sigma > 1e-6 {
 				lat_h_ref := qp_d2h_f32(cur_lat, lat_elems, rt.stream, 'ref_adain.lat')!
@@ -742,9 +1002,9 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &core.WorkflowPlan, stag
 				}
 				adj_c, adj_u := qp_apply_reference_adain_flow_f32(c_h_ref, u_h_ref, lat_h_ref,
 					host_ref_lat, z_dim, lat_h * lat_w, f32(sigma), use_cfg, plan.reference_guide)!
-				qp_h2d_f32(d_cond_vel, adj_c, rt.stream, 'ref_adain.cond_out')!
+				h2d_stage.upload_f32(d_cond_vel, adj_c, rt.stream, 'ref_adain.cond_out')!
 				if use_cfg {
-					qp_h2d_f32(d_uncond_vel, adj_u, rt.stream, 'ref_adain.uncond_out')!
+					h2d_stage.upload_f32(d_uncond_vel, adj_u, rt.stream, 'ref_adain.uncond_out')!
 				}
 			}
 			eff_guidance := if use_cfg { stage.cfg_scale } else { f32(1.0) }
@@ -890,7 +1150,7 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &core.WorkflowPlan, stag
 						}
 						bc2 := core.blend_regional_latents_f32(base_c2, zone_preds, zone_masks, z_dim, lat_h,
 							lat_w)!
-						qp_h2d_f32(d_cond_vel, bc2, rt.stream, 'regional.h2_out')!
+						h2d_stage.upload_f32(d_cond_vel, bc2, rt.stream, 'regional.h2_out')!
 					}
 					if use_ref_adain && sigma_next > 1e-6 {
 						lat_h2 := qp_d2h_f32(d_aux, lat_elems, rt.stream, 'ref_adain.h2_lat')!
@@ -903,9 +1163,9 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &core.WorkflowPlan, stag
 						ac2, au2 := qp_apply_reference_adain_flow_f32(c_h2, u_h2, lat_h2,
 							host_ref_lat, z_dim, lat_h * lat_w, f32(sigma_next), use_cfg,
 							plan.reference_guide)!
-						qp_h2d_f32(d_cond_vel, ac2, rt.stream, 'ref_adain.h2_cond_out')!
+						h2d_stage.upload_f32(d_cond_vel, ac2, rt.stream, 'ref_adain.h2_cond_out')!
 						if use_cfg {
-							qp_h2d_f32(d_uncond_vel, au2, rt.stream, 'ref_adain.h2_uncond_out')!
+							h2d_stage.upload_f32(d_uncond_vel, au2, rt.stream, 'ref_adain.h2_uncond_out')!
 						}
 					}
 					eff_g := if use_cfg { stage.cfg_scale } else { f32(1.0) }
@@ -1058,6 +1318,8 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &core.WorkflowPlan, stag
 
 	// Single end-of-stage non-finite flush covering all eager and graph-replayed steps.
 	gpu_weights.flush_nonfinite_count(d_nf, 'generate_gpu.stage_${stage_idx}', rt.stream)!
+	// Drain any pending staged H2D uploads and surface sync errors before returning.
+	h2d_stage.sync_all()!
 
 	// Keep final latent device-resident for next stage or direct VAE decode.
 	d_out := cuda.malloc_device(lat_bytes)!

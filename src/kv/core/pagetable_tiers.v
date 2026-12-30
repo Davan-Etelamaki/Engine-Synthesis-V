@@ -1240,10 +1240,169 @@ fn (rt &RadixTree) node_depth(node_idx int) int {
 	return d
 }
 
+fn append_discarded_gdn_ckpt(mut dst []int, cid int) {
+	if dst.len >= radix_max_discarded_gdn_ckpts {
+		dst.delete(0)
+	}
+	dst << cid
+}
+
+fn is_arena_strictly_idle(a &RadixTree) bool {
+	if a.total_pages > 0 {
+		return false
+	}
+	for i := 1; i < a.nodes.len; i++ {
+		n := a.nodes[i]
+		if !n.alive {
+			continue
+		}
+		if n.ref_count > 0 || n.page_id >= 0 || n.offloaded_phash != 0 || n.offloaded_to_ram
+			|| n.disk_persisted || n.gdn_checkpoint_id >= 0 || n.compacted_page_ids.len > 0
+			|| n.children.len > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+fn (mut rt RadixTree) reclaim_idle_tenant_arena() bool {
+	mut idle_key := ''
+	for k, a in rt.tenant_arenas {
+		if is_arena_strictly_idle(a) {
+			idle_key = k
+			break
+		}
+	}
+	if idle_key.len == 0 {
+		return false
+	}
+	rt.tenant_arenas.delete(idle_key)
+	return true
+}
+
+fn (mut rt RadixTree) ensure_tenant_arena() ?&RadixTree {
+	if !rt.tenant_isolation_mode2 || rt.tenant_id.len == 0 || rt.tenant_node_quota < 0 {
+		return none
+	}
+	rt.ensure_hmac_secret()
+	sk := rt.tenant_slot_key(rt.tenant_id)
+	if mut ex := rt.tenant_arenas[sk] {
+		rt.sync_arena_config(mut ex)
+		return ex
+	}
+	if rt.tenant_arenas.len >= radix_max_tenant_arenas && !rt.reclaim_idle_tenant_arena() {
+		return none
+	}
+	mut a := new_radix_tree()
+	a.tenant_id = rt.tenant_id
+	rt.sync_arena_config(mut a)
+	ptr := &a
+	rt.tenant_arenas[sk] = ptr
+	return ptr
+}
+
+fn pin_inflight_prefix_nodes(mut arena RadixTree, radix_toks []u32, keys_u64 []u64, page_size int, num_blocks int, mut pinned map[int]bool) {
+	root_idx := arena.active_root_idx()
+	if root_idx < 0 || page_size <= 0 {
+		return
+	}
+	salt := arena.salt_hash()
+	mut cur := root_idx
+	for b := 0; b < num_blocks; b++ {
+		start := b * page_size
+		if start + page_size > radix_toks.len || start + page_size > keys_u64.len {
+			break
+		}
+		block_toks := radix_toks[start..start + page_size]
+		block_keys := keys_u64[start..start + page_size]
+		h := hash_token_block_salted(block_toks, salt)
+		child_idx := arena.nodes[cur].children[h] or { break }
+		if child_idx <= 0 || child_idx >= arena.nodes.len || !arena.nodes[child_idx].alive {
+			break
+		}
+		node := &arena.nodes[child_idx]
+		keys_match := if node.keys_u64.len == page_size {
+			node.keys_u64 == block_keys
+		} else {
+			node.tokens == block_toks
+		}
+		if !keys_match {
+			break
+		}
+		if !(pinned[child_idx] or { false }) {
+			arena.nodes[child_idx].ref_count++
+			pinned[child_idx] = true
+		}
+		cur = child_idx
+	}
+}
+
+fn (mut rt RadixTree) insert_in_mode2_arena(mut arena RadixTree, tokens []u32, keys_u64 []u64, page_ids []int, page_size int, gdn_checkpoint_id int, photon_coarse_len int) (int, []int) {
+	if page_size <= 0 || keys_u64.len < page_size || tokens.len != keys_u64.len || page_ids.len == 0 {
+		return -1, []int{}
+	}
+	nb := if page_ids.len < keys_u64.len / page_size {
+		page_ids.len
+	} else {
+		keys_u64.len / page_size
+	}
+	if rt.tenant_node_quota > 0 && nb > rt.tenant_node_quota {
+		return -1, []int{}
+	}
+	radix_toks := keys_u64_to_radix_tokens(keys_u64)
+	ask := arena.tenant_slot_key(arena.tenant_id)
+	mut pinned := map[int]bool{}
+	defer {
+		for nidx, was_pinned in pinned {
+			if was_pinned && nidx > 0 && nidx < arena.nodes.len && arena.nodes[nidx].alive
+				&& arena.nodes[nidx].ref_count > 0 {
+				arena.nodes[nidx].ref_count--
+			}
+		}
+	}
+	mut all_ins := []int{cap: nb}
+	mut seen_ins := map[int]bool{}
+	for attempt := 0; attempt <= nb; attempt++ {
+		idx, ins := arena.insert_prefix_with_keys_u64_tracked(tokens, keys_u64, page_ids, page_size,
+			gdn_checkpoint_id, photon_coarse_len)
+		for pid in ins {
+			if !(seen_ins[pid] or { false }) {
+				seen_ins[pid] = true
+				all_ins << pid
+			}
+		}
+		if idx >= 0 || rt.tenant_node_quota <= 0
+			|| (arena.tenant_node_counts[ask] or { 0 }) < rt.tenant_node_quota {
+			return idx, all_ins
+		}
+		// Protect every block of this prefix already inserted or matched so quota eviction
+		// cannot evict an in-flight block of the caller's own prefix.
+		pin_inflight_prefix_nodes(mut arena, radix_toks, keys_u64, page_size, nb, mut pinned)
+		ev_pids, ev_ckpts := arena.evict_lru_with_checkpoints(1)
+		if ev_pids.len == 0 {
+			return -1, all_ins
+		}
+		if rt.tier_pt != unsafe { nil } {
+			unsafe { rt.tier_pt.unpin_pages(ev_pids) }
+		}
+		for cid in ev_ckpts {
+			append_discarded_gdn_ckpt(mut arena.discarded_gdn_ckpts, cid)
+			append_discarded_gdn_ckpt(mut rt.discarded_gdn_ckpts, cid)
+			if rt.on_evict_gdn_ckpt != unsafe { nil } {
+				rt.on_evict_gdn_ckpt(cid)
+			}
+		}
+	}
+	return -1, all_ins
+}
+
 // user_branch_nodes_for_pages maps PageTable.user_branch_pages (page IDs) to
 // RadixTree node indices covering either page_id or compacted_page_ids without
 // conflating page ID and node index namespaces.
 pub fn (rt &RadixTree) user_branch_nodes_for_pages(user_branch_pages map[int]bool) map[int]bool {
+	if rt.tenant_isolation_mode2 && rt.tenant_id.len > 0 {
+		return (rt.lookup_tenant_arena() or { return map[int]bool{} }).user_branch_nodes_for_pages(user_branch_pages)
+	}
 	mut nodes := map[int]bool{}
 	if user_branch_pages.len == 0 {
 		return nodes
@@ -1273,6 +1432,10 @@ pub fn (rt &RadixTree) user_branch_nodes_for_pages(user_branch_pages map[int]boo
 // falling back to pass 1. Returns both evicted page IDs (including compacted pages)
 // and any detached GDN checkpoint IDs.
 pub fn (mut rt RadixTree) evict_value_per_byte_with_checkpoints(need_pages int, policy PrefixEvictPolicy, user_branch_nodes map[int]bool) ([]int, []int) {
+	if rt.tenant_isolation_mode2 && rt.tenant_id.len > 0 {
+		mut a := rt.lookup_tenant_arena_synced() or { return []int{}, []int{} }
+		return a.evict_value_per_byte_with_checkpoints(need_pages, policy, user_branch_nodes)
+	}
 	if need_pages <= 0 || rt.total_pages <= 0 {
 		return []int{}, []int{}
 	}

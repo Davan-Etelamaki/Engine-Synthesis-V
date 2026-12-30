@@ -43,20 +43,27 @@ run_self_test() {
 		pass "self-test overlap_check RED text sabotage arm detected corruption"
 	fi
 
-	# 5. overlap_check RED sabotage arm (logprob NLL drift > tolerance)
-	printf -- '-0.100\n-0.950\n-0.050\n' > "${tmp}/conc_bad.lp"
-	if compare_overlap_pair "${tmp}/solo.txt" "${tmp}/conc.txt" "${tmp}/solo.lp" "${tmp}/conc_bad.lp" "0.02" 2>/dev/null; then
+	# 5. overlap_check RED sabotage arm (logprob NLL drift > tolerance, exact diagnostics)
+	printf -- '-0.100\n-0.950\n-0.100\n' > "${tmp}/conc_bad.lp"
+	local ov_err=""
+	if ov_err="$(compare_overlap_pair "${tmp}/solo.txt" "${tmp}/conc.txt" "${tmp}/solo.lp" "${tmp}/conc_bad.lp" "0.02" 2>&1)"; then
 		fail "self-test overlap_check RED logprob sabotage arm failed to detect NLL drift"
+	elif [[ "$ov_err" == "overlap_check: logprob delta exceeded 0.02 under concurrent overlap (na=3 nb=3 max_delta=0.700000 at_tok=2 a=-0.250000 b=-0.950000 gt_tol=2)" ]]; then
+		pass "self-test overlap_check RED logprob sabotage arm detected NLL drift with exact diagnostics"
 	else
-		pass "self-test overlap_check RED logprob sabotage arm detected NLL drift"
+		fail "self-test overlap_check RED logprob sabotage arm emitted unexpected diagnostics: ${ov_err}"
 	fi
 
-	# 5b. overlap_check RED sabotage arms (empty solo/conc logprobs must fail closed)
+	# 5b. overlap_check RED sabotage arms (empty solo/conc logprobs must fail closed with na/nb)
 	: > "${tmp}/empty.lp"
-	if compare_overlap_pair "${tmp}/solo.txt" "${tmp}/conc.txt" "${tmp}/empty.lp" "${tmp}/conc.lp" "0.02" 2>/dev/null; then
-		fail "self-test overlap_check RED empty solo logprobs arm silently passed"
+	printf -- '-0.105\n-0.248\n' > "${tmp}/conc_short.lp"
+	local ov_empty_err=""
+	if ov_empty_err="$(compare_overlap_pair "${tmp}/solo.txt" "${tmp}/conc.txt" "${tmp}/empty.lp" "${tmp}/conc_short.lp" "0.02" 2>&1)"; then
+		fail "self-test overlap_check RED empty file 1 (na=0 nb=2) arm silently passed"
+	elif [[ "$ov_empty_err" == "overlap_check: logprob length mismatch (tol=0.02 na=0 nb=2 max_delta=0.000000 at_tok=0 a=0.000000 b=0.000000 gt_tol=0)" ]]; then
+		pass "self-test overlap_check RED empty solo logprobs arm (na=0 nb=2) emitted exact diagnostics"
 	else
-		pass "self-test overlap_check RED empty solo logprobs arm rejected empty logprobs"
+		fail "self-test overlap_check RED empty file 1 (na=0 nb=2) emitted unexpected diagnostics: ${ov_empty_err}"
 	fi
 	if compare_overlap_pair "${tmp}/solo.txt" "${tmp}/conc.txt" "${tmp}/solo.lp" "${tmp}/empty.lp" "0.02" 2>/dev/null; then
 		fail "self-test overlap_check RED empty conc logprobs arm silently passed"
@@ -67,6 +74,73 @@ run_self_test() {
 		fail "self-test overlap_check RED both empty logprobs arm silently passed"
 	else
 		pass "self-test overlap_check RED both empty logprobs arm rejected empty logprobs"
+	fi
+
+	# 5c. overlap_check RED sabotage arm (logprob length mismatch na != nb, exact diagnostics)
+	local ov_len_err=""
+	if ov_len_err="$(compare_overlap_pair "${tmp}/solo.txt" "${tmp}/conc.txt" "${tmp}/solo.lp" "${tmp}/conc_short.lp" "0.02" 2>&1)"; then
+		fail "self-test overlap_check RED length mismatch arm silently passed"
+	elif [[ "$ov_len_err" == "overlap_check: logprob length mismatch (tol=0.02 na=3 nb=2 max_delta=0.005000 at_tok=1 a=-0.100000 b=-0.105000 gt_tol=0)" ]]; then
+		pass "self-test overlap_check RED length mismatch arm emitted exact diagnostics"
+	else
+		fail "self-test overlap_check RED length mismatch arm emitted unexpected diagnostics: ${ov_len_err}"
+	fi
+
+	# 5d. overlap_check RED sabotage arms (non-numeric, nan, inf-vs-inf, overflow, and awk rc != 0)
+	local ov_inv_err=""
+	printf -- '-0.100\nnotnum\n-0.050\n' > "${tmp}/lp_nonnum.lp"
+	if ov_inv_err="$(compare_overlap_pair "${tmp}/solo.txt" "${tmp}/conc.txt" "${tmp}/solo.lp" "${tmp}/lp_nonnum.lp" "0.02" 2>&1)"; then
+		fail "self-test overlap_check RED non-numeric logprob arm silently passed"
+	elif [[ "$ov_inv_err" == "overlap_check: invalid logprob value (tol=0.02 file=2 line=2 count=1 na=3 nb=3)" ]]; then
+		pass "self-test overlap_check RED non-numeric logprob arm rejected with INVALID diagnostic"
+	else
+		fail "self-test overlap_check RED non-numeric arm emitted unexpected diagnostics: ${ov_inv_err}"
+	fi
+	printf -- '-0.100\nnan\n-0.050\n' > "${tmp}/lp_nan.lp"
+	if ov_inv_err="$(compare_overlap_pair "${tmp}/solo.txt" "${tmp}/conc.txt" "${tmp}/lp_nan.lp" "${tmp}/lp_nan.lp" "0.02" 2>&1)"; then
+		fail "self-test overlap_check RED nan logprob arm silently passed"
+	elif [[ "$ov_inv_err" == "overlap_check: invalid logprob value (tol=0.02 file=1 line=2 count=2 na=3 nb=3)" ]]; then
+		pass "self-test overlap_check RED nan logprob arm rejected with INVALID diagnostic"
+	else
+		fail "self-test overlap_check RED nan arm emitted unexpected diagnostics: ${ov_inv_err}"
+	fi
+	printf -- '-0.100\n-inf\n-0.050\n' > "${tmp}/lp_inf.lp"
+	if ov_inv_err="$(compare_overlap_pair "${tmp}/solo.txt" "${tmp}/conc.txt" "${tmp}/lp_inf.lp" "${tmp}/lp_inf.lp" "0.02" 2>&1)"; then
+		fail "self-test overlap_check RED inf-vs-inf logprob arm silently passed"
+	elif [[ "$ov_inv_err" == "overlap_check: invalid logprob value (tol=0.02 file=1 line=2 count=2 na=3 nb=3)" ]]; then
+		pass "self-test overlap_check RED inf-vs-inf logprob arm rejected with INVALID diagnostic"
+	else
+		fail "self-test overlap_check RED inf-vs-inf arm emitted unexpected diagnostics: ${ov_inv_err}"
+	fi
+	printf -- '-0.100\n1e400\n-0.050\n' > "${tmp}/lp_ovf.lp"
+	if ov_inv_err="$(compare_overlap_pair "${tmp}/solo.txt" "${tmp}/conc.txt" "${tmp}/solo.lp" "${tmp}/lp_ovf.lp" "0.02" 2>&1)"; then
+		fail "self-test overlap_check RED overflow logprob arm silently passed"
+	elif [[ "$ov_inv_err" == "overlap_check: invalid logprob value (tol=0.02 file=2 line=2 count=1 na=3 nb=3)" ]]; then
+		pass "self-test overlap_check RED overflow logprob arm rejected with INVALID diagnostic"
+	else
+		fail "self-test overlap_check RED overflow arm emitted unexpected diagnostics: ${ov_inv_err}"
+	fi
+	local ov_tol_err=""
+	local bad_tol
+	for bad_tol in "nan" "-0.01"; do
+		if ov_tol_err="$(compare_overlap_pair "${tmp}/solo.txt" "${tmp}/conc.txt" "${tmp}/solo.lp" "${tmp}/conc.lp" "$bad_tol" 2>&1)"; then
+			fail "self-test overlap_check RED invalid tol=${bad_tol} arm silently passed"
+		elif [[ "$ov_tol_err" == "overlap_check: invalid tolerance (INVALID:tol)" ]]; then
+			pass "self-test overlap_check RED invalid tol=${bad_tol} arm rejected without leaking value"
+		else
+			fail "self-test overlap_check RED invalid tol=${bad_tol} emitted unexpected diagnostics: ${ov_tol_err}"
+		fi
+	done
+	mkdir -p "${tmp}/badbin"
+	printf '#!/bin/sh\nexit 2\n' > "${tmp}/badbin/awk"
+	chmod +x "${tmp}/badbin/awk"
+	local ov_awk_err=""
+	if ov_awk_err="$(PATH="${tmp}/badbin:${PATH}" compare_overlap_pair "${tmp}/solo.txt" "${tmp}/conc.txt" "${tmp}/solo.lp" "${tmp}/conc.lp" "0.02" 2>&1)"; then
+		fail "self-test overlap_check RED awk-failure arm silently passed"
+	elif [[ "$ov_awk_err" == "overlap_check: awk failed (rc=2 tol=0.02)" ]]; then
+		pass "self-test overlap_check RED awk-failure arm propagated rc=2 cleanly"
+	else
+		fail "self-test overlap_check RED awk-failure arm emitted unexpected diagnostics: ${ov_awk_err}"
 	fi
 
 	# 6. D12-06 mrig ABBA GREEN arm

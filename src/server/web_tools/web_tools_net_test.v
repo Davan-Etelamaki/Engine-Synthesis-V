@@ -293,3 +293,63 @@ fn test_url_userinfo_zoneid_port_redirect_and_encoding_guards() {
 		assert false, 'malformed chunk size must fail closed'
 	}
 }
+
+fn test_w9c2_05_path_normalization_evasion_matrix_and_redirect_hop() {
+	evasions := [
+		'/../',
+		'/%2e%2e/',
+		'/%2E%2E/',
+		'/.%2e/',
+		'/%2e./',
+		'/%252e%252e/',
+		'/%2f..%2f',
+		'/%5c..%5c',
+		'/a/b/../../secret',
+		'/%25252e%25252e/',
+	]
+	for p in evasions {
+		u := 'https://example.com${p}'
+		if _ := parse_pinned_url_target(u, '') {
+			assert false, 'parse_pinned_url_target must reject path evasion: ${u}'
+		} else {
+			assert err.msg().contains('ssrf_refused:')
+		}
+		if _ := validate_outbound_redirect_target('https://example.com/start', u) {
+			assert false, 'redirect guard must reject path evasion: ${u}'
+		} else {
+			assert err.msg().contains('ssrf_refused:')
+		}
+	}
+	// Multi-hop redirect server delivering /%2e%2e/secret on hop 2 must fail closed.
+	port, mut listener, srv_thread := net_test_start_mock_server(fn (req string) string {
+		if req.starts_with('GET /hop1 ') {
+			return 'HTTP/1.1 302 Found\r\nLocation: /hop2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+		}
+		if req.starts_with('GET /hop2 ') {
+			return 'HTTP/1.1 302 Found\r\nLocation: /%252e%252e/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+		}
+		return 'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+	}) or { panic(err) }
+	defer {
+		listener.close() or {}
+		srv_thread.wait()
+	}
+	mut wt_st := new_web_tools_state()
+	mut infra_st := infra.new_server_infra_state(infra.LogConfig{}, infra.TransportConfig{},
+		infra.ServerToolConfig{}, unsafe { nil })
+	out := execute_web_fetch_with_state('{"url":"http://127.0.0.1:${port}/hop1"}', WebToolsConfig{
+		allowed_nets: '127.0.0.0/8'
+	}, mut wt_st, mut infra_st)
+	assert out.contains('ssrf_refused'), 'expected multi-hop traversal redirect refusal, got: ${out}'
+
+	// RFC 3986 relative dot-segment normalization succeeds only for clean unencoded within-root hops.
+	assert resolve_redirect_url_rfc3986('https://example.com/a/b/page', '../next') == 'https://example.com/a/next'
+	assert resolve_redirect_url_rfc3986('https://example.com/a/b/page', './next?x=1') == 'https://example.com/a/b/next?x=1'
+	assert resolve_redirect_url_rfc3986('https://example.com/a/b/page', '../../dir/') == 'https://example.com/dir/'
+	for bad_rel in ['../../../etc/passwd', '/../secret', '../%2e%2e/secret', '/%252e%252e/secret'] {
+		resolved := resolve_redirect_url_rfc3986('https://example.com/a/page', bad_rel)
+		if _ := validate_outbound_redirect_target('https://example.com/a/page', resolved) {
+			assert false, 'expected bad redirect ${bad_rel} -> ${resolved} to fail closed'
+		}
+	}
+}

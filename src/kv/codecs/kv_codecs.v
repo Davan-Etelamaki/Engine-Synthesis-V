@@ -21,7 +21,19 @@ pub enum KvCodec {
 }
 
 pub fn parse_kv_codec_strict(raw string) !KvCodec {
-	match raw.trim_space().to_lower() {
+	norm := raw.trim_space().to_lower()
+	has_fp8_tok := norm.contains('e4m3') || norm.contains('e5m2') || norm.contains('fp8')
+		|| norm.contains('float8') || norm.contains('f8_') || norm.contains('_f8')
+		|| norm.contains('-f8') || norm.contains('=f8') || norm == 'f8'
+	has_q_scope := norm.starts_with('q_') || norm.starts_with('q-') || norm.starts_with('q=')
+		|| norm.ends_with('_q') || norm.ends_with('-q') || norm.contains('_q_')
+		|| norm.contains('-q-') || norm.contains('qkv') || norm.contains('_qk')
+		|| norm.contains('-qk') || norm.contains('qk_') || norm.contains('qk-')
+		|| norm.contains('query')
+	if has_fp8_tok && has_q_scope {
+		validate_attention_q_precision(norm)!
+	}
+	match norm {
 		'nvfp4', 'fp4' { return .nvfp4 }
 		'fp8', 'fp8_e4m3', 'e4m3', 'e4m3fn' { return .fp8_e4m3 }
 		'k8v8', 'int8', 'q8' { return .k8v8 }
@@ -93,6 +105,28 @@ pub fn kv_codec_bytes_per_token(c KvCodec, num_kv_layers int, num_kv_heads int, 
 
 // OCP FP8 E4M3FN conversion (1 sign, 4 exp bias 7, 3 mantissa, max normal 448.0, no Inf).
 pub const fp8_e4m3_max_val = f32(448.0)
+
+// validate_attention_q_precision enforces H266:
+// BF16 query (Q) has 0 mismatches across 2^16, whereas FP8-E4M3 Q quantization
+// adds +86% max_KL. Rejects any FP8/Float8/E4M3/E5M2 query quantization request
+// while K/V FP8-E4M3 codecs remain allowed via parse_kv_codec_strict.
+pub fn validate_attention_q_precision(q_precision string) ! {
+	norm := q_precision.trim_space().to_lower()
+	if norm.len == 0 {
+		return error('H266: attention query (Q) precision must be explicit (bf16/fp16/fp32); empty value rejected')
+	}
+	if norm.contains('e5m2') && !norm.contains('e4m3') {
+		return error('H266: FP8-E5M2 attention query (Q) quantization rejected (${q_precision}); use BF16/FP16/FP32 for Q (E4M3-Q adds +86% max_KL vs BF16 Q with 0 mismatches across 2^16; K/V FP8-E4M3 remains allowed)')
+	}
+	if norm.contains('e4m3') || norm.contains('fp8') || norm.contains('float8')
+		|| norm.contains('f8_') || norm.contains('_f8') || norm.contains('-f8')
+		|| norm.contains('=f8') || norm == 'f8' {
+		return error('H266: FP8/E4M3 attention query (Q) quantization rejected (${q_precision}); BF16 Q has 0 mismatches across 2^16 whereas E4M3-Q adds +86% max_KL (K/V FP8-E4M3 remains allowed)')
+	}
+	if norm !in ['bf16', 'bfloat16', 'fp16', 'f16', 'float16', 'fp32', 'f32', 'float32'] {
+		return error('H266: unsupported attention query (Q) precision: ${q_precision}')
+	}
+}
 
 // TurboQuant WHT-128 + 4-bit Lloyd-Max + 1-bit QJL Residual.
 // Optimal 16-level Lloyd-Max centroids for N(0, 1).

@@ -1,5 +1,5 @@
 // Scope: Unit tests for SGF compaction turn offloading and mixed-precision KV policy construction.
-// Targets: offload_compacted_turns_to_sgf, new_mixed_precision_kv_policy.
+// Targets: offload_compacted_turns_to_sgf, new_mixed_precision_kv_policy, parse_kv_codec_strict, validate_attention_q_precision.
 // Invariants: empty/whitespace turns write 0 entries; valid turns persist via SGF controller; out-of-range layer overrides ignored; num_layers >= 1.
 // Roofline: O(turns) SGF writes and O(overrides) map construction.
 module codecs
@@ -77,4 +77,54 @@ fn test_parse_kv_codec_strict_aliases_and_errors() {
 		assert false, 'expected error for blank KV codec'
 	}
 	assert splitmix64(0) != splitmix64(1)
+}
+
+fn test_h266_deny_fp8_q_allow_bf16_q_and_fp8_kv() {
+	// K/V FP8-E4M3 remains permitted alongside BF16/FP16/FP32 query precision.
+	for ok_kv in ['fp8', 'fp8_e4m3', 'e4m3', 'e4m3fn'] {
+		assert (parse_kv_codec_strict(ok_kv) or { panic('expected FP8 K/V allowed for ${ok_kv}: ${err}') }) == .fp8_e4m3
+	}
+	for ok_q in ['bf16', ' BF16 ', 'bfloat16', 'fp16', 'f16', 'float16', 'fp32', 'f32', 'float32'] {
+		validate_attention_q_precision(ok_q) or {
+			panic('expected Q precision ${ok_q} allowed: ${err}')
+		}
+	}
+	// Any FP8/Float8/E4M3/E5M2 query quantization request fails closed with H266 diagnostic.
+	for bad_q in ['fp8', 'fp8_e4m3', 'e4m3', 'e4m3fn', 'f8_e4m3', 'f8', 'float8', 'float8_q',
+		'q_fp8', 'fp8_q', 'q=fp8', 'q-fp8', 'fp8-q', 'fp8_q_kv', 'e4m3_qk', 'e4m3_q', 'q_e4m3',
+		'q_f8', 'qkv_fp8', 'fp8_qkv'] {
+		if _ := validate_attention_q_precision(bad_q) {
+			assert false, 'H266 must reject Q precision ${bad_q}'
+		} else {
+			assert err.msg().contains('H266'), 'expected H266 tag in error for ${bad_q}: ${err}'
+			assert err.msg().contains('+86% max_KL'), 'expected empirical citation for ${bad_q}: ${err}'
+		}
+	}
+	for bad_e5m2 in ['e5m2', 'fp8_e5m2', 'query_e5m2'] {
+		if _ := validate_attention_q_precision(bad_e5m2) {
+			assert false, 'H266 must reject E5M2 Q precision ${bad_e5m2}'
+		} else {
+			assert err.msg().contains('H266'), 'expected H266 tag for ${bad_e5m2}: ${err}'
+			assert err.msg().contains('FP8-E5M2'), 'expected distinct E5M2 wording for ${bad_e5m2}: ${err}'
+		}
+	}
+	// Empty and non-float Q precisions also fail closed.
+	for bad_other in ['', '   ', 'int8', 'nvfp4', 'q4'] {
+		if _ := validate_attention_q_precision(bad_other) {
+			assert false, 'H266 must reject non-float/empty Q precision ${bad_other}'
+		} else {
+			assert err.msg().contains('H266'), 'expected H266 tag for ${bad_other}: ${err}'
+		}
+	}
+	// parse_kv_codec_strict routes Q-scoped FP8/Float8/E4M3/E5M2 tokens through H266.
+	for bad_codec in ['fp8_q', 'q_fp8', '  Q_FP8  ', 'q=fp8', 'q-fp8', 'fp8-q', 'fp8_q_kv',
+		'e4m3_qk', ' E4M3_QK ', 'float8_q', '  FLOAT8_Q  ', 'q_f8', 'query_e5m2',
+		'e4m3_q', 'q_e4m3', 'e4m3fn_q', 'fp8_qkv', 'qkv_fp8',
+		'e4m3_qkv', 'fp8_e4m3_q', 'e4m3_query', 'f8_e4m3_q', 'e5m2_q'] {
+		if _ := parse_kv_codec_strict(bad_codec) {
+			assert false, 'H266 must reject Q-scoped codec ${bad_codec}'
+		} else {
+			assert err.msg().contains('H266'), 'expected H266 tag for codec ${bad_codec}: ${err}'
+		}
+	}
 }

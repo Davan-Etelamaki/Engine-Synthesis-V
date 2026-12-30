@@ -32,7 +32,7 @@ namespace {
 #include "moe_nvfp4_prefill_helpers.cuh"
 
 // Single-pass fused Gate (+Up if x_up_fp4 != nullptr) gather + FWHT-128 + NVFP4 quant + swizzled UE4M3 + tail zero-pad.
-// Grid: (B * n_pad, (hidden_dim + 511) / 512, 1), block: 128 (4 warps/CTA along hidden_dim).
+// Grid: (B * ceil128(n_pad), (hidden_dim + 511) / 512, 1), block: 128 (4 warps/CTA along hidden_dim).
 __global__ __launch_bounds__(128)
 void moe_gather_had_padded_nvfp4_kernel(
     const half* __restrict__ hidden_f16,
@@ -52,9 +52,10 @@ void moe_gather_had_padded_nvfp4_kernel(
     int use_4over6)
 {
     constexpr float r_scale = 0.088388347648f;
-    const int32_t slot = (int32_t)blockIdx.x;
-    const int32_t b = slot / n_pad;
-    const int32_t r = slot - b * n_pad;
+    const int32_t n_sf_pad = (n_pad + 127) & ~127;
+    const int32_t slot_sf = (int32_t)blockIdx.x;
+    const int32_t b = slot_sf / n_sf_pad;
+    const int32_t r = slot_sf - b * n_sf_pad;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int h_blk = (int)blockIdx.y * 4 + warp;
@@ -62,10 +63,25 @@ void moe_gather_had_padded_nvfp4_kernel(
     if (koff >= hidden_dim) return;
 
     const int32_t k_sf_tiles = hidden_dim >> 6;
-    const size_t sf_batch_stride = (size_t)((n_pad + 127) >> 7) * (size_t)k_sf_tiles * 512ULL;
-    const size_t fp4_off = (size_t)slot * (size_t)(hidden_dim >> 1) + (size_t)h_blk * 64ULL;
+    const size_t sf_batch_stride = (size_t)(n_sf_pad >> 7) * (size_t)k_sf_tiles * 512ULL;
     uint8_t* g_sf_batch = x_gate_sf + (size_t)b * sf_batch_stride;
     uint8_t* u_sf_batch = x_up_sf ? (x_up_sf + (size_t)b * sf_batch_stride) : nullptr;
+
+    // Zero cuBLASLt 128x4 swizzled scale-factor padding rows [n_pad, ceil128(n_pad)) without touching fp4 rows.
+    if (r >= n_pad) {
+        if (lane == 0 || lane == 16) {
+            const int32_t k_tile = h_blk * 2 + (lane >> 4);
+            const size_t sf_off = moe_nvfp4_sf_tile4_off(r, k_tile, k_sf_tiles);
+            *reinterpret_cast<uint32_t*>(g_sf_batch + sf_off) = 0u;
+            if (u_sf_batch) {
+                *reinterpret_cast<uint32_t*>(u_sf_batch + sf_off) = 0u;
+            }
+        }
+        return;
+    }
+
+    const int32_t slot = b * n_pad + r;
+    const size_t fp4_off = (size_t)slot * (size_t)(hidden_dim >> 1) + (size_t)h_blk * 64ULL;
 
     if (r >= d_batch_counts[b]) {
         if ((lane & 1) == 0) {
@@ -100,8 +116,7 @@ void moe_gather_had_padded_nvfp4_kernel(
     const half* src = hidden_f16 + (int64_t)sh_row * hidden_dim + koff;
     const es_half4 x_raw = es_load_128_half_warp(src, lane);
 
-    {
-        const half* suh = sh_g_suh;
+    auto quant_branch = [&](const half* suh, uint8_t* dst_fp4, uint8_t* dst_sf) {
         float o0, o1, o2, o3;
         if (suh) {
             es_half4 s = es_load_128_half_warp(suh + koff, lane);
@@ -125,35 +140,12 @@ void moe_gather_had_padded_nvfp4_kernel(
             o2 = f23.x;
             o3 = f23.y;
         }
-        moe_warp_quant128_nvfp4(o0, o1, o2, o3, lane, x_gate_fp4 + fp4_off, g_sf_batch, r, h_blk, k_sf_tiles, use_4over6);
-    }
+        moe_warp_quant128_nvfp4(o0, o1, o2, o3, lane, dst_fp4, dst_sf, r, h_blk, k_sf_tiles, use_4over6);
+    };
 
+    quant_branch(sh_g_suh, x_gate_fp4 + fp4_off, g_sf_batch);
     if (x_up_fp4) {
-        const half* suh = sh_u_suh;
-        float o0, o1, o2, o3;
-        if (suh) {
-            es_half4 s = es_load_128_half_warp(suh + koff, lane);
-            es_half4 v;
-            v.x = __hmul2(x_raw.x, s.x);
-            v.y = __hmul2(x_raw.y, s.y);
-            float2 f01 = __half22float2(v.x);
-            float2 f23 = __half22float2(v.y);
-            float s0 = f01.x + f01.y, d0 = f01.x - f01.y, s1 = f23.x + f23.y, d1 = f23.x - f23.y;
-            float h0 = s0 + s1, h1 = d0 + d1, h2 = s0 - s1, h3 = d0 - d1;
-            es_shuffle_had_f4x32(h0, h1, h2, h3, lane);
-            o0 = h0 * r_scale;
-            o1 = h1 * r_scale;
-            o2 = h2 * r_scale;
-            o3 = h3 * r_scale;
-        } else {
-            float2 f01 = __half22float2(x_raw.x);
-            float2 f23 = __half22float2(x_raw.y);
-            o0 = f01.x;
-            o1 = f01.y;
-            o2 = f23.x;
-            o3 = f23.y;
-        }
-        moe_warp_quant128_nvfp4(o0, o1, o2, o3, lane, x_up_fp4 + fp4_off, u_sf_batch, r, h_blk, k_sf_tiles, use_4over6);
+        quant_branch(sh_u_suh, x_up_fp4 + fp4_off, u_sf_batch);
     }
 }
 
@@ -566,11 +558,12 @@ static cudaError_t launch_moe_reconstruct_nvfp4_batch(
 }
 
 // Two-level dynamic-token + dynamic-group ceiling E4M3 SwiGLU + down_suh + NVFP4 quantizer.
-// One CTA (4 warps = 128 threads) per padded row slot:
+// One CTA (4 warps = 128 threads) per padded row slot in [0, B * ceil128(n_pad)):
+//   Rows in [n_pad, ceil128(n_pad)) zero their 128x4 swizzled scale-factor tail only.
 //   Pass 1 computes exact row-wide max M3BF16 via REDUX warp-max + cross-warp SMEM reduction
 //   to determine the exact power-of-two per-token scale (preventing >336.0 SwiGLU outlier clipping).
 //   Pass 2 quantizes all 128-element chunks with ceiling E4M3 scales and emits row_token_scales[slot].
-// Grid: (B * n_pad, 1, 1), block: 128.
+// Grid: (B * ceil128(n_pad), 1, 1), block: 128.
 __global__ __launch_bounds__(128)
 void moe_svh_swiglu_dsuh_padded_nvfp4_kernel(
     const half* __restrict__ gate_in,
@@ -591,16 +584,30 @@ void moe_svh_swiglu_dsuh_padded_nvfp4_kernel(
     constexpr float r_scale = 0.088388347648f;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int32_t slot = (int32_t)blockIdx.x;
-    if (slot >= B * n_pad) return;
+    const int32_t n_sf_pad = (n_pad + 127) & ~127;
+    const int32_t slot_sf = (int32_t)blockIdx.x;
+    if (slot_sf >= B * n_sf_pad) return;
 
     const int32_t chunks_per_row = inter_dim >> 7;
-    const int32_t b = slot / n_pad;
-    const int32_t r = slot - b * n_pad;
+    const int32_t b = slot_sf / n_sf_pad;
+    const int32_t r = slot_sf - b * n_sf_pad;
 
     const int32_t k_sf_tiles = inter_dim >> 6;
-    const size_t sf_batch_stride = (size_t)((n_pad + 127) >> 7) * (size_t)k_sf_tiles * 512ULL;
+    const size_t sf_batch_stride = (size_t)(n_sf_pad >> 7) * (size_t)k_sf_tiles * 512ULL;
     uint8_t* sf_batch = act_sf + (size_t)b * sf_batch_stride;
+
+    if (r >= n_pad) {
+        for (int32_t h_blk = warp; h_blk < chunks_per_row; h_blk += 4) {
+            if (lane == 0 || lane == 16) {
+                const int32_t k_tile = h_blk * 2 + (lane >> 4);
+                const size_t sf_off = moe_nvfp4_sf_tile4_off(r, k_tile, k_sf_tiles);
+                *reinterpret_cast<uint32_t*>(sf_batch + sf_off) = 0u;
+            }
+        }
+        return;
+    }
+
+    const int32_t slot = b * n_pad + r;
 
     if (r >= d_batch_counts[b]) {
         if (threadIdx.x == 0 && row_token_scales) {
@@ -1013,6 +1020,75 @@ static bool run_moe_nvfp4_gemm(
     return true;
 }
 
+}  // namespace
+
+namespace es_internal {
+
+cudaError_t launch_moe_gather_had_padded_nvfp4(
+    cudaStream_t stream,
+    const half* hidden_f16,
+    const int32_t* sorted_pairs,
+    const int32_t* d_batch_eids,
+    const int32_t* d_batch_pair_off,
+    const int32_t* d_batch_counts,
+    const void* const* d_gate_suh,
+    const void* const* d_up_suh,
+    uint8_t* x_gate_fp4,
+    uint8_t* x_gate_sf,
+    uint8_t* x_up_fp4,
+    uint8_t* x_up_sf,
+    int32_t B,
+    int32_t n_pad,
+    int32_t hidden_dim,
+    int32_t top_k,
+    int use_4over6)
+{
+    if (B <= 0 || n_pad <= 0 || hidden_dim <= 0 || (hidden_dim & 127) != 0 || top_k <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    const int32_t n_sf_pad = (n_pad + 127) & ~127;
+    const int32_t hid_blk = (hidden_dim + 511) / 512;
+    dim3 gather_grid((unsigned)(B * n_sf_pad), (unsigned)hid_blk, 1);
+    moe_gather_had_padded_nvfp4_kernel<<<gather_grid, 128, 0, stream>>>(
+        hidden_f16, sorted_pairs, d_batch_eids, d_batch_pair_off, d_batch_counts,
+        d_gate_suh, d_up_suh, x_gate_fp4, x_gate_sf, x_up_fp4, x_up_sf,
+        n_pad, hidden_dim, top_k, use_4over6);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_moe_svh_swiglu_dsuh_padded_nvfp4(
+    cudaStream_t stream,
+    const half* gate_in,
+    const half* up_in,
+    const int32_t* d_batch_eids,
+    const int32_t* d_batch_counts,
+    const void* const* d_gate_svh,
+    const void* const* d_up_svh,
+    const void* const* d_down_suh,
+    uint8_t* act_fp4,
+    uint8_t* act_sf,
+    float* row_token_scales,
+    int32_t B,
+    int32_t n_pad,
+    int32_t inter_dim,
+    int use_4over6)
+{
+    if (B <= 0 || n_pad <= 0 || inter_dim <= 0 || (inter_dim & 127) != 0) {
+        return cudaErrorInvalidValue;
+    }
+    const int32_t n_sf_pad = (n_pad + 127) & ~127;
+    const unsigned act_blocks = (unsigned)(B * n_sf_pad);
+    moe_svh_swiglu_dsuh_padded_nvfp4_kernel<<<act_blocks, 128, 0, stream>>>(
+        gate_in, up_in, d_batch_eids, d_batch_counts,
+        d_gate_svh, d_up_svh, d_down_suh,
+        act_fp4, act_sf, row_token_scales, B, n_pad, inter_dim, use_4over6);
+    return cudaGetLastError();
+}
+
+}  // namespace es_internal
+
+namespace {
+
 template <int cb>
 static bool try_moe_exl3_nvfp4_prefill_impl(
     MoeRuntimeWorkspace& ws,
@@ -1218,7 +1294,6 @@ static bool try_moe_exl3_nvfp4_prefill_impl(
     half* gate_out = ws.cublas_inter_buf;
     half* up_out = ws.cublas_inter_buf + peak_padded_rows * (size_t)inter_dim;
 
-    const int32_t hid_blk = (hidden_dim + 511) / 512;
     const int32_t gu_ntiles = inter_dim >> 4;
     const int32_t gu_k64 = hidden_dim >> 6;
     const int32_t dn_ntiles = hidden_dim >> 4;
@@ -1241,13 +1316,11 @@ static bool try_moe_exl3_nvfp4_prefill_impl(
         dim3 gu_recon_grid((unsigned)gu_ntiles, (unsigned)gu_k64, (unsigned)B);
         dim3 dn_recon_grid((unsigned)dn_ntiles, (unsigned)dn_k64, (unsigned)B);
 
-        // 1. Single-pass fused Gate (+Up) gather + FWHT-128 + NVFP4 quant + swizzled UE4M3 + tail zero-pad.
-        dim3 gather_grid((unsigned)(B * n_pad), (unsigned)hid_blk, 1);
-        moe_gather_had_padded_nvfp4_kernel<<<gather_grid, 128, 0, stream>>>(
-            hidden_f16, ws.sorted_pairs, d_eids_b, d_poff_b, d_cnts_b,
+        // 1. Single-pass fused Gate (+Up) gather + FWHT-128 + NVFP4 quant + swizzled UE4M3 + [n_pad, ceil128(n_pad)) SF tail zero-pad.
+        cudaError_t err = es_internal::launch_moe_gather_had_padded_nvfp4(
+            stream, hidden_f16, ws.sorted_pairs, d_eids_b, d_poff_b, d_cnts_b,
             d_gate_suh, d_up_suh, x_gate_fp4, x_gate_sf, x_up_fp4, x_up_sf,
-            n_pad, hidden_dim, top_k, use_4over6);
-        cudaError_t err = cudaGetLastError();
+            B, n_pad, hidden_dim, top_k, use_4over6);
         if (err != cudaSuccess) { *out_err = err; return true; }
 
         // 2. Reconstruct Gate weights directly to NVFP4 + swizzled UE4M3 + GEMM.
@@ -1286,16 +1359,12 @@ static bool try_moe_exl3_nvfp4_prefill_impl(
             return true;
         }
 
-        // 4. Two-level dynamic-token + ceiling E4M3 fused gate_svh + up_svh + SwiGLU + down_suh + NVFP4 quant.
-        {
-            const unsigned act_blocks = (unsigned)(B * n_pad);
-            moe_svh_swiglu_dsuh_padded_nvfp4_kernel<<<act_blocks, 128, 0, stream>>>(
-                gate_out, up_out, d_eids_b, d_cnts_b,
-                d_gate_svh, d_up_svh, d_down_suh,
-                x_gate_fp4, x_gate_sf, row_token_scales, B, n_pad, inter_dim, use_4over6);
-            err = cudaGetLastError();
-            if (err != cudaSuccess) { *out_err = err; return true; }
-        }
+        // 4. Two-level dynamic-token + ceiling E4M3 fused gate_svh + up_svh + SwiGLU + down_suh + NVFP4 quant + SF tail zero-pad.
+        err = es_internal::launch_moe_svh_swiglu_dsuh_padded_nvfp4(
+            stream, gate_out, up_out, d_eids_b, d_cnts_b,
+            d_gate_svh, d_up_svh, d_down_suh,
+            x_gate_fp4, x_gate_sf, row_token_scales, B, n_pad, inter_dim, use_4over6);
+        if (err != cudaSuccess) { *out_err = err; return true; }
 
         // 5. Reconstruct Down weights directly to NVFP4 + GEMM into down_out_f16 + outlier row rescale.
         err = launch_moe_reconstruct_nvfp4_batch<cb>(

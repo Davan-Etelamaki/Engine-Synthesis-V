@@ -15,6 +15,80 @@ const md_max_dom_depth = 2048
 const md_max_dom_nodes = 131_072
 const md_hidden_json_min_bytes = 512
 const md_max_table_cols = 64
+const md_max_conversion_ops = 262_144
+const md_max_text_scan_ops = 262_144
+const md_max_text_scan_bytes = 4 * 1024 * 1024
+const md_max_output_bytes = 1 * 1024 * 1024
+
+struct MdCostMeter {
+mut:
+	max_conv_ops   int = md_max_conversion_ops
+	max_scan_ops   int = md_max_text_scan_ops
+	max_scan_bytes int = md_max_text_scan_bytes
+	max_out_bytes  int = md_max_output_bytes
+	conv_ops       int
+	scan_ops       int
+	scan_bytes     int
+	out_bytes      int
+	exhausted      bool
+}
+
+fn (mut m MdCostMeter) charge_conv(ops int) bool {
+	if m.exhausted {
+		return false
+	}
+	if ops < 0 {
+		m.exhausted = true
+		return false
+	}
+	if ops > 0 && (m.conv_ops > m.max_conv_ops - ops) {
+		m.conv_ops = m.max_conv_ops
+		m.exhausted = true
+		return false
+	}
+	m.conv_ops += ops
+	return true
+}
+
+fn (mut m MdCostMeter) charge_scan(ops int, bytes int) bool {
+	if m.exhausted {
+		return false
+	}
+	if ops < 0 || bytes < 0 {
+		m.exhausted = true
+		return false
+	}
+	if ops > 0 && (m.scan_ops > m.max_scan_ops - ops) {
+		m.scan_ops = m.max_scan_ops
+		m.exhausted = true
+		return false
+	}
+	if bytes > 0 && (m.scan_bytes > m.max_scan_bytes - bytes) {
+		m.scan_bytes = m.max_scan_bytes
+		m.exhausted = true
+		return false
+	}
+	m.scan_ops += ops
+	m.scan_bytes += bytes
+	return true
+}
+
+fn (mut m MdCostMeter) charge_out(bytes int) bool {
+	if m.exhausted {
+		return false
+	}
+	if bytes < 0 {
+		m.exhausted = true
+		return false
+	}
+	if bytes > 0 && (m.out_bytes > m.max_out_bytes - bytes) {
+		m.out_bytes = m.max_out_bytes
+		m.exhausted = true
+		return false
+	}
+	m.out_bytes += bytes
+	return true
+}
 
 enum HtmlNodeKind {
 	document
@@ -163,7 +237,31 @@ fn find_tag_close(s string, start int) int {
 	return -1
 }
 
-fn parse_html_to_arena(raw string) HtmlArena {
+fn find_ascii_ci_after(s string, lower_pat string, start int) ?int {
+	if lower_pat.len == 0 || start < 0 || start + lower_pat.len > s.len {
+		return none
+	}
+	limit := s.len - lower_pat.len
+	for i := start; i <= limit; i++ {
+		mut matched := true
+		for j := 0; j < lower_pat.len; j++ {
+			mut c := s[i + j]
+			if c >= `A` && c <= `Z` {
+				c += 32
+			}
+			if c != lower_pat[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return none
+}
+
+fn parse_html_to_arena(raw string, mut meter MdCostMeter) HtmlArena {
 	mut arena := HtmlArena{
 		nodes: []HtmlNode{cap: 128}
 	}
@@ -175,10 +273,13 @@ fn parse_html_to_arena(raw string) HtmlArena {
 	mut i := 0
 	n := raw.len
 	for i < n {
+		if !meter.charge_scan(1, 0) {
+			break
+		}
 		lt := raw.index_after('<', i) or {
 			if i < n {
 				txt := raw[i..]
-				if txt.len > 0 {
+				if txt.len > 0 && meter.charge_scan(0, txt.len) {
 					tid := arena.add_node(&HtmlNode{
 						kind: .text
 						text: txt
@@ -192,6 +293,9 @@ fn parse_html_to_arena(raw string) HtmlArena {
 		}
 		if lt > i {
 			txt := raw[i..lt]
+			if !meter.charge_scan(0, txt.len) {
+				break
+			}
 			tid := arena.add_node(&HtmlNode{
 				kind: .text
 				text: txt
@@ -228,7 +332,9 @@ fn parse_html_to_arena(raw string) HtmlArena {
 			// Pop up to matching tag on stack (keep root at index 0)
 			for k := stack.len - 1; k >= 1; k-- {
 				if arena.nodes[stack[k]].tag == close_tag {
-					stack = stack[..k].clone()
+					for stack.len > k {
+						stack.delete_last()
+					}
 					break
 				}
 			}
@@ -268,12 +374,11 @@ fn parse_html_to_arena(raw string) HtmlArena {
 			arena.append_child(stack[stack.len - 1], elem_id)
 		}
 		i = gt + 1
-		// Raw-text elements: skip directly to matching closing tag
+		// Raw-text elements: skip directly to matching closing tag (zero whole-tail lowercase alloc).
 		if is_raw_text_html_tag(tag_name) && !self_closing {
 			close_pat := '</${tag_name}'
-			lower_tail := raw[i..].to_lower()
-			if rel := lower_tail.index(close_pat) {
-				close_gt := raw.index_after('>', i + rel + close_pat.len) or { n - 1 }
+			if close_pos := find_ascii_ci_after(raw, close_pat, i) {
+				close_gt := raw.index_after('>', close_pos + close_pat.len) or { n - 1 }
 				i = close_gt + 1
 			} else {
 				i = n
@@ -370,14 +475,20 @@ fn is_widget_fallback_element(node &HtmlNode) bool {
 	return false
 }
 
-fn extract_svg_title_text(arena &HtmlArena, svg_idx int) string {
+fn extract_svg_title_text(arena &HtmlArena, svg_idx int, mut meter MdCostMeter) string {
 	mut child := arena.nodes[svg_idx].first_child
 	for child >= 0 {
+		if !meter.charge_scan(1, 0) {
+			break
+		}
 		cn := arena.nodes[child]
 		if cn.kind == .element && cn.tag == 'title' {
 			mut sb := strings.new_builder(64)
 			mut tc := cn.first_child
 			for tc >= 0 {
+				if !meter.charge_scan(1, arena.nodes[tc].text.len) {
+					break
+				}
 				if arena.nodes[tc].kind == .text {
 					sb.write_string(decode_html_entities(arena.nodes[tc].text))
 				}
@@ -393,33 +504,42 @@ fn extract_svg_title_text(arena &HtmlArena, svg_idx int) string {
 	return ''
 }
 
-fn extract_fallback_label(arena &HtmlArena, idx int) string {
+fn extract_fallback_label(arena &HtmlArena, idx int, mut meter MdCostMeter) string {
 	node := arena.nodes[idx]
 	if al := node.attrs['aria-label'] {
+		if !meter.charge_scan(1, al.len) {
+			return ''
+		}
 		c := collapse_whitespace(al)
 		if c.len > 0 {
 			return c
 		}
 	}
 	if ti := node.attrs['title'] {
+		if !meter.charge_scan(1, ti.len) {
+			return ''
+		}
 		c := collapse_whitespace(ti)
 		if c.len > 0 {
 			return c
 		}
 	}
 	if node.tag == 'svg' {
-		return extract_svg_title_text(arena, idx)
+		return extract_svg_title_text(arena, idx, mut meter)
 	}
 	return ''
 }
 
 // collect_referenced_anchors performs Pass 1 iteratively to record all anchor IDs
 // referenced by local #fragment links or table headers="..." attributes.
-fn collect_referenced_anchors(arena &HtmlArena) map[string]bool {
+fn collect_referenced_anchors(arena &HtmlArena, mut meter MdCostMeter) map[string]bool {
 	mut refs := map[string]bool{}
 	for node in arena.nodes {
 		if node.kind != .element {
 			continue
+		}
+		if !meter.charge_scan(1, 0) {
+			break
 		}
 		if href := node.attrs['href'] {
 			h := href.trim_space()
@@ -461,12 +581,15 @@ fn compute_code_fence(code string, info string) (string, string) {
 	return strings.repeat(marker, fence_len), clean_info
 }
 
-fn collect_code_text_iterative(arena &HtmlArena, root_idx int) string {
+fn collect_code_text_iterative(arena &HtmlArena, root_idx int, mut meter MdCostMeter) string {
 	mut sb := strings.new_builder(256)
 	mut stack := []int{cap: 32}
 	mut child := arena.nodes[root_idx].first_child
 	mut rev := []int{}
 	for child >= 0 {
+		if !meter.charge_scan(1, 0) {
+			break
+		}
 		rev << child
 		child = arena.nodes[child].next_sibling
 	}
@@ -477,6 +600,9 @@ fn collect_code_text_iterative(arena &HtmlArena, root_idx int) string {
 		idx := stack[stack.len - 1]
 		stack.delete_last()
 		node := arena.nodes[idx]
+		if !meter.charge_scan(1, node.text.len) {
+			break
+		}
 		if node.kind == .text {
 			sb.write_string(decode_html_entities(node.text))
 			continue
@@ -492,6 +618,9 @@ fn collect_code_text_iterative(arena &HtmlArena, root_idx int) string {
 			mut c := node.first_child
 			mut children := []int{}
 			for c >= 0 {
+				if !meter.charge_scan(1, 0) {
+					break
+				}
 				children << c
 				c = arena.nodes[c].next_sibling
 			}
@@ -529,12 +658,15 @@ fn escape_gfm_cell(raw string) string {
 	return collapsed.replace('|', '\\|')
 }
 
-fn collect_plain_text_iterative(arena &HtmlArena, root_idx int) string {
+fn collect_plain_text_iterative(arena &HtmlArena, root_idx int, mut meter MdCostMeter) string {
 	mut sb := strings.new_builder(64)
 	mut stack := []int{cap: 16}
 	mut c := arena.nodes[root_idx].first_child
 	mut rev := []int{}
 	for c >= 0 {
+		if !meter.charge_scan(1, 0) {
+			break
+		}
 		rev << c
 		c = arena.nodes[c].next_sibling
 	}
@@ -545,6 +677,9 @@ fn collect_plain_text_iterative(arena &HtmlArena, root_idx int) string {
 		idx := stack[stack.len - 1]
 		stack.delete_last()
 		node := arena.nodes[idx]
+		if !meter.charge_scan(1, node.text.len) {
+			break
+		}
 		if node.kind == .text {
 			sb.write_string(decode_html_entities(node.text))
 			continue
@@ -560,6 +695,9 @@ fn collect_plain_text_iterative(arena &HtmlArena, root_idx int) string {
 			mut ch := node.first_child
 			mut kids := []int{}
 			for ch >= 0 {
+				if !meter.charge_scan(1, 0) {
+					break
+				}
 				kids << ch
 				ch = arena.nodes[ch].next_sibling
 			}
@@ -575,7 +713,7 @@ fn collect_plain_text_iterative(arena &HtmlArena, root_idx int) string {
 // Rejects colspan/rowspan > 1 (falling back to plain rows), escapes pipes and
 // newlines, synthesizes an empty header when <thead> is absent, and normalizes
 // column counts across rows.
-fn render_gfm_table_iterative(arena &HtmlArena, table_idx int) string {
+fn render_gfm_table_iterative(arena &HtmlArena, table_idx int, mut meter MdCostMeter) string {
 	mut head_rows := [][]string{}
 	mut body_rows := [][]string{}
 	mut has_span := false
@@ -586,6 +724,9 @@ fn render_gfm_table_iterative(arena &HtmlArena, table_idx int) string {
 	mut stack_idx := [table_idx]
 	mut stack_head := [false]
 	for stack_idx.len > 0 {
+		if !meter.charge_scan(1, 0) {
+			break
+		}
 		cur := stack_idx[stack_idx.len - 1]
 		in_h := stack_head[stack_head.len - 1]
 		stack_idx.delete_last()
@@ -603,6 +744,9 @@ fn render_gfm_table_iterative(arena &HtmlArena, table_idx int) string {
 		mut c := node.first_child
 		mut kids := []int{}
 		for c >= 0 {
+			if !meter.charge_scan(1, 0) {
+				break
+			}
 			if arena.nodes[c].kind == .element {
 				kids << c
 			}
@@ -616,10 +760,16 @@ fn render_gfm_table_iterative(arena &HtmlArena, table_idx int) string {
 
 	mut max_cols := 0
 	for ri, r_idx in row_nodes {
+		if meter.exhausted {
+			break
+		}
 		mut cells := []string{}
 		mut all_th := true
 		mut c := arena.nodes[r_idx].first_child
 		for c >= 0 {
+			if !meter.charge_scan(1, 0) {
+				break
+			}
 			cn := arena.nodes[c]
 			if cn.kind == .element && (cn.tag == 'td' || cn.tag == 'th') {
 				if cn.tag != 'th' {
@@ -630,7 +780,7 @@ fn render_gfm_table_iterative(arena &HtmlArena, table_idx int) string {
 				if cs > 1 || rs > 1 {
 					has_span = true
 				}
-				cells << escape_gfm_cell(collect_plain_text_iterative(arena, c))
+				cells << escape_gfm_cell(collect_plain_text_iterative(arena, c, mut meter))
 			}
 			c = cn.next_sibling
 		}
@@ -653,39 +803,73 @@ fn render_gfm_table_iterative(arena &HtmlArena, table_idx int) string {
 	if max_cols == 0 {
 		return ''
 	}
-	mut sb := strings.new_builder(256)
+	rem_out := meter.max_out_bytes - meter.out_bytes
+	if rem_out <= 0 {
+		meter.exhausted = true
+		return ''
+	}
+	mut sb := strings.new_builder(if rem_out < 256 { rem_out } else { 256 })
 	if has_span {
 		// Safe plain-row fallback when spanned cells prevent faithful GFM alignment.
 		for r in head_rows {
-			sb.write_string(r.join(' | '))
-			sb.write_u8(`\n`)
+			line := r.join(' | ') + '\n'
+			if sb.len + line.len > rem_out {
+				meter.exhausted = true
+				break
+			}
+			sb.write_string(line)
 		}
 		for r in body_rows {
-			sb.write_string(r.join(' | '))
-			sb.write_u8(`\n`)
+			if meter.exhausted {
+				break
+			}
+			line := r.join(' | ') + '\n'
+			if sb.len + line.len > rem_out {
+				meter.exhausted = true
+				break
+			}
+			sb.write_string(line)
 		}
 		return sb.str().trim_space()
 	}
 	// Synthesize empty header row if <thead> was absent
 	header := if head_rows.len > 0 { head_rows[0] } else { []string{len: max_cols, init: ''} }
-	write_gfm_row(mut sb, header, max_cols)
-	sb.write_u8(`|`)
-	for _ in 0 .. max_cols {
-		sb.write_string(' --- |')
+	if !write_gfm_row_bounded(mut sb, header, max_cols, rem_out) {
+		meter.exhausted = true
+		return sb.str().trim_space()
 	}
-	sb.write_u8(`\n`)
+	sep := '|' + ' --- |'.repeat(max_cols) + '\n'
+	if sb.len + sep.len > rem_out {
+		meter.exhausted = true
+		return sb.str().trim_space()
+	}
+	sb.write_string(sep)
 	if head_rows.len > 1 {
 		for r in head_rows[1..] {
-			write_gfm_row(mut sb, r, max_cols)
+			if !write_gfm_row_bounded(mut sb, r, max_cols, rem_out) {
+				meter.exhausted = true
+				return sb.str().trim_space()
+			}
 		}
 	}
 	for r in body_rows {
-		write_gfm_row(mut sb, r, max_cols)
+		if !write_gfm_row_bounded(mut sb, r, max_cols, rem_out) {
+			meter.exhausted = true
+			return sb.str().trim_space()
+		}
 	}
 	return sb.str().trim_space()
 }
 
-fn write_gfm_row(mut sb strings.Builder, cells []string, cols int) {
+fn write_gfm_row_bounded(mut sb strings.Builder, cells []string, cols int, max_bytes int) bool {
+	mut need := 2
+	for i in 0 .. cols {
+		cell_len := if i < cells.len { cells[i].len } else { 0 }
+		need += cell_len + 3
+	}
+	if sb.len + need > max_bytes {
+		return false
+	}
 	sb.write_u8(`|`)
 	for i in 0 .. cols {
 		cell := if i < cells.len { cells[i] } else { '' }
@@ -694,6 +878,7 @@ fn write_gfm_row(mut sb strings.Builder, cells []string, cols int) {
 		sb.write_string(' |')
 	}
 	sb.write_u8(`\n`)
+	return true
 }
 
 struct MdWriter {
@@ -702,10 +887,14 @@ mut:
 	content_rev int
 	at_line_mid bool
 	last_byte   u8
+	meter       &MdCostMeter = unsafe { nil }
 }
 
 fn (mut w MdWriter) write_visible(s string) {
 	if s.len == 0 {
+		return
+	}
+	if w.meter != unsafe { nil } && !w.meter.charge_out(s.len) {
 		return
 	}
 	w.sb.write_string(s)
@@ -723,6 +912,9 @@ fn (mut w MdWriter) write_structural(s string) {
 	if s.len == 0 {
 		return
 	}
+	if w.meter != unsafe { nil } && !w.meter.charge_out(s.len) {
+		return
+	}
 	w.sb.write_string(s)
 	w.last_byte = s[s.len - 1]
 	w.at_line_mid = w.last_byte != `\n`
@@ -738,10 +930,16 @@ fn (mut w MdWriter) ensure_blank_line() {
 		return
 	}
 	if w.at_line_mid {
+		if w.meter != unsafe { nil } && !w.meter.charge_out(2) {
+			return
+		}
 		w.sb.write_string('\n\n')
 		w.at_line_mid = false
 		w.last_byte = `\n`
 	} else {
+		if w.meter != unsafe { nil } && !w.meter.charge_out(1) {
+			return
+		}
 		w.sb.write_u8(`\n`)
 		w.last_byte = `\n`
 	}
@@ -851,15 +1049,27 @@ fn sanitize_markdown_href(raw_href string) string {
 
 // html_to_markdown_synth converts raw HTML into clean Markdown using a zero-recursion
 // iterative task stack with watermark fallbacks, hidden-JSON pruning, dynamic code
-// fences, safe GFM tables, and referenced-only anchor preservation.
+// fences, safe GFM tables, referenced-only anchor preservation, and dual cost metering.
 pub fn html_to_markdown_synth(raw_html string) string {
+	mut meter := &MdCostMeter{}
+	return html_to_markdown_synth_with_meter(raw_html, mut meter)
+}
+
+fn html_to_markdown_synth_with_meter(raw_html string, mut meter MdCostMeter) string {
 	if raw_html.trim_space().len == 0 {
 		return ''
 	}
-	arena := parse_html_to_arena(raw_html)
-	referenced_ids := collect_referenced_anchors(&arena)
+	arena := parse_html_to_arena(raw_html, mut meter)
+	if meter.exhausted {
+		return ''
+	}
+	referenced_ids := collect_referenced_anchors(&arena, mut meter)
+	if meter.exhausted {
+		return ''
+	}
 	mut w := MdWriter{
-		sb: strings.new_builder(if raw_html.len > 4096 { 4096 } else { raw_html.len })
+		sb:    strings.new_builder(if raw_html.len > 4096 { 4096 } else { raw_html.len })
+		meter: meter
 	}
 	mut tasks := []MdTask{cap: 128}
 	tasks << MdTask{
@@ -869,6 +1079,9 @@ pub fn html_to_markdown_synth(raw_html string) string {
 	}
 
 	for tasks.len > 0 {
+		if !meter.charge_conv(1) {
+			break
+		}
 		task := tasks[tasks.len - 1]
 		tasks.delete_last()
 
@@ -935,6 +1148,9 @@ pub fn html_to_markdown_synth(raw_html string) string {
 					continue
 				}
 				if node.kind == .text {
+					if !meter.charge_scan(1, node.text.len) {
+						break
+					}
 					decoded := collapse_whitespace(decode_html_entities(node.text))
 					if decoded.len > 0 {
 						if w.needs_word_space() {
@@ -960,7 +1176,10 @@ pub fn html_to_markdown_synth(raw_html string) string {
 				}
 				// Special self-contained elements
 				if tag == 'pre' {
-					code_txt := collect_code_text_iterative(&arena, task.node).trim('\r\n')
+					code_txt := collect_code_text_iterative(&arena, task.node, mut meter).trim('\r\n')
+					if meter.exhausted {
+						break
+					}
 					lang := extract_code_lang(&arena, task.node)
 					fence, clean_lang := compute_code_fence(code_txt, lang)
 					w.ensure_blank_line()
@@ -970,7 +1189,10 @@ pub fn html_to_markdown_synth(raw_html string) string {
 					continue
 				}
 				if tag == 'table' {
-					tbl := render_gfm_table_iterative(&arena, task.node)
+					tbl := render_gfm_table_iterative(&arena, task.node, mut meter)
+					if meter.exhausted {
+						break
+					}
 					if tbl.len > 0 {
 						w.ensure_blank_line()
 						w.write_visible(tbl)
@@ -980,7 +1202,10 @@ pub fn html_to_markdown_synth(raw_html string) string {
 				}
 				if tag == 'svg' {
 					// Emit fallback label (aria-label / title / <title>) without dumping raw SVG paths
-					lbl := extract_fallback_label(&arena, task.node)
+					lbl := extract_fallback_label(&arena, task.node, mut meter)
+					if meter.exhausted {
+						break
+					}
 					if lbl.len > 0 {
 						if w.at_line_mid {
 							w.write_structural(' ')
@@ -1013,7 +1238,10 @@ pub fn html_to_markdown_synth(raw_html string) string {
 				// Block & inline formatting prefixes + unwind tasks
 				mut fallback_label := ''
 				if is_widget_fallback_element(&node) {
-					fallback_label = extract_fallback_label(&arena, task.node)
+					fallback_label = extract_fallback_label(&arena, task.node, mut meter)
+					if meter.exhausted {
+						break
+					}
 				}
 				before_rev := w.content_rev
 

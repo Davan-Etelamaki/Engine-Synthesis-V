@@ -16,6 +16,7 @@ const mcp_max_id_bytes = 128
 const mcp_max_passages = 256
 const mcp_max_session_id_bytes = 128
 const mcp_max_sessions = 1024
+const mcp_max_sessions_per_caller = 16
 const mcp_session_ttl_ns = i64(3600) * 1_000_000_000
 const mcp_session_max_lifetime_ns = i64(24) * 3600 * 1_000_000_000
 const mcp_session_header = 'Mcp-Session-Id'
@@ -54,17 +55,19 @@ struct McpSessionBinding {
 @[heap]
 pub struct McpSessionPinTable {
 mut:
-	mu          sync.Mutex
-	sessions    map[string]McpSessionBinding
-	ttl_ns      i64 = mcp_session_ttl_ns
-	max_entries int = mcp_max_sessions
+	mu             sync.Mutex
+	sessions       map[string]McpSessionBinding
+	ttl_ns         i64 = mcp_session_ttl_ns
+	max_entries    int = mcp_max_sessions
+	max_per_caller int = mcp_max_sessions_per_caller
 }
 
 pub fn new_mcp_session_pin_table() &McpSessionPinTable {
 	return &McpSessionPinTable{
-		sessions:    map[string]McpSessionBinding{}
-		ttl_ns:      mcp_session_ttl_ns
-		max_entries: mcp_max_sessions
+		sessions:       map[string]McpSessionBinding{}
+		ttl_ns:         mcp_session_ttl_ns
+		max_entries:    mcp_max_sessions
+		max_per_caller: mcp_max_sessions_per_caller
 	}
 }
 
@@ -135,7 +138,11 @@ fn (t &McpSessionPinTable) max_lifetime_ns() i64 {
 	return mcp_session_max_lifetime_ns
 }
 
-fn (mut t McpSessionPinTable) prune_locked(now_ns i64) {
+fn mcp_caller_partition_key(principal_hash string, token_hash string) string {
+	return '${principal_hash}:${token_hash}'
+}
+
+fn (mut t McpSessionPinTable) prune_for_caller_locked(id McpCallerIdentity, now_ns i64) {
 	ttl := if t.ttl_ns > 0 { t.ttl_ns } else { mcp_session_ttl_ns }
 	max_life := t.max_lifetime_ns()
 	mut expired := []string{}
@@ -148,32 +155,73 @@ fn (mut t McpSessionPinTable) prune_locked(now_ns i64) {
 	for k in expired {
 		t.sessions.delete(k)
 	}
-	cap_limit := if t.max_entries > 0 { t.max_entries } else { mcp_max_sessions }
-	for t.sessions.len >= cap_limit {
+	caller_key := mcp_caller_partition_key(id.principal_hash, id.token_hash)
+	per_caller_cap := if t.max_per_caller > 0 {
+		t.max_per_caller
+	} else {
+		mcp_max_sessions_per_caller
+	}
+	for {
+		mut caller_cnt := 0
 		mut oldest_key := ''
 		mut oldest_ns := i64(0)
 		mut has_oldest := false
 		for k, b in t.sessions {
+			if mcp_caller_partition_key(b.principal_hash, b.token_hash) != caller_key {
+				continue
+			}
+			caller_cnt++
 			if !has_oldest || b.last_seen_ns < oldest_ns {
 				oldest_key = k
 				oldest_ns = b.last_seen_ns
 				has_oldest = true
 			}
 		}
-		if !has_oldest {
+		if caller_cnt < per_caller_cap || !has_oldest {
 			break
 		}
 		t.sessions.delete(oldest_key)
 	}
+	cap_limit := if t.max_entries > 0 { t.max_entries } else { mcp_max_sessions }
+	mut counts := map[string]int{}
+	if t.sessions.len >= cap_limit {
+		for _, b in t.sessions {
+			pk := mcp_caller_partition_key(b.principal_hash, b.token_hash)
+			counts[pk] = counts[pk] + 1
+		}
+	}
+	for t.sessions.len >= cap_limit {
+		// Evict from the caller holding the most active sessions (oldest first)
+		// so a single flooding principal/token cannot evict smaller callers.
+		mut victim_key := ''
+		mut victim_pk := ''
+		mut victim_cnt := 0
+		mut victim_ns := i64(0)
+		mut has_victim := false
+		for k, b in t.sessions {
+			pk := mcp_caller_partition_key(b.principal_hash, b.token_hash)
+			cnt := counts[pk]
+			if !has_victim || cnt > victim_cnt || (cnt == victim_cnt && b.last_seen_ns < victim_ns) {
+				victim_key = k
+				victim_pk = pk
+				victim_cnt = cnt
+				victim_ns = b.last_seen_ns
+				has_victim = true
+			}
+		}
+		if !has_victim {
+			break
+		}
+		t.sessions.delete(victim_key)
+		counts[victim_pk] = counts[victim_pk] - 1
+	}
 }
 
-fn (mut t McpSessionPinTable) issue_at(raw_sid string, id McpCallerIdentity, now_ns i64) {
+fn (mut t McpSessionPinTable) issue_locked(raw_sid string, id McpCallerIdentity, now_ns i64) {
 	sid_key := mcp_hash_field('esv-mcp-sid-v1', raw_sid)
-	t.mu.@lock()
-	defer {
-		t.mu.unlock()
+	if sid_key !in t.sessions {
+		t.prune_for_caller_locked(id, now_ns)
 	}
-	t.prune_locked(now_ns)
 	t.sessions[sid_key] = McpSessionBinding{
 		principal_hash: id.principal_hash
 		token_hash:     id.token_hash
@@ -183,12 +231,55 @@ fn (mut t McpSessionPinTable) issue_at(raw_sid string, id McpCallerIdentity, now
 	}
 }
 
-fn (mut t McpSessionPinTable) verify_at(raw_sid string, id McpCallerIdentity, now_ns i64) bool {
+fn (mut t McpSessionPinTable) issue_at(raw_sid string, id McpCallerIdentity, now_override ?i64) {
+	t.mu.@lock()
+	defer {
+		t.mu.unlock()
+	}
+	now_ns := now_override or { time.sys_mono_now() }
+	t.issue_locked(raw_sid, id, now_ns)
+}
+
+fn (mut t McpSessionPinTable) revoke_raw(raw_sid string) {
 	sid_key := mcp_hash_field('esv-mcp-sid-v1', raw_sid)
 	t.mu.@lock()
 	defer {
 		t.mu.unlock()
 	}
+	t.sessions.delete(sid_key)
+}
+
+fn (mut t McpSessionPinTable) revoke_locked(raw_sid string, id McpCallerIdentity, now_ns i64) bool {
+	sid_key := mcp_hash_field('esv-mcp-sid-v1', raw_sid)
+	b := t.sessions[sid_key] or { return false }
+	ttl := if t.ttl_ns > 0 { t.ttl_ns } else { mcp_session_ttl_ns }
+	max_life := t.max_lifetime_ns()
+	if now_ns < b.created_ns || now_ns < b.last_seen_ns || (now_ns - b.last_seen_ns) >= ttl
+		|| (now_ns - b.created_ns) >= max_life {
+		t.sessions.delete(sid_key)
+		return false
+	}
+	p_ok := security.constant_time_eq(b.principal_hash, id.principal_hash)
+	t_ok := security.constant_time_eq(b.token_hash, id.token_hash)
+	c_ok := security.constant_time_eq(b.conn_hash, id.conn_hash)
+	if !(p_ok && t_ok && c_ok) {
+		return false
+	}
+	t.sessions.delete(sid_key)
+	return true
+}
+
+fn (mut t McpSessionPinTable) revoke_at(raw_sid string, id McpCallerIdentity, now_override ?i64) bool {
+	t.mu.@lock()
+	defer {
+		t.mu.unlock()
+	}
+	now_ns := now_override or { time.sys_mono_now() }
+	return t.revoke_locked(raw_sid, id, now_ns)
+}
+
+fn (mut t McpSessionPinTable) verify_locked(raw_sid string, id McpCallerIdentity, now_ns i64) bool {
+	sid_key := mcp_hash_field('esv-mcp-sid-v1', raw_sid)
 	b := t.sessions[sid_key] or { return false }
 	ttl := if t.ttl_ns > 0 { t.ttl_ns } else { mcp_session_ttl_ns }
 	max_life := t.max_lifetime_ns()
@@ -212,6 +303,15 @@ fn (mut t McpSessionPinTable) verify_at(raw_sid string, id McpCallerIdentity, no
 		last_seen_ns:   now_ns
 	}
 	return true
+}
+
+fn (mut t McpSessionPinTable) verify_at(raw_sid string, id McpCallerIdentity, now_override ?i64) bool {
+	t.mu.@lock()
+	defer {
+		t.mu.unlock()
+	}
+	now_ns := now_override or { time.sys_mono_now() }
+	return t.verify_locked(raw_sid, id, now_ns)
 }
 
 // McpCtx carries narrow caller-injected capabilities for pure MCP JSON-RPC translation.
@@ -813,13 +913,14 @@ fn mcp_required_scope_for_tool(tool_name string) string {
 	}
 }
 
-// handle_mcp implements the built-in MCP JSON-RPC 2.0 management server on POST /mcp.
+// handle_mcp implements the built-in MCP JSON-RPC 2.0 management server on POST/DELETE /mcp.
 pub fn handle_mcp(mut ctx McpCtx, req http.Request) http.Response {
 	if !ctx.auth_ok {
 		return mcp_err_http_resp(.forbidden, 'Forbidden: insufficient API key scope', 'forbidden')
 	}
-	if req.method != .post {
-		return mcp_err_http_resp(.method_not_allowed, 'POST required on /mcp', 'method_not_allowed')
+	if req.method != .post && req.method != .delete {
+		return mcp_err_http_resp(.method_not_allowed, 'POST or DELETE required on /mcp',
+			'method_not_allowed')
 	}
 	if ctx.scrubber_factory == unsafe { nil } {
 		return mcp_err_http_resp(.service_unavailable, 'Secret scrubber unavailable', 'callback_unwired')
@@ -841,11 +942,25 @@ pub fn handle_mcp(mut ctx McpCtx, req http.Request) http.Response {
 		scrubber.remember_secret(presented_sid)
 	}
 	caller := mcp_caller_identity(ctx, presented_key)
-	now_ns := time.sys_mono_now()
+	if req.method == .delete {
+		if !has_sid {
+			return mcp_err_http_resp(.forbidden, 'Forbidden: invalid MCP session binding',
+				'mcp_session_forbidden')
+		}
+		if ctx.session_pins == unsafe { nil } {
+			return mcp_err_http_resp(.service_unavailable, 'MCP session store unavailable',
+				'callback_unwired')
+		}
+		if !ctx.session_pins.revoke_at(presented_sid, caller, none) {
+			return mcp_err_http_resp(.forbidden, 'Forbidden: invalid MCP session binding',
+				'mcp_session_forbidden')
+		}
+		return wire.json_resp(.ok, '{"revoked":true}')
+	}
 	m := mcp_decode_json_obj(req.data) or {
 		if has_sid {
 			if ctx.session_pins == unsafe { nil }
-				|| !ctx.session_pins.verify_at(presented_sid, caller, now_ns) {
+				|| !ctx.session_pins.verify_at(presented_sid, caller, none) {
 				return mcp_err_http_resp(.forbidden, 'Forbidden: invalid MCP session binding',
 					'mcp_session_forbidden')
 			}
@@ -868,7 +983,7 @@ pub fn handle_mcp(mut ctx McpCtx, req http.Request) http.Response {
 		}
 	} else if has_sid {
 		if ctx.session_pins == unsafe { nil }
-			|| !ctx.session_pins.verify_at(presented_sid, caller, now_ns) {
+			|| !ctx.session_pins.verify_at(presented_sid, caller, none) {
 			return mcp_err_http_resp(.forbidden, 'Forbidden: invalid MCP session binding',
 				'mcp_session_forbidden')
 		}
@@ -887,9 +1002,10 @@ pub fn handle_mcp(mut ctx McpCtx, req http.Request) http.Response {
 				return mcp_err_http_resp(.internal_server_error, 'Failed to allocate MCP session',
 					'session_alloc_failed')
 			}
-			ctx.session_pins.issue_at(new_sid, caller, now_ns)
+			ctx.session_pins.issue_at(new_sid, caller, none)
 			mut resp := mcp_ok_resp(id_json, '{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"engine-synthesis-v","version":"1.0.0"}}')
 			resp.header.set_custom(mcp_session_header, new_sid) or {
+				ctx.session_pins.revoke_raw(new_sid)
 				return mcp_err_http_resp(.internal_server_error, 'Failed to set MCP session header',
 					'session_header_failed')
 			}

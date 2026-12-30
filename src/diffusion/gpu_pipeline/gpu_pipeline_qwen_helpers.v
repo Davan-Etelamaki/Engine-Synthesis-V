@@ -85,13 +85,19 @@ fn qpg_rel_l2_and_max_abs(got []f32, want []f32) (f64, f64) {
 	return rel, max_abs
 }
 
-fn qpg_upload_bf16_tensor(mut w gpu_weights.GpuModelWeights, name string, vals []f32, shape []i64, stream cuda.Stream) {
+// Callers must invoke stage.sync_all() before consuming uploaded weights or returning.
+fn qpg_upload_bf16_tensor_staged(mut stage QpPinnedH2dStage, mut w gpu_weights.GpuModelWeights, name string, vals []f32, shape []i64, stream cuda.Stream) {
 	bytes_arr := qpg_f32_arr_to_bf16_bytes(vals)
 	nbytes := u64(bytes_arr.len)
 	dev_ptr := cuda.malloc_device(nbytes) or { panic('malloc failed for ${name}: ${err}') }
-	rc := cuda.memcpy_async(dev_ptr, unsafe { voidptr(bytes_arr.data) }, nbytes,
-		cuda.cuda_memcpy_host_to_device, stream)
-	assert rc == 0, 'H2D failed for ${name}: rc=${rc}'
+	if nbytes > 0 {
+		stage.upload_bytes(dev_ptr, unsafe { voidptr(bytes_arr.data) }, nbytes, stream,
+			'qpg_upload_bf16_tensor.${name}') or {
+			core.sync_stream_log(stream, 'qpg_upload_bf16_tensor.err_cleanup')
+			cuda.free_device(dev_ptr)
+			panic('H2D failed for ${name}: ${err}')
+		}
+	}
 	w.dense_tensors[name] = gpu_weights.GpuTensorBuf{
 		name:    name
 		dev_ptr: dev_ptr
@@ -102,11 +108,26 @@ fn qpg_upload_bf16_tensor(mut w gpu_weights.GpuModelWeights, name string, vals [
 	w.total_vram_bytes += nbytes
 }
 
+fn qpg_upload_bf16_tensor(mut w gpu_weights.GpuModelWeights, name string, vals []f32, shape []i64, stream cuda.Stream) {
+	mut stage := new_qp_pinned_h2d_stage()
+	defer {
+		stage.free()
+	}
+	qpg_upload_bf16_tensor_staged(mut stage, mut w, name, vals, shape, stream)
+	stage.sync_all() or { panic('H2D sync failed for ${name}: ${err}') }
+}
+
 fn qpg_upload_f32_raw(vals []f32, stream cuda.Stream) voidptr {
-	nbytes := u64(vals.len * 4)
+	nbytes := core.checked_mul_u64(u64(vals.len), u64(4)) or { panic(err) }
 	ptr := cuda.malloc_device(nbytes) or { panic(err) }
-	assert cuda.memcpy_async(ptr, unsafe { voidptr(vals.data) }, nbytes,
-		cuda.cuda_memcpy_host_to_device, stream) == 0
+	if nbytes > 0 {
+		qp_h2d_bytes_pinned_sync(ptr, unsafe { voidptr(vals.data) }, nbytes, stream,
+			'qpg_upload_f32_raw') or {
+			core.sync_stream_log(stream, 'qpg_upload_f32_raw.err_cleanup')
+			cuda.free_device(ptr)
+			panic(err)
+		}
+	}
 	return ptr
 }
 
@@ -114,8 +135,14 @@ fn qpg_upload_bf16_raw(vals []f32, stream cuda.Stream) voidptr {
 	raw := qpg_f32_arr_to_bf16_bytes(vals)
 	nbytes := u64(raw.len)
 	ptr := cuda.malloc_device(nbytes) or { panic(err) }
-	assert cuda.memcpy_async(ptr, unsafe { voidptr(raw.data) }, nbytes,
-		cuda.cuda_memcpy_host_to_device, stream) == 0
+	if nbytes > 0 {
+		qp_h2d_bytes_pinned_sync(ptr, unsafe { voidptr(raw.data) }, nbytes, stream,
+			'qpg_upload_bf16_raw') or {
+			core.sync_stream_log(stream, 'qpg_upload_bf16_raw.err_cleanup')
+			cuda.free_device(ptr)
+			panic(err)
+		}
+	}
 	return ptr
 }
 
@@ -270,55 +297,60 @@ fn qpg_upload_dit_weights(cfg &cpu_arch.QwenDitConfig, w &cpu_arch.QwenDitWeight
 	mut gw := gpu_weights.GpuModelWeights{
 		arch: cfg.arch
 	}
-	qpg_upload_bf16_tensor(mut gw, 'img_in.weight', w.img_in, [i64(h), i64(in_p)], stream)
-	qpg_upload_bf16_tensor(mut gw, 'modulation.1.weight', w.modulation_w, [i64(4 * h), i64(h)], stream)
-	qpg_upload_bf16_tensor(mut gw, 'norm_out.linear.weight', w.norm_out_w, [i64(h), i64(h)], stream)
-	qpg_upload_bf16_tensor(mut gw, 'proj_out.weight', w.proj_out_w, [i64(out_p), i64(h)],
+	mut stage := new_qp_pinned_h2d_stage()
+	defer {
+		stage.free()
+	}
+	qpg_upload_bf16_tensor_staged(mut stage, mut gw, 'img_in.weight', w.img_in, [i64(h), i64(in_p)], stream)
+	qpg_upload_bf16_tensor_staged(mut stage, mut gw, 'modulation.1.weight', w.modulation_w, [i64(4 * h), i64(h)], stream)
+	qpg_upload_bf16_tensor_staged(mut stage, mut gw, 'norm_out.linear.weight', w.norm_out_w, [i64(h), i64(h)], stream)
+	qpg_upload_bf16_tensor_staged(mut stage, mut gw, 'proj_out.weight', w.proj_out_w, [i64(out_p), i64(h)],
 		stream)
-	qpg_upload_bf16_tensor(mut gw, 'time_text_embed.timestep_embedder.linear_1.weight',
+	qpg_upload_bf16_tensor_staged(mut stage, mut gw, 'time_text_embed.timestep_embedder.linear_1.weight',
 		w.time_lin1, [i64(h), i64(h)], stream)
-	qpg_upload_bf16_tensor(mut gw, 'time_text_embed.timestep_embedder.linear_2.weight',
+	qpg_upload_bf16_tensor_staged(mut stage, mut gw, 'time_text_embed.timestep_embedder.linear_2.weight',
 		w.time_lin2, [i64(h), i64(h)], stream)
-	qpg_upload_bf16_tensor(mut gw, 'txt_in.in_layer.weight', w.txt_in_layer, [i64(h),
+	qpg_upload_bf16_tensor_staged(mut stage, mut gw, 'txt_in.in_layer.weight', w.txt_in_layer, [i64(h),
 		i64(cfg.context_in_dim)], stream)
-	qpg_upload_bf16_tensor(mut gw, 'txt_in.out_layer.weight', w.txt_out_layer, [
+	qpg_upload_bf16_tensor_staged(mut stage, mut gw, 'txt_in.out_layer.weight', w.txt_out_layer, [
 		i64(h),
 		i64(h),
 	], stream)
-	qpg_upload_bf16_tensor(mut gw, 'txt_in.text_norm.weight', w.txt_norm, [
+	qpg_upload_bf16_tensor_staged(mut stage, mut gw, 'txt_in.text_norm.weight', w.txt_norm, [
 		i64(cfg.context_in_dim),
 	], stream)
 	for l, blk in w.blocks {
 		p := 'transformer_blocks.${l}'
-		qpg_upload_bf16_tensor(mut gw, '${p}.attn.norm_q.weight', blk.norm_q, [
+		qpg_upload_bf16_tensor_staged(mut stage, mut gw, '${p}.attn.norm_q.weight', blk.norm_q, [
 			i64(cfg.attention_head_dim),
 		], stream)
-		qpg_upload_bf16_tensor(mut gw, '${p}.attn.norm_k.weight', blk.norm_k, [
+		qpg_upload_bf16_tensor_staged(mut stage, mut gw, '${p}.attn.norm_k.weight', blk.norm_k, [
 			i64(cfg.attention_head_dim),
 		], stream)
-		qpg_upload_bf16_tensor(mut gw, '${p}.attn.to_q.weight', blk.to_q, [i64(h), i64(h)],
+		qpg_upload_bf16_tensor_staged(mut stage, mut gw, '${p}.attn.to_q.weight', blk.to_q, [i64(h), i64(h)],
 			stream)
-		qpg_upload_bf16_tensor(mut gw, '${p}.attn.to_k.weight', blk.to_k, [i64(h), i64(h)],
+		qpg_upload_bf16_tensor_staged(mut stage, mut gw, '${p}.attn.to_k.weight', blk.to_k, [i64(h), i64(h)],
 			stream)
-		qpg_upload_bf16_tensor(mut gw, '${p}.attn.to_v.weight', blk.to_v, [i64(h), i64(h)],
+		qpg_upload_bf16_tensor_staged(mut stage, mut gw, '${p}.attn.to_v.weight', blk.to_v, [i64(h), i64(h)],
 			stream)
-		qpg_upload_bf16_tensor(mut gw, '${p}.attn.to_out.0.weight', blk.to_out, [
+		qpg_upload_bf16_tensor_staged(mut stage, mut gw, '${p}.attn.to_out.0.weight', blk.to_out, [
 			i64(h),
 			i64(h),
 		], stream)
-		qpg_upload_bf16_tensor(mut gw, '${p}.img_mlp.gate_layer.weight', blk.mlp_gate, [
+		qpg_upload_bf16_tensor_staged(mut stage, mut gw, '${p}.img_mlp.gate_layer.weight', blk.mlp_gate, [
 			i64(inter),
 			i64(h),
 		], stream)
-		qpg_upload_bf16_tensor(mut gw, '${p}.img_mlp.proj.weight', blk.mlp_proj, [
+		qpg_upload_bf16_tensor_staged(mut stage, mut gw, '${p}.img_mlp.proj.weight', blk.mlp_proj, [
 			i64(inter),
 			i64(h),
 		], stream)
-		qpg_upload_bf16_tensor(mut gw, '${p}.img_mlp.out.weight', blk.mlp_out, [
+		qpg_upload_bf16_tensor_staged(mut stage, mut gw, '${p}.img_mlp.out.weight', blk.mlp_out, [
 			i64(h),
 			i64(inter),
 		], stream)
 	}
+	stage.sync_all() or { panic('qpg_upload_dit_weights sync failed: ${err}') }
 	return gw
 }
 
@@ -443,41 +475,46 @@ fn qpg_upload_te_weights(cfg &cpu_arch_te.QwenTextEncoderConfig, w &cpu_arch_te.
 	mut gw := gpu_weights.GpuModelWeights{
 		arch: .qwen_image_21
 	}
-	qpg_upload_bf16_tensor(mut gw, '${prefix}.embed_tokens.weight', w.embed_tokens, [
+	mut stage := new_qp_pinned_h2d_stage()
+	defer {
+		stage.free()
+	}
+	qpg_upload_bf16_tensor_staged(mut stage, mut gw, '${prefix}.embed_tokens.weight', w.embed_tokens, [
 		i64(cfg.vocab_size),
 		i64(h),
 	], stream)
-	qpg_upload_bf16_tensor(mut gw, '${prefix}.norm.weight', w.final_norm, [i64(h)], stream)
+	qpg_upload_bf16_tensor_staged(mut stage, mut gw, '${prefix}.norm.weight', w.final_norm, [i64(h)], stream)
 	for l, ly in w.layers {
 		b := '${prefix}.layers.${l}'
-		qpg_upload_bf16_tensor(mut gw, '${b}.input_layernorm.weight', ly.input_norm, [
+		qpg_upload_bf16_tensor_staged(mut stage, mut gw, '${b}.input_layernorm.weight', ly.input_norm, [
 			i64(h),
 		], stream)
-		qpg_upload_bf16_tensor(mut gw, '${b}.post_attention_layernorm.weight', ly.post_norm,
+		qpg_upload_bf16_tensor_staged(mut stage, mut gw, '${b}.post_attention_layernorm.weight', ly.post_norm,
 			[i64(h)], stream)
-		qpg_upload_bf16_tensor(mut gw, '${b}.self_attn.q_proj.weight', ly.wq, [i64(h), i64(h)], stream)
-		qpg_upload_bf16_tensor(mut gw, '${b}.self_attn.k_proj.weight', ly.wk, [
+		qpg_upload_bf16_tensor_staged(mut stage, mut gw, '${b}.self_attn.q_proj.weight', ly.wq, [i64(h), i64(h)], stream)
+		qpg_upload_bf16_tensor_staged(mut stage, mut gw, '${b}.self_attn.k_proj.weight', ly.wk, [
 			i64(kv),
 			i64(h),
 		], stream)
-		qpg_upload_bf16_tensor(mut gw, '${b}.self_attn.v_proj.weight', ly.wv, [
+		qpg_upload_bf16_tensor_staged(mut stage, mut gw, '${b}.self_attn.v_proj.weight', ly.wv, [
 			i64(kv),
 			i64(h),
 		], stream)
-		qpg_upload_bf16_tensor(mut gw, '${b}.self_attn.o_proj.weight', ly.wo, [i64(h), i64(h)], stream)
-		qpg_upload_bf16_tensor(mut gw, '${b}.mlp.gate_proj.weight', ly.w_gate, [
+		qpg_upload_bf16_tensor_staged(mut stage, mut gw, '${b}.self_attn.o_proj.weight', ly.wo, [i64(h), i64(h)], stream)
+		qpg_upload_bf16_tensor_staged(mut stage, mut gw, '${b}.mlp.gate_proj.weight', ly.w_gate, [
 			i64(inter),
 			i64(h),
 		], stream)
-		qpg_upload_bf16_tensor(mut gw, '${b}.mlp.up_proj.weight', ly.w_up, [
+		qpg_upload_bf16_tensor_staged(mut stage, mut gw, '${b}.mlp.up_proj.weight', ly.w_up, [
 			i64(inter),
 			i64(h),
 		], stream)
-		qpg_upload_bf16_tensor(mut gw, '${b}.mlp.down_proj.weight', ly.w_down, [
+		qpg_upload_bf16_tensor_staged(mut stage, mut gw, '${b}.mlp.down_proj.weight', ly.w_down, [
 			i64(h),
 			i64(inter),
 		], stream)
 	}
+	stage.sync_all() or { panic('qpg_upload_te_weights sync failed: ${err}') }
 	return gw
 }
 
@@ -616,51 +653,56 @@ fn qpg_upload_vae_weights(w &cpu_arch.QwenVaeWeights, stream cuda.Stream) gpu_we
 	mut gw := gpu_weights.GpuModelWeights{
 		arch: .qwen_image_21
 	}
-	up_conv := fn [mut gw, stream] (prefix string, c &cpu_arch.QwenVaeConv2d) {
-		qpg_upload_bf16_tensor(mut gw, '${prefix}.weight', c.weight, [i64(c.c_out), i64(c.c_in),
+	mut stage := new_qp_pinned_h2d_stage()
+	defer {
+		stage.free()
+	}
+	up_conv := fn [mut gw, mut stage, stream] (prefix string, c &cpu_arch.QwenVaeConv2d) {
+		qpg_upload_bf16_tensor_staged(mut stage, mut gw, '${prefix}.weight', c.weight, [i64(c.c_out), i64(c.c_in),
 			i64(c.kh), i64(c.kw)], stream)
 		if c.bias.len > 0 {
-			qpg_upload_bf16_tensor(mut gw, '${prefix}.bias', c.bias, [i64(c.c_out)], stream)
+			qpg_upload_bf16_tensor_staged(mut stage, mut gw, '${prefix}.bias', c.bias, [i64(c.c_out)], stream)
 		}
 	}
 	up_conv('encoder.conv_in', &w.enc_conv_in)
 	rb_e := w.enc_blocks[0]
-	qpg_upload_bf16_tensor(mut gw, 'encoder.down_blocks.0.resnets.0.norm1.gamma', rb_e.norm1_gamma,
+	qpg_upload_bf16_tensor_staged(mut stage, mut gw, 'encoder.down_blocks.0.resnets.0.norm1.gamma', rb_e.norm1_gamma,
 		[i64(rb_e.norm1_gamma.len)], stream)
 	up_conv('encoder.down_blocks.0.resnets.0.conv1', &rb_e.conv1)
-	qpg_upload_bf16_tensor(mut gw, 'encoder.down_blocks.0.resnets.0.norm2.gamma', rb_e.norm2_gamma,
+	qpg_upload_bf16_tensor_staged(mut stage, mut gw, 'encoder.down_blocks.0.resnets.0.norm2.gamma', rb_e.norm2_gamma,
 		[i64(rb_e.norm2_gamma.len)], stream)
 	up_conv('encoder.down_blocks.0.resnets.0.conv2', &rb_e.conv2)
-	qpg_upload_bf16_tensor(mut gw, 'encoder.mid_block.attentions.0.norm.gamma', w.enc_mid_attn.norm_gamma,
+	qpg_upload_bf16_tensor_staged(mut stage, mut gw, 'encoder.mid_block.attentions.0.norm.gamma', w.enc_mid_attn.norm_gamma,
 		[i64(w.enc_mid_attn.norm_gamma.len)], stream)
 	up_conv('encoder.mid_block.attentions.0.to_q', &w.enc_mid_attn.to_q)
 	up_conv('encoder.mid_block.attentions.0.to_k', &w.enc_mid_attn.to_k)
 	up_conv('encoder.mid_block.attentions.0.to_v', &w.enc_mid_attn.to_v)
 	up_conv('encoder.mid_block.attentions.0.to_out', &w.enc_mid_attn.to_out)
-	qpg_upload_bf16_tensor(mut gw, 'encoder.norm_out.gamma', w.enc_norm_out, [
+	qpg_upload_bf16_tensor_staged(mut stage, mut gw, 'encoder.norm_out.gamma', w.enc_norm_out, [
 		i64(w.enc_norm_out.len),
 	], stream)
 	up_conv('encoder.conv_out', &w.enc_conv_out)
 	up_conv('quant_conv', &w.quant_conv)
 	up_conv('post_quant_conv', &w.post_quant_conv)
 	up_conv('decoder.conv_in', &w.dec_conv_in)
-	qpg_upload_bf16_tensor(mut gw, 'decoder.mid_block.attentions.0.norm.gamma', w.dec_mid_attn.norm_gamma,
+	qpg_upload_bf16_tensor_staged(mut stage, mut gw, 'decoder.mid_block.attentions.0.norm.gamma', w.dec_mid_attn.norm_gamma,
 		[i64(w.dec_mid_attn.norm_gamma.len)], stream)
 	up_conv('decoder.mid_block.attentions.0.to_q', &w.dec_mid_attn.to_q)
 	up_conv('decoder.mid_block.attentions.0.to_k', &w.dec_mid_attn.to_k)
 	up_conv('decoder.mid_block.attentions.0.to_v', &w.dec_mid_attn.to_v)
 	up_conv('decoder.mid_block.attentions.0.to_out', &w.dec_mid_attn.to_out)
 	rb_d := w.dec_blocks[0]
-	qpg_upload_bf16_tensor(mut gw, 'decoder.up_blocks.0.resnets.0.norm1.gamma', rb_d.norm1_gamma,
+	qpg_upload_bf16_tensor_staged(mut stage, mut gw, 'decoder.up_blocks.0.resnets.0.norm1.gamma', rb_d.norm1_gamma,
 		[i64(rb_d.norm1_gamma.len)], stream)
 	up_conv('decoder.up_blocks.0.resnets.0.conv1', &rb_d.conv1)
-	qpg_upload_bf16_tensor(mut gw, 'decoder.up_blocks.0.resnets.0.norm2.gamma', rb_d.norm2_gamma,
+	qpg_upload_bf16_tensor_staged(mut stage, mut gw, 'decoder.up_blocks.0.resnets.0.norm2.gamma', rb_d.norm2_gamma,
 		[i64(rb_d.norm2_gamma.len)], stream)
 	up_conv('decoder.up_blocks.0.resnets.0.conv2', &rb_d.conv2)
-	qpg_upload_bf16_tensor(mut gw, 'decoder.norm_out.gamma', w.dec_norm_out, [
+	qpg_upload_bf16_tensor_staged(mut stage, mut gw, 'decoder.norm_out.gamma', w.dec_norm_out, [
 		i64(w.dec_norm_out.len),
 	], stream)
 	up_conv('decoder.conv_out', &w.dec_conv_out)
+	stage.sync_all() or { panic('qpg_upload_vae_weights sync failed: ${err}') }
 	return gw
 }
 

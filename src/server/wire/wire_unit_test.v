@@ -4,7 +4,8 @@
 //          header_get_custom_any, validate_request_path, is_sensitive_cors_path,
 //          strip_cors_if_sensitive, resolve_cors_origin_with_allowlist, has_header_token,
 //          extract_presented_api_key, extract_session_cookie, with_step_header,
-//          parse_return_progress_opt, read_http_header_block_bounded, api_error_classify.
+//          parse_return_progress_opt, read_http_header_block_bounded, api_error_classify,
+//          parse_choice_alts, parse_structured_outputs_spec.
 // Invariants: Zero server/* imports; non-finite JSON literals and path traversal fail closed;
 //             invalid UTF-8 replaces with U+FFFD; sensitive paths never retain wildcard CORS.
 module wire
@@ -135,11 +136,14 @@ fn test_wire_headers_auth_and_step_header() {
 }
 
 fn test_wire_validate_request_path_and_cors() {
-	for good in ['/', '*', '/v1/chat/completions', '/admin/assets/app.js', '/v1/models/qwen%2D3'] {
+	for good in ['/', '*', '/v1/chat/completions', '/admin/assets/app.js', '/v1/models/qwen%2D3',
+		'/v1/files/100%25', '/v1/files/100%25/next', '/%2525'] {
 		validate_request_path(good) or { assert false, 'valid path rejected: ${good}: ${err}' }
 	}
-	for bad in ['', 'v1/chat', '/a/../b', '/a/./b', '/a/%2e%2e/b', '/a/%2fb', '/a/%5cb', '/a/%00b',
-		'/a\\b', '/a%2', '/a%zz'] {
+	for bad in ['', 'v1/chat', '/a/../b', '/a/./b', '/../', '/%2e%2e/', '/%2E%2E/', '/.%2e/',
+		'/%2e./', '/%252e%252e/', '/%2f..%2f', '/%5c..%5c', '/%25252e%25252e/', '/a/b/../../c',
+		'/a/%2e%2e/b', '/a/%2fb', '/a/%5cb', '/a/%00b', '/a\\b', '/a%2', '/a%zz', '/%25ZZ',
+		'/%252', '/%25%25%32%65', '/%25' + '25'.repeat(9) + '2e'] {
 		if _ := validate_request_path(bad) {
 			assert false, 'invalid/traversal path must be rejected: ${bad}'
 		}
@@ -187,6 +191,80 @@ fn test_wire_has_header_token_and_return_progress() {
 	assert parse_return_progress_opt(m_null, '1')
 	assert parse_return_progress_opt(m_null, 'YES')
 	assert !parse_return_progress_opt(m_null, '0')
+}
+
+fn test_wire_parse_structured_outputs_spec_strict() {
+	g_ok, r_ok := parse_structured_outputs_spec(json2.decode[json2.Any]('{"grammar":"root ::= \\"ok\\""}') or {
+		panic(err)
+	}) or { panic(err) }
+	assert g_ok == 'root ::= "ok"' && r_ok == ''
+	c_ok, cr_ok := parse_structured_outputs_spec(json2.decode[json2.Any]('{"choice":["yes","no"]}') or {
+		panic(err)
+	}) or { panic(err) }
+	assert c_ok == 'root ::= "yes" | "no"' && cr_ok == ''
+	rg_ok, rr_ok := parse_structured_outputs_spec(json2.decode[json2.Any]('{"regex":"[0-9]+"}') or {
+		panic(err)
+	}) or { panic(err) }
+	assert rg_ok == '' && rr_ok == '[0-9]+'
+	j_ok, jr_ok := parse_structured_outputs_spec(json2.decode[json2.Any]('{"json":{"type":"object"}}') or {
+		panic(err)
+	}) or { panic(err) }
+	assert j_ok == '' && jr_ok == ''
+	js_ok, jsr_ok := parse_structured_outputs_spec(json2.decode[json2.Any]('{"json":"{\\"\\\\uD83D\\\\uDE00\\":1,\\"x\\":2}"}') or {
+		panic(err)
+	}) or { panic(err) }
+	assert js_ok == '' && jsr_ok == ''
+	assert (parse_choice_alts(json2.decode[json2.Any]('["a","b"]') or { panic(err) }, 'guided_choice') or {
+		panic(err)
+	}) == 'root ::= "a" | "b"'
+	for bad_choice in ['[]', '"a"', '[1,"a"]'] {
+		if _ := parse_choice_alts(json2.decode[json2.Any](bad_choice) or { panic(err) }, 'guided_choice') {
+			assert false, 'expected parse_choice_alts to reject ${bad_choice}'
+		}
+	}
+
+	deep_schema := '{"a":'.repeat(70) + '1' + '}'.repeat(70)
+	for bad in [
+		'null',
+		'"str"',
+		'[]',
+		'{}',
+		'{"unknown":1}',
+		'{"grammar":""}',
+		'{"grammar":"  "}',
+		'{"grammar":123}',
+		'{"choice":[]}',
+		'{"choice":"yes"}',
+		'{"choice":[1,2]}',
+		'{"regex":""}',
+		'{"regex":false}',
+		'{"json":{}}',
+		'{"json":"{}"}',
+		'{"json":"bad"}',
+		'{"json":[]}',
+		'{"json":"{\\"type\\":\\"object\\",\\"type\\":\\"string\\"}"}',
+		'{"json":"{\\"\\\\u0074ype\\":\\"object\\",\\"type\\":\\"string\\"}"}',
+		'{"json":"{\\"\\\\uD83D\\\\uDE00\\":1,\\"😀\\":2}"}',
+		'{"json":"{\\"\\\\uD800\\":1}"}',
+		'{"json":"{\\"\\\\uDC00\\":1}"}',
+		'{"json":"{\\"\\\\uD83D\\\\u0041\\":1}"}',
+		'{"json":${jstr(deep_schema)}}',
+		'{"schema":{}}',
+		'{"schema":{"type":"object"}}',
+		'{"json_schema":""}',
+		'{"json_schema":{"type":"object"}}',
+		'{"json_object":false}',
+		'{"json_object":true}',
+		'{"json_object":"true"}',
+		'{"grammar":"root ::= \\"a\\"","json_object":false}',
+		'{"grammar":"root ::= \\"a\\"","regex":"[0-9]+"}',
+		'{"choice":["a"],"json":{"type":"object"}}',
+	] {
+		val := json2.decode[json2.Any](bad) or { panic('decode failed for ${bad}: ${err}') }
+		if _, _ := parse_structured_outputs_spec(val) {
+			assert false, 'expected parse_structured_outputs_spec to reject ${bad}'
+		}
+	}
 }
 
 fn test_wire_read_http_header_block_bounded() {

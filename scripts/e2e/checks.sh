@@ -44,30 +44,126 @@ compare_overlap_pair() {
 		return 1
 	fi
 
-	if [[ ! -s "$solo_lp_f" || ! -s "$conc_lp_f" ]]; then
-		echo "overlap_check: empty or missing logprobs (solo=$([[ -s "$solo_lp_f" ]] && echo ok || echo empty), conc=$([[ -s "$conc_lp_f" ]] && echo ok || echo empty))" >&2
+	if [[ ! -r "$solo_lp_f" || ! -r "$conc_lp_f" ]]; then
+		echo "overlap_check: empty or missing logprobs (solo=$([[ -r "$solo_lp_f" ]] && echo ok || echo missing), conc=$([[ -r "$conc_lp_f" ]] && echo ok || echo missing))" >&2
 		return 1
 	fi
 
-	local lp_ok
-	lp_ok="$(awk -v tol="$max_delta" '
-		NR == FNR { a[NR] = $1 + 0.0; na = NR; next }
-		{ b[FNR] = $1 + 0.0; nb = FNR }
-		END {
-			if (na != nb || na == 0) { print "0"; exit }
-			for (i = 1; i <= na; i++) {
-				d = a[i] - b[i];
-				if (d < 0) d = -d;
-				if (d > tol) { print "0"; exit }
-			}
-			print "1"
+	local lp_res lp_rc=0
+	lp_res="$(ES_LP_F1="$solo_lp_f" ES_LP_F2="$conc_lp_f" ES_LP_TOL="$max_delta" awk '
+		function is_finite_num(s, re,    x) {
+			if (s !~ re) return 0
+			x = s + 0.0
+			return (x == x && x >= -1e308 && x <= 1e308 && (x - x) == 0.0)
 		}
-	' "$solo_lp_f" "$conc_lp_f")"
-	if [[ "$lp_ok" != "1" ]]; then
-		echo "overlap_check: logprob delta exceeded ${max_delta} under concurrent overlap" >&2
+		BEGIN {
+			f1 = ENVIRON["ES_LP_F1"]
+			f2 = ENVIRON["ES_LP_F2"]
+			tol_s = ENVIRON["ES_LP_TOL"]
+			re = "^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$"
+			sub(/^[[:space:]]+/, "", tol_s)
+			sub(/[[:space:]]+$/, "", tol_s)
+			if (!is_finite_num(tol_s, re) || (tol_s + 0.0) < 0.0) {
+				print "INVALID:tol"
+				exit 1
+			}
+			t = tol_s + 0.0
+			na = 0
+			nb = 0
+			invalid = 0
+			inv_file = 0
+			inv_line = 0
+			while ((rc_a = (getline line < f1)) > 0) {
+				na++
+				v = line
+				sub(/^[[:space:]]+/, "", v)
+				sub(/[[:space:]]+$/, "", v)
+				if (!is_finite_num(v, re)) {
+					if (!invalid) { inv_file = 1; inv_line = na }
+					invalid++
+				} else {
+					a[na] = v + 0.0
+				}
+			}
+			close(f1)
+			while ((rc_b = (getline line < f2)) > 0) {
+				nb++
+				v = line
+				sub(/^[[:space:]]+/, "", v)
+				sub(/[[:space:]]+$/, "", v)
+				if (!is_finite_num(v, re)) {
+					if (!invalid) { inv_file = 2; inv_line = nb }
+					invalid++
+				} else {
+					b[nb] = v + 0.0
+				}
+			}
+			close(f2)
+			if (rc_a < 0 || rc_b < 0) {
+				printf "IOERR:rc_a=%d rc_b=%d\n", rc_a, rc_b
+				exit 1
+			}
+			if (invalid > 0) {
+				printf "INVALID:file=%d line=%d count=%d na=%d nb=%d\n", inv_file, inv_line, invalid, na, nb
+				exit 1
+			}
+			n_cmp = (na < nb) ? na : nb
+			max_d = 0.0
+			at_tok = 0
+			max_a = 0.0
+			max_b = 0.0
+			gt_tol = 0
+			for (i = 1; i <= n_cmp; i++) {
+				d = a[i] - b[i]
+				if (d < 0.0) d = -d
+				if (d > t) gt_tol++
+				if (i == 1 || d > max_d) {
+					max_d = d
+					at_tok = i
+					max_a = a[i]
+					max_b = b[i]
+				}
+			}
+			if (na != nb || na == 0) {
+				printf "LEN:na=%d nb=%d max_delta=%.6f at_tok=%d a=%.6f b=%.6f gt_tol=%d\n", na, nb, max_d, at_tok, max_a, max_b, gt_tol
+				exit 0
+			}
+			if (gt_tol > 0) {
+				printf "DRIFT:na=%d nb=%d max_delta=%.6f at_tok=%d a=%.6f b=%.6f gt_tol=%d\n", na, nb, max_d, at_tok, max_a, max_b, gt_tol
+				exit 0
+			}
+			print "OK"
+		}
+	')" || lp_rc=$?
+	if [[ "$lp_res" == "INVALID:tol" ]]; then
+		echo "overlap_check: invalid tolerance (INVALID:tol)" >&2
 		return 1
 	fi
-	return 0
+	if [[ "$lp_res" == INVALID:* ]]; then
+		echo "overlap_check: invalid logprob value (tol=${max_delta} ${lp_res#INVALID:})" >&2
+		return 1
+	fi
+	if [[ "$lp_res" == IOERR:* ]]; then
+		echo "overlap_check: logprob read error (tol=${max_delta} ${lp_res#IOERR:})" >&2
+		return 1
+	fi
+	if (( lp_rc != 0 )); then
+		echo "overlap_check: awk failed (rc=${lp_rc} tol=${max_delta})" >&2
+		return 1
+	fi
+	if [[ "$lp_res" == "OK" ]]; then
+		return 0
+	fi
+	if [[ "$lp_res" == LEN:* ]]; then
+		echo "overlap_check: logprob length mismatch (tol=${max_delta} ${lp_res#LEN:})" >&2
+		return 1
+	fi
+	if [[ "$lp_res" == DRIFT:* ]]; then
+		echo "overlap_check: logprob delta exceeded ${max_delta} under concurrent overlap (${lp_res#DRIFT:})" >&2
+		return 1
+	fi
+	echo "overlap_check: unexpected logprob comparison result (tol=${max_delta} res=${lp_res})" >&2
+	return 1
 }
 
 # Pure bash/awk thermal-gated ABBA counterbalanced A/B check (D12-06 mrig):

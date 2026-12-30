@@ -1000,3 +1000,138 @@ fn test_no_synthesized_logprobs_and_stream_delta_error_code_sanitized() {
 	cli3.close() or {}
 	assert s3.contains('502') && s3.contains('tool_call_truncated') && !s3.contains('<secret>') && !s3.contains('commit.done'), 'expected WS 502 without commit.done: ${s3}'
 }
+
+fn test_w9c1_05_tool_choice_none_strips_tool_call_delimiters_in_stream() {
+	// Direct streaming stripper checks: split tags, mixed case, false prefixes, nested restart, EOF flush.
+	mut st := ToolCallTagStripper{}
+	mut out := ''
+	for chunk in ['Hello <to', 'ol_call>payload</TO', 'OL_CALL> world <tool', 'box <to<tool_call>ok'] {
+		seg, _ := st.feed_with_lps(chunk, []infra.TokenLogprob{}, []int{})
+		out += seg
+	}
+	tail_s, _ := st.flush_with_lps()
+	out += tail_s
+	assert out == 'Hello payload world <toolbox <took', 'unexpected stripped output: `${out}`'
+
+	mut st_tail := ToolCallTagStripper{}
+	head_s, _ := st_tail.feed_with_lps('end <tool', []infra.TokenLogprob{}, []int{})
+	assert head_s == 'end '
+	rem_s, _ := st_tail.flush_with_lps()
+	assert rem_s == '<tool'
+
+	// Byte-aligned logprob preservation across buffered prefix, stripped tag, and EOF flush.
+	mut st_lp := ToolCallTagStripper{}
+	mk_lps := fn (text string, base_lp f32) ([]infra.TokenLogprob, []int) {
+		mut lps := []infra.TokenLogprob{cap: text.len}
+		mut lens := []int{cap: text.len}
+		for i, b in text.bytes() {
+			lps << infra.TokenLogprob{
+				token_id: u32(b) + 1
+				logprob:  base_lp - f32(i) * f32(0.01)
+			}
+			lens << 1
+		}
+		return lps, lens
+	}
+	l1, n1 := mk_lps('A<to', f32(-0.1))
+	t1, p1 := st_lp.feed_with_lps('A<to', l1, n1)
+	assert t1 == 'A' && p1.len == 1 && p1[0].token_id == u32(`A`) + 1
+	l2, n2 := mk_lps('ol_call>x', f32(-0.2))
+	t2, p2 := st_lp.feed_with_lps('ol_call>x', l2, n2)
+	assert t2 == 'x' && p2.len == 1 && p2[0].token_id == u32(`x`) + 1
+	l3, n3 := mk_lps('<to', f32(-0.3))
+	t3, p3 := st_lp.feed_with_lps('<to', l3, n3)
+	assert t3 == '' && p3.len == 0
+	t4, p4 := st_lp.flush_with_lps()
+	assert t4 == '<to' && p4.len == 3 && p4[0].token_id == u32(`<`) + 1 && p4[2].token_id == u32(`o`) + 1
+
+	// Straddling multi-char token across pend_start keeps sum(pending_lens) == pending.len.
+	mut st_strad_tag := ToolCallTagStripper{}
+	st_t1, st_p1 := st_strad_tag.feed_with_lps('a<to', [infra.TokenLogprob{ token_id: 901, logprob: f32(-0.1) }], [4])
+	assert st_t1 == 'a' && st_p1.len == 0 && st_strad_tag.pending == '<to'
+	assert st_strad_tag.pending_lens.len == 1 && st_strad_tag.pending_lens[0] == 3
+	st_t2, st_p2 := st_strad_tag.feed_with_lps('ol_call>y', [
+		infra.TokenLogprob{ token_id: 902, logprob: f32(-0.2) },
+		infra.TokenLogprob{ token_id: u32(`y`) + 1, logprob: f32(-0.3) },
+	], [8, 1])
+	assert st_t2 == 'y' && st_p2.len == 1 && st_p2[0].token_id == u32(`y`) + 1
+
+	mut st_strad_prose := ToolCallTagStripper{}
+	sp_t1, _ := st_strad_prose.feed_with_lps('a<to', [infra.TokenLogprob{ token_id: 911, logprob: f32(-0.1) }], [4])
+	assert sp_t1 == 'a' && st_strad_prose.pending_lens == [3]
+	sp_t2, sp_p2 := st_strad_prose.feed_with_lps('olbox', [infra.TokenLogprob{ token_id: 912, logprob: f32(-0.2) }], [5])
+	assert sp_t2 == '<toolbox' && sp_p2.len == 2 && sp_p2[0].token_id == 911 && sp_p2[1].token_id == 912
+
+	// End-to-end live SSE via stream_chat_completions_map with tool_choice: "none".
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		served_name: 'test-m'
+		max_seq_len: 1024
+	})
+	mut ctx := OpenAiProtocolState{
+		cfg_store: &cs
+	}
+	ctx.parse_request_budget_extras_fn = fn (_ map[string]json2.Any, _ map[int]f32, want_lp bool, top_lp int) !infra.RequestForwardExtras {
+		return infra.RequestForwardExtras{
+			want_logprobs: want_lp
+			top_logprobs:  top_lp
+		}
+	}
+	ctx.canonicalize_chat_history_fn = fn (msgs []tokenizer.ChatMessage, s string) ([]tokenizer.ChatMessage, string) {
+		return msgs, s
+	}
+	ctx.canonicalize_tools_fn = fn (tools []tokenizer.ChatTool) []tokenizer.ChatTool {
+		return tools
+	}
+	ctx.apply_auto_truncation_if_needed_fn = fn (_ map[string]json2.Any, _ int, mut _ []tokenizer.ChatMessage, _ []tokenizer.ChatTool, _ bool, _ bool, _ string, prompt string) !string {
+		return prompt
+	}
+	ctx.apply_output_security_guards_fn = fn (_ map[string]json2.Any, _ string, _ string, text string, _ []contracts.ParsedToolCall, _ string) (string, infra.ServerGuardResult) {
+		return text, infra.ServerGuardResult{ audit_passed: true }
+	}
+	ctx.cognition_ops = contracts.CognitionProtocolHooks{
+		parse_wire_dialect: fn (_ string) contracts.WireDialect {
+			return .auto_detect
+		}
+		detect_wire_dialect: fn (_ string) contracts.WireDialect {
+			return .qwen
+		}
+		parse_with_wire_dialect: fn (txt string, _ contracts.WireDialect, _ bool) ([]contracts.StreamDelta, contracts.WireTranslationResult) {
+			return [contracts.StreamDelta{ content: txt }], contracts.WireTranslationResult{}
+		}
+		audit_before_submit: fn (_ string, _ []contracts.ParsedToolCall, _ bool) contracts.PreSubmitAuditResult {
+			return contracts.PreSubmitAuditResult{ passed: true }
+		}
+	}
+	ctx.resolve_loop_decision_fn = fn (_ int, _ bool, _ bool, _ int, _ ?bool) contracts.LoopDecision {
+		return contracts.LoopDecision{
+			passes: 1
+		}
+	}
+	ctx.stream_scheduled_request_with_cache_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras, on_start fn (int) bool, on_delta fn (contracts.StreamDelta) bool) (int, int, int, int, string, int, string, int) {
+		_ = on_start(4)
+		_ = on_delta(contracts.StreamDelta{ content: 'Before <to' })
+		_ = on_delta(contracts.StreamDelta{ content: 'ol_call>{"name":"exec"}</tool_call> After <tool' })
+		_ = on_delta(contracts.StreamDelta{
+			tool_call: contracts.ParsedToolCall{ name: 'exec' }
+		})
+		return 4, 3, 0, 0, 'stop', -1, '', 0
+	}
+	mut listener := net.listen_tcp(.ip, '127.0.0.1:0') or { panic(err) }
+	addr := listener.addr() or { panic(err) }
+	defer {
+		listener.close() or {}
+	}
+	mut cli := net.dial_tcp(addr.str()) or { panic(err) }
+	mut srv := listener.accept() or { panic(err) }
+	req_map := (json2.decode[json2.Any]('{"model":"test-m","stream":true,"tool_choice":"none","tools":[{"type":"function","function":{"name":"exec","parameters":{"type":"object"}}}],"messages":[{"role":"user","content":"hi"}]}') or {
+		panic(err)
+	}).as_map()
+	stream_chat_completions_map(mut ctx, req_map, mut srv)
+	srv.close() or {}
+	sse := read_all_tcp(mut cli)
+	cli.close() or {}
+	assert !sse.contains('<tool_call>') && !sse.contains('</tool_call>'), 'raw tool_call delimiter leaked: ${sse}'
+	assert !sse.contains('"tool_calls"'), 'tool_calls emitted under tool_choice=none: ${sse}'
+	assert sse.contains('Before ') && sse.contains(' After ') && sse.contains('<tool'), 'prose or flushed tail lost: ${sse}'
+	assert sse.contains('"finish_reason":"stop"')
+}

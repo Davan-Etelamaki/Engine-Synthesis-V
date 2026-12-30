@@ -31,6 +31,18 @@ extern "C" int es_qsa_indexer_score_topk_f16(
     int token_pos,
     es_stream_t stream);
 
+namespace es_internal {
+cudaError_t launch_qsa_indexer_compress_4tok_f16(
+    cudaStream_t stream,
+    half* dst_blocks,
+    const half* src_keys,
+    int num_blocks,
+    int src_rows,
+    int n_heads,
+    int head_dim,
+    int compress_ratio);
+} // namespace es_internal
+
 namespace {
 
 static std::vector<double> cpu_ref_scores_fp64(
@@ -568,6 +580,203 @@ static void test_cert_screen_exact_1024(int& fail_count) {
     CUDA_CHECK(cudaFree(d_scores));
 }
 
+static void run_nan_sort_subcase(
+    const char* name,
+    int num_blocks,
+    int finite_count,
+    const std::vector<int>& nan_ids,
+    int expected_neg_inf_in_topk,
+    int& fail_count)
+{
+    const int n_heads = 4;
+    const int head_dim = 128;
+    const int top_k = 64;
+    const int k_out = (top_k < num_blocks) ? top_k : num_blocks;
+
+    std::vector<half> h_q((size_t)n_heads * head_dim, f32_to_f16(1.0f));
+    // Opposite-signed weights on heads 0 & 1 produce (+Inf) + (-Inf) = NaN when both keys are +Inf.
+    std::vector<half> h_w = {f32_to_f16(1.0f), f32_to_f16(-1.0f), f32_to_f16(0.5f), f32_to_f16(0.25f)};
+    std::vector<half> h_k((size_t)num_blocks * n_heads * head_dim, f32_to_f16(-0.25f));
+
+    auto set_block = [&](int b, float v) {
+        half hv = f32_to_f16(v);
+        for (int h = 0; h < n_heads; ++h) {
+            for (int d = 0; d < head_dim; ++d) {
+                h_k[((size_t)b * n_heads + h) * head_dim + d] = hv;
+            }
+        }
+    };
+    const int step = (num_blocks > finite_count * 15) ? 15 : 1;
+    for (int i = 0; i < finite_count; ++i) {
+        const int bid = (step == 15) ? (5 + i * 15) : (i + 2);
+        if (bid < num_blocks) {
+            set_block(bid, 0.05f + 0.005f * (float)i);
+        }
+    }
+    const half pos_inf = __ushort_as_half(0x7C00u);
+    for (int bid : nan_ids) {
+        h_k[((size_t)bid * n_heads + 0) * head_dim] = pos_inf;
+        h_k[((size_t)bid * n_heads + 1) * head_dim] = pos_inf;
+    }
+
+    auto ref_scores = cpu_ref_scores_fp32(h_q, h_k, &h_w, num_blocks, n_heads, head_dim);
+    for (float& s : ref_scores) {
+        if (std::isnan(s)) s = -INFINITY;
+    }
+    std::vector<int> order(num_blocks);
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        if (ref_scores[a] != ref_scores[b]) return ref_scores[a] > ref_scores[b];
+        return a < b;
+    });
+
+    law33::GuardedBuf<half> d_q(h_q.size());
+    law33::GuardedBuf<half> d_k(h_k.size());
+    law33::GuardedBuf<half> d_w(h_w.size());
+    law33::GuardedBuf<int> d_ids(top_k);
+    law33::GuardedBuf<float> d_scores(top_k);
+    d_q.upload(h_q);
+    d_k.upload(h_k);
+    d_w.upload(h_w);
+    d_ids.poison_and_verify();
+    d_scores.poison_and_verify();
+
+    int rc = es_qsa_indexer_score_topk_f16(
+        d_ids.ptr(), d_scores.ptr(), nullptr, d_q.cptr(), d_k.cptr(), d_w.cptr(),
+        num_blocks, n_heads, head_dim, top_k, 0, 0, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    const auto h_ids = d_ids.download();
+    const auto h_scores = d_scores.download();
+    const bool canary_ok = d_ids.verify_canaries("qsa_nan_ids") && d_scores.verify_canaries("qsa_nan_scores");
+    int mism = (rc != 0) ? 1 : 0;
+    int nan_out = 0;
+    int neg_inf_seen = 0;
+    float max_err = 0.0f;
+    for (int i = 0; i < k_out; ++i) {
+        if (std::isnan(h_scores[i])) ++nan_out;
+        if (h_ids[i] != order[i]) ++mism;
+        const float ref_s = ref_scores[order[i]];
+        if (std::isinf(h_scores[i]) || std::isinf(ref_s)) {
+            if (!(std::isinf(h_scores[i]) && std::isinf(ref_s) &&
+                  std::signbit(h_scores[i]) == std::signbit(ref_s))) {
+                ++mism;
+            } else if (h_scores[i] < 0.0f) {
+                ++neg_inf_seen;
+            }
+        } else {
+            const float d = std::fabs(h_scores[i] - ref_s);
+            if (d > max_err) max_err = d;
+        }
+    }
+    const bool ok = canary_ok && mism == 0 && nan_out == 0 &&
+                    neg_inf_seen == expected_neg_inf_in_topk && max_err < 1e-3f;
+    report_case(name, ok, (float)(mism + nan_out), max_err, 0.0f, 0.0, 0.0, fail_count);
+}
+
+static void test_score_topk_nan_strict_weak_order(int& fail_count) {
+    run_nan_sort_subcase(
+        "qsa_indexer_nan_sort_strict_weak_order",
+        1280, 80, {1, 17, 300, 512, 700, 1023, 1024, 1200}, 0, fail_count);
+    // Fewer than top_k blocks so sanitized -INFINITY entries land directly in top-k output.
+    run_nan_sort_subcase(
+        "qsa_indexer_nan_sort_neginf_in_topk",
+        56, 40, {0, 1, 15, 22, 33, 44, 50, 55}, 8, fail_count);
+}
+
+static void test_compress_direct_bounds_and_zero_fill(int& fail_count) {
+    const int n_heads = 4;
+    const int head_dim = 128;
+    const int cr = 4;
+    const int num_blocks = 4;
+    const int src_rows = 7; // block 0: full 4 rows, block 1: partial 3 rows, blocks 2..3: out-of-range zero-fill
+    const size_t tok_stride = (size_t)n_heads * head_dim;
+
+    Xorshift32 rng(0x51A007u);
+    std::vector<half> h_src((size_t)src_rows * tok_stride);
+    fill_rand_f16(h_src, rng, -2.0f, 2.0f);
+    std::vector<float> ref((size_t)num_blocks * tok_stride, 0.0f);
+    for (int b = 0; b < num_blocks; ++b) {
+        const int base = b * cr;
+        if (base >= src_rows) continue;
+        const int t_lim = std::min(cr, src_rows - base);
+        for (size_t rem = 0; rem < tok_stride; ++rem) {
+            double sum = 0.0;
+            for (int t = 0; t < t_lim; ++t) {
+                sum += (double)f16_to_f32(h_src[(size_t)(base + t) * tok_stride + rem]);
+            }
+            ref[(size_t)b * tok_stride + rem] = (float)(sum / (double)t_lim);
+        }
+    }
+
+    law33::GuardedBuf<half> g_src(h_src.size());
+    law33::GuardedBuf<half> g_dst(ref.size());
+    g_src.upload(h_src);
+    g_dst.poison_and_verify(0x5);
+    cudaError_t err1 = es_internal::launch_qsa_indexer_compress_4tok_f16(
+        nullptr, g_dst.ptr(), g_src.cptr(), num_blocks, src_rows, n_heads, head_dim, cr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const bool can1 = g_src.verify_canaries("qsa_cmp_direct_src") && g_dst.verify_canaries("qsa_cmp_direct_dst");
+    const auto h_dst1 = g_dst.download();
+    ErrStats st1 = compute_err_f16(h_dst1.data(), ref.data(), h_dst1.size());
+    int tail_nz1 = 0;
+    for (size_t i = 2 * tok_stride; i < h_dst1.size(); ++i) {
+        if (__half_as_ushort(h_dst1[i]) != 0u) ++tail_nz1;
+    }
+
+    // src_rows == 0 must zero-fill all dst_blocks instead of leaving stale poisoned bytes.
+    g_dst.poison_and_verify(0x6);
+    cudaError_t err0 = es_internal::launch_qsa_indexer_compress_4tok_f16(
+        nullptr, g_dst.ptr(), nullptr, num_blocks, 0, n_heads, head_dim, cr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const bool can0 = g_dst.verify_canaries("qsa_cmp_zero_dst");
+    const auto h_dst0 = g_dst.download();
+    int stale_nz0 = 0;
+    for (half v : h_dst0) {
+        if (__half_as_ushort(v) != 0u) ++stale_nz0;
+    }
+
+    const bool ok = (err1 == cudaSuccess) && (err0 == cudaSuccess) && can1 && can0 &&
+                    (st1.max_abs < 2e-3f) && (tail_nz1 == 0) && (stale_nz0 == 0);
+    report_case("qsa_indexer_compress_partial_and_zero_src", ok,
+                std::max(st1.max_abs, (float)(tail_nz1 + stale_nz0)), st1.rel_l2, 0.0f, 0.0, 0.0, fail_count);
+}
+
+static void test_compress_non_multiple_src_rows_canary(int& fail_count) {
+    const int num_tokens = 2051; // non-multiple of compress_ratio=4
+    const int n_heads = 4;
+    const int head_dim = 128;
+    const int cr = 4;
+    const int num_blocks = num_tokens / cr;
+
+    Xorshift32 rng(0x51A2051u);
+    std::vector<half> h_src((size_t)num_tokens * n_heads * head_dim);
+    fill_rand_f16(h_src, rng, -2.0f, 2.0f);
+    std::vector<float> ref((size_t)num_blocks * n_heads * head_dim, 0.0f);
+    for (int b = 0; b < num_blocks; ++b) {
+        for (int h = 0; h < n_heads; ++h) {
+            for (int d = 0; d < head_dim; ++d) {
+                double sum = 0.0;
+                for (int t = 0; t < cr; ++t) {
+                    sum += (double)f16_to_f32(h_src[((size_t)(b * cr + t) * n_heads + h) * head_dim + d]);
+                }
+                ref[((size_t)b * n_heads + h) * head_dim + d] = (float)(sum / (double)cr);
+            }
+        }
+    }
+
+    law33::GuardedBuf<half> g_src(h_src.size()), g_dst(ref.size());
+    g_src.upload(h_src);
+    g_dst.poison_and_verify(0x2);
+    int rc = es_qsa_indexer_compress_4tok_f16(g_dst.ptr(), g_src.cptr(), num_tokens, n_heads, head_dim, cr, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const bool canary_ok = g_src.verify_canaries("qsa_cmp_tail_src") && g_dst.verify_canaries("qsa_cmp_tail_dst");
+    const auto h_dst = g_dst.download();
+    ErrStats st = compute_err_f16(h_dst.data(), ref.data(), h_dst.size());
+    const bool ok = (rc == 0) && canary_ok && (st.max_abs < 2e-3f);
+    report_case("qsa_indexer_compress_src_rows_bound_canary", ok, st.max_abs, st.rel_l2, 0.0f, 0.0, 0.0, fail_count);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -579,6 +788,9 @@ int main(int argc, char** argv) {
     test_compress_score_sabotage_flip(fail_count);
     test_compress_poison_and_roofline(fail_count);
     test_cert_screen_exact_1024(fail_count);
+    test_score_topk_nan_strict_weak_order(fail_count);
+    test_compress_non_multiple_src_rows_canary(fail_count);
+    test_compress_direct_bounds_and_zero_fill(fail_count);
     std::printf("SUMMARY: %s (failures=%d)\n", fail_count == 0 ? "ALL PASS" : "FAILED", fail_count);
     return fail_count == 0 ? 0 : 1;
 }

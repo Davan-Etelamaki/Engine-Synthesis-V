@@ -121,3 +121,86 @@ fn test_html_to_markdown_xss_anchor_id_and_href_filtering() {
 	assert !md_href.contains('data:text/html')
 	assert md_href.contains('[Good](https://example.org/a%20%28b%29)')
 }
+
+fn test_w9c2_19_dual_cost_meter_prevents_nested_block_expansion() {
+	// Deeply nested blockquote/li/dd tree triggers conversion and output bounds safely without blowup.
+	nest_n := 1200
+	open := strings.repeat_string('<blockquote><li><dd>', nest_n)
+	close := strings.repeat_string('</dd></li></blockquote>', nest_n)
+	deep_html := '${open}<p>Leaf</p>${close}'
+
+	// 1. Conversion-op meter trips cleanly when budget is tight.
+	mut conv_meter := &MdCostMeter{
+		max_conv_ops: 500
+	}
+	_ = html_to_markdown_synth_with_meter(deep_html, mut conv_meter)
+	assert conv_meter.exhausted
+	assert conv_meter.conv_ops == 500
+
+	// 2. Text-scan meter trips cleanly on repeated table/pre scans independently of conv_ops.
+	tbl_html := '<table>' + strings.repeat_string('<tr><td>cell text payload</td></tr>', 40) +
+		'</table>'
+	mut scan_meter := &MdCostMeter{
+		max_conv_ops: 100_000
+		max_scan_ops: 50
+	}
+	_ = html_to_markdown_synth_with_meter(tbl_html, mut scan_meter)
+	assert scan_meter.exhausted
+	assert scan_meter.scan_ops == 50
+
+	// 3. Output-byte meter caps emitted Markdown bytes even when conv/scan budgets remain.
+	mut out_meter := &MdCostMeter{
+		max_out_bytes: 128
+	}
+	md_out := html_to_markdown_synth_with_meter(deep_html, mut out_meter)
+	assert out_meter.exhausted
+	assert out_meter.out_bytes <= 128
+	assert md_out.len <= 128
+
+	// 4. Default meter completes adversarial nested blockquote/li/dd tree bounded and clean.
+	mut def_meter := &MdCostMeter{}
+	md_def := html_to_markdown_synth_with_meter(deep_html, mut def_meter)
+	assert def_meter.conv_ops <= md_max_conversion_ops
+	assert def_meter.scan_ops <= md_max_text_scan_ops
+	assert def_meter.out_bytes <= md_max_output_bytes
+	assert md_def.len <= md_max_output_bytes
+
+	// 5. Negative charges fail closed immediately.
+	mut neg_c := MdCostMeter{}
+	assert !neg_c.charge_conv(-1) && neg_c.exhausted
+	mut neg_s := MdCostMeter{}
+	assert !neg_s.charge_scan(1, -5) && neg_s.exhausted
+	mut neg_o := MdCostMeter{}
+	assert !neg_o.charge_out(-2) && neg_o.exhausted
+
+	// 6. max_scan_bytes exhaustion stops parsing cleanly.
+	mut scan_b := &MdCostMeter{
+		max_scan_bytes: 32
+	}
+	_ = html_to_markdown_synth_with_meter('<p>' + strings.repeat(`A`, 200) + '</p>', mut scan_b)
+	assert scan_b.exhausted && scan_b.scan_bytes == 32
+
+	// 7. Truncated HTML, bounded oversized table output, and case-insensitive </SCRIPT> skip.
+	md_trunc := html_to_markdown_synth('<div><p>unclosed<SCRIPT>alert(1)</ScRiPt><b>ok</b><table><tr><td>abc')
+	assert !md_trunc.contains('alert(1)') && md_trunc.contains('unclosed') && md_trunc.contains('ok')
+	mut tbl_out_m := &MdCostMeter{
+		max_out_bytes: 40
+	}
+	md_tbl_cap := html_to_markdown_synth_with_meter(tbl_html, mut tbl_out_m)
+	assert tbl_out_m.exhausted && md_tbl_cap.len <= 40
+}
+
+fn test_ensure_blank_line_between_blocks_and_budget() {
+	assert html_to_markdown_synth('<h1>Title</h1><p>Body</p>') == '# Title\n\nBody'
+	assert html_to_markdown_synth('<span>A</span><p>B</p>') == 'A\n\nB'
+	mut tight := &MdCostMeter{
+		max_out_bytes: 1
+	}
+	mut w := MdWriter{
+		sb:    strings.new_builder(8)
+		meter: tight
+	}
+	w.write_visible('A')
+	w.ensure_blank_line()
+	assert tight.exhausted && w.sb.str() == 'A'
+}

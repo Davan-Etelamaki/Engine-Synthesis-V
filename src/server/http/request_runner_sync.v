@@ -568,6 +568,7 @@ pub fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &co
 		max_context_tokens:   budget.max_context_tokens
 		disable_prefix_cache: extras.weight_edits.len > 0 || bypass_mm_cache
 		checkpoint_positions: extras.checkpoint_positions.clone()
+		want_logprobs:        extras.want_logprobs
 		on_seed:              if via_owner {
 			fn [mut fs_ref, mut sched_seed_ref, dm_seed, seed_state] (jid int) {
 				if sched_seed_ref != unsafe { nil } {

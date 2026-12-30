@@ -102,12 +102,85 @@ fn validate_outbound_redirect_target(prev_url string, next_url string) ! {
 	if prev_scheme == 'https' && next_scheme == 'http' {
 		return error('ssrf_refused: HTTPS to HTTP redirect downgrade blocked')
 	}
-	raw_auth := next_trim[next_se + 3..].all_before('/').all_before('?').all_before('#')
+	rest_next := next_trim[next_se + 3..]
+	mut next_auth_end := rest_next.len
+	for i, ch in rest_next.bytes() {
+		if ch == `/` || ch == `?` || ch == `#` {
+			next_auth_end = i
+			break
+		}
+	}
+	raw_auth := rest_next[..next_auth_end]
 	if raw_auth.contains('\\') {
 		return error('ssrf_refused: backslash in redirect URL authority rejected')
 	}
 	_ = parse_validated_authority_host_port(raw_auth,
 		if next_scheme == 'https' { 443 } else { 80 })!
+	next_path := if next_auth_end < rest_next.len {
+		raw_tail := rest_next[next_auth_end..].all_before('?').all_before('#')
+		if raw_tail.len == 0 { '/' } else { raw_tail }
+	} else {
+		'/'
+	}
+	wire.validate_request_path(next_path) or {
+		return error('ssrf_refused: unsafe redirect path: ${err.msg()}')
+	}
+}
+
+fn resolve_redirect_url_rfc3986(base_url string, location string) string {
+	loc := location.trim_space()
+	joined := resolve_redirect_url(base_url, loc)
+	loc_lo := loc.to_lower()
+	// Normalize dot-segments only on clean, unencoded relative path references.
+	if loc.len == 0 || loc.starts_with('/') || loc.starts_with('?') || loc.starts_with('#')
+		|| loc_lo.starts_with('http://') || loc_lo.starts_with('https://')
+		|| loc.contains('%') || loc.contains('\\') {
+		return joined
+	}
+	se := joined.index('://') or { return joined }
+	rest := joined[se + 3..]
+	mut auth_end := rest.len
+	for i, ch in rest.bytes() {
+		if ch == `/` || ch == `?` || ch == `#` {
+			auth_end = i
+			break
+		}
+	}
+	origin := joined[..se + 3 + auth_end]
+	tail := rest[auth_end..]
+	mut path_end := tail.len
+	for i, ch in tail.bytes() {
+		if ch == `?` || ch == `#` {
+			path_end = i
+			break
+		}
+	}
+	raw_path := tail[..path_end]
+	suffix := tail[path_end..]
+	mut parts := []string{}
+	for seg in raw_path.split('/') {
+		if seg.len == 0 || seg == '.' {
+			continue
+		}
+		if seg == '..' {
+			// Escaping above root stays un-normalized so validate_outbound_redirect_target fails closed.
+			if parts.len == 0 {
+				return joined
+			}
+			parts.delete_last()
+			continue
+		}
+		parts << seg
+	}
+	trailing_slash := raw_path.ends_with('/') || raw_path.ends_with('/.') || raw_path.ends_with('/..')
+	norm_path := if parts.len == 0 {
+		'/'
+	} else if trailing_slash {
+		'/' + parts.join('/') + '/'
+	} else {
+		'/' + parts.join('/')
+	}
+	return '${origin}${norm_path}${suffix}'
 }
 
 struct ParsedHeaderMeta {
@@ -570,6 +643,10 @@ fn parse_pinned_url_target_in(mut dns_cache PartitionedDnsCache, raw_url string,
 	}
 	if infra.has_unsafe_header_or_uri_bytes(uri) {
 		return error('invalid control/whitespace/non-ASCII character in URL request URI')
+	}
+	path_only := uri.all_before('?').all_before('#')
+	wire.validate_request_path(path_only) or {
+		return error('ssrf_refused: unsafe URL path: ${err.msg()}')
 	}
 	is_host_v6 := host.contains(':')
 	host_base := if is_host_v6 { '[${host}]' } else { host }

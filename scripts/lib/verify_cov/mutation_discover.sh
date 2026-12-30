@@ -456,6 +456,56 @@ discover_mutants() {
                 return 0
             }
 
+            function is_cuda_required_cond(cond,    s, s_no_cmp, prev, ms, me, sub_or) {
+                s = cond
+                if (match(s, /(^|[^A-Za-z0-9_])[0-9]+/)) {
+                    s_no_cmp = s
+                    gsub(/[=!<>]=?[ \t]*[0-9]+/, " == x", s_no_cmp)
+                    if (s_no_cmp ~ /(^|[^A-Za-z0-9_])[0-9]+/) return 0
+                }
+                gsub(/[A-Za-z0-9_]+cuda[ \t]*\?/, "1", s)
+                gsub(/cuda[ \t]*\?/, "0", s)
+                gsub(/[A-Za-z_][A-Za-z0-9_]*([ \t]*\?|[ \t]*[=!<>]=?[ \t]*[A-Za-z0-9_]+)?/, "1", s)
+                gsub(/[ \t]+/, "", s)
+                if (s ~ /[^012&|!()]/) return 0
+                while (s != prev) {
+                    prev = s
+                    if (s ~ /![012]/) {
+                        gsub(/!0/, "2", s)
+                        gsub(/!2/, "0", s)
+                        gsub(/!1/, "1", s)
+                    } else if (match(s, /\([012]\)/)) {
+                        s = substr(s, 1, RSTART - 1) substr(s, RSTART + 1, 1) substr(s, RSTART + 3)
+                    } else if (s ~ /[012]&&[012]/) {
+                        gsub(/0&&[012]|[012]&&0/, "0", s)
+                        gsub(/2&&2/, "2", s)
+                        gsub(/1&&[12]|2&&1/, "1", s)
+                    } else if (match(s, /(^|[|(])[012]\|\|[012]($|[|)])/)) {
+                        ms = RSTART + (substr(s, RSTART, 1) ~ /[|(]/ ? 1 : 0)
+                        me = RSTART + RLENGTH - (substr(s, RSTART + RLENGTH - 1, 1) ~ /[|)]/ ? 1 : 0)
+                        sub_or = substr(s, ms, me - ms)
+                        sub_or = (sub_or ~ /2/) ? "2" : ((sub_or == "0||0") ? "0" : "1")
+                        s = substr(s, 1, ms - 1) sub_or substr(s, me)
+                    }
+                }
+                return (s == "0") ? 1 : 0
+            }
+            function spaces_str(len,    r) {
+                r = ""
+                while (length(r) < len) r = r " "
+                return r
+            }
+            function mask_slice(s, st, en) {
+                if (en < st) return s
+                return substr(s, 1, st - 1) spaces_str(en - st + 1) substr(s, en + 1)
+            }
+            function find_ct_if_off(seg,    off) {
+                if (!match(seg, /(^|[ \t:=,(\[;])\$if([ \t]+|$)/)) return 0
+                off = RSTART
+                if (substr(seg, RSTART, 1) != "$") off++
+                return off
+            }
+
             function emit_at(fname, lnum, kind, btok, atok) {
                 # Skip anything containing tabs/newlines to preserve TSV framing.
                 if (index(btok, "\t") > 0 || index(atok, "\t") > 0) {
@@ -464,7 +514,7 @@ discover_mutants() {
                 printf "%s\t%d\t%s\t%s\t%s\n", fname, lnum, kind, btok, atok
             }
 
-            function flush_file(    i, raw, clean, trimmed, tok, sub_if, brace_pos, cond_part, mstr, lastc, brace_depth, fn_sp, fn_depth, fn_is_void, pending_fn, pending_is_closure, pending_sig, sig_paren, sig_brack, prev_tail, in_void_result_fn, in_type_decl, type_paren, type_brack, in_extern_decl, extern_paren, expr_paren, expr_brack, saved_ep, saved_eb, in_delim, n, p, ch, prev_ok, next_ch, next_ok, before_fn) {
+            function flush_file(    i, raw, clean, clean_emit, trimmed, trimmed_emit, tok, sub_if, brace_pos, cond_part, mstr, lastc, brace_depth, fn_sp, fn_depth, fn_is_void, pending_fn, pending_is_closure, pending_sig, sig_paren, sig_brack, prev_tail, in_void_result_fn, in_type_decl, type_paren, type_brack, in_extern_decl, extern_paren, expr_paren, expr_brack, saved_ep, saved_eb, in_delim, n, p, ch, prev_ok, next_ch, next_ok, before_fn, cuda_sp, cuda_depth, seg_start, pending_ct, ct_buf, seg, hdr_off, ct_cond, tail_seg, full_m, b_aor, a_aor, p1) {
                 brace_depth = 0
                 fn_sp = 0
                 pending_fn = 0
@@ -480,6 +530,10 @@ discover_mutants() {
                 extern_paren = 0
                 expr_paren = 0
                 expr_brack = 0
+                cuda_sp = 0
+                pending_ct = 0
+                ct_buf = ""
+                delete cuda_depth
                 delete saved_ep
                 delete saved_eb
 
@@ -488,6 +542,8 @@ discover_mutants() {
                     clean = clean_lines[i]
                     trimmed = trim_ws(clean)
                     in_void_result_fn = (fn_sp > 0 && fn_is_void[fn_sp] == 1) ? 1 : 0
+                    seg_start = 1
+                    clean_emit = ""
 
                     if (in_type_decl && brace_depth == 0 && trimmed != "") {
                         if (type_paren == 0 && type_brack == 0 && trimmed !~ /^\|/ && prev_tail !~ /(=|\|)$/) {
@@ -509,6 +565,7 @@ discover_mutants() {
                     p = 1
                     while (p <= n) {
                         ch = substr(clean, p, 1)
+                        clean_emit = clean_emit ((cuda_sp > 0) ? " " : ch)
                         if (in_type_decl) {
                             if (ch == "(") {
                                 type_paren++
@@ -528,6 +585,7 @@ discover_mutants() {
                                 if (fn_sp > 0 && brace_depth == fn_depth[fn_sp]) {
                                     fn_sp--
                                 }
+                                if (cuda_sp > 0 && brace_depth == cuda_depth[cuda_sp]) cuda_sp--
                                 if (brace_depth > 0) {
                                     brace_depth--
                                     expr_paren = saved_ep[brace_depth] + 0
@@ -552,6 +610,7 @@ discover_mutants() {
                                 if (fn_sp > 0 && brace_depth == fn_depth[fn_sp]) {
                                     fn_sp--
                                 }
+                                if (cuda_sp > 0 && brace_depth == cuda_depth[cuda_sp]) cuda_sp--
                                 if (brace_depth > 0) {
                                     brace_depth--
                                     expr_paren = saved_ep[brace_depth] + 0
@@ -615,6 +674,7 @@ discover_mutants() {
                                 if (fn_sp > 0 && brace_depth == fn_depth[fn_sp]) {
                                     fn_sp--
                                 }
+                                if (cuda_sp > 0 && brace_depth == cuda_depth[cuda_sp]) cuda_sp--
                                 if (brace_depth > 0) {
                                     brace_depth--
                                     expr_paren = saved_ep[brace_depth] + 0
@@ -660,10 +720,39 @@ discover_mutants() {
                             p++
                             continue
                         }
+                        if (ch == ";") {
+                            pending_ct = 0
+                            ct_buf = ""
+                            seg_start = p + 1
+                            p++
+                            continue
+                        }
                         if (ch == "{") {
                             saved_ep[brace_depth] = expr_paren
                             saved_eb[brace_depth] = expr_brack
                             brace_depth++
+                            seg = substr(clean, seg_start, p - seg_start)
+                            if (pending_ct == 1) {
+                                ct_cond = trim_ws(ct_buf " " seg)
+                                if (is_cuda_required_cond(ct_cond)) {
+                                    cuda_sp++
+                                    cuda_depth[cuda_sp] = brace_depth
+                                }
+                                clean_emit = mask_slice(clean_emit, seg_start, p)
+                            } else {
+                                hdr_off = find_ct_if_off(seg)
+                                if (hdr_off > 0) {
+                                    ct_cond = trim_ws(substr(seg, hdr_off + 3))
+                                    if (is_cuda_required_cond(ct_cond)) {
+                                        cuda_sp++
+                                        cuda_depth[cuda_sp] = brace_depth
+                                    }
+                                    clean_emit = mask_slice(clean_emit, seg_start + hdr_off - 1, p)
+                                }
+                            }
+                            pending_ct = 0
+                            ct_buf = ""
+                            seg_start = p + 1
                             expr_paren = 0
                             expr_brack = 0
                             p++
@@ -673,6 +762,10 @@ discover_mutants() {
                             if (fn_sp > 0 && brace_depth == fn_depth[fn_sp]) {
                                 fn_sp--
                             }
+                            if (cuda_sp > 0 && brace_depth == cuda_depth[cuda_sp]) cuda_sp--
+                            pending_ct = 0
+                            ct_buf = ""
+                            seg_start = p + 1
                             if (brace_depth > 0) {
                                 brace_depth--
                                 expr_paren = saved_ep[brace_depth] + 0
@@ -719,69 +812,86 @@ discover_mutants() {
                     if (trimmed != "") {
                         prev_tail = trimmed
                     }
+                    if (!in_type_decl && !in_extern_decl && !pending_fn) {
+                        tail_seg = trim_ws(substr(clean, seg_start))
+                        if (tail_seg != "") {
+                            if (pending_ct == 1) {
+                                ct_buf = trim_ws(ct_buf " " tail_seg)
+                                clean_emit = mask_slice(clean_emit, seg_start, n)
+                            } else {
+                                hdr_off = find_ct_if_off(substr(clean, seg_start))
+                                if (hdr_off > 0) {
+                                    pending_ct = 1
+                                    ct_buf = trim_ws(substr(clean, seg_start + hdr_off + 2))
+                                    clean_emit = mask_slice(clean_emit, seg_start + hdr_off - 1, n)
+                                }
+                            }
+                        }
+                    }
 
-                    if (trimmed == "") {
+                    trimmed_emit = trim_ws(clean_emit)
+                    if (trimmed_emit == "") {
                         continue
                     }
 
                     # Skip non-executable declarations, comptime conditionals, and attribute lines.
-                    if (trimmed ~ /^(import |module |const |struct |enum |interface |type |fn |pub fn |@\[|assert |\$if |\}[ \t]*\$else[ \t]+\$if )/) {
+                    if (trimmed_emit ~ /^(import |module |const |struct |enum |interface |type |fn |pub fn |@\[|assert |\$if |\}[ \t]*\$else[ \t]+\$if )/) {
                         continue
                     }
 
                     # 1. Relational flips.
-                    if (index(clean, " == ") > 0) {
+                    if (index(clean_emit, " == ") > 0) {
                         emit_at(cur_file, i, "rel_eq", " == ", " != ")
                     }
-                    if (index(clean, " != ") > 0) {
+                    if (index(clean_emit, " != ") > 0) {
                         emit_at(cur_file, i, "rel_ne", " != ", " == ")
                     }
-                    if (index(clean, " >= ") > 0 && !is_minmax_ternary_equiv(clean, " >= ") && !is_minmax_multiline_equiv(i, nlines, " >= ")) {
+                    if (index(clean_emit, " >= ") > 0 && !is_minmax_ternary_equiv(clean_emit, " >= ") && !is_minmax_multiline_equiv(i, nlines, " >= ")) {
                         emit_at(cur_file, i, "rel_ge", " >= ", " > ")
                     }
-                    if (index(clean, " <= ") > 0 && !is_minmax_ternary_equiv(clean, " <= ") && !is_minmax_multiline_equiv(i, nlines, " <= ")) {
+                    if (index(clean_emit, " <= ") > 0 && !is_minmax_ternary_equiv(clean_emit, " <= ") && !is_minmax_multiline_equiv(i, nlines, " <= ")) {
                         emit_at(cur_file, i, "rel_le", " <= ", " < ")
                     }
-                    if (index(clean, " > ") > 0 && trimmed !~ /^(for |if .* chan )/ && !is_minmax_ternary_equiv(clean, " > ") && !is_minmax_multiline_equiv(i, nlines, " > ")) {
+                    if (index(clean_emit, " > ") > 0 && trimmed_emit !~ /^(for |if .* chan )/ && !is_minmax_ternary_equiv(clean_emit, " > ") && !is_minmax_multiline_equiv(i, nlines, " > ")) {
                         emit_at(cur_file, i, "rel_gt", " > ", " >= ")
                     }
-                    if (index(clean, " < ") > 0 && trimmed !~ /^(for |if .* chan )/ && !is_minmax_ternary_equiv(clean, " < ") && !is_minmax_multiline_equiv(i, nlines, " < ")) {
+                    if (index(clean_emit, " < ") > 0 && trimmed_emit !~ /^(for |if .* chan )/ && !is_minmax_ternary_equiv(clean_emit, " < ") && !is_minmax_multiline_equiv(i, nlines, " < ")) {
                         emit_at(cur_file, i, "rel_lt", " < ", " <= ")
                     }
 
                     # 2. Logical flips.
-                    if (index(clean, " && ") > 0) {
+                    if (index(clean_emit, " && ") > 0) {
                         emit_at(cur_file, i, "log_and", " && ", " || ")
                     }
-                    if (index(clean, " || ") > 0) {
+                    if (index(clean_emit, " || ") > 0) {
                         emit_at(cur_file, i, "log_or", " || ", " && ")
                     }
 
                     # 3. Guard / NaN drops.
-                    if (match(clean, /math\.is_nan\([^()]*\)[ \t]*\|\|/)) {
+                    if (match(clean_emit, /math\.is_nan\([^()]*\)[ \t]*\|\|/)) {
                         tok = substr(raw, RSTART, RLENGTH)
                         emit_at(cur_file, i, "nan_guard_isnan", tok, "false ||")
                     }
-                    if (match(clean, /!is_finite_f64\([^()]*\)/)) {
+                    if (match(clean_emit, /!is_finite_f64\([^()]*\)/)) {
                         tok = substr(raw, RSTART, RLENGTH)
                         emit_at(cur_file, i, "nan_guard_isfinite", tok, "false")
                     }
 
                     # 4. Silent-failure flips (guard lines with return error()).
-                    if (index(clean, "return error(") > 0) {
-                        if (match(clean, /if[ \t]+[^{;]+[{][ \t]*return error\(/)) {
-                            sub_if = substr(clean, RSTART, RLENGTH)
+                    if (index(clean_emit, "return error(") > 0) {
+                        if (match(clean_emit, /if[ \t]+[^{;]+[{][ \t]*return error\(/)) {
+                            sub_if = substr(clean_emit, RSTART, RLENGTH)
                             brace_pos = index(sub_if, "{")
                             cond_part = substr(raw, RSTART, brace_pos - 1)
                             emit_at(cur_file, i, "silent_err_drop", cond_part, "if false ")
-                        } else if (trimmed ~ /^return error\(/ && in_void_result_fn && !ends_in_str[i]) {
+                        } else if (trimmed_emit ~ /^return error\(/ && in_void_result_fn && !ends_in_str[i]) {
                             emit_at(cur_file, i, "silent_err_flip", "return error(", "return // err_mut(")
                         }
                     }
 
                     # 5. Checksum / bounds zero checks.
-                    if (match(clean, /if[ \t]+[a-zA-Z_][a-zA-Z0-9_.]*[ \t]*==[ \t]*0([^0-9]|$)/)) {
-                        mstr = substr(clean, RSTART, RLENGTH)
+                    if (match(clean_emit, /if[ \t]+[a-zA-Z_][a-zA-Z0-9_.]*[ \t]*==[ \t]*0([^0-9]|$)/)) {
+                        mstr = substr(clean_emit, RSTART, RLENGTH)
                         lastc = substr(mstr, length(mstr), 1)
                         if (lastc !~ /[0-9]/) {
                             tok = substr(raw, RSTART, RLENGTH - 1)
@@ -793,27 +903,27 @@ discover_mutants() {
 
                     # 6. Conservative numeric-literal arithmetic flips (AOR; independent add/sub,
                     #    anchored operand context so `a + b + 1` mutates `+ 1`, never `a + b`).
-                    if (index(raw, "\"") == 0 && index(raw, "'"'"'") == 0 && index(clean, "++") == 0 && index(clean, "--") == 0 && trimmed !~ /^(for |const |return[ \t]*$)/) {
-                        if (trimmed !~ /\+=/ && match(clean, /[A-Za-z0-9_)][ \t]+\+[ \t]+[0-9]+(\.[0-9]+)?([^A-Za-z0-9_.]|$)/)) {
-                            full_m = substr(clean, RSTART, RLENGTH)
+                    if (index(raw, "\"") == 0 && index(raw, "'"'"'") == 0 && index(clean_emit, "++") == 0 && index(clean_emit, "--") == 0 && trimmed_emit !~ /^(for |const |return[ \t]*$)/) {
+                        if (trimmed_emit !~ /\+=/ && match(clean_emit, /[A-Za-z0-9_)][ \t]+\+[ \t]+[0-9]+(\.[0-9]+)?([^A-Za-z0-9_.]|$)/)) {
+                            full_m = substr(clean_emit, RSTART, RLENGTH)
                             if (match(full_m, /[ \t]+\+[ \t]+[0-9]+(\.[0-9]+)?([^A-Za-z0-9_.]|$)/)) {
                                 b_aor = substr(full_m, RSTART, RLENGTH)
                                 a_aor = b_aor
                                 sub(/\+/, "-", a_aor)
-                                p1 = index(clean, b_aor)
-                                if (p1 > 0 && substr(clean, p1 + length(b_aor), 1) !~ /[0-9.]/) {
+                                p1 = index(clean_emit, b_aor)
+                                if (p1 > 0 && substr(clean_emit, p1 + length(b_aor), 1) !~ /[0-9.]/) {
                                     emit_at(cur_file, i, "arith_add", b_aor, a_aor)
                                 }
                             }
                         }
-                        if (trimmed !~ /-=/ && match(clean, /[A-Za-z0-9_)][ \t]+-[ \t]+[0-9]+(\.[0-9]+)?([^A-Za-z0-9_.]|$)/)) {
-                            full_m = substr(clean, RSTART, RLENGTH)
+                        if (trimmed_emit !~ /-=/ && match(clean_emit, /[A-Za-z0-9_)][ \t]+-[ \t]+[0-9]+(\.[0-9]+)?([^A-Za-z0-9_.]|$)/)) {
+                            full_m = substr(clean_emit, RSTART, RLENGTH)
                             if (match(full_m, /[ \t]+-[ \t]+[0-9]+(\.[0-9]+)?([^A-Za-z0-9_.]|$)/)) {
                                 b_aor = substr(full_m, RSTART, RLENGTH)
                                 a_aor = b_aor
                                 sub(/-/, "+", a_aor)
-                                p1 = index(clean, b_aor)
-                                if (p1 > 0 && substr(clean, p1 + length(b_aor), 1) !~ /[0-9.]/) {
+                                p1 = index(clean_emit, b_aor)
+                                if (p1 > 0 && substr(clean_emit, p1 + length(b_aor), 1) !~ /[0-9.]/) {
                                     emit_at(cur_file, i, "arith_sub", b_aor, a_aor)
                                 }
                             }
@@ -1177,223 +1287,20 @@ prefer_diff_mutants() {
     )
 }
 
-# Self-test for prefer_diff_mutants and prefer_diff_target_sha covering positive filtering,
-# clean/comment/delete-only/non-git/no-HEAD fallbacks, space-containing filenames,
-# header-like content lines, target-sha HEAD-move sensitivity, temp cleanup, and git rc>=2.
-run_prefer_diff_selftest() {
-    local st_dir="${1:-}"
-    local own_tmp=0
-    if [[ -z "${st_dir}" ]]; then
-        st_dir="$(mktemp -d "${TMPDIR:-/tmp}/esv_pdiff_st.XXXXXX")"
-        own_tmp=1
-    else
-        mkdir -p "${st_dir}"
+# Check whether a module yields >= 1 discovered CPU-mode mutant.
+# Returns 0 if >= 1 mutant, 1 if 0 mutants (warns), 2 on discover_mutants error.
+has_cpu_mutants() {
+    local root="$1"
+    local path="$2"
+    local dm_out="" dm_rc=0
+    dm_out="$(discover_mutants "${root}" "${path}")" || dm_rc=$?
+    if [[ "${dm_rc}" -ne 0 ]]; then
+        echo "FAIL [mutation_gate] discover_mutants failed (rc=${dm_rc}) for ${path}" >&2
+        return 2
     fi
-    (
-        set -euo pipefail
-        if [[ "${own_tmp}" -eq 1 ]]; then
-            trap 'rm -rf "${st_dir}"' EXIT
-        fi
-        local leak_tmp="${st_dir}/tmpleak"
-        mkdir -p "${leak_tmp}"
-        export TMPDIR="${leak_tmp}"
-
-        local repo="${st_dir}/repo"
-        mkdir -p "${repo}/src/pdiff"
-        cat > "${repo}/src/pdiff/a.v" <<'EOF'
-module pdiff
-pub fn calc(x int) int {
-	if x > 0 { return 1 }
-	return 0
-}
-pub fn tail(y int) bool {
-	// pad
-	return y < 10
-}
-EOF
-        git -C "${repo}" init -q
-        git -C "${repo}" config user.email "selftest@example.invalid"
-        git -C "${repo}" config user.name "selftest"
-        git -C "${repo}" add src/pdiff/a.v
-        git -C "${repo}" commit -q -m "baseline"
-
-        local base_tsv="${st_dir}/base.tsv"
-        local out_tsv="${st_dir}/out.tsv"
-        discover_mutants "${repo}" "src/pdiff/a.v" > "${base_tsv}"
-        if ! awk -F '\t' '$2 == 3 { l3 = 1 } $2 == 8 { l8 = 1 } END { exit !(l3 && l8) }' "${base_tsv}"; then
-            echo "SELF-TEST FAIL [prefer_diff]: baseline missing expected L3/L8 mutants" >&2
-            cat "${base_tsv}" >&2
-            exit 1
-        fi
-        local base_cnt
-        base_cnt="$(wc -l < "${base_tsv}" | tr -d ' ')"
-
-        # 0. Non-git directory and no-HEAD repo fallbacks preserve all discovered mutants.
-        local nongit="${st_dir}/nongit" nohead="${st_dir}/nohead"
-        mkdir -p "${nongit}/src/pdiff" "${nohead}/src/pdiff"
-        cp -f "${repo}/src/pdiff/a.v" "${nongit}/src/pdiff/a.v"
-        cp -f "${repo}/src/pdiff/a.v" "${nohead}/src/pdiff/a.v"
-        git -C "${nohead}" init -q
-        prefer_diff_mutants "${nongit}" "${base_tsv}" "${out_tsv}"
-        if ! cmp -s "${base_tsv}" "${out_tsv}" || [[ "$(prefer_diff_target_sha "${nongit}" "src/pdiff/a.v")" != "NOHEAD" ]]; then
-            echo "SELF-TEST FAIL [prefer_diff]: non-git fallback failed" >&2
-            exit 1
-        fi
-        prefer_diff_mutants "${nohead}" "${base_tsv}" "${out_tsv}"
-        if ! cmp -s "${base_tsv}" "${out_tsv}" || [[ "$(prefer_diff_target_sha "${nohead}" "src/pdiff/a.v")" != "NOHEAD" ]]; then
-            echo "SELF-TEST FAIL [prefer_diff]: no-HEAD fallback failed" >&2
-            exit 1
-        fi
-
-        # 1. Clean tree fallback preserves all discovered mutants (both L3 and L8).
-        prefer_diff_mutants "${repo}" "${base_tsv}" "${out_tsv}"
-        if ! cmp -s "${base_tsv}" "${out_tsv}"; then
-            echo "SELF-TEST FAIL [prefer_diff]: clean tree did not preserve all mutants" >&2
-            exit 1
-        fi
-
-        # 2. Positive: modify L8 only -> output contains ONLY L8 mutant(s) (zero L3 rows).
-        sed -i 's/y < 10/y < 20/' "${repo}/src/pdiff/a.v"
-        discover_mutants "${repo}" "src/pdiff/a.v" > "${st_dir}/l8.tsv"
-        prefer_diff_mutants "${repo}" "${st_dir}/l8.tsv" "${out_tsv}"
-        if [[ ! -s "${out_tsv}" ]] || ! awk -F '\t' '$2 != 8 { bad = 1 } END { exit bad + 0 }' "${out_tsv}"; then
-            echo "SELF-TEST FAIL [prefer_diff]: L8-only diff leaked non-L8 mutant(s)" >&2
-            cat "${out_tsv}" >&2
-            exit 1
-        fi
-
-        # 3. Sabotage: column-2 guard must catch L3 leaking into L8-only output.
-        if awk -F '\t' '$2 != 8 { bad = 1 } END { exit bad + 0 }' "${base_tsv}"; then
-            echo "SELF-TEST FAIL [prefer_diff]: column-2 leak check failed to catch L3 row" >&2
-            exit 1
-        fi
-
-        # 4. Comment-only diff fallback preserves all discovered mutants.
-        git -C "${repo}" checkout -q -- src/pdiff/a.v
-        printf '// comment only\n' >> "${repo}/src/pdiff/a.v"
-        discover_mutants "${repo}" "src/pdiff/a.v" > "${st_dir}/cmt.tsv"
-        prefer_diff_mutants "${repo}" "${st_dir}/cmt.tsv" "${out_tsv}"
-        if [[ "$(wc -l < "${out_tsv}" | tr -d ' ')" -ne "${base_cnt}" ]] || ! cmp -s "${st_dir}/cmt.tsv" "${out_tsv}"; then
-            echo "SELF-TEST FAIL [prefer_diff]: comment-only diff did not preserve all mutants" >&2
-            exit 1
-        fi
-
-        # 5. Deletion-only hunk (count=0, e.g. @@ -4 +3,0 @@) paired with a.v:8 edit must emit ONLY a.v:8.
-        git -C "${repo}" checkout -q -- src/pdiff/a.v
-        cat > "${repo}/src/pdiff/del.v" <<'EOF'
-module pdiff
-pub fn del_probe(a int, b int) bool {
-	x := a == 1
-	y := b == 2
-	return x && y
-}
-EOF
-        git -C "${repo}" add src/pdiff/del.v
-        git -C "${repo}" commit -q -m "add del probe"
-        sed -i '4d' "${repo}/src/pdiff/del.v"
-        sed -i 's/y < 10/y < 20/' "${repo}/src/pdiff/a.v"
-        discover_mutants "${repo}" "src/pdiff/a.v" "src/pdiff/del.v" > "${st_dir}/del.tsv"
-        prefer_diff_mutants "${repo}" "${st_dir}/del.tsv" "${out_tsv}"
-        if [[ ! -s "${out_tsv}" ]] || ! awk -F '\t' '$1 != "src/pdiff/a.v" || $2 != 8 { bad = 1 } END { exit bad + 0 }' "${out_tsv}"; then
-            echo "SELF-TEST FAIL [prefer_diff]: count=0 deletion hunk leaked non-a.v:8 mutant(s)" >&2
-            cat "${out_tsv}" >&2
-            exit 1
-        fi
-        git -C "${repo}" checkout -q -- src/pdiff/a.v src/pdiff/del.v
-
-        # 6. Sabotage: added literal `++ b/src/pdiff/a.v` (diff line `+++ b/src/pdiff/a.v`) must not hijack cur_file.
-        cat > "${repo}/src/pdiff/hdr.v" <<'EOF'
-module pdiff
-pub fn hdr_probe(x int) bool {
-	_ = '
-placeholder
-'
-	// spacer
-	// pad
-	return x > 1
-}
-EOF
-        git -C "${repo}" add src/pdiff/hdr.v
-        git -C "${repo}" commit -q -m "add hdr probe"
-        sed -i 's/^placeholder$/++ b\/src\/pdiff\/a.v/; s/x > 1/x > 2/' "${repo}/src/pdiff/hdr.v"
-        discover_mutants "${repo}" "src/pdiff/a.v" "src/pdiff/hdr.v" > "${st_dir}/hdr_all.tsv"
-        prefer_diff_mutants "${repo}" "${st_dir}/hdr_all.tsv" "${out_tsv}"
-        if [[ ! -s "${out_tsv}" ]] || ! awk -F '\t' '$1 != "src/pdiff/hdr.v" || $2 != 8 { bad = 1 } END { exit bad + 0 }' "${out_tsv}"; then
-            echo "SELF-TEST FAIL [prefer_diff]: diff header-like content line corrupted cur_file" >&2
-            cat "${out_tsv}" >&2
-            exit 1
-        fi
-        git -C "${repo}" checkout -q -- src/pdiff/hdr.v
-
-        # 7. Space-containing filename filtered cleanly alongside another file.
-        cat > "${repo}/src/pdiff/with space.v" <<'EOF'
-module pdiff
-pub fn sp_probe(z int) int {
-	if z > 0 { return 1 }
-	return 0
-}
-EOF
-        git -C "${repo}" add "src/pdiff/with space.v"
-        git -C "${repo}" commit -q -m "add space probe"
-        sed -i 's/z > 0/z > 5/' "${repo}/src/pdiff/with space.v"
-        discover_mutants "${repo}" "src/pdiff/a.v" "src/pdiff/with space.v" > "${st_dir}/sp_all.tsv"
-        prefer_diff_mutants "${repo}" "${st_dir}/sp_all.tsv" "${out_tsv}"
-        if [[ ! -s "${out_tsv}" ]] || ! awk -F '\t' '$1 != "src/pdiff/with space.v" || $2 != 3 { bad = 1 } END { exit bad + 0 }' "${out_tsv}"; then
-            echo "SELF-TEST FAIL [prefer_diff]: space-containing filename filtering failed" >&2
-            cat "${out_tsv}" >&2
-            exit 1
-        fi
-        git -C "${repo}" checkout -q -- "src/pdiff/with space.v"
-
-        # 8. Target diff SHA changes when HEAD moves while working-tree file bytes stay identical.
-        sed -i 's/y < 10/y < 20/' "${repo}/src/pdiff/a.v"
-        local sha1 sha2 sha3
-        sha1="$(prefer_diff_target_sha "${repo}" "src/pdiff/a.v")"
-        git -C "${repo}" add src/pdiff/a.v
-        git -C "${repo}" commit -q -m "advance HEAD"
-        sha2="$(prefer_diff_target_sha "${repo}" "src/pdiff/a.v")"
-        git -C "${repo}" reset -q --soft HEAD~1
-        sha3="$(prefer_diff_target_sha "${repo}" "src/pdiff/a.v")"
-        if [[ ! "${sha1}" =~ ^[0-9a-f]{64}$ || ! "${sha2}" =~ ^[0-9a-f]{64}$ || "${sha1}" == "${sha2}" || "${sha1}" != "${sha3}" ]]; then
-            echo "SELF-TEST FAIL [prefer_diff]: target sha HEAD-move sensitivity failed (sha1=${sha1} sha2=${sha2} sha3=${sha3})" >&2
-            exit 1
-        fi
-
-        # 9. Sabotage: git diff rc=2 must fail closed for both helpers and leak zero temp files.
-        local real_git mock_git git_err_rc=0 git_err_out=""
-        real_git="$(command -v git)"
-        mock_git="${st_dir}/mock_git"
-        mkdir -p "${mock_git}"
-        cat > "${mock_git}/git" <<MOCK
-#!/usr/bin/env bash
-for a in "\$@"; do
-    if [[ "\${a}" == "diff" ]]; then
-        echo "simulated git diff failure" >&2
-        exit 2
+    if [[ -z "${dm_out}" ]]; then
+        echo "WARN [mutation_gate] 0 discovered CPU-mode mutants (skipping): ${path}" >&2
+        return 1
     fi
-done
-exec "${real_git}" "\$@"
-MOCK
-        chmod +x "${mock_git}/git"
-        PATH="${mock_git}:${PATH}" prefer_diff_mutants "${repo}" "${st_dir}/l8.tsv" "${out_tsv}" 2>"${st_dir}/git_err.log" || git_err_rc=$?
-        git_err_out="$(cat "${st_dir}/git_err.log")"
-        if [[ "${git_err_rc}" -eq 0 ]] || [[ "${git_err_out}" != *"git diff failed (rc=2)"* ]]; then
-            echo "SELF-TEST FAIL [prefer_diff]: prefer_diff_mutants git diff rc=2 did not fail closed (rc=${git_err_rc}): ${git_err_out}" >&2
-            exit 1
-        fi
-        git_err_rc=0
-        PATH="${mock_git}:${PATH}" prefer_diff_target_sha "${repo}" "src/pdiff/a.v" >"${st_dir}/sha_err.out" 2>"${st_dir}/sha_err.log" || git_err_rc=$?
-        git_err_out="$(cat "${st_dir}/sha_err.log")"
-        if [[ "${git_err_rc}" -eq 0 ]] || [[ "${git_err_out}" != *"git diff failed (rc=2)"* ]]; then
-            echo "SELF-TEST FAIL [prefer_diff]: prefer_diff_target_sha git diff rc=2 did not fail closed (rc=${git_err_rc}): ${git_err_out}" >&2
-            exit 1
-        fi
-        local leaked
-        leaked="$(find "${leak_tmp}" -maxdepth 1 -name 'esv_pdiff*' | LC_ALL=C sort)"
-        if [[ -n "${leaked}" ]]; then
-            echo "SELF-TEST FAIL [prefer_diff]: leaked temp files in TMPDIR: ${leaked}" >&2
-            exit 1
-        fi
-    )
-    printf '  prefer_diff_mutants: PASS\n'
+    return 0
 }

@@ -47,6 +47,7 @@ pub:
 	grammar_hash         u64
 	model_fp_hash        u64
 	image_spans          []multimodal.ImageSpanMeta
+	want_logprobs        bool
 }
 
 pub struct StepOutput {
@@ -272,6 +273,7 @@ pub mut:
 	image_spans          []multimodal.ImageSpanMeta
 	parked_leader_job_id int = -1
 	parked_until_ms      i64
+	want_logprobs        bool
 }
 
 // Branchless SWAR parallel bit-counting (Graphics Gems II, Paeth & Schilling, bit32.c).
@@ -781,7 +783,7 @@ pub fn new_scheduler(cfg_store &config.ConfigStore, store &draft_store.MmapStore
 		activation_overhead_bytes: 1024 * 1024 * 1024
 		hard_max_seats:            slot_cap
 	})
-	aff_plan := policy.plan_cpu_affinity([]policy.CpuCoreInfo{}, 0, 1, 2, 1)
+	aff_plan := policy.plan_cpu_affinity(policy.discover_cpu_topology(), 0, 1, 2, 1)
 	owner_cpus := policy.format_cpu_list(aff_plan.owner_cpus)
 	transfer_ring := infra.new_async_transfer_ring(32, 4) or {
 		panic('failed to init AsyncTransferRing: ${err.msg()}')

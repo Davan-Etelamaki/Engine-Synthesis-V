@@ -85,6 +85,44 @@ es_status_t es_sample_top_k_p_raw_f16(
     int32_t* d_out_token, es_stream_t stream);
 }
 
+namespace es_internal {
+cudaError_t launch_moe_gather_had_padded_nvfp4(
+    cudaStream_t stream,
+    const half* hidden_f16,
+    const int32_t* sorted_pairs,
+    const int32_t* d_batch_eids,
+    const int32_t* d_batch_pair_off,
+    const int32_t* d_batch_counts,
+    const void* const* d_gate_suh,
+    const void* const* d_up_suh,
+    uint8_t* x_gate_fp4,
+    uint8_t* x_gate_sf,
+    uint8_t* x_up_fp4,
+    uint8_t* x_up_sf,
+    int32_t B,
+    int32_t n_pad,
+    int32_t hidden_dim,
+    int32_t top_k,
+    int use_4over6);
+
+cudaError_t launch_moe_svh_swiglu_dsuh_padded_nvfp4(
+    cudaStream_t stream,
+    const half* gate_in,
+    const half* up_in,
+    const int32_t* d_batch_eids,
+    const int32_t* d_batch_counts,
+    const void* const* d_gate_svh,
+    const void* const* d_up_svh,
+    const void* const* d_down_suh,
+    uint8_t* act_fp4,
+    uint8_t* act_sf,
+    float* row_token_scales,
+    int32_t B,
+    int32_t n_pad,
+    int32_t inter_dim,
+    int use_4over6);
+}  // namespace es_internal
+
 namespace {
 
 
@@ -1212,6 +1250,174 @@ void run_moe_prefill_zero_memset_pruned_dirty_guard(const TestArgs& /*args*/, in
 
 
 
+static void run_moe_nvfp4_sf_tail_poison_case(
+    const char* name, int32_t n_pad, int32_t c0, int32_t c1, uint32_t seed, int& fails)
+{
+    constexpr int32_t B = 2;
+    const int32_t n_sf_pad = (n_pad + 127) & ~127;
+    constexpr int32_t dim = 512;
+    constexpr int32_t top_k = 2;
+    const int32_t rows = c0 + c1;
+    constexpr int32_t k_sf_tiles = dim >> 6;
+    const size_t sf_batch_bytes = (size_t)(n_sf_pad >> 7) * (size_t)k_sf_tiles * 512ULL;
+    const size_t total_sf_bytes = (size_t)B * sf_batch_bytes;
+    const size_t total_fp4_bytes = (size_t)B * (size_t)n_pad * (size_t)(dim >> 1);
+    const size_t total_act_elems = (size_t)B * (size_t)n_pad * (size_t)dim;
+
+    Xorshift32 rng(seed);
+    std::vector<half> h_hidden((size_t)rows * (size_t)dim);
+    std::vector<half> h_gate_in(total_act_elems);
+    std::vector<half> h_up_in(total_act_elems);
+    std::vector<half> h_g_suh(dim), h_u_suh(dim), h_g_svh(dim), h_u_svh(dim), h_d_suh(dim);
+    fill_rand_f16(h_hidden, rng, -1.5f, 1.5f);
+    fill_rand_f16(h_gate_in, rng, -2.0f, 2.0f);
+    fill_rand_f16(h_up_in, rng, -2.0f, 2.0f);
+    for (int i = 0; i < dim; ++i) {
+        h_g_suh[i] = f32_to_f16((rng.next_u32() & 1u) ? 1.0f : -1.0f);
+        h_u_suh[i] = f32_to_f16((rng.next_u32() & 1u) ? 1.0f : -1.0f);
+        h_g_svh[i] = f32_to_f16((rng.next_u32() & 1u) ? 0.5f : -0.5f);
+        h_u_svh[i] = f32_to_f16((rng.next_u32() & 1u) ? 0.5f : -0.5f);
+        h_d_suh[i] = f32_to_f16((rng.next_u32() & 1u) ? 1.0f : -1.0f);
+    }
+
+    const std::vector<int32_t> h_eids = {0, 1};
+    const std::vector<int32_t> h_poff = {0, c0};
+    const std::vector<int32_t> h_cnts = {c0, c1};
+    std::vector<int32_t> h_pairs((size_t)rows);
+    for (int32_t i = 0; i < rows; ++i) h_pairs[i] = ((i * 3) % rows) * top_k + (i & 1);
+
+    law33::GuardedBuf<half> d_hidden(h_hidden.size()), d_gate_in(h_gate_in.size()), d_up_in(h_up_in.size());
+    law33::GuardedBuf<half> d_g_suh_v(dim), d_u_suh_v(dim), d_g_svh_v(dim), d_u_svh_v(dim), d_d_suh_v(dim);
+    law33::GuardedBuf<int32_t> d_eids(B), d_poff(B), d_cnts(B), d_pairs(h_pairs.size());
+    d_hidden.upload(h_hidden);
+    d_gate_in.upload(h_gate_in);
+    d_up_in.upload(h_up_in);
+    d_g_suh_v.upload(h_g_suh);
+    d_u_suh_v.upload(h_u_suh);
+    d_g_svh_v.upload(h_g_svh);
+    d_u_svh_v.upload(h_u_svh);
+    d_d_suh_v.upload(h_d_suh);
+    d_eids.upload(h_eids);
+    d_poff.upload(h_poff);
+    d_cnts.upload(h_cnts);
+    d_pairs.upload(h_pairs);
+
+    auto upload_pair_ptrs = [](const void* p0, const void* p1) -> const void* const* {
+        const void* h[2] = {p0, p1};
+        void** d = nullptr;
+        CUDA_CHECK(cudaMalloc(&d, sizeof(h)));
+        CUDA_CHECK(cudaMemcpy(d, h, sizeof(h), cudaMemcpyHostToDevice));
+        return (const void* const*)d;
+    };
+    const void* const* d_gate_suh = upload_pair_ptrs(d_g_suh_v.cptr(), d_u_suh_v.cptr());
+    const void* const* d_up_suh   = upload_pair_ptrs(d_u_suh_v.cptr(), d_g_suh_v.cptr());
+    const void* const* d_gate_svh = upload_pair_ptrs(d_g_svh_v.cptr(), d_u_svh_v.cptr());
+    const void* const* d_up_svh   = upload_pair_ptrs(d_u_svh_v.cptr(), d_g_svh_v.cptr());
+    const void* const* d_down_suh = upload_pair_ptrs(d_d_suh_v.cptr(), d_d_suh_v.cptr());
+
+    law33::GuardedBuf<uint8_t> d_g_fp4(total_fp4_bytes), d_u_fp4(total_fp4_bytes), d_a_fp4(total_fp4_bytes);
+    law33::GuardedBuf<uint8_t> d_g_sf(total_sf_bytes), d_u_sf(total_sf_bytes), d_a_sf(total_sf_bytes);
+    law33::GuardedBuf<float> d_ts((size_t)B * (size_t)n_pad);
+
+    auto sf_off = [&](int32_t b, int32_t r, int32_t kt) -> size_t {
+        const size_t r_tile = (size_t)(r >> 7), sub_r = (size_t)((r >> 5) & 3), r32 = (size_t)(r & 31);
+        return (size_t)b * sf_batch_bytes + (r_tile * (size_t)k_sf_tiles + (size_t)kt) * 512ULL + r32 * 16ULL + sub_r * 4ULL;
+    };
+
+    auto run_once = [&](uint8_t fill_byte) {
+        CUDA_CHECK(cudaMemset(d_g_fp4.ptr(), fill_byte, total_fp4_bytes));
+        CUDA_CHECK(cudaMemset(d_u_fp4.ptr(), fill_byte, total_fp4_bytes));
+        CUDA_CHECK(cudaMemset(d_a_fp4.ptr(), fill_byte, total_fp4_bytes));
+        CUDA_CHECK(cudaMemset(d_g_sf.ptr(), fill_byte, total_sf_bytes));
+        CUDA_CHECK(cudaMemset(d_u_sf.ptr(), fill_byte, total_sf_bytes));
+        CUDA_CHECK(cudaMemset(d_a_sf.ptr(), fill_byte, total_sf_bytes));
+        CUDA_CHECK(cudaMemset(d_ts.ptr(), fill_byte, (size_t)B * (size_t)n_pad * sizeof(float)));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        if (fill_byte == 0xFFu) {
+            const auto pre_g = d_g_sf.download(), pre_u = d_u_sf.download(), pre_a = d_a_sf.download();
+            for (int32_t b = 0; b < B; ++b) {
+                const size_t tail0 = sf_off(b, n_pad, 0);
+                if (pre_g[tail0] != 0xFFu || pre_u[tail0] != 0xFFu || pre_a[tail0] != 0xFFu) {
+                    std::fprintf(stderr, "  FAIL: 0xFF poison did not land on %s batch=%d tail\n", name, b);
+                    ++fails;
+                }
+            }
+        }
+        CUDA_CHECK(es_internal::launch_moe_gather_had_padded_nvfp4(
+            nullptr, d_hidden.cptr(), d_pairs.cptr(), d_eids.cptr(), d_poff.cptr(), d_cnts.cptr(),
+            d_gate_suh, d_up_suh, d_g_fp4.ptr(), d_g_sf.ptr(), d_u_fp4.ptr(), d_u_sf.ptr(),
+            B, n_pad, dim, top_k, 1));
+        CUDA_CHECK(es_internal::launch_moe_svh_swiglu_dsuh_padded_nvfp4(
+            nullptr, d_gate_in.cptr(), d_up_in.cptr(), d_eids.cptr(), d_cnts.cptr(),
+            d_gate_svh, d_up_svh, d_down_suh, d_a_fp4.ptr(), d_a_sf.ptr(), d_ts.ptr(),
+            B, n_pad, dim, 1));
+        CUDA_CHECK(cudaDeviceSynchronize());
+    };
+
+    run_once(0x00u);
+    const auto base_g_sf = d_g_sf.download(), base_u_sf = d_u_sf.download(), base_a_sf = d_a_sf.download();
+    const auto base_g_fp4 = d_g_fp4.download(), base_u_fp4 = d_u_fp4.download(), base_a_fp4 = d_a_fp4.download();
+    const auto base_ts = d_ts.download();
+
+    run_once(0xFFu);
+    const auto got_g_sf = d_g_sf.download(), got_u_sf = d_u_sf.download(), got_a_sf = d_a_sf.download();
+    const auto got_g_fp4 = d_g_fp4.download(), got_u_fp4 = d_u_fp4.download(), got_a_fp4 = d_a_fp4.download();
+    const auto got_ts = d_ts.download();
+
+    const bool canary_ok =
+        d_g_fp4.verify_canaries("nvfp4_sf_tail_g_fp4") && d_u_fp4.verify_canaries("nvfp4_sf_tail_u_fp4") &&
+        d_a_fp4.verify_canaries("nvfp4_sf_tail_a_fp4") && d_g_sf.verify_canaries("nvfp4_sf_tail_g_sf") &&
+        d_u_sf.verify_canaries("nvfp4_sf_tail_u_sf") && d_a_sf.verify_canaries("nvfp4_sf_tail_a_sf") &&
+        d_ts.verify_canaries("nvfp4_sf_tail_ts");
+
+    int mism = 0;
+    if (std::memcmp(base_g_sf.data(), got_g_sf.data(), total_sf_bytes) != 0) ++mism;
+    if (std::memcmp(base_u_sf.data(), got_u_sf.data(), total_sf_bytes) != 0) ++mism;
+    if (std::memcmp(base_a_sf.data(), got_a_sf.data(), total_sf_bytes) != 0) ++mism;
+    if (std::memcmp(base_g_fp4.data(), got_g_fp4.data(), total_fp4_bytes) != 0) ++mism;
+    if (std::memcmp(base_u_fp4.data(), got_u_fp4.data(), total_fp4_bytes) != 0) ++mism;
+    if (std::memcmp(base_a_fp4.data(), got_a_fp4.data(), total_fp4_bytes) != 0) ++mism;
+    if (std::memcmp(base_ts.data(), got_ts.data(), base_ts.size() * sizeof(float)) != 0) ++mism;
+
+    int tail_nz = 0;
+    bool active_nz = true;
+    for (int32_t b = 0; b < B; ++b) {
+        size_t g_nz = 0, u_nz = 0, a_nz = 0;
+        for (int32_t r = 0; r < h_cnts[b]; ++r) {
+            for (int32_t kt = 0; kt < k_sf_tiles; ++kt) {
+                const size_t off = sf_off(b, r, kt);
+                for (int j = 0; j < 4; ++j) {
+                    if (got_g_sf[off + j] != 0u) ++g_nz;
+                    if (got_u_sf[off + j] != 0u) ++u_nz;
+                    if (got_a_sf[off + j] != 0u) ++a_nz;
+                }
+            }
+        }
+        if (g_nz == 0 || u_nz == 0 || a_nz == 0) active_nz = false;
+        for (int32_t r = n_pad; r < n_sf_pad; ++r) {
+            for (int32_t kt = 0; kt < k_sf_tiles; ++kt) {
+                const size_t off = sf_off(b, r, kt);
+                for (int j = 0; j < 4; ++j) {
+                    if (got_g_sf[off + j] != 0u || got_u_sf[off + j] != 0u || got_a_sf[off + j] != 0u) ++tail_nz;
+                }
+            }
+        }
+    }
+    report_case(name, canary_ok && active_nz && mism == 0 && tail_nz == 0,
+                (float)(mism + tail_nz + (active_nz ? 0 : 1)), 0.0f, 0.0f, 0.0, 0.0, fails);
+
+    CUDA_CHECK(cudaFree((void*)d_gate_suh));
+    CUDA_CHECK(cudaFree((void*)d_up_suh));
+    CUDA_CHECK(cudaFree((void*)d_gate_svh));
+    CUDA_CHECK(cudaFree((void*)d_up_svh));
+    CUDA_CHECK(cudaFree((void*)d_down_suh));
+}
+
+static void run_moe_nvfp4_sf_tail_poison_guard(int& fails) {
+    run_moe_nvfp4_sf_tail_poison_case("moe_nvfp4_sf_tail_0xff_n16", 16, 11, 14, 0x5F7A1101u, fails);
+    run_moe_nvfp4_sf_tail_poison_case("moe_nvfp4_sf_tail_0xff_n144", 144, 130, 141, 0x5F7A1144u, fails);
+}
+
 static void run_moe_law33_guard(const char* label, const TestArgs& args, int& fails) {
     law33::GuardedBuf<half> gbuf(128);
     gbuf.poison_and_verify();
@@ -1237,6 +1443,7 @@ int main(int argc, char** argv) {
     run_moe_decode_graph_survives_prefill_growth(args, fails);
     run_moe_ballot_verify_det10(args, fails);
     run_moe_prefill_zero_memset_pruned_dirty_guard(args, fails);
+    run_moe_nvfp4_sf_tail_poison_guard(fails);
     run_moe_law33_guard("moe_determinism_graph_law33", args, fails);
     std::printf("=== Summary: %d failed ===\n", fails);
     return fails == 0 ? 0 : 1;

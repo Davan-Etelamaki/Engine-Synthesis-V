@@ -828,6 +828,7 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 		parked_leader_job_id: parked_leader
 		parked_until_ms:      parked_until
 		decode_mode:          req.decode_mode
+		want_logprobs:        req.want_logprobs
 	}
 	return job_id
 }
@@ -889,7 +890,7 @@ fn compute_prefix_fill_key_from(tokens []u32, ps int, salt_hash u64, seed_hash u
 	if target_len < ps {
 		return 0, 0
 	}
-	start_pos := if seed_hash != 0 && seed_len > 0 && seed_len <= target_len
+	start_pos := if seed_hash != 0 && seed_len >= ps && seed_len <= target_len
 		&& seed_len % ps == 0 {
 		seed_len
 	} else {

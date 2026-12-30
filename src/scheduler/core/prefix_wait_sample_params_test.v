@@ -5,6 +5,7 @@
 module core
 
 import config
+import draft.control
 import draft.store
 import draft.template
 import kv.core as kv_core
@@ -454,4 +455,228 @@ fn stage_finish_stub(pid int, nbytes u64) ! {
 	_ = pid
 	_ = nbytes
 	return error('unused test hook')
+}
+
+fn test_fixed_greedy_logprobs_spec_width_determinism() {
+	assert should_use_fixed_greedy_spec_width(SampleParams{ temperature: 0.0 }, true)
+	assert should_use_fixed_greedy_spec_width(SampleParams{ temperature: 0.7, top_k: 1 }, true)
+	assert !should_use_fixed_greedy_spec_width(SampleParams{ temperature: 0.0 }, false)
+	assert !should_use_fixed_greedy_spec_width(SampleParams{ temperature: 0.7, top_k: 0 }, true)
+	off_cfg := config.RuntimeConfig{
+		draft_mode:            'off'
+		mtp_draft_tokens:      0
+		suffix_replay_enabled: true
+	}
+	assert fixed_greedy_spec_width(&off_cfg, false, false, false, false, 0, false) == 0
+	mtp_cfg := config.RuntimeConfig{
+		draft_mode:       'mtp'
+		mtp_draft_tokens: 6
+	}
+	assert fixed_greedy_spec_width(&mtp_cfg, true, false, false, false, 4, true) == 4
+	assert fixed_greedy_spec_width(&mtp_cfg, true, false, false, true, 0, true) == 0
+
+	mut pt := kv_core.new_page_table(128, 16, false, false)
+	mut ms := store.new_mmap_store('', 1024)
+	repeated_prompt := [u32(10), 11, 12, 13, 14, 15, 10, 11, 12, 13, 14, 15, 10, 11, 12, 13]
+	ms.ingest_ladder(repeated_prompt)
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		draft_mode:            'mtp'
+		draft_tokens:          6
+		mtp_draft_tokens:      6
+		hybrid_tokens:         4
+		replay_max_tokens:     16
+		ev_draft_enabled:      true
+		spec_adapt_k:          true
+		spec_tree_enabled:     true
+		suffix_replay_enabled: true
+		gs_mmap_enabled:       true
+		page_size:             16
+		chunk_size:            64
+		max_batch_size:        4
+	})
+	mut sched := new_scheduler(cs, unsafe { &ms }, &pt)
+	sched.set_forward_fn(fn (inp ForwardVerifyInput) !ForwardVerifyOutput {
+		if inp.is_prefill {
+			return ForwardVerifyOutput{
+				next_token: u32(500)
+				mtp_tokens: [u32(501), 502, 503, 504, 505, 506]
+			}
+		}
+		base := u32(600 + inp.prefix.len)
+		return ForwardVerifyOutput{
+			accepted_count: inp.draft_tokens.len
+			next_token:     base
+			mtp_tokens:     [base + 1, base + 2, base + 3, base + 4, base + 5, base + 6]
+		}
+	})
+
+	// Poison global controllers, registry (cap=2), cohort bandit, and suffix drafter.
+	prev_econ_state := sched.spec_ctrl.econ_gate.state
+	sched.spec_ctrl.econ_gate.state = .disabled
+	sched.spec_ctrl.drafter_registry.register(control.DrafterProfile{
+		kind:          .mtp
+		name:          'cap2'
+		supports_tree: true
+		max_width:     2
+		enabled:       true
+		accept_ema:    0.99
+	})
+	sched.suffix_drafter.ingest(repeated_prompt)
+	sched.counterfactual_evals = 20
+	init_acc := sched.ev_draft.depth_accepts.clone()
+	init_tri := sched.ev_draft.depth_trials.clone()
+	init_obs := sched.spec_ctrl.observations
+	init_cf := sched.counterfactual_evals
+
+	// r=1 and r=2 greedy+logprobs runs: identical fixed width (6), bypassed lookup/session/replay/registry.
+	mut run_props := [][]int{}
+	for _ in 0 .. 2 {
+		jid := sched.submit_request(SubmitReq{
+			prompt_tokens:  repeated_prompt
+			max_new_tokens: 16
+			temperature:    0.0
+			want_logprobs:  true
+		}) or { panic(err) }
+		idx := sched.find_job_idx(jid)
+		assert idx >= 0 && sched.jobs[idx].want_logprobs
+		mut props := []int{}
+		for _ in 0 .. 4 {
+			outs := sched.step_batch() or { panic(err) }
+			for o in outs {
+				if o.job_id == jid && o.proposed_drafts > 0 {
+					props << o.proposed_drafts
+					assert o.draft_source != .replay
+				}
+			}
+		}
+		assert props.len >= 2
+		for p in props {
+			assert p == 6, 'expected fixed greedy+logprobs draft width 6, got ${p}'
+		}
+		run_props << props
+		_ = sched.cancel_request(jid)
+	}
+	assert run_props[0] == run_props[1]
+	assert sched.spec_ctrl.session_patterns.queries_total == 0
+	assert sched.spec_ctrl.session_patterns.ingest_tokens_total == 0
+	assert sched.ev_draft.depth_accepts == init_acc
+	assert sched.ev_draft.depth_trials == init_tri
+	assert sched.spec_ctrl.observations == init_obs
+	assert sched.counterfactual_evals == init_cf
+
+	// bsz>=2 overlap: concurrent sibling with elevated bandit.cap must not alter fixed_greedy width.
+	jid_fg := sched.submit_request(SubmitReq{
+		prompt_tokens:  repeated_prompt
+		max_new_tokens: 16
+		temperature:    0.0
+		want_logprobs:  true
+	}) or { panic(err) }
+	jid_sib := sched.submit_request(SubmitReq{
+		prompt_tokens:  [u32(50), 51, 52, 53, 54, 55]
+		max_new_tokens: 16
+		temperature:    0.0
+		want_logprobs:  false
+	}) or { panic(err) }
+	sib_idx := sched.find_job_idx(jid_sib)
+	assert sib_idx >= 0
+	sched.jobs[sib_idx].bandit.cap = 63
+	mut fg_conc_props := []int{}
+	mut sib_disabled_props := 0
+	for _ in 0 .. 4 {
+		outs := sched.step_batch() or { panic(err) }
+		for o in outs {
+			if o.job_id == jid_fg && o.proposed_drafts > 0 {
+				fg_conc_props << o.proposed_drafts
+				assert o.draft_source != .replay
+			}
+			if o.job_id == jid_sib && o.proposed_drafts > 0 {
+				sib_disabled_props += o.proposed_drafts
+			}
+		}
+	}
+	assert fg_conc_props.len >= 2
+	for p in fg_conc_props {
+		assert p == 6, 'expected fixed greedy+logprobs width 6 under bsz=2 sibling cap=63, got ${p}'
+	}
+	// Control: greedy without logprobs still returns 0 drafts while econ_gate is disabled,
+	// and still executes its own lookup_session query while fixed_greedy stays isolated at width 6.
+	assert sib_disabled_props == 0
+	assert sched.spec_ctrl.session_patterns.queries_total > 0
+	_ = sched.cancel_request(jid_fg)
+	_ = sched.cancel_request(jid_sib)
+
+	// top_k=1 with temp>0 + logprobs is also greedy: neither ev_draft nor spec_ctrl mutates.
+	jid_tk1 := sched.submit_request(SubmitReq{
+		prompt_tokens:  [u32(20), 21, 22, 23, 24, 25]
+		max_new_tokens: 16
+		temperature:    0.7
+		top_k:          1
+		want_logprobs:  true
+	}) or { panic(err) }
+	for _ in 0 .. 3 {
+		_ = sched.step_batch() or { panic(err) }
+	}
+	assert sched.ev_draft.depth_accepts == init_acc
+	assert sched.ev_draft.depth_trials == init_tri
+	assert sched.spec_ctrl.observations == init_obs
+	assert sched.counterfactual_evals == init_cf
+	_ = sched.cancel_request(jid_tk1)
+
+	// Edge case: draft_mode='off', mtp_draft_tokens=0, decode_mode='spec', suffix_replay_enabled=true -> 0 drafts.
+	mut cs_off := config.new_config_store(off_cfg)
+	mut pt_off := kv_core.new_page_table(32, 16, false, false)
+	mut sched_off := new_scheduler(cs_off, unsafe { &ms }, &pt_off)
+	sched_off.set_forward_fn(fn (inp ForwardVerifyInput) !ForwardVerifyOutput {
+		return ForwardVerifyOutput{
+			next_token: u32(700)
+			mtp_tokens: [u32(701), 702, 703]
+		}
+	})
+	jid_off := sched_off.submit_request(SubmitReq{
+		prompt_tokens:  repeated_prompt
+		max_new_tokens: 8
+		temperature:    0.0
+		decode_mode:    'spec'
+		want_logprobs:  true
+	}) or { panic(err) }
+	for _ in 0 .. 3 {
+		outs := sched_off.step_batch() or { panic(err) }
+		for o in outs {
+			if o.job_id == jid_off {
+				assert o.proposed_drafts == 0
+			}
+		}
+	}
+	_ = sched_off.cancel_request(jid_off)
+
+	// Control: greedy without logprobs stays adaptive once econ_gate is re-enabled (mutates ev_draft).
+	sched.spec_ctrl.econ_gate.state = prev_econ_state
+	jid_adapt := sched.submit_request(SubmitReq{
+		prompt_tokens:  [u32(30), 31, 32, 33, 34, 35]
+		max_new_tokens: 16
+		temperature:    0.0
+		want_logprobs:  false
+	}) or { panic(err) }
+	for _ in 0 .. 3 {
+		_ = sched.step_batch() or { panic(err) }
+	}
+	assert sched.ev_draft.depth_trials != init_tri
+	assert sched.spec_ctrl.observations == init_obs
+	_ = sched.cancel_request(jid_adapt)
+
+	// Control: sampled request with logprobs stays adaptive (mutates ev_draft and spec_ctrl).
+	tri_before_samp := sched.ev_draft.depth_trials.clone()
+	jid_samp := sched.submit_request(SubmitReq{
+		prompt_tokens:  [u32(40), 41, 42, 43, 44, 45]
+		max_new_tokens: 16
+		temperature:    0.7
+		top_k:          0
+		want_logprobs:  true
+	}) or { panic(err) }
+	for _ in 0 .. 3 {
+		_ = sched.step_batch() or { panic(err) }
+	}
+	assert sched.ev_draft.depth_trials != tri_before_samp
+	assert sched.spec_ctrl.observations > init_obs
+	_ = sched.cancel_request(jid_samp)
 }

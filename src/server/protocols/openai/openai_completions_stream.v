@@ -684,10 +684,11 @@ pub fn stream_chat_completions_map(mut ctx OpenAiProtocolState, raw_map map[stri
 			return true
 		}
 		mut tc_st := &ChatStreamToolState{}
+		mut tc_tag_strip := &ToolCallTagStripper{}
 		mut stream_content := &infra.StreamFallbackCapture{}
 		mut srv_buf := &infra.StreamServerToolBuf{}
 		srv_tools_on := cfg.server_tools_enabled
-		on_delta := fn [req_id_state, mut emit, mut conn_ptr, mut ctx_ptr, lp_cap, mut lp_cur_ptr, mut tc_st, mut stream_content, mut srv_buf, srv_tools_on, req_id, ci, choice_pfx, want_logprobs, top_logprobs, parallel_tool_calls, tool_choice_none, tools, capture_stream_content] (d contracts.StreamDelta) bool {
+		on_delta := fn [req_id_state, mut emit, mut conn_ptr, mut ctx_ptr, lp_cap, mut lp_cur_ptr, mut tc_st, mut tc_tag_strip, mut stream_content, mut srv_buf, srv_tools_on, req_id, ci, choice_pfx, want_logprobs, top_logprobs, parallel_tool_calls, tool_choice_none, tools, capture_stream_content] (d contracts.StreamDelta) bool {
 			if d.error_code.len > 0 {
 				safe_code := sanitize_stream_error_code(d.error_code)
 				eprintln('[openai] err=stream_delta_error path=/v1/chat/completions code=${safe_code} req_id=${req_id}')
@@ -719,35 +720,26 @@ pub fn stream_chat_completions_map(mut ctx OpenAiProtocolState, raw_map map[stri
 				if capture_stream_content {
 					stream_content.append(d.content)
 				}
-				mut lp_part := ''
+				mut new_lps := []infra.TokenLogprob{}
 				if want_logprobs {
-					mut step_lps := []infra.TokenLogprob{}
-					// Hold fwd lock only to snapshot captured logprobs; never perform socket I/O under locks.
 					ctx_ptr.fwd_lock()
-					cur := unsafe { *lp_cur_ptr }
-					new_lps, next_cur := lp_cap.logprobs_since(cur)
-					if new_lps.len > 0 {
-						step_lps = new_lps.clone()
-						unsafe {
-							*lp_cur_ptr = next_cur
-						}
+					got_lps, next_cur := lp_cap.logprobs_since(unsafe { *lp_cur_ptr })
+					if got_lps.len > 0 {
+						new_lps = got_lps.clone()
+						unsafe { *lp_cur_ptr = next_cur }
 					}
 					ctx_ptr.fwd_unlock()
-					if step_lps.len > 0 {
-						lp_part = ',"logprobs":${format_chat_logprobs_json(mut ctx_ptr, step_lps, top_logprobs)}'
+				}
+				mut emit_content := d.content
+				mut step_lps := new_lps
+				if tool_choice_none {
+					mut tok_lens := []int{cap: new_lps.len}
+					for lp in new_lps {
+						tok_lens << decode_logprob_token(mut ctx_ptr, lp.token_id).len
 					}
+					emit_content, step_lps = tc_tag_strip.feed_with_lps(d.content, new_lps, tok_lens)
 				}
-				emit.out_sb.go_back_to(0)
-				emit.out_sb.write_string(choice_pfx)
-				emit.out_sb.write_string('{"content":')
-				infra.write_json_escaped(mut emit.out_sb, d.content)
-				emit.out_sb.write_u8(`}`)
-				if lp_part.len > 0 {
-					emit.out_sb.write_string(lp_part)
-				}
-				emit.out_sb.write_string(',"finish_reason":null}]}\n\n')
-				infra.write_sse_chunk_sb(req_id_state, mut conn_ptr, mut emit.out_sb) or {
-					emit.write_ok = false
+				if emit_content.len > 0 && !emit_chat_content_sse(req_id_state, mut emit, mut conn_ptr, mut ctx_ptr, choice_pfx, emit_content, step_lps, top_logprobs) {
 					return false
 				}
 			}
@@ -852,6 +844,12 @@ pub fn stream_chat_completions_map(mut ctx OpenAiProtocolState, raw_map map[stri
 				}
 			}
 		}
+		if tool_choice_none {
+			tail_txt, tail_lps := tc_tag_strip.flush_with_lps()
+			if tail_txt.len > 0 && !emit_chat_content_sse(req_id_state, mut emit, mut conn_ptr, mut ctx_ptr, choice_pfx, tail_txt, tail_lps, top_logprobs) {
+				return
+			}
+		}
 		eff_finish := if emit.tool_idx > 0 && finish_reason != 'length' {
 			'tool_calls'
 		} else if finish_reason == 'tool_calls' && emit.tool_idx == 0 {
@@ -885,6 +883,144 @@ pub fn stream_chat_completions_map(mut ctx OpenAiProtocolState, raw_map map[stri
 		return
 	}
 	infra.finalize_sse_stream(mut conn, mut emit)
+}
+
+fn emit_chat_content_sse(req_id_state &infra.RequestIdStateBox, mut emit infra.SseEmitState, mut conn net.TcpConn, mut ctx OpenAiProtocolState, choice_pfx string, content string, step_lps []infra.TokenLogprob, top_logprobs int) bool {
+	emit.out_sb.go_back_to(0)
+	emit.out_sb.write_string(choice_pfx)
+	emit.out_sb.write_string('{"content":')
+	infra.write_json_escaped(mut emit.out_sb, content)
+	emit.out_sb.write_u8(`}`)
+	if step_lps.len > 0 {
+		emit.out_sb.write_string(',"logprobs":${format_chat_logprobs_json(mut ctx, step_lps, top_logprobs)}')
+	}
+	emit.out_sb.write_string(',"finish_reason":null}]}\n\n')
+	infra.write_sse_chunk_sb(req_id_state, mut conn, mut emit.out_sb) or {
+		emit.write_ok = false
+		return false
+	}
+	return true
+}
+
+const tool_call_open_tag = '<tool_call>'
+const tool_call_close_tag = '</tool_call>'
+
+struct ToolCallTagStripper {
+mut:
+	pending      string
+	pending_lps  []infra.TokenLogprob
+	pending_lens []int
+}
+
+fn eq_ascii_ci(s string, pos int, tag string, n int) bool {
+	if n <= 0 || pos + n > s.len || n > tag.len {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		mut c := s[pos + i]
+		if c >= `A` && c <= `Z` {
+			c += 32
+		}
+		if c != tag[i] {
+			return false
+		}
+	}
+	return true
+}
+
+fn (mut s ToolCallTagStripper) feed_with_lps(chunk string, new_lps []infra.TokenLogprob, new_lens []int) (string, []infra.TokenLogprob) {
+	if chunk.len == 0 {
+		return '', []infra.TokenLogprob{}
+	}
+	combined := if s.pending.len > 0 { s.pending + chunk } else { chunk }
+	has_lps := s.pending_lps.len > 0 || new_lps.len > 0
+	mut all_lps := s.pending_lps.clone()
+	mut all_lens := s.pending_lens.clone()
+	if has_lps {
+		all_lps << new_lps
+		all_lens << new_lens
+	}
+	s.pending = ''
+	s.pending_lps.clear()
+	s.pending_lens.clear()
+	mut kept := if has_lps { []bool{len: combined.len} } else { []bool{} }
+	mut out := strings.new_builder(combined.len)
+	mut pend_start := combined.len
+	mut i := 0
+	for i < combined.len {
+		if combined[i] == `<` {
+			if eq_ascii_ci(combined, i, tool_call_open_tag, tool_call_open_tag.len) {
+				i += tool_call_open_tag.len
+				continue
+			}
+			if eq_ascii_ci(combined, i, tool_call_close_tag, tool_call_close_tag.len) {
+				i += tool_call_close_tag.len
+				continue
+			}
+			rem_len := combined.len - i
+			if (rem_len < tool_call_open_tag.len && eq_ascii_ci(combined, i, tool_call_open_tag, rem_len))
+				|| (rem_len < tool_call_close_tag.len && eq_ascii_ci(combined, i, tool_call_close_tag, rem_len)) {
+				s.pending = combined[i..]
+				pend_start = i
+				break
+			}
+		}
+		if has_lps {
+			kept[i] = true
+		}
+		out.write_u8(combined[i])
+		i++
+	}
+	emit_txt := out.str()
+	if !has_lps {
+		return emit_txt, []infra.TokenLogprob{}
+	}
+	mut total_len := 0
+	for tl in all_lens {
+		total_len += tl
+	}
+	if total_len != combined.len {
+		if pend_start < combined.len {
+			s.pending_lps = all_lps
+			s.pending_lens = all_lens
+			return emit_txt, []infra.TokenLogprob{}
+		}
+		return emit_txt, if emit_txt.len > 0 { all_lps } else { []infra.TokenLogprob{} }
+	}
+	mut emit_lps := []infra.TokenLogprob{cap: all_lps.len}
+	mut pos := 0
+	for idx, lp in all_lps {
+		tl := all_lens[idx]
+		end_pos := pos + tl
+		if pend_start < combined.len && end_pos > pend_start {
+			keep_len := end_pos - (if pos > pend_start { pos } else { pend_start })
+			s.pending_lps << lp
+			s.pending_lens << keep_len
+			pos = end_pos
+			continue
+		}
+		mut keep_tok := tl == 0
+		for b := pos; b < end_pos && b < pend_start; b++ {
+			if kept[b] {
+				keep_tok = true
+				break
+			}
+		}
+		if keep_tok {
+			emit_lps << lp
+		}
+		pos = end_pos
+	}
+	return emit_txt, emit_lps
+}
+
+fn (mut s ToolCallTagStripper) flush_with_lps() (string, []infra.TokenLogprob) {
+	rem := s.pending
+	lps := s.pending_lps.clone()
+	s.pending = ''
+	s.pending_lps.clear()
+	s.pending_lens.clear()
+	return rem, lps
 }
 
 pub struct ChatStreamToolState {
