@@ -1099,6 +1099,103 @@ fn test_recursive_secret_pem_bearer_pan_and_json_redaction_rule43() {
 	r_deep := redact_sensitive_payload(deep, &sc)
 	assert !r_deep.contains('buried_deep_secret') && r_deep.contains('[REDACTED_DEEP_JSON]')
 
+	// H437: depth-9+ stringified JSON objects/arrays and double-escaped \u0022..\u003a fail closed.
+	mut str_deep := '{"password":"deep_str_secret_9"}'
+	for _ in 0 .. max_redact_recursion_depth {
+		str_deep = '{"a":${json2.Any(str_deep).json_str()}}'
+	}
+	r_str_deep := redact_sensitive_payload(str_deep, &sc)
+	assert !r_str_deep.contains('deep_str_secret_9')
+	assert r_str_deep.contains('[REDACTED_DEEP_JSON]')
+
+	mut arr_deep := '[{"password":"deep_arr_secret_9"}]'
+	for _ in 0 .. max_redact_recursion_depth {
+		arr_deep = '{"a":${json2.Any(arr_deep).json_str()}}'
+	}
+	r_arr_deep := redact_sensitive_payload(arr_deep, &sc)
+	assert !r_arr_deep.contains('deep_arr_secret_9')
+	assert r_arr_deep.contains('[REDACTED_DEEP_JSON]')
+
+	u_esc := '{\\u0022password\\u0022\\u003a\\u0022uesc_pw_99\\u0022}'
+	r_uesc := redact_sensitive_payload(u_esc, &sc)
+	assert !r_uesc.contains('uesc_pw_99') && r_uesc.contains('[REDACTED_SECRET]')
+
+	u_esc_emb := 'err: {\\u0022password\\u0022\\u003a\\u0022uesc_emb_pw\\u0022}'
+	r_uesc_emb := redact_sensitive_payload(u_esc_emb, &sc)
+	assert !r_uesc_emb.contains('uesc_emb_pw') && r_uesc_emb.contains('[REDACTED_SECRET]')
+
+	u_esc_tail := 'ok={"a":1} {\\\\u0022password\\\\u0022\\\\u003a\\\\u0022uesc_dbl_pw\\\\u0022}'
+	r_uesc_tail := redact_sensitive_payload(u_esc_tail, &sc)
+	assert !r_uesc_tail.contains('uesc_dbl_pw') && r_uesc_tail.contains('[REDACTED_SECRET]')
+
+	// Prefix & middle gaps containing \u0022..\u003a before valid or escaped JSON fragments.
+	u_esc_pfx := '{\\u0022password\\u0022\\u003a\\u0022uesc_pfx_pw\\u0022} {"a":1}'
+	r_uesc_pfx := redact_sensitive_payload(u_esc_pfx, &sc)
+	assert !r_uesc_pfx.contains('uesc_pfx_pw') && r_uesc_pfx.contains('[REDACTED_SECRET]')
+	u_esc_pfx_esc := '{\\u0022password\\u0022\\u003a\\u0022uesc_pfx_esc_pw\\u0022} {\\"c\\":3}'
+	r_uesc_pfx_esc := redact_sensitive_payload(u_esc_pfx_esc, &sc)
+	assert !r_uesc_pfx_esc.contains('uesc_pfx_esc_pw')
+		&& r_uesc_pfx_esc.contains('[REDACTED_SECRET]')
+	u_esc_mid := '{"a":1} {\\u0022password\\u0022\\u003a\\u0022uesc_mid_pw\\u0022} {"b":2}'
+	r_uesc_mid := redact_sensitive_payload(u_esc_mid, &sc)
+	assert !r_uesc_mid.contains('uesc_mid_pw') && r_uesc_mid.contains('[REDACTED_SECRET]')
+
+	// \u007b/\u005b (case-insensitive) escaped braces at depth < 8, embedded, and depth >= 8.
+	u_br := '\\u007b\\u0022password\\u0022\\u003a\\u0022ubr_secret\\u0022\\u007d'
+	r_ubr := redact_sensitive_payload(u_br, &sc)
+	assert !r_ubr.contains('ubr_secret') && r_ubr.contains('[REDACTED_SECRET]')
+	u_br_up := 'log=\\u007B\\u0022password\\u0022\\u003A\\u0022ubr_up_sec\\u0022\\u007D tail'
+	r_ubr_up := redact_sensitive_payload(u_br_up, &sc)
+	assert !r_ubr_up.contains('ubr_up_sec') && r_ubr_up.contains('[REDACTED_SECRET]')
+	u_arr := 'arr=\\u005B\\u007b\\u0022password\\u0022\\u003a\\u0022uarr_sec\\u0022\\u007d\\u005d'
+	r_uarr := redact_sensitive_payload(u_arr, &sc)
+	assert !r_uarr.contains('uarr_sec') && r_uarr.contains('[REDACTED_SECRET]')
+	mut u_br_deep := u_br
+	for _ in 0 .. max_redact_recursion_depth {
+		u_br_deep = '{"a":${json2.Any(u_br_deep).json_str()}}'
+	}
+	r_ubr_deep := redact_sensitive_payload(u_br_deep, &sc)
+	assert !r_ubr_deep.contains('ubr_secret') && r_ubr_deep.contains('[REDACTED_DEEP_JSON]')
+	mut u_arr_deep := '\\u005B\\u007B\\u0022password\\u0022\\u003A\\u0022uarr_deep\\u0022\\u007D\\u005D'
+	for _ in 0 .. max_redact_recursion_depth {
+		u_arr_deep = '{"a":${json2.Any(u_arr_deep).json_str()}}'
+	}
+	r_uarr_deep := redact_sensitive_payload(u_arr_deep, &sc)
+	assert !r_uarr_deep.contains('uarr_deep') && r_uarr_deep.contains('[REDACTED_DEEP_JSON]')
+
+	// Odd/even backslash parity preserves escaped quotes inside \u0022-delimited JSON.
+	u_quote_raw := '{\\u0022k\\u0022\\u003a\\u0022a\\\\\\u0022b\\u0022}'
+	u_quote_unesc, u_quote_ok := unescape_json_u_delims(u_quote_raw)
+	assert u_quote_ok && u_quote_unesc == '{"k":"a\\"b"}'
+	u_quote_dec := json2.decode[json2.Any](u_quote_unesc) or {
+		panic('unescaped quote JSON must stay valid: ${u_quote_unesc}')
+	}
+	assert u_quote_dec.as_map()['k'] or { json2.Any('') } == json2.Any('a"b')
+	u_quote_pw := '{\\u0022password\\u0022\\u003a\\u0022a\\\\\\u0022secret_q\\u0022}'
+	r_uq_pw := redact_sensitive_payload(u_quote_pw, &sc)
+	assert !r_uq_pw.contains('secret_q') && r_uq_pw.contains('[REDACTED_SECRET]')
+
+	mut u_deep := u_esc
+	for _ in 0 .. max_redact_recursion_depth {
+		u_deep = '{"a":${json2.Any(u_deep).json_str()}}'
+	}
+	r_u_deep := redact_sensitive_payload(u_deep, &sc)
+	assert !r_u_deep.contains('uesc_pw_99') && r_u_deep.contains('[REDACTED_DEEP_JSON]')
+
+	// Positive controls: benign prose at depth limit must not false-positive as JSON.
+	for benign_prose in ['time: 12:00 [UTC]', '[OK]', '[INFO] ready', 'a=1 [1, 2, 3]'] {
+		mut wrapped := benign_prose
+		for _ in 0 .. max_redact_recursion_depth {
+			wrapped = '{"a":${json2.Any(wrapped).json_str()}}'
+		}
+		r_b := redact_sensitive_payload(wrapped, &sc)
+		assert !r_b.contains('[REDACTED_DEEP_JSON]'), 'benign prose must not trigger deep JSON redaction: ${benign_prose}'
+		assert r_b.contains(benign_prose)
+	}
+	// Direct unit check on container_depth/depth boundary in redact_json_any.
+	d_any, d_ch := redact_json_any(json2.Any('ok'), &sc, max_redact_recursion_depth + 1, 0)
+	assert d_ch && d_any == json2.Any('[REDACTED_DEEP_JSON]')
+
 	// End-to-end wiring via sanitize_untrusted_boundary_payload.
 	nonce := generate_content_boundary_nonce()
 	framed := sanitize_untrusted_boundary_payload('payload={"password":"pw_secret_val","pan":"${pan_valid_visa}"}',
@@ -1172,9 +1269,47 @@ fn test_w8c2_03_policy_dir_depth_count_and_size_caps() {
 		assert false, 'file size cap must reject'
 	}
 	mut total := u64(0)
-	if _, _ := hash_policy_file_bounded(os.join_path(base, 'd1', 'd2', 'a.txt'), 'd1/d2/a.txt', 1024, mut &total, 5) {
+	if _, _ := hash_policy_file_bounded(base, 'd1/d2/a.txt', 1024, mut &total, 5) {
 		assert false, 'total size cap must reject'
 	}
+	// Trailing-slash root must fail closed (Linux O_NOFOLLOW bypass guard).
+	if _ := compute_dir_sha256_manifest(base + '/') {
+		assert false, 'trailing-slash policy dir root must fail closed'
+	}
+	// Wired safe policy file reader callback path (restored on defer).
+	prev_reader := get_safe_policy_file_reader()
+	defer {
+		set_safe_policy_file_reader(prev_reader)
+	}
+	set_safe_policy_file_reader(fn (_ string, rel string, max_b u64, _ string) ![]u8 {
+		assert rel == 'd1/d2/a.txt'
+		assert max_b == 10
+		return '0123456789'.bytes()
+	})
+	mut r_total := u64(0)
+	r_len, r_hex := hash_policy_file_bounded(base, 'd1/d2/a.txt', 10, mut &r_total, 10) or {
+		panic(err)
+	}
+	assert r_len == 10 && r_total == 10 && r_hex.len == 64
+	// (i) Reader error propagates fail-closed.
+	set_safe_policy_file_reader(fn (_ string, _ string, _ u64, _ string) ![]u8 {
+		return error('injected_reader_error')
+	})
+	mut err_total := u64(0)
+	if _, _ := hash_policy_file_bounded(base, 'd1/d2/a.txt', 10, mut &err_total, 10) {
+		assert false, 'reader error must propagate fail-closed'
+	}
+	assert err_total == 0
+	// (ii) Oversized data.len > eff_cap from reader fails closed.
+	set_safe_policy_file_reader(fn (_ string, _ string, _ u64, _ string) ![]u8 {
+		return '0123456789X'.bytes()
+	})
+	mut ovf_total := u64(0)
+	if _, _ := hash_policy_file_bounded(base, 'd1/d2/a.txt', 10, mut &ovf_total, 10) {
+		assert false, 'oversized reader payload must fail closed'
+	}
+	assert ovf_total == 0
+	set_safe_policy_file_reader(unsafe { nil })
 	// FIFO/special file must fail closed immediately without blocking.
 	fifo_path := os.join_path(base, 'pipe.fifo')
 	mk := os.exec(['mkfifo', fifo_path])

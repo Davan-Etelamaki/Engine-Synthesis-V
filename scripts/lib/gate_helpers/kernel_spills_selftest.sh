@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Self-test suite extracted from scripts/check_kernel_spills.sh.
+# Self-test helpers extracted from scripts/check_kernel_spills.sh and
+# scripts/gates/release_integrity/process_efficiency_gate.sh.
 # Sourced exclusively when --self-test is requested.
 set -o pipefail
 
@@ -153,4 +154,191 @@ MOCKEOF
         "${CUDA_INSPECT_BIN}" --self-test >/dev/null
     fi
     echo "[PASS] check_kernel_spills.sh --self-test (9 GREEN incl. sm_87/sm_89/sm_120a + multi-arch dir + exact probe + cond BRA + multi-pdl + receipt cache + es-cuda-inspect + 16 RED sabotage arms)"
+}
+
+populate_structural_fixture() {
+    local dir="$1"
+    mkdir -p "${dir}/scripts"
+    cat > "${dir}/scripts/release.sh" <<'EOF'
+#!/usr/bin/env bash
+rel_verify_receipt_valid() { echo latest_verify_receipt.json; }
+REL_BG_PIDS=()
+stage_build() { :; }
+stage_local_verify() { rel_verify_receipt_valid; }
+stage_build "." &
+stage_local_verify "." &
+EOF
+    cat > "${dir}/scripts/deploy.sh" <<'EOF'
+#!/usr/bin/env bash
+dep_verify_receipt_valid() { echo latest_verify_receipt.json; }
+EOF
+    cat > "${dir}/scripts/promote_prod.sh" <<'EOF'
+#!/usr/bin/env bash
+verify_receipt_and_freshness() { :; }
+risk_gate="scripts/gates/release_integrity/release_risk_gate.sh"
+verify_receipt_and_freshness "."
+bash "${risk_gate}" --repo "."
+EOF
+    cat > "${dir}/scripts/fast_verify.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "FAIL: --max-sec cannot exceed the hard 120s prod ceiling" >&2
+write_verify_receipt() { echo latest_verify_receipt.json; }
+gpu_compile_cmd=':'
+gpu_run_cmd=':'
+xargs -0 -r -P "${jobs}" -n 1 bash -c "${gpu_compile_cmd}"
+xargs -0 -r -P 1 -n 1 bash -c "${gpu_run_cmd}"
+EOF
+    cat > "${dir}/scripts/check_compliance.sh" <<'EOF'
+#!/usr/bin/env bash
+sib_specs=(
+    "sib22:orchestrator_readonly_gate:scripts/gates/release_integrity/orchestrator_readonly_gate.sh"
+)
+printf '%s\n' "${sib_specs[@]}" >/dev/null
+EOF
+    mkdir -p "${dir}/scripts/lib/verify_cov" "${dir}/scripts/lib/gate_helpers" "${dir}/scripts/gates/release_integrity" "${dir}/tools/test_runner" "${dir}/.agents/rules"
+    printf 'gpu_run_jobs=2\n' > "${dir}/scripts/lib/verify_cov/fast_verify_helpers.sh"
+    printf 'V3CACHE="${v_vcache}"\n' > "${dir}/scripts/check_line_coverage.sh"
+    printf 'fn ok() {}\n' > "${dir}/tools/test_runner/main.v"
+    rm -f "${dir}/.agents/hooks.json" \
+        "${dir}/scripts/gates/release_integrity/orchestrator_readonly_hook.sh" \
+        "${dir}/scripts/gates/release_integrity/orchestrator_readonly_gate.sh"
+    cat > "${dir}/.agents/hooks.json" <<'EOF'
+{
+  "orchestrator-readonly": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file|replace_file_content|multi_replace_file_content",
+        "hooks": [{"type": "command", "command": "../scripts/gates/release_integrity/orchestrator_readonly_hook.sh", "timeout": 5}]
+      },
+      {
+        "matcher": "run_command",
+        "hooks": [{"type": "command", "command": "../scripts/gates/release_integrity/orchestrator_readonly_hook.sh", "timeout": 5}]
+      }
+    ]
+  }
+}
+EOF
+    cat > "${dir}/scripts/gates/release_integrity/orchestrator_readonly_hook.sh" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    cat > "${dir}/scripts/gates/release_integrity/orchestrator_readonly_gate.sh" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    chmod +x "${dir}/scripts/gates/release_integrity/orchestrator_readonly_hook.sh" \
+        "${dir}/scripts/gates/release_integrity/orchestrator_readonly_gate.sh"
+    cat > "${dir}/AGENTS.md" <<'EOF'
+- Rule 20: IMMEDIATE OVERLAPPED PER-LANE VALIDATION — review and validate each lane immediately as it finishes while sibling parallel lanes run.
+- Rule 24: single-invocation release runner overlapping build + verify, reusing latest_verify_receipt.json.
+- Rule 34: ZERO BLIND TRUST — orchestrator directly reviews every subagent diff and calls send_message for fixes. STRICT ORCHESTRATOR READ-ONLY (P0) via .agents/hooks.json + orchestrator_readonly_hook.sh + orchestrator_readonly_gate.sh.
+EOF
+    cat > "${dir}/.agents/rules/orchestrator-review.md" <<'EOF'
+- IMMEDIATE OVERLAPPED PER-LANE VALIDATION: review and validate each lane immediately as it finishes while sibling parallel lanes run.
+- STRICT ORCHESTRATOR READ-ONLY (P0): enforced by .agents/hooks.json + orchestrator_readonly_hook.sh + orchestrator_readonly_gate.sh.
+EOF
+}
+
+_peg_run_extra_selftests() {
+    _PEG_ST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/es_peg_fvmax.XXXXXX")"
+    trap 'rm -rf "${_PEG_SELF_TEST_TMP:-}" "${_PEG_ST_TMP:-}" "${_PEG_GOV_TMP:-}"' EXIT
+    populate_structural_fixture "${_PEG_ST_TMP}"
+    local _peg_ok_val="120"
+    local _peg_bad_val="121"
+    local _peg_var="FAST_VERIFY_MAX_SEC"
+    local _peg_flag="--max-sec"
+    printf '%s=%s bash scripts/fast_verify.sh --changed\n' "${_peg_var}" "${_peg_ok_val}" > "${_PEG_ST_TMP}/scripts/ok_env.sh"
+    if ! check_efficiency_invariants "${_PEG_ST_TMP}" >/dev/null 2>&1; then
+        echo "SELF-TEST FAIL [fast-verify-max-sec-env-pos]: ${_peg_var}=${_peg_ok_val} rejected" >&2
+        exit 1
+    fi
+    printf '%s=%s cmd; %s=%s cmd\n' "${_peg_var}" "${_peg_ok_val}" "${_peg_var}" "${_peg_bad_val}" > "${_PEG_ST_TMP}/scripts/bad_env.sh"
+    local _peg_env_out="" _peg_env_rc=0
+    if _peg_env_out="$(check_efficiency_invariants "${_PEG_ST_TMP}" 2>&1)"; then
+        _peg_env_rc=0
+    else
+        _peg_env_rc=$?
+    fi
+    if (( _peg_env_rc == 0 )) || [[ "${_peg_env_out}" != *"${_peg_var}=${_peg_bad_val}"* ]]; then
+        echo "SELF-TEST FAIL [fast-verify-max-sec-env-sab]: multi-token ${_peg_var}=${_peg_bad_val} did not fail RED (rc=${_peg_env_rc}): ${_peg_env_out}" >&2
+        exit 1
+    fi
+    rm -f "${_PEG_ST_TMP}/scripts/bad_env.sh"
+    printf 'bash scripts/fast_verify.sh %s %s; bash scripts/fast_verify.sh %s %s\n' "${_peg_flag}" "${_peg_ok_val}" "${_peg_flag}" "${_peg_bad_val}" > "${_PEG_ST_TMP}/scripts/bad_arg.sh"
+    local _peg_arg_out="" _peg_arg_rc=0
+    if _peg_arg_out="$(check_efficiency_invariants "${_PEG_ST_TMP}" 2>&1)"; then
+        _peg_arg_rc=0
+    else
+        _peg_arg_rc=$?
+    fi
+    if (( _peg_arg_rc == 0 )) || [[ "${_peg_arg_out}" != *"${_peg_flag} ${_peg_bad_val}"* ]]; then
+        echo "SELF-TEST FAIL [max-sec-multi-token-sab]: multi-token ${_peg_flag} ${_peg_bad_val} did not fail RED (rc=${_peg_arg_rc}): ${_peg_arg_out}" >&2
+        exit 1
+    fi
+    echo "SELF-TEST PASS [fast-verify-max-sec-env-and-multi-token]: ${_peg_var}/${_peg_flag} multi-token same-line 120+121 -> RED"
+
+    # Positive + sabotage proofs for check_orchestrator_governance
+    _PEG_GOV_TMP="$(mktemp -d "${TMPDIR:-/tmp}/es_peg_gov.XXXXXX")"
+    populate_structural_fixture "${_PEG_GOV_TMP}"
+    if ! check_orchestrator_governance "${_PEG_GOV_TMP}" >/dev/null 2>&1; then
+        echo "SELF-TEST FAIL [governance-pos]: clean governance fixture rejected" >&2
+        exit 1
+    fi
+    _peg_gov_expect_red() {
+        local label="$1" expected="$2" out="" rc=0
+        if out="$(check_orchestrator_governance "${_PEG_GOV_TMP}" 2>&1)"; then
+            rc=0
+        else
+            rc=$?
+        fi
+        if (( rc == 0 )) || [[ "${out}" != *"${expected}"* ]]; then
+            echo "SELF-TEST FAIL [${label}]: expected RED containing '${expected}' (rc=${rc}): ${out}" >&2
+            exit 1
+        fi
+        populate_structural_fixture "${_PEG_GOV_TMP}"
+    }
+
+    # Sabotage 1-4: policy docs missing overlapped validation or orchestrator read-only rules
+    _peg_delete_lines_fixed "${_PEG_GOV_TMP}/AGENTS.md" 'OVERLAPPED PER-LANE VALIDATION'
+    _peg_gov_expect_red "governance-sab-1" "AGENTS.md must enforce immediate overlapped per-lane validation"
+    _peg_replace_all_fixed "${_PEG_GOV_TMP}/AGENTS.md" 'ORCHESTRATOR READ-ONLY' 'RELAXED'
+    _peg_gov_expect_red "governance-sab-2" "AGENTS.md must enforce strict orchestrator read-only discipline"
+    _peg_delete_lines_fixed "${_PEG_GOV_TMP}/.agents/rules/orchestrator-review.md" 'OVERLAPPED PER-LANE VALIDATION'
+    _peg_gov_expect_red "governance-sab-3" "orchestrator-review.md must enforce immediate overlapped per-lane validation"
+    _peg_delete_lines_fixed "${_PEG_GOV_TMP}/.agents/rules/orchestrator-review.md" 'ORCHESTRATOR READ-ONLY'
+    _peg_gov_expect_red "governance-sab-4" "orchestrator-review.md must enforce strict orchestrator read-only discipline"
+
+    # Sabotage 5-8: .agents/hooks.json missing, disabled, narrowed matcher, or /bin/true command
+    rm -f "${_PEG_GOV_TMP}/.agents/hooks.json"
+    _peg_gov_expect_red "governance-sab-5" "missing, empty, or unreadable .agents/hooks.json"
+    _peg_replace_all_fixed "${_PEG_GOV_TMP}/.agents/hooks.json" '"enabled": true' '"enabled": false'
+    _peg_gov_expect_red "governance-sab-6" "must enable orchestrator-readonly PreToolUse for all 5 tools"
+    _peg_replace_all_fixed "${_PEG_GOV_TMP}/.agents/hooks.json" '"run_command"' '"other_tool"'
+    _peg_gov_expect_red "governance-sab-7" "must enable orchestrator-readonly PreToolUse for all 5 tools"
+    _peg_replace_all_fixed "${_PEG_GOV_TMP}/.agents/hooks.json" '../scripts/gates/release_integrity/orchestrator_readonly_hook.sh' '/bin/true'
+    _peg_gov_expect_red "governance-sab-8" "command '/bin/true' resolves to"
+
+    # Sabotage 9-13: hook/gate scripts missing, symlinked, or non-executable
+    rm -f "${_PEG_GOV_TMP}/scripts/gates/release_integrity/orchestrator_readonly_hook.sh"
+    _peg_gov_expect_red "governance-sab-9" "missing or empty scripts/gates/release_integrity/orchestrator_readonly_hook.sh"
+    rm -f "${_PEG_GOV_TMP}/scripts/gates/release_integrity/orchestrator_readonly_hook.sh"
+    ln -s "/bin/true" "${_PEG_GOV_TMP}/scripts/gates/release_integrity/orchestrator_readonly_hook.sh"
+    _peg_gov_expect_red "governance-sab-10" "orchestrator_readonly_hook.sh must not be a symlink"
+    chmod -x "${_PEG_GOV_TMP}/scripts/gates/release_integrity/orchestrator_readonly_hook.sh"
+    _peg_gov_expect_red "governance-sab-11" "orchestrator_readonly_hook.sh must be executable"
+    rm -f "${_PEG_GOV_TMP}/scripts/gates/release_integrity/orchestrator_readonly_gate.sh"
+    _peg_gov_expect_red "governance-sab-12" "missing or empty scripts/gates/release_integrity/orchestrator_readonly_gate.sh"
+    chmod -x "${_PEG_GOV_TMP}/scripts/gates/release_integrity/orchestrator_readonly_gate.sh"
+    _peg_gov_expect_red "governance-sab-13" "orchestrator_readonly_gate.sh must be executable"
+
+    # Sabotage 14-16: check_compliance.sh commented out, trailing # comment, or dead echo string
+    printf '#!/usr/bin/env bash\n# "sib22:orchestrator_readonly_gate:scripts/gates/release_integrity/orchestrator_readonly_gate.sh"\necho "ok"\n' > "${_PEG_GOV_TMP}/scripts/check_compliance.sh"
+    _peg_gov_expect_red "governance-sab-14" "scripts/check_compliance.sh must wire active orchestrator_readonly_gate.sh execution"
+    printf '#!/usr/bin/env bash\necho "ok" # "sib22:orchestrator_readonly_gate:scripts/gates/release_integrity/orchestrator_readonly_gate.sh"\n' > "${_PEG_GOV_TMP}/scripts/check_compliance.sh"
+    _peg_gov_expect_red "governance-sab-15" "scripts/check_compliance.sh must wire active orchestrator_readonly_gate.sh execution"
+    printf '#!/usr/bin/env bash\necho "sib22:orchestrator_readonly_gate:scripts/gates/release_integrity/orchestrator_readonly_gate.sh"\n' > "${_PEG_GOV_TMP}/scripts/check_compliance.sh"
+    _peg_gov_expect_red "governance-sab-16" "scripts/check_compliance.sh must wire active orchestrator_readonly_gate.sh execution"
+
+    echo "SELF-TEST PASS [orchestrator-governance]: 1 GREEN + 16 RED sabotage arms verified"
 }

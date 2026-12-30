@@ -149,23 +149,35 @@ fn (p &OutboundConnPool) distinct_backend_count_locked() int {
 	return seen.len
 }
 
-// should_trip_backend_cooldown excludes client-input 4XX (e.g. 400/422) from
-// tripping backend cooldowns while keeping auth/missing/timeout/rate-limit
-// (401/404/408/429) and 5XX. Single-deployment pools never self-eject.
-pub fn should_trip_backend_cooldown(status_code int, pool_size int) bool {
+// should_trip_backend_cooldown_ex excludes client-input 4XX (e.g. 400/422) and
+// caller-auth 401 from tripping shared per-backend cooldowns. HTTP 401 only
+// trips cooldown during explicit operator-credential health probes.
+// Missing/timeout/rate-limit (404/408/429) and 5XX still trip when pool_size > 1.
+// Single-deployment pools never self-eject.
+pub fn should_trip_backend_cooldown_ex(status_code int, pool_size int, is_operator_health_probe bool) bool {
 	if pool_size <= 1 {
 		return false
 	}
 	if status_code >= 500 && status_code <= 599 {
 		return true
 	}
-	return status_code in [401, 404, 408, 429]
+	if status_code == 401 {
+		return is_operator_health_probe
+	}
+	return status_code in [404, 408, 429]
 }
 
-// record_backend_status updates per-backend cooldown deadlines while protecting
-// single-deployment pools from self-ejection and ignoring non-cooldown 4XX.
+// should_trip_backend_cooldown applies the default caller-traffic policy where
+// caller-auth 401 responses never trip shared per-backend cooldown.
+pub fn should_trip_backend_cooldown(status_code int, pool_size int) bool {
+	return should_trip_backend_cooldown_ex(status_code, pool_size, false)
+}
+
+// record_backend_status_ex updates per-backend cooldown deadlines while protecting
+// single-deployment pools from self-ejection and restricting 401 cooldown tripping
+// to explicit operator-credential health probes.
 // Passing pool_size <= 0 derives the distinct backend count from live entries.
-pub fn (mut p OutboundConnPool) record_backend_status(key OutboundPoolKey, status_code int, pool_size int, now_ns i64, cooldown_ns i64) bool {
+pub fn (mut p OutboundConnPool) record_backend_status_ex(key OutboundPoolKey, status_code int, pool_size int, now_ns i64, cooldown_ns i64, is_operator_health_probe bool) bool {
 	if cooldown_ns <= 0 {
 		return false
 	}
@@ -182,7 +194,12 @@ pub fn (mut p OutboundConnPool) record_backend_status(key OutboundPoolKey, statu
 		p.mu.unlock()
 	}
 	eff_pool_size := if pool_size > 0 { pool_size } else { p.distinct_backend_count_locked() }
-	if !should_trip_backend_cooldown(status_code, eff_pool_size) {
+	should_trip := if is_operator_health_probe {
+		should_trip_backend_cooldown_ex(status_code, eff_pool_size, true)
+	} else {
+		should_trip_backend_cooldown(status_code, eff_pool_size)
+	}
+	if !should_trip {
 		return false
 	}
 	if p.cooldown_until.len >= outbound_cooldown_max_hosts && hk !in p.cooldown_until {
@@ -217,6 +234,12 @@ pub fn (mut p OutboundConnPool) record_backend_status(key OutboundPoolKey, statu
 	}
 	p.cooldown_until[hk] = deadline
 	return true
+}
+
+// record_backend_status updates per-backend cooldown deadlines for caller traffic
+// (is_operator_health_probe = false, so caller-auth 401 never trips cooldown).
+pub fn (mut p OutboundConnPool) record_backend_status(key OutboundPoolKey, status_code int, pool_size int, now_ns i64, cooldown_ns i64) bool {
+	return p.record_backend_status_ex(key, status_code, pool_size, now_ns, cooldown_ns, false)
 }
 
 fn close_pooled_conn_logged(mut c net.TcpConn) {

@@ -88,8 +88,28 @@ fn test_validate_storage_key_extended_rules() {
 		'lpt³.log',
 		'msg:NUL',
 		'msg:COM².txt',
+		'cloc\u212a$.txt',
+		'\uff43\uff4f\uff4e',
+		'\uff23\uff2c\uff2f\uff23\uff2b\uff04',
+		'con\uff1astream',
+		'..\uff0f..',
+		'a\uff0fb',
+		'a\uff3cb',
+		'\uff0e\uff0e',
+		'CON\u0130N$',
+		'con\u0131n$',
+		'NUL\u3000.txt',
+		'seg\u3000',
+		'COM\uff11',
 	] {
 		assert_key_rejected(bad_win)
+	}
+	// Long-S U+017F folds to 's' in fold_windows_segment_name; non-reserved stems stay valid.
+	assert (validate_storage_key('\u017fafe.txt') or { panic(err) }) == '\u017fafe.txt'
+	assert (fold_windows_segment_name('\u017fafe.txt') or { panic(err) }) == 'safe.txt'
+	assert (fold_windows_segment_name('cloc\u212a$.txt') or { panic(err) }) == 'clock$.txt'
+	if _ := fold_windows_segment_name([u8(0xff)].bytestr()) {
+		assert false, 'fold_windows_segment_name must fail closed on invalid UTF-8'
 	}
 
 	// Controls, C1, Zl/Zp (U+2028/U+2029), bidi, Default_Ignorable_Code_Point, surrogates, invalid UTF-8.

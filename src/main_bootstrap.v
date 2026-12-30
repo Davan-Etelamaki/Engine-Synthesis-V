@@ -705,6 +705,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 		eprintln('[engine-synthesis] warning: boot resource snapshot unavailable: ${err}')
 	}
 	store.set_cidr_validator(validate_cidr_list_port)
+	security.set_safe_policy_file_reader(sys.read_regular_relative_nofollow)
 	store.set_apply_hook(sync_cuda_atomics_from_config)
 	mut snap := store.snapshot()
 	sync_cuda_atomics_from_config(&snap)
@@ -985,11 +986,11 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 	mut token_store, cidr_rules, trusted_proxies := validate_and_build_security_opts(&snap)
 	http_tok_file := os.getenv('ESV_HTTP_TOKEN_FILE').trim_space()
 	if http_tok_file.len > 0 {
-		raw_tok := os.read_file(http_tok_file) or {
+		raw_tok_bytes := sys.read_regular_bounded_nofollow(http_tok_file, u64(64 * 1024), 'http_token_file') or {
 			eprintln('[engine-synthesis] failed to read HTTP token from ${http_tok_file}: ${err}')
 			exit(2)
 		}
-		loaded_tok := raw_tok.trim_space()
+		loaded_tok := raw_tok_bytes.bytestr().trim_space()
 		if loaded_tok.len == 0 {
 			eprintln('[engine-synthesis] HTTP token file is empty: ${http_tok_file}')
 			exit(2)

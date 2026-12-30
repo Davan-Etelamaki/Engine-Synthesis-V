@@ -92,7 +92,24 @@ if [ -n "$PID" ]; then
     fi
     [ "${PH_CMDLINE_UNREADABLE:-}" = "1" ] && CMD_FAULT="engine cmdline unreadable (RED-arm: PH_CMDLINE_UNREADABLE)"
 fi
+# Read-only /etc/ld.so.preload audit (PH_LD_SO_PRELOAD hook for fixture checks).
+PRELOAD_FILE="${PH_LD_SO_PRELOAD:-/etc/ld.so.preload}"
+PRELOAD_NOTE=""
+if [ -L "$PRELOAD_FILE" ] || [ -e "$PRELOAD_FILE" ]; then
+    if [ ! -r "$PRELOAD_FILE" ]; then
+        PRELOAD_NOTE="ld_so_preload_warn: unreadable $PRELOAD_FILE"
+    else
+        PL_RES=$(awk '{gsub(/^[[:space:]]+|[[:space:]]+$/,"")} $0!="" && $0!~/^#/{n++; s=(n<=3 ? (s?s",":"")$0 : s)} END{if(n>0) print n":"s}' "$PRELOAD_FILE" 2>"$CERR")
+        PL_RC=$?
+        if [ "$PL_RC" -ne 0 ]; then
+            PRELOAD_NOTE="ld_so_preload_warn: scan failed rc=$PL_RC for $PRELOAD_FILE ($(head -c 120 "$CERR" | tr '\n' ' '))"
+        elif [ -n "$PL_RES" ]; then
+            PRELOAD_NOTE="ld_so_preload_warn: non-empty $PRELOAD_FILE ($PL_RES)"
+        fi
+    fi
+fi
 echo "pid=${PID:-none} port${TARGET_PORT}_http=$PORT(v1/model) gpu=\"$GPU\""
+[ -n "$PRELOAD_NOTE" ] && echo "$PRELOAD_NOTE"
 [ -n "$MODELS_HTTP" ] && echo "models_route_http=$MODELS_HTTP (/v1/models, path-resolving)"
 [ -n "$XID" ] && echo "last_xid: $XID"
 [ -n "$XID_NOTE" ] && echo "$XID_NOTE"

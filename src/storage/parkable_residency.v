@@ -25,8 +25,17 @@ pub:
 	high_water_bytes     u64 = u64(64 * 1024 * 1024)
 	low_water_bytes      u64 = u64(48 * 1024 * 1024)
 	max_parked_bytes     u64 = u64(256 * 1024 * 1024)
+	barrier_bytes        u64 // soft barrier: shed new admissions; 0 = use high_water_bytes
+	limit_bytes          u64 // hard limit: block all admissions & restores (OOM guard); 0 = unbounded
+	poll_reserve_bytes   u64 // headroom withheld from readiness probes
 	hysteresis_ticks     u64 = 4
 	restore_cooldown     u64 = 8
+}
+
+pub enum QuotaVerdict {
+	allow
+	shed_barrier
+	reject_limit
 }
 
 pub struct ResidencyEntry {
@@ -95,13 +104,14 @@ pub mut:
 
 pub fn new_parkable_residency_machine(policy ResidencyPolicy) ParkableResidencyMachine {
 	mut eff := policy
-	if eff.low_water_bytes > eff.high_water_bytes {
+	bb := if eff.barrier_bytes > 0 && eff.limit_bytes > 0 && eff.barrier_bytes > eff.limit_bytes { eff.limit_bytes } else { eff.barrier_bytes }
+	mut lw := if eff.low_water_bytes > eff.high_water_bytes { eff.high_water_bytes } else { eff.low_water_bytes }
+	if bb > 0 && lw > bb { lw = bb }
+	if lw != eff.low_water_bytes || bb != eff.barrier_bytes {
 		eff = ResidencyPolicy{
-			high_water_bytes: eff.high_water_bytes
-			low_water_bytes:  eff.high_water_bytes
-			max_parked_bytes: eff.max_parked_bytes
-			hysteresis_ticks: eff.hysteresis_ticks
-			restore_cooldown: eff.restore_cooldown
+			...eff
+			low_water_bytes: lw
+			barrier_bytes:   bb
 		}
 	}
 	return ParkableResidencyMachine{
@@ -115,44 +125,45 @@ pub fn new_parkable_residency_machine(policy ResidencyPolicy) ParkableResidencyM
 }
 
 @[inline]
+fn sat_sub(a u64, b u64) u64 {
+	return if a >= b { a - b } else { u64(0) }
+}
+
+fn (m &ParkableResidencyMachine) sorted_bucket(ids map[u64]bool) []ResidencyEntry {
+	mut out := []ResidencyEntry{cap: ids.len}
+	for id, _ in ids {
+		if e := m.entries[id] {
+			out << e
+		}
+	}
+	out.sort_with_compare(fn (a &ResidencyEntry, b &ResidencyEntry) int {
+		if a.last_access_tick != b.last_access_tick {
+			return if a.last_access_tick < b.last_access_tick { -1 } else { 1 }
+		}
+		return if a.id < b.id { -1 } else { 1 }
+	})
+	return out
+}
+
+@[inline]
 fn (mut m ParkableResidencyMachine) remove_from_state_buckets(entry ResidencyEntry) {
 	match entry.state {
 		.resident {
 			m.resident_ids.delete(entry.id)
-			if m.resident_bytes >= entry.raw_bytes {
-				m.resident_bytes -= entry.raw_bytes
-			} else {
-				m.resident_bytes = 0
-			}
+			m.resident_bytes = sat_sub(m.resident_bytes, entry.raw_bytes)
 		}
 		.parkable {
 			m.parkable_ids.delete(entry.id)
-			if m.parkable_bytes >= entry.raw_bytes {
-				m.parkable_bytes -= entry.raw_bytes
-			} else {
-				m.parkable_bytes = 0
-			}
+			m.parkable_bytes = sat_sub(m.parkable_bytes, entry.raw_bytes)
 		}
 		.parked_compressed {
 			m.parked_ids.delete(entry.id)
-			if m.parked_raw_bytes >= entry.raw_bytes {
-				m.parked_raw_bytes -= entry.raw_bytes
-			} else {
-				m.parked_raw_bytes = 0
-			}
-			if m.parked_compressed_bytes >= entry.compressed_bytes {
-				m.parked_compressed_bytes -= entry.compressed_bytes
-			} else {
-				m.parked_compressed_bytes = 0
-			}
+			m.parked_raw_bytes = sat_sub(m.parked_raw_bytes, entry.raw_bytes)
+			m.parked_compressed_bytes = sat_sub(m.parked_compressed_bytes, entry.compressed_bytes)
 		}
 		.evicted {
 			m.evicted_ids.delete(entry.id)
-			if m.evicted_raw_bytes >= entry.raw_bytes {
-				m.evicted_raw_bytes -= entry.raw_bytes
-			} else {
-				m.evicted_raw_bytes = 0
-			}
+			m.evicted_raw_bytes = sat_sub(m.evicted_raw_bytes, entry.raw_bytes)
 		}
 	}
 }
@@ -180,12 +191,46 @@ fn (mut m ParkableResidencyMachine) add_to_state_buckets(entry ResidencyEntry) {
 	}
 }
 
+// Beancounters quota check: hard limit prevents OOM; soft barrier sheds load.
+// When is_poll is true, poll_reserve_bytes is withheld so readiness probes
+// never falsely advertise free capacity.
+pub fn (m &ParkableResidencyMachine) check_quota(add_bytes u64, is_poll bool) QuotaVerdict {
+	max_u64 := u64(0xffffffffffffffff)
+	used := if m.parkable_bytes > max_u64 - m.resident_bytes { max_u64 } else { m.resident_bytes + m.parkable_bytes }
+	if add_bytes > max_u64 - used {
+		return .reject_limit
+	}
+	projected := used + add_bytes
+	reserve := if is_poll { m.policy.poll_reserve_bytes } else { u64(0) }
+	if m.policy.limit_bytes > 0 {
+		eff_lim := if m.policy.limit_bytes > reserve { m.policy.limit_bytes - reserve } else { u64(0) }
+		if projected > eff_lim {
+			return .reject_limit
+		}
+	}
+	raw_bar := if m.policy.barrier_bytes > 0 { m.policy.barrier_bytes } else { m.policy.high_water_bytes }
+	if raw_bar > 0 {
+		eff_bar := if raw_bar > reserve { raw_bar - reserve } else { u64(0) }
+		if projected > eff_bar {
+			return .shed_barrier
+		}
+	}
+	return .allow
+}
+
 pub fn (mut m ParkableResidencyMachine) register_resident(id u64, raw_bytes u64, tick u64) ! {
 	if raw_bytes == 0 {
 		return error('parkable residency: raw_bytes must be > 0 for id=${id}')
 	}
 	if id in m.entries {
 		return error('parkable residency: entry id=${id} already registered')
+	}
+	qv := m.check_quota(raw_bytes, false)
+	if qv == .reject_limit {
+		return error('parkable residency: hard limit exceeded for id=${id} (limit=${m.policy.limit_bytes}, add=${raw_bytes})')
+	}
+	if qv == .shed_barrier && m.policy.barrier_bytes > 0 {
+		return error('parkable residency: soft barrier reached for id=${id} (barrier=${m.policy.barrier_bytes}, add=${raw_bytes})')
 	}
 	entry := ResidencyEntry{
 		id:                   id
@@ -335,6 +380,11 @@ pub fn (mut m ParkableResidencyMachine) restore(id u64, tick u64) ! {
 		m.entries[id] = entry
 		return
 	}
+	// .parkable entries are already counted in parkable_bytes; restore only adds new bytes for parked/evicted.
+	add_bytes := if entry.state == .parkable { u64(0) } else { entry.raw_bytes }
+	if m.check_quota(add_bytes, false) == .reject_limit {
+		return error('parkable residency: hard limit exceeded restoring id=${id} (limit=${m.policy.limit_bytes}, add=${entry.raw_bytes})')
+	}
 	m.remove_from_state_buckets(entry)
 	entry.state = .resident
 	entry.compressed_bytes = 0
@@ -358,22 +408,13 @@ fn (mut m ParkableResidencyMachine) sweep_pressure(tick u64, compress_ratio_mill
 			m.next_eligible_tick = 0
 		} else {
 			m.suppressed_sweeps++
-			return ResidencySweepResult{
-				suppressed:     true
-				resident_bytes: m.resident_bytes
-				parkable_bytes: m.parkable_bytes
-				parked_bytes:   m.parked_compressed_bytes
-			}
+			return ResidencySweepResult{ suppressed: true, resident_bytes: m.resident_bytes, parkable_bytes: m.parkable_bytes, parked_bytes: m.parked_compressed_bytes }
 		}
 	}
-	// Hysteresis band: only start sweeping when resident_bytes > high_water_bytes.
-	if m.resident_bytes <= m.policy.high_water_bytes {
-		return ResidencySweepResult{
-			suppressed:     false
-			resident_bytes: m.resident_bytes
-			parkable_bytes: m.parkable_bytes
-			parked_bytes:   m.parked_compressed_bytes
-		}
+	// Hysteresis band: sweep when above high_water_bytes or soft barrier_bytes.
+	if m.resident_bytes <= m.policy.high_water_bytes
+		&& !(m.policy.barrier_bytes > 0 && m.check_quota(0, false) != .allow) {
+		return ResidencySweepResult{ resident_bytes: m.resident_bytes, parkable_bytes: m.parkable_bytes, parked_bytes: m.parked_compressed_bytes }
 	}
 	// Arm-before-scan: if no progress is possible, flag remains armed.
 	m.waiting_for_change = true
@@ -386,19 +427,7 @@ fn (mut m ParkableResidencyMachine) sweep_pressure(tick u64, compress_ratio_mill
 	mut stage2_budget_rejected := false
 
 	// Stage 1: demote oldest eligible resident -> parkable until resident_bytes <= low_water_bytes.
-	mut res_candidates := []ResidencyEntry{cap: m.resident_ids.len}
-	for id, _ in m.resident_ids {
-		if e := m.entries[id] {
-			res_candidates << e
-		}
-	}
-	res_candidates.sort_with_compare(fn (a &ResidencyEntry, b &ResidencyEntry) int {
-		if a.last_access_tick != b.last_access_tick {
-			return if a.last_access_tick < b.last_access_tick { -1 } else { 1 }
-		}
-		return if a.id < b.id { -1 } else { 1 }
-	})
-	for cand in res_candidates {
+	for cand in m.sorted_bucket(m.resident_ids) {
 		if m.resident_bytes <= m.policy.low_water_bytes {
 			break
 		}
@@ -428,19 +457,7 @@ fn (mut m ParkableResidencyMachine) sweep_pressure(tick u64, compress_ratio_mill
 	} else {
 		compress_ratio_milli
 	}
-	mut park_candidates := []ResidencyEntry{cap: m.parkable_ids.len}
-	for id, _ in m.parkable_ids {
-		if e := m.entries[id] {
-			park_candidates << e
-		}
-	}
-	park_candidates.sort_with_compare(fn (a &ResidencyEntry, b &ResidencyEntry) int {
-		if a.last_access_tick != b.last_access_tick {
-			return if a.last_access_tick < b.last_access_tick { -1 } else { 1 }
-		}
-		return if a.id < b.id { -1 } else { 1 }
-	})
-	for cand in park_candidates {
+	for cand in m.sorted_bucket(m.parkable_ids) {
 		mut comp := (cand.raw_bytes * u64(ratio)) / u64(1000)
 		if comp == 0 {
 			comp = 1
@@ -467,20 +484,8 @@ fn (mut m ParkableResidencyMachine) sweep_pressure(tick u64, compress_ratio_mill
 	// hit parked-budget rejection.
 	if m.policy.max_parked_bytes > 0
 		&& (m.parked_compressed_bytes >= m.policy.max_parked_bytes || stage2_budget_rejected) {
-		mut parked_list := []ResidencyEntry{cap: m.parked_ids.len}
-		for id, _ in m.parked_ids {
-			if e := m.entries[id] {
-				parked_list << e
-			}
-		}
-		parked_list.sort_with_compare(fn (a &ResidencyEntry, b &ResidencyEntry) int {
-			if a.last_access_tick != b.last_access_tick {
-				return if a.last_access_tick < b.last_access_tick { -1 } else { 1 }
-			}
-			return if a.id < b.id { -1 } else { 1 }
-		})
 		half_budget := m.policy.max_parked_bytes / 2
-		for cand in parked_list {
+		for cand in m.sorted_bucket(m.parked_ids) {
 			if !stage2_budget_rejected && m.parked_compressed_bytes <= half_budget {
 				break
 			}

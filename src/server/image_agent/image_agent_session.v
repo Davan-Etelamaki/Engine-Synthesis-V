@@ -17,6 +17,55 @@ import time
 
 pub type AgentTurnStreamResult = critic.AgentTurnStreamResult
 
+const image_agent_max_consecutive_length_finishes = 2
+
+enum AgentFinishDisposition {
+	continue_step_down
+	abort_truncated
+	abort_incomplete_stream
+	proceed
+}
+
+fn is_agent_tool_choice_none(m map[string]json2.Any) bool {
+	tc_any := m['tool_choice'] or { return false }
+	if tc_any is string {
+		return tc_any.trim_space().to_lower() == 'none'
+	}
+	return false
+}
+
+fn dispatch_agent_tool_choice_guard(tool_choice_none bool, tool_name string) ?ImageAgentToolOutcome {
+	if !tool_choice_none {
+		return none
+	}
+	safe_tool := infra.sanitize_agent_error_detail(tool_name, 'tool')
+	return ImageAgentToolOutcome{
+		ok:          false
+		error_code:  'tool_choice_none'
+		result_json: '{"ok":false,"error_code":"tool_choice_none"}'
+		summary:     'Blocked ${safe_tool} because tool_choice is none'
+	}
+}
+
+fn classify_agent_turn_finish(prev_length_streak int, finish_reason string, reasoning_effort string, turn int, max_turns int) (AgentFinishDisposition, int, string) {
+	norm_fr := finish_reason.trim_space().to_lower()
+	if norm_fr == 'unknown' || norm_fr == '' {
+		return .abort_incomplete_stream, 0, reasoning_effort
+	}
+	if norm_fr == 'length' {
+		next_streak := prev_length_streak + 1
+		if next_streak < image_agent_max_consecutive_length_finishes
+			&& (max_turns <= 0 || turn < max_turns) {
+			next_eff := critic.step_down_reasoning_effort(reasoning_effort)
+			if next_eff != reasoning_effort {
+				return .continue_step_down, next_streak, next_eff
+			}
+		}
+		return .abort_truncated, next_streak, reasoning_effort
+	}
+	return .proceed, 0, reasoning_effort
+}
+
 pub struct AgentToolCallBuilder {
 pub mut:
 	id   string
@@ -51,7 +100,21 @@ fn emit_agent_sse_checked(mut irh ImageAgentRouteState, mut conn net.TcpConn, ev
 
 // build_agent_system_prompt_ex and grounding/attachment helpers live in image_agent_context_compact.v.
 
+fn build_agent_turn_body(mut irh ImageAgentRouteState, model string, reasoning_effort string, s &ImageAgentSession, enable_web_search bool, enable_web_fetch bool, tool_choice_none bool) string {
+	if tool_choice_none {
+		return build_agent_upstream_request_json_for_choice(mut irh, model, reasoning_effort, s,
+			enable_web_search, enable_web_fetch, true)
+	}
+	return build_agent_upstream_request_json_with_state(mut irh, model, reasoning_effort, s,
+		enable_web_search, enable_web_fetch)
+}
+
 pub fn build_agent_upstream_request_json_with_state(mut irh ImageAgentRouteState, model string, reasoning_effort string, s &ImageAgentSession, enable_web_search bool, enable_web_fetch bool) string {
+	return build_agent_upstream_request_json_for_choice(mut irh, model, reasoning_effort, s,
+		enable_web_search, enable_web_fetch, false)
+}
+
+fn build_agent_upstream_request_json_for_choice(mut irh ImageAgentRouteState, model string, reasoning_effort string, s &ImageAgentSession, enable_web_search bool, enable_web_fetch bool, tool_choice_none bool) string {
 	// Always pin BOTH the original anchor image (first occurrence) AND the latest working image
 	// (last occurrence), plus pinned user references. Enforce dual-threshold frame + byte budget
 	// on non-pinned intermediate frames (masks/previews/regions).
@@ -184,7 +247,8 @@ pub fn build_agent_upstream_request_json_with_state(mut irh ImageAgentRouteState
 	sb.write_string('"stream":true,')
 	sb.write_string('"stream_options":{"include_usage":true},')
 	sb.write_string('"reasoning_effort":${wire.jstr(eff)},')
-	sb.write_string('"tool_choice":"auto",')
+	tc_mode := if tool_choice_none { 'none' } else { 'auto' }
+	sb.write_string('"tool_choice":"${tc_mode}",')
 	sb.write_string('"parallel_tool_calls":true,')
 	sb.write_string('"tools":${tools_json},')
 	sb.write_string('"messages":[${msgs.join(',')}]')
@@ -236,6 +300,7 @@ pub fn (mut irh ImageAgentRouteState) stream_image_agent_edit_map(m map[string]j
 		'medium'
 	})
 	max_turns := clamp_agent_max_turns(if v := m['max_turns'] { v.int() } else { 0 })
+	tool_choice_none := is_agent_tool_choice_none(m)
 	ref_imgs := parse_agent_reference_images(m) or {
 		detail := infra.sanitize_agent_error_detail(err.msg(), 'Invalid reference image attachment')
 		emit_agent_sse_checked(mut irh, mut conn, 'error', '{"code":"invalid_attachment","error_code":"invalid_attachment","message":${wire.jstr(detail)}}')
@@ -464,6 +529,7 @@ pub fn (mut irh ImageAgentRouteState) stream_image_agent_edit_map(m map[string]j
 	entry_epoch := agent_interrupt_epoch(irh)
 	total_deadline_ns := time.sys_mono_now() + image_agent_total_deadline_ms * 1_000_000
 	mut turns_run := 0
+	mut length_streak := 0
 	mut last_turn_setup_only := false
 	mut setup_nudge_sent := false
 	mut repeat_guard := critic.AgentRepeatErrorGuard{}
@@ -528,8 +594,8 @@ pub fn (mut irh ImageAgentRouteState) stream_image_agent_edit_map(m map[string]j
 		sess.token_ledger.account_turn(sess.frozen_system_prompt, sess.messages, sess.base_width,
 			sess.base_height)
 		sess.turns_used++
-		mut req_body := build_agent_upstream_request_json_with_state(mut irh, model, reasoning_effort, sess,
-			enable_web_search, enable_web_fetch)
+		mut req_body := build_agent_turn_body(mut irh, model, reasoning_effort, sess,
+			enable_web_search, enable_web_fetch, tool_choice_none)
 		sess.mu.unlock()
 		turn_deadline_ns := if time.sys_mono_now() + image_agent_per_turn_timeout_ms * 1_000_000 < total_deadline_ns {
 			time.sys_mono_now() + image_agent_per_turn_timeout_ms * 1_000_000
@@ -549,8 +615,8 @@ pub fn (mut irh ImageAgentRouteState) stream_image_agent_edit_map(m map[string]j
 					ov := sess.compactor.recover_from_overflow_class(mut sess.messages, sys_toks_ov,
 						turn, 0, raw_err == 'upstream_http_413')
 					if !ov.should_stop {
-						req_body = build_agent_upstream_request_json_with_state(mut irh, model, reasoning_effort,
-							sess, enable_web_search, enable_web_fetch)
+						req_body = build_agent_turn_body(mut irh, model, reasoning_effort, sess,
+							enable_web_search, enable_web_fetch, tool_choice_none)
 						sess.mu.unlock()
 						continue
 					}
@@ -593,34 +659,48 @@ pub fn (mut irh ImageAgentRouteState) stream_image_agent_edit_map(m map[string]j
 				return
 			}
 		}
+		norm_fr := turn_res.finish_reason.trim_space().to_lower()
 		sess.messages << ImageAgentMessage{
 			role:       'assistant'
 			content:    clean_content
 			reasoning:  turn_res.reasoning
-			tool_calls: if turn_res.finish_reason == 'length' {
+			tool_calls: if tool_choice_none || norm_fr == 'length' || norm_fr == 'unknown'
+				|| norm_fr == '' {
 				[]ImageAgentToolCall{}
 			} else {
 				turn_res.tool_calls
 			}
 		}
 		trim_agent_messages_locked(mut sess)
-		if turn_res.finish_reason == 'length' {
-			next_eff := critic.step_down_reasoning_effort(reasoning_effort)
-			if next_eff != reasoning_effort && (max_turns <= 0 || turn < max_turns) {
-				eprintln('[image-agent] warn=length_truncation_step_down turn=${turn} from=${reasoning_effort} to=${next_eff}')
+		fin_disp, next_streak, next_eff := classify_agent_turn_finish(length_streak, norm_fr,
+			reasoning_effort, turn, max_turns)
+		length_streak = next_streak
+		match fin_disp {
+			.abort_incomplete_stream {
+				sess.status = 'error'
+				sess.mu.unlock()
+				emit_agent_sse_checked(mut irh, mut conn, 'error', '{"code":"incomplete-stream","message":"Agent turn ended with missing or unknown finish_reason"}')
+				return
+			}
+			.continue_step_down {
+				eprintln('[image-agent] warn=length_truncation_step_down turn=${turn} streak=${length_streak} from=${reasoning_effort} to=${next_eff}')
 				reasoning_effort = next_eff
 				append_agent_user_message(mut sess.messages, 'Your previous response hit the output length limit. Continue concisely with a direct tool call or brief final answer.',
 					[]ImageAgentAttachment{})
 				sess.mu.unlock()
 				continue
 			}
-			sess.status = 'error'
-			sess.mu.unlock()
-			emit_agent_sse_checked(mut irh, mut conn, 'error', '{"code":"upstream_output_truncated","message":"Agent turn output was truncated (finish_reason=length)"}')
-			return
+			.abort_truncated {
+				sess.status = 'error'
+				sess.mu.unlock()
+				emit_agent_sse_checked(mut irh, mut conn, 'error', '{"code":"upstream_output_truncated","message":"Agent turn output was truncated (finish_reason=length)"}')
+				return
+			}
+			.proceed {}
 		}
-		if turn_res.tool_calls.len == 0 {
-			if last_turn_setup_only && !setup_nudge_sent && (max_turns <= 0 || turn < max_turns) {
+		if tool_choice_none || turn_res.tool_calls.len == 0 {
+			if !tool_choice_none && last_turn_setup_only && !setup_nudge_sent
+				&& (max_turns <= 0 || turn < max_turns) {
 				setup_nudge_sent = true
 				last_turn_setup_only = false
 				append_agent_user_message(mut sess.messages, 'You staged a mask/preview/setup action but have not executed or inspected an edit yet. Continue now with the requested edit tool (e.g. run_diffusion_edit or run_deterministic_ops), or state clearly if the user only asked for setup.',
@@ -661,7 +741,11 @@ pub fn (mut irh ImageAgentRouteState) stream_image_agent_edit_map(m map[string]j
 		mut repeat_trip_warning := ''
 		mut guard_stop_reason := ''
 		mut removed_refs := map[string]bool{}
-		sched := critic.plan_agent_tool_batch(turn_res.tool_calls, turn_res.finish_reason)
+		sched := critic.plan_agent_tool_batch(if tool_choice_none {
+			[]ImageAgentToolCall{}
+		} else {
+			turn_res.tool_calls
+		}, norm_fr)
 		mut answered_ids := map[string]bool{}
 		mut tc_idx := 0
 		for wave_idx, wave in sched.waves {
@@ -681,11 +765,15 @@ pub fn (mut irh ImageAgentRouteState) stream_image_agent_edit_map(m map[string]j
 					append_agent_user_message(mut sess.messages, '[user steering] ${sm}',
 						[]ImageAgentAttachment{})
 				}
+				// Steering preempts the current turn and starts fresh user input before next turn.
+				if steered.len > 0 {
+					length_streak = 0
+				}
 				sess.mu.unlock()
 				break
 			}
 			mut wave_outcomes := []ImageAgentToolOutcome{}
-			if wave.parallel && wave.calls.len > 1 {
+			if !tool_choice_none && wave.parallel && wave.calls.len > 1 {
 				wave_outcomes = execute_agent_read_wave_parallel_with_state(mut irh, mut sess, wave.calls,
 					entry_epoch, req_id, mut tool_ctx)
 			}
@@ -716,6 +804,8 @@ pub fn (mut irh ImageAgentRouteState) stream_image_agent_edit_map(m map[string]j
 					}
 				} else if wave.parallel && w_i < wave_outcomes.len {
 					wave_outcomes[w_i]
+				} else if tc_blocked := dispatch_agent_tool_choice_guard(tool_choice_none, tc.name) {
+					tc_blocked
 				} else if blocked := check_agent_tool_guards(mut sess, tc.name, coerced_args,
 					turn_diffusion_calls)
 				{

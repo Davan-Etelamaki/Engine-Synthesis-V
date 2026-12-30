@@ -1,7 +1,7 @@
-// Focused regression proofs for kv PageTable review fixes: transactional
-// stash_pinned_sys same-key replacement (reused ref_count==1 pages stay live,
-// old_only freed, failed replacements preserve old entry, LRU eviction down to 0
-// other entries), close_pools closing vmm_tx_pools cleanly, and finalize_host_h2d_restore.
+// Focused regression proofs for kv PageTable review fixes and H462 Beancounters:
+// transactional stash_pinned_sys same-key replacement, close_pools closing
+// vmm_tx_pools cleanly, finalize_host_h2d_restore, and O(1) 1/2^shift
+// FractionalPageLedger zero-drift conservation across multi-tenant share/unshare.
 module core
 
 import kv.alloc
@@ -132,4 +132,251 @@ fn test_sync_vmm_tx_pools_and_reclaim_zero_slab_guards() {
 	if _ := pt.sync_vmm_tx_pools() {
 		assert false, 'sync_vmm_tx_pools must fail when quarantined_page_ids is non-empty'
 	}
+}
+
+fn test_fractional_page_ledger_dyadic_split_and_exact_conservation() {
+	if _ := new_fractional_page_ledger(31) {
+		assert false, 'shift > 30 must fail closed'
+	}
+	mut l := new_fractional_page_ledger(16) or { panic(err) }
+	q := u64(1) << 16
+	assert l.is_conserved()
+	assert l.share(10, 1)
+	assert !l.share(10, 1) // duplicate share is idempotent
+	assert l.tenant_quanta(1) == q
+	assert l.share(10, 2) // 1/2, 1/2
+	assert l.tenant_quanta(1) == q / 2 && l.tenant_quanta(2) == q / 2
+	assert l.share(10, 3) // donor=t1 -> 1/4, 1/2, 1/4
+	assert l.share(10, 4) // donor=t2 -> 1/4, 1/4, 1/4, 1/4
+	assert l.tenant_quanta(1) == q / 4 && l.tenant_quanta(2) == q / 4
+	assert l.tenant_quanta(3) == q / 4 && l.tenant_quanta(4) == q / 4
+	assert l.is_conserved()
+
+	// Exact byte conversion (65536B page and large overflow-prone page_bytes).
+	assert l.tenant_bytes(1, 65536) == 16384
+	assert l.tenant_bytes(1, u64(1) << 50) == (u64(1) << 48)
+	assert !l.unshare(10, 999) // non-holder no-op
+
+	// Multi-tenant stress across 16 pages x 24 tenants with interleaved share/unshare.
+	mut s := new_fractional_page_ledger(12) or { panic(err) }
+	pq := u64(1) << 12
+	for pid := 0; pid < 16; pid++ {
+		for t := u64(1); t <= 24; t++ {
+			assert s.share(pid, t)
+			assert s.is_conserved()
+		}
+		assert s.total_page_quanta == u64(pid + 1) * pq
+	}
+	for pid := 0; pid < 16; pid++ {
+		for step := 0; step < 24; step++ {
+			t := u64((pid * 7 + step * 5) % 24 + 1)
+			assert s.unshare(pid, t)
+			assert s.is_conserved()
+			mut sum_t := u64(0)
+			for _, v in s.tenant_totals {
+				sum_t += v
+			}
+			assert sum_t == s.total_tenant_quanta
+		}
+	}
+	assert s.total_page_quanta == 0
+	assert s.total_tenant_quanta == 0
+	assert s.tenant_totals.len == 0
+	assert s.pages.len == 0
+
+	// Shift=0 whole-page integer edge (donor=1 quantum cannot split below 1; still conserved).
+	mut z := new_fractional_page_ledger(0) or { panic(err) }
+	assert z.share(5, 1) && z.share(5, 2) && z.share(5, 3)
+	assert z.is_conserved() && z.total_page_quanta == 1
+	assert z.unshare(5, 1) && z.is_conserved() && z.total_page_quanta == 1
+	assert z.unshare(5, 2) && z.unshare(5, 3)
+	assert z.is_conserved() && z.total_page_quanta == 0 && z.tenant_totals.len == 0
+}
+
+fn test_pagetable_live_fractional_share_lifecycle_cow_fork_rewind_free() {
+	mut pt := new_page_table(16, 4, false, false)
+	pt.set_cow_snapshots(true)
+	pt.append_tokens_kv(1, [u32(10), 11, 12, 13]) or { panic(err) }
+	p_seq1 := pt.seq_pages[1].clone()
+	assert p_seq1.len == 1
+	assert pt.provenance.shares.is_conserved()
+	assert pt.provenance.shares.tenant_quanta(1) == u64(1) << 16
+
+	snap := pt.create_snapshot(p_seq1, 4, -1)
+	_ = pt.fork_sequence(snap, 2) or { panic(err) }
+	assert pt.provenance.shares.is_conserved()
+	assert pt.provenance.shares.tenant_quanta(1) == (u64(1) << 15)
+	assert pt.provenance.shares.tenant_quanta(2) == (u64(1) << 15)
+
+	// Rewind on seq 2 triggers CoW tail split: seq 1 regains full share of original page,
+	// seq 2 holds full share of its newly split page.
+	_ = pt.rewind(2, 1) or { panic(err) }
+	assert pt.provenance.shares.is_conserved()
+	assert pt.provenance.shares.tenant_quanta(1) == u64(1) << 16
+	assert pt.provenance.shares.tenant_quanta(2) == u64(1) << 16
+
+	// Freeing seq 1 while snapshot still holds p0 transfers attribution to
+	// fractional_snapshot_owner_key so reusing seq 1 does not mix shares.
+	pt.free_sequence(2)
+	assert pt.provenance.shares.is_conserved()
+	assert pt.provenance.shares.pages.len == 1
+	pt.free_sequence(1)
+	assert pt.provenance.shares.is_conserved()
+	assert pt.provenance.shares.pages.len == 1 // snapshot still pins p0
+	assert pt.provenance.shares.tenant_quanta(1) == 0
+	assert pt.provenance.shares.tenant_quanta(fractional_snapshot_owner_key) == u64(1) << 16
+	pt.append_tokens_kv(1, [u32(20), 21, 22, 23]) or { panic(err) }
+	assert pt.provenance.shares.is_conserved()
+	assert pt.provenance.shares.tenant_quanta(1) == u64(1) << 16
+	assert pt.provenance.shares.tenant_quanta(fractional_snapshot_owner_key) == u64(1) << 16
+	pt.free_sequence(1)
+	pt.release_snapshot(snap)
+	assert pt.provenance.shares.is_conserved()
+	assert pt.provenance.shares.total_page_quanta == 0
+	assert pt.provenance.shares.total_tenant_quanta == 0
+	assert pt.provenance.shares.pages.len == 0
+	assert pt.provenance.shares.tenant_totals.len == 0
+
+	// attach_prefix_pages replacement (displacing p_a) and rewind drop must NOT panic
+	// on reset_page_to_free's !live_seq_ref assertion; duplicate pids fail closed.
+	p_a := pt.alloc_page(false) or { panic(err) }
+	p_b := pt.alloc_page(false) or { panic(err) }
+	if _ := pt.attach_prefix_pages(3, [p_a, p_a], 8) {
+		assert false, 'duplicate pids must fail closed in attach_prefix_pages'
+	}
+	pt.attach_prefix_pages(3, [p_a], 4) or { panic(err) }
+	pt.free_page(p_a) // seq 3 now holds sole ref on p_a
+	pt.attach_prefix_pages(3, [p_b], 4) or { panic(err) }
+	pt.free_page(p_b)
+	assert pt.pages[p_a].state == .free_page
+	pt.free_sequence(3)
+	assert pt.pages[p_b].state == .free_page
+	pt.append_tokens_kv(4, [u32(1), 2, 3, 4, 5, 6, 7, 8]) or { panic(err) }
+	_ = pt.rewind(4, 4) or { panic(err) }
+	assert pt.provenance.shares.is_conserved()
+	pt.free_sequence(4)
+
+	// Negative seq_id fails closed in attach_prefix_pages and fork_sequence.
+	p_tmp := pt.alloc_page(false) or { panic(err) }
+	if _ := pt.attach_prefix_pages(-1, [p_tmp], 4) {
+		assert false, 'negative seq_id must fail in attach_prefix_pages'
+	}
+	snap_neg := pt.create_snapshot([p_tmp], 4, -1)
+	if _ := pt.fork_sequence(snap_neg, -2) {
+		assert false, 'negative new_seq_id must fail in fork_sequence'
+	}
+	pt.release_snapshot(snap_neg)
+	pt.free_page(p_tmp)
+
+	// Kills release_snapshot owner guard (!pt.is_page_owned_by_active_seq(pid)):
+	// when ref_count reaches 0 while owner_count > 0, release_snapshot must keep page live.
+	p_own := pt.alloc_page(false) or { panic(err) }
+	pt.attach_prefix_pages(5, [p_own], 4) or { panic(err) }
+	snap_own := pt.create_snapshot([p_own], 4, -1)
+	pt.free_page(p_own)
+	pt.pages[p_own].ref_count = 1
+	pt.release_snapshot(snap_own)
+	assert pt.pages[p_own].state != .free_page && pt.pages[p_own].owner_count == 1
+	// free_page must likewise refuse to reset a page while owner_count > 0.
+	pt.free_page(p_own)
+	assert pt.pages[p_own].state != .free_page && pt.pages[p_own].owner_count == 1
+	pt.free_sequence(5)
+	assert pt.pages[p_own].state == .free_page
+}
+
+fn test_fractional_ledger_invalid_shift_and_append_tx_rollback() {
+	// Struct-literal shift > 30 must fail closed everywhere without shift UB.
+	mut bad := FractionalPageLedger{
+		shift:         64
+		initialized:   true
+		pages:         map[int]PageShareRecord{}
+		tenant_totals: map[u64]u64{}
+	}
+	assert !bad.is_conserved()
+	assert !bad.share(1, 1)
+	assert !bad.unshare(1, 1)
+	bad.drop_page(1)
+	assert bad.tenant_bytes(1, 4096) == 0
+
+	// Direct drop_page coverage: missing pid no-op and multi-owner pid full retirement.
+	mut dl := new_fractional_page_ledger(16) or { panic(err) }
+	dl.drop_page(999)
+	assert dl.is_conserved() && dl.pages.len == 0
+	assert dl.share(7, 10) && dl.share(7, 20) && dl.share(7, 30)
+	assert dl.share(8, 10)
+	assert dl.is_conserved() && dl.pages.len == 2
+	dl.drop_page(7)
+	assert dl.is_conserved()
+	assert dl.pages.len == 1
+	assert dl.tenant_quanta(20) == 0 && dl.tenant_quanta(30) == 0
+	assert dl.tenant_quanta(10) == u64(1) << 16
+	assert dl.total_page_quanta == u64(1) << 16
+	assert dl.total_tenant_quanta == u64(1) << 16
+	dl.drop_page(8)
+	assert dl.is_conserved() && dl.pages.len == 0 && dl.tenant_totals.len == 0
+
+	// Saturating tenant_bytes prevents wrap past max_u64.
+	mut hi := new_fractional_page_ledger(16) or { panic(err) }
+	assert hi.share(1, 1) && hi.share(2, 1)
+	assert hi.tenant_bytes(1, u64(0xffffffffffffffff)) == u64(0xffffffffffffffff)
+
+	// Transactional append_tokens_kv rollback when host_kv_pool.put_page fails.
+	mut pt := new_page_table(16, 4, false, false)
+	pt.append_tokens_kv(1, [u32(1), 2, 3, 4]) or { panic(err) }
+	p0 := pt.seq_pages[1][0]
+	free_before := pt.vram_free_count()
+	q_before := pt.provenance.shares.tenant_quanta(1)
+	owner_before := pt.pages[p0].owner_count
+	pt.host_kv_pool = alloc.new_host_kv_stream_pool(1, 1)
+	if _ := pt.append_tokens_kv(1, [u32(5), 6, 7, 8]) {
+		assert false, 'expected host_kv_pool.put_page failure'
+	}
+	assert pt.seq_pages[1] == [p0]
+	assert pt.seq_lens[1] == 4
+	assert pt.pages[p0].owner_count == owner_before
+	assert pt.provenance.shares.tenant_quanta(1) == q_before
+	assert pt.provenance.shares.is_conserved()
+	assert pt.vram_free_count() == free_before
+
+	// Multi-page partial offload rollback: page 0 (16B) succeeds in host_kv_pool (cap=16B),
+	// then page 1 (20B > 16B) fails -> page 0 must be removed from host_kv_pool and tick restored.
+	mut pt2 := new_page_table(16, 6, false, false)
+	p2_0 := pt2.alloc_page(true) or { panic(err) }
+	p2_1 := pt2.alloc_page(false) or { panic(err) }
+	pt2.pages[p2_0].tok_count = 6
+	pt2.pages[p2_0].data = []u8{len: 16, init: u8(0x11)}
+	pt2.pages[p2_1].tok_count = 6
+	pt2.pages[p2_1].data = []u8{len: 20, init: u8(0x22)}
+	pt2.attach_prefix_pages(1, [p2_0, p2_1], 12) or { panic(err) }
+	pt2.free_page(p2_0)
+	pt2.free_page(p2_1)
+	tick_before := pt2.access_tick
+	la_before := pt2.pages[p2_1].last_access
+	free2_before := pt2.vram_free_count()
+	pt2.host_kv_pool = alloc.HostKvStreamPool{
+		resident_budget_pages: 1
+		max_host_bytes:        16
+		slab_bytes:            16
+		slabs:                 []alloc.HostSlab{}
+		pages:                 map[u64]alloc.HostPageEntry{}
+		free_slots:            []alloc.HostKvSlabEntry{}
+		extent_alloc:          alloc.new_extent_allocator()
+		hot_tracker:           alloc.new_hot_slot_tracker(1)
+		staged_prefill:        map[u64][]int{}
+	}
+	defer {
+		pt2.host_kv_pool.free_all()
+	}
+	if _ := pt2.append_tokens_kv(1, [u32(99)]) {
+		assert false, 'expected multi-page host_kv_pool.put_page failure on 2nd offload'
+	}
+	assert !pt2.host_kv_pool.has_page(1, 0)
+	assert !pt2.host_kv_pool.has_page(1, 1)
+	assert pt2.host_kv_pool.puts == 1 // confirms offload #1 actually wrote before offload #2 failed!
+	assert pt2.access_tick == tick_before
+	assert pt2.pages[p2_1].last_access == la_before
+	assert pt2.seq_pages[1] == [p2_0, p2_1]
+	assert pt2.seq_lens[1] == 12
+	assert pt2.vram_free_count() == free2_before
+	assert pt2.provenance.shares.is_conserved()
 }

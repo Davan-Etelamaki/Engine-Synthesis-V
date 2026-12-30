@@ -1135,3 +1135,166 @@ fn test_w9c1_05_tool_choice_none_strips_tool_call_delimiters_in_stream() {
 	assert sse.contains('Before ') && sse.contains(' After ') && sse.contains('<tool'), 'prose or flushed tail lost: ${sse}'
 	assert sse.contains('"finish_reason":"stop"')
 }
+
+fn test_h365_nonstream_tool_choice_none_strips_tool_call_delimiters() {
+	// 1. Canonical fixpoint helper defeats split, mixed-case, and nested tag smuggling.
+	assert strip_tool_call_delimiters('Hi <to' + 'ol_call>body</TO' + 'OL_CALL> end <tool') == 'Hi body end <tool'
+	assert strip_tool_call_delimiters('plain prose') == 'plain prose'
+	assert strip_tool_call_delimiters('<to<tool_call>ol_call>') == ''
+	assert strip_tool_call_delimiters('</to</tool_call>ol_call>') == ''
+	assert strip_tool_call_delimiters('<to<to<tool_call>ol_call>ol_call>ok') == 'ok'
+	// Deeply nested smuggling must collapse cleanly in linear O(N) time.
+	deep_open := '<to'.repeat(5000) + '<tool_call>' + 'ol_call>'.repeat(5000) + 'clean'
+	deep_close := '</to'.repeat(5000) + '</TO' + 'OL_CALL>' + 'ol_call>'.repeat(5000) + 'ok'
+	assert strip_tool_call_delimiters(deep_open) == 'clean'
+	assert strip_tool_call_delimiters(deep_close) == 'ok'
+
+	// 2. Non-streaming process_nonstream_chat_choice strips split/mixed-case delimiters on tool_choice=none.
+	cognition_ops := contracts.CognitionProtocolHooks{
+		parse_wire_dialect: fn (_ string) contracts.WireDialect {
+			return .auto_detect
+		}
+		detect_wire_dialect: fn (_ string) contracts.WireDialect {
+			return .qwen
+		}
+		parse_with_wire_dialect: fn (txt string, _ contracts.WireDialect, _ bool) ([]contracts.StreamDelta, contracts.WireTranslationResult) {
+			return [contracts.StreamDelta{ content: txt }], contracts.WireTranslationResult{}
+		}
+		audit_before_submit: fn (_ string, _ []contracts.ParsedToolCall, _ bool) contracts.PreSubmitAuditResult {
+			return contracts.PreSubmitAuditResult{ passed: true }
+		}
+		select_quorum2_consensus: fn (samples []contracts.QuorumSample) contracts.QuorumConsensusResult {
+			return contracts.QuorumConsensusResult{
+				selected_index: if samples.len > 1 { 1 } else { 0 }
+				quorum_reached: true
+			}
+		}
+		mbr_select_candidate: fn (_ []string, _ contracts.MbrMetric) contracts.MbrSelectionResult {
+			return contracts.MbrSelectionResult{
+				selected_index: 0
+			}
+		}
+	}
+	deltas := [
+		contracts.StreamDelta{ content: 'Before <to' },
+		contracts.StreamDelta{ content: 'ol_call>{"name":"exec"}</TOOL_CALL> After <tool' },
+		contracts.StreamDelta{ tool_call: contracts.ParsedToolCall{ name: 'exec' } },
+	]
+	res_none := process_nonstream_chat_choice(infra.ToolParserHooks{}, cognition_ops,
+		map[string]json2.Any{}, []tokenizer.ChatMessage{}, []tokenizer.ChatTool{}, deltas,
+		'tool_calls', 'r1', 0, true, true) or { panic(err) }
+	assert !res_none.content_str.contains('<tool_call>') && !res_none.content_str.contains('</TOOL_CALL>')
+	assert res_none.content_str == 'Before {"name":"exec"} After <tool'
+	assert res_none.tc_json_list.len == 0 && res_none.finish_reason == 'stop'
+
+	res_auto := process_nonstream_chat_choice(infra.ToolParserHooks{}, cognition_ops,
+		map[string]json2.Any{}, []tokenizer.ChatMessage{}, []tokenizer.ChatTool{}, deltas,
+		'stop', 'r2', 0, false, true) or { panic(err) }
+	assert res_auto.content_str.contains('<tool_call>')
+
+	// 3. End-to-end handle_chat_completions (non-streaming, buffered stream, quorum-2) + handle_responses (non-streaming & stream).
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		served_name: 'test-m'
+		max_seq_len: 1024
+	})
+	mut ctx := OpenAiProtocolState{
+		cfg_store:     &cs
+		cognition_ops: cognition_ops
+	}
+	ctx.parse_request_budget_extras_fn = fn (_ map[string]json2.Any, _ map[int]f32, want_lp bool, top_lp int) !infra.RequestForwardExtras {
+		return infra.RequestForwardExtras{
+			want_logprobs: want_lp
+			top_logprobs:  top_lp
+		}
+	}
+	ctx.canonicalize_chat_history_fn = fn (msgs []tokenizer.ChatMessage, s string) ([]tokenizer.ChatMessage, string) {
+		return msgs, s
+	}
+	ctx.canonicalize_tools_fn = fn (tools []tokenizer.ChatTool) []tokenizer.ChatTool {
+		return tools
+	}
+	ctx.apply_auto_truncation_if_needed_fn = fn (_ map[string]json2.Any, _ int, mut _ []tokenizer.ChatMessage, _ []tokenizer.ChatTool, _ bool, _ bool, _ string, prompt string) !string {
+		return prompt
+	}
+	ctx.apply_output_security_guards_fn = fn (_ map[string]json2.Any, _ string, _ string, text string, _ []contracts.ParsedToolCall, _ string) (string, infra.ServerGuardResult) {
+		return text, infra.ServerGuardResult{ audit_passed: true }
+	}
+	ctx.resolve_loop_decision_fn = fn (_ int, _ bool, _ bool, _ int, _ ?bool) contracts.LoopDecision {
+		return contracts.LoopDecision{
+			passes: 1
+		}
+	}
+	ctx.run_scheduled_request_with_cache_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, []infra.TokenLogprob, string, int) {
+		return [
+			contracts.StreamDelta{ content: 'X <to' },
+			contracts.StreamDelta{ content: 'ol_call>body</tool_call> Y' },
+			contracts.StreamDelta{ tool_call: contracts.ParsedToolCall{ name: 'exec' } },
+		], 4, 3, 0, 0, 'stop', -1, []infra.TokenLogprob{}, '', 0
+	}
+	ctx.run_scheduled_request_with_meta_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, []infra.TokenLogprob, string) {
+		return [
+			contracts.StreamDelta{ content: 'Q <to<tool_call>ol_call>qbody</to</tool_call>ol_call> Z' },
+			contracts.StreamDelta{ tool_call: contracts.ParsedToolCall{ name: 'exec' } },
+		], 4, 3, 0, 0, 'stop', -1, []infra.TokenLogprob{}, ''
+	}
+	ctx.stream_scheduled_request_with_cache_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras, on_start fn (int) bool, on_delta fn (contracts.StreamDelta) bool) (int, int, int, int, string, int, string, int) {
+		_ = on_start(4)
+		_ = on_delta(contracts.StreamDelta{ content: 'R <to' })
+		_ = on_delta(contracts.StreamDelta{ content: 'ol_call>sbody</TOOL_CALL> W <tool' })
+		_ = on_delta(contracts.StreamDelta{ tool_call: contracts.ParsedToolCall{ name: 'exec' } })
+		return 4, 3, 0, 0, 'stop', -1, '', 0
+	}
+	r_chat := handle_chat_completions(mut ctx, http.Request{
+		method: .post
+		url:    '/v1/chat/completions'
+		data:   '{"model":"test-m","tool_choice":"none","tools":[{"type":"function","function":{"name":"exec","parameters":{"type":"object"}}}],"messages":[{"role":"user","content":"hi"}]}'
+	})
+	assert r_chat.status_code == 200
+	assert !r_chat.body.contains('<tool_call>') && !r_chat.body.contains('</tool_call>')
+	assert !r_chat.body.contains('"tool_calls"') && r_chat.body.contains('X body Y')
+
+	r_quorum := handle_chat_completions(mut ctx, http.Request{
+		method: .post
+		url:    '/v1/chat/completions'
+		data:   '{"model":"test-m","quorum_consensus":true,"tool_choice":"none","tools":[{"type":"function","function":{"name":"exec","parameters":{"type":"object"}}}],"messages":[{"role":"user","content":"hi"}]}'
+	})
+	assert r_quorum.status_code == 200
+	assert !r_quorum.body.contains('<tool_call>') && !r_quorum.body.contains('</tool_call>')
+	assert !r_quorum.body.contains('"tool_calls"') && r_quorum.body.contains('Q qbody Z')
+
+	r_buf_stream := handle_chat_completions(mut ctx, http.Request{
+		method: .post
+		url:    '/v1/chat/completions'
+		data:   '{"model":"test-m","stream":true,"tool_choice":"none","tools":[{"type":"function","function":{"name":"exec","parameters":{"type":"object"}}}],"messages":[{"role":"user","content":"hi"}]}'
+	})
+	assert r_buf_stream.status_code == 200
+	assert !r_buf_stream.body.contains('<tool_call>') && !r_buf_stream.body.contains('</tool_call>')
+	assert !r_buf_stream.body.contains('"tool_calls"') && r_buf_stream.body.contains('X body Y')
+
+	r_resp := handle_responses(mut ctx, http.Request{
+		method: .post
+		url:    '/v1/responses'
+		data:   '{"model":"test-m","tool_choice":"none","tools":[{"type":"function","name":"exec","parameters":{"type":"object"}}],"input":"hi"}'
+	})
+	assert r_resp.status_code == 200
+	assert !r_resp.body.contains('<tool_call>') && !r_resp.body.contains('</tool_call>')
+	assert !r_resp.body.contains('"function_call"') && r_resp.body.contains('X body Y')
+
+	// Streaming run_responses_stream strips split/mixed-case tags and flushes trailing '<tool'.
+	mut resp_sse := ['']
+	resp_send := fn [mut resp_sse] (ev string, data string) bool {
+		resp_sse[0] += '${ev}:${data}\n'
+		return true
+	}
+	prep_none := PreparedResponsesRequest{
+		model_name:          'test-m'
+		prompt:              'hi'
+		tool_choice_none:    true
+		parallel_tool_calls: true
+	}
+	sr, _, _, _, _, ok_sr := run_responses_stream(mut ctx, &prep_none, 'resp_tc_none', time.now().unix(), resp_send)
+	assert ok_sr && sr.id == 'resp_tc_none'
+	joined_sse := resp_sse[0]
+	assert !joined_sse.contains('<tool_call>') && !joined_sse.contains('</TOOL_CALL>'), 'leaked raw tag: ${joined_sse}'
+	assert !joined_sse.contains('function_call') && joined_sse.contains('R ') && joined_sse.contains('<tool'), 'unexpected SSE: ${joined_sse}'
+}

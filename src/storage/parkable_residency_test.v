@@ -1,7 +1,7 @@
 // 4-state parkable residency state machine unit & invariant proofs.
 // Targets: register_resident, pin, unpin, mark_parkable, park_compressed,
 // evict, restore, sweep_pressure, waiting_for_change suppression, hysteresis,
-// verify_invariants, and live wiring in SessionSpillVault.
+// verify_invariants, check_quota, and live wiring in SessionSpillVault.
 module storage
 
 fn test_parkable_residency_full_4_state_lifecycle_and_byte_accounting() {
@@ -173,4 +173,107 @@ fn test_parkable_residency_cooldown_expiry_auto_disarms_sweep_and_stage3_on_stag
 	assert rs.evicted == 1
 	assert m2.state_of(10) or { panic('missing') } == .evicted
 	m2.verify_invariants() or { panic(err) }
+}
+
+fn test_parkable_residency_beancounters_barrier_limit_and_poll_reserve() {
+	mut m := new_parkable_residency_machine(ResidencyPolicy{
+		high_water_bytes:   2000
+		low_water_bytes:    500
+		max_parked_bytes:   2000
+		barrier_bytes:      1000
+		limit_bytes:        1400
+		poll_reserve_bytes: 200
+		hysteresis_ticks:   0
+		restore_cooldown:   0
+	})
+	assert m.check_quota(600, false) == .allow
+	m.register_resident(1, 600, 1) or { panic(err) }
+
+	// Poll reserve withholds 200B from barrier (800B) and limit (1200B).
+	assert m.check_quota(200, false) == .allow
+	assert m.check_quota(200, true) == .allow
+	assert m.check_quota(201, true) == .shed_barrier
+	assert m.check_quota(400, false) == .allow
+	assert m.check_quota(601, true) == .reject_limit
+	assert m.check_quota(u64(0xffffffffffffffff), false) == .reject_limit
+
+	// Soft barrier sheds new register_resident (600 + 500 = 1100 > 1000).
+	mut bar_err := false
+	m.register_resident(2, 500, 2) or { bar_err = true }
+	assert bar_err
+	// Add 400B right up to barrier (1000B), park it, then register 3 at 1100B?
+	// Restore MUST succeed above barrier (1200 <= 1400) while failing above limit.
+	m.register_resident(2, 400, 2) or { panic(err) }
+	m.mark_parkable(2, 3) or { panic(err) }
+	m.park_compressed(2, 100, 4) or { panic(err) }
+	// Now resident=600; register 3 (400B) brings resident=1000 (at barrier).
+	m.register_resident(3, 400, 5) or { panic(err) }
+	// Restoring entry 2 (400B) brings resident=1400 (> barrier=1000, <= limit=1400): allowed!
+	m.restore(2, 6) or { panic(err) }
+	assert m.resident_bytes == 1400
+	assert m.check_quota(0, false) == .shed_barrier
+	assert m.check_quota(0, true) == .reject_limit
+	// Sweep triggers on barrier breach even though resident_bytes (1400) <= high_water_bytes (2000).
+	rs := m.sweep_pressure(7, 500)
+	assert rs.marked_parkable >= 1
+
+	// Hard limit blocks restore (exceeds 1400B limit).
+	mut lim := new_parkable_residency_machine(ResidencyPolicy{
+		high_water_bytes:   2000
+		low_water_bytes:    500
+		max_parked_bytes:   2000
+		barrier_bytes:      1500
+		limit_bytes:        1000 // barrier > limit clamps barrier down to 1000
+		poll_reserve_bytes: 1200 // reserve > limit yields 0 probe ceiling
+		hysteresis_ticks:   0
+		restore_cooldown:   0
+	})
+	assert lim.policy.barrier_bytes == 1000
+	assert lim.check_quota(1, true) == .reject_limit
+	lim.register_resident(1, 600, 1) or { panic(err) }
+	lim.mark_parkable(1, 2) or { panic(err) }
+	lim.park_compressed(1, 100, 3) or { panic(err) }
+	lim.register_resident(2, 600, 4) or { panic(err) } // 600 <= 1000 OK
+	mut lim_restore_err := false
+	lim.restore(1, 5) or { lim_restore_err = true } // 600 + 600 = 1200 > 1000 hard limit
+	assert lim_restore_err
+	lim.verify_invariants() or { panic(err) }
+
+	// Regression (Finding 1 & 6): .parkable entry already counted in parkable_bytes must NOT
+	// double-count on restore; low_water_bytes clamps to <= barrier_bytes.
+	mut pk := new_parkable_residency_machine(ResidencyPolicy{
+		high_water_bytes: 2000
+		low_water_bytes:  900
+		barrier_bytes:    800
+		limit_bytes:      1000
+		max_parked_bytes: 2000
+		hysteresis_ticks: 0
+		restore_cooldown: 0
+	})
+	assert pk.policy.low_water_bytes == 800
+	// Kills parkable_residency.v:109 (&& -> ||): when barrier_bytes == 0, low_water_bytes > 0 must NOT clamp to 0.
+	no_bar := new_parkable_residency_machine(ResidencyPolicy{
+		high_water_bytes: 1000
+		low_water_bytes:  500
+		barrier_bytes:    0
+	})
+	assert no_bar.policy.low_water_bytes == 500
+	pk.register_resident(1, 400, 1) or { panic(err) }
+	pk.register_resident(2, 400, 2) or { panic(err) }
+	pk.mark_parkable(2, 3) or { panic(err) }
+	pk.restore(2, 4) or { panic('restoring .parkable must not double-count: ${err}') }
+	assert pk.resident_bytes == 800 && pk.parkable_bytes == 0
+	mut pk_lim := new_parkable_residency_machine(ResidencyPolicy{
+		high_water_bytes: 2000
+		low_water_bytes:  500
+		limit_bytes:      1000
+		hysteresis_ticks: 0
+		restore_cooldown: 0
+	})
+	pk_lim.register_resident(1, 400, 1) or { panic(err) }
+	pk_lim.register_resident(2, 600, 2) or { panic(err) }
+	pk_lim.mark_parkable(2, 3) or { panic(err) }
+	pk_lim.restore(2, 4) or { panic('limit=1000 resident=400 parkable=600 must succeed: ${err}') }
+	assert pk_lim.resident_bytes == 1000 && pk_lim.parkable_bytes == 0
+	pk_lim.verify_invariants() or { panic(err) }
 }

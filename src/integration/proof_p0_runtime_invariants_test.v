@@ -190,6 +190,8 @@ fn test_p0_d1_01_ws_prefill_waking_monotonic_and_bad_upgrade() {
 fn test_p0_d1_02_slots_conservation_traversal_and_missing_restore() {
 	_, mut h := p0_new_handler('', p0_mock_plain_infer)
 	h.pt.pages[0].state = .fp16_tail
+	h.pt.pages[0].ref_count = 1
+	h.pt.pages[0].owner_count = 1
 	h.pt.pages[0].seq_id = 3
 	h.pt.pages[0].phash = 0x1122334455667788
 	h.pt.pages[0].tok_count = 32
@@ -216,10 +218,11 @@ fn test_p0_d1_02_slots_conservation_traversal_and_missing_restore() {
 	r_miss := h.handle(p0_post('/slots/99?action=restore', '{}', ''))
 	assert r_miss.status_code == 404
 
-	// Conservation: erase returns snapshots.len back to 0.
+	// Conservation: erase returns snapshots.len back to 0 while keeping live page 0 intact.
 	r_erase := h.handle(p0_post('/slots/3?action=erase', '{}', ''))
 	assert r_erase.status_code == 200
 	assert h.pt.snapshots.len == 0
+	assert h.pt.pages[0].state == .fp16_tail && h.pt.pages[0].ref_count == 1
 
 	// GET /slots listing returns valid JSON with slots and saved_slots arrays.
 	r_list := h.handle(p0_get('/slots', ''))

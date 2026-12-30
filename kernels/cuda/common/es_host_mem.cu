@@ -1,6 +1,8 @@
 #include "es_kernels/common.h"
 #include "es_pdl.cuh"
 #include <cuda_runtime.h>
+#include <atomic>
+#include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -38,6 +40,39 @@ static std::unordered_map<void*, std::vector<void*>>& host_reg_map() {
     static std::unordered_map<void*, std::vector<void*>> m;
     return m;
 }
+
+#if defined(__linux__) && (defined(MADV_HUGEPAGE) || defined(MADV_POPULATE_WRITE))
+static std::atomic<uint64_t> g_madvise_warn_count{0};
+#ifdef MADV_HUGEPAGE
+static std::atomic<uint64_t> g_madvise_fail_hugepage{0};
+#endif
+#ifdef MADV_POPULATE_WRITE
+static std::atomic<uint64_t> g_madvise_fail_populate{0};
+#endif
+static constexpr uint64_t kMadviseWarnLimit = 4u;
+
+static void record_madvise_failure(
+    const char* advice_name,
+    int rc,
+    int err,
+    size_t sz,
+    std::atomic<uint64_t>& fail_counter)
+{
+    const uint64_t fail_n = fail_counter.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    const uint64_t warn_n = g_madvise_warn_count.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (warn_n <= kMadviseWarnLimit || (warn_n & (warn_n - 1u)) == 0u) {
+        fprintf(stderr,
+                "[es_host_alloc_mapped] WARNING: madvise(%s) failed "
+                "(sz=%zu rc=%d errno=%d advice_failures=%llu total_warnings=%llu); continuing with fallback\n",
+                advice_name,
+                sz,
+                rc,
+                err,
+                static_cast<unsigned long long>(fail_n),
+                static_cast<unsigned long long>(warn_n));
+    }
+}
+#endif
 
 }  // namespace
 
@@ -83,10 +118,18 @@ es_status_t es_host_alloc_mapped(
                 if (trim_ok) {
                     void* p = reinterpret_cast<void*>(aligned_base);
 #ifdef MADV_HUGEPAGE
-                    (void)madvise(p, sz, MADV_HUGEPAGE);
+                    const int hp_rc = madvise(p, sz, MADV_HUGEPAGE);
+                    if (hp_rc != 0) {
+                        const int hp_err = errno;
+                        record_madvise_failure("MADV_HUGEPAGE", hp_rc, hp_err, sz, g_madvise_fail_hugepage);
+                    }
 #endif
 #ifdef MADV_POPULATE_WRITE
-                    (void)madvise(p, sz, MADV_POPULATE_WRITE);
+                    const int pw_rc = madvise(p, sz, MADV_POPULATE_WRITE);
+                    if (pw_rc != 0) {
+                        const int pw_err = errno;
+                        record_madvise_failure("MADV_POPULATE_WRITE", pw_rc, pw_err, sz, g_madvise_fail_populate);
+                    }
 #endif
                     if (es_host_register_chunked(p, sz, cudaHostRegisterMapped, nullptr) == ES_OK) {
                         cudaError_t derr = cudaHostGetDevicePointer(dev_ptr, p, 0);

@@ -823,6 +823,8 @@ fn test_slots_list_save_restore_erase_and_sleep_wake() {
 	_, mut h := mws_cov_new_handler(mws_cov_p0_mock_infer)
 	// Seed a page in PageTable for slot 2 with real non-zero payload
 	h.pt.pages[0].state = .fp16_tail
+	h.pt.pages[0].ref_count = 1
+	h.pt.pages[0].owner_count = 1
 	h.pt.pages[0].seq_id = 2
 	h.pt.pages[0].phash = 0xdeadbeefcafebabe
 	h.pt.pages[0].tok_count = 16

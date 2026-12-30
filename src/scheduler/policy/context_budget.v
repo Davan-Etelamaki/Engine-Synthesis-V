@@ -416,6 +416,10 @@ pub mut:
 	max_batch_rows     int      = 256
 	max_prefill_tokens int      = 4096
 	min_free_vram_mib  u64      = 1024
+	barrier_vram_mib   u64      // soft barrier: 0 = disabled (no shift on literal DispatchGuard{min_free_vram_mib:...})
+	limit_vram_mib     u64      // hard limit: 0 = use min_free_vram_mib
+	poll_reserve_mib   u64      = 256 // headroom withheld from readiness probes
+	barrier_sheds      u64
 	blocks_total       u64
 }
 
@@ -455,6 +459,9 @@ pub fn new_dispatch_guard(gpu_class GpuClass) DispatchGuard {
 				max_batch_rows:     512
 				max_prefill_tokens: 8192
 				min_free_vram_mib:  1024
+				barrier_vram_mib:   1536
+				limit_vram_mib:     1024
+				poll_reserve_mib:   256
 			}
 		}
 		.hopper_sm90 {
@@ -463,6 +470,9 @@ pub fn new_dispatch_guard(gpu_class GpuClass) DispatchGuard {
 				max_batch_rows:     512
 				max_prefill_tokens: 8192
 				min_free_vram_mib:  1024
+				barrier_vram_mib:   1536
+				limit_vram_mib:     1024
+				poll_reserve_mib:   256
 			}
 		}
 		.ada_sm89 {
@@ -471,6 +481,9 @@ pub fn new_dispatch_guard(gpu_class GpuClass) DispatchGuard {
 				max_batch_rows:     192
 				max_prefill_tokens: 4096
 				min_free_vram_mib:  768
+				barrier_vram_mib:   1280
+				limit_vram_mib:     768
+				poll_reserve_mib:   256
 			}
 		}
 		.ampere_sm86 {
@@ -479,6 +492,9 @@ pub fn new_dispatch_guard(gpu_class GpuClass) DispatchGuard {
 				max_batch_rows:     128
 				max_prefill_tokens: 2048
 				min_free_vram_mib:  768
+				barrier_vram_mib:   1280
+				limit_vram_mib:     768
+				poll_reserve_mib:   256
 			}
 		}
 		.uma_shared {
@@ -487,13 +503,26 @@ pub fn new_dispatch_guard(gpu_class GpuClass) DispatchGuard {
 				max_batch_rows:     64
 				max_prefill_tokens: 1024
 				min_free_vram_mib:  2048
+				barrier_vram_mib:   2560
+				limit_vram_mib:     2048
+				poll_reserve_mib:   256
 			}
 		}
 	}
 }
 
-pub fn (mut g DispatchGuard) check_dispatch(batch_rows int, free_vram_mib u64, pending_prefill_toks int) DispatchVerdict {
-	if free_vram_mib > 0 && free_vram_mib < g.min_free_vram_mib {
+// check_dispatch_with_mode enforces Beancounters hard limit (blocks all
+// dispatches to prevent OOM) vs soft barrier (sheds non-critical admissions
+// while keeping headroom for critical work) and withholds poll_reserve_mib on
+// readiness probes (is_poll == true) so probes never falsely advertise space.
+pub fn (mut g DispatchGuard) check_dispatch_with_mode(batch_rows int, free_vram_mib u64, pending_prefill_toks int, is_critical bool, is_poll bool) DispatchVerdict {
+	max_u64 := u64(0xffffffffffffffff)
+	base_hard := if g.limit_vram_mib > 0 { g.limit_vram_mib } else { g.min_free_vram_mib }
+	base_bar := if g.barrier_vram_mib > base_hard { g.barrier_vram_mib } else { base_hard }
+	reserve := if is_poll { g.poll_reserve_mib } else { u64(0) }
+	eff_hard := if base_hard > max_u64 - reserve { max_u64 } else { base_hard + reserve }
+	eff_bar := if base_bar > max_u64 - reserve { max_u64 } else { base_bar + reserve }
+	if free_vram_mib > 0 && free_vram_mib < eff_hard {
 		g.blocks_total++
 		return DispatchVerdict{
 			allowed:         false
@@ -502,17 +531,40 @@ pub fn (mut g DispatchGuard) check_dispatch(batch_rows int, free_vram_mib u64, p
 			reason:          'vram_below_floor'
 		}
 	}
+	in_barrier := eff_bar > eff_hard && free_vram_mib > 0 && free_vram_mib < eff_bar
+	if in_barrier && !is_critical {
+		g.barrier_sheds++
+		return DispatchVerdict{
+			allowed:         false
+			clamped_rows:    0
+			clamped_prefill: 0
+			reason:          'vram_barrier_shed'
+		}
+	}
 	rows := if batch_rows > g.max_batch_rows { g.max_batch_rows } else { batch_rows }
 	pf := if pending_prefill_toks > g.max_prefill_tokens {
 		g.max_prefill_tokens
 	} else {
 		pending_prefill_toks
 	}
-	reason := if rows < batch_rows || pf < pending_prefill_toks { 'clamped' } else { 'ok' }
+	clamped := rows < batch_rows || pf < pending_prefill_toks
+	reason := if in_barrier && clamped {
+		'barrier_critical_clamped'
+	} else if in_barrier {
+		'barrier_critical_ok'
+	} else if clamped {
+		'clamped'
+	} else {
+		'ok'
+	}
 	return DispatchVerdict{
 		allowed:         true
 		clamped_rows:    rows
 		clamped_prefill: pf
 		reason:          reason
 	}
+}
+
+pub fn (mut g DispatchGuard) check_dispatch(batch_rows int, free_vram_mib u64, pending_prefill_toks int) DispatchVerdict {
+	return g.check_dispatch_with_mode(batch_rows, free_vram_mib, pending_prefill_toks, false, false)
 }

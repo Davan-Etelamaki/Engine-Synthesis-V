@@ -1,7 +1,8 @@
-// Decode, grouping, scratch pool, and FP32-to-FP16 cast kernels for NemoChonk MXFP4 MoE.
+// Decode, grouping, scratch pool, and deterministic W2 reduce kernels for NemoChonk MXFP4 MoE.
 #include "es_kernels/nemochonk.h"
 #include "common/es_stream_scratch.cuh"
 #include "nc_moe_mxfp4_common.cuh"
+#include "nc_moe_mxfp4_det.cuh"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math.h>
@@ -159,17 +160,7 @@ nc_moe_mxfp4_w2_decode1_f16_kernel(
     }
 }
 
-__global__ void nc_moe_mxfp4_f32_to_f16_kernel(
-    const float* __restrict__ in_f32,
-    half* __restrict__ out_f16,
-    int64_t numel)
-{
-    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < numel) {
-        out_f16[idx] = __float2half_rn(in_f32[idx]);
-    }
-}
-
+template <bool SPLIT_K_ONE, bool VEC2>
 __global__ void nc_moe_mxfp4_det_reduce_f32_to_f16_kernel(
     const float* __restrict__ partials,
     const int32_t* __restrict__ moe_ids,
@@ -180,23 +171,52 @@ __global__ void nc_moe_mxfp4_det_reduce_f32_to_f16_kernel(
     int32_t num_experts,
     int32_t latent_dim)
 {
-    const int32_t n = (int32_t)blockIdx.x * blockDim.x + (int32_t)threadIdx.x;
+    const int32_t idx = (int32_t)blockIdx.x * blockDim.x + (int32_t)threadIdx.x;
+    const int32_t n = VEC2 ? (idx << 1) : idx;
     if (n >= latent_dim) return;
-    const int64_t row_stride = (int64_t)top_k * (int64_t)split_k * (int64_t)latent_dim;
-    const int64_t split_stride = (int64_t)split_k * (int64_t)latent_dim;
+    const int32_t eff_split = SPLIT_K_ONE ? 1 : split_k;
+    const int64_t row_stride = (int64_t)top_k * (int64_t)eff_split * (int64_t)latent_dim;
+    const int64_t split_stride = (int64_t)eff_split * (int64_t)latent_dim;
     for (int32_t r = (int32_t)blockIdx.y; r < rows; r += (int32_t)gridDim.y) {
         const float* p_row = partials + (int64_t)r * row_stride + n;
         const int32_t* ids_row = moe_ids + (int64_t)r * top_k;
-        float acc = 0.0f;
-        for (int32_t k = 0; k < top_k; ++k) {
-            const int32_t eid = ids_row[k];
-            if (eid < 0 || eid >= num_experts) continue;
-            const float* pk = p_row + (int64_t)k * split_stride;
-            for (int32_t s = 0; s < split_k; ++s) {
-                acc += pk[(int64_t)s * latent_dim];
+        if constexpr (VEC2) {
+            float acc0 = 0.0f;
+            float acc1 = 0.0f;
+            for (int32_t k = 0; k < top_k; ++k) {
+                const int32_t eid = ids_row[k];
+                if (eid < 0 || eid >= num_experts) continue;
+                const float* pk = p_row + (int64_t)k * split_stride;
+                if constexpr (SPLIT_K_ONE) {
+                    const float2 p = *reinterpret_cast<const float2*>(pk);
+                    acc0 += p.x;
+                    acc1 += p.y;
+                } else {
+                    for (int32_t s = 0; s < split_k; ++s) {
+                        const float2 p = *reinterpret_cast<const float2*>(pk + (int64_t)s * latent_dim);
+                        acc0 += p.x;
+                        acc1 += p.y;
+                    }
+                }
             }
+            *reinterpret_cast<half2*>(&out_f16[(int64_t)r * latent_dim + n]) =
+                __floats2half2_rn(acc0, acc1);
+        } else {
+            float acc = 0.0f;
+            for (int32_t k = 0; k < top_k; ++k) {
+                const int32_t eid = ids_row[k];
+                if (eid < 0 || eid >= num_experts) continue;
+                const float* pk = p_row + (int64_t)k * split_stride;
+                if constexpr (SPLIT_K_ONE) {
+                    acc += pk[0];
+                } else {
+                    for (int32_t s = 0; s < split_k; ++s) {
+                        acc += pk[(int64_t)s * latent_dim];
+                    }
+                }
+            }
+            out_f16[(int64_t)r * latent_dim + n] = __float2half_rn(acc);
         }
-        out_f16[(int64_t)r * latent_dim + n] = __float2half_rn(acc);
     }
 }
 
@@ -634,8 +654,7 @@ __device__ __forceinline__ void nc_mxfp4_accum4_group(
     }
 }
 
-template <bool DET_PARTIALS>
-__global__ void __launch_bounds__(128, (DET_PARTIALS ? 6 : 8))
+__global__ void __launch_bounds__(128, 6)
 nc_moe_mxfp4_w2_grouped_decode_f32_kernel(
     const half* __restrict__ act_in_f16,
     const int32_t* __restrict__ offsets,
@@ -646,7 +665,6 @@ nc_moe_mxfp4_w2_grouped_decode_f32_kernel(
     void* const* __restrict__ w2_w_ptrs,
     void* const* __restrict__ w2_sc_ptrs,
     float* __restrict__ out_sum_f32,
-    int32_t top_k,
     int32_t moe_inter,
     int32_t latent_dim,
     int32_t split_k)
@@ -669,12 +687,11 @@ nc_moe_mxfp4_w2_grouped_decode_f32_kernel(
     const int groups_per_split = (num_groups + split_k - 1) / split_k;
     const int g_start = (int)blockIdx.z * groups_per_split;
     if (!w_base || !sc_base || g_start >= num_groups) {
-        if constexpr (DET_PARTIALS) {
-            if (lane == 0) {
-                for (int t = 0; t < count; ++t) {
-                    const int rk = sorted_rk[start + t];
-                    atomicExch(&out_sum_f32[((int64_t)rk * split_k + (int64_t)blockIdx.z) * latent_dim + n], 0.0f);
-                }
+        if (lane == 0) {
+            for (int t = 0; t < count; ++t) {
+                const int rk = sorted_rk[start + t];
+                nc_mxfp4_store_det_f32(
+                    out_sum_f32, ((int64_t)rk * split_k + (int64_t)blockIdx.z) * latent_dim + n, 0.0f);
             }
         }
         return;
@@ -728,12 +745,10 @@ nc_moe_mxfp4_w2_grouped_decode_f32_kernel(
                 if (lane == 0) {
                     const int rk = rks[m];
                     const float wt = moe_weights[rk];
-                    if constexpr (DET_PARTIALS) {
-                        out_sum_f32[((int64_t)rk * split_k + (int64_t)blockIdx.z) * latent_dim + n] =
-                            (wt != 0.0f) ? (sum * wt) : 0.0f;
-                    } else if (sum != 0.0f && wt != 0.0f) {
-                        atomicAdd(&out_sum_f32[(int64_t)(rk / top_k) * latent_dim + n], sum * wt);
-                    }
+                    nc_mxfp4_store_det_f32(
+                        out_sum_f32,
+                        ((int64_t)rk * split_k + (int64_t)blockIdx.z) * latent_dim + n,
+                        (wt != 0.0f) ? (sum * wt) : 0.0f);
                 }
             }
         }
@@ -895,33 +910,39 @@ void launch_w1_grouped_decode(
     }
 }
 void launch_w2_grouped_decode(
-    dim3 grid, dim3 block, cudaStream_t cu_stream, bool det_partials,
+    dim3 grid, dim3 block, cudaStream_t cu_stream,
     const half* act_in_f16, const NcMoeGroupView& grp, const float* moe_weights,
     void* const* w2_w_ptrs, void* const* w2_sc_ptrs, float* scratch,
-    int32_t top_k, int32_t moe_inter, int32_t latent_dim, int32_t split_k) {
-    if (det_partials) {
-        nc_moe_mxfp4_w2_grouped_decode_f32_kernel<true><<<grid, block, 0, cu_stream>>>(
-            act_in_f16, grp.offsets, grp.sorted_rk, grp.active_experts, grp.active_count,
-            moe_weights, w2_w_ptrs, w2_sc_ptrs, scratch, top_k, moe_inter, latent_dim, split_k);
-    } else {
-        nc_moe_mxfp4_w2_grouped_decode_f32_kernel<false><<<grid, block, 0, cu_stream>>>(
-            act_in_f16, grp.offsets, grp.sorted_rk, grp.active_experts, grp.active_count,
-            moe_weights, w2_w_ptrs, w2_sc_ptrs, scratch, top_k, moe_inter, latent_dim, split_k);
-    }
+    int32_t moe_inter, int32_t latent_dim, int32_t split_k) {
+    nc_moe_mxfp4_w2_grouped_decode_f32_kernel<<<grid, block, 0, cu_stream>>>(
+        act_in_f16, grp.offsets, grp.sorted_rk, grp.active_experts, grp.active_count,
+        moe_weights, w2_w_ptrs, w2_sc_ptrs, scratch, moe_inter, latent_dim, split_k);
 }
 void launch_w2_det_reduce_f32_to_f16(
     cudaStream_t cu_stream, const float* partials, const int32_t* moe_ids,
     half* out_sum_f16, int32_t rows, int32_t top_k, int32_t split_k,
     int32_t num_experts, int32_t latent_dim) {
     const uint32_t blk = 256u;
-    const uint32_t gx = (uint32_t)((latent_dim + (int32_t)blk - 1) / (int32_t)blk);
+    const bool vec2_ok = ((latent_dim & 1) == 0) &&
+        (((uintptr_t)partials & 7u) == 0u) &&
+        (((uintptr_t)out_sum_f16 & 3u) == 0u);
+    const int32_t work_items = vec2_ok ? (latent_dim >> 1) : latent_dim;
+    const uint32_t gx = (uint32_t)((work_items + (int32_t)blk - 1) / (int32_t)blk);
     const uint32_t gy = (uint32_t)(rows < 65535 ? rows : 65535);
-    nc_moe_mxfp4_det_reduce_f32_to_f16_kernel<<<dim3(gx, gy), blk, 0, cu_stream>>>(
-        partials, moe_ids, out_sum_f16, rows, top_k, split_k, num_experts, latent_dim);
-}
-void launch_f32_to_f16(
-    uint32_t cast_grid, uint32_t cast_block, cudaStream_t cu_stream,
-    const float* scratch, half* out_sum_f16, int64_t out_numel) {
-    nc_moe_mxfp4_f32_to_f16_kernel<<<cast_grid, cast_block, 0, cu_stream>>>(scratch, out_sum_f16, out_numel);
+    if (split_k == 1) {
+        if (vec2_ok) {
+            nc_moe_mxfp4_det_reduce_f32_to_f16_kernel<true, true><<<dim3(gx, gy), blk, 0, cu_stream>>>(
+                partials, moe_ids, out_sum_f16, rows, top_k, 1, num_experts, latent_dim);
+        } else {
+            nc_moe_mxfp4_det_reduce_f32_to_f16_kernel<true, false><<<dim3(gx, gy), blk, 0, cu_stream>>>(
+                partials, moe_ids, out_sum_f16, rows, top_k, 1, num_experts, latent_dim);
+        }
+    } else if (vec2_ok) {
+        nc_moe_mxfp4_det_reduce_f32_to_f16_kernel<false, true><<<dim3(gx, gy), blk, 0, cu_stream>>>(
+            partials, moe_ids, out_sum_f16, rows, top_k, split_k, num_experts, latent_dim);
+    } else {
+        nc_moe_mxfp4_det_reduce_f32_to_f16_kernel<false, false><<<dim3(gx, gy), blk, 0, cu_stream>>>(
+            partials, moe_ids, out_sum_f16, rows, top_k, split_k, num_experts, latent_dim);
+    }
 }
 }  // namespace es_nc_mxfp4

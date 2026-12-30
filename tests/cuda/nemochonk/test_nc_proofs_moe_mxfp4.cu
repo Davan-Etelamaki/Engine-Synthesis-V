@@ -578,7 +578,7 @@ static void test_moe_mxfp4_wmma_prefill_512_and_prewarm() {
     report_roofline("moe_mxfp4_wmma_prefill_512_w2_roofline",
                     cok_w2 && !e_w2.has_nan_inf && e_w2.max_abs <= 5e-2 && e_w2.rel_l2 <= 5e-3,
                     e_w2, 5e-2, 5e-3, rm_w2,
-                    "sorted N=128 + red.add.v2.f32 (paired W1->W2 delta)",
+                    "sorted N=128 + det partials (paired W1->W2 delta)",
                     "r=512,k=2,E=8,1024->3072");
 }
 
@@ -967,6 +967,192 @@ static void test_moe_mxfp4_deterministic_w2_bitwise() {
         report(cfg.name,
                cok && !e.has_nan_inf && e.max_abs == 0.0 && esab.max_abs > 0.0,
                e, 0.0, 0.0, extra);
+    }
+
+    // H418 Phase 2: rows={1,2,4,8,16,64}, top_k=6, latent_dim=2688 (+ odd 257 & null-weight guards).
+    {
+        constexpr int32_t kE2 = 16;
+        constexpr int32_t kTopK2 = 6;
+        constexpr int32_t kLat2 = 2688;
+        constexpr int32_t kInt2 = 256;
+        Mxfp4WeightSet w1b(kE2, kLat2, kInt2);
+        Mxfp4WeightSet w2b(kE2, kInt2, kLat2);
+        for (int32_t e = 0; e < kE2; ++e) {
+            w1b.h_w[e].resize(static_cast<size_t>(kInt2) * (kLat2 / 2));
+            w1b.h_sc[e].resize(static_cast<size_t>(kInt2) * (kLat2 / 32));
+            for (auto& b : w1b.h_w[e]) b = static_cast<uint8_t>(rng.next_u32() & 0xFFu);
+            for (auto& s : w1b.h_sc[e]) s = static_cast<uint8_t>(120 + (rng.next_u32() % 5u));
+            w2b.h_w[e].resize(static_cast<size_t>(kLat2) * (kInt2 / 2));
+            w2b.h_sc[e].resize(static_cast<size_t>(kLat2) * (kInt2 / 32));
+            for (auto& b : w2b.h_w[e]) b = static_cast<uint8_t>(rng.next_u32() & 0xFFu);
+            for (auto& s : w2b.h_sc[e]) s = static_cast<uint8_t>(118 + (rng.next_u32() % 5u));
+        }
+        w1b.alloc_and_upload();
+        w2b.alloc_and_upload();
+
+        for (int32_t rows : {1, 2, 4, 8, 16, 64}) {
+            const size_t total_rk = static_cast<size_t>(rows) * kTopK2;
+            std::vector<half> hx(static_cast<size_t>(rows) * kLat2);
+            for (auto& v : hx) v = f32_to_h(rng.uniform(-0.35f, 0.35f));
+            std::vector<int32_t> h_ids(total_rk);
+            std::vector<float> h_wt(total_rk);
+            for (size_t i = 0; i < total_rk; ++i) {
+                h_ids[i] = (i == 0 && rows > 1) ? -1 : static_cast<int32_t>((i * 5 + 3) % kE2);
+                h_wt[i] = (i == 1 && rows > 1) ? 0.0f : (0.08f + 0.05f * static_cast<float>((i % 6) + 1));
+            }
+            GuardedBuf<half> gx(hx.size()), gact(total_rk * kInt2);
+            GuardedBuf<half> gout_ref(static_cast<size_t>(rows) * kLat2);
+            GuardedBuf<half> gout_cur(static_cast<size_t>(rows) * kLat2);
+            GuardedBuf<int32_t> gids(total_rk);
+            GuardedBuf<float> gwt(total_rk);
+            gx.upload(hx);
+            gids.upload(h_ids);
+            gwt.upload(h_wt);
+            ES_CHECK(es_nc_moe_mxfp4_prewarm_scratch(rows, kLat2, nullptr));
+
+            gact.poison_and_verify();
+            gout_ref.poison_and_verify();
+            ES_CHECK(es_nc_moe_mxfp4_w1_act_f16(
+                gx.cptr(), gids.cptr(), w1b.d_w_ptrs, w1b.d_sc_ptrs, gact.ptr(),
+                rows, kTopK2, kE2, kLat2, kInt2, kClamp, nullptr));
+            ES_CHECK(es_nc_moe_mxfp4_w2_accum_f16(
+                gact.cptr(), gids.cptr(), gwt.cptr(), w2b.d_w_ptrs, w2b.d_sc_ptrs, gout_ref.ptr(),
+                rows, kTopK2, kE2, kInt2, kLat2, nullptr));
+            CUDA_CHECK(cudaDeviceSynchronize());
+            auto r_act = gact.download();
+            auto r_ref = gout_ref.download();
+            bool cok = gact.verify_canaries("moe_det_2688_w1") && gout_ref.verify_canaries("moe_det_2688_ref");
+
+            double max_bit_diff = 0.0;
+            for (int rep = 0; rep < 4; ++rep) {
+                gout_cur.poison_and_verify();
+                ES_CHECK(es_nc_moe_mxfp4_w2_accum_f16(
+                    gact.cptr(), gids.cptr(), gwt.cptr(), w2b.d_w_ptrs, w2b.d_sc_ptrs, gout_cur.ptr(),
+                    rows, kTopK2, kE2, kInt2, kLat2, nullptr));
+                CUDA_CHECK(cudaDeviceSynchronize());
+                cok = cok && gout_cur.verify_canaries("moe_det_2688_rep");
+                auto r_cur = gout_cur.download();
+                Err eb = compare_f16_bits(r_ref, r_cur);
+                if (eb.has_nan_inf || eb.max_abs > max_bit_diff) max_bit_diff = eb.has_nan_inf ? 1.0 : eb.max_abs;
+            }
+            // Sequential FP64 reference parity on row 0 and last row.
+            std::vector<half> got_sub;
+            std::vector<double> ref_sub;
+            const int32_t chk_rows[2] = {0, rows - 1};
+            for (int32_t r : chk_rows) {
+                for (int32_t n = 0; n < kLat2; ++n) {
+                    double acc = 0.0;
+                    for (int32_t k = 0; k < kTopK2; ++k) {
+                        const int32_t rk = r * kTopK2 + k;
+                        const int32_t eid = h_ids[rk];
+                        if (eid < 0 || eid >= kE2 || h_wt[rk] == 0.0f) continue;
+                        acc += static_cast<double>(h_wt[rk]) *
+                               w2b.dot_row_f64(r_act.data() + static_cast<size_t>(rk) * kInt2, eid, n);
+                    }
+                    got_sub.push_back(r_ref[static_cast<size_t>(r) * kLat2 + n]);
+                    ref_sub.push_back(acc);
+                }
+            }
+            Err ep = compare_f16_vs_f64(got_sub, ref_sub);
+            char nm[80], ex[96];
+            std::snprintf(nm, sizeof(nm), "moe_mxfp4_det_w2_d2688_r%d", rows);
+            std::snprintf(ex, sizeof(ex), "[k=6 D=2688 bit_diff=%.6g]", max_bit_diff);
+            report(nm,
+                   cok && max_bit_diff == 0.0 && !ep.has_nan_inf && ep.max_abs <= 5e-2 && ep.rel_l2 <= 5e-3,
+                   ep, 5e-2, 5e-3, ex);
+        }
+
+        // Odd latent_dim=257 + null expert weight pointer + unaligned out_sum_f16 across W2 paths.
+        constexpr int32_t kOddD = 257;
+        constexpr int32_t kOddE = 8;
+        std::vector<void*> hw_null(kOddE, nullptr), hs_null(kOddE, nullptr);
+        for (int32_t e = 0; e < kOddE; ++e) {
+            if (e == 2) continue;  // force null-weight plain zero-store path
+            hw_null[e] = w2b.d_w[e];
+            hs_null[e] = w2b.d_sc[e];
+        }
+        void **dpw = nullptr, **dps = nullptr;
+        CUDA_CHECK(cudaMalloc(&dpw, kOddE * sizeof(void*)));
+        CUDA_CHECK(cudaMalloc(&dps, kOddE * sizeof(void*)));
+        CUDA_CHECK(cudaMemcpy(dpw, hw_null.data(), kOddE * sizeof(void*), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dps, hs_null.data(), kOddE * sizeof(void*), cudaMemcpyHostToDevice));
+
+        auto run_odd_or_unaligned = [&](const char* lbl, int32_t r_n, int32_t k_n, int32_t d_n, bool unaligned) {
+            const size_t rk_n = static_cast<size_t>(r_n) * k_n;
+            std::vector<half> ha(rk_n * kInt2);
+            for (auto& v : ha) v = f32_to_h(rng.uniform(-0.3f, 0.3f));
+            std::vector<int32_t> hi(rk_n);
+            std::vector<float> hw(rk_n, 1.0f / static_cast<float>(k_n));
+            for (size_t i = 0; i < rk_n; ++i) hi[i] = static_cast<int32_t>(i % kOddE);
+            GuardedBuf<half> ga(ha.size());
+            GuardedBuf<int32_t> gi(rk_n);
+            GuardedBuf<float> gw(rk_n);
+            ga.upload(ha);
+            gi.upload(hi);
+            gw.upload(hw);
+            const size_t out_n = static_cast<size_t>(r_n) * d_n;
+            const size_t pad = unaligned ? 2u : 0u;
+            half *do1 = nullptr, *do2 = nullptr;
+            CUDA_CHECK(cudaMalloc(&do1, (out_n + pad) * sizeof(half)));
+            CUDA_CHECK(cudaMalloc(&do2, (out_n + pad) * sizeof(half)));
+            std::vector<half> poison(out_n + pad, f32_to_h(NAN));
+            const half sentinel = f32_to_h(123.5f);
+            if (unaligned) {
+                poison[0] = sentinel;
+                poison[out_n + 1] = sentinel;
+            }
+            CUDA_CHECK(cudaMemcpy(do1, poison.data(), poison.size() * sizeof(half), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(do2, poison.data(), poison.size() * sizeof(half), cudaMemcpyHostToDevice));
+            half* o1p = unaligned ? (do1 + 1) : do1;
+            half* o2p = unaligned ? (do2 + 1) : do2;
+            ES_CHECK(es_nc_moe_mxfp4_prewarm_scratch(r_n, d_n, nullptr));
+            ES_CHECK(es_nc_moe_mxfp4_w2_accum_f16(
+                ga.cptr(), gi.cptr(), gw.cptr(), dpw, dps, o1p, r_n, k_n, kOddE, kInt2, d_n, nullptr));
+            ES_CHECK(es_nc_moe_mxfp4_w2_accum_f16(
+                ga.cptr(), gi.cptr(), gw.cptr(), dpw, dps, o2p, r_n, k_n, kOddE, kInt2, d_n, nullptr));
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<half> b1(out_n + pad), b2(out_n + pad);
+            CUDA_CHECK(cudaMemcpy(b1.data(), do1, b1.size() * sizeof(half), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(b2.data(), do2, b2.size() * sizeof(half), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaFree(do1));
+            CUDA_CHECK(cudaFree(do2));
+            bool guard_ok = true;
+            if (unaligned) {
+                const uint16_t s_bits = static_cast<__half_raw>(sentinel).x;
+                guard_ok = (static_cast<__half_raw>(b1[0]).x == s_bits) &&
+                           (static_cast<__half_raw>(b1[out_n + 1]).x == s_bits) &&
+                           (static_cast<__half_raw>(b2[0]).x == s_bits) &&
+                           (static_cast<__half_raw>(b2[out_n + 1]).x == s_bits);
+            }
+            const size_t off = unaligned ? 1u : 0u;
+            std::vector<half> h1(b1.begin() + off, b1.begin() + off + out_n);
+            std::vector<half> h2(b2.begin() + off, b2.begin() + off + out_n);
+            Err eb = compare_f16_bits(h1, h2);
+            std::vector<double> ref_v(out_n, 0.0);
+            for (int32_t r = 0; r < r_n; ++r) {
+                for (int32_t k = 0; k < k_n; ++k) {
+                    const int32_t rk = r * k_n + k;
+                    const int32_t eid = hi[rk];
+                    if (eid == 2) continue;
+                    for (int32_t n = 0; n < d_n; ++n) {
+                        ref_v[static_cast<size_t>(r) * d_n + n] +=
+                            static_cast<double>(hw[rk]) *
+                            w2b.dot_row_f64(ha.data() + static_cast<size_t>(rk) * kInt2, eid, n);
+                    }
+                }
+            }
+            Err ep = compare_f16_vs_f64(h1, ref_v);
+            report(lbl, guard_ok && eb.max_abs == 0.0 && !ep.has_nan_inf && ep.max_abs <= 5e-2 && ep.rel_l2 <= 5e-3,
+                   ep, 5e-2, 5e-3, unaligned ? "[unaligned +2B scalar det_reduce]" : "[D=257 scalar det_reduce + null ptr]");
+        };
+        run_odd_or_unaligned("moe_mxfp4_det_w2_odd257_grouped_dec", 4, 6, kOddD, false);
+        run_odd_or_unaligned("moe_mxfp4_det_w2_odd257_m32_splitk4", 32, 4, kOddD, false);
+        run_odd_or_unaligned("moe_mxfp4_det_w2_odd257_m64_null", 64, 6, kOddD, false);
+        run_odd_or_unaligned("moe_mxfp4_det_w2_odd257_m128_null", 128, 6, kOddD, false);
+        run_odd_or_unaligned("moe_mxfp4_det_w2_unaligned_splitk1", 4, 4, 256, true);
+        run_odd_or_unaligned("moe_mxfp4_det_w2_unaligned_splitk4", 32, 4, 256, true);
+        CUDA_CHECK(cudaFree(dpw));
+        CUDA_CHECK(cudaFree(dps));
     }
 }
 

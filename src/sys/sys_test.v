@@ -903,3 +903,102 @@ fn test_w8c3_03_ensure_private_dir_fd() {
 		assert false, 'regular file path must be rejected by ensure_private_dir_fd'
 	}
 }
+
+fn test_safe_file_io_read_regular_nofollow_and_bounded() {
+	base := os.join_path(os.temp_dir(), 'esv_safe_io_${os.getpid()}')
+	os.rmdir_all(base) or {}
+	sub := os.join_path(base, 'sub', 'dir')
+	os.mkdir_all(sub) or { panic(err) }
+	defer {
+		os.rmdir_all(base) or {}
+	}
+	ok_path := os.join_path(sub, 'ok.txt')
+	empty_path := os.join_path(base, 'empty.txt')
+	os.write_file(ok_path, 'hello-safe') or { panic(err) }
+	os.write_file(empty_path, '') or { panic(err) }
+
+	// Happy path + exact cap + empty file on both APIs.
+	rel_bytes := read_regular_relative_nofollow(base, 'sub/dir/ok.txt', 10, 't_rel') or {
+		panic(err)
+	}
+	assert rel_bytes.bytestr() == 'hello-safe'
+	rel_empty := read_regular_relative_nofollow(base, 'empty.txt', 0, 't_rel') or { panic(err) }
+	assert rel_empty.len == 0
+	bnd_bytes := read_regular_bounded_nofollow(ok_path, 10, 't_bnd') or { panic(err) }
+	assert bnd_bytes.bytestr() == 'hello-safe'
+	bnd_empty := read_regular_bounded_nofollow(empty_path, 0, 't_bnd') or { panic(err) }
+	assert bnd_empty.len == 0
+
+	// max_bytes cap rejection on both APIs.
+	if _ := read_regular_relative_nofollow(base, 'sub/dir/ok.txt', 9, 't_rel') {
+		assert false, 'relative read must reject file exceeding max_bytes'
+	}
+	if _ := read_regular_bounded_nofollow(ok_path, 9, 't_bnd') {
+		assert false, 'bounded read must reject file exceeding max_bytes'
+	}
+	if _ := read_regular_relative_nofollow(base, 'empty.txt', u64(0x80000000), 't_rel') {
+		assert false, 'relative read must reject max_bytes > 2 GiB - 1'
+	}
+
+	// Direct leaf symlink rejection on both APIs (plus trailing-slash symlink).
+	leaf_sym := os.join_path(base, 'leaf_sym.txt')
+	os.symlink(ok_path, leaf_sym) or { panic(err) }
+	if _ := read_regular_relative_nofollow(base, 'leaf_sym.txt', 64, 't_rel') {
+		assert false, 'relative read must reject direct symlink'
+	}
+	if _ := read_regular_bounded_nofollow(leaf_sym, 64, 't_bnd') {
+		assert false, 'bounded read must reject direct symlink'
+	}
+	if _ := read_regular_bounded_nofollow(leaf_sym + '/', 64, 't_bnd') {
+		assert false, 'bounded read must reject trailing-slash symlink'
+	}
+
+	// Intermediate-dir symlink rejection.
+	dir_sym := os.join_path(base, 'dir_sym')
+	os.symlink(sub, dir_sym) or { panic(err) }
+	if _ := read_regular_relative_nofollow(base, 'dir_sym/ok.txt', 64, 't_rel') {
+		assert false, 'relative read must reject intermediate directory symlink'
+	}
+
+	// base_dir symlink and trailing-slash base_dir bypass rejection.
+	base_sym := os.join_path(os.temp_dir(), 'esv_safe_io_sym_${os.getpid()}')
+	os.rm(base_sym) or {}
+	os.symlink(base, base_sym) or { panic(err) }
+	defer {
+		os.rm(base_sym) or {}
+	}
+	for bad_base in [base_sym, base_sym + '/', base + '/'] {
+		if _ := read_regular_relative_nofollow(bad_base, 'empty.txt', 64, 't_rel') {
+			assert false, 'relative read must reject base_dir: ${bad_base}'
+		}
+	}
+
+	// Non-regular entries: directory and FIFO (O_NONBLOCK prevents hang).
+	fifo_path := os.join_path(base, 'test.fifo')
+	mk := os.exec(['mkfifo', fifo_path])
+	assert mk.exit_code == 0, 'mkfifo failed: ${mk.output}'
+	for non_reg in ['sub', 'test.fifo'] {
+		if _ := read_regular_relative_nofollow(base, non_reg, 64, 't_rel') {
+			assert false, 'relative read must reject non-regular entry: ${non_reg}'
+		}
+	}
+	for non_reg_abs in [sub, fifo_path] {
+		if _ := read_regular_bounded_nofollow(non_reg_abs, 64, 't_bnd') {
+			assert false, 'bounded read must reject non-regular path: ${non_reg_abs}'
+		}
+	}
+
+	// Traversal, slash, backslash, empty, dot, and NUL rejection.
+	for bad_rel in ['', '.', '..', '../ok.txt', 'sub/../empty.txt', 'sub/./empty.txt',
+		'sub//dir/ok.txt', '/empty.txt', 'sub/', 'sub\\dir\\ok.txt', 'empty.txt\x00x'] {
+		if _ := read_regular_relative_nofollow(base, bad_rel, 64, 't_rel') {
+			assert false, 'relative read must reject bad rel_path: ${bad_rel}'
+		}
+	}
+	if _ := read_regular_bounded_nofollow(ok_path + '\x00x', 64, 't_bnd') {
+		assert false, 'bounded read must reject NUL in path'
+	}
+	if _ := read_regular_relative_nofollow(base, 'does_not_exist.txt', 64, 't_rel') {
+		assert false, 'relative read must fail on missing file'
+	}
+}

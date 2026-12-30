@@ -570,6 +570,9 @@ fn test_agent_control_studio_allowlist_and_ui_action_sse() {
 			[
 				'{"choices":[{"delta":{"content":"Updated studio parameters."},"finish_reason":"stop"}]}',
 			],
+			[
+				'{"choices":[{"delta":{"content":"Only studio parameter updates were requested; done."},"finish_reason":"stop"}]}',
+			],
 		]
 	}
 	_, up_port := start_mock_agent_upstream(mut mock)
@@ -594,6 +597,10 @@ fn test_agent_control_studio_allowlist_and_ui_action_sse() {
 	assert sse.contains('"action":"set_params"')
 	assert sse.contains('"summary":"control_studio: set_params"')
 	assert sse.contains('"status":"completed"')
+	mock.mu.@lock()
+	req_cnt := mock.req_count
+	mock.mu.unlock()
+	assert req_cnt == 3
 }
 
 fn test_agent_accept_promotes_working_image_and_reclaims_bytes() {

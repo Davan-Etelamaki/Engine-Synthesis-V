@@ -204,3 +204,74 @@ fn test_ensure_blank_line_between_blocks_and_budget() {
 	w.ensure_blank_line()
 	assert tight.exhausted && w.sb.str() == 'A'
 }
+
+fn test_h442_ol_start_strict_ascii_linear_trim_and_bullet_indent_guard() {
+	// 1. Strict ASCII digits 0-9 only for <ol start="...">; reject superscript '²', signs, and junk.
+	assert parse_strict_ascii_ol_start('') == 1
+	assert parse_strict_ascii_ol_start(' 0 ') == 0
+	assert parse_strict_ascii_ol_start('5') == 5
+	assert parse_strict_ascii_ol_start('²') == 1
+	assert parse_strict_ascii_ol_start('3²') == 1
+	assert parse_strict_ascii_ol_start('٢') == 1
+	assert parse_strict_ascii_ol_start('-2') == 1
+	assert parse_strict_ascii_ol_start('+4') == 1
+	assert parse_strict_ascii_ol_start('12px') == 1
+	assert parse_strict_ascii_ol_start('9999999999999999') == md_max_ol_start
+
+	ol_ok := html_to_markdown_synth('<ol start="5"><li>First</li><li>Second</li></ol>')
+	assert ol_ok == '5. First\n6. Second', 'unexpected ol output: `${ol_ok}`'
+	ol_sup := html_to_markdown_synth('<ol start="²"><li>One</li><li>Two</li></ol>')
+	assert ol_sup == '1. One\n2. Two', 'superscript start must fall back to 1: `${ol_sup}`'
+
+	// 2. Linear single-pass whitespace collapse and <pre> trim on large adversarial input.
+	ws_blob := strings.repeat_string(' \t\r\n ', 10_000) + 'End'
+	assert collapse_whitespace(ws_blob) == 'End'
+	pre_blob := '<pre>' + strings.repeat_string('\r\n', 8000) + 'code' + strings.repeat_string('\r\n', 8000) + '</pre>'
+	pre_md := html_to_markdown_synth(pre_blob)
+	assert pre_md == '```\ncode\n```'
+
+	// 3. bullet_indent.len * newline_count guard blocks quadratic expansion and integer overflow.
+	mut overflow_m := MdCostMeter{
+		max_out_bytes: 1024
+	}
+	assert !guard_bullet_indent_cost(mut overflow_m, 1_000_000, 1_000_000)
+	assert overflow_m.exhausted && overflow_m.out_bytes == 1024
+
+	mut neg_m := MdCostMeter{
+		max_out_bytes: 1024
+	}
+	assert !guard_bullet_indent_cost(mut neg_m, -2, 5) && neg_m.exhausted
+
+	mut neg_out_cap := MdCostMeter{
+		max_out_bytes: -1
+	}
+	assert !guard_bullet_indent_cost(mut neg_out_cap, 2, 1) && neg_out_cap.exhausted && neg_out_cap.out_bytes == 0
+
+	// Nested <pre> inside list indents opening fence, all code lines, and closing fence uniformly.
+	nested_pre := '<ul><li>Outer<ul><li>Inner<pre>line1\nline2</pre></li></ul></li></ul>'
+	nested_md := html_to_markdown_synth(nested_pre)
+	assert nested_md.contains('  ```\n  line1\n  line2\n  ```'), 'expected uniformly indented fence+body: `${nested_md}`'
+
+	// Empty nested <ul> does not charge out_bytes for unemitted indentation.
+	mut empty_ul_m := &MdCostMeter{}
+	assert html_to_markdown_synth_with_meter('<ul><ul></ul></ul>', mut empty_ul_m) == ''
+	assert empty_ul_m.out_bytes == 0
+
+	// write_indented_lines skips trailing-newline indent and avoids bumping content_rev on whitespace-only text.
+	mut ws_w := MdWriter{
+		sb:    strings.new_builder(16)
+		meter: &MdCostMeter{}
+	}
+	write_indented_lines(mut ws_w, ' \n  \n', '  ')
+	assert ws_w.content_rev == 0 && ws_w.sb.str() == ' \n    \n'
+
+	// Multi-line <pre> inside nested <ul><li> triggers guard_bullet_indent_cost cap.
+	mut quad_m := &MdCostMeter{
+		max_out_bytes: 512
+	}
+	quad_html := strings.repeat_string('<ul><li>', 12) +
+		'<pre>' + strings.repeat_string('x\n', 40) + '</pre>' +
+		strings.repeat_string('</li></ul>', 12)
+	quad_md := html_to_markdown_synth_with_meter(quad_html, mut quad_m)
+	assert quad_m.exhausted && quad_m.out_bytes <= 512 && quad_md.len <= 512
+}

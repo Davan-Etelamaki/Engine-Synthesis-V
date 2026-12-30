@@ -9,6 +9,9 @@ pub const default_scrubber_min_secret_len = 6
 // CsrSearchBackendFn executes embedding-pruned CSR beam search over passages.
 pub type CsrSearchBackendFn = fn (query string, passages []string, top_k int, dim int) (string, bool)
 
+// SafePolicyFileReaderFn reads a regular file at rel_path under base_dir without following symlinks.
+pub type SafePolicyFileReaderFn = fn (base_dir string, rel_path string, max_bytes u64, label string) ![]u8
+
 // DFlashMetricsSnapshot carries DFlash drafter counters read by ServerMetrics.
 pub struct DFlashMetricsSnapshot {
 pub:

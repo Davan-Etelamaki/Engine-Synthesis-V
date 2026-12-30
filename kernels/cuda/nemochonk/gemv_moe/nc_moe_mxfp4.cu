@@ -392,14 +392,12 @@ es_status_t es_nc_moe_mxfp4_w2_accum_f16(
                 w2_w_ptrs,
                 w2_sc_ptrs,
                 scratch,
-                top_k,
                 moe_inter,
                 latent_dim,
                 split_k,
                 swap_grid,
                 sorted_act,
-                use_n128,
-                det_partials);
+                use_n128);
         } else {
             es_nc_mxfp4::launch_w2_wmma_tile(
                 grid, block, cu_stream, tile_m,
@@ -409,14 +407,12 @@ es_status_t es_nc_moe_mxfp4_w2_accum_f16(
                 w2_w_ptrs,
                 w2_sc_ptrs,
                 scratch,
-                top_k,
                 moe_inter,
                 latent_dim,
                 split_k,
                 swap_grid,
                 sorted_act,
-                use_n128,
-                det_partials);
+                use_n128);
         }
         if (cudaGetLastError() != cudaSuccess) {
             return ES_ERR_CUDA;
@@ -427,14 +423,13 @@ es_status_t es_nc_moe_mxfp4_w2_accum_f16(
         dim3 grid((uint32_t)grid_x, (uint32_t)max_active, (uint32_t)split_k);
         dim3 block(128u);
         es_nc_mxfp4::launch_w2_grouped_decode(
-            grid, block, cu_stream, det_partials,
+            grid, block, cu_stream,
             static_cast<const half*>(act_in_f16),
             grp,
             moe_weights,
             w2_w_ptrs,
             w2_sc_ptrs,
             scratch,
-            top_k,
             moe_inter,
             latent_dim,
             split_k);
@@ -443,16 +438,9 @@ es_status_t es_nc_moe_mxfp4_w2_accum_f16(
         }
     }
 
-    if (det_partials) {
-        es_nc_mxfp4::launch_w2_det_reduce_f32_to_f16(
-            cu_stream, scratch, moe_ids, static_cast<half*>(out_sum_f16),
-            rows, top_k, split_k, num_experts, latent_dim);
-    } else {
-        const uint32_t cast_block = 256u;
-        const uint32_t cast_grid = (uint32_t)((out_numel + cast_block - 1) / cast_block);
-        es_nc_mxfp4::launch_f32_to_f16(
-            cast_grid, cast_block, cu_stream, scratch, static_cast<half*>(out_sum_f16), out_numel);
-    }
+    es_nc_mxfp4::launch_w2_det_reduce_f32_to_f16(
+        cu_stream, scratch, moe_ids, static_cast<half*>(out_sum_f16),
+        rows, top_k, split_k, num_experts, latent_dim);
     return (cudaGetLastError() == cudaSuccess) ? ES_OK : ES_ERR_CUDA;
 }
 

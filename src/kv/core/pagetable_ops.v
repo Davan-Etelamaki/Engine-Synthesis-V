@@ -153,28 +153,49 @@ pub fn (mut pt PageTable) unpin_pages(pids []int) {
 }
 
 pub fn (mut pt PageTable) attach_prefix_pages(seq_id int, pids []int, seq_len int) ! {
+	if seq_id < 0 {
+		return error('attach_prefix_pages seq_id must be >= 0, got ${seq_id}')
+	}
 	if seq_len < 0 {
 		return error('attach_prefix_pages seq_len must be >= 0, got ${seq_len}')
 	}
+	mut seen_pids := map[int]bool{}
 	for pid in pids {
 		if pid < 0 || pid >= pt.pages.len || pt.pages[pid].state == .free_page {
 			return error('cannot attach invalid or free prefix page ${pid}')
 		}
+		if pid in seen_pids {
+			return error('attach_prefix_pages: duplicate page id ${pid}')
+		}
+		seen_pids[pid] = true
 	}
+	if !pt.provenance.shares.is_conserved() {
+		tq := pt.provenance.shares.tenant_quanta(u64(seq_id))
+		tb := pt.provenance.shares.tenant_bytes(u64(seq_id), pt.vmm_tx_page_bytes)
+		return error('fractional share drift before attach_prefix_pages: seq=${seq_id} tenant_q=${tq} tenant_b=${tb}')
+	}
+	// Save old_pids and commit new seq_pages BEFORE releasing displaced pages so
+	// reset_page_to_free never sees a stale live reference in pt.seq_pages[seq_id].
+	old_pids := (pt.seq_pages[seq_id] or { []int{} }).clone()
 	// Increment ref_count/owner_count on new pages BEFORE releasing old_pids so
 	// any page shared between old_pids and pids stays alive without resetting.
 	for pid in pids {
 		pt.pages[pid].ref_count++
 		pt.pages[pid].owner_count++
+		pt.share_page_checked(pid, u64(seq_id))
 	}
-	if old_pids := pt.seq_pages[seq_id] {
-		for pi, opid in old_pids {
-			if opid >= 0 && opid < pt.pages.len && pt.pages[opid].owner_count > 0 {
-				pt.pages[opid].owner_count--
-			}
-			pt.host_kv_owners.delete(alloc.host_kv_page_key(u64(seq_id), pi))
-			pt.free_page(opid)
+	pt.seq_pages[seq_id] = pids.clone()
+	pt.seq_lens[seq_id] = seq_len
+	pt.seq_hashes[seq_id] = if pids.len > 0 { pt.pages[pids[pids.len - 1]].phash } else { u64(0) }
+	for pi, opid in old_pids {
+		if opid >= 0 && opid < pt.pages.len && pt.pages[opid].owner_count > 0 {
+			pt.pages[opid].owner_count--
 		}
+		if opid !in seen_pids {
+			pt.unshare_page_checked(opid, u64(seq_id))
+		}
+		pt.host_kv_owners.delete(alloc.host_kv_page_key(u64(seq_id), pi))
+		pt.free_page(opid)
 	}
 	for pi, pid in pids {
 		pt.host_kv_owners[alloc.host_kv_page_key(u64(seq_id), pi)] = HostKvOwnerLoc{
@@ -183,9 +204,6 @@ pub fn (mut pt PageTable) attach_prefix_pages(seq_id int, pids []int, seq_len in
 			pid:      pid
 		}
 	}
-	pt.seq_pages[seq_id] = pids.clone()
-	pt.seq_lens[seq_id] = seq_len
-	pt.seq_hashes[seq_id] = if pids.len > 0 { pt.pages[pids[pids.len - 1]].phash } else { u64(0) }
 	pt.typed_history.put(gdn.KvDomainEntry{
 		domain:    .block
 		key:       u64(seq_id)
@@ -203,7 +221,8 @@ pub fn (mut pt PageTable) free_page(pid int) {
 	if pt.pages[pid].ref_count > 0 {
 		pt.pages[pid].ref_count--
 	}
-	if pt.pages[pid].ref_count == 0 && pt.pages[pid].state != .free_page {
+	if pt.pages[pid].ref_count == 0 && pt.pages[pid].state != .free_page
+		&& !pt.is_page_owned_by_active_seq(pid) {
 		pt.reset_page_to_free(pid)
 	}
 }
@@ -229,6 +248,17 @@ fn (mut pt PageTable) reset_page_to_free(pid int) {
 	pt.page_bounds.delete(pid)
 	pt.page_token_keys.delete(pid)
 	pt.provenance.invalidate_page(pid)
+	mut live_seq_ref := false
+	for _, sp in pt.seq_pages {
+		if pid in sp {
+			live_seq_ref = true
+			break
+		}
+	}
+	assert !live_seq_ref, 'reset_page_to_free called while seq_pages still references page ${pid}'
+	if !live_seq_ref {
+		pt.provenance.shares.drop_page(pid)
+	}
 	if pt.on_free_page != unsafe { nil } {
 		pt.on_free_page(pid)
 	}
@@ -312,6 +342,14 @@ pub fn (mut pt PageTable) attach_snapshot(snap_id int) ![]int {
 }
 
 pub fn (mut pt PageTable) fork_sequence(snap_id int, new_seq_id int) ![]int {
+	if new_seq_id < 0 {
+		return error('fork_sequence new_seq_id must be >= 0, got ${new_seq_id}')
+	}
+	if !pt.provenance.shares.is_conserved() {
+		tq := pt.provenance.shares.tenant_quanta(u64(new_seq_id))
+		tb := pt.provenance.shares.tenant_bytes(u64(new_seq_id), pt.vmm_tx_page_bytes)
+		return error('fractional share drift before fork_sequence: seq=${new_seq_id} tenant_q=${tq} tenant_b=${tb}')
+	}
 	snap := pt.snapshots[snap_id] or { return error('unknown snapshot ${snap_id}') }
 	// Transactional pre-validation: verify all referenced pages before mutating any state.
 	for pid in snap.page_ids {
@@ -354,10 +392,18 @@ pub fn (mut pt PageTable) fork_sequence(snap_id int, new_seq_id int) ![]int {
 	}
 	for pi, pid in out {
 		pt.pages[pid].owner_count++
+		pt.share_page_checked(pid, u64(new_seq_id))
 		pt.host_kv_owners[alloc.host_kv_page_key(u64(new_seq_id), pi)] = HostKvOwnerLoc{
 			seq_id:   new_seq_id
 			page_idx: pi
 			pid:      pid
+		}
+	}
+	if old_pids := pt.seq_pages[new_seq_id] {
+		for opid in old_pids {
+			if opid !in out {
+				pt.unshare_page_checked(opid, u64(new_seq_id))
+			}
 		}
 	}
 	pt.seq_pages[new_seq_id] = out.clone()
@@ -386,7 +432,7 @@ pub fn (mut pt PageTable) reclaim_disk_synced() ?int {
 			continue
 		}
 		if pt.pages[pid].disk_synced && pt.pages[pid].ref_count == 0
-			&& pt.pages[pid].state != .free_page {
+			&& pt.pages[pid].state != .free_page && !pt.is_page_owned_by_active_seq(pid) {
 			pt.reset_page_to_free(pid)
 			if pt.disk_synced_head >= pt.disk_synced_queue.len {
 				pt.disk_synced_queue = []int{}
@@ -427,7 +473,7 @@ pub fn (mut pt PageTable) release_snapshot(snap_id int) {
 	for pid in snap.page_ids {
 		if pid >= 0 && pid < pt.pages.len && pt.pages[pid].ref_count > 0 {
 			pt.pages[pid].ref_count--
-			if pt.pages[pid].ref_count == 0 {
+			if pt.pages[pid].ref_count == 0 && !pt.is_page_owned_by_active_seq(pid) {
 				pt.reset_page_to_free(pid)
 			}
 		}
@@ -440,14 +486,24 @@ pub fn (mut pt PageTable) free_sequence(seq_id int) {
 		_ = pt.typed_history.remove(u64(seq_id))
 	}
 	pids := pt.seq_pages[seq_id] or { return }
+	pt.seq_pages.delete(seq_id)
 	for pi, pid in pids {
 		if pid >= 0 && pid < pt.pages.len && pt.pages[pid].owner_count > 0 {
 			pt.pages[pid].owner_count--
 		}
+		// Keep snapshot-pinned page accounted under fractional_snapshot_owner_key so
+		// reusing seq_id before release_snapshot never mixes live and snapshot shares.
+		if pid >= 0 && pid < pt.pages.len {
+			if pt.pages[pid].owner_count > 0 || pt.pages[pid].ref_count <= 1 {
+				pt.unshare_page_checked(pid, u64(seq_id))
+			} else {
+				pt.share_page_checked(pid, fractional_snapshot_owner_key)
+				pt.unshare_page_checked(pid, u64(seq_id))
+			}
+		}
 		pt.host_kv_owners.delete(alloc.host_kv_page_key(u64(seq_id), pi))
 		pt.free_page(pid)
 	}
-	pt.seq_pages.delete(seq_id)
 	pt.seq_lens.delete(seq_id)
 	pt.seq_hashes.delete(seq_id)
 }
@@ -456,10 +512,22 @@ pub fn (mut pt PageTable) append_tokens_kv(seq_id int, tokens []u32) ![]int {
 	if pt.page_size <= 0 {
 		return error('invalid page_size ${pt.page_size}')
 	}
+	if !pt.provenance.shares.is_conserved() {
+		tq := pt.provenance.shares.tenant_quanta(u64(seq_id))
+		tb := pt.provenance.shares.tenant_bytes(u64(seq_id), pt.vmm_tx_page_bytes)
+		return error('fractional share drift before append_tokens_kv: seq=${seq_id} tenant_q=${tq} tenant_b=${tb}')
+	}
 	if tokens.len == 0 {
 		return pt.seq_pages[seq_id] or { []int{} }
 	}
 	orig_pids := (pt.seq_pages[seq_id] or { []int{} }).clone()
+	orig_tail_pid := if orig_pids.len > 0 { orig_pids[orig_pids.len - 1] } else { -1 }
+	orig_tail_tok_count := if orig_tail_pid >= 0 { pt.pages[orig_tail_pid].tok_count } else { 0 }
+	orig_tail_data_len := if orig_tail_pid >= 0 { pt.pages[orig_tail_pid].data.len } else { 0 }
+	orig_tail_phash := if orig_tail_pid >= 0 { pt.pages[orig_tail_pid].phash } else { u64(0) }
+	orig_tail_ref := if orig_tail_pid >= 0 { pt.pages[orig_tail_pid].ref_count } else { 0 }
+	orig_tail_last_access := if orig_tail_pid >= 0 { pt.pages[orig_tail_pid].last_access } else { u64(0) }
+	orig_access_tick := pt.access_tick
 	mut pids := orig_pids.clone()
 	mut seq_len := pt.seq_lens[seq_id] or { 0 }
 	mut h := pt.seq_hashes[seq_id] or { u64(0) }
@@ -517,7 +585,74 @@ pub fn (mut pt PageTable) append_tokens_kv(seq_id int, tokens []u32) ![]int {
 		pt.pages[tail_pid].data << u8((tok >> 24) & 0xff)
 		seq_len++
 	}
+	// Run fallible host_kv_pool offload BEFORE committing owner_count, shares,
+	// host_kv_owners, seq_pages, seq_lens, seq_hashes, or photon_hier.
+	mut offloaded_keys := []HostKvOwnerLoc{}
+	if pt.host_kv_pool.resident_budget_pages > 0 {
+		for pi, pid in pids {
+			_, evicted := pt.host_kv_pool.touch_hot_slot(u64(seq_id), pi)
+			if ev_key := evicted {
+				mut offloaded := false
+				mut off_loc := HostKvOwnerLoc{}
+				mut has_loc := false
+				if loc := pt.host_kv_owners[ev_key] {
+					off_loc = loc
+					has_loc = true
+				} else {
+					for j, jpid in pids {
+						if alloc.host_kv_page_key(u64(seq_id), j) == ev_key {
+							off_loc = HostKvOwnerLoc{
+								seq_id:   seq_id
+								page_idx: j
+								pid:      jpid
+							}
+							has_loc = true
+							break
+						}
+					}
+				}
+				if has_loc && off_loc.pid >= 0 && off_loc.pid < pt.pages.len
+					&& pt.pages[off_loc.pid].data.len > 0 {
+					had_prev := pt.host_kv_pool.has_page(u64(off_loc.seq_id), off_loc.page_idx)
+					pt.host_kv_pool.put_page(u64(off_loc.seq_id), off_loc.page_idx,
+						pt.pages[off_loc.pid].data) or {
+						pt.rollback_append_tokens(orig_pids, pids, orig_tail_pid,
+							orig_tail_tok_count, orig_tail_data_len, orig_tail_phash,
+							orig_tail_ref, orig_tail_last_access, orig_access_tick,
+							offloaded_keys)
+						return error('host KV offload failed for evicted seq=${off_loc.seq_id} page=${off_loc.page_idx}: ${err.msg()}')
+					}
+					if !had_prev {
+						offloaded_keys << off_loc
+					}
+					offloaded = true
+				}
+				if !offloaded && pid >= 0 && pid < pt.pages.len && pt.pages[pid].data.len > 0 {
+					had_prev := pt.host_kv_pool.has_page(u64(seq_id), pi)
+					pt.host_kv_pool.put_page(u64(seq_id), pi, pt.pages[pid].data) or {
+						pt.rollback_append_tokens(orig_pids, pids, orig_tail_pid,
+							orig_tail_tok_count, orig_tail_data_len, orig_tail_phash,
+							orig_tail_ref, orig_tail_last_access, orig_access_tick,
+							offloaded_keys)
+						return error('host KV offload failed for seq=${seq_id} page=${pi}: ${err.msg()}')
+					}
+					if !had_prev {
+						offloaded_keys << HostKvOwnerLoc{
+							seq_id:   seq_id
+							page_idx: pi
+							pid:      pid
+						}
+					}
+				}
+			}
+		}
+	}
 	pt.apply_sealkv_window(pids)
+	for ok in offloaded_keys {
+		if ok.pid >= 0 && ok.pid < pt.pages.len {
+			pt.pages[ok.pid].offloaded_to_ram = true
+		}
+	}
 	for pi, opid in orig_pids {
 		if pi >= pids.len || pids[pi] != opid {
 			if opid >= 0 && opid < pt.pages.len && pt.pages[opid].owner_count > 0 {
@@ -528,6 +663,7 @@ pub fn (mut pt PageTable) append_tokens_kv(seq_id int, tokens []u32) ![]int {
 	for pi, pid in pids {
 		if pi >= orig_pids.len || orig_pids[pi] != pid {
 			pt.pages[pid].owner_count++
+			pt.share_page_checked(pid, u64(seq_id))
 		}
 		pt.host_kv_owners[alloc.host_kv_page_key(u64(seq_id), pi)] = HostKvOwnerLoc{
 			seq_id:   seq_id
@@ -535,35 +671,37 @@ pub fn (mut pt PageTable) append_tokens_kv(seq_id int, tokens []u32) ![]int {
 			pid:      pid
 		}
 	}
+	for pi, opid in orig_pids {
+		if (pi >= pids.len || pids[pi] != opid) && opid !in pids {
+			pt.unshare_page_checked(opid, u64(seq_id))
+		}
+	}
 	pt.seq_pages[seq_id] = pids.clone()
 	pt.seq_lens[seq_id] = seq_len
 	pt.seq_hashes[seq_id] = h
 	pt.photon_hier.advance(tokens.len)
-	if pt.host_kv_pool.resident_budget_pages > 0 {
-		for pi, pid in pids {
-			_, evicted := pt.host_kv_pool.touch_hot_slot(u64(seq_id), pi)
-			if ev_key := evicted {
-				mut offloaded := false
-				if loc := pt.host_kv_owners[ev_key] {
-					if loc.pid >= 0 && loc.pid < pt.pages.len && pt.pages[loc.pid].data.len > 0 {
-						pt.host_kv_pool.put_page(u64(loc.seq_id), loc.page_idx,
-							pt.pages[loc.pid].data) or {
-							return error('host KV offload failed for evicted seq=${loc.seq_id} page=${loc.page_idx}: ${err.msg()}')
-						}
-						pt.pages[loc.pid].offloaded_to_ram = true
-						offloaded = true
-					}
-				}
-				if !offloaded && pid >= 0 && pid < pt.pages.len && pt.pages[pid].data.len > 0 {
-					pt.host_kv_pool.put_page(u64(seq_id), pi, pt.pages[pid].data) or {
-						return error('host KV offload failed for seq=${seq_id} page=${pi}: ${err.msg()}')
-					}
-					pt.pages[pid].offloaded_to_ram = true
-				}
-			}
+	return pids
+}
+
+fn (mut pt PageTable) rollback_append_tokens(orig_pids []int, pids []int, orig_tail_pid int, orig_tail_tok_count int, orig_tail_data_len int, orig_tail_phash u64, orig_tail_ref int, orig_tail_last_access u64, orig_access_tick u64, offloaded_keys []HostKvOwnerLoc) {
+	pt.access_tick = orig_access_tick
+	if orig_tail_pid >= 0 {
+		pt.pages[orig_tail_pid].tok_count = orig_tail_tok_count
+		pt.pages[orig_tail_pid].data.trim(orig_tail_data_len)
+		pt.pages[orig_tail_pid].phash = orig_tail_phash
+		pt.pages[orig_tail_pid].ref_count = orig_tail_ref
+		pt.pages[orig_tail_pid].last_access = orig_tail_last_access
+	}
+	for ok in offloaded_keys {
+		if !pt.host_kv_pool.remove_page(u64(ok.seq_id), ok.page_idx) {
+			eprintln('WARN: rollback_append_tokens remove_page missed seq=${ok.seq_id} page=${ok.page_idx}')
 		}
 	}
-	return pids
+	for np in pids {
+		if np !in orig_pids {
+			pt.free_page(np)
+		}
+	}
 }
 
 fn (mut pt PageTable) apply_sealkv_window(pids []int) {
@@ -615,11 +753,22 @@ pub fn (mut pt PageTable) rewind(seq_id int, num_tokens int) !int {
 		}
 	}
 
+	// Detach dropped trailing pages from pt.seq_pages BEFORE calling free_page so
+	// reset_page_to_free never observes a stale live reference in pt.seq_pages[seq_id].
+	mut drop_pis := []int{}
+	mut drop_pids := []int{}
 	for pids.len > new_num_pages {
-		drop_pi := pids.len - 1
-		drop_pid := pids.pop()
+		drop_pis << pids.len - 1
+		drop_pids << pids.pop()
+	}
+	pt.seq_pages[seq_id] = pids.clone()
+	for i, drop_pid in drop_pids {
+		drop_pi := drop_pis[i]
 		if drop_pid >= 0 && drop_pid < pt.pages.len && pt.pages[drop_pid].owner_count > 0 {
 			pt.pages[drop_pid].owner_count--
+		}
+		if drop_pid !in pids {
+			pt.unshare_page_checked(drop_pid, u64(seq_id))
 		}
 		pt.host_kv_owners.delete(alloc.host_kv_page_key(u64(seq_id), drop_pi))
 		pt.free_page(drop_pid)
@@ -635,6 +784,10 @@ pub fn (mut pt PageTable) rewind(seq_id int, num_tokens int) !int {
 			}
 			pt.pages[tail_pid].ref_count--
 			pt.pages[cow_new_pid].owner_count++
+			pt.share_page_checked(cow_new_pid, u64(seq_id))
+			if tail_pid !in pids[..tail_idx] {
+				pt.unshare_page_checked(tail_pid, u64(seq_id))
+			}
 			need_bytes := tail_toks * 4
 			src_data := pt.pages[tail_pid].data
 			pt.pages[cow_new_pid].data = if src_data.len >= need_bytes {
@@ -818,10 +971,269 @@ struct ProvenanceOrderEntry {
 	cookie  u64
 }
 
+pub struct PageShareRecord {
+mut:
+	holders    []u64
+	holder_idx map[u64]int
+	charges    map[u64]u64
+	rr_cursor  int
+}
+
+// FractionalPageLedger implements O(1) 1/2^shift dyadic fractional shared-page
+// accounting (Beancounters-style) using exact integer fixed-point quanta.
+// Conservation invariant: sum(tenant_totals) == total_tenant_quanta == total_page_quanta == pages.len * (1 << shift).
+pub struct FractionalPageLedger {
+pub:
+	shift       u8 = 16
+	initialized bool
+pub mut:
+	pages               map[int]PageShareRecord
+	tenant_totals       map[u64]u64
+	total_page_quanta   u64
+	total_tenant_quanta u64
+}
+
+pub const fractional_share_default_shift = u8(16)
+pub const fractional_share_max_shift = u8(30)
+pub const fractional_snapshot_owner_key = u64(0xffffffffffffffff)
+
+pub fn new_fractional_page_ledger(shift u8) !FractionalPageLedger {
+	if shift > fractional_share_max_shift {
+		return error('fractional page ledger: shift=${shift} exceeds max ${fractional_share_max_shift}')
+	}
+	return FractionalPageLedger{
+		shift:         shift
+		initialized:   true
+		pages:         map[int]PageShareRecord{}
+		tenant_totals: map[u64]u64{}
+	}
+}
+
+@[inline]
+fn (l &FractionalPageLedger) shift_valid() bool {
+	return !l.initialized || l.shift <= fractional_share_max_shift
+}
+
+@[inline]
+fn (l &FractionalPageLedger) eff_shift() u8 {
+	return if l.initialized { l.shift } else { fractional_share_default_shift }
+}
+
+@[inline]
+fn (l &FractionalPageLedger) page_quanta() u64 {
+	if !l.shift_valid() {
+		return 0
+	}
+	return u64(1) << l.eff_shift()
+}
+
+@[inline]
+fn sat_add_u64(a u64, b u64) u64 {
+	max_u64 := u64(0xffffffffffffffff)
+	return if b > max_u64 - a { max_u64 } else { a + b }
+}
+
+@[inline]
+fn sat_mul_u64(a u64, b u64) u64 {
+	if a == 0 || b == 0 {
+		return 0
+	}
+	max_u64 := u64(0xffffffffffffffff)
+	return if a > max_u64 / b { max_u64 } else { a * b }
+}
+
+// share adds tenant to pid in O(1), halving the round-robin donor's dyadic
+// share so total charged quanta for pid remains strictly equal to 1 << shift.
+pub fn (mut l FractionalPageLedger) share(pid int, tenant u64) bool {
+	if !l.shift_valid() {
+		return false
+	}
+	q := l.page_quanta()
+	mut rec := l.pages[pid] or {
+		l.pages[pid] = PageShareRecord{
+			holders:    [tenant]
+			holder_idx: {
+				tenant: 0
+			}
+			charges:    {
+				tenant: q
+			}
+			rr_cursor:  0
+		}
+		l.tenant_totals[tenant] = (l.tenant_totals[tenant] or { u64(0) }) + q
+		l.total_page_quanta += q
+		l.total_tenant_quanta += q
+		return true
+	}
+	if rec.holders.len == 0 {
+		l.pages[pid] = PageShareRecord{
+			holders:    [tenant]
+			holder_idx: {
+				tenant: 0
+			}
+			charges:    {
+				tenant: q
+			}
+			rr_cursor:  0
+		}
+		l.tenant_totals[tenant] = (l.tenant_totals[tenant] or { u64(0) }) + q
+		l.total_page_quanta += q
+		l.total_tenant_quanta += q
+		return true
+	}
+	if tenant in rec.holder_idx {
+		return false
+	}
+	old_len := rec.holders.len
+	donor_slot := rec.rr_cursor % old_len
+	donor := rec.holders[donor_slot]
+	donor_q := rec.charges[donor] or { u64(0) }
+	split_q := donor_q >> 1
+	rec.holders << tenant
+	rec.holder_idx[tenant] = old_len
+	rec.charges[donor] = donor_q - split_q
+	rec.charges[tenant] = split_q
+	rec.rr_cursor = (donor_slot + 1) % old_len
+	l.pages[pid] = rec
+	if split_q > 0 {
+		donor_tot := l.tenant_totals[donor] or { u64(0) }
+		next_donor_tot := if donor_tot >= split_q { donor_tot - split_q } else { u64(0) }
+		if next_donor_tot == 0 {
+			l.tenant_totals.delete(donor)
+		} else {
+			l.tenant_totals[donor] = next_donor_tot
+		}
+		l.tenant_totals[tenant] = (l.tenant_totals[tenant] or { u64(0) }) + split_q
+	}
+	return true
+}
+
+// unshare removes tenant from pid in O(1) via swap-remove, returning its
+// released quanta to a surviving holder (or retiring 1 << shift on last release).
+pub fn (mut l FractionalPageLedger) unshare(pid int, tenant u64) bool {
+	if !l.shift_valid() {
+		return false
+	}
+	mut rec := l.pages[pid] or { return false }
+	idx := rec.holder_idx[tenant] or { return false }
+	released := rec.charges[tenant] or { u64(0) }
+	last_idx := rec.holders.len - 1
+	last_t := rec.holders[last_idx]
+	if idx != last_idx {
+		rec.holders[idx] = last_t
+		rec.holder_idx[last_t] = idx
+	}
+	rec.holders.pop()
+	rec.holder_idx.delete(tenant)
+	rec.charges.delete(tenant)
+	if released > 0 {
+		cur_tot := l.tenant_totals[tenant] or { u64(0) }
+		next_tot := if cur_tot >= released { cur_tot - released } else { u64(0) }
+		if next_tot == 0 {
+			l.tenant_totals.delete(tenant)
+		} else {
+			l.tenant_totals[tenant] = next_tot
+		}
+	}
+	if rec.holders.len == 0 {
+		l.pages.delete(pid)
+		q := l.page_quanta()
+		l.total_page_quanta = if l.total_page_quanta >= q { l.total_page_quanta - q } else { u64(0) }
+		l.total_tenant_quanta = if l.total_tenant_quanta >= released {
+			l.total_tenant_quanta - released
+		} else {
+			u64(0)
+		}
+		return true
+	}
+	survivor := rec.holders[0]
+	rec.charges[survivor] = (rec.charges[survivor] or { u64(0) }) + released
+	if released > 0 {
+		l.tenant_totals[survivor] = (l.tenant_totals[survivor] or { u64(0) }) + released
+	}
+	rec.rr_cursor = rec.rr_cursor % rec.holders.len
+	l.pages[pid] = rec
+	return true
+}
+
+fn (mut pt PageTable) share_page_checked(pid int, tenant u64) {
+	if !pt.provenance.shares.share(pid, tenant) && !pt.provenance.shares.shift_valid() {
+		eprintln('WARN: fractional_share invalid shift on share pid=${pid} tenant=${tenant}')
+	}
+}
+
+fn (mut pt PageTable) unshare_page_checked(pid int, tenant u64) {
+	if !pt.provenance.shares.unshare(pid, tenant) {
+		if !pt.provenance.shares.shift_valid() {
+			eprintln('WARN: fractional_share invalid shift on unshare pid=${pid} tenant=${tenant}')
+		} else if pid in pt.provenance.shares.pages {
+			eprintln('WARN: fractional_share missing holder on unshare pid=${pid} tenant=${tenant}')
+		}
+	}
+}
+
+pub fn (mut l FractionalPageLedger) drop_page(pid int) {
+	if !l.shift_valid() {
+		return
+	}
+	rec := l.pages[pid] or { return }
+	for tenant, ch in rec.charges {
+		if ch > 0 {
+			cur_tot := l.tenant_totals[tenant] or { u64(0) }
+			next_tot := if cur_tot >= ch { cur_tot - ch } else { u64(0) }
+			if next_tot == 0 {
+				l.tenant_totals.delete(tenant)
+			} else {
+				l.tenant_totals[tenant] = next_tot
+			}
+			l.total_tenant_quanta = if l.total_tenant_quanta >= ch {
+				l.total_tenant_quanta - ch
+			} else {
+				u64(0)
+			}
+		}
+	}
+	q := l.page_quanta()
+	l.total_page_quanta = if l.total_page_quanta >= q { l.total_page_quanta - q } else { u64(0) }
+	l.pages.delete(pid)
+}
+
+pub fn (l &FractionalPageLedger) tenant_quanta(tenant u64) u64 {
+	return l.tenant_totals[tenant] or { u64(0) }
+}
+
+// tenant_bytes converts a tenant's fixed-point quanta into exact floored bytes
+// with checked/saturating arithmetic (zero u64 wrap; returns 0 on invalid shift).
+pub fn (l &FractionalPageLedger) tenant_bytes(tenant u64, page_bytes u64) u64 {
+	if !l.shift_valid() {
+		return 0
+	}
+	s := l.eff_shift()
+	mask := (u64(1) << s) - 1
+	q := l.tenant_quanta(tenant)
+	q_hi := q >> s
+	q_lo := q & mask
+	p_hi := page_bytes >> s
+	p_lo := page_bytes & mask
+	term1 := sat_mul_u64(q_hi, page_bytes)
+	term2 := sat_mul_u64(q_lo, p_hi)
+	term3 := sat_mul_u64(q_lo, p_lo) >> s
+	return sat_add_u64(sat_add_u64(term1, term2), term3)
+}
+
+pub fn (l &FractionalPageLedger) is_conserved() bool {
+	if !l.shift_valid() {
+		return false
+	}
+	return l.total_tenant_quanta == l.total_page_quanta
+		&& l.total_page_quanta == sat_mul_u64(u64(l.pages.len), l.page_quanta())
+}
+
 pub struct PageProvenanceTable {
 pub mut:
 	next_cookie u64 = 1
 	stamps      map[int]PageStamp
+	shares      FractionalPageLedger
 mut:
 	order       []ProvenanceOrderEntry
 	order_head  int
@@ -829,9 +1241,17 @@ mut:
 }
 
 pub fn new_page_provenance_table() PageProvenanceTable {
+	shares := new_fractional_page_ledger(fractional_share_default_shift) or {
+		FractionalPageLedger{
+			initialized:   true
+			pages:         map[int]PageShareRecord{}
+			tenant_totals: map[u64]u64{}
+		}
+	}
 	return PageProvenanceTable{
 		next_cookie: 1
 		stamps:      map[int]PageStamp{}
+		shares:      shares
 		order:       []ProvenanceOrderEntry{}
 	}
 }

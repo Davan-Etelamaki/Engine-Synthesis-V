@@ -559,17 +559,25 @@ static bool run_fp_special_cases() {
     float* d_logits = nullptr;
     int32_t* d_tok_buf = nullptr;
     float* d_g_buf = nullptr;
+    uint32_t* d_off_buf = nullptr;
+    uint32_t* d_word_buf = nullptr;
     PHILOX_CHECK_BOOL(cudaMalloc(&d_logits, (size_t)V * sizeof(float)) == cudaSuccess, "fp malloc logits");
     PHILOX_CHECK_BOOL(cudaMalloc(&d_tok_buf, 3 * sizeof(int32_t)) == cudaSuccess, "fp malloc tok");
     PHILOX_CHECK_BOOL(cudaMalloc(&d_g_buf, 3 * sizeof(float)) == cudaSuccess, "fp malloc g");
+    PHILOX_CHECK_BOOL(cudaMalloc(&d_off_buf, 3 * sizeof(uint32_t)) == cudaSuccess, "fp malloc off");
+    PHILOX_CHECK_BOOL(cudaMalloc(&d_word_buf, 3 * sizeof(uint32_t)) == cudaSuccess, "fp malloc word");
     int32_t* d_tok = d_tok_buf + 1;
     float* d_g = d_g_buf + 1;
+    uint32_t* d_off = d_off_buf + 1;
+    uint32_t* d_word = d_word_buf + 1;
     constexpr int32_t kFpTokCanary = (int32_t)0xDEADBEEFu;
     constexpr uint32_t kFpGCanaryBits = 0x7FC0BEEFu;
+    constexpr uint32_t kFpRevCanary = 0xDEAD5EEFu;
     float fp_g_canary = 0.0f;
     std::memcpy(&fp_g_canary, &kFpGCanaryBits, sizeof(fp_g_canary));
     const int32_t h_tok_init[3] = {kFpTokCanary, kFpTokCanary, kFpTokCanary};
     const float h_g_init[3] = {fp_g_canary, fp_g_canary, fp_g_canary};
+    const uint32_t h_rev_init[3] = {kFpRevCanary, kFpRevCanary, kFpRevCanary};
 
     for (int ci = 0; ci < 5; ++ci) {
         PHILOX_CHECK_BOOL(cudaMemcpy(d_logits, cases[ci], (size_t)V * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
@@ -577,32 +585,61 @@ static bool run_fp_special_cases() {
         for (int ti = 0; ti < 2; ++ti) {
             int32_t h_tok_out[3] = {};
             float h_g_out[3] = {};
+            uint32_t h_off_out[3] = {};
+            uint32_t h_word_out[3] = {};
             PHILOX_CHECK_BOOL(cudaMemcpy(d_tok_buf, h_tok_init, sizeof(h_tok_init), cudaMemcpyHostToDevice) == cudaSuccess,
                               "fp h2d tok poison failed");
             PHILOX_CHECK_BOOL(cudaMemcpy(d_g_buf, h_g_init, sizeof(h_g_init), cudaMemcpyHostToDevice) == cudaSuccess,
                               "fp h2d g poison failed");
-            PHILOX_CHECK_BOOL(es_philox_gumbel_max_sample_f32(d_tok, d_g, nullptr, nullptr, d_logits, 1, V, temps[ti], 0x4242ULL + ci, nullptr) == ES_OK,
+            PHILOX_CHECK_BOOL(cudaMemcpy(d_off_buf, h_rev_init, sizeof(h_rev_init), cudaMemcpyHostToDevice) == cudaSuccess,
+                              "fp h2d off poison failed");
+            PHILOX_CHECK_BOOL(cudaMemcpy(d_word_buf, h_rev_init, sizeof(h_rev_init), cudaMemcpyHostToDevice) == cudaSuccess,
+                              "fp h2d word poison failed");
+            PHILOX_CHECK_BOOL(es_philox_gumbel_max_sample_f32(d_tok, d_g, d_off, d_word, d_logits, 1, V, temps[ti], 0x4242ULL + ci, nullptr) == ES_OK,
                               "fp case %d T=%.2f failed", ci, temps[ti]);
             PHILOX_CHECK_BOOL(cudaMemcpy(h_tok_out, d_tok_buf, sizeof(h_tok_out), cudaMemcpyDeviceToHost) == cudaSuccess,
                               "fp d2h tok failed");
             PHILOX_CHECK_BOOL(cudaMemcpy(h_g_out, d_g_buf, sizeof(h_g_out), cudaMemcpyDeviceToHost) == cudaSuccess,
                               "fp d2h g failed");
+            PHILOX_CHECK_BOOL(cudaMemcpy(h_off_out, d_off_buf, sizeof(h_off_out), cudaMemcpyDeviceToHost) == cudaSuccess,
+                              "fp d2h off failed");
+            PHILOX_CHECK_BOOL(cudaMemcpy(h_word_out, d_word_buf, sizeof(h_word_out), cudaMemcpyDeviceToHost) == cudaSuccess,
+                              "fp d2h word failed");
             PHILOX_CHECK_BOOL(h_tok_out[0] == kFpTokCanary && h_tok_out[2] == kFpTokCanary &&
-                              f32_bits(h_g_out[0]) == kFpGCanaryBits && f32_bits(h_g_out[2]) == kFpGCanaryBits,
+                              f32_bits(h_g_out[0]) == kFpGCanaryBits && f32_bits(h_g_out[2]) == kFpGCanaryBits &&
+                              h_off_out[0] == kFpRevCanary && h_off_out[2] == kFpRevCanary &&
+                              h_word_out[0] == kFpRevCanary && h_word_out[2] == kFpRevCanary,
                               "fp case %d T=%.2f canary corrupted", ci, temps[ti]);
             int32_t tok = h_tok_out[1];
             float gn = h_g_out[1];
-            PHILOX_CHECK_BOOL(tok >= 0 && tok < V && std::isfinite(gn),
-                              "fp case %d T=%.2f invalid tok=%d gn=%.6g", ci, temps[ti], tok, gn);
-            if (ci == 0) PHILOX_CHECK_BOOL(tok == 3 || tok == 6, "mixed non-finite sampled excluded tok=%d", tok);
-            if (ci == 1 || ci == 2) PHILOX_CHECK_BOOL(tok == 0 && gn == 0.0f, "all non-finite case %d got tok=%d gn=%.6g", ci, tok, gn);
-            if (ci == 4) PHILOX_CHECK_BOOL(tok == 1, "extreme finite T=%.2f expected tok=1 got %d", temps[ti], tok);
+            uint32_t rev_off = h_off_out[1];
+            uint32_t rev_word = h_word_out[1];
+            // Kernel filters logits with isfinite(lv): both all -INFINITY (e.g., all tokens
+            // masked out) and all NAN have zero finite candidates and must fail closed with
+            // tok=-1 and revidx=(0xFFFFFFFF, 0xFFFFFFFF) rather than silently emitting token 0.
+            if (ci == 1 || ci == 2) {
+                PHILOX_CHECK_BOOL(tok == -1 && gn == 0.0f && rev_off == 0xFFFFFFFFu && rev_word == 0xFFFFFFFFu,
+                                  "all non-finite case %d got tok=%d gn=%.6g rev=(0x%x,0x%x)",
+                                  ci, tok, gn, rev_off, rev_word);
+            } else {
+                uint32_t exp_off = 0u;
+                uint32_t exp_word = 0u;
+                cpu_revidx((uint32_t)tok, (uint32_t)V, &exp_off, &exp_word);
+                PHILOX_CHECK_BOOL(tok >= 0 && tok < V && std::isfinite(gn) &&
+                                  rev_off == exp_off && rev_word == exp_word,
+                                  "fp case %d T=%.2f invalid tok=%d gn=%.6g rev=(%u,%u) exp=(%u,%u)",
+                                  ci, temps[ti], tok, gn, rev_off, rev_word, exp_off, exp_word);
+                if (ci == 0) PHILOX_CHECK_BOOL(tok == 3 || tok == 6, "mixed non-finite sampled excluded tok=%d", tok);
+                if (ci == 4) PHILOX_CHECK_BOOL(tok == 1, "extreme finite T=%.2f expected tok=1 got %d", temps[ti], tok);
+            }
         }
     }
     cudaFree(d_logits);
     cudaFree(d_tok_buf);
     cudaFree(d_g_buf);
-    std::printf("PASS: FP special-case checks (NaN/+-Inf temp & logits, subnormals, +-0.0, FLT_MAX at T=0.37/1.73, canaries)\n");
+    cudaFree(d_off_buf);
+    cudaFree(d_word_buf);
+    std::printf("PASS: FP special-case checks (NaN/+-Inf temp & logits -> -1/0xFFFFFFFF sentinel, subnormals, +-0.0, FLT_MAX at T=0.37/1.73, canaries)\n");
     return true;
 }
 

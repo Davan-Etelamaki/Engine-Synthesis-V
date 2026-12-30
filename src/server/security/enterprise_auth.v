@@ -231,8 +231,16 @@ pub fn (s &HotTokenStore) verify_metrics_token(candidate string) bool {
 }
 
 pub fn (mut s HotTokenStore) reload_http_token_from_file(path string) ! {
-	raw := os.read_file(path)!
-	tok := raw.trim_space()
+	if path.len == 0 || path.contains('\x00') || (path.len > 1 && path.ends_with('/')) {
+		return error('invalid token file path: ${path}')
+	}
+	reader := get_safe_policy_file_reader()
+	raw := if reader != unsafe { nil } {
+		reader(os.dir(path), os.file_name(path), u64(64 * 1024), 'http_token_file')!
+	} else {
+		read_regular_file_bounded_fallback(path, u64(64 * 1024), 'http_token_file')!
+	}
+	tok := raw.bytestr().trim_space()
 	if tok.len == 0 {
 		return error('empty token file: ${path}')
 	}
@@ -1010,142 +1018,9 @@ pub fn required_scope_for_route(method string, raw_path string) ApiKeyScope {
 }
 
 // ============================================================================
-// Security Subset (A1-#111): Policy Dir SHA-256 Integrity, AF_VSOCK Deny,
-// Dual-Cuckoo AntiReplayWindow, and NO_PROXY Loopback Bypass
+// Security Subset (A1-#111): AF_VSOCK Deny, Dual-Cuckoo AntiReplayWindow,
+// and NO_PROXY Loopback Bypass (policy dir SHA-256 moved to policy_file_hash.v)
 // ============================================================================
-
-const policy_dir_max_depth = 16
-const policy_dir_max_dirs = 1024
-const policy_dir_max_files = 4096
-const policy_dir_max_file_bytes = u64(16 * 1024 * 1024)
-const policy_dir_max_total_bytes = u64(64 * 1024 * 1024)
-const policy_dir_read_chunk_bytes = 64 * 1024
-
-fn collect_policy_dir_files_with_limits(base string, rel string, depth int, max_depth int, mut dir_count &int, max_dirs int, max_files int, max_file_bytes u64, mut out []string) ! {
-	if depth > max_depth {
-		return error('policy directory exceeds max depth ${max_depth}')
-	}
-	cur := if rel.len == 0 { base } else { os.join_path(base, rel) }
-	entries := os.ls(cur)!
-	for name in entries {
-		child_rel := if rel.len == 0 { name } else { '${rel}/${name}' }
-		full := os.join_path(base, child_rel)
-		st := os.lstat(full)!
-		ftype := st.mode & 0o170000
-		if ftype == 0o120000 {
-			return error('policy directory rejects symlink: ${child_rel}')
-		}
-		if ftype == 0o040000 {
-			if *dir_count >= max_dirs {
-				return error('policy directory exceeds max directory count ${max_dirs}')
-			}
-			unsafe {
-				*dir_count += 1
-			}
-			collect_policy_dir_files_with_limits(base, child_rel, depth + 1, max_depth,
-				mut dir_count, max_dirs, max_files, max_file_bytes, mut out)!
-		} else if ftype == 0o100000 {
-			if out.len >= max_files {
-				return error('policy directory exceeds max file count ${max_files}')
-			}
-			if st.size > max_file_bytes {
-				return error('policy file exceeds max size ${max_file_bytes}: ${child_rel}')
-			}
-			out << child_rel
-		} else {
-			return error('policy directory rejects non-regular entry: ${child_rel}')
-		}
-	}
-}
-
-fn collect_policy_dir_files(base string, rel string, mut out []string) ! {
-	mut dir_count := 0
-	collect_policy_dir_files_with_limits(base, rel, 0, policy_dir_max_depth, mut &dir_count,
-		policy_dir_max_dirs, policy_dir_max_files, policy_dir_max_file_bytes, mut out)!
-}
-
-fn hash_policy_file_bounded(full string, rel string, max_file_bytes u64, mut total_bytes &u64, max_total_bytes u64) !(u64, string) {
-	st := os.lstat(full)!
-	if (st.mode & 0o170000) != 0o100000 {
-		return error('policy file changed to non-regular entry: ${rel}')
-	}
-	if st.size > max_file_bytes {
-		return error('policy file exceeds max size ${max_file_bytes}: ${rel}')
-	}
-	mut f := os.open(full)!
-	defer {
-		f.close()
-	}
-	mut h := sha256.new()
-	mut buf := []u8{len: policy_dir_read_chunk_bytes}
-	mut read_bytes := u64(0)
-	for {
-		n := f.read(mut buf) or {
-			if err is os.Eof {
-				break
-			}
-			return error('policy file read failed: ${rel}')
-		}
-		if n <= 0 {
-			break
-		}
-		got := u64(n)
-		if got > max_file_bytes || read_bytes > max_file_bytes - got {
-			return error('policy file exceeds max size ${max_file_bytes}: ${rel}')
-		}
-		if got > max_total_bytes || *total_bytes > max_total_bytes - got {
-			return error('policy directory exceeds max total size ${max_total_bytes}')
-		}
-		read_bytes += got
-		unsafe {
-			*total_bytes += got
-		}
-		h.write(buf[..n])!
-	}
-	return read_bytes, h.sum([]).hex()
-}
-
-// compute_dir_sha256_manifest hashes every regular file under dir_path in sorted
-// relative path order, rejecting symlinks, special files, and oversized trees fail-closed.
-pub fn compute_dir_sha256_manifest(dir_path string) !string {
-	if dir_path.trim_space().len == 0 {
-		return error('policy directory does not exist: ${dir_path}')
-	}
-	root_st := os.lstat(dir_path) or {
-		return error('policy directory does not exist: ${dir_path}')
-	}
-	root_type := root_st.mode & 0o170000
-	if root_type == 0o120000 {
-		return error('policy directory root must not be a symlink: ${dir_path}')
-	}
-	if root_type != 0o040000 {
-		return error('policy directory does not exist: ${dir_path}')
-	}
-	mut files := []string{}
-	collect_policy_dir_files(dir_path, '', mut files)!
-	files.sort()
-	mut agg := sha256.new()
-	mut total_bytes := u64(0)
-	for rel in files {
-		full := os.join_path(dir_path, rel)
-		flen, fh := hash_policy_file_bounded(full, rel, policy_dir_max_file_bytes,
-			mut &total_bytes, policy_dir_max_total_bytes)!
-		rec := '${rel}\x00${flen}\x00${fh}\n'
-		agg.write(rec.bytes())!
-	}
-	return agg.sum([]).hex()
-}
-
-pub fn verify_dir_sha256_manifest(dir_path string, expected_hex string) ! {
-	exp := expected_hex.trim_space().to_lower()
-	if exp.len != 64 {
-		return error('expected policy manifest SHA-256 must be 64 hex chars')
-	}
-	actual := compute_dir_sha256_manifest(dir_path)!
-	if !constant_time_eq(actual, exp) {
-		return error('policy directory integrity check failed')
-	}
-}
 
 pub const af_vsock_family = 40
 
@@ -1402,86 +1277,187 @@ pub fn should_bypass_proxy_for_host(raw_host string, no_proxy_env string) bool {
 	return false
 }
 
-// Diagnostic escaping helpers for C0/C1, Cf, Cs, Zl/Zp, Default_Ignorable_Code_Point,
-// and invalid UTF-8 bytes (used by input_security_guards.v).
-fn is_unsafe_diagnostic_cp(cp u32) bool {
-	if cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f) || cp == 0x2028 || cp == 0x2029
-		|| (cp >= 0xd800 && cp <= 0xdfff) {
+// Depth-limit JSON shape detection and escaped-delimiter decoding helpers
+// shared with input_security_guards.v (diagnostic helpers live in policy_file_hash.v).
+fn is_ascii_ws_byte(b u8) bool {
+	return b == ` ` || b == `\t` || b == `\n` || b == `\r`
+}
+
+fn is_json_key_lead_at(low string, pos int) bool {
+	if pos >= low.len {
+		return false
+	}
+	if low[pos] == `"` {
 		return true
 	}
-	return cp in [u32(0x00ad), 0x034f, 0x061c, 0x06dd, 0x070f, 0x08e2, 0x180e, 0x3164, 0xfeff,
-		0xffa0, 0x110bd, 0x110cd] || (cp >= 0x0600 && cp <= 0x0605)
-		|| (cp >= 0x0890 && cp <= 0x0891) || (cp >= 0x115f && cp <= 0x1160)
-		|| (cp >= 0x17b4 && cp <= 0x17b5) || (cp >= 0x200b && cp <= 0x200f)
-		|| (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2060 && cp <= 0x206f)
-		|| (cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0xfff9 && cp <= 0xfffb)
-		|| (cp >= 0x13430 && cp <= 0x1343f) || (cp >= 0x1bca0 && cp <= 0x1bca3)
-		|| (cp >= 0x1d173 && cp <= 0x1d17a) || (cp >= 0xe0000 && cp <= 0xe0fff)
+	if low[pos] != `\\` {
+		return false
+	}
+	mut k := pos
+	for k < low.len && low[k] == `\\` {
+		k++
+	}
+	if k < low.len && low[k] == `"` {
+		return true
+	}
+	return k + 5 <= low.len && low[k..k + 5] == 'u0022'
 }
 
-fn decode_diag_utf8(raw string, i int) (u32, int) {
-	b0 := raw[i]
-	if (b0 & 0xe0) == 0xc0 && b0 >= 0xc2 && i + 1 < raw.len && (raw[i + 1] & 0xc0) == 0x80 {
-		return (u32(b0 & 0x1f) << 6) | u32(raw[i + 1] & 0x3f), 2
+fn is_u_escaped_open_at(low string, pos int) bool {
+	if pos >= low.len || low[pos] != `\\` {
+		return false
 	}
-	if (b0 & 0xf0) == 0xe0 && i + 2 < raw.len && (raw[i + 1] & 0xc0) == 0x80
-		&& (raw[i + 2] & 0xc0) == 0x80 {
-		cp := (u32(b0 & 0x0f) << 12) | (u32(raw[i + 1] & 0x3f) << 6) | u32(raw[i + 2] & 0x3f)
-		return if cp >= 0x0800 { cp, 3 } else { u32(0), 0 }
+	mut k := pos
+	for k < low.len && low[k] == `\\` {
+		k++
 	}
-	if (b0 & 0xf8) == 0xf0 && b0 <= 0xf4 && i + 3 < raw.len && (raw[i + 1] & 0xc0) == 0x80
-		&& (raw[i + 2] & 0xc0) == 0x80 && (raw[i + 3] & 0xc0) == 0x80 {
-		cp := (u32(b0 & 0x07) << 18) | (u32(raw[i + 1] & 0x3f) << 12) |
-			(u32(raw[i + 2] & 0x3f) << 6) | u32(raw[i + 3] & 0x3f)
-		return if cp >= 0x10000 && cp <= 0x10ffff { cp, 4 } else { u32(0), 0 }
+	if k + 5 > low.len {
+		return false
 	}
-	return 0, 0
+	u4 := low[k..k + 5]
+	return u4 == 'u007b' || u4 == 'u005b'
 }
 
-fn escape_unsafe_diagnostic_runes(raw string, max_chars int, keep_ws bool) string {
-	if raw.len == 0 {
-		return raw
+fn looks_like_json_or_u_bounds(trimmed string) bool {
+	if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+		|| (trimmed.starts_with('[') && trimmed.ends_with(']')) {
+		return true
 	}
-	mut sb := strings.new_builder(raw.len)
+	if !trimmed.contains('\\u00') {
+		return false
+	}
+	low := ascii_lower_str(trimmed)
+	has_open := is_u_escaped_open_at(low, 0)
+	has_close := low.ends_with('\\u007d') || low.ends_with('\\u005d')
+	return has_open && has_close
+}
+
+fn has_json_kv_marker(low string) bool {
+	if !low.contains(':') && !low.contains('\\u003a') {
+		return false
+	}
+	for i := 0; i < low.len; i++ {
+		c := low[i]
+		if c == `\\` {
+			mut k := i
+			for k < low.len && low[k] == `\\` {
+				k++
+			}
+			if k + 5 <= low.len {
+				u4 := low[k..k + 5]
+				if u4 == 'u007b' || u4 == 'u005b' {
+					mut j := k + 5
+					for j < low.len && is_ascii_ws_byte(low[j]) {
+						j++
+					}
+					if u4 == 'u007b' && is_json_key_lead_at(low, j) {
+						return true
+					}
+					if u4 == 'u005b' && j < low.len
+						&& (low[j] == `{` || low[j] == `[` || is_u_escaped_open_at(low, j)) {
+						return true
+					}
+				}
+			}
+			i = k - 1
+			continue
+		}
+		if c == `{` || c == `[` {
+			mut j := i + 1
+			for j < low.len && is_ascii_ws_byte(low[j]) {
+				j++
+			}
+			if c == `{` && is_json_key_lead_at(low, j) {
+				return true
+			}
+			if c == `[` && j < low.len
+				&& (low[j] == `{` || low[j] == `[` || is_u_escaped_open_at(low, j)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+fn looks_like_json_at_depth_limit(raw string) bool {
+	tr := raw.trim_space()
+	if tr.len < 3 {
+		return false
+	}
+	low := ascii_lower_str(tr)
+	has_colon := low.contains(':') || low.contains('\\u003a')
+	if tr.starts_with('{') && tr.ends_with('}') && has_colon {
+		return true
+	}
+	if tr.starts_with('[') && tr.ends_with(']') {
+		inner := tr[1..tr.len - 1].trim_space()
+		return inner.starts_with('{') || inner.starts_with('[') || has_json_kv_marker(low)
+	}
+	return has_json_kv_marker(low)
+}
+
+fn decode_json_u_delim(hex4 string) (u8, bool) {
+	return match hex4.to_lower() {
+		'0022' { u8(0x22), true }
+		'003a' { u8(0x3a), true }
+		'005c' { u8(0x5c), true }
+		'007b' { u8(0x7b), true }
+		'007d' { u8(0x7d), true }
+		'005b' { u8(0x5b), true }
+		'005d' { u8(0x5d), true }
+		else { u8(0), false }
+	}
+}
+
+fn unescape_json_u_delims(s string) (string, bool) {
+	if !s.contains('\\u00') {
+		return s, false
+	}
+	mut sb := strings.new_builder(s.len)
+	mut changed := false
 	mut i := 0
-	mut emitted := 0
-	mut truncated := false
-	for i < raw.len {
-		b0 := raw[i]
-		mut tok := ''
-		mut chars := 1
-		if b0 < 0x80 {
-			tok = if is_unsafe_diagnostic_cp(u32(b0)) && !(keep_ws && b0 in [`\n`, `\t`]) {
-				'\\u${u32(b0):04x}'
-			} else {
-				raw[i..i + 1]
+	for i < s.len {
+		if s[i] == `\\` && i + 1 < s.len {
+			mut bs_end := i
+			for bs_end < s.len && s[bs_end] == `\\` {
+				bs_end++
 			}
-			chars = tok.len
-			i++
-		} else {
-			cp, n := decode_diag_utf8(raw, i)
-			if n == 0 {
-				tok = '\\x${b0:02x}'
-				chars = 4
-				i++
-			} else if is_unsafe_diagnostic_cp(cp) {
-				tok = if cp <= 0xffff { '\\u${cp:04x}' } else { '\\u{${cp:x}}' }
-				chars = tok.len
-				i += n
-			} else {
-				tok = raw[i..i + n]
-				i += n
+			if bs_end + 5 <= s.len && s[bs_end] == `u` {
+				ch, ok := decode_json_u_delim(s[bs_end + 1..bs_end + 5])
+				if ok {
+					bs_count := bs_end - i
+					keep_bs := if bs_count > 2 { bs_count - 2 } else { 0 }
+					for _ in 0 .. keep_bs {
+						sb.write_u8(`\\`)
+					}
+					sb.write_u8(ch)
+					changed = true
+					i = bs_end + 5
+					continue
+				}
+			}
+			sb.write_string(s[i..bs_end])
+			i = bs_end
+			continue
+		}
+		sb.write_u8(s[i])
+		i++
+	}
+	if !changed {
+		return s, false
+	}
+	return sb.str(), true
+}
+
+fn redact_u_escaped_or_flat(seg string, scrubber &SecretScrubber, depth int, has_u_colon bool) string {
+	if has_u_colon && depth < max_redact_recursion_depth {
+		unesc_u, ok_u := unescape_json_u_delims(seg)
+		if ok_u {
+			red_u := redact_embedded_json_and_flat(unesc_u, scrubber, depth + 1)
+			if red_u != redact_flat_secrets(unesc_u, scrubber) {
+				return red_u
 			}
 		}
-		if max_chars > 0 && emitted + chars > max_chars {
-			truncated = true
-			break
-		}
-		sb.write_string(tok)
-		emitted += chars
 	}
-	if truncated {
-		sb.write_string('...')
-	}
-	return sb.str()
+	return redact_flat_secrets(seg, scrubber)
 }

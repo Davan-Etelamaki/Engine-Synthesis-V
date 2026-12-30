@@ -4,6 +4,7 @@
 // Non-sm_120a targets (sm_89 / sm_87) automatically fall back to lossless FP16 WMMA/MMA kernels.
 #include "es_kernels/nemochonk.h"
 #include "nc_moe_mxfp4_common.cuh"
+#include "nc_moe_mxfp4_det.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -510,7 +511,7 @@ nc_moe_mxfp4_w1_fp4tc_kernel(
 #endif
 }
 
-template <bool SORTED_ACT, int M_TILE, int N_TILE, bool DET_PARTIALS>
+template <bool SORTED_ACT, int M_TILE, int N_TILE>
 __global__ void __launch_bounds__(Fp4TcCfg<M_TILE, N_TILE>::kThreads, Fp4TcCfg<M_TILE, N_TILE>::kMinCtas)
 nc_moe_mxfp4_w2_fp4tc_kernel(
     const half* __restrict__ act_in_f16,
@@ -523,7 +524,6 @@ nc_moe_mxfp4_w2_fp4tc_kernel(
     void* const* __restrict__ w2_w_ptrs,
     void* const* __restrict__ w2_sc_ptrs,
     float* __restrict__ out_sum_f32,
-    int32_t top_k,
     int32_t moe_inter,
     int32_t latent_dim,
     int32_t split_k,
@@ -551,14 +551,12 @@ nc_moe_mxfp4_w2_fp4tc_kernel(
     const int groups_per_split = (num_groups + split_k - 1) / split_k;
     const int g_start = (int)blockIdx.z * groups_per_split;
     if (!w_base || !sc_base || g_start >= num_groups) {
-        if constexpr (DET_PARTIALS) {
-            for (int idx = threadIdx.x; idx < tile_m * N_TILE; idx += Cfg::kThreads) {
-                const int m = idx / N_TILE;
-                const int n = n_base + (idx & (N_TILE - 1));
-                if (n < latent_dim) {
-                    const int64_t rk = (int64_t)sorted_rk[start + t_base + m];
-                    atomicExch(&out_sum_f32[(rk * split_k + split_z) * latent_dim + n], 0.0f);
-                }
+        for (int idx = threadIdx.x; idx < tile_m * N_TILE; idx += Cfg::kThreads) {
+            const int m = idx / N_TILE;
+            const int n = n_base + (idx & (N_TILE - 1));
+            if (n < latent_dim) {
+                const int64_t rk = (int64_t)sorted_rk[start + t_base + m];
+                nc_mxfp4_store_det_f32(out_sum_f32, (rk * split_k + split_z) * latent_dim + n, 0.0f);
             }
         }
         return;
@@ -573,7 +571,6 @@ nc_moe_mxfp4_w2_fp4tc_kernel(
     __shared__ alignas(16) uint8_t sh_sfb[Cfg::kStages][2][N_TILE];
 #endif
     __shared__ int32_t sh_rk[M_TILE];
-    __shared__ int32_t sh_r[M_TILE];
     __shared__ float sh_wt[M_TILE];
 
 #if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
@@ -597,25 +594,18 @@ nc_moe_mxfp4_w2_fp4tc_kernel(
             }
             acc *= wt;
         }
-        if constexpr (DET_PARTIALS) {
-            atomicExch(&out_sum_f32[((int64_t)rk * split_k + split_z) * latent_dim + n], acc);
-        } else if (acc != 0.0f) {
-            atomicAdd(&out_sum_f32[(int64_t)(rk / top_k) * latent_dim + n], acc);
-        }
+        nc_mxfp4_store_det_f32(out_sum_f32, ((int64_t)rk * split_k + split_z) * latent_dim + n, acc);
     }
     (void)sh_rk;
-    (void)sh_r;
     (void)sh_wt;
 #else
     for (int i = threadIdx.x; i < M_TILE; i += Cfg::kThreads) {
         if (i < tile_m) {
             const int rk = sorted_rk[start + t_base + i];
             sh_rk[i] = rk;
-            sh_r[i] = rk / top_k;
             sh_wt[i] = moe_weights[rk];
         } else {
             sh_rk[i] = 0;
-            sh_r[i] = 0;
             sh_wt[i] = 0.0f;
         }
     }
@@ -789,42 +779,24 @@ nc_moe_mxfp4_w2_fp4tc_kernel(
             const int gn1 = gn0 + 1;
             if (gm0 < tile_m) {
                 const float wt = sh_wt[gm0];
-                if constexpr (DET_PARTIALS) {
-                    const int64_t row_off = ((int64_t)sh_rk[gm0] * split_k + split_z) * latent_dim;
-                    const float v0 = (wt != 0.0f) ? (c[mi][ni][0] * wt) : 0.0f;
-                    const float v1 = (wt != 0.0f) ? (c[mi][ni][1] * wt) : 0.0f;
-                    if (vec2_ok && gn1 < latent_dim) nc_mxfp4_st_v2_f32(&out_sum_f32[row_off + gn0], v0, v1);
-                    else {
-                        if (gn0 < latent_dim) out_sum_f32[row_off + gn0] = v0;
-                        if (gn1 < latent_dim) out_sum_f32[row_off + gn1] = v1;
-                    }
-                } else if (wt != 0.0f) {
-                    const int64_t row_off = (int64_t)sh_r[gm0] * latent_dim;
-                    if (vec2_ok && gn1 < latent_dim) nc_mxfp4_red_add_v2_f32(&out_sum_f32[row_off + gn0], c[mi][ni][0] * wt, c[mi][ni][1] * wt);
-                    else {
-                        if (gn0 < latent_dim) nc_mxfp4_red_add_f32(&out_sum_f32[row_off + gn0], c[mi][ni][0] * wt);
-                        if (gn1 < latent_dim) nc_mxfp4_red_add_f32(&out_sum_f32[row_off + gn1], c[mi][ni][1] * wt);
-                    }
+                const int64_t row_off = ((int64_t)sh_rk[gm0] * split_k + split_z) * latent_dim;
+                const float v0 = (wt != 0.0f) ? (c[mi][ni][0] * wt) : 0.0f;
+                const float v1 = (wt != 0.0f) ? (c[mi][ni][1] * wt) : 0.0f;
+                if (vec2_ok && gn1 < latent_dim) nc_mxfp4_st_v2_f32(&out_sum_f32[row_off + gn0], v0, v1);
+                else {
+                    if (gn0 < latent_dim) out_sum_f32[row_off + gn0] = v0;
+                    if (gn1 < latent_dim) out_sum_f32[row_off + gn1] = v1;
                 }
             }
             if (gm1 < tile_m) {
                 const float wt = sh_wt[gm1];
-                if constexpr (DET_PARTIALS) {
-                    const int64_t row_off = ((int64_t)sh_rk[gm1] * split_k + split_z) * latent_dim;
-                    const float v0 = (wt != 0.0f) ? (c[mi][ni][2] * wt) : 0.0f;
-                    const float v1 = (wt != 0.0f) ? (c[mi][ni][3] * wt) : 0.0f;
-                    if (vec2_ok && gn1 < latent_dim) nc_mxfp4_st_v2_f32(&out_sum_f32[row_off + gn0], v0, v1);
-                    else {
-                        if (gn0 < latent_dim) out_sum_f32[row_off + gn0] = v0;
-                        if (gn1 < latent_dim) out_sum_f32[row_off + gn1] = v1;
-                    }
-                } else if (wt != 0.0f) {
-                    const int64_t row_off = (int64_t)sh_r[gm1] * latent_dim;
-                    if (vec2_ok && gn1 < latent_dim) nc_mxfp4_red_add_v2_f32(&out_sum_f32[row_off + gn0], c[mi][ni][2] * wt, c[mi][ni][3] * wt);
-                    else {
-                        if (gn0 < latent_dim) nc_mxfp4_red_add_f32(&out_sum_f32[row_off + gn0], c[mi][ni][2] * wt);
-                        if (gn1 < latent_dim) nc_mxfp4_red_add_f32(&out_sum_f32[row_off + gn1], c[mi][ni][3] * wt);
-                    }
+                const int64_t row_off = ((int64_t)sh_rk[gm1] * split_k + split_z) * latent_dim;
+                const float v0 = (wt != 0.0f) ? (c[mi][ni][2] * wt) : 0.0f;
+                const float v1 = (wt != 0.0f) ? (c[mi][ni][3] * wt) : 0.0f;
+                if (vec2_ok && gn1 < latent_dim) nc_mxfp4_st_v2_f32(&out_sum_f32[row_off + gn0], v0, v1);
+                else {
+                    if (gn0 < latent_dim) out_sum_f32[row_off + gn0] = v0;
+                    if (gn1 < latent_dim) out_sum_f32[row_off + gn1] = v1;
                 }
             }
         }
@@ -832,34 +804,34 @@ nc_moe_mxfp4_w2_fp4tc_kernel(
 #endif
 }
 
-template <int M_TILE, bool DET_PARTIALS>
+template <int M_TILE>
 static void dispatch_w2_fp4tc_tile(
     dim3 grid, cudaStream_t cu_stream,
     const half* act_in_f16, const NcMoeGroupView& grp, const float* moe_weights,
     void* const* w2_w_ptrs, void* const* w2_sc_ptrs, float* scratch,
-    int32_t top_k, int32_t moe_inter, int32_t latent_dim, int32_t split_k,
+    int32_t moe_inter, int32_t latent_dim, int32_t split_k,
     int32_t swap_grid, bool sorted_act, bool use_n128) {
     if (use_n128) {
         const dim3 blk((uint32_t)Fp4TcCfg<M_TILE, 128>::kThreads);
         if (sorted_act) {
-            nc_moe_mxfp4_w2_fp4tc_kernel<true, M_TILE, 128, DET_PARTIALS><<<grid, blk, 0, cu_stream>>>(
+            nc_moe_mxfp4_w2_fp4tc_kernel<true, M_TILE, 128><<<grid, blk, 0, cu_stream>>>(
                 act_in_f16, grp.offsets, grp.sorted_rk, grp.wl_eid, grp.wl_tbase, grp.wl_total,
-                moe_weights, w2_w_ptrs, w2_sc_ptrs, scratch, top_k, moe_inter, latent_dim, split_k, swap_grid);
+                moe_weights, w2_w_ptrs, w2_sc_ptrs, scratch, moe_inter, latent_dim, split_k, swap_grid);
         } else {
-            nc_moe_mxfp4_w2_fp4tc_kernel<false, M_TILE, 128, DET_PARTIALS><<<grid, blk, 0, cu_stream>>>(
+            nc_moe_mxfp4_w2_fp4tc_kernel<false, M_TILE, 128><<<grid, blk, 0, cu_stream>>>(
                 act_in_f16, grp.offsets, grp.sorted_rk, grp.wl_eid, grp.wl_tbase, grp.wl_total,
-                moe_weights, w2_w_ptrs, w2_sc_ptrs, scratch, top_k, moe_inter, latent_dim, split_k, swap_grid);
+                moe_weights, w2_w_ptrs, w2_sc_ptrs, scratch, moe_inter, latent_dim, split_k, swap_grid);
         }
     } else {
         const dim3 blk((uint32_t)Fp4TcCfg<M_TILE, 64>::kThreads);
         if (sorted_act) {
-            nc_moe_mxfp4_w2_fp4tc_kernel<true, M_TILE, 64, DET_PARTIALS><<<grid, blk, 0, cu_stream>>>(
+            nc_moe_mxfp4_w2_fp4tc_kernel<true, M_TILE, 64><<<grid, blk, 0, cu_stream>>>(
                 act_in_f16, grp.offsets, grp.sorted_rk, grp.wl_eid, grp.wl_tbase, grp.wl_total,
-                moe_weights, w2_w_ptrs, w2_sc_ptrs, scratch, top_k, moe_inter, latent_dim, split_k, swap_grid);
+                moe_weights, w2_w_ptrs, w2_sc_ptrs, scratch, moe_inter, latent_dim, split_k, swap_grid);
         } else {
-            nc_moe_mxfp4_w2_fp4tc_kernel<false, M_TILE, 64, DET_PARTIALS><<<grid, blk, 0, cu_stream>>>(
+            nc_moe_mxfp4_w2_fp4tc_kernel<false, M_TILE, 64><<<grid, blk, 0, cu_stream>>>(
                 act_in_f16, grp.offsets, grp.sorted_rk, grp.wl_eid, grp.wl_tbase, grp.wl_total,
-                moe_weights, w2_w_ptrs, w2_sc_ptrs, scratch, top_k, moe_inter, latent_dim, split_k, swap_grid);
+                moe_weights, w2_w_ptrs, w2_sc_ptrs, scratch, moe_inter, latent_dim, split_k, swap_grid);
         }
     }
 }
@@ -912,34 +884,23 @@ void launch_w2_fp4tc(
     dim3 grid, dim3 block, cudaStream_t cu_stream, int32_t tile_m,
     const half* act_in_f16, const NcMoeGroupView& grp, const float* moe_weights,
     void* const* w2_w_ptrs, void* const* w2_sc_ptrs, float* scratch,
-    int32_t top_k, int32_t moe_inter, int32_t latent_dim, int32_t split_k,
-    int32_t swap_grid, bool sorted_act, bool use_n128, bool det_partials) {
+    int32_t moe_inter, int32_t latent_dim, int32_t split_k,
+    int32_t swap_grid, bool sorted_act, bool use_n128) {
     if (tile_m >= 64 && cur_dev_has_sm120_fp4tc()) {
         if (tile_m >= 128) {
-            if (det_partials) {
-                dispatch_w2_fp4tc_tile<128, true>(
-                    grid, cu_stream, act_in_f16, grp, moe_weights, w2_w_ptrs, w2_sc_ptrs,
-                    scratch, top_k, moe_inter, latent_dim, split_k, swap_grid, sorted_act, use_n128);
-            } else {
-                dispatch_w2_fp4tc_tile<128, false>(
-                    grid, cu_stream, act_in_f16, grp, moe_weights, w2_w_ptrs, w2_sc_ptrs,
-                    scratch, top_k, moe_inter, latent_dim, split_k, swap_grid, sorted_act, use_n128);
-            }
-        } else if (det_partials) {
-            dispatch_w2_fp4tc_tile<64, true>(
+            dispatch_w2_fp4tc_tile<128>(
                 grid, cu_stream, act_in_f16, grp, moe_weights, w2_w_ptrs, w2_sc_ptrs,
-                scratch, top_k, moe_inter, latent_dim, split_k, swap_grid, sorted_act, use_n128);
+                scratch, moe_inter, latent_dim, split_k, swap_grid, sorted_act, use_n128);
         } else {
-            dispatch_w2_fp4tc_tile<64, false>(
+            dispatch_w2_fp4tc_tile<64>(
                 grid, cu_stream, act_in_f16, grp, moe_weights, w2_w_ptrs, w2_sc_ptrs,
-                scratch, top_k, moe_inter, latent_dim, split_k, swap_grid, sorted_act, use_n128);
+                scratch, moe_inter, latent_dim, split_k, swap_grid, sorted_act, use_n128);
         }
         return;
     }
     launch_w2_wmma_tile(
         grid, block, cu_stream, tile_m, act_in_f16, grp, moe_weights, w2_w_ptrs, w2_sc_ptrs,
-        scratch, top_k, moe_inter, latent_dim, split_k, swap_grid, sorted_act, use_n128,
-        det_partials);
+        scratch, moe_inter, latent_dim, split_k, swap_grid, sorted_act, use_n128);
 }
 
 }  // namespace es_nc_mxfp4

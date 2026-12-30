@@ -67,7 +67,7 @@ validate_scorecard() {
         return 1
     fi
 
-    local fails=0
+    local fails=0 warnings=0
     local top_pf_err
     top_pf_err="$(jq -r '
         if (has("parity_failures") | not) then
@@ -100,6 +100,7 @@ validate_scorecard() {
     fi
 
     local arch
+    local -a vwgm_rows=()
     for arch in "${REQUIRED_ARCHES[@]}"; do
         local arch_err
         arch_err="$(jq -r --arg arch "${arch}" '
@@ -217,14 +218,163 @@ validate_scorecard() {
         if [[ "${arch_err}" != "OK" ]]; then
             echo "  [FAIL] [${arch}] ${arch_err}" >&2
             fails=$((fails + 1))
+            continue
         fi
+
+        # H459: validate optional sample_latencies_ms / latency_cv (fail-closed on malformed),
+        # emit non-silent bimodal / high-CV warnings (zero tolerance widening),
+        # check throughput-to-draft correlation-ratio drift when supplied, and emit
+        # (roofline_pct, cv) for the variance-weighted geometric-mean summary index.
+        local diag_line="" diag_kind="" diag_val="" diag_cv_in="" diag_samples=""
+        if ! diag_line="$(jq -r --arg arch "${arch}" '
+            def is_num: (type == "number") and (isnan | not) and (isinfinite | not);
+            def is_pos_num: is_num and (. > 0);
+            def has_tok($r): ($r | has("tokens_per_sec")) or ($r | has("tok_s"));
+            def get_tok($r): if ($r | has("tokens_per_sec")) then $r.tokens_per_sec else $r.tok_s end;
+            def has_acc($r): ($r | has("accepted_draft_ratio")) or ($r | has("draft_accept_ratio"));
+            def get_acc($r): if ($r | has("accepted_draft_ratio")) then $r.accepted_draft_ratio else $r.draft_accept_ratio end;
+            .architectures[$arch].rounds as $rs
+            | $rs[-2] as $prev
+            | $rs[-1] as $last
+            | ([range(0; ($rs | length)) as $i
+                | $rs[$i] as $r
+                | if ($r | has("sample_latencies_ms")) and (
+                    ($r.sample_latencies_ms | type) != "array"
+                    or ($r.sample_latencies_ms | length) < 2
+                    or (all($r.sample_latencies_ms[]; is_pos_num) | not)
+                  ) then
+                    "round[\($i)] invalid sample_latencies_ms (need >=2 finite positive numbers)"
+                  elif ($r | has("latency_cv")) and (($r.latency_cv | is_num | not) or $r.latency_cv < 0) then
+                    "round[\($i)] invalid latency_cv (need finite number >= 0)"
+                  elif ($r | has("tokens_per_sec")) and ($r.tokens_per_sec | is_pos_num | not) then
+                    "round[\($i)] invalid tokens_per_sec"
+                  elif ($r | has("tok_s")) and ($r.tok_s | is_pos_num | not) then
+                    "round[\($i)] invalid tok_s"
+                  elif ($r | has("tokens_per_sec")) and ($r | has("tok_s")) and ($r.tokens_per_sec != $r.tok_s) then
+                    "round[\($i)] conflicting tokens_per_sec=\($r.tokens_per_sec) vs tok_s=\($r.tok_s)"
+                  elif ($r | has("accepted_draft_ratio")) and (($r.accepted_draft_ratio | is_num | not) or $r.accepted_draft_ratio < 0 or $r.accepted_draft_ratio > 1.0) then
+                    "round[\($i)] invalid accepted_draft_ratio"
+                  elif ($r | has("draft_accept_ratio")) and (($r.draft_accept_ratio | is_num | not) or $r.draft_accept_ratio < 0 or $r.draft_accept_ratio > 1.0) then
+                    "round[\($i)] invalid draft_accept_ratio"
+                  elif ($r | has("accepted_draft_ratio")) and ($r | has("draft_accept_ratio")) and ($r.accepted_draft_ratio != $r.draft_accept_ratio) then
+                    "round[\($i)] conflicting accepted_draft_ratio=\($r.accepted_draft_ratio) vs draft_accept_ratio=\($r.draft_accept_ratio)"
+                  elif (has_tok($r) != has_acc($r)) then
+                    "round[\($i)] incomplete correlation pair (need both tokens_per_sec and accepted_draft_ratio)"
+                  else empty end] | join("; ")) as $val_errs
+            | (if ($last | has("latency_cv")) then $last.latency_cv else -1 end) as $cv_out
+            | (if ($last | has("sample_latencies_ms")) then ($last.sample_latencies_ms | map(tostring) | join(",")) else "" end) as $samp_out
+            | if ($val_errs | length) > 0 then
+                "ERR\t\($val_errs)"
+              elif (has_tok($prev) != has_tok($last)) then
+                "ERR\tincomplete correlation pair across final 2 rounds"
+              elif ((any($rs[]; has_tok(.))) and ((has_tok($prev) and has_tok($last)) | not)) then
+                "ERR\tincomplete correlation pair: present on earlier round but absent on final 2 rounds"
+              elif (has_tok($prev) and has_tok($last)) then
+                (get_tok($prev)) as $pt | (get_acc($prev)) as $pa
+                | (get_tok($last)) as $lt | (get_acc($last)) as $la
+                | if (($pa == 0) != ($la == 0)) then
+                    "ERR\tthroughput/draft correlation-ratio drift: zero vs non-zero accepted_draft_ratio (\($pa) vs \($la))"
+                  elif ($pa == 0) and ($la == 0) and (((($lt - $pt) | fabs) / $pt) * 100.0 > 15.0) then
+                    ((((($lt - $pt) | fabs) / $pt) * 100.0)) as $zp
+                    | "ERR\tthroughput/draft correlation-ratio drift (zero-draft)=\(($zp * 100 | round) / 100)% (> 15.0%)"
+                  elif ($pa > 0) and ((((($lt / $la) - ($pt / $pa)) | fabs) / ($pt / $pa)) * 100.0 > 15.0) then
+                    (((((($lt / $la) - ($pt / $pa)) | fabs) / ($pt / $pa)) * 100.0)) as $dp
+                    | "ERR\tthroughput/draft correlation-ratio drift=\(($dp * 100 | round) / 100)% (> 15.0%)"
+                  else
+                    "DATA\t\($last.roofline_pct)\t\($cv_out)\t\($samp_out)"
+                  end
+              else
+                "DATA\t\($last.roofline_pct)\t\($cv_out)\t\($samp_out)"
+              end
+        ' "${path}")"; then
+            echo "  [FAIL] [${arch}] jq diagnostic evaluation error" >&2
+            fails=$((fails + 1))
+            continue
+        fi
+        IFS=$'\t' read -r diag_kind diag_val diag_cv_in diag_samples <<< "${diag_line}"
+        if [[ "${diag_kind}" == "ERR" ]]; then
+            echo "  [FAIL] [${arch}] ${diag_val}" >&2
+            fails=$((fails + 1))
+            continue
+        elif [[ "${diag_kind}" != "DATA" || -z "${diag_val}" ]]; then
+            echo "  [FAIL] [${arch}] unexpected diagnostic output: ${diag_line}" >&2
+            fails=$((fails + 1))
+            continue
+        fi
+        local stat_line="" stat_cv="0" stat_warn=""
+        if [[ -n "${diag_samples}" || "${diag_cv_in}" != "-1" ]]; then
+            stat_line="$(awk -v cv_in="${diag_cv_in}" -v csv="${diag_samples}" '
+                BEGIN {
+                    n = (csv == "") ? 0 : split(csv, arr, ",")
+                    sum = 0.0
+                    for (i = 1; i <= n; i++) {
+                        x[i] = arr[i] + 0.0
+                        sum += x[i]
+                    }
+                    mu = (n > 0) ? sum / n : 0.0
+                    m2 = 0.0
+                    m3 = 0.0
+                    m4 = 0.0
+                    for (i = 1; i <= n; i++) {
+                        d = x[i] - mu
+                        m2 += d * d
+                        m3 += d * d * d
+                        m4 += d * d * d * d
+                    }
+                    m2 = (n > 0) ? m2 / n : 0.0
+                    m3 = (n > 0) ? m3 / n : 0.0
+                    m4 = (n > 0) ? m4 / n : 0.0
+                    sd = sqrt(m2)
+                    cv = (mu > 0.0) ? sd / mu : 0.0
+                    if (cv_in + 0.0 >= 0.0 && cv_in + 0.0 > cv) cv = cv_in + 0.0
+                    bimodal = 0
+                    if (n >= 4 && m2 > 0.0) {
+                        skew = m3 / (m2 * sd)
+                        g2 = (m4 / (m2 * m2)) - 3.0
+                        denom = g2 + (3.0 * (n - 1) * (n - 1)) / ((n - 2) * (n - 3))
+                        if (denom > 0.0) {
+                            bc = (skew * skew + 1.0) / denom
+                            if (bc > 0.5556) bimodal = 1
+                        }
+                    }
+                    warn = ""
+                    if (cv >= 0.15 || bimodal == 1) {
+                        warn = sprintf("bimodal/high-CV latency detected (cv=%.4f, bimodal=%d, n=%d)", cv, bimodal, n)
+                    }
+                    printf "%.6f\t%s\n", cv, warn
+                }
+            ')"
+            IFS=$'\t' read -r stat_cv stat_warn <<< "${stat_line}"
+        fi
+        if [[ -n "${stat_warn}" ]]; then
+            echo "  [WARN] [${arch}] ${stat_warn}" >&2
+            warnings=$((warnings + 1))
+        fi
+        vwgm_rows+=("${diag_val}"$'\t'"${stat_cv}")
     done
 
     if [[ "${fails}" -gt 0 ]]; then
         echo "VERDICT: RED (plateau scorecard failed: ${fails} violation(s))" >&2
         return 1
     fi
-    echo "VERDICT: GREEN (all 8 architectures >= 2 full-scale matched rounds, plateaued/roofline-bound, 0 parity failures)"
+    local vwgm_val="0.00"
+    if (( ${#vwgm_rows[@]} > 0 )); then
+        vwgm_val="$(printf '%s\n' "${vwgm_rows[@]}" | awk '
+            {
+                r = $1 + 0.0
+                cv = $2 + 0.0
+                if (r <= 0.0) { has_zero = 1; next }
+                w = 1.0 / (1.0 + cv * cv)
+                wsum += w
+                wlnsum += w * log(r)
+            }
+            END {
+                if (has_zero || wsum <= 0.0) printf "0.00\n"
+                else printf "%.2f\n", exp(wlnsum / wsum)
+            }
+        ')"
+    fi
+    echo "VERDICT: GREEN (all 8 architectures >= 2 full-scale matched rounds, plateaued/roofline-bound, 0 parity failures; vw_geomean_roofline_pct=${vwgm_val}, warnings=${warnings})"
     return 0
 }
 
@@ -291,6 +441,84 @@ run_cps_self_test() {
     }
     echo "  [PASS] Positive control 4 (roofline_pct matches achieved_tflops / roofline_tflops_bound): GREEN"
 
+    # H459 Positive control 5: unimodal low-CV samples + consistent tok/s-vs-draft ratio + VWGM index
+    cps_make_fixture "${td}/pos_h459.json" '
+        .architectures.qwen_image_21.rounds[0].tokens_per_sec = 100.0
+        | .architectures.qwen_image_21.rounds[0].accepted_draft_ratio = 0.50
+        | .architectures.qwen_image_21.rounds[1].tokens_per_sec = 118.0
+        | .architectures.qwen_image_21.rounds[1].accepted_draft_ratio = 0.60
+        | .architectures.qwen_image_21.rounds[1].sample_latencies_ms = [99.0, 100.0, 100.0, 101.0]
+    '
+    local h459_pos_out=""
+    if ! h459_pos_out="$(validate_scorecard "${td}/pos_h459.json" 2>&1)"; then
+        echo "SELF-TEST FAIL: positive control 5 (H459 unimodal + correlated tok/s) failed: ${h459_pos_out}" >&2
+        return 1
+    fi
+    if [[ "${h459_pos_out}" == *"[WARN]"* ]] || [[ "${h459_pos_out}" != *"vw_geomean_roofline_pct="* ]]; then
+        echo "SELF-TEST FAIL: positive control 5 unexpected WARN or missing vw_geomean_roofline_pct: ${h459_pos_out}" >&2
+        return 1
+    fi
+    echo "  [PASS] Positive control 5 (H459 unimodal samples, correlated tok/s-vs-draft, VWGM emitted): GREEN"
+
+    # H459 bimodal / high-CV warning arm (non-silent warning + zero tolerance widening)
+    cps_make_fixture "${td}/warn_bimodal.json" '.architectures.sd15.rounds[1].sample_latencies_ms = [10.0, 10.0, 190.0, 190.0]'
+    local h459_warn_out="" h459_base_out="" h459_base_gm="" h459_warn_gm=""
+    h459_base_out="$(validate_scorecard "${td}/pos_delta.json" 2>&1)"
+    if ! h459_warn_out="$(validate_scorecard "${td}/warn_bimodal.json" 2>&1)"; then
+        echo "SELF-TEST FAIL: bimodal warning arm should stay GREEN when hard gates pass: ${h459_warn_out}" >&2
+        return 1
+    fi
+    if [[ "${h459_warn_out}" != *"[WARN] [sd15] bimodal/high-CV"* ]] || [[ "${h459_warn_out}" != *"warnings=1"* ]]; then
+        echo "SELF-TEST FAIL: bimodal/high-CV warning did not fire non-silently: ${h459_warn_out}" >&2
+        return 1
+    fi
+    h459_base_gm="$(printf '%s\n' "${h459_base_out}" | sed -n 's/.*vw_geomean_roofline_pct=\([0-9.]*\).*/\1/p')"
+    h459_warn_gm="$(printf '%s\n' "${h459_warn_out}" | sed -n 's/.*vw_geomean_roofline_pct=\([0-9.]*\).*/\1/p')"
+    # sd15 has the lowest roofline_pct (58.0); adding high variance MUST down-weight sd15 and raise VWGM.
+    if ! awk -v b="${h459_base_gm}" -v w="${h459_warn_gm}" 'BEGIN { exit (b > 0 && w > b) ? 0 : 1 }'; then
+        echo "SELF-TEST FAIL: VWGM did not down-weight noisy low-roofline sd15 (base=${h459_base_gm}, noisy=${h459_warn_gm})" >&2
+        return 1
+    fi
+    echo "  [PASS] H459 bimodal/high-CV warning fired non-silently and VWGM down-weighted noisy arch (${h459_base_gm} -> ${h459_warn_gm})"
+
+    # H459 zero-roofline VWGM edge check (must not crash log(0))
+    cps_make_fixture "${td}/pos_zero_roof.json" '.architectures.sd15.rounds[1].achieved_tflops = 0.0001 | .architectures.sd15.rounds[1].roofline_pct = 0.0'
+    local h459_zero_out=""
+    if ! h459_zero_out="$(validate_scorecard "${td}/pos_zero_roof.json" 2>&1)" || [[ "${h459_zero_out}" != *"vw_geomean_roofline_pct=0.00"* ]]; then
+        echo "SELF-TEST FAIL: H459 zero-roofline VWGM edge failed: ${h459_zero_out}" >&2
+        return 1
+    fi
+    echo "  [PASS] H459 zero-roofline VWGM edge returns 0.00 safely"
+
+    # H459 review regressions: [1,2,3,4] has bimodal=0 (SAS finite-sample BC),
+    # 2-round [100, 65] speedup with roofline>=70 emits zero [WARN], and low-CV n=16 bimodal fires bimodal=1.
+    cps_make_fixture "${td}/pos_1234.json" '.architectures.sd15.rounds[1].sample_latencies_ms = [1.0, 2.0, 3.0, 4.0]'
+    local h459_1234_out=""
+    h459_1234_out="$(validate_scorecard "${td}/pos_1234.json" 2>&1)" || { echo "SELF-TEST FAIL: [1,2,3,4] failed: ${h459_1234_out}" >&2; return 1; }
+    if [[ "${h459_1234_out}" != *"bimodal=0"* ]]; then
+        echo "SELF-TEST FAIL: [1,2,3,4] falsely flagged bimodal=1: ${h459_1234_out}" >&2
+        return 1
+    fi
+    cps_make_fixture "${td}/pos_lowcv_unif.json" '.architectures.sd15.rounds[1].sample_latencies_ms = [100.0, 101.0, 102.0, 103.0]'
+    local h459_unif_out=""
+    if ! h459_unif_out="$(validate_scorecard "${td}/pos_lowcv_unif.json" 2>&1)" || [[ "${h459_unif_out}" == *"[WARN]"* ]]; then
+        echo "SELF-TEST FAIL: [100,101,102,103] falsely warned: ${h459_unif_out}" >&2
+        return 1
+    fi
+    cps_make_fixture "${td}/pos_speedup.json" '.architectures.flux3_klein.rounds[0].latency_ms = 100.0 | .architectures.flux3_klein.rounds[1].latency_ms = 65.0 | .architectures.flux3_klein.rounds[1].achieved_tflops = 247.5 | .architectures.flux3_klein.rounds[1].roofline_pct = 75.0'
+    local h459_spd_out=""
+    if ! h459_spd_out="$(validate_scorecard "${td}/pos_speedup.json" 2>&1)" || [[ "${h459_spd_out}" == *"[WARN]"* ]]; then
+        echo "SELF-TEST FAIL: valid 2-round [100, 65] speedup falsely warned: ${h459_spd_out}" >&2
+        return 1
+    fi
+    cps_make_fixture "${td}/warn_lowcv_bimodal.json" '.architectures.sd15.rounds[1].sample_latencies_ms = [95,95,95,95,95,95,95,95,105,105,105,105,105,105,105,105]'
+    local h459_lcb_out=""
+    if ! h459_lcb_out="$(validate_scorecard "${td}/warn_lowcv_bimodal.json" 2>&1)" || [[ "${h459_lcb_out}" != *"bimodal=1"* ]]; then
+        echo "SELF-TEST FAIL: low-CV n=16 bimodal sample did not set bimodal=1: ${h459_lcb_out}" >&2
+        return 1
+    fi
+    echo "  [PASS] H459 BC regressions ([1,2,3,4] bimodal=0, [100..103] clean, [100,65] clean, n=16 low-CV bimodal=1)"
+
     local label expr
     local cases=(
         "missing_arch|del(.architectures.flux2)"
@@ -320,6 +548,18 @@ run_cps_self_test() {
         "toy_steps_1|.architectures.sd15.rounds[0].steps = 1 | .architectures.sd15.rounds[1].steps = 1"
         "missing_max_abs|del(.architectures.sd15.rounds[1].max_abs)"
         "high_max_abs|.architectures.sd15.rounds[1].max_abs = 0.5"
+        "bad_samples_neg|.architectures.sd15.rounds[1].sample_latencies_ms = [-1.0, 50.0]"
+        "bad_samples_len|.architectures.sd15.rounds[1].sample_latencies_ms = [50.0]"
+        "bad_latency_cv|.architectures.sd15.rounds[1].latency_cv = -0.1"
+        "corr_pair_incomplete|.architectures.qwen_image_21.rounds[1].tokens_per_sec = 120.0"
+        "corr_ratio_out_of_range|.architectures.qwen_image_21.rounds[0].tokens_per_sec = 100.0 | .architectures.qwen_image_21.rounds[0].accepted_draft_ratio = 1.5 | .architectures.qwen_image_21.rounds[1].tokens_per_sec = 100.0 | .architectures.qwen_image_21.rounds[1].accepted_draft_ratio = 0.5"
+        "corr_ratio_drift|.architectures.qwen_image_21.rounds[0].tokens_per_sec = 100.0 | .architectures.qwen_image_21.rounds[0].accepted_draft_ratio = 0.5 | .architectures.qwen_image_21.rounds[1].tokens_per_sec = 100.0 | .architectures.qwen_image_21.rounds[1].accepted_draft_ratio = 0.8"
+        "corr_ratio_zero_vs_pos|.architectures.qwen_image_21.rounds[0].tokens_per_sec = 100.0 | .architectures.qwen_image_21.rounds[0].accepted_draft_ratio = 0.0 | .architectures.qwen_image_21.rounds[1].tokens_per_sec = 100.0 | .architectures.qwen_image_21.rounds[1].accepted_draft_ratio = 0.5"
+        "corr_ratio_zero_vs_zero_10x|.architectures.qwen_image_21.rounds[0].tokens_per_sec = 10.0 | .architectures.qwen_image_21.rounds[0].accepted_draft_ratio = 0.0 | .architectures.qwen_image_21.rounds[1].tokens_per_sec = 100.0 | .architectures.qwen_image_21.rounds[1].accepted_draft_ratio = 0.0"
+        "corr_alias_bad_tok_s|.architectures.qwen_image_21.rounds[0].tokens_per_sec = 100.0 | .architectures.qwen_image_21.rounds[0].tok_s = -999 | .architectures.qwen_image_21.rounds[0].accepted_draft_ratio = 0.5 | .architectures.qwen_image_21.rounds[1].tokens_per_sec = 100.0 | .architectures.qwen_image_21.rounds[1].accepted_draft_ratio = 0.5"
+        "corr_alias_conflict|.architectures.qwen_image_21.rounds[0].tokens_per_sec = 100.0 | .architectures.qwen_image_21.rounds[0].tok_s = 120.0 | .architectures.qwen_image_21.rounds[0].accepted_draft_ratio = 0.5 | .architectures.qwen_image_21.rounds[1].tokens_per_sec = 100.0 | .architectures.qwen_image_21.rounds[1].accepted_draft_ratio = 0.5"
+        "corr_single_round_only|.architectures.qwen_image_21.rounds[1].tokens_per_sec = 100.0 | .architectures.qwen_image_21.rounds[1].accepted_draft_ratio = 0.5"
+        "bimodal_no_widening_unplateaued|.architectures.flux1.rounds[1].sample_latencies_ms = [10.0, 10.0, 190.0, 190.0] | .architectures.flux1.rounds[1].latency_ms = 132.0 | .architectures.flux1.rounds[1].achieved_tflops = 181.5 | .architectures.flux1.rounds[1].roofline_pct = 55.0"
     )
     local item
     for item in "${cases[@]}"; do
@@ -332,7 +572,7 @@ run_cps_self_test() {
         fi
         echo "  [PASS] Sabotage (${label}): fired RED as expected"
     done
-    echo "VERDICT: SELF-TEST GREEN (4 positive + ${#cases[@]} sabotage arms)"
+    echo "VERDICT: SELF-TEST GREEN (5 positive + 1 warn + 1 zero-edge + ${#cases[@]} sabotage arms)"
     return 0
 }
 

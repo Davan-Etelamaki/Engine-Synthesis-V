@@ -1094,11 +1094,8 @@ fn redact_flat_secrets(text string, scrubber &SecretScrubber) string {
 }
 
 fn redact_json_any(val json2.Any, scrubber &SecretScrubber, depth int, container_depth int) (json2.Any, bool) {
-	if container_depth > max_embed_bracket_depth {
+	if container_depth > max_embed_bracket_depth || depth > max_redact_recursion_depth {
 		return json2.Any('[REDACTED_DEEP_JSON]'), true
-	}
-	if depth > max_redact_recursion_depth {
-		return val, false
 	}
 	match val {
 		map[string]json2.Any {
@@ -1271,7 +1268,11 @@ fn unescape_one_json_level(s string) string {
 }
 
 fn redact_embedded_json_and_flat(text string, scrubber &SecretScrubber, depth int) string {
-	if !text.contains(':') || (!text.contains('{') && !text.contains('[')) {
+	low_u := if text.contains('\\u00') { ascii_lower_str(text) } else { '' }
+	has_u_colon := low_u.contains('\\u003a')
+	has_u_open := low_u.contains('\\u007b') || low_u.contains('\\u005b')
+	if (!text.contains(':') && !has_u_colon)
+		|| (!text.contains('{') && !text.contains('[') && !has_u_open) {
 		return redact_flat_secrets(text, scrubber)
 	}
 	max_scan_budget := text.len * 2
@@ -1293,7 +1294,8 @@ fn redact_embedded_json_and_flat(text string, scrubber &SecretScrubber, depth in
 					unesc := unescape_one_json_level(raw_esc)
 					if decoded := json2.decode[json2.Any](unesc) {
 						red_val, ch := redact_json_any(decoded, scrubber, depth + 1, 0)
-						sb.write_string(redact_flat_secrets(text[plain_start..i], scrubber))
+						sb.write_string(redact_u_escaped_or_flat(text[plain_start..i], scrubber,
+							depth, has_u_colon))
 						if ch {
 							re_esc := red_val.json_str().replace('\\', '\\\\').replace('"', '\\"')
 							sb.write_string(re_esc)
@@ -1312,7 +1314,8 @@ fn redact_embedded_json_and_flat(text string, scrubber &SecretScrubber, depth in
 					frag := text[i..end_idx]
 					if decoded := json2.decode[json2.Any](frag) {
 						red_val, ch := redact_json_any(decoded, scrubber, depth + 1, 0)
-						sb.write_string(redact_flat_secrets(text[plain_start..i], scrubber))
+						sb.write_string(redact_u_escaped_or_flat(text[plain_start..i], scrubber,
+							depth, has_u_colon))
 						if ch {
 							sb.write_string(red_val.json_str())
 						} else {
@@ -1328,10 +1331,10 @@ fn redact_embedded_json_and_flat(text string, scrubber &SecretScrubber, depth in
 		i++
 	}
 	if plain_start == 0 {
-		return redact_flat_secrets(text, scrubber)
+		return redact_u_escaped_or_flat(text, scrubber, depth, has_u_colon)
 	}
 	if plain_start < n {
-		sb.write_string(redact_flat_secrets(text[plain_start..], scrubber))
+		sb.write_string(redact_u_escaped_or_flat(text[plain_start..], scrubber, depth, has_u_colon))
 	}
 	return sb.str()
 }
@@ -1341,21 +1344,32 @@ fn redact_payload_depth(raw string, scrubber &SecretScrubber, depth int) string 
 		return raw
 	}
 	if depth >= max_redact_recursion_depth {
+		if looks_like_json_at_depth_limit(raw) {
+			return '[REDACTED_DEEP_JSON]'
+		}
 		return redact_flat_secrets(raw, scrubber)
 	}
 	// JSON-first: parse valid JSON objects/arrays BEFORE flat PAN/PEM/token
 	// passes so numeric PANs, truncated PEMs, and \uXXXX escapes never corrupt
 	// JSON syntax or bypass sensitive-key redaction.
 	trimmed := raw.trim_space()
-	if trimmed.len >= 2
-		&& ((trimmed.starts_with('{') && trimmed.ends_with('}'))
-			|| (trimmed.starts_with('[') && trimmed.ends_with(']'))) {
+	if trimmed.len >= 2 && looks_like_json_or_u_bounds(trimmed) {
 		if decoded := json2.decode[json2.Any](trimmed) {
 			red_val, ch := redact_json_any(decoded, scrubber, depth, 0)
 			if ch {
 				return red_val.json_str()
 			}
 			return raw
+		}
+		unesc_u, ok_u := unescape_json_u_delims(trimmed)
+		if ok_u {
+			if decoded := json2.decode[json2.Any](unesc_u) {
+				red_val, ch := redact_json_any(decoded, scrubber, depth + 1, 0)
+				if ch {
+					return red_val.json_str()
+				}
+				return raw
+			}
 		}
 	}
 	return redact_embedded_json_and_flat(raw, scrubber, depth)

@@ -10,6 +10,7 @@ import draft.store
 import encoding.base64
 import kv.core
 import math
+import net
 import net.http
 import os
 import scheduler.core as sched_core
@@ -435,4 +436,88 @@ fn test_embeddings_base64_and_invalid_encoding_format() {
 	without_docs := openai.format_rerank_results_json(res, docs, titles, 2, false)
 	assert !without_docs.contains('"document":')
 	lpw_emit_param_receipt('llm.embeddings_base64_rerank_docs', 'test_embeddings_base64_and_invalid_encoding_format')
+}
+
+fn test_h422_max_tokens_validation_and_structured_outputs_type_guard() {
+	// 1. validate_max_tokens_fields accepts absent, explicit null, and positive integers (>= 1).
+	for ok_json in [
+		'{}',
+		'{"max_tokens":null}',
+		'{"max_completion_tokens":null}',
+		'{"max_new_tokens":null}',
+		'{"max_tokens":null,"max_completion_tokens":32}',
+		'{"max_tokens":1}',
+		'{"max_tokens":128}',
+		'{"max_new_tokens":"64"}',
+	] {
+		m := infra.decode_json_object(ok_json) or { panic(err) }
+		_ = infra.validate_max_tokens_fields(m) or {
+			assert false, 'expected valid max_tokens for ${ok_json}, got ${err}'
+			return
+		}
+	}
+	null_m := infra.decode_json_object('{"max_tokens":null}') or { panic(err) }
+	assert (infra.validate_max_tokens_fields(null_m) or { panic(err) }) == -1
+	combo_m := infra.decode_json_object('{"max_tokens":null,"max_completion_tokens":32}') or { panic(err) }
+	assert (infra.validate_max_tokens_fields(combo_m) or { panic(err) }) == 32
+
+	// 2. Invalid non-null values fail closed with HTTP 400 across all 3 aliases.
+	_, mut h := make_wiring_test_handler(fn (_ []u32, _ policy.SamplerParams, _ policy.LoopDecision) srv_http.InferenceResult {
+		return srv_http.InferenceResult{
+			chunks:            ['ok']
+			completion_tokens: 1
+		}
+	})
+	for key in ['max_tokens', 'max_completion_tokens', 'max_new_tokens'] {
+		for bad_val in ['"abc"', '1.5', '{}', '[]', 'true', '0', '-1'] {
+			bad_obj := '{"${key}":${bad_val}}'
+			bm := infra.decode_json_object(bad_obj) or { panic(err) }
+			if _ := infra.validate_max_tokens_fields(bm) {
+				assert false, 'expected validate_max_tokens_fields error for ${bad_obj}'
+			}
+			sp := infra.parse_sampler_params(bm)
+			assert sp.max_tokens >= 1, 'parse_sampler_params must not store invalid/zero ${bad_obj}'
+			chat_body := '{"model":"test-model","messages":[{"role":"user","content":"hi"}],"${key}":${bad_val}}'
+			resp := h.handle_chat_completions(wiring_post('/v1/chat/completions', chat_body))
+			assert resp.status_code == 400, 'expected HTTP 400 for ${bad_obj}, got ${resp.status_code}: ${resp.body}'
+		}
+	}
+	// Live SSE stream_chat_completions_map also rejects invalid/zero max_tokens with HTTP 400.
+	mut listener := net.listen_tcp(.ip, '127.0.0.1:0') or { panic(err) }
+	defer {
+		listener.close() or {}
+	}
+	addr := listener.addr() or { panic(err) }
+	for s_bad in ['{"model":"test-model","stream":true,"max_tokens":"abc","messages":[{"role":"user","content":"hi"}]}',
+		'{"model":"test-model","stream":true,"max_completion_tokens":0,"messages":[{"role":"user","content":"hi"}]}'] {
+		mut cli := net.dial_tcp(addr.str()) or { panic(err) }
+		mut srv := listener.accept() or { panic(err) }
+		sm_req := infra.decode_json_object(s_bad) or { panic(err) }
+		openai.stream_chat_completions_map(mut h.openai_st, sm_req, mut srv)
+		srv.close() or {}
+		mut buf := []u8{len: 1024}
+		n := cli.read(mut buf) or { 0 }
+		cli.close() or {}
+		raw_resp := buf[..n].bytestr()
+		assert raw_resp.contains('400 Bad Request') && raw_resp.contains('invalid_max_tokens'), 'expected stream 400 for ${s_bad}: ${raw_resp}'
+	}
+	// Mixed valid + invalid alias must also fail closed.
+	mix_m := infra.decode_json_object('{"max_tokens":64,"max_completion_tokens":"abc"}') or { panic(err) }
+	if _ := infra.validate_max_tokens_fields(mix_m) {
+		assert false, 'expected mixed valid+invalid max_tokens aliases to fail closed'
+	}
+	// Explicit null remains HTTP 200 (default).
+	r_null := h.handle_chat_completions(wiring_post('/v1/chat/completions', '{"model":"test-model","messages":[{"role":"user","content":"hi"}],"max_tokens":null}'))
+	assert r_null.status_code == 200
+
+	// 3. extract_template_json type-guards non-object structured_outputs without panicking.
+	for bad_so in ['"bad"', '[1,2]', '42', 'true', 'null'] {
+		sm := infra.decode_json_object('{"structured_outputs":${bad_so}}') or { panic(err) }
+		_, rf := infra.extract_template_json(sm)
+		assert rf == '', 'expected empty response_format for structured_outputs=${bad_so}, got ${rf}'
+	}
+	good_so := infra.decode_json_object('{"structured_outputs":{"json":{"type":"object"}}}') or { panic(err) }
+	_, good_rf := infra.extract_template_json(good_so)
+	assert good_rf.contains('"json_schema"') && good_rf.contains('"type":"object"')
+	lpw_emit_param_receipt('llm.h422_max_tokens_and_so_guard', 'test_h422_max_tokens_validation_and_structured_outputs_type_guard')
 }

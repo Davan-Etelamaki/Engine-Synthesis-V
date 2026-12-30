@@ -602,6 +602,7 @@ fn test_d1_17_cache_management_and_inline_hibernate_routes() {
 	toks := [u32(10), 20, 30, 40, 50, 60, 70, 80]
 	pids := pt.append_tokens_kv(1, toks) or { panic('append failed: ${err}') }
 	h.sched.radix_tree.insert_prefix(toks, pids, 4)
+	pt.pin_pages(pids)
 	_ = pt.stash_pinned_sys('sys', [pids[0]], toks[..4], 0) or { panic('stash_pinned_sys failed: ${err}') }
 
 	// 1a. POST /v1/cache/peek with cache_salt is domain-isolated from unsalted global entries.

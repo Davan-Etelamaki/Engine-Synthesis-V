@@ -140,25 +140,6 @@ __device__ __forceinline__ void nc_mxfp4_ldmatrix_x4(
         : "r"(smem_src));
 }
 
-__device__ __forceinline__ void nc_mxfp4_red_add_f32(float* addr, float val) {
-    asm volatile(
-        "red.relaxed.gpu.global.add.f32 [%0], %1;\n"
-        :: "l"(addr), "f"(val)
-        : "memory");
-}
-
-__device__ __forceinline__ void nc_mxfp4_red_add_v2_f32(float* addr, float v0, float v1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile(
-        "red.relaxed.gpu.global.add.noftz.v2.f32 [%0], {%1, %2};\n"
-        :: "l"(addr), "f"(v0), "f"(v1)
-        : "memory");
-#else
-    nc_mxfp4_red_add_f32(addr, v0);
-    nc_mxfp4_red_add_f32(addr + 1, v1);
-#endif
-}
-
 __device__ __forceinline__ int nc_mxfp4_swz_a_u4(int row, int k_u4) {
     return k_u4 ^ (row & 7);
 }
@@ -360,17 +341,14 @@ void launch_w1_grouped_decode(
     void* const* w1_sc_ptrs, half* out_act_f16, int32_t top_k, int32_t latent_dim,
     int32_t moe_inter, float clamp_scale, float inv_clamp_scale);
 void launch_w2_grouped_decode(
-    dim3 grid, dim3 block, cudaStream_t cu_stream, bool det_partials,
+    dim3 grid, dim3 block, cudaStream_t cu_stream,
     const half* act_in_f16, const NcMoeGroupView& grp, const float* moe_weights,
     void* const* w2_w_ptrs, void* const* w2_sc_ptrs, float* scratch,
-    int32_t top_k, int32_t moe_inter, int32_t latent_dim, int32_t split_k);
+    int32_t moe_inter, int32_t latent_dim, int32_t split_k);
 void launch_w2_det_reduce_f32_to_f16(
     cudaStream_t cu_stream, const float* partials, const int32_t* moe_ids,
     half* out_sum_f16, int32_t rows, int32_t top_k, int32_t split_k,
     int32_t num_experts, int32_t latent_dim);
-void launch_f32_to_f16(
-    uint32_t cast_grid, uint32_t cast_block, cudaStream_t cu_stream,
-    const float* scratch, half* out_sum_f16, int64_t out_numel);
 
 // Prefill WMMA/MMA M=32 kernel launchers (nc_moe_mxfp4_wmma.cu).
 void launch_w1_wmma_m32(
@@ -383,8 +361,8 @@ void launch_w2_wmma_m32(
     dim3 grid, dim3 block, cudaStream_t cu_stream,
     const half* act_in_f16, const NcMoeGroupView& grp, const float* moe_weights,
     void* const* w2_w_ptrs, void* const* w2_sc_ptrs, float* scratch,
-    int32_t top_k, int32_t moe_inter, int32_t latent_dim, int32_t split_k,
-    int32_t swap_grid, bool sorted_act, bool use_n128, bool det_partials);
+    int32_t moe_inter, int32_t latent_dim, int32_t split_k,
+    int32_t swap_grid, bool sorted_act, bool use_n128);
 
 // Adaptive M=64 / M=128 prefill WMMA/MMA launchers (nc_moe_mxfp4_wmma_m64.cu).
 void launch_w1_wmma_tile(
@@ -397,8 +375,8 @@ void launch_w2_wmma_tile(
     dim3 grid, dim3 block, cudaStream_t cu_stream, int32_t tile_m,
     const half* act_in_f16, const NcMoeGroupView& grp, const float* moe_weights,
     void* const* w2_w_ptrs, void* const* w2_sc_ptrs, float* scratch,
-    int32_t top_k, int32_t moe_inter, int32_t latent_dim, int32_t split_k,
-    int32_t swap_grid, bool sorted_act, bool use_n128, bool det_partials);
+    int32_t moe_inter, int32_t latent_dim, int32_t split_k,
+    int32_t swap_grid, bool sorted_act, bool use_n128);
 
 // Native sm_120a block-scale FP4 TC launchers with lossless FP16 fallback (nc_moe_mxfp4_fp4tc.cu).
 void launch_w1_fp4tc(
@@ -411,7 +389,7 @@ void launch_w2_fp4tc(
     dim3 grid, dim3 block, cudaStream_t cu_stream, int32_t tile_m,
     const half* act_in_f16, const NcMoeGroupView& grp, const float* moe_weights,
     void* const* w2_w_ptrs, void* const* w2_sc_ptrs, float* scratch,
-    int32_t top_k, int32_t moe_inter, int32_t latent_dim, int32_t split_k,
-    int32_t swap_grid, bool sorted_act, bool use_n128, bool det_partials);
+    int32_t moe_inter, int32_t latent_dim, int32_t split_k,
+    int32_t swap_grid, bool sorted_act, bool use_n128);
 
 }  // namespace es_nc_mxfp4

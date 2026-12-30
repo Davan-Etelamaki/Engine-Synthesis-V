@@ -79,9 +79,64 @@ fn safe_io_align_up(val u64, align u64) !u64 {
 	return val + pad
 }
 
-// read_all_regular_safe opens `path` with O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC,
-// verifies it is a regular file <= 2 GiB - 1, and reads all bytes via EINTR-safe pread.
-pub fn read_all_regular_safe(path string, label string) ![]u8 {
+fn read_fd_regular_bounded(fd int, max_bytes u64, label string, path_desc string) ![]u8 {
+	mut st := C.stat{}
+	if C.fstat(fd, &st) != 0 {
+		return error('${label}: fstat failed for ${path_desc} (errno=${C.errno})')
+	}
+	if (u32(st.st_mode) & safe_io_s_ifmt) != safe_io_s_ifreg || st.st_size < 0 {
+		return error('${label}: target is not a valid regular file: ${path_desc}')
+	}
+	fsize := u64(st.st_size)
+	if fsize > max_bytes || fsize > u64(0x7fffffff) {
+		return error('${label}: file exceeds limit (${fsize} > ${max_bytes}): ${path_desc}')
+	}
+	mut out := []u8{len: int(fsize)}
+	mut done := u64(0)
+	for done < fsize {
+		n := C.pread(fd, unsafe { voidptr(u64(out.data) + done) }, fsize - done, i64(done))
+		if n < 0 {
+			if C.errno == C.EINTR {
+				continue
+			}
+			return error('${label}: pread failed for ${path_desc} at off=${done} (errno=${C.errno})')
+		}
+		if n == 0 {
+			return error('${label}: short pread EOF for ${path_desc} (${done}/${fsize})')
+		}
+		done += u64(n)
+	}
+	// Detect concurrent growth past the fstat snapshot size.
+	mut probe := [1]u8{}
+	for {
+		extra := C.pread(fd, unsafe { voidptr(&probe[0]) }, u64(1), i64(fsize))
+		if extra < 0 {
+			if C.errno == C.EINTR {
+				continue
+			}
+			return error('${label}: trailing pread failed for ${path_desc} (errno=${C.errno})')
+		}
+		if extra > 0 {
+			return error('${label}: file grew concurrently during read: ${path_desc}')
+		}
+		break
+	}
+	return out
+}
+
+// read_regular_bounded_nofollow opens `path` with O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC,
+// rejects trailing slashes, verifies S_ISREG and size <= max_bytes, and reads via
+// EINTR-safe pread with a trailing concurrent-growth check.
+pub fn read_regular_bounded_nofollow(path string, max_bytes u64, label string) ![]u8 {
+	if path.len == 0 || path.contains('\x00') {
+		return error('${label}: invalid empty or NUL path')
+	}
+	if path.len > 1 && path.ends_with('/') {
+		return error('${label}: path must not end with trailing slash: ${path}')
+	}
+	if max_bytes > u64(0x7fffffff) {
+		return error('${label}: max_bytes exceeds 2 GiB - 1 limit: ${max_bytes}')
+	}
 	fd := C.open(&char(path.str), safe_io_o_rdonly | safe_io_flags, u32(0))
 	if fd < 0 {
 		return error('${label}: safe open failed for ${path} (errno=${C.errno})')
@@ -91,33 +146,72 @@ pub fn read_all_regular_safe(path string, label string) ![]u8 {
 			eprintln('[${label}] WARN: close failed on ${path} (errno=${C.errno})')
 		}
 	}
-	mut st := C.stat{}
-	if C.fstat(fd, &st) != 0 {
-		return error('${label}: fstat failed for ${path} (errno=${C.errno})')
+	return read_fd_regular_bounded(fd, max_bytes, label, path)
+}
+
+// read_regular_relative_nofollow walks `base_dir` and every component of `rel_path`
+// using openat(O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC), rejecting trailing-slash base_dir
+// bypasses, traversal segments, symlinks, non-regular files, and concurrent growth.
+pub fn read_regular_relative_nofollow(base_dir string, rel_path string, max_bytes u64, label string) ![]u8 {
+	if base_dir.len == 0 || base_dir.contains('\x00') {
+		return error('${label}: invalid base_dir')
 	}
-	if (u32(st.st_mode) & safe_io_s_ifmt) != safe_io_s_ifreg || st.st_size < 0 {
-		return error('${label}: target is not a valid regular file: ${path}')
+	if base_dir.len > 1 && base_dir.ends_with('/') {
+		return error('${label}: base_dir must not end with trailing slash: ${base_dir}')
 	}
-	if u64(st.st_size) > u64(0x7fffffff) {
-		return error('${label}: file exceeds 2 GiB - 1 limit: ${st.st_size}')
+	if rel_path.len == 0 || rel_path.contains('\x00') || rel_path.starts_with('/')
+		|| rel_path.ends_with('/') || rel_path.contains('\\') {
+		return error('${label}: invalid relative path: ${rel_path}')
 	}
-	fsize := u64(st.st_size)
-	mut out := []u8{len: int(fsize)}
-	mut done := u64(0)
-	for done < fsize {
-		n := C.pread(fd, unsafe { voidptr(u64(out.data) + done) }, fsize - done, i64(done))
-		if n < 0 {
-			if C.errno == C.EINTR {
-				continue
+	if max_bytes > u64(0x7fffffff) {
+		return error('${label}: max_bytes exceeds 2 GiB - 1 limit: ${max_bytes}')
+	}
+	parts := rel_path.split('/')
+	for seg in parts {
+		if seg.len == 0 || seg == '.' || seg == '..' {
+			return error('${label}: forbidden relative path segment in ${rel_path}')
+		}
+	}
+	mut cur_dfd := C.open(&char(base_dir.str), safe_io_dir_flags, u32(0))
+	if cur_dfd < 0 {
+		return error('${label}: safe base_dir open failed for ${base_dir} (errno=${C.errno})')
+	}
+	for i := 0; i < parts.len - 1; i++ {
+		seg := parts[i]
+		next_dfd := C.openat(cur_dfd, &char(seg.str), safe_io_dir_flags, u32(0))
+		if next_dfd < 0 {
+			open_err := C.errno
+			if C.close(cur_dfd) != 0 {
+				eprintln('[${label}] WARN: close failed on dir fd for ${base_dir} (errno=${C.errno})')
 			}
-			return error('${label}: pread failed for ${path} at off=${done} (errno=${C.errno})')
+			return error('${label}: safe openat dir failed for ${seg} in ${rel_path} (errno=${open_err})')
 		}
-		if n == 0 {
-			return error('${label}: short pread EOF for ${path} (${done}/${fsize})')
+		if C.close(cur_dfd) != 0 {
+			eprintln('[${label}] WARN: close failed on dir fd for ${base_dir} (errno=${C.errno})')
 		}
-		done += u64(n)
+		cur_dfd = next_dfd
 	}
-	return out
+	leaf := parts[parts.len - 1]
+	fd := C.openat(cur_dfd, &char(leaf.str), safe_io_o_rdonly | safe_io_flags, u32(0))
+	open_err := if fd < 0 { C.errno } else { 0 }
+	if C.close(cur_dfd) != 0 {
+		eprintln('[${label}] WARN: close failed on parent dir fd for ${rel_path} (errno=${C.errno})')
+	}
+	if fd < 0 {
+		return error('${label}: safe openat file failed for ${rel_path} (errno=${open_err})')
+	}
+	defer {
+		if C.close(fd) != 0 {
+			eprintln('[${label}] WARN: close failed on ${rel_path} (errno=${C.errno})')
+		}
+	}
+	return read_fd_regular_bounded(fd, max_bytes, label, rel_path)
+}
+
+// read_all_regular_safe opens `path` with O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC,
+// verifies it is a regular file <= 2 GiB - 1, and reads all bytes via EINTR-safe pread.
+pub fn read_all_regular_safe(path string, label string) ![]u8 {
+	return read_regular_bounded_nofollow(path, u64(0x7fffffff), label)
 }
 
 // write_atomic_exclusive writes `data` to a unique sibling temp file with O_CREAT|O_EXCL|O_NOFOLLOW,

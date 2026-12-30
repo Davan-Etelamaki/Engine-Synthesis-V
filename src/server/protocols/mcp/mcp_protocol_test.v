@@ -506,3 +506,61 @@ fn test_w9c2_02_mcp_delete_revoke_partition_and_rollback() {
 	assert live_tbl.revoke_at('live_sid', id_alice, none)
 	assert !live_tbl.verify_at('live_sid', id_alice, none)
 }
+
+fn test_h439_mcp_control_and_ignorable_stripping_raw_bytes() {
+	mut ctx := McpCtx{
+		auth_ok:          true
+		active_key:       'tok_h439_123456'
+		principal_id:     'alice'
+		conn_scope:       'conn-h439'
+		authorize_scope:  fn (_ http.Request, _ string) (bool, string) {
+			return true, ''
+		}
+		scrubber_factory: mcp_test_scrubber_factory
+	}
+	json_bad := '\\u0000\\u0007\\u001b\\u007f\\u0085\\u009b\\u202e\\u2028\\u034f\\ufe0f\\u180b\\u180f\\ufff0\\ufff8'
+	raw_bad_seqs := [
+		'\x00',
+		'\x07',
+		'\x1b',
+		'\x7f',
+		'\u0085',
+		'\u009b',
+		'\u202e',
+		'\u2028',
+		'\u034f',
+		'\ufe0f',
+		'\u180b',
+		'\u180f',
+		'\ufff0',
+		'\ufff8',
+	]
+	// 1. id + method via handle_mcp (JSON-escaped sequences pass preflight and hit mcp_sanitize_control).
+	r_id_m := handle_mcp(mut ctx, mcp_req_with_headers('{"jsonrpc":"2.0","id":"id${json_bad}ok","method":"m${json_bad}eth"}',
+		ctx.active_key, ''))
+	assert r_id_m.status_code == 200
+	assert r_id_m.body.contains('"id":"idok"')
+	assert r_id_m.body.contains('Method not found: meth')
+	for seq in raw_bad_seqs {
+		assert !r_id_m.body.contains(seq), 'id/method leaked raw bytes ${seq.bytes().hex()}'
+	}
+	// 2. tool_name via tools/call unknown tool (fallback mcp_sanitize_boundary path).
+	r_tool := handle_mcp(mut ctx, mcp_req_with_headers('{"jsonrpc":"2.0","id":"t1","method":"tools/call","params":{"name":"t${json_bad}ool"}}',
+		ctx.active_key, ''))
+	assert r_tool.status_code == 200
+	assert r_tool.body.contains('Unknown tool: tool')
+	for seq in raw_bad_seqs {
+		assert !r_tool.body.contains(seq), 'tool_name leaked raw bytes ${seq.bytes().hex()}'
+	}
+	// 3. Direct raw-byte check covering lone surrogates and invalid UTF-8 + non-nil sanitize_boundary_fn.
+	raw_invalid := 'a' + raw_bad_seqs.join('') + [u8(0xed), 0xa0, 0x80].bytestr() +
+		[u8(0xed), 0xbf, 0xbf].bytestr() + [u8(0xff)].bytestr() +
+		[u8(0xc0), 0xaf].bytestr() + [u8(0xe2), 0x80].bytestr() + 'z'
+	assert mcp_sanitize_control(raw_invalid) == 'az'
+	assert mcp_sanitize_boundary(&ctx, raw_invalid) == 'az'
+	assert security.strip_unsafe_control_runes(raw_invalid) == 'az'
+	ctx.sanitize_boundary_fn = fn (s string) string {
+		return s
+	}
+	assert mcp_sanitize_boundary(&ctx, raw_invalid) == 'az'
+}

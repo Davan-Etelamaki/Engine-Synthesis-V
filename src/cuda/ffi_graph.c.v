@@ -12,6 +12,9 @@ $if cuda ? {
 	#include <es_cudart_compat.h>
 
 	fn C.cudaDeviceSynchronize() int
+	@[nonnull: 'pCaptureStatus']
+	@[noescape: 'pCaptureStatus']
+	fn C.cudaStreamIsCapturing(stream voidptr, pCaptureStatus voidptr) int
 }
 
 fn C.es_stream_graph_pin_begin(stream voidptr) int
@@ -38,6 +41,22 @@ pub fn device_synchronize() int {
 		return C.cudaDeviceSynchronize()
 	}
 	return 0
+}
+
+// stream_is_capturing queries whether stream is actively capturing a CUDA graph.
+// Fails closed (returns true) if cudaStreamIsCapturing reports an error.
+pub fn stream_is_capturing(stream Stream) bool {
+	$if cuda ? {
+		mut status := int(0)
+		rc := C.cudaStreamIsCapturing(stream, unsafe { voidptr(&status) })
+		if rc != 0 {
+			eprintln('[cuda.graph] WARN: cudaStreamIsCapturing failed: rc=${rc}; assuming capturing (fail-closed)')
+			return true
+		}
+		return status != 0
+	}
+	_ = stream
+	return false
 }
 
 pub fn stream_begin_capture(stream Stream) int {

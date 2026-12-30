@@ -377,6 +377,31 @@ pub fn parse_messages(req_map map[string]json2.Any) []tokenizer.ChatMessage {
 	return msgs
 }
 
+// validate_max_tokens_fields enforces strict positive integer parsing (>= 1)
+// on every present, non-null max_tokens/max_completion_tokens/max_new_tokens key.
+// Explicit null is preserved as absent/default (returns -1).
+pub fn validate_max_tokens_fields(req_map map[string]json2.Any) !int {
+	mut found := false
+	mut chosen := -1
+	for mk in ['max_tokens', 'max_completion_tokens', 'max_new_tokens'] {
+		v := req_map[mk] or { continue }
+		if v is json2.Null {
+			continue
+		}
+		n := parse_strict_int_any(v) or {
+			return error('${mk} must be a positive integer')
+		}
+		if n < 1 {
+			return error('${mk} must be >= 1')
+		}
+		if !found {
+			chosen = n
+			found = true
+		}
+	}
+	return chosen
+}
+
 pub fn parse_sampler_params(req_map map[string]json2.Any) contracts.SamplerParams {
 	mut p := contracts.SamplerParams{}
 	mut has_temp := false
@@ -439,9 +464,14 @@ pub fn parse_sampler_params(req_map map[string]json2.Any) contracts.SamplerParam
 	for mk in ['max_tokens', 'max_completion_tokens', 'max_new_tokens'] {
 		if !has_max_toks {
 			if v := req_map[mk] {
+				if v is json2.Null {
+					continue
+				}
 				if n := parse_strict_int_any(v) {
-					p.max_tokens = n
-					has_max_toks = true
+					if n >= 1 {
+						p.max_tokens = n
+						has_max_toks = true
+					}
 				}
 			}
 		}
@@ -536,14 +566,16 @@ pub fn extract_template_json(req_map map[string]json2.Any) (string, string) {
 				response_format_json = '{"type":"json_schema","json_schema":{"name":"guided","schema":${gj_str}}}'
 			}
 		} else if so := req_map['structured_outputs'] {
-			sm := so.as_map()
-			if sj := sm['json'] {
-				sj_str := match sj {
-					string { sj }
-					else { sj.json_str() }
-				}
-				if sj_str.trim_space().len > 0 {
-					response_format_json = '{"type":"json_schema","json_schema":{"name":"structured","schema":${sj_str}}}'
+			if so is map[string]json2.Any {
+				sm := so as map[string]json2.Any
+				if sj := sm['json'] {
+					sj_str := match sj {
+						string { sj }
+						else { sj.json_str() }
+					}
+					if sj_str.trim_space().len > 0 {
+						response_format_json = '{"type":"json_schema","json_schema":{"name":"structured","schema":${sj_str}}}'
+					}
 				}
 			}
 		}

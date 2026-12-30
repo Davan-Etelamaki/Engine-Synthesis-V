@@ -410,6 +410,12 @@ pub:
 	finish_reason string
 }
 
+// strip_tool_call_delimiters delegates to the canonical fixpoint stripper in
+// server.protocols.shared so OpenAI, Responses, and Anthropic share one rule.
+fn strip_tool_call_delimiters(text string) string {
+	return shared.strip_tool_call_delimiters(text)
+}
+
 pub fn process_nonstream_chat_choice(hooks infra.ToolParserHooks, cognition_ops contracts.CognitionProtocolHooks, req_map map[string]json2.Any, msgs []tokenizer.ChatMessage, tools []tokenizer.ChatTool, deltas []contracts.StreamDelta, raw_finish string, req_id string, ci int, tool_choice_none bool, parallel_tool_calls bool) !NonstreamChatChoiceResult {
 	mut content_sb := strings.new_builder(256)
 	mut reason_sb := strings.new_builder(256)
@@ -463,7 +469,11 @@ pub fn process_nonstream_chat_choice(hooks infra.ToolParserHooks, cognition_ops 
 	}
 	wd_c, wd_r, wd_tcs := shared.apply_nonstream_wire_dialect(cognition_ops, req_map, content_str, reason_str,
 		tc_json_list.len == 0, tool_choice_none, parallel_tool_calls)!
-	content_str = wd_c
+	content_str = if tool_choice_none {
+		strip_tool_call_delimiters(wd_c)
+	} else {
+		wd_c
+	}
 	reason_str = wd_r
 	for tc in wd_tcs {
 		idx := tc_json_list.len
@@ -545,6 +555,9 @@ pub fn handle_chat_completions(mut ctx OpenAiProtocolState, req http.Request) ht
 	}
 	_, _, _, _ := infra.parse_loopcd_overrides(req_map) or {
 		return wire.err_resp(.bad_request, err.msg(), 'invalid_loopcd')
+	}
+	_ = infra.validate_max_tokens_fields(req_map) or {
+		return wire.err_resp(.bad_request, err.msg(), 'invalid_max_tokens')
 	}
 	prog_hdr := infra.header_get_custom_opt(req.header, 'X-ES-Include-Progress')
 	return_progress := wire.parse_return_progress_opt(req_map, prog_hdr)
@@ -758,10 +771,18 @@ pub fn handle_chat_completions(mut ctx OpenAiProtocolState, req http.Request) ht
 					stream_parsed_tcs = repaired_tcs.clone()
 				}
 			}
-			raw_stream_text := if any_rep {
+			mut raw_stream_text := if any_rep {
 				stream_content_repaired
 			} else {
 				stream_content_sb.str()
+			}
+			if tool_choice_none {
+				stripped_stream_text := strip_tool_call_delimiters(raw_stream_text)
+				if stripped_stream_text != raw_stream_text {
+					any_rep = true
+					stream_content_repaired = stripped_stream_text
+					raw_stream_text = stripped_stream_text
+				}
 			}
 			guarded_stream_text, stream_guard := ctx.apply_output_security_guards(req_map,
 				'/v1/chat/completions', prompt, raw_stream_text, stream_parsed_tcs, c_fin)
@@ -936,7 +957,9 @@ pub fn handle_chat_completions(mut ctx OpenAiProtocolState, req http.Request) ht
 					qcsb.write_string(d.content)
 				}
 				if tc := d.tool_call {
-					qtcs << tc
+					if !tool_choice_none && (parallel_tool_calls || qtcs.len == 0) {
+						qtcs << tc
+					}
 				}
 			}
 			// Match qfin error handling so valid earlier quorum samples still win (H8).
@@ -966,6 +989,9 @@ pub fn handle_chat_completions(mut ctx OpenAiProtocolState, req http.Request) ht
 					}
 					q_text = q_tr_c.str()
 				}
+			}
+			if tool_choice_none {
+				q_text = strip_tool_call_delimiters(q_text)
 			}
 			qsamples << contracts.QuorumSample{
 				index:         qi

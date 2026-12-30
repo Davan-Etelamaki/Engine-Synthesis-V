@@ -849,6 +849,81 @@ void run_ops_mtp_draft_all_nan_sentinel(int& fails) {
     check_sample_all_nan("ops_sample_fallback_all_nan_v256", 256, 211);
 }
 
+void run_ops_leviathan_verify_f16_all_nan_sentinel(int& fails) {
+    constexpr int32_t kDraftLen = 3;
+    constexpr int32_t kVocab = 513;  // odd tail exercises scalar path
+    constexpr int32_t kRows = kDraftLen + 1;
+    const half nan_h = __ushort_as_half(0x7E00u);
+    const int32_t peaks[kRows] = {17, 211, 512, 333};
+
+    auto make_finite_logits = [&]() {
+        std::vector<half> h((size_t)kRows * kVocab, f32_to_f16(-4.0f));
+        for (int32_t r = 0; r < kRows; ++r) {
+            h[(size_t)r * kVocab + (size_t)peaks[r]] = f32_to_f16(8.0f);
+        }
+        return h;
+    };
+
+    law33::GuardedBuf<half> d_logits((size_t)kRows * kVocab);
+    law33::GuardedBuf<int32_t> d_draft((size_t)kDraftLen);
+    law33::GuardedBuf<float> d_probs((size_t)kDraftLen);
+    law33::GuardedBuf<int32_t> d_acc(1);
+    law33::GuardedBuf<int32_t> d_bonus(1);
+
+    auto run_case = [&](const char* label, const std::vector<half>& h_logits,
+                        const std::vector<int32_t>& h_draft, const std::vector<float>& h_probs,
+                        float temp, int32_t want_acc, int32_t want_bonus, bool check_nan_at_row, int32_t nan_row) {
+        d_logits.upload(h_logits);
+        d_draft.upload(h_draft);
+        d_probs.upload(h_probs);
+        d_acc.poison_and_verify();
+        d_bonus.poison_and_verify(1);
+        bool nan_landed = true;
+        if (check_nan_at_row) {
+            half probe;
+            CUDA_CHECK(cudaMemcpy(&probe, d_logits.ptr() + (size_t)nan_row * kVocab, sizeof(half), cudaMemcpyDeviceToHost));
+            nan_landed = std::isnan(f16_to_f32(probe));
+        }
+        const int rc = es_spec_leviathan_verify_f16(
+            d_acc.ptr(), d_bonus.ptr(), d_logits.ptr(), d_draft.ptr(), d_probs.ptr(),
+            kDraftLen, kVocab, temp, 1.0f, 0, 0x11B001ULL, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        const int32_t got_acc = d_acc.download()[0];
+        const int32_t got_bonus = d_bonus.download()[0];
+        const bool can_ok = d_logits.verify_canaries(label) && d_draft.verify_canaries(label) &&
+                            d_probs.verify_canaries(label) && d_acc.verify_canaries(label) &&
+                            d_bonus.verify_canaries(label);
+        const bool bonus_ok = (want_bonus == -2) ? (got_bonus >= 0 && got_bonus < kVocab) : (got_bonus == want_bonus);
+        const bool ok = nan_landed && rc == ES_OK && can_ok && got_acc == want_acc && bonus_ok;
+        report_case(label, ok, ok ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0, 0.0, fails);
+    };
+
+    const std::vector<int32_t> match_draft = {peaks[0], peaks[1], peaks[2]};
+    const std::vector<int32_t> neg1_draft = {-1, peaks[1], peaks[2]};
+    const std::vector<float> tiny_probs(kDraftLen, 1e-6f);
+
+    // 1. Greedy reject on all-NaN row 0 even when draft_tokens[0] == -1.
+    auto h_rej_nan = make_finite_logits();
+    std::fill(h_rej_nan.begin(), h_rej_nan.begin() + kVocab, nan_h);
+    run_case("ops_lev_f16_greedy_reject_all_nan", h_rej_nan, neg1_draft, tiny_probs, 0.0f, 0, -1, true, 0);
+
+    // 2. Greedy bonus row all-NaN after accepting all draft tokens.
+    auto h_bon_nan = make_finite_logits();
+    std::fill(h_bon_nan.begin() + (size_t)kDraftLen * kVocab, h_bon_nan.end(), nan_h);
+    run_case("ops_lev_f16_greedy_bonus_all_nan", h_bon_nan, match_draft, tiny_probs, 0.0f, kDraftLen, -1, true, kDraftLen);
+
+    // 3. Stochastic reject on all-NaN row 0.
+    run_case("ops_lev_f16_stoch_reject_all_nan", h_rej_nan, match_draft, tiny_probs, 0.8f, 0, -1, true, 0);
+
+    // 4. Stochastic bonus row all-NaN after accepting all draft tokens.
+    run_case("ops_lev_f16_stoch_bonus_all_nan", h_bon_nan, match_draft, tiny_probs, 0.8f, kDraftLen, -1, true, kDraftLen);
+
+    // 5. Positive controls: greedy and stochastic all-finite rows.
+    const auto h_pos = make_finite_logits();
+    run_case("ops_lev_f16_greedy_all_finite_pos", h_pos, match_draft, tiny_probs, 0.0f, kDraftLen, peaks[kDraftLen], false, 0);
+    run_case("ops_lev_f16_stoch_all_finite_pos", h_pos, match_draft, tiny_probs, 0.8f, kDraftLen, -2, false, 0);
+}
+
 void run_ops_uniprefill_compact_test(int& fails) {
     const int32_t rows = 100;  // 6 full blocks of 16 + 1 tail block of 4 (n_blocks = 7)
     const int32_t hidden_dim = 64;
@@ -1192,6 +1267,7 @@ int main(int argc, char** argv) {
     const SamplerBenchResult samp = run_ops_sampler_tests(args, fails);
     run_ops_mtp_draft_tests(args, fails);
     run_ops_mtp_draft_all_nan_sentinel(fails);
+    run_ops_leviathan_verify_f16_all_nan_sentinel(fails);
     run_ops_sampler_determinism_and_nan_poison(fails);
     run_ops_uniprefill_compact_test(fails);
     run_ops_decode_graph_cross_phase(fails);

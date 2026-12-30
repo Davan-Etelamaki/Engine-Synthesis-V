@@ -952,6 +952,7 @@ enum MdTaskKind {
 	close_block
 	close_link
 	close_inline
+	pop_list
 }
 
 struct MdTask {
@@ -1071,6 +1072,7 @@ fn html_to_markdown_synth_with_meter(raw_html string, mut meter MdCostMeter) str
 		sb:    strings.new_builder(if raw_html.len > 4096 { 4096 } else { raw_html.len })
 		meter: meter
 	}
+	mut list_stack := []MdListState{}
 	mut tasks := []MdTask{cap: 128}
 	tasks << MdTask{
 		kind:  .visit
@@ -1096,6 +1098,11 @@ fn html_to_markdown_synth_with_meter(raw_html string, mut meter MdCostMeter) str
 					w.write_structural(task.text)
 				}
 				w.ensure_blank_line()
+			}
+			.pop_list {
+				if list_stack.len > 0 {
+					list_stack.delete_last()
+				}
 			}
 			.close_inline {
 				if task.text.len > 0 {
@@ -1183,9 +1190,15 @@ fn html_to_markdown_synth_with_meter(raw_html string, mut meter MdCostMeter) str
 					lang := extract_code_lang(&arena, task.node)
 					fence, clean_lang := compute_code_fence(code_txt, lang)
 					w.ensure_blank_line()
-					w.write_structural('${fence}${clean_lang}\n')
-					w.write_visible(code_txt)
-					w.write_structural('\n${fence}\n\n')
+					cur_indent := if list_stack.len > 1 { list_stack[list_stack.len - 1].indent } else { '' }
+					w.write_structural('${cur_indent}${fence}${clean_lang}\n')
+					if code_txt.len > 0 {
+						if cur_indent.len > 0 {
+							w.write_structural(cur_indent)
+						}
+						write_indented_lines(mut w, code_txt, cur_indent)
+					}
+					w.write_structural('\n${cur_indent}${fence}\n\n')
 					continue
 				}
 				if tag == 'table' {
@@ -1215,7 +1228,19 @@ fn html_to_markdown_synth_with_meter(raw_html string, mut meter MdCostMeter) str
 					continue
 				}
 				if tag == 'br' {
-					w.write_structural('\n')
+					if list_stack.len > 1 {
+						cur_indent := list_stack[list_stack.len - 1].indent
+						if !guard_bullet_indent_cost(mut meter, cur_indent.len, 1)
+							|| !meter.charge_out(1) {
+							break
+						}
+						w.sb.write_u8(`\n`)
+						w.sb.write_string(cur_indent)
+						w.last_byte = cur_indent[cur_indent.len - 1]
+						w.at_line_mid = true
+					} else {
+						w.write_structural('\n')
+					}
 					continue
 				}
 				if tag == 'hr' {
@@ -1258,15 +1283,39 @@ fn html_to_markdown_synth_with_meter(raw_html string, mut meter MdCostMeter) str
 					tasks << MdTask{
 						kind: .close_block
 					}
+				} else if tag == 'ul' || tag == 'ol' {
+					ordered := tag == 'ol'
+					start_idx := if ordered { parse_strict_ascii_ol_start(node.attrs['start'] or { '' }) } else { 1 }
+					depth_spaces := list_stack.len * 2
+					if depth_spaces > meter.max_out_bytes {
+						meter.out_bytes = meter.max_out_bytes
+						meter.exhausted = true
+						break
+					}
+					indent_str := if depth_spaces > 0 { strings.repeat(` `, depth_spaces) } else { '' }
+					list_stack << MdListState{ ordered: ordered, indent: indent_str, next_idx: start_idx }
+					tasks << MdTask{ kind: .pop_list }
 				} else if tag == 'li' {
 					if w.at_line_mid {
 						w.write_structural('\n')
 					}
-					w.write_structural('- ')
-					tasks << MdTask{
-						kind: .close_inline
-						text: '\n'
+					if list_stack.len > 0 {
+						li_idx := list_stack.len - 1
+						marker := if list_stack[li_idx].ordered {
+							idx := list_stack[li_idx].next_idx
+							list_stack[li_idx].next_idx++
+							'${idx}. '
+						} else {
+							'- '
+						}
+						if list_stack[li_idx].indent.len > 0 {
+							w.write_structural(list_stack[li_idx].indent)
+						}
+						w.write_structural(marker)
+					} else {
+						w.write_structural('- ')
 					}
+					tasks << MdTask{ kind: .close_inline, text: '\n' }
 				} else if tag == 'blockquote' {
 					w.ensure_blank_line()
 					w.write_structural('> ')

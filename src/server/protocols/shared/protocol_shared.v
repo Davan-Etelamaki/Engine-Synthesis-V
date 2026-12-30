@@ -257,11 +257,52 @@ pub fn apply_auto_truncation_if_needed(encode_fn fn (string) []u32, req_map map[
 	return prompt
 }
 
+fn tail_eq_ascii_ci(buf []u8, tag string) bool {
+	if buf.len < tag.len {
+		return false
+	}
+	base := buf.len - tag.len
+	for i := 0; i < tag.len; i++ {
+		mut c := buf[base + i]
+		if c >= `A` && c <= `Z` {
+			c += 32
+		}
+		if c != tag[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// strip_tool_call_delimiters removes <tool_call> and </tool_call> delimiters
+// (ASCII case-insensitive) in a single O(N) pass using an output byte stack,
+// defeating arbitrary nesting without quadratic fixpoint rescanning.
+pub fn strip_tool_call_delimiters(text string) string {
+	if text.len == 0 || !text.contains('<') {
+		return text
+	}
+	open_tag := '<tool_call>'
+	close_tag := '</tool_call>'
+	mut out := []u8{cap: text.len}
+	for b in text.bytes() {
+		out << b
+		if b == `>` {
+			if tail_eq_ascii_ci(out, open_tag) {
+				out.trim(out.len - open_tag.len)
+			} else if tail_eq_ascii_ci(out, close_tag) {
+				out.trim(out.len - close_tag.len)
+			}
+		}
+	}
+	return out.bytestr()
+}
+
 // apply_nonstream_wire_dialect translates non-Qwen wire dialects into content, reasoning, and tool calls.
 pub fn apply_nonstream_wire_dialect(hooks contracts.CognitionProtocolHooks, req_map map[string]json2.Any, content string, reasoning string, no_existing_tcs bool, tool_choice_none bool, parallel_tool_calls bool) !(string, string, []contracts.ParsedToolCall) {
 	mut out_tcs := []contracts.ParsedToolCall{}
 	if !no_existing_tcs || content.len == 0 {
-		return content, reasoning, out_tcs
+		out_c := if tool_choice_none { strip_tool_call_delimiters(content) } else { content }
+		return out_c, reasoning, out_tcs
 	}
 	if hooks.parse_wire_dialect == unsafe { nil }
 		|| hooks.detect_wire_dialect == unsafe { nil }
@@ -276,7 +317,8 @@ pub fn apply_nonstream_wire_dialect(hooks contracts.CognitionProtocolHooks, req_
 	wd := hooks.parse_wire_dialect(wd_str)
 	det := if wd == .auto_detect { hooks.detect_wire_dialect(content) } else { wd }
 	if det == .qwen || det == .auto_detect {
-		return content, reasoning, out_tcs
+		out_c := if tool_choice_none { strip_tool_call_delimiters(content) } else { content }
+		return out_c, reasoning, out_tcs
 	}
 	tr_deltas, _ := hooks.parse_with_wire_dialect(content, det, !tool_choice_none)
 	mut tr_c := strings.new_builder(content.len)
@@ -300,7 +342,8 @@ pub fn apply_nonstream_wire_dialect(hooks contracts.CognitionProtocolHooks, req_
 	} else {
 		reasoning
 	}
-	return tr_c.str(), new_r, out_tcs
+	final_c := if tool_choice_none { strip_tool_call_delimiters(tr_c.str()) } else { tr_c.str() }
+	return final_c, new_r, out_tcs
 }
 
 // map_template_reasoning_effort delegates to the canonical infra helper.

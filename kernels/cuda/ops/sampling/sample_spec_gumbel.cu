@@ -15,6 +15,12 @@ constexpr int RAW_COLLECT_GRID_X = 128;
 constexpr int RAW_HIST_BINS = 256;
 constexpr int RAW_TOPK_MAX_CANDS = 4096;
 
+__device__ __forceinline__ int sample_clz_u32(uint32_t x) {
+    uint32_t r = 0u;
+    asm("clz.b32 %0, %1;" : "=r"(r) : "r"(x));
+    return static_cast<int>(r);
+}
+
 struct RawTopkScratch {
     float val[RAW_TOPK_GRID_X * 32];
     int32_t idx[RAW_TOPK_GRID_X * 32];
@@ -462,7 +468,7 @@ void raw_f16_topk_collect_sample_kernel(
         const float prev_wcdf = wcdf - w;
         const bool keep = valid && (lane == 0 || (wsum > 0.0f && prev_wcdf < top_p_lim));
         const uint32_t keep_mask = __ballot_sync(0xffffffffu, keep);
-        const int last_kept = keep_mask ? (31 - __clz(keep_mask)) : 0;
+        const int last_kept = keep_mask ? (31 - sample_clz_u32(keep_mask)) : 0;
         const float kept_wsum = __shfl_sync(0xffffffffu, wcdf, last_kept);
 
         const float u = splitmix64_u01(rng_seed) * kept_wsum;
@@ -673,7 +679,7 @@ __device__ __forceinline__ int32_t leviathan_parallel_cdf_sample_f16(
         const uint32_t nz_mask = __ballot_sync(0xFFFFFFFFu, w > 0.0f);
         if (lane == 31) {
             sh_warp_sum[warp_id] = warp_pref;
-            sh_warp_meta[warp_id] = nz_mask ? (pos + (warp_id << 5) + (31 - __clz(nz_mask))) : -1;
+            sh_warp_meta[warp_id] = nz_mask ? (pos + (warp_id << 5) + (31 - sample_clz_u32(nz_mask))) : -1;
         }
         __syncthreads();
 
@@ -711,7 +717,7 @@ __device__ __forceinline__ int32_t leviathan_parallel_cdf_sample_f16(
             const bool hit = (v < vocab) && (w > 0.0f) && (cdf >= target_u);
             const uint32_t hit_mask = __ballot_sync(0xFFFFFFFFu, hit);
             if (lane == 0) {
-                sh_warp_meta[warp_id] = hit_mask ? (pos + (warp_id << 5) + (__ffs(hit_mask) - 1)) : vocab;
+                sh_warp_meta[warp_id] = hit_mask ? (pos + (warp_id << 5) + (__ffs(static_cast<int>(hit_mask)) - 1)) : vocab;
             }
             __syncthreads();
             if (tid == 0) {
@@ -767,8 +773,8 @@ void spec_leviathan_verify_f16_kernel(
             int32_t gid = -1;
             float gsum = 0.0f;
             leviathan_row_stats_f16(row, vocab, 1.0f, false, sh_val, sh_idx, sh_sum, &gmax, &gid, &gsum);
-            const int32_t best_tok = (gid >= 0) ? gid : 0;
-            if (best_tok != draft_tokens[i]) {
+            const int32_t best_tok = (gid >= 0) ? gid : -1;
+            if (best_tok < 0 || best_tok != draft_tokens[i]) {
                 if (tid == 0) {
                     out_accepted_count[0] = i;
                     out_bonus_token[0] = best_tok;
@@ -783,7 +789,7 @@ void spec_leviathan_verify_f16_kernel(
         leviathan_row_stats_f16(bonus_row, vocab, 1.0f, false, sh_val, sh_idx, sh_sum, &gmax, &gid, &gsum);
         if (tid == 0) {
             out_accepted_count[0] = draft_len;
-            out_bonus_token[0] = (gid >= 0) ? gid : 0;
+            out_bonus_token[0] = (gid >= 0) ? gid : -1;
         }
         return;
     }
@@ -829,7 +835,7 @@ void spec_leviathan_verify_f16_kernel(
             }
         }
         const float rsum = sample_block_sum(local_rsum, sh_val, num_warps);
-        const int32_t fallback_tok = (gid >= 0) ? gid : 0;
+        const int32_t fallback_tok = (gid >= 0) ? gid : -1;
         if (rsum <= 0.0f || !isfinite(rsum)) {
             if (tid == 0) {
                 out_accepted_count[0] = i;
@@ -856,7 +862,7 @@ void spec_leviathan_verify_f16_kernel(
     int32_t gid = -1;
     float gsum = 0.0f;
     leviathan_row_stats_f16(bonus_row, vocab, inv_temp, true, sh_val, sh_idx, sh_sum, &gmax, &gid, &gsum);
-    const int32_t fallback_tok = (gid >= 0) ? gid : 0;
+    const int32_t fallback_tok = (gid >= 0) ? gid : -1;
     if (!isfinite(gmax) || gsum <= 0.0f) {
         if (tid == 0) {
             out_accepted_count[0] = draft_len;
@@ -1327,15 +1333,17 @@ __global__ void philox_gumbel_max_sample_kernel(
             }
         }
         if (lane == 0u) {
-            int32_t chosen = (wi >= 0) ? wi : 0;
+            int32_t chosen = (wi >= 0) ? wi : -1;
             out_tokens[b] = chosen;
             if (out_gumbel_noise) {
                 out_gumbel_noise[b] = (wi >= 0) ? wg : 0.0f;
             }
             if (out_revidx_offset || out_revidx_word) {
-                uint32_t rev_off = 0u;
-                uint32_t rev_word = 0u;
-                philox_gumbel_revidx_device((uint32_t)chosen, v_u32, &rev_off, &rev_word);
+                uint32_t rev_off = 0xFFFFFFFFu;
+                uint32_t rev_word = 0xFFFFFFFFu;
+                if (chosen >= 0) {
+                    philox_gumbel_revidx_device((uint32_t)chosen, v_u32, &rev_off, &rev_word);
+                }
                 if (out_revidx_offset) out_revidx_offset[b] = rev_off;
                 if (out_revidx_word) out_revidx_word[b] = rev_word;
             }

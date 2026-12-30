@@ -217,7 +217,38 @@ fn run_responses_stream(mut ctx OpenAiProtocolState, prep &PreparedResponsesRequ
 	}
 
 	mut srv_buf := &infra.StreamServerToolBuf{}
-	on_delta := fn [mut st, mut ctx_ptr, mut srv_buf, send_event, custom_names, prep, resp_id, created] (d contracts.StreamDelta) bool {
+	mut tc_tag_strip := &ToolCallTagStripper{}
+	emit_resp_content := fn [mut st, mut ctx_ptr, send_event] (chunk string) bool {
+		if chunk.len == 0 || (st.active_type != 'message' && chunk.trim_space().len == 0) {
+			return true
+		}
+		if st.active_type != 'message' {
+			if st.active_type.len > 0 || st.tc_streaming {
+				if !st.close_active_item(send_event, 'completed') {
+					return false
+				}
+			}
+			msg_id := next_hex_id(mut ctx_ptr, 'msg') or {
+				eprintln('[server] err=next_hex_id_failed prefix=msg')
+				return false
+			}
+			idx := st.output_index
+			if !st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"message","id":${wire.jstr(msg_id)},"role":"assistant","status":"in_progress","content":[]}') {
+				return false
+			}
+			if !st.emit(send_event, 'response.content_part.added', '"item_id":${wire.jstr(msg_id)},"output_index":${idx},"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}') {
+				return false
+			}
+			st.active_type = 'message'
+			st.active_id = msg_id
+			st.active_sb = strings.new_builder(256)
+			st.has_message_or_tool = true
+		}
+		st.active_sb.write_string(chunk)
+		st.text_sb.write_string(chunk)
+		return st.emit_delta(send_event, 'content', st.active_id, st.output_index, chunk)
+	}
+	on_delta := fn [mut st, mut ctx_ptr, mut srv_buf, mut tc_tag_strip, emit_resp_content, send_event, custom_names, prep, resp_id, created] (d contracts.StreamDelta) bool {
 		if d.error_code.len > 0 {
 			safe_code := sanitize_stream_error_code(d.error_code)
 			eprintln('[openai] err=stream_delta_error path=/v1/responses code=${safe_code} resp_id=${resp_id}')
@@ -255,32 +286,14 @@ fn run_responses_stream(mut ctx OpenAiProtocolState, prep &PreparedResponsesRequ
 				return false
 			}
 		}
-		if d.content.len > 0 && !(st.active_type != 'message' && d.content.trim_space().len == 0) {
-			if st.active_type != 'message' {
-				if st.active_type.len > 0 || st.tc_streaming {
-					if !st.close_active_item(send_event, 'completed') {
-						return false
-					}
-				}
-				msg_id := next_hex_id(mut ctx_ptr, 'msg') or {
-					eprintln('[server] err=next_hex_id_failed prefix=msg')
-					return false
-				}
-				idx := st.output_index
-				if !st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"message","id":${wire.jstr(msg_id)},"role":"assistant","status":"in_progress","content":[]}') {
-					return false
-				}
-				if !st.emit(send_event, 'response.content_part.added', '"item_id":${wire.jstr(msg_id)},"output_index":${idx},"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}') {
-					return false
-				}
-				st.active_type = 'message'
-				st.active_id = msg_id
-				st.active_sb = strings.new_builder(256)
-				st.has_message_or_tool = true
+		if d.content.len > 0 {
+			content_chunk := if prep.tool_choice_none {
+				stripped, _ := tc_tag_strip.feed_with_lps(d.content, []infra.TokenLogprob{}, []int{})
+				stripped
+			} else {
+				d.content
 			}
-			st.active_sb.write_string(d.content)
-			st.text_sb.write_string(d.content)
-			if !st.emit_delta(send_event, 'content', st.active_id, st.output_index, d.content) {
+			if !emit_resp_content(content_chunk) {
 				return false
 			}
 		}
@@ -514,6 +527,14 @@ fn run_responses_stream(mut ctx OpenAiProtocolState, prep &PreparedResponsesRequ
 	mut prompt_toks, mut comp_toks, _, _, mut finish_reason, esv_step, _, cached_prefix := ctx.stream_scheduled_request_with_cache(prep.prompt,
 		&prep.params, prep.loop_dec, false, prep.tools_json, prep.response_format_json,
 		&run_extras, on_start, on_delta)
+	if prep.tool_choice_none && st.aborted_code.len == 0 && st.write_ok {
+		tail_chunk, _ := tc_tag_strip.flush_with_lps()
+		if tail_chunk.len > 0 {
+			if !emit_resp_content(tail_chunk) {
+				st.write_ok = false
+			}
+		}
+	}
 	if srv_buf.tcs.len > 0 && st.tool_calls.len == 0 && st.write_ok && st.aborted_code.len == 0 {
 		finish_reason, prompt_toks, comp_toks = ctx.stream_responses_server_tool_followup(prep, resp_id, send_event, mut st, srv_buf.tcs, prompt_toks, comp_toks)
 	}
@@ -954,7 +975,11 @@ pub fn handle_responses(mut ctx OpenAiProtocolState, req http.Request) http.Resp
 		parsed_tcs.len == 0, prep.tool_choice_none, prep.parallel_tool_calls) or {
 		return responses_err(.service_unavailable, err.msg(), 'server_error', '', 'callback_unwired')
 	}
-	text = wd_t
+	text = if prep.tool_choice_none {
+		strip_tool_call_delimiters(wd_t)
+	} else {
+		wd_t
+	}
 	reasoning_txt = wd_r
 	if resp_wd_tcs.len > 0 {
 		parsed_tcs << resp_wd_tcs

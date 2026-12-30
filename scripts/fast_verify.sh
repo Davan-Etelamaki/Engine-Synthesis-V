@@ -613,17 +613,17 @@ run_verify() {
                         # within exact 6-slot budget so slow ccov/vcov never starves compliance.
                         chain_cov_comp=0
                         mut_pre_jobs=0
-                        comp_jobs=2
+                        gpu_jobs=1
                         cov_spills_jobs=1
                         cov_jobs=1
                         spills_jobs=1
                         gpu_run_jobs=1
                         if [[ "${build_lane_mode}" == "v_bin" ]]; then
                             build_jobs=1
-                            gpu_jobs=1
+                            comp_jobs=$(( max_total_jobs <= 6 ? 1 : 2 ))
                         else
                             build_jobs=0
-                            gpu_jobs=1
+                            comp_jobs=2
                         fi
                         comp_jobs="$(_fv_overlap_wave_comp_jobs "${max_total_jobs}" "${build_jobs}" "${comp_jobs}" "${cov_spills_jobs}" "${cpu_pre_started}" "${cpu_pre_done}" "${cpu_pre_jobs}" "${gpu_jobs}")"
                         cpu_jobs=$(( max_total_jobs - build_jobs - comp_jobs - cov_spills_jobs - gpu_jobs ))

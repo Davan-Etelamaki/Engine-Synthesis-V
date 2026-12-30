@@ -563,6 +563,10 @@ pub fn stream_chat_completions_map(mut ctx OpenAiProtocolState, raw_map map[stri
 			}
 		}
 	}
+	_ = infra.validate_max_tokens_fields(req_map) or {
+		infra.write_http_response_logged(mut conn, wire.err_resp(.bad_request, err.msg(), 'invalid_max_tokens'), false, '/v1/chat/completions')
+		return
+	}
 	params := infra.parse_sampler_params(req_map)
 	mut tools_json, response_format_json := infra.extract_template_json(req_map)
 	if tools.len == 0 {

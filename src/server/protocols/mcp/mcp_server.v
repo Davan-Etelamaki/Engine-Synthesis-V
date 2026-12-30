@@ -816,13 +816,7 @@ fn mcp_decode_json_obj(raw string) !map[string]json2.Any {
 }
 
 fn mcp_sanitize_control(raw string) string {
-	mut out := []u8{cap: raw.len}
-	for b in raw.bytes() {
-		if b >= 0x20 && b != 0x7f {
-			out << b
-		}
-	}
-	return out.bytestr().trim_space()
+	return security.strip_unsafe_control_runes(raw).trim_space()
 }
 
 fn mcp_extract_bearer_or_key(req http.Request) string {
@@ -1251,26 +1245,16 @@ fn mcp_map_confusable_homoglyph(r rune) rune {
 }
 
 fn mcp_sanitize_boundary(ctx &McpCtx, raw string) string {
-	if ctx.sanitize_boundary_fn != unsafe { nil } {
-		return ctx.sanitize_boundary_fn(raw)
-	}
 	if raw.len == 0 {
 		return ''
 	}
-	runes := raw.runes()
+	if ctx.sanitize_boundary_fn != unsafe { nil } {
+		return security.strip_unsafe_control_runes(ctx.sanitize_boundary_fn(raw))
+	}
+	stripped := security.strip_unsafe_control_runes(raw)
+	runes := stripped.runes()
 	mut out := []rune{cap: runes.len}
 	for r in runes {
-		if r == 0x08 {
-			if out.len > 0 {
-				out.pop()
-			}
-			continue
-		}
-		if (r >= 0xE0000 && r <= 0xE007F) || (r >= 0x202A && r <= 0x202E)
-			|| (r >= 0x2066 && r <= 0x2069) || r == 0x061C || r == 0x200E || r == 0x200F
-			|| (r >= 0x200B && r <= 0x200D) || r == 0xFEFF || r == 0x2060 || r == 0x180E {
-			continue
-		}
 		out << mcp_map_confusable_homoglyph(r)
 	}
 	return out.string()

@@ -1,5 +1,5 @@
 // Scope: Unit proof for time-share scheduling policy credit-banking bounds, Banker KV page growth guard, sm_87 SKU calibration, and order-3 Whittaker-Eilers thermal smoother.
-// Targets: new_time_share_policy, record_step, banker_kv_growth_safe, apply_kv_lease_bound, apply_kv_lease_bound_for_slots, read_cgroup_mem_stats, hardware_physics_for_sku, orin_nano_8g_host_ram_bytes, smooth3, whittaker_band3_ldlt_solve, PowerClockGovernor.
+// Targets: new_time_share_policy, record_step, banker_kv_growth_safe, apply_kv_lease_bound, apply_kv_lease_bound_for_slots, read_cgroup_mem_stats, hardware_physics_for_sku, orin_nano_8g_host_ram_bytes, smooth3, whittaker_band3_ldlt_solve, PowerClockGovernor, DispatchGuard.
 // Invariants: quiet decode-only steps never bank unbounded negative prefill credit; Banker admission avoids deadlocks (0/2000) while tightening unsafe multi-slot leases; sm_87 matches real 7912505344-byte Orin Nano; smooth3 preserves quadratics, cuts noise variance, and fails closed on invalid inputs/pivots.
 module policy
 
@@ -521,4 +521,55 @@ fn test_whittaker_smooth3_recovery_guards_and_governor_wiring() {
 		active_decodes: 1
 	})
 	assert emerg_trip.state == .emergency_clamp
+}
+
+fn test_dispatch_guard_beancounters_barrier_limit_and_poll_reserve() {
+	mut g := new_dispatch_guard(.ada_sm89)
+	assert g.limit_vram_mib == 768
+	assert g.barrier_vram_mib == 1280
+	assert g.poll_reserve_mib == 256
+
+	// Above barrier (1536 MiB): normal request allowed; poll sees barrier at 1280+256=1536.
+	v_ok := g.check_dispatch(16, 1536, 512)
+	assert v_ok.allowed && v_ok.reason == 'ok'
+	v_poll_ok := g.check_dispatch_with_mode(16, 1536, 512, false, true)
+	assert v_poll_ok.allowed && v_poll_ok.reason == 'ok'
+	v_poll_shed := g.check_dispatch_with_mode(16, 1535, 512, false, true)
+	assert !v_poll_shed.allowed && v_poll_shed.reason == 'vram_barrier_shed'
+	assert g.barrier_sheds == 1
+
+	// Between hard limit (768) and soft barrier (1280): normal sheds, critical proceeds.
+	v_shed := g.check_dispatch(16, 1000, 512)
+	assert !v_shed.allowed && v_shed.reason == 'vram_barrier_shed'
+	assert g.barrier_sheds == 2
+	v_crit := g.check_dispatch_with_mode(16, 1000, 512, true, false)
+	assert v_crit.allowed && v_crit.reason == 'barrier_critical_ok'
+	v_crit_clamp := g.check_dispatch_with_mode(999, 1000, 512, true, false)
+	assert v_crit_clamp.allowed && v_crit_clamp.reason == 'barrier_critical_clamped'
+	assert v_crit_clamp.clamped_rows == g.max_batch_rows
+
+	// Literal DispatchGuard{ min_free_vram_mib: 512 } must honor 512 without silent barrier shift.
+	mut g_lit := DispatchGuard{
+		min_free_vram_mib: 512
+	}
+	assert g_lit.limit_vram_mib == 0 && g_lit.barrier_vram_mib == 0
+	assert g_lit.check_dispatch(16, 512, 512).allowed
+	v_lit_blk := g_lit.check_dispatch(16, 511, 512)
+	assert !v_lit_blk.allowed && v_lit_blk.reason == 'vram_below_floor'
+
+	// Poll reserve lifts hard floor from 768 -> 1024 for readiness probes.
+	v_poll_hard := g.check_dispatch_with_mode(16, 1000, 512, true, true)
+	assert !v_poll_hard.allowed && v_poll_hard.reason == 'vram_below_floor'
+	assert g.blocks_total == 1
+
+	// Below hard limit (700 < 768): even critical dispatch is blocked.
+	v_hard := g.check_dispatch_with_mode(16, 700, 512, true, false)
+	assert !v_hard.allowed && v_hard.reason == 'vram_below_floor'
+	assert g.blocks_total == 2
+
+	// Overflow-safe huge poll_reserve_mib saturates to u64 max instead of wrapping.
+	g.poll_reserve_mib = u64(0xffffffffffffffff)
+	v_ovf := g.check_dispatch_with_mode(16, 8192, 512, true, true)
+	assert !v_ovf.allowed && v_ovf.reason == 'vram_below_floor'
+	assert g.blocks_total == 3
 }

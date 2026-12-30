@@ -68,9 +68,46 @@ fn is_default_ignorable_cp(cp u32) bool {
 		|| (cp >= 0xe0000 && cp <= 0xe0fff)
 }
 
-fn is_windows_reserved_segment(seg string) bool {
-	dot_idx := seg.index('.') or { seg.len }
-	stem := seg[..dot_idx].trim_right(' ').to_lower()
+fn fold_windows_segment_name(seg string) !string {
+	bs := seg.bytes()
+	mut sb := strings.new_builder(bs.len)
+	for i := 0; i < bs.len; {
+		cp, step := decode_utf8_scalar(bs, i)!
+		if cp >= 0x41 && cp <= 0x5a {
+			sb.write_u8(u8(cp + 32))
+		} else if cp == 0x212a {
+			sb.write_u8(`k`)
+		} else if cp == 0x017f {
+			sb.write_u8(`s`)
+		} else if cp == 0x0130 || cp == 0x0131 {
+			sb.write_u8(`i`)
+		} else if cp >= 0xff01 && cp <= 0xff5e {
+			mut folded := u8(cp - 0xfee0)
+			if folded >= `A` && folded <= `Z` {
+				folded += 32
+			}
+			sb.write_u8(folded)
+		} else if cp == 0x00b9 {
+			sb.write_u8(`1`)
+		} else if cp == 0x00b2 {
+			sb.write_u8(`2`)
+		} else if cp == 0x00b3 {
+			sb.write_u8(`3`)
+		} else if cp == 0x3000 {
+			sb.write_u8(` `)
+		} else {
+			for k := 0; k < step; k++ {
+				sb.write_u8(bs[i + k])
+			}
+		}
+		i += step
+	}
+	return sb.str()
+}
+
+fn is_windows_reserved_folded(folded string) bool {
+	dot_idx := folded.index('.') or { folded.len }
+	stem := folded[..dot_idx].trim_right(' ')
 	if stem in ['con', 'prn', 'aux', 'nul', 'clock$', 'conin$', 'conout$'] {
 		return true
 	}
@@ -79,20 +116,17 @@ fn is_windows_reserved_segment(seg string) bool {
 		if rest.len == 1 && rest[0] >= `1` && rest[0] <= `9` {
 			return true
 		}
-		// UTF-8 for superscripts ¹ (U+00B9), ² (U+00B2), ³ (U+00B3).
-		if rest.len == 2 && rest[0] == 0xc2
-			&& (rest[1] == 0xb2 || rest[1] == 0xb3 || rest[1] == 0xb9) {
-			return true
-		}
 	}
 	return false
 }
 
-// validate_storage_key rejects traversal, ':', trailing space/dot per segment,
-// Windows reserved device basenames, CTL/DEL/C1, Zl/Zp (U+2028/U+2029), bidi,
-// Default_Ignorable_Code_Point, lone surrogates, and invalid UTF-8 uniformly
-// across read/list/write/delete. Allows at most one leading canonical 'msg:'
-// internal message-namespace prefix whose suffix satisfies every rule.
+// validate_storage_key rejects traversal, ':'/'/'/'\\' (raw or folded), trailing
+// space/dot per segment (raw or folded), Windows reserved device basenames
+// (including Unicode case/fullwidth/superscript/space folds), CTL/DEL/C1, Zl/Zp
+// (U+2028/U+2029), bidi, Default_Ignorable_Code_Point, lone surrogates, and
+// invalid UTF-8 uniformly across read/list/write/delete. Allows at most one
+// leading canonical 'msg:' internal message-namespace prefix whose suffix
+// satisfies every rule.
 pub fn validate_storage_key(key string) !string {
 	check_key := if key.starts_with(msg_key_prefix) { key[msg_key_prefix.len..] } else { key }
 	if check_key.len == 0 || check_key.starts_with('/') || check_key.ends_with('/')
@@ -108,7 +142,16 @@ pub fn validate_storage_key(key string) !string {
 		if last == ` ` || last == `.` {
 			return error('storage_key segment ends with forbidden space or dot')
 		}
-		if is_windows_reserved_segment(seg) {
+		folded := fold_windows_segment_name(seg)!
+		if folded.contains(':') || folded.contains('/') || folded.contains('\\')
+			|| folded == '.' || folded == '..' {
+			return error('storage_key segment contains forbidden folded path syntax')
+		}
+		flast := folded[folded.len - 1]
+		if flast == ` ` || flast == `.` {
+			return error('storage_key segment ends with forbidden space or dot')
+		}
+		if is_windows_reserved_folded(folded) {
 			return error('storage_key segment matches reserved Windows device name')
 		}
 	}

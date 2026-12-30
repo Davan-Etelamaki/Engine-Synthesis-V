@@ -50,6 +50,8 @@ fn test_slot_save_failures_leave_zero_residual_state() {
 			[]u8{len: 16, init: u8(0x33)}
 		}
 		h.pt.pages[0].state = .fp16_tail
+		h.pt.pages[0].ref_count = 1
+		h.pt.pages[0].owner_count = 1
 		h.pt.pages[0].seq_id = 3
 		h.pt.pages[0].phash = u64(0x1122334455667788)
 		h.pt.pages[0].tok_count = 8
@@ -110,7 +112,7 @@ fn test_slot_save_failures_leave_zero_residual_state() {
 		assert p.state == .fp16_tail, '${phase}: page state changed to ${p.state}'
 		assert p.phash == u64(0x1122334455667788)
 		assert p.data == payload, '${phase}: page payload changed or freed'
-		assert p.ref_count == 0, '${phase}: page ref_count leaked (${p.ref_count})'
+		assert p.ref_count == 1, '${phase}: page ref_count leaked (${p.ref_count})'
 		assert h.pt.recurrent_tape.frames.len == 0, '${phase}: recurrent tape frame leaked'
 	}
 }
@@ -137,6 +139,8 @@ fn test_slot_save_success_and_erase_still_release_everything() {
 		os.rmdir_all(tmp_root) or {}
 	}
 	h.pt.pages[0].state = .fp16_tail
+	h.pt.pages[0].ref_count = 1
+	h.pt.pages[0].owner_count = 1
 	h.pt.pages[0].seq_id = 4
 	h.pt.pages[0].phash = u64(0x8877665544332211)
 	h.pt.pages[0].tok_count = 8
@@ -162,5 +166,6 @@ fn test_slot_save_success_and_erase_still_release_everything() {
 	erase := h.handle(sst_post('/slots/4?action=erase', '{}'))
 	assert erase.status_code == 200
 	assert h.pt.snapshots.len == 0
+	assert h.pt.pages[0].state == .fp16_tail && h.pt.pages[0].ref_count == 1
 	assert !os.exists(os.join_path(disk_dir, 'slots', 'ok.json'))
 }

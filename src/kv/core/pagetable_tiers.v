@@ -430,7 +430,7 @@ pub fn (mut pt PageTable) demote_to_ram(phys_id int) !u64 {
 		avail := if pt.max_ram_bytes > excess { pt.max_ram_bytes - excess } else { u64(0) }
 		_ = pt.enforce_os_ram_floor(avail, pt.max_ram_bytes)
 	}
-	if pt.xpool_reclaim && pt.pages[phys_id].ref_count == 0 {
+	if pt.xpool_reclaim && pt.pages[phys_id].ref_count == 0 && !pt.is_page_owned_by_active_seq(phys_id) {
 		pt.reset_page_to_free(phys_id)
 	} else {
 		pt.pages[phys_id].tier = .ram
@@ -765,7 +765,7 @@ pub fn (mut pt PageTable) demote_to_disk_with_payload(pid int, payload_override 
 	pt.pages[pid].data = []u8{}
 	pt.demotions_to_disk++
 	pt.prune_stale_disk_pages()
-	if pt.xpool_reclaim && pt.pages[pid].ref_count == 0 {
+	if pt.xpool_reclaim && pt.pages[pid].ref_count == 0 && !pt.is_page_owned_by_active_seq(pid) {
 		pt.reset_page_to_free(pid)
 	}
 	return phash

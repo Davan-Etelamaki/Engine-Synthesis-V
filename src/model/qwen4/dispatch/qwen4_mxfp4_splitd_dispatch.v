@@ -306,7 +306,43 @@ pub fn dispatch_euler_tree_gdn_sample(args &EulerTreeGdnSampleArgs, stream cuda.
 		4 {
 			if args.out_tokens != unsafe { nil } && args.logits_f32 != unsafe { nil }
 				&& args.bsz >= 0 && args.vocab_size > 0 {
-				return cuda.philox_gumbel_max_sample_f32(args.out_tokens, args.out_gumbel_noise, args.out_revidx_offset, args.out_revidx_word, args.logits_f32, args.bsz, args.vocab_size, args.temperature, args.seed, stream)
+				if args.bsz > 1048576 {
+					eprintln('[dispatch_euler_tree_gdn_sample] ERROR: batch size exceeds safety bound (bsz=${args.bsz})')
+					return cuda.es_err_invalid_arg
+				}
+				// Mode 4 validates sampled tokens via D2H copy + stream sync to fail closed on
+				// -1 sentinels; D2H sync is illegal during CUDA-graph capture, so fail closed
+				// before launching when capture is active.
+				if args.bsz > 0 && cuda.stream_is_capturing(stream) {
+					eprintln('[dispatch_euler_tree_gdn_sample] ERROR: mode 4 token sentinel validation is unsupported during CUDA-graph capture')
+					return cuda.es_err_cuda
+				}
+				rc := cuda.philox_gumbel_max_sample_f32(args.out_tokens, args.out_gumbel_noise, args.out_revidx_offset, args.out_revidx_word, args.logits_f32, args.bsz, args.vocab_size, args.temperature, args.seed, stream)
+				if rc != cuda.es_ok || args.bsz == 0 {
+					return rc
+				}
+				$if cuda ? {
+					mut host_tokens := []i32{len: int(args.bsz), init: i32(-1)}
+					cp_rc := cuda.memcpy_async(host_tokens.data, voidptr(args.out_tokens), u64(args.bsz) * 4, cuda.cuda_memcpy_device_to_host, stream)
+					if cp_rc != 0 {
+						eprintln('[dispatch_euler_tree_gdn_sample] ERROR: D2H copy of sampled tokens failed (rc=${cp_rc})')
+						return cuda.es_err_cuda
+					}
+					sy_rc := cuda.stream_synchronize(stream)
+					if sy_rc != 0 {
+						eprintln('[dispatch_euler_tree_gdn_sample] ERROR: stream sync after sampling failed (rc=${sy_rc})')
+						return cuda.es_err_cuda
+					}
+					for bi, tok in host_tokens {
+						if tok < 0 || tok >= args.vocab_size {
+							eprintln('[dispatch_euler_tree_gdn_sample] ERROR: invalid sampled token sentinel (batch=${bi} tok=${tok} vocab=${args.vocab_size})')
+							return cuda.es_err_cuda
+						}
+					}
+					return cuda.es_ok
+				} $else {
+					return cuda.es_err_cuda
+				}
 			}
 		}
 		else {}

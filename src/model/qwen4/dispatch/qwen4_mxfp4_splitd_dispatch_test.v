@@ -32,4 +32,22 @@ fn test_mxfp4_splitd_dispatch_unarmed_noops() {
 	mxfp4_splitd_step_dispatch(&ctx, 0, 1, false, false)
 	assert ctx.act.attn_out == unsafe { nil }
 	assert ctx.streams.compute == unsafe { nil }
+
+	// Mode 4 batch-size safety boundary (kills bsz > 1048576 mutant in CPU mode).
+	mut dummy_tok := [i32(0)]
+	mut dummy_logits := [f32(0.0)]
+	assert dispatch_euler_tree_gdn_sample(&EulerTreeGdnSampleArgs{
+		mode:       4
+		out_tokens: dummy_tok.data
+		logits_f32: dummy_logits.data
+		bsz:        1048577
+		vocab_size: 16
+	}, s) == cuda.es_err_invalid_arg
+	assert dispatch_euler_tree_gdn_sample(&EulerTreeGdnSampleArgs{
+		mode:       4
+		out_tokens: dummy_tok.data
+		logits_f32: dummy_logits.data
+		bsz:        1048576
+		vocab_size: 16
+	}, s) == cuda.es_err_unsupported
 }

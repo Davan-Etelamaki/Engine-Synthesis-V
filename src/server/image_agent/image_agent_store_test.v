@@ -266,3 +266,71 @@ fn test_image_agent_wave5_pub_fn_coverage() {
 		assert false, 'expired deadline must fail stream_agent_turn_http_with_retry_cb'
 	}
 }
+
+fn test_h441_length_streak_breaker_unknown_finish_and_tool_choice_none() {
+	// 1. Consecutive finish_reason='length' caps at 2 (1 step-down retry, 2nd aborts).
+	d1, s1, e1 := classify_agent_turn_finish(0, 'length', 'xhigh', 1, 10)
+	assert d1 == .continue_step_down && s1 == 1 && e1 == 'high'
+	d2, s2, e2 := classify_agent_turn_finish(s1, 'length', e1, 2, 10)
+	assert d2 == .abort_truncated && s2 == 2 && e2 == 'high'
+
+	// Reset on non-length finish allows another step-down on a later length finish.
+	d_reset, s_reset, e_reset := classify_agent_turn_finish(s1, 'tool_calls', e1, 2, 10)
+	assert d_reset == .proceed && s_reset == 0 && e_reset == 'high'
+	d3, s3, e3 := classify_agent_turn_finish(s_reset, 'length', e_reset, 3, 10)
+	assert d3 == .continue_step_down && s3 == 1 && e3 == 'medium'
+
+	// Already at 'none' effort aborts immediately with no retry.
+	d_none, s_none, _ := classify_agent_turn_finish(0, 'length', 'none', 1, 10)
+	assert d_none == .abort_truncated && s_none == 1
+
+	// At max_turns boundary aborts immediately.
+	d_max, s_max, _ := classify_agent_turn_finish(0, 'length', 'high', 5, 5)
+	assert d_max == .abort_truncated && s_max == 1
+
+	// 2. finish_reason='unknown' or empty/blank maps explicitly to abort_incomplete_stream and resets streak.
+	for inc_fr in [' UNKNOWN ', '', '   '] {
+		du, su, eu := classify_agent_turn_finish(1, inc_fr, 'high', 2, 10)
+		assert du == .abort_incomplete_stream && su == 0 && eu == 'high'
+	}
+
+	// 3. tool_choice='none' parsing, dispatcher guard, and upstream JSON serialization.
+	tc_none_m := infra.decode_json_object('{"tool_choice":" NONE "}') or { panic(err) }
+	tc_auto_m := infra.decode_json_object('{"tool_choice":"auto"}') or { panic(err) }
+	assert is_agent_tool_choice_none(tc_none_m)
+	assert !is_agent_tool_choice_none(tc_auto_m)
+	assert !is_agent_tool_choice_none(map[string]json2.Any{})
+
+	assert dispatch_agent_tool_choice_guard(false, 'run_diffusion_edit') == none
+	if blocked := dispatch_agent_tool_choice_guard(true, 'run_diffusion_edit') {
+		assert !blocked.ok && blocked.error_code == 'tool_choice_none'
+		assert blocked.result_json.contains('"tool_choice_none"')
+	} else {
+		assert false, 'expected tool_choice_none block from dispatcher guard'
+	}
+
+	mut irh := &ImageAgentRouteState{}
+	mut sess := ImageAgentSession{
+		session_id: 'h441-sess'
+	}
+	up_none := build_agent_upstream_request_json_for_choice(mut irh, 'vlm-test', 'low', &sess, false, false, true)
+	assert up_none.contains('"tool_choice":"none"')
+	up_auto := build_agent_upstream_request_json_with_state(mut irh, 'vlm-test', 'low', &sess, false, false)
+	assert up_auto.contains('"tool_choice":"auto"')
+
+	// 4. Verify abort_incomplete_stream SSE payload emits exact error code over loopback.
+	mut listener := net.listen_tcp(.ip, '127.0.0.1:0') or { panic(err) }
+	defer {
+		listener.close() or {}
+	}
+	addr := listener.addr() or { panic(err) }
+	mut cli := net.dial_tcp(addr.str()) or { panic(err) }
+	mut srv := listener.accept() or { panic(err) }
+	emit_agent_sse_checked(mut irh, mut srv, 'error', '{"code":"incomplete-stream","message":"Agent turn ended with unknown finish_reason"}')
+	srv.close() or {}
+	mut buf := []u8{len: 512}
+	n := cli.read(mut buf) or { 0 }
+	cli.close() or {}
+	sse := buf[..n].bytestr()
+	assert sse.contains('"code":"incomplete-stream"')
+}

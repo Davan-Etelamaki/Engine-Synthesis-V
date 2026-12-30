@@ -524,17 +524,24 @@ fn test_serve_tcp_conn_status() {
 }
 
 fn test_smart_cooldown_prompt_template_sha_and_holdback_reuse() {
-	// 1. Smart cooldown excludes 400/422, keeps 401/404/408/429/5XX, and protects single-deployment pools.
+	// 1. Smart cooldown excludes 400/422 and caller-auth 401, keeps 404/408/429/5XX,
+	//    restricts 401 tripping to operator health probes, and protects single-deployment pools.
 	assert !should_trip_backend_cooldown(400, 3)
 	assert !should_trip_backend_cooldown(422, 3)
 	assert !should_trip_backend_cooldown(403, 3)
+	assert !should_trip_backend_cooldown(401, 2)
+	assert !should_trip_backend_cooldown_ex(401, 2, false)
+	assert should_trip_backend_cooldown_ex(401, 2, true)
+	assert !should_trip_backend_cooldown_ex(401, 1, true)
 	assert !should_trip_backend_cooldown(503, 1)
 	assert !should_trip_backend_cooldown(429, 0)
-	assert should_trip_backend_cooldown(401, 2)
 	assert should_trip_backend_cooldown(404, 2)
 	assert should_trip_backend_cooldown(408, 2)
 	assert should_trip_backend_cooldown(429, 2)
 	assert should_trip_backend_cooldown(502, 2)
+	assert should_trip_backend_cooldown_ex(404, 2, true)
+	assert should_trip_backend_cooldown_ex(408, 2, true)
+	assert should_trip_backend_cooldown_ex(429, 2, true)
 
 	mut pool := OutboundConnPool{}
 	k1 := OutboundPoolKey{
@@ -569,6 +576,7 @@ fn test_smart_cooldown_prompt_template_sha_and_holdback_reuse() {
 	// Two policy variants of the SAME backend must still count as 1 distinct backend (no self-eject).
 	assert !pool.record_backend_status(k1, 429, 0, 100, 1000)
 	assert !pool.record_backend_status(k1, 422, 2, 100, 1000)
+	assert !pool.record_backend_status(k1, 401, 2, 100, 1000)
 	assert !pool.record_backend_status(k1, 429, 1, 100, 1000)
 	assert pool.record_backend_status(k1, 429, 2, 100, 1000)
 	// Single distinct backend is protected from self-ejection in take_idle_conn.
@@ -577,6 +585,15 @@ fn test_smart_cooldown_prompt_template_sha_and_holdback_reuse() {
 	pool.return_idle_conn(mut infra_st, k2, mut c2, 200, true)
 	assert pool.take_idle_conn(k1, 250) == none, 'cooled-down host must be skipped when peer exists'
 	assert pool.take_idle_conn(k1, 1200) != none, 'cooldown expiry restores host'
+	pool.return_idle_conn(mut infra_st, k1, mut c1, 1200, true)
+	// Caller-auth 401 must NOT cool down k1 even when peer k2 exists.
+	assert !pool.record_backend_status(k1, 401, 2, 1200, 1000)
+	assert pool.take_idle_conn(k1, 1250) != none, 'caller 401 must not trip shared backend cooldown'
+	pool.return_idle_conn(mut infra_st, k1, mut c1, 1250, true)
+	// Explicit operator health probe 401 trips cooldown when peer exists.
+	assert pool.record_backend_status_ex(k1, 401, 2, 1300, 1000, true)
+	assert pool.take_idle_conn(k1, 1350) == none, 'operator probe 401 must cool down backend'
+	assert pool.take_idle_conn(k1, 2300) != none, 'operator probe 401 cooldown expiry restores host'
 	// i64 deadline saturation and earliest-expiring eviction at outbound_cooldown_max_hosts.
 	assert pool.record_backend_status(k_v6, 503, 2, outbound_max_i64 - 10, 500)
 	assert pool.cooldown_until['http://[::1]:9003'] == outbound_max_i64
