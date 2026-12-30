@@ -184,6 +184,65 @@ fn test_trigger_grammar_fsm_spec_straddle_and_tree_verify_lift() {
 	assert !dflash.should_dispatch_dflash_tree_verify(true, 'nvfp4', false, false, 4, 4, 1, false,
 		0, tfsm.is_engaged(), f32(0.0), f32(0.0), f32(1.0), f32(0.0), f32(0.0), true, false, 128,
 		10, 5)
+
+	// Regression: unengaged .triggered FSM crossing </think> with accepted>0 must advance
+	// exactly once via advance_trigger_grammar_with_spec (never pre-calling accept_batch).
+	mut tfsm_single := dfa.new_trigger_grammar_fsm([int(close_think_id)]) or {
+		assert false, 'new_trigger_grammar_fsm failed: ${err}'
+		return
+	}
+	mut g_state_s := g.new_state()
+	mut state_hist_s := []grammar.GbnfState{}
+	mut pending_s := []u32{}
+	mut utf8_buf_s := []u8{}
+	assert tfsm_single.current_match_len() == 0 && !tfsm_single.is_engaged()
+	ok_s := srv_http.advance_trigger_grammar_with_spec(mut tfsm_single, &g, mut g_state_s, mut state_hist_s,
+		mut pending_s, mut utf8_buf_s, [close_think_id, u32(9)], 2, u32(10), tok_opt)
+	assert ok_s
+	assert tfsm_single.is_engaged()
+	assert tfsm_single.accepted_tokens == 3
+	assert tfsm_single.grammar_tokens_fed == 2
+	// Sabotage contrast: pre-calling accept_batch on the same drafts leaves grammar un-fed and double-advances.
+	mut tfsm_dup := dfa.new_trigger_grammar_fsm([int(close_think_id)]) or {
+		assert false, 'new_trigger_grammar_fsm failed: ${err}'
+		return
+	}
+	mut g_state_d := g.new_state()
+	mut state_hist_d := []grammar.GbnfState{}
+	mut pending_d := []u32{}
+	mut utf8_buf_d := []u8{}
+	assert tfsm_dup.accept_batch([int(close_think_id), 9]) == 1
+	assert !srv_http.advance_trigger_grammar_with_spec(mut tfsm_dup, &g, mut g_state_d, mut state_hist_d,
+		mut pending_d, mut utf8_buf_d, [close_think_id, u32(9)], 2, u32(10), tok_opt)
+
+	// (a) first_fail_idx < accepted with rejected > 0: rolls back rejected drafts before returning false.
+	mut tfsm_cf := dfa.new_trigger_grammar_fsm([int(close_think_id)]) or {
+		assert false, 'new_trigger_grammar_fsm failed: ${err}'
+		return
+	}
+	mut g_state_cf := g.new_state()
+	mut state_hist_cf := []grammar.GbnfState{}
+	mut pending_cf := []u32{}
+	mut utf8_buf_cf := []u8{}
+	assert !srv_http.advance_trigger_grammar_with_spec(mut tfsm_cf, &g, mut g_state_cf, mut state_hist_cf,
+		mut pending_cf, mut utf8_buf_cf, [close_think_id, u32(1), u32(10)], 2, u32(11), tok_opt)
+	assert tfsm_cf.accepted_tokens == 2
+	assert tfsm_cf.grammar_tokens_fed == 1
+
+	// (b) first_fail_idx >= accepted: rejected draft failure must NOT trip committed_failed.
+	mut tfsm_rf := dfa.new_trigger_grammar_fsm([int(close_think_id)]) or {
+		assert false, 'new_trigger_grammar_fsm failed: ${err}'
+		return
+	}
+	mut g_state_rf := g.new_state()
+	mut state_hist_rf := []grammar.GbnfState{}
+	mut pending_rf := []u32{}
+	mut utf8_buf_rf := []u8{}
+	assert srv_http.advance_trigger_grammar_with_spec(mut tfsm_rf, &g, mut g_state_rf, mut state_hist_rf,
+		mut pending_rf, mut utf8_buf_rf, [close_think_id, u32(9), u32(1)], 2, u32(10), tok_opt)
+	assert tfsm_rf.is_engaged()
+	assert tfsm_rf.accepted_tokens == 3
+	assert tfsm_rf.grammar_tokens_fed == 2
 }
 
 fn make_bracket_think_test_tokenizer() tokenizer.BpeTokenizer {

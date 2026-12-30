@@ -175,7 +175,7 @@ void argmax_f16_rows_stage2_kernel(
     int32_t gid = -1;
     argmax_f16_block_reduce(v, idx, sh_val, sh_idx, ARGMAX_F16_GRID_X >> 5, &gmax, &gid);
     if (tid == 0) {
-        d_out_tokens[r] = (gid >= 0) ? gid : 0;
+        d_out_tokens[r] = (gid >= 0) ? gid : -1;
     }
 }
 
@@ -200,7 +200,7 @@ void argmax_f16_rows_single_kernel(
     int32_t gid = -1;
     argmax_f16_block_reduce(lmax, lmax_id, sh_val, sh_idx, 8, &gmax, &gid);
     if (tid == 0) {
-        d_out_tokens[r] = (gid >= 0) ? gid : 0;
+        d_out_tokens[r] = (gid >= 0) ? gid : -1;
     }
 }
 

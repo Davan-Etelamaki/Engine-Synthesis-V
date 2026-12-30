@@ -739,16 +739,21 @@ fn (mut r GraphBucketRunner) sync_aux_and_dma_streams() int {
 	return first_rc
 }
 
+// lock_capture lazily initializes capture_mu if nil and acquires it.
+pub fn (mut r GraphBucketRunner) lock_capture() {
+	if r.capture_mu == unsafe { nil } {
+		r.capture_mu = sync.new_mutex()
+	}
+	r.capture_mu.lock()
+}
+
 // Lock order: capture_mu protects r.entries and capture state. Initial stream
 // drains run outside capture_mu; only a concurrent last_launch_stream change
 // triggers a bounded re-sync under capture_mu (no host callbacks may re-enter
 // begin_capture on compute/aux/dma streams).
 pub fn (mut r GraphBucketRunner) begin_capture(key GraphBucketKey, stream Stream) ! {
-	if r.capture_mu == unsafe { nil } {
-		r.capture_mu = sync.new_mutex()
-	}
 	sk := key.str_key()
-	r.capture_mu.lock()
+	r.lock_capture()
 	if r.cooldown_until_ms > 0 && time.now().unix_milli() < r.cooldown_until_ms {
 		r.capture_mu.unlock()
 		return error('cudaStreamBeginCapture(${sk}) deferred during self-heal cooldown')

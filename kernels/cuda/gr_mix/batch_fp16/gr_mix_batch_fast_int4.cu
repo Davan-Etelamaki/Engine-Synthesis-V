@@ -454,8 +454,8 @@ __global__ __launch_bounds__(256, 3) void gr_readout_batch_fast_int4_kernel(
             bmax0 = fmaxf(bmax0, sh_p1_warps[w]);
             bmax1 = fmaxf(bmax1, sh_p1_warps[8 + w]);
         }
-        const half sc0_h = __float2half_rn(bmax0 * (1.0f / 127.0f));
-        const half sc1_h = __float2half_rn(bmax1 * (1.0f / 127.0f));
+        const half sc0_h = __float2half_rn(es_internal::es_fdiv127_rn_fast(bmax0));
+        const half sc1_h = __float2half_rn(es_internal::es_fdiv127_rn_fast(bmax1));
         const float sc0_f = __half2float(sc0_h);
         const float sc1_f = __half2float(sc1_h);
         const float inv_sc0 = (sc0_f > 0.0f) ? __fdividef(1.0f, sc0_f) : 0.0f;
@@ -565,7 +565,7 @@ __global__ __launch_bounds__(256, 3) void gr_readout_batch_fast_int4_kernel(
             float block_max = 0.0f;
             #pragma unroll
             for (int w = 0; w < 5; ++w) block_max = fmaxf(block_max, sh_p1_warps[w]);
-            const float t_sc = __half2float(__float2half_rn(block_max * (1.0f / 127.0f)));
+            const float t_sc = __half2float(__float2half_rn(es_internal::es_fdiv127_rn_fast(block_max)));
             const float inv_t_sc = (t_sc > 0.0f) ? __fdividef(1.0f, t_sc) : 0.0f;
             const int8_t q0 = bf_quant1_i8(t0, inv_t_sc);
             const int8_t q1 = bf_quant1_i8(t1, inv_t_sc);
@@ -860,8 +860,8 @@ __global__ __launch_bounds__(256, 4) void gr_i4_pdl_phase1_norm_inj_kernel(
         bmax0 = fmaxf(bmax0, sh_warps[w]);
         bmax1 = fmaxf(bmax1, sh_warps[8 + w]);
     }
-    const half sc0_h = __float2half_rn(bmax0 * (1.0f / 127.0f));
-    const half sc1_h = __float2half_rn(bmax1 * (1.0f / 127.0f));
+    const half sc0_h = __float2half_rn(es_internal::es_fdiv127_rn_fast(bmax0));
+    const half sc1_h = __float2half_rn(es_internal::es_fdiv127_rn_fast(bmax1));
     const float sc0_f = __half2float(sc0_h);
     const float sc1_f = __half2float(sc1_h);
     const float inv_sc0 = (sc0_f > 0.0f) ? __fdividef(1.0f, sc0_f) : 0.0f;
@@ -1131,7 +1131,7 @@ __global__ __launch_bounds__(160, 4) void gr_i4_pdl_phase25_silu_fwht_post_kerne
     float block_max = 0.0f;
     #pragma unroll
     for (int w = 0; w < 5; ++w) block_max = fmaxf(block_max, sh_warps[w]);
-    const float t_sc = __half2float(__float2half_rn(block_max * (1.0f / 127.0f)));
+    const float t_sc = __half2float(__float2half_rn(es_internal::es_fdiv127_rn_fast(block_max)));
     const float inv_t_sc = (t_sc > 0.0f) ? __fdividef(1.0f, t_sc) : 0.0f;
 
     const int8_t q0 = bf_quant1_i8(t0, inv_t_sc);

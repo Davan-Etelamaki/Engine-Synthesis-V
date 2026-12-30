@@ -253,12 +253,42 @@ pub fn (p &HostKvStreamPool) effective_max_host_bytes() u64 {
 	return if p.max_host_bytes > 0 { p.max_host_bytes } else { host_kv_default_max_bytes }
 }
 
-fn (mut p HostKvStreamPool) alloc_slab(min_size u64) !int {
-	alloc_sz := if min_size > p.slab_bytes {
-		((min_size + p.slab_bytes - 1) / p.slab_bytes) * p.slab_bytes
-	} else {
-		p.slab_bytes
+fn (p &HostKvStreamPool) slab_alloc_size(min_size u64) !u64 {
+	slab_sz := if p.slab_bytes > 0 { p.slab_bytes } else { host_kv_slab_bytes }
+	if min_size > ~u64(0) - (slab_sz - 1) {
+		return error('HostKvStreamPool requested size ${min_size} overflows slab alignment')
 	}
+	return if min_size > slab_sz {
+		((min_size + slab_sz - 1) / slab_sz) * slab_sz
+	} else {
+		slab_sz
+	}
+}
+
+// can_ever_fit reports whether an entry of `size` bytes can fit in this pool
+// after evicting existing entries, matching alloc_slab's slab_bytes rounding.
+pub fn (p &HostKvStreamPool) can_ever_fit(size u64) bool {
+	if size == 0 {
+		return false
+	}
+	eff_max := p.effective_max_host_bytes()
+	if size > eff_max {
+		return false
+	}
+	for s in p.slabs {
+		if s.size >= size {
+			return true
+		}
+	}
+	alloc_sz := p.slab_alloc_size(size) or {
+		eprintln('[host_kv_stream] WARN: can_ever_fit size=${size}: ${err}')
+		return false
+	}
+	return alloc_sz <= eff_max
+}
+
+fn (mut p HostKvStreamPool) alloc_slab(min_size u64) !int {
+	alloc_sz := p.slab_alloc_size(min_size)!
 	eff_max_bytes := p.effective_max_host_bytes()
 	mut current_reserved := u64(0)
 	for s in p.slabs {
@@ -343,6 +373,9 @@ pub fn (mut p HostKvStreamPool) put_page(seq_id u64, page_idx int, data []u8) ! 
 	}
 	key := host_kv_page_key(seq_id, page_idx)
 	need := u64(data.len)
+	if !p.can_ever_fit(need) {
+		return error('HostKvStreamPool host RAM budget exceeded for size ${need} (effective_max=${p.effective_max_host_bytes()})')
+	}
 	p.access_tick++
 	mut prev_freq := u32(0)
 	if existing := p.pages[key] {

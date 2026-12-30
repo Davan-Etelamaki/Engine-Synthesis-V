@@ -369,7 +369,7 @@ __global__ void mtp_argmax_kernel(
     float gmax = -INFINITY;
     int32_t gid = -1;
     mtp_block_max_idx(best_v, best_i, sh_warps, sh_idx, num_warps, &gmax, &gid);
-    if (tid == 0) draft_tok_out[b] = (gid >= 0) ? gid : 0;
+    if (tid == 0) draft_tok_out[b] = (gid >= 0) ? gid : -1;
 }
 
 }  // namespace

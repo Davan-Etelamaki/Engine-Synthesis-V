@@ -24,15 +24,24 @@ mut:
 @[nonnull: 'pathname']
 @[noescape: 'pathname']
 fn C.openat(dirfd int, pathname &char, flags int, mode u32) int
+
+@[nonnull: 'pathname']
+@[noescape: 'pathname']
+fn C.mkdirat(dirfd int, pathname &char, mode u32) int
+
 fn C.fdatasync(fd int) int
+
 @[nonnull: 'pathname']
 @[noescape: 'pathname']
 fn C.unlinkat(dirfd int, pathname &char, flags int) int
+
 @[nonnull: 'oldpath, newpath']
 @[noescape: 'oldpath, newpath']
 fn C.renameat2(olddirfd int, oldpath &char, newdirfd int, newpath &char, flags u32) int
+
 fn C.flock(fd int, operation int) int
 fn C.posix_fadvise(fd int, offset i64, len i64, advice int) int
+
 @[nonnull: 'pathname, buf']
 @[noescape: 'pathname, buf']
 fn C.fstatat(dirfd int, pathname &char, buf &C.stat, flags int) int
@@ -50,6 +59,8 @@ fn C.dlclose(handle voidptr) int
 @[nonnull: 'path']
 @[noescape: 'path']
 fn C.chmod(path &char, mode u32) int
+
+fn C.fchmod(fd int, mode u32) int
 
 fn dl_rtld_noload() int {
 	$if linux {
@@ -109,6 +120,7 @@ pub const o_direct = os_o_direct()
 // File mode masks and *at / renameat2 flags.
 pub const s_ifmt = u32(C.S_IFMT)
 pub const s_ifreg = u32(C.S_IFREG)
+pub const s_ifdir = u32(C.S_IFDIR)
 pub const at_fdcwd = int(C.AT_FDCWD)
 pub const at_symlink_nofollow = int(C.AT_SYMLINK_NOFOLLOW)
 pub const rename_noreplace = os_rename_noreplace()
@@ -157,6 +169,7 @@ pub:
 	dev       u64
 	ino       u64
 	mode      u32
+	uid       u32
 	size      i64
 	mtime_sec i64
 	ctime_sec i64
@@ -166,11 +179,16 @@ pub fn (s SysStat) is_reg() bool {
 	return (s.mode & s_ifmt) == s_ifreg
 }
 
+pub fn (s SysStat) is_dir() bool {
+	return (s.mode & s_ifmt) == s_ifdir
+}
+
 fn stat_from_c(st &C.stat) SysStat {
 	return SysStat{
 		dev:       u64(st.st_dev)
 		ino:       u64(st.st_ino)
 		mode:      u32(st.st_mode)
+		uid:       u32(st.st_uid)
 		size:      i64(st.st_size)
 		mtime_sec: i64(st.st_mtime)
 		ctime_sec: i64(st.st_ctime)
@@ -314,4 +332,76 @@ pub fn chmod(path string, mode u32) int {
 
 pub fn geteuid() u32 {
 	return u32(C.geteuid())
+}
+
+// ensure_private_dir_fd validates an absolute path (rejecting empty, relative,
+// root, and '.'/'..'/'//' segments), trims trailing '/', walks and creates
+// missing components via mkdirat + openat(O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC)
+// pinned from '/', enforces mode 0700 via fchmod(dfd), and verifies dir type,
+// owner UID == geteuid(), and exact 0700 bits (mask 07777) via fstat(dfd).
+pub fn ensure_private_dir_fd(path string) !string {
+	if path.len == 0 {
+		return error('empty private dir path')
+	}
+	if !path.starts_with('/') {
+		return error('private dir path must be absolute: ${path}')
+	}
+	norm := path.trim_right('/')
+	if norm.len == 0 {
+		return error('refusing root directory as private dir: ${path}')
+	}
+	parts := norm[1..].split('/')
+	for seg in parts {
+		if seg.len == 0 || seg == '.' || seg == '..' {
+			return error('refusing invalid segment in private dir path: ${path}')
+		}
+	}
+	mut cur_fd := open('/', o_rdonly | o_directory | o_cloexec)
+	if cur_fd < 0 {
+		return error('failed to open / for private dir walk (errno=${last_errno()})')
+	}
+	defer {
+		if cur_fd >= 0 {
+			_ = close(cur_fd)
+		}
+	}
+	my_uid := geteuid()
+	step_flags := o_rdonly | o_directory | o_nofollow | o_cloexec
+	for i, seg in parts {
+		is_leaf := i == parts.len - 1
+		mut next_fd := openat(cur_fd, seg, step_flags, u32(0))
+		if next_fd < 0 && last_errno() == enoent {
+			if C.mkdirat(cur_fd, &char(seg.str), u32(0o700)) != 0 {
+				mk_err := last_errno()
+				if mk_err != eexist {
+					return error('mkdirat failed for private dir component ${seg} in ${norm} (errno=${mk_err})')
+				}
+			}
+			next_fd = openat(cur_fd, seg, step_flags, u32(0))
+		}
+		if next_fd < 0 {
+			return error('refusing private dir component ${seg} in ${norm} (errno=${last_errno()})')
+		}
+		_ = close(cur_fd)
+		cur_fd = next_fd
+		st_rc, st := fstat(cur_fd)
+		if !is_leaf {
+			if st_rc != 0 || !st.is_dir() || (st.uid != my_uid && st.uid != 0) {
+				return error('private dir ancestor check failed for ${seg} in ${norm} (rc=${st_rc}, is_dir=${st.is_dir()}, uid=${st.uid}, euid=${my_uid})')
+			}
+			continue
+		}
+		if st_rc != 0 || !st.is_dir() || st.uid != my_uid {
+			return error('private dir pre-check failed for ${norm} (rc=${st_rc}, is_dir=${st.is_dir()}, uid=${st.uid}, euid=${my_uid})')
+		}
+	}
+	if C.fchmod(cur_fd, u32(0o700)) != 0 {
+		return error('fchmod(0700) failed for private dir ${norm} (errno=${last_errno()})')
+	}
+	fin_rc, fin_st := fstat(cur_fd)
+	if fin_rc != 0 || !fin_st.is_dir() || fin_st.uid != my_uid
+		|| (fin_st.mode & u32(0o7777)) != u32(0o700) {
+		return error('private dir verification failed for ${norm} (rc=${fin_rc}, is_dir=${fin_st.is_dir()}, uid=${fin_st.uid}, euid=${my_uid}, mode=0o${fin_st.mode & u32(0o7777):o})')
+	}
+	return norm
 }

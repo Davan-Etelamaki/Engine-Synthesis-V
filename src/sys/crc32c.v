@@ -35,13 +35,14 @@ fn init_crc32c_slicing8() [8][256]u32 {
 const crc32c_table = init_crc32c_table()
 const crc32c_slicing8 = init_crc32c_slicing8()
 
-// crc32c_ptr computes the Castagnoli CRC32C checksum over `length` bytes at `ptr`
-// using slicing-by-8 with a byte-by-byte tail loop.
-pub fn crc32c_ptr(ptr &u8, length int) u32 {
+// crc32c_update_ptr updates a Castagnoli CRC32C checksum over `length` bytes at
+// `ptr` starting from `seed` (pass 0 to begin a new checksum), using slicing-by-8
+// with a byte-by-byte tail loop.
+pub fn crc32c_update_ptr(seed u32, ptr &u8, length int) u32 {
 	if length <= 0 || ptr == unsafe { nil } {
-		return 0
+		return seed
 	}
-	mut crc := u32(0xffffffff)
+	mut crc := ~seed
 	mut i := 0
 	for i + 8 <= length {
 		unsafe {
@@ -58,6 +59,11 @@ pub fn crc32c_ptr(ptr &u8, length int) u32 {
 		i++
 	}
 	return ~crc
+}
+
+// crc32c_ptr computes the Castagnoli CRC32C checksum over `length` bytes at `ptr`.
+pub fn crc32c_ptr(ptr &u8, length int) u32 {
+	return crc32c_update_ptr(0, ptr, length)
 }
 
 // crc32c computes the Castagnoli CRC32C checksum (polynomial 0x82f63b78).

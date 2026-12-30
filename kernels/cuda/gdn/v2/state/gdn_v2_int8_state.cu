@@ -1,6 +1,7 @@
 #include <type_traits>
 #include <mutex>
 #include "gdn_v2_int8_state_common.cuh"
+#include "common/es_nvfp4_4over6.cuh"
 #include "common/es_stream_scratch.cuh"
 
 using namespace gdn_i8_internal;
@@ -563,7 +564,7 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_step_int8state_kernel(
             amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
             amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
             if (row_active) {
-                float sc = amax * (1.0f / 127.0f);
+                float sc = es_internal::es_fdiv127_rn_fast(amax);
                 float inv_sc = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
                 if constexpr (USE_EF4) {
                     float inv_err_sc = (amax > 1e-30f) ? ((14.0f * 127.0f) / amax) : 0.0f;
@@ -790,7 +791,7 @@ __global__ void gdn_state_quant_i8_kernel(
     amax = fmaxf(amax, __shfl_xor_sync(sub_mask, amax, 2));
     amax = fmaxf(amax, __shfl_xor_sync(sub_mask, amax, 1));
 
-    float sc = amax * (1.0f / 127.0f);
+    float sc = es_internal::es_fdiv127_rn_fast(amax);
     float inv_sc = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
     uint2 pkt;
     pkt.x = pack_4xi8_rn(v[0], v[1], v[2], v[3], inv_sc);
@@ -860,7 +861,7 @@ __global__ void gdn_v2_pack_int8_ef_from_f16_kernel(
     amax = fmaxf(amax, __shfl_xor_sync(sub_mask, amax, 2));
     amax = fmaxf(amax, __shfl_xor_sync(sub_mask, amax, 1));
 
-    float sc = amax * (1.0f / 127.0f);
+    float sc = es_internal::es_fdiv127_rn_fast(amax);
     float inv_sc = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
     float inv_err_sc = (amax > 1e-30f) ? ((14.0f * 127.0f) / amax) : 0.0f;
     uint2 pkt;

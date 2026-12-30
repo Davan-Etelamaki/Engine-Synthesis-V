@@ -971,11 +971,15 @@ gate_15_prod_matrix_coherence_and_alarms() {
 	fi
 
 	# 15e: Vision coherence check when /health advertises "vision" capability
-	local has_vision="false"
+	local has_vision="invalid"
 	if [[ "$ch" == "200" ]]; then
-		has_vision="$(jq -r '((.capabilities // []) | index("vision")) != null' "${TMP_DIR}/g15/health.json" 2>/dev/null || echo "false")"
+		has_vision="$(parse_health_has_vision "${TMP_DIR}/g15/health.json")"
 	fi
-	if [[ "$has_vision" == "true" ]]; then
+	if [[ "$ch" != "200" ]]; then
+		fail "Gate 15e (prod_matrix_vision): cannot probe vision capability (health HTTP ${ch})"
+	elif [[ "$has_vision" == "invalid" ]]; then
+		fail "Gate 15e (prod_matrix_vision): invalid /health JSON or capabilities field"
+	elif [[ "$has_vision" == "true" ]]; then
 		# Embedded valid 64x64 8-bit RGB high-contrast 8x8 B/W checkerboard + RGB stripes PNG (195 bytes)
 		# Exercises high-frequency contrast paths (catches FP16 overflow that flat solid colors hide).
 		local vision_png_b64="iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAiklEQVRo3u3XQQqAMBAEwR3//+f1A/HkoTPQddQgNAuJye7OSZLj89vWP1POAJoBNANo+Xpx237/tb5+AgbQDKAZQEvLfu994FYG0Ayg1Qd4H6AZQDOAZgAt+/8bqPoJGEAzgGYAzQBapvworp+AATQDaAbQDKDVB2TK/yXqJ2AAzQCaATQDaPUBL6RrM3Fa1mxRAAAAAElFTkSuQmCC"
@@ -997,7 +1001,7 @@ gate_15_prod_matrix_coherence_and_alarms() {
 			fi
 		fi
 	else
-		skip "Gate 15e (prod_matrix_vision): /health capabilities does not advertise vision"
+		pass "Gate 15e (prod_matrix_vision): N/A (/health capabilities does not advertise vision)"
 	fi
 }
 

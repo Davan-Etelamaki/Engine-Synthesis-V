@@ -65,7 +65,7 @@ pub fn extract_session_cookie(req http.Request) string {
 }
 
 pub fn has_header_token(hdr_val string, target_lower string) bool {
-	if hdr_val.len == 0 {
+	if hdr_val.len == 0 || target_lower.len == 0 {
 		return false
 	}
 	for part in hdr_val.split(',') {

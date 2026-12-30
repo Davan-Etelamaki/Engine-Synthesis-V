@@ -595,51 +595,226 @@ pub fn detect_fetch_block(status int, headers map[string]string, raw_html string
 // Web Fetch + Headless Render Ladder (Obscura)
 // ============================================================================
 
+fn is_obscura_under_cwd(real string, real_cwd string) bool {
+	return real_cwd.len > 1 && (real == real_cwd || real.starts_with(real_cwd + '/'))
+}
+
+fn is_obscura_candidate_safe(cand string, cwd string, allow_euid_leaf bool) string {
+	raw := cand.trim_space()
+	if raw.len == 0 || !os.is_abs_path(raw) {
+		return ''
+	}
+	real := os.real_path(raw)
+	if real.len == 0 || !os.is_abs_path(real) {
+		return ''
+	}
+	real_cwd := if cwd.len > 0 { os.real_path(cwd) } else { '' }
+	if is_obscura_under_cwd(real, real_cwd) {
+		return ''
+	}
+	euid := sys.geteuid()
+	leaf_st := os.lstat(real) or {
+		eprintln('[web_tools] warn=obscura_leaf_stat_failed')
+		return ''
+	}
+	if (leaf_st.mode & 0o170000) != 0o100000 {
+		return ''
+	}
+	leaf_mode := leaf_st.mode & 0o7777
+	if (leaf_mode & 0o111) == 0 || (leaf_mode & 0o022) != 0 {
+		return ''
+	}
+	if leaf_st.uid != 0 && leaf_st.uid != euid {
+		return ''
+	}
+	if !allow_euid_leaf && euid != 0 && leaf_st.uid == euid {
+		return ''
+	}
+	mut cur := os.dir(real)
+	for {
+		st := os.lstat(cur) or {
+			eprintln('[web_tools] warn=obscura_ancestor_stat_failed')
+			return ''
+		}
+		if (st.mode & 0o170000) != 0o040000 {
+			return ''
+		}
+		mode := st.mode & 0o7777
+		has_sticky := (mode & 0o1000) != 0
+		// Reject ancestors owned by euid (owner can chmod u+w) or foreign non-root users.
+		if euid != 0 && st.uid == euid {
+			return ''
+		}
+		if st.uid != 0 && st.uid != euid {
+			return ''
+		}
+		// Reject group/world-writable directories without sticky bit S_ISVTX.
+		if (mode & 0o022) != 0 && !has_sticky {
+			return ''
+		}
+		if cur == '/' || cur.len == 0 {
+			break
+		}
+		parent := os.dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return real
+}
+
 fn resolve_obscura_bin(cfg WebToolsConfig) string {
+	cwd := os.getwd()
 	if cfg.obscura_bin.trim_space().len > 0 {
 		p := cfg.obscura_bin.trim_space()
-		if os.is_executable(p) {
-			return p
+		if !os.is_executable(p) {
+			return ''
 		}
+		// Explicit obscura_bin fails closed when unsafe (never falls through to PATH/HOME/opt).
+		return is_obscura_candidate_safe(p, cwd, true)
 	}
 	if found := os.find_abs_path_of_executable('obscura') {
 		if found.len > 0 && os.is_executable(found) {
-			return found
+			safe_found := is_obscura_candidate_safe(found, cwd, false)
+			if safe_found.len > 0 {
+				return safe_found
+			}
 		}
 	}
 	home := if cfg.home_dir.len > 0 { cfg.home_dir } else { os.home_dir() }
 	if home.len > 0 {
 		local_bin := os.join_path(home, '.local', 'bin', 'obscura')
 		if os.is_executable(local_bin) {
-			return local_bin
+			safe_local := is_obscura_candidate_safe(local_bin, cwd, false)
+			if safe_local.len > 0 {
+				return safe_local
+			}
 		}
 	}
 	opt_bin := '/opt/obscura/obscura'
 	if os.is_executable(opt_bin) {
-		return opt_bin
+		safe_opt := is_obscura_candidate_safe(opt_bin, cwd, false)
+		if safe_opt.len > 0 {
+			return safe_opt
+		}
 	}
 	return ''
 }
 
+struct ObscuraPipeRead {
+	data      string
+	truncated bool
+}
+
 struct ObscuraRenderResult {
-	code   int
-	stdout string
+	code             int
+	stdout           string
+	stdout_truncated bool
+	stderr_bytes     int
 }
 
 const obscura_max_timeout_s = 30
+const obscura_max_stdout_bytes = 2 * 1024 * 1024
+const obscura_max_stderr_bytes = 64 * 1024
+const obscura_kill_grace_ms = 2000
 
-fn wait_obscura_proc(mut p os.Process, ch chan ObscuraRenderResult) {
-	stdout := p.stdout_slurp()
+fn drain_obscura_pipe_capped(fd int, max_bytes int) ObscuraPipeRead {
+	if fd < 0 {
+		return ObscuraPipeRead{}
+	}
+	mut kept := []u8{}
+	mut truncated := false
+	mut buf := []u8{len: 8192}
+	for {
+		n := sys.read(fd, buf.data, u64(buf.len))
+		if n < 0 {
+			if sys.last_errno() == sys.eintr {
+				continue
+			}
+			break
+		}
+		if n == 0 {
+			break
+		}
+		got := int(n)
+		if max_bytes > 0 && kept.len < max_bytes {
+			rem := max_bytes - kept.len
+			take := if got < rem { got } else { rem }
+			kept << buf[..take]
+			if got > rem {
+				truncated = true
+			}
+		} else {
+			truncated = true
+		}
+	}
+	return ObscuraPipeRead{
+		data:      kept.bytestr()
+		truncated: truncated
+	}
+}
+
+fn wait_obscura_proc(mut p os.Process, max_stdout_bytes int, ch chan ObscuraRenderResult) {
+	err_ch := chan ObscuraPipeRead{cap: 1}
+	err_fd := p.stdio_fd[2]
+	spawn fn [err_fd, err_ch] () {
+		err_ch <- drain_obscura_pipe_capped(err_fd, obscura_max_stderr_bytes)
+	}()
+	out_res := drain_obscura_pipe_capped(p.stdio_fd[1], max_stdout_bytes)
+	err_res := <-err_ch
 	p.wait()
 	code := p.code
 	p.close()
 	ch <- ObscuraRenderResult{
-		code:   code
-		stdout: stdout
+		code:             code
+		stdout:           out_res.data
+		stdout_truncated: out_res.truncated
+		stderr_bytes:     err_res.data.len
 	}
 }
 
-fn render_with_obscura(url string, cfg WebToolsConfig) ?string {
+fn create_obscura_tmp_home() ?string {
+	tmp_home := os.join_path(os.temp_dir(), 'obscura-${os.getpid()}-${time.now().unix_nano()}')
+	os.mkdir(tmp_home, mode: 0o700) or { return none }
+	st := os.lstat(tmp_home) or {
+		os.rmdir_all(tmp_home) or {
+			eprintln('[web_tools] warning: rmdir_all failed on obscura tmp_home: ${err}')
+		}
+		return none
+	}
+	if (st.mode & 0o170000) != 0o040000 || st.uid != sys.geteuid() || (st.mode & 0o077) != 0 {
+		os.rmdir_all(tmp_home) or {
+			eprintln('[web_tools] warning: rmdir_all failed on obscura tmp_home: ${err}')
+		}
+		return none
+	}
+	return tmp_home
+}
+
+fn kill_obscura_pgroup(pid int) {
+	if pid <= 0 {
+		return
+	}
+	if sys.kill_pid(-pid, sys.sigkill) != 0 {
+		rc := sys.kill_pid(pid, sys.sigkill)
+		if rc != 0 && sys.last_errno() != sys.esrch {
+			eprintln('[web_tools] warn=obscura_kill_failed rc=${rc}')
+		}
+	}
+}
+
+fn close_obscura_stdin(mut p os.Process) {
+	if p.stdio_fd[0] >= 0 {
+		rc := sys.close(p.stdio_fd[0])
+		if rc < 0 {
+			eprintln('[web_tools] warn=obscura_fd_close_failed rc=${rc}')
+		}
+		p.stdio_fd[0] = -1
+	}
+}
+
+fn render_with_obscura_timeout(url string, cfg WebToolsConfig, timeout_ms int, max_stdout_bytes int) ?string {
 	// Require explicit opt-in and non-empty allowed_nets plus URL/SSRF validation
 	// before invoking the headless renderer.
 	if !cfg.enable_obscura {
@@ -656,11 +831,7 @@ fn render_with_obscura(url string, cfg WebToolsConfig) ?string {
 	if binp.len == 0 {
 		return none
 	}
-	tmp_home := os.join_path(os.temp_dir(), 'obscura-${os.getpid()}-${time.now().unix_nano()}')
-	os.mkdir_all(tmp_home) or { return none }
-	os.chmod(tmp_home, 0o700) or {
-		eprintln('[web_tools] warning: chmod(0o700) failed on obscura tmp_home: ${err}')
-	}
+	tmp_home := create_obscura_tmp_home() or { return none }
 	defer {
 		os.rmdir_all(tmp_home) or {
 			eprintln('[web_tools] warning: rmdir_all failed on obscura tmp_home ${tmp_home}: ${err}')
@@ -678,33 +849,57 @@ fn render_with_obscura(url string, cfg WebToolsConfig) ?string {
 	p.use_pgroup = true
 	p.run()
 	pid := p.pid
+	if pid <= 0 || p.stdio_fd[1] < 0 || p.stdio_fd[2] < 0 {
+		if pid > 0 {
+			kill_obscura_pgroup(pid)
+			p.wait()
+		}
+		close_obscura_stdin(mut p)
+		p.close()
+		return none
+	}
+	close_obscura_stdin(mut p)
 	ch := chan ObscuraRenderResult{cap: 1}
-	spawn wait_obscura_proc(mut p, ch)
+	spawn wait_obscura_proc(mut p, max_stdout_bytes, ch)
 	mut res := ObscuraRenderResult{
 		code: -1
 	}
 	mut finished := false
+	eff_timeout_ms := if timeout_ms > 0 { timeout_ms } else { obscura_max_timeout_s * 1000 }
 	select {
 		r := <-ch {
 			res = r
 			finished = true
 		}
-		obscura_max_timeout_s * time.second {
-			if pid > 0 {
-				if sys.kill_pid(-pid, sys.sigkill) != 0 {
-					_ = sys.kill_pid(pid, sys.sigkill)
+		time.Duration(eff_timeout_ms) * time.millisecond {
+			kill_obscura_pgroup(pid)
+			// Join/drain waiter with bounded post-kill grace before defer removes tmp_home.
+			select {
+				_ := <-ch {
+				}
+				time.Duration(obscura_kill_grace_ms) * time.millisecond {
+					eprintln('[web_tools] warning: obscura child drain exceeded kill grace ms=${obscura_kill_grace_ms}')
 				}
 			}
 			finished = false
 		}
 	}
 	if finished && res.code == 0 {
-		trimmed := res.stdout.trim_space()
+		bounded := if res.stdout_truncated {
+			res.stdout[..security.utf8_safe_floor_idx(res.stdout, res.stdout.len)]
+		} else {
+			res.stdout
+		}
+		trimmed := bounded.trim_space()
 		if trimmed.len > 0 {
 			return trimmed
 		}
 	}
 	return none
+}
+
+fn render_with_obscura(url string, cfg WebToolsConfig) ?string {
+	return render_with_obscura_timeout(url, cfg, obscura_max_timeout_s * 1000, obscura_max_stdout_bytes)
 }
 
 pub fn execute_web_search(args_json string, cfg WebToolsConfig, mut cache WebSearchCache) string {

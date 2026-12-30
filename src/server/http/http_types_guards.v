@@ -29,34 +29,34 @@ pub type CsrGraphSearchFn = fn (query_vec []f32, raw_passages [][]u8, top_k int,
 
 pub struct ServerOptions {
 pub mut:
-	host            string = '0.0.0.0'
-	api_key         string
-	cache_mode      string = 'NVFP4'
-	dry_run         bool
-	embed_only      bool
-	sched_owner_mode string
-	infer_fn        ?InferenceHook
-	forward_fn      ?scheduler.ForwardFn
-	model           &scheduler.Qwen4ExpModel = unsafe { nil }
-	auth_cfg        security.ServerAuthConfig
-	log_cfg         infra.LogConfig
-	transport_cfg   infra.TransportConfig
-	tool_cfg        infra.ServerToolConfig
-	tool_parser_hooks infra.ToolParserHooks
-	image_opts      image_routes.ImageWatchdogOptions
-	skills_cfg      image_agent.AgentSkillsConfig
-	scoped_auth     security.ScopedApiKeyStore
-	token_store     security.HotTokenStore
-	cidr_rules      []security.CidrRule
-	trusted_proxies []security.CidrRule
-	gpu_health      &contracts.GpuHealthProbePort = unsafe { nil }
-	req_logger      &telemetry.RotatingRequestLogger    = unsafe { nil }
-	load_eg2_fn     contracts.EmbeddingLoaderFn   = unsafe { nil }
-	csr_graph_search_fn CsrGraphSearchFn          = unsafe { nil }
-	cjk_head_block_enabled      bool
-	cjk_head_block_raw          string
-	set_cjk_head_block_vocab_fn fn ([]string, string) = unsafe { nil }
-	set_cjk_head_block_prompt_fn fn (string)          = unsafe { nil }
+	host                         string = '0.0.0.0'
+	api_key                      string
+	cache_mode                   string = 'NVFP4'
+	dry_run                      bool
+	embed_only                   bool
+	sched_owner_mode             string
+	infer_fn                     ?InferenceHook
+	forward_fn                   ?scheduler.ForwardFn
+	model                        &scheduler.Qwen4ExpModel = unsafe { nil }
+	auth_cfg                     security.ServerAuthConfig
+	log_cfg                      infra.LogConfig
+	transport_cfg                infra.TransportConfig
+	tool_cfg                     infra.ServerToolConfig
+	tool_parser_hooks            infra.ToolParserHooks
+	image_opts                   image_routes.ImageWatchdogOptions
+	skills_cfg                   image_agent.AgentSkillsConfig
+	scoped_auth                  security.ScopedApiKeyStore
+	token_store                  security.HotTokenStore
+	cidr_rules                   []security.CidrRule
+	trusted_proxies              []security.CidrRule
+	gpu_health                   &contracts.GpuHealthProbePort    = unsafe { nil }
+	req_logger                   &telemetry.RotatingRequestLogger = unsafe { nil }
+	load_eg2_fn                  contracts.EmbeddingLoaderFn      = unsafe { nil }
+	csr_graph_search_fn          CsrGraphSearchFn                 = unsafe { nil }
+	cjk_head_block_enabled       bool
+	cjk_head_block_raw           string
+	set_cjk_head_block_vocab_fn  fn ([]string, string) = unsafe { nil }
+	set_cjk_head_block_prompt_fn fn (string)           = unsafe { nil }
 	// cookie_secure adds the `Secure` attribute to the admin session cookie
 	// minted by POST /admin/session. The listener itself is plaintext HTTP and
 	// expects TLS termination at a reverse proxy, so this is opt-in via
@@ -263,7 +263,7 @@ pub mut:
 	cancel_epoch            i64
 	request_id              string
 	answer_now              &infra.AnswerNowRegistry = unsafe { nil }
-	first_forced_at         int                = -1
+	first_forced_at         int                      = -1
 	prompt_len              int
 	decoded_tokens          int
 	keep_decoded_kv         bool        = true
@@ -418,16 +418,19 @@ pub fn advance_gbnf_tokens_buffered(g &scheduler.GbnfGrammar, mut st scheduler.G
 pub fn advance_trigger_grammar_with_spec(mut trigger_fsm scheduler.TriggerGrammarFsm, g &scheduler.GbnfGrammar, mut g_state scheduler.GbnfState, mut state_hist []scheduler.GbnfState, mut pending_toks []u32, mut utf8_buf []u8, draft_tokens []u32, accepted int, next_tok u32, tok_opt ?tokenizer.BpeTokenizer) bool {
 	// Speculatively advance across all proposed draft tokens so rollback across the
 	// trigger boundary is exact when accepted < draft_tokens.len.
+	mut committed_failed := false
 	if draft_tokens.len > 0 {
-		for dt in draft_tokens {
+		mut first_fail_idx := -1
+		for i, dt in draft_tokens {
 			if trigger_fsm.accept_token(int(dt)) {
 				state_hist << g_state
 				if !advance_gbnf_tokens_buffered(g, mut g_state, mut pending_toks, mut utf8_buf,
-					[dt], tok_opt) {
-					// If speculative draft token would fail grammar, unwind it via rollback below.
+					[dt], tok_opt) && first_fail_idx < 0 {
+					first_fail_idx = i
 				}
 			}
 		}
+		committed_failed = first_fail_idx >= 0 && first_fail_idx < accepted
 		rejected := draft_tokens.len - accepted
 		if rejected > 0 {
 			gr_rollbacks := trigger_fsm.rollback(rejected) or {
@@ -444,6 +447,9 @@ pub fn advance_trigger_grammar_with_spec(mut trigger_fsm scheduler.TriggerGramma
 				utf8_buf.clear()
 			}
 		}
+	}
+	if committed_failed {
+		return false
 	}
 	if trigger_fsm.accept_token(int(next_tok)) {
 		state_hist << g_state

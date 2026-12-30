@@ -22,12 +22,17 @@ const mcp_session_header = 'Mcp-Session-Id'
 const mcp_json_max_depth = 64
 const mcp_json_max_fields = 1000
 const mcp_json_max_values = 500_000
+const mcp_json_max_key_bytes = 16 * 1024
+const mcp_json_max_frame_key_bytes = 256 * 1024
+const mcp_json_max_total_key_bytes = 1024 * 1024
 
 struct McpJsonFrame {
 mut:
-	is_obj bool
-	expect u8
-	count  int
+	is_obj    bool
+	expect    u8
+	count     int
+	key_bytes int
+	keys      map[string]bool
 }
 
 struct McpCallerIdentity {
@@ -242,75 +247,6 @@ fn mcp_err_http_resp(status http.Status, msg string, code string) http.Response 
 	)
 }
 
-fn mcp_is_diag_escape_rune(cp u32) bool {
-	if cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f) || cp == 0x2028 || cp == 0x2029
-		|| (cp >= 0xd800 && cp <= 0xdfff) {
-		return true
-	}
-	return cp in [u32(0x00ad), 0x034f, 0x061c, 0x06dd, 0x070f, 0x08e2, 0x180e, 0x3164, 0xfeff,
-		0xffa0, 0x110bd, 0x110cd]
-		|| (cp >= 0x0600 && cp <= 0x0605) || (cp >= 0x0890 && cp <= 0x0891)
-		|| (cp >= 0x115f && cp <= 0x1160) || (cp >= 0x17b4 && cp <= 0x17b5)
-		|| (cp >= 0x200b && cp <= 0x200f) || (cp >= 0x202a && cp <= 0x202e)
-		|| (cp >= 0x2060 && cp <= 0x206f) || (cp >= 0xfe00 && cp <= 0xfe0f)
-		|| (cp >= 0xfff9 && cp <= 0xfffb) || (cp >= 0x13430 && cp <= 0x1343f)
-		|| (cp >= 0x1bca0 && cp <= 0x1bca3) || (cp >= 0x1d173 && cp <= 0x1d17a)
-		|| (cp >= 0xe0000 && cp <= 0xe0fff)
-}
-
-fn mcp_escape_diagnostic(raw string) string {
-	mut out := []u8{cap: raw.len}
-	mut i := 0
-	for i < raw.len {
-		b0 := raw[i]
-		if b0 < 0x80 {
-			if mcp_is_diag_escape_rune(u32(b0)) {
-				out << '\\u${u32(b0):04x}'.bytes()
-			} else {
-				out << b0
-			}
-			i++
-			continue
-		}
-		mut cp := u32(0)
-		mut seq_len := 0
-		if (b0 & 0xe0) == 0xc0 && b0 >= 0xc2 && i + 1 < raw.len && (raw[i + 1] & 0xc0) == 0x80 {
-			cp = (u32(b0 & 0x1f) << 6) | u32(raw[i + 1] & 0x3f)
-			seq_len = 2
-		} else if (b0 & 0xf0) == 0xe0 && i + 2 < raw.len && (raw[i + 1] & 0xc0) == 0x80
-			&& (raw[i + 2] & 0xc0) == 0x80 {
-			cp = (u32(b0 & 0x0f) << 12) | (u32(raw[i + 1] & 0x3f) << 6) | u32(raw[i + 2] & 0x3f)
-			if cp >= 0x0800 {
-				seq_len = 3
-			}
-		} else if (b0 & 0xf8) == 0xf0 && b0 <= 0xf4 && i + 3 < raw.len
-			&& (raw[i + 1] & 0xc0) == 0x80 && (raw[i + 2] & 0xc0) == 0x80
-			&& (raw[i + 3] & 0xc0) == 0x80 {
-			cp = (u32(b0 & 0x07) << 18) | (u32(raw[i + 1] & 0x3f) << 12) |
-				(u32(raw[i + 2] & 0x3f) << 6) | u32(raw[i + 3] & 0x3f)
-			if cp >= 0x10000 && cp <= 0x10ffff {
-				seq_len = 4
-			}
-		}
-		if seq_len == 0 {
-			out << '\\x${b0:02x}'.bytes()
-			i++
-			continue
-		}
-		if mcp_is_diag_escape_rune(cp) {
-			if cp <= 0xffff {
-				out << '\\u${cp:04x}'.bytes()
-			} else {
-				out << '\\u{${cp:x}}'.bytes()
-			}
-		} else {
-			out << raw[i..i + seq_len].bytes()
-		}
-		i += seq_len
-	}
-	return out.bytestr()
-}
-
 fn mcp_hex_digit_val(b u8) int {
 	if b >= `0` && b <= `9` {
 		return int(b - `0`)
@@ -337,6 +273,155 @@ fn mcp_parse_hex4(raw string, start int) !u32 {
 		v = (v << 4) | u32(d)
 	}
 	return v
+}
+
+fn mcp_utf8_cp_len(cp u32) int {
+	if cp <= 0x7f {
+		return 1
+	}
+	if cp <= 0x7ff {
+		return 2
+	}
+	if cp <= 0xffff {
+		return 3
+	}
+	return 4
+}
+
+fn mcp_append_utf8_cp(mut out []u8, cp u32) {
+	if cp <= 0x7f {
+		out << u8(cp)
+	} else if cp <= 0x7ff {
+		out << u8(0xc0 | (cp >> 6))
+		out << u8(0x80 | (cp & 0x3f))
+	} else if cp <= 0xffff {
+		out << u8(0xe0 | (cp >> 12))
+		out << u8(0x80 | ((cp >> 6) & 0x3f))
+		out << u8(0x80 | (cp & 0x3f))
+	} else {
+		out << u8(0xf0 | (cp >> 18))
+		out << u8(0x80 | ((cp >> 12) & 0x3f))
+		out << u8(0x80 | ((cp >> 6) & 0x3f))
+		out << u8(0x80 | (cp & 0x3f))
+	}
+}
+
+fn mcp_valid_utf8_seq_len(raw string, i int) int {
+	b := raw[i]
+	if (b & 0xe0) == 0xc0 && b >= 0xc2 && i + 1 < raw.len && (raw[i + 1] & 0xc0) == 0x80 {
+		return 2
+	}
+	if (b & 0xf0) == 0xe0 && i + 2 < raw.len && (raw[i + 1] & 0xc0) == 0x80
+		&& (raw[i + 2] & 0xc0) == 0x80 {
+		cp := (u32(b & 0x0f) << 12) | (u32(raw[i + 1] & 0x3f) << 6) | u32(raw[i + 2] & 0x3f)
+		if cp >= 0x0800 && (cp < 0xd800 || cp > 0xdfff) {
+			return 3
+		}
+		return 0
+	}
+	if (b & 0xf8) == 0xf0 && b <= 0xf4 && i + 3 < raw.len && (raw[i + 1] & 0xc0) == 0x80
+		&& (raw[i + 2] & 0xc0) == 0x80 && (raw[i + 3] & 0xc0) == 0x80 {
+		cp := (u32(b & 0x07) << 18) | (u32(raw[i + 1] & 0x3f) << 12) |
+			(u32(raw[i + 2] & 0x3f) << 6) | u32(raw[i + 3] & 0x3f)
+		if cp >= 0x10000 && cp <= 0x10ffff {
+			return 4
+		}
+	}
+	return 0
+}
+
+fn mcp_decode_json_key(raw string, start int, max_bytes int) !(string, int) {
+	mut out := []u8{cap: 32}
+	mut i := start + 1
+	for i < raw.len {
+		b := raw[i]
+		if b == `"` {
+			return out.bytestr(), i + 1
+		}
+		if b < 0x20 {
+			return error('json_preflight: unescaped control character in string')
+		}
+		if b == `\\` {
+			i++
+			if i >= raw.len {
+				return error('json_preflight: unterminated escape sequence')
+			}
+			esc := raw[i]
+			match esc {
+				`"`, `\\`, `/` {
+					out << esc
+					i++
+				}
+				`b` {
+					out << u8(0x08)
+					i++
+				}
+				`f` {
+					out << u8(0x0c)
+					i++
+				}
+				`n` {
+					out << u8(`\n`)
+					i++
+				}
+				`r` {
+					out << u8(`\r`)
+					i++
+				}
+				`t` {
+					out << u8(`\t`)
+					i++
+				}
+				`u` {
+					mut cp := mcp_parse_hex4(raw, i + 1)!
+					mut next := i + 5
+					if cp >= 0xd800 && cp <= 0xdbff {
+						if next + 6 > raw.len || raw[next] != `\\` || raw[next + 1] != `u` {
+							return error('json_preflight: lone high surrogate in string')
+						}
+						low := mcp_parse_hex4(raw, next + 2)!
+						if low < 0xdc00 || low > 0xdfff {
+							return error('json_preflight: invalid surrogate pair in string')
+						}
+						cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00)
+						next += 6
+					} else if cp >= 0xdc00 && cp <= 0xdfff {
+						return error('json_preflight: lone low surrogate in string')
+					}
+					if out.len + mcp_utf8_cp_len(cp) > max_bytes {
+						return error('json_preflight: object key exceeds limit ${max_bytes}')
+					}
+					mcp_append_utf8_cp(mut out, cp)
+					i = next
+				}
+				else {
+					return error('json_preflight: invalid escape sequence')
+				}
+			}
+			if out.len > max_bytes {
+				return error('json_preflight: object key exceeds limit ${max_bytes}')
+			}
+			continue
+		}
+		if b >= 0x80 {
+			seq_len := mcp_valid_utf8_seq_len(raw, i)
+			if seq_len == 0 {
+				return error('json_preflight: invalid UTF-8 byte sequence in string')
+			}
+			if out.len + seq_len > max_bytes {
+				return error('json_preflight: object key exceeds limit ${max_bytes}')
+			}
+			out << raw[i..i + seq_len].bytes()
+			i += seq_len
+			continue
+		}
+		out << b
+		if out.len > max_bytes {
+			return error('json_preflight: object key exceeds limit ${max_bytes}')
+		}
+		i++
+	}
+	return error('json_preflight: unterminated string')
 }
 
 fn mcp_scan_json_string(raw string, start int) !int {
@@ -380,24 +465,7 @@ fn mcp_scan_json_string(raw string, start int) !int {
 			continue
 		}
 		if b >= 0x80 {
-			mut seq_len := 0
-			if (b & 0xe0) == 0xc0 && b >= 0xc2 && i + 1 < raw.len && (raw[i + 1] & 0xc0) == 0x80 {
-				seq_len = 2
-			} else if (b & 0xf0) == 0xe0 && i + 2 < raw.len && (raw[i + 1] & 0xc0) == 0x80
-				&& (raw[i + 2] & 0xc0) == 0x80 {
-				cp := (u32(b & 0x0f) << 12) | (u32(raw[i + 1] & 0x3f) << 6) | u32(raw[i + 2] & 0x3f)
-				if cp >= 0x0800 && (cp < 0xd800 || cp > 0xdfff) {
-					seq_len = 3
-				}
-			} else if (b & 0xf8) == 0xf0 && b <= 0xf4 && i + 3 < raw.len
-				&& (raw[i + 1] & 0xc0) == 0x80 && (raw[i + 2] & 0xc0) == 0x80
-				&& (raw[i + 3] & 0xc0) == 0x80 {
-				cp := (u32(b & 0x07) << 18) | (u32(raw[i + 1] & 0x3f) << 12) |
-					(u32(raw[i + 2] & 0x3f) << 6) | u32(raw[i + 3] & 0x3f)
-				if cp >= 0x10000 && cp <= 0x10ffff {
-					seq_len = 4
-				}
-			}
+			seq_len := mcp_valid_utf8_seq_len(raw, i)
 			if seq_len == 0 {
 				return error('json_preflight: invalid UTF-8 byte sequence in string')
 			}
@@ -456,6 +524,7 @@ fn mcp_scan_json_number(raw string, start int) !int {
 fn mcp_preflight_json_limits(raw string, max_depth int, max_fields int, max_values int) ! {
 	mut stack := []McpJsonFrame{cap: if max_depth > 0 && max_depth <= 64 { max_depth } else { 64 }}
 	mut total_values := 0
+	mut total_key_bytes := 0
 	mut root_done := false
 	mut i := 0
 	for i < raw.len {
@@ -486,7 +555,23 @@ fn mcp_preflight_json_limits(raw string, max_depth int, max_fields int, max_valu
 					if b != `"` {
 						return error('json_preflight: expected object key string')
 					}
-					i = mcp_scan_json_string(raw, i)!
+					if stack[top_idx].keys.len >= max_fields {
+						return error('json_preflight: container entry count exceeds limit ${max_fields}')
+					}
+					key_str, next_i := mcp_decode_json_key(raw, i, mcp_json_max_key_bytes)!
+					if key_str in stack[top_idx].keys {
+						return error('json_preflight: duplicate object key')
+					}
+					stack[top_idx].key_bytes += key_str.len
+					if stack[top_idx].key_bytes > mcp_json_max_frame_key_bytes {
+						return error('json_preflight: object key bytes exceed limit ${mcp_json_max_frame_key_bytes}')
+					}
+					total_key_bytes += key_str.len
+					if total_key_bytes > mcp_json_max_total_key_bytes {
+						return error('json_preflight: total object key bytes exceed limit ${mcp_json_max_total_key_bytes}')
+					}
+					stack[top_idx].keys[key_str] = true
+					i = next_i
 					stack[top_idx].expect = 1
 					continue
 				}
@@ -564,10 +649,19 @@ fn mcp_preflight_json_limits(raw string, max_depth int, max_fields int, max_valu
 			if stack.len >= max_depth {
 				return error('json_preflight: nesting depth exceeds limit ${max_depth}')
 			}
-			stack << McpJsonFrame{
-				is_obj: b == `{`
-				expect: 0
-				count:  0
+			if b == `{` {
+				stack << McpJsonFrame{
+					is_obj: true
+					expect: 0
+					count:  0
+					keys:   map[string]bool{}
+				}
+			} else {
+				stack << McpJsonFrame{
+					is_obj: false
+					expect: 0
+					count:  0
+				}
 			}
 			i++
 			continue
@@ -757,7 +851,7 @@ pub fn handle_mcp(mut ctx McpCtx, req http.Request) http.Response {
 			}
 		}
 		detail := if err.msg().starts_with('json_preflight:') {
-			mcp_escape_diagnostic(err.msg())
+			security.escape_unsafe_diagnostic_chars(err.msg())
 		} else {
 			'invalid JSON'
 		}

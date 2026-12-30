@@ -724,8 +724,8 @@ discover_mutants() {
                         continue
                     }
 
-                    # Skip non-executable declarations and attribute lines.
-                    if (trimmed ~ /^(import |module |const |struct |enum |interface |type |fn |pub fn |@\[|assert )/) {
+                    # Skip non-executable declarations, comptime conditionals, and attribute lines.
+                    if (trimmed ~ /^(import |module |const |struct |enum |interface |type |fn |pub fn |@\[|assert |\$if |\}[ \t]*\$else[ \t]+\$if )/) {
                         continue
                     }
 

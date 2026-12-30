@@ -1,6 +1,6 @@
 module http
-import contracts
 
+import contracts
 import config
 import math
 import scheduler
@@ -21,10 +21,7 @@ pub fn prefill_chunk_forward_len(unsynced_len int, has_more bool) int {
 	return unsynced_len - 1
 }
 
-// record_forward_hidden_taps records one hidden-row tap per processed token row so the
-// draft-window ring carries exact logical-position stamps for every prompt/interior/draft
-// verify row, not only the batch's last row. Rows are indexed 0..row_count-1 in the
-// forward batch's hidden buffer and mapped to contiguous logical positions start_pos+k.
+// record_forward_hidden_taps stamps logical position start_pos+k for rows 0..row_count-1.
 pub fn record_forward_hidden_taps(mut dw &scheduler.DraftWindowRuntime, mdl &scheduler.Qwen4ExpModel, slot int, start_pos i64, row_count int) {
 	if dw == unsafe { nil } || slot < 0 || row_count <= 0 || start_pos < 0 {
 		return
@@ -35,9 +32,7 @@ pub fn record_forward_hidden_taps(mut dw &scheduler.DraftWindowRuntime, mdl &sch
 }
 
 fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler.PageTable, sched_in &scheduler.Scheduler, fwd_state_in &LiveForwardState, metrics_in &infra.ServerMetrics, watchdog_in &telemetry.KernelCoverageWatchdog, heat_in &telemetry.ExpertHeatTracker, heatmap_in &telemetry.ExpertHeatmap, admin_in &admin.AdminHandler, cancel_in &infra.CancelPipe, cs_ref &config.ConfigStore, is_dry bool, stop_ids []u32, tok_opt ?&tokenizer.BpeTokenizer, vocab_strs []string, vocab_sig u64, vocab_trie scheduler.TokenizerPrefixTree) scheduler.ForwardFn {
-	// Capture raw single pointers (T*) by value in the closure context instead of
-	// `mut &T` (which V lowers to T** pointing at the caller's stack frame, causing
-	// use-after-free once new_handler() returns and the owner loop thread runs).
+	// Capture raw T* by value (avoids V lowering `mut &T` to caller-stack T** UAF).
 	tok_val := if tk := tok_opt {
 		?tokenizer.BpeTokenizer(*tk)
 	} else {
@@ -54,9 +49,7 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 		mut expert_heat_map := unsafe { heatmap_in }
 		mut admin_ref := unsafe { admin_in }
 		mut cancel_pipe := unsafe { cancel_in }
-		// Seeded state is registered by the submitting handler thread;
-		// under the armed owner loop this read runs on the owner thread,
-		// so the map access is its own critical section (not h.mu).
+		// Owner thread reads map directly under the armed loop; lock only this critical section.
 		fwd_state.mu.@lock()
 		mut st := fwd_state.jobs[inp.job_id] or { JobForwardState{} }
 		fwd_state.mu.unlock()
@@ -66,8 +59,7 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 				cancelled: true
 			}
 		}
-		// Per-boundary knob snapshot: gdn_staged / graph_buckets /
-		// mtp_draft_tokens below all reflect the config as of THIS forward pass.
+		// Per-boundary knob snapshot for this forward pass.
 		cfg := cs_ref.snapshot()
 		prev_draft_mode := mdl.cfg.draft_mode
 		mdl.cfg.draft_mode = cfg.draft_mode
@@ -836,10 +828,7 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 				}
 			}
 		}
-		// Speculative GDN + PLE state commit/replay for multi-row verify batches:
-		// for batch_toks.len <= 8, commit directly from the per-step GDN+PLE verify ring
-		// without replaying rejected prefixes; for larger batches, fall back to full commit
-		// or PLE restore + accepted-prefix replay.
+		// Commit/replay speculative GDN+PLE verify batch (direct ring for <=8 rows, else replay).
 		mut replay_used := false
 		mut replay_logprob := f32(0.0)
 		mut has_replay_logprob := false
@@ -982,18 +971,6 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 		}
 		if st.has_gbnf && !stop_hit {
 			if st.has_trigger_fsm {
-				if st.trigger_fsm.mode == .triggered && !st.trigger_fsm.is_engaged()
-					&& st.trigger_fsm.current_match_len() == 0 && accepted > 0 {
-					mut acc_ints := []int{cap: accepted}
-					for k := 0; k < accepted; k++ {
-						acc_ints << int(eff_draft_tokens[k])
-					}
-					fed_cnt := st.trigger_fsm.accept_batch(acc_ints)
-					if fed_cnt > 0 && gbnf_should_allow_stop_on_complete(&st)
-						&& st.gbnf_grammar.is_complete(st.gbnf_state) {
-						st.gbnf_completed = true
-					}
-				}
 				if !advance_trigger_grammar_with_spec(mut st.trigger_fsm, &st.gbnf_grammar,
 					mut st.gbnf_state, mut st.gbnf_state_history, mut st.gbnf_pending_toks,
 					mut st.gbnf_utf8_buf, eff_draft_tokens, accepted, next_tok, tok_val) {
@@ -1307,8 +1284,14 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 					cfg.draft_tokens
 				}
 				gbnf_engaged_post := is_gbnf_engaged(&st, cfg.xgrammar_cache_enabled)
+				eff_bias_post_len := if st.logit_bias.len > 0
+					|| (st.min_tokens > st.decoded_tokens && stop_ids.len > 0) {
+					1
+				} else {
+					0
+				}
 				if !is_decision && scheduler.should_dispatch_dflash_tree_verify(cfg.spec_tree_enabled, cfg.kv_codec, is_dry, false,
-					2, 2, 1, st.want_logprobs, st.logit_bias.len, gbnf_engaged_post, st.params.temperature, eff_temp,
+					2, 2, 1, st.want_logprobs, eff_bias_post_len, gbnf_engaged_post, st.params.temperature, eff_temp,
 					st.params.repetition_penalty, st.params.presence_penalty, st.params.frequency_penalty,
 					st.has_think_ctrl, st.think_ctrl.in_thinking, st.think_ctrl.budget_tokens, st.think_ctrl.think_tokens, 1) {
 					if deferred_dflash_append {

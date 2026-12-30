@@ -646,6 +646,31 @@ EOF
 		pass "self-test e2e unsupported receipt mode rejected fail-closed"
 	fi
 
+	# 52. Gate 15e strict /health vision capability parser GREEN & fail-closed RED arms
+	local vcase_file="${tmp}/g15e_health.json" v_got=""
+	local v_ok=1
+	for vpair in \
+		'{"capabilities":["chat","vision"]}|true' \
+		'{"capabilities":["chat"]}|false' \
+		'{}|false' \
+		'{"capabilities":null}|false' \
+		'{bad-json|invalid' \
+		'|invalid' \
+		'[]|invalid' \
+		'{"capabilities":{"vision":true}}|invalid' \
+		'{"capabilities":123}|invalid' \
+		'{"capabilities":"no_vision"}|invalid'; do
+		printf '%s' "${vpair%%|*}" > "${vcase_file}"
+		v_got="$(parse_health_has_vision "${vcase_file}")"
+		if [[ "${v_got}" != "${vpair#*|}" ]]; then
+			fail "self-test Gate 15e parse_health_has_vision expected '${vpair#*|}' got '${v_got}' for '${vpair%%|*}'"
+			v_ok=0
+		fi
+	done
+	if (( v_ok == 1 )); then
+		pass "self-test Gate 15e parse_health_has_vision strict object/array/error checks"
+	fi
+
 	printf '=== e2e_verify.sh self-test summary: PASS=%d FAIL=%d ===\n' "$PASS_CNT" "$FAIL_CNT"
 	(( FAIL_CNT == 0 ))
 }

@@ -6,6 +6,7 @@ import crypto.pbkdf2
 import crypto.rand as crand
 import crypto.sha256
 import os
+import strings
 import sync
 
 // D11-06: Enterprise auth & remote ops:
@@ -863,11 +864,37 @@ pub fn (mut s ScopedApiKeyStore) register_key(raw_key string, scopes []ApiKeySco
 	if trimmed.len == 0 || scopes.len == 0 {
 		return
 	}
+	key_hash := sha256_hex_str(trimmed)
+	// Deduplicate in place across all entries so narrowing (e.g. .admin -> .read)
+	// revokes prior higher scopes immediately without leaking match position.
+	mut found_idx := -1
+	mut i := 0
+	for i < s.keys.len {
+		if constant_time_eq(key_hash, s.keys[i].key_hash) {
+			if found_idx < 0 {
+				s.keys[i] = ScopedApiKey{
+					key_hash: key_hash
+					scopes:   scopes.clone()
+					label:    label
+				}
+				found_idx = i
+				i++
+			} else {
+				s.keys.delete(i)
+			}
+			continue
+		}
+		i++
+	}
+	if found_idx >= 0 {
+		return
+	}
 	if s.keys.len >= max_scoped_api_keys {
-		s.keys.delete(0)
+		eprintln('[auth] err=scoped_key_register_rejected')
+		return
 	}
 	s.keys << ScopedApiKey{
-		key_hash: sha256_hex_str(trimmed)
+		key_hash: key_hash
 		scopes:   scopes.clone()
 		label:    label
 	}
@@ -987,41 +1014,123 @@ pub fn required_scope_for_route(method string, raw_path string) ApiKeyScope {
 // Dual-Cuckoo AntiReplayWindow, and NO_PROXY Loopback Bypass
 // ============================================================================
 
-fn collect_policy_dir_files(base string, rel string, mut out []string) ! {
+const policy_dir_max_depth = 16
+const policy_dir_max_dirs = 1024
+const policy_dir_max_files = 4096
+const policy_dir_max_file_bytes = u64(16 * 1024 * 1024)
+const policy_dir_max_total_bytes = u64(64 * 1024 * 1024)
+const policy_dir_read_chunk_bytes = 64 * 1024
+
+fn collect_policy_dir_files_with_limits(base string, rel string, depth int, max_depth int, mut dir_count &int, max_dirs int, max_files int, max_file_bytes u64, mut out []string) ! {
+	if depth > max_depth {
+		return error('policy directory exceeds max depth ${max_depth}')
+	}
 	cur := if rel.len == 0 { base } else { os.join_path(base, rel) }
 	entries := os.ls(cur)!
 	for name in entries {
 		child_rel := if rel.len == 0 { name } else { '${rel}/${name}' }
 		full := os.join_path(base, child_rel)
-		if os.is_link(full) {
+		st := os.lstat(full)!
+		ftype := st.mode & 0o170000
+		if ftype == 0o120000 {
 			return error('policy directory rejects symlink: ${child_rel}')
 		}
-		if os.is_dir(full) {
-			collect_policy_dir_files(base, child_rel, mut out)!
-		} else if os.is_file(full) {
+		if ftype == 0o040000 {
+			if *dir_count >= max_dirs {
+				return error('policy directory exceeds max directory count ${max_dirs}')
+			}
+			unsafe {
+				*dir_count += 1
+			}
+			collect_policy_dir_files_with_limits(base, child_rel, depth + 1, max_depth,
+				mut dir_count, max_dirs, max_files, max_file_bytes, mut out)!
+		} else if ftype == 0o100000 {
+			if out.len >= max_files {
+				return error('policy directory exceeds max file count ${max_files}')
+			}
+			if st.size > max_file_bytes {
+				return error('policy file exceeds max size ${max_file_bytes}: ${child_rel}')
+			}
 			out << child_rel
+		} else {
+			return error('policy directory rejects non-regular entry: ${child_rel}')
 		}
 	}
 }
 
+fn collect_policy_dir_files(base string, rel string, mut out []string) ! {
+	mut dir_count := 0
+	collect_policy_dir_files_with_limits(base, rel, 0, policy_dir_max_depth, mut &dir_count,
+		policy_dir_max_dirs, policy_dir_max_files, policy_dir_max_file_bytes, mut out)!
+}
+
+fn hash_policy_file_bounded(full string, rel string, max_file_bytes u64, mut total_bytes &u64, max_total_bytes u64) !(u64, string) {
+	st := os.lstat(full)!
+	if (st.mode & 0o170000) != 0o100000 {
+		return error('policy file changed to non-regular entry: ${rel}')
+	}
+	if st.size > max_file_bytes {
+		return error('policy file exceeds max size ${max_file_bytes}: ${rel}')
+	}
+	mut f := os.open(full)!
+	defer {
+		f.close()
+	}
+	mut h := sha256.new()
+	mut buf := []u8{len: policy_dir_read_chunk_bytes}
+	mut read_bytes := u64(0)
+	for {
+		n := f.read(mut buf) or {
+			if err is os.Eof {
+				break
+			}
+			return error('policy file read failed: ${rel}')
+		}
+		if n <= 0 {
+			break
+		}
+		got := u64(n)
+		if got > max_file_bytes || read_bytes > max_file_bytes - got {
+			return error('policy file exceeds max size ${max_file_bytes}: ${rel}')
+		}
+		if got > max_total_bytes || *total_bytes > max_total_bytes - got {
+			return error('policy directory exceeds max total size ${max_total_bytes}')
+		}
+		read_bytes += got
+		unsafe {
+			*total_bytes += got
+		}
+		h.write(buf[..n])!
+	}
+	return read_bytes, h.sum([]).hex()
+}
+
 // compute_dir_sha256_manifest hashes every regular file under dir_path in sorted
-// relative path order, rejecting symlinks fail-closed.
+// relative path order, rejecting symlinks, special files, and oversized trees fail-closed.
 pub fn compute_dir_sha256_manifest(dir_path string) !string {
-	if dir_path.trim_space().len == 0 || !os.is_dir(dir_path) {
+	if dir_path.trim_space().len == 0 {
 		return error('policy directory does not exist: ${dir_path}')
 	}
-	if os.is_link(dir_path) {
+	root_st := os.lstat(dir_path) or {
+		return error('policy directory does not exist: ${dir_path}')
+	}
+	root_type := root_st.mode & 0o170000
+	if root_type == 0o120000 {
 		return error('policy directory root must not be a symlink: ${dir_path}')
+	}
+	if root_type != 0o040000 {
+		return error('policy directory does not exist: ${dir_path}')
 	}
 	mut files := []string{}
 	collect_policy_dir_files(dir_path, '', mut files)!
 	files.sort()
 	mut agg := sha256.new()
+	mut total_bytes := u64(0)
 	for rel in files {
 		full := os.join_path(dir_path, rel)
-		data := os.read_bytes(full)!
-		fh := sha256.sum256(data).hex()
-		rec := '${rel}\x00${data.len}\x00${fh}\n'
+		flen, fh := hash_policy_file_bounded(full, rel, policy_dir_max_file_bytes,
+			mut &total_bytes, policy_dir_max_total_bytes)!
+		rec := '${rel}\x00${flen}\x00${fh}\n'
 		agg.write(rec.bytes())!
 	}
 	return agg.sum([]).hex()
@@ -1291,4 +1400,88 @@ pub fn should_bypass_proxy_for_host(raw_host string, no_proxy_env string) bool {
 		}
 	}
 	return false
+}
+
+// Diagnostic escaping helpers for C0/C1, Cf, Cs, Zl/Zp, Default_Ignorable_Code_Point,
+// and invalid UTF-8 bytes (used by input_security_guards.v).
+fn is_unsafe_diagnostic_cp(cp u32) bool {
+	if cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f) || cp == 0x2028 || cp == 0x2029
+		|| (cp >= 0xd800 && cp <= 0xdfff) {
+		return true
+	}
+	return cp in [u32(0x00ad), 0x034f, 0x061c, 0x06dd, 0x070f, 0x08e2, 0x180e, 0x3164, 0xfeff,
+		0xffa0, 0x110bd, 0x110cd] || (cp >= 0x0600 && cp <= 0x0605)
+		|| (cp >= 0x0890 && cp <= 0x0891) || (cp >= 0x115f && cp <= 0x1160)
+		|| (cp >= 0x17b4 && cp <= 0x17b5) || (cp >= 0x200b && cp <= 0x200f)
+		|| (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2060 && cp <= 0x206f)
+		|| (cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0xfff9 && cp <= 0xfffb)
+		|| (cp >= 0x13430 && cp <= 0x1343f) || (cp >= 0x1bca0 && cp <= 0x1bca3)
+		|| (cp >= 0x1d173 && cp <= 0x1d17a) || (cp >= 0xe0000 && cp <= 0xe0fff)
+}
+
+fn decode_diag_utf8(raw string, i int) (u32, int) {
+	b0 := raw[i]
+	if (b0 & 0xe0) == 0xc0 && b0 >= 0xc2 && i + 1 < raw.len && (raw[i + 1] & 0xc0) == 0x80 {
+		return (u32(b0 & 0x1f) << 6) | u32(raw[i + 1] & 0x3f), 2
+	}
+	if (b0 & 0xf0) == 0xe0 && i + 2 < raw.len && (raw[i + 1] & 0xc0) == 0x80
+		&& (raw[i + 2] & 0xc0) == 0x80 {
+		cp := (u32(b0 & 0x0f) << 12) | (u32(raw[i + 1] & 0x3f) << 6) | u32(raw[i + 2] & 0x3f)
+		return if cp >= 0x0800 { cp, 3 } else { u32(0), 0 }
+	}
+	if (b0 & 0xf8) == 0xf0 && b0 <= 0xf4 && i + 3 < raw.len && (raw[i + 1] & 0xc0) == 0x80
+		&& (raw[i + 2] & 0xc0) == 0x80 && (raw[i + 3] & 0xc0) == 0x80 {
+		cp := (u32(b0 & 0x07) << 18) | (u32(raw[i + 1] & 0x3f) << 12) |
+			(u32(raw[i + 2] & 0x3f) << 6) | u32(raw[i + 3] & 0x3f)
+		return if cp >= 0x10000 && cp <= 0x10ffff { cp, 4 } else { u32(0), 0 }
+	}
+	return 0, 0
+}
+
+fn escape_unsafe_diagnostic_runes(raw string, max_chars int, keep_ws bool) string {
+	if raw.len == 0 {
+		return raw
+	}
+	mut sb := strings.new_builder(raw.len)
+	mut i := 0
+	mut emitted := 0
+	mut truncated := false
+	for i < raw.len {
+		b0 := raw[i]
+		mut tok := ''
+		mut chars := 1
+		if b0 < 0x80 {
+			tok = if is_unsafe_diagnostic_cp(u32(b0)) && !(keep_ws && b0 in [`\n`, `\t`]) {
+				'\\u${u32(b0):04x}'
+			} else {
+				raw[i..i + 1]
+			}
+			chars = tok.len
+			i++
+		} else {
+			cp, n := decode_diag_utf8(raw, i)
+			if n == 0 {
+				tok = '\\x${b0:02x}'
+				chars = 4
+				i++
+			} else if is_unsafe_diagnostic_cp(cp) {
+				tok = if cp <= 0xffff { '\\u${cp:04x}' } else { '\\u{${cp:x}}' }
+				chars = tok.len
+				i += n
+			} else {
+				tok = raw[i..i + n]
+				i += n
+			}
+		}
+		if max_chars > 0 && emitted + chars > max_chars {
+			truncated = true
+			break
+		}
+		sb.write_string(tok)
+		emitted += chars
+	}
+	if truncated {
+		sb.write_string('...')
+	}
+	return sb.str()
 }

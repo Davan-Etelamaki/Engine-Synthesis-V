@@ -1,4 +1,5 @@
 #include "gemv/dense_nvfp4/gemv_lowrank_mxfp4_trellis_common.cuh"
+#include "common/es_nvfp4_4over6.cuh"
 
 using namespace gemv_lr_internal;
 
@@ -76,7 +77,7 @@ void exl3_dual_dp4a_mul1_gemv_f16_kernel(
         return;
     }
 
-    const float q = amax * (1.0f / 127.0f);
+    const float q = es_internal::es_fdiv127_rn_fast(amax);
     const float inv_q = 127.0f / amax;
     const float q2 = q * (1.0f / 254.0f);
     const float inv_q2 = 254.0f / q;

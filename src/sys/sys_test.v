@@ -839,3 +839,67 @@ fn test_w7c3_17_harden_process_memory() {
 		assert C.prctl(int(C.PR_GET_DUMPABLE), 0, 0, 0, 0) == 0
 	}
 }
+
+fn test_w8c3_03_ensure_private_dir_fd() {
+	// Streaming crc32c_update_ptr matches single-shot crc32c across split boundaries.
+	part_a := '12345'.bytes()
+	part_b := '6789'.bytes()
+	chained := crc32c_update_ptr(crc32c_update_ptr(0, part_a.data, part_a.len), part_b.data,
+		part_b.len)
+	assert chained == u32(0xe3069283)
+	assert chained == crc32c('123456789'.bytes())
+
+	for bad in ['', '/', '///', 'relative/dir'] {
+		if _ := ensure_private_dir_fd(bad) {
+			assert false, 'invalid private dir path must fail: "${bad}"'
+		}
+	}
+	base := os.join_path(os.temp_dir(), 'esv_priv_dir_fd_${os.getpid()}')
+	os.rmdir_all(base) or {}
+	defer {
+		os.rmdir_all(base) or {}
+	}
+	nested := os.join_path(base, 'a', 'b', 'c')
+	got := ensure_private_dir_fd(nested) or { panic(err) }
+	assert got == nested
+	rc, st := stat(nested)
+	assert rc == 0 && st.is_dir() && st.uid == geteuid() && (st.mode & u32(0o7777)) == u32(0o700)
+
+	// Trailing slash on real dir returns trimmed canonical path.
+	assert (ensure_private_dir_fd(nested + '/') or { panic(err) }) == nested
+
+	// Reject traversal ('..'), dot ('.'), and empty ('//') segments.
+	for bad_seg in [
+		base + '/a/../x',
+		base + '/a/./x',
+		base + '//x',
+	] {
+		if _ := ensure_private_dir_fd(bad_seg) {
+			assert false, 'forbidden segment path must fail: "${bad_seg}"'
+		}
+	}
+
+	// Existing permissive/sticky dir is tightened to exact 0700 (clearing 07777 special bits).
+	wide := os.join_path(base, 'wide')
+	os.mkdir(wide, mode: 0o755) or { panic(err) }
+	assert chmod(wide, u32(0o1755)) == 0
+	_ = ensure_private_dir_fd(wide) or { panic(err) }
+	wrc, wst := stat(wide)
+	assert wrc == 0 && wst.is_dir() && wst.uid == geteuid() && (wst.mode & u32(0o7777)) == u32(0o700)
+
+	// Symlink to a directory (with or without trailing '/') and intermediate symlink must fail closed.
+	sym := os.join_path(base, 'sym_dir')
+	os.symlink(wide, sym) or { panic(err) }
+	for bad_sym in [sym, sym + '/', os.join_path(sym, 'child')] {
+		if _ := ensure_private_dir_fd(bad_sym) {
+			assert false, 'symlink path must be rejected by ensure_private_dir_fd: ${bad_sym}'
+		}
+	}
+
+	// Regular file must fail closed (O_DIRECTORY).
+	reg := os.join_path(base, 'reg_file')
+	os.write_file(reg, 'nope') or { panic(err) }
+	if _ := ensure_private_dir_fd(reg) {
+		assert false, 'regular file path must be rejected by ensure_private_dir_fd'
+	}
+}

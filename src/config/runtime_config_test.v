@@ -236,19 +236,6 @@ fn test_private_runtime_dirs_and_restore_snapshot() {
 	set_runtime_dirs_env(RuntimeDirsEnv{})
 	assert private_runtime_base_dir().starts_with(os.join_path(os.temp_dir(), 'engine-synthesis-'))
 
-	// ensure_private_dir rejects empty path, creates nested dirs, and refuses symlinks.
-	if _ := ensure_private_dir('') {
-		assert false, 'expected error for empty private dir path'
-	}
-	nested := os.join_path(tmp_base, 'a', 'b')
-	assert ensure_private_dir(nested) or { panic(err) } == nested
-	assert os.is_dir(nested)
-	link_path := os.join_path(tmp_base, 'sym_dir')
-	os.symlink(nested, link_path) or { panic(err) }
-	if _ := ensure_private_dir(link_path) {
-		assert false, 'expected symlink refusal in ensure_private_dir'
-	}
-
 	// restore_snapshot restores exact prior config, epoch, and isolates graph_buckets slice.
 	mut initial_buckets := [1, 2, 4]
 	mut store := new_config_store(RuntimeConfig{
@@ -420,8 +407,8 @@ fn test_validate_config_vram_reserve_bounds_and_finiteness() {
 	}
 	// Both out-of-range directions plus NaN/Inf must be rejected; the lower and
 	// upper bounds are joined by OR, so either side must reject on its own.
-	for bad_gib in [f64(-0.001), f64(-1.0), f64(64.001), f64(128.0), math.nan(),
-		math.inf(1), math.inf(-1)] {
+	for bad_gib in [f64(-0.001), f64(-1.0), f64(64.001), f64(128.0), math.nan(), math.inf(1),
+		math.inf(-1)] {
 		mut rejected := false
 		mut msg := ''
 		validate_config(RuntimeConfig{
@@ -541,8 +528,8 @@ fn test_validate_config_answer_temp_bounds_and_finiteness() {
 	}
 	// Each side of `cfg.answer_temp < -1.0 || cfg.answer_temp > 2.0` plus NaN/Inf
 	// must independently reject so mutating `||` -> `&&` is killed.
-	for bad_temp in [f32(-1.01), f32(-2.0), f32(2.01), f32(3.0), f32(math.nan()),
-		f32(math.inf(1)), f32(math.inf(-1))] {
+	for bad_temp in [f32(-1.01), f32(-2.0), f32(2.01), f32(3.0), f32(math.nan()), f32(math.inf(1)),
+		f32(math.inf(-1))] {
 		mut rejected := false
 		mut msg := ''
 		validate_config(RuntimeConfig{

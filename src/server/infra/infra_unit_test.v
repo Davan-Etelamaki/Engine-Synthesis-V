@@ -1089,5 +1089,56 @@ fn test_live_trace_lockfree_chunks_and_span_ring_stress() {
 	assert hsnap.total_hits + hsnap.dropped_events == i64(n_threads * hit_per)
 	assert hsnap.total_symbols == n_threads
 	assert c_roll.toggle_state_json().contains('"dropped_spans":${roll_dropped}')
-	assert c_roll.build_account_json('p99', 5).contains('"dropped_spans":${roll_dropped}')
+	assert c_roll.toggle_state_json().contains('"trace_overhead_ns_per_event":')
+	roll_acc_json := c_roll.build_account_json('p99', 5)
+	assert roll_acc_json.contains('"dropped_spans":${roll_dropped}')
+	assert roll_acc_json.contains('"trace_overhead_ns_per_event":')
+	assert roll_acc_json.contains('"unattributed_ns":')
+	// Disjoint + overlapping spans reconcile exact wall_window_ns = attributed_ns + unattributed_ns.
+	mut c_rec := new_live_trace_collector_with_caps(8, 2, 4)
+	c_rec.rewind_threshold_ns = 0
+	rsid, _ := c_rec.span_enter('route', '/reconcile', u64(1))
+	assert c_rec.span_record_window(rsid, u64(1), u64(1_000), u64(5_000))
+	assert c_rec.span_record_window(rsid, u64(2), u64(3_000), u64(8_000))
+	assert c_rec.span_record_window(rsid, u64(1), u64(10_000), u64(13_000))
+	rec_obj := decode_json_object(c_rec.build_account_json('p99', 5)) or {
+		panic('bad reconcile json: ${err}')
+	}
+	assert rec_obj['wall_window_ns'] or { json2.Any(-1) }.i64() == 12_000
+	assert rec_obj['attributed_ns'] or { json2.Any(-1) }.i64() == 10_000
+	assert rec_obj['unattributed_ns'] or { json2.Any(-1) }.i64() == 2_000
+	assert (rec_obj['trace_overhead_ns_per_event'] or { json2.Any(-1) }.i64()) >= 0
+	// Empty, nested, and u64 wrap-overflow spans in reconcile_span_wall_clock.
+	ew, ea, eu := reconcile_span_wall_clock([]LiveTraceSpanRecord{})
+	assert ew == 0 && ea == 0 && eu == 0
+	nw, na, nu := reconcile_span_wall_clock([
+		LiveTraceSpanRecord{
+			sym_id:      1
+			tid:         1
+			start_ns:    u64(1_000)
+			duration_ns: u64(9_000)
+		},
+		LiveTraceSpanRecord{
+			sym_id:      1
+			tid:         2
+			start_ns:    u64(3_000)
+			duration_ns: u64(3_000)
+		},
+	])
+	assert nw == 9_000 && na == 9_000 && nu == 0
+	ww, wa, wu := reconcile_span_wall_clock([
+		LiveTraceSpanRecord{
+			sym_id:      1
+			tid:         1
+			start_ns:    u64(0xffffffff_fffffffa)
+			duration_ns: u64(16)
+		},
+		LiveTraceSpanRecord{
+			sym_id:      1
+			tid:         1
+			start_ns:    u64(2_000)
+			duration_ns: u64(500)
+		},
+	])
+	assert ww == 500 && wa == 500 && wu == 0
 }

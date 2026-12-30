@@ -765,7 +765,7 @@ cmd_verify() {
         jq '. + (if has("status") then {} else {status: (.verdict // "")} end)' \
             "${repo}/.reviews/latest_verify_receipt.json" > "${rv_norm}"
         set +e
-        rv_out="$("${rv_bin}" --review "${receipt_path}" --verify "${rv_norm}" --expected-tree-sha "${live_hash}" 2>&1)"
+        rv_out="$("${rv_bin}" --review "${receipt_path}" --verify "${rv_norm}" --expected-tree-sha "${live_hash}" --phase "${phase}" 2>&1)"
         rv_rc=$?
         set -e
         rm -f "${rv_norm}"

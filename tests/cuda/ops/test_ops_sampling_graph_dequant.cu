@@ -699,6 +699,106 @@ void run_ops_sampler_determinism_and_nan_poison(int& fails) {
     report_case("ops_sampler_determinism_and_nan_poison", ok, 0.0f, 0.0f, 0.0f, 0.0, 0.0, fails);
 }
 
+void run_ops_mtp_draft_all_nan_sentinel(int& fails) {
+    // 1. es_mtp_draft_step at vocab=4096 hits es_ops_try_fast_argmax_f32 -> argmax_stage2_kernel<false>.
+    {
+        constexpr int32_t kBsz = 2;
+        constexpr int32_t kHidden = 64;
+        constexpr int32_t kVocab = 4096;
+        constexpr int32_t kTarget = 4077;
+        std::vector<half> h_hidden((size_t)kBsz * kHidden);
+        for (int32_t d = 0; d < kHidden; ++d) {
+            h_hidden[(size_t)d] = __ushort_as_half(0x7E00u);
+            h_hidden[(size_t)kHidden + (size_t)d] = f32_to_f16(1.0f);
+        }
+        std::vector<half> h_proj((size_t)kHidden * 2 * kHidden, f32_to_f16(0.125f));
+        std::vector<half> h_lm((size_t)kVocab * kHidden, f32_to_f16(-0.25f));
+        for (int32_t d = 0; d < kHidden; ++d) {
+            h_lm[(size_t)kTarget * kHidden + (size_t)d] = f32_to_f16(1.0f);
+        }
+
+        law33::GuardedBuf<half> d_hidden(h_hidden.size());
+        law33::GuardedBuf<half> d_proj(h_proj.size());
+        law33::GuardedBuf<half> d_lm(h_lm.size());
+        law33::GuardedBuf<half> d_next((size_t)kBsz * kHidden);
+        law33::GuardedBuf<float> d_logits((size_t)kBsz * kVocab);
+        law33::GuardedBuf<int32_t> d_tok((size_t)kBsz);
+
+        d_hidden.upload(h_hidden);
+        d_proj.upload(h_proj);
+        d_lm.upload(h_lm);
+        d_next.poison_and_verify();
+        d_logits.poison_and_verify();
+        d_tok.poison_and_verify();
+
+        half probe_h;
+        CUDA_CHECK(cudaMemcpy(&probe_h, d_hidden.ptr(), sizeof(half), cudaMemcpyDeviceToHost));
+        const bool nan_landed = std::isnan(f16_to_f32(probe_h));
+
+        const es_status_t st = es_mtp_draft_step(
+            d_hidden.ptr(), nullptr, d_proj.ptr(), nullptr, d_lm.ptr(),
+            d_next.ptr(), d_logits.ptr(), d_tok.ptr(),
+            kBsz, kHidden, kVocab, 1e-5f, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        const bool can_ok = d_hidden.verify_canaries("mtp_all_nan_hidden") &&
+                            d_proj.verify_canaries("mtp_all_nan_proj") &&
+                            d_lm.verify_canaries("mtp_all_nan_lm") &&
+                            d_next.verify_canaries("mtp_all_nan_next") &&
+                            d_logits.verify_canaries("mtp_all_nan_logits") &&
+                            d_tok.verify_canaries("mtp_all_nan_tok");
+        const std::vector<int32_t> got_tok = d_tok.download();
+        const std::vector<float> got_logits = d_logits.download();
+        bool row0_all_nan = true;
+        for (int32_t v = 0; v < kVocab; ++v) {
+            if (!std::isnan(got_logits[(size_t)v])) {
+                row0_all_nan = false;
+                break;
+            }
+        }
+        const bool ok = nan_landed && (st == ES_OK) && can_ok && row0_all_nan &&
+                        (got_tok[0] == -1) && (got_tok[1] == kTarget);
+        report_case("ops_mtp_draft_all_nan_v4096", ok, ok ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0, 0.0, fails);
+    }
+
+    // 2. es_sample_top_k_p greedy with logprobs hits argmax_stage2_kernel<true> (vocab=4096)
+    //    and sample_top_k_p_kernel fallback (vocab=256).
+    auto check_sample_all_nan = [&](const char* label, int32_t vocab, int32_t target) {
+        constexpr int32_t kBsz = 2;
+        uint32_t nan_bits = 0x7FC00000u;
+        float nan_f = 0.0f;
+        std::memcpy(&nan_f, &nan_bits, sizeof(nan_f));
+        std::vector<float> h_logits((size_t)kBsz * vocab, -1.0f);
+        for (int32_t v = 0; v < vocab; ++v) {
+            h_logits[(size_t)v] = nan_f;
+        }
+        h_logits[(size_t)vocab + (size_t)target] = 4.0f;
+
+        law33::GuardedBuf<float> d_logits(h_logits.size());
+        law33::GuardedBuf<int32_t> d_tok((size_t)kBsz);
+        law33::GuardedBuf<float> d_lp((size_t)kBsz);
+        d_logits.upload(h_logits);
+        d_tok.poison_and_verify();
+        d_lp.poison_and_verify();
+
+        const es_status_t st = es_sample_top_k_p(
+            d_logits.ptr(), nullptr, nullptr, d_tok.ptr(), d_lp.ptr(),
+            kBsz, vocab, 0, 0.0f, 1, 1.0f, 1.0f, 0.0f, 0.0f, 0ULL, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        const bool can_ok = d_logits.verify_canaries(label) &&
+                            d_tok.verify_canaries(label) &&
+                            d_lp.verify_canaries(label);
+        const std::vector<int32_t> got_tok = d_tok.download();
+        const std::vector<float> got_lp = d_lp.download();
+        const bool ok = (st == ES_OK) && can_ok && (got_tok[0] == -1) &&
+                        (got_tok[1] == target) && std::isfinite(got_lp[1]);
+        report_case(label, ok, ok ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0, 0.0, fails);
+    };
+    check_sample_all_nan("ops_sample_argmax_lse_all_nan_v4096", 4096, 3999);
+    check_sample_all_nan("ops_sample_fallback_all_nan_v256", 256, 211);
+}
+
 void run_ops_uniprefill_compact_test(int& fails) {
     const int32_t rows = 100;  // 6 full blocks of 16 + 1 tail block of 4 (n_blocks = 7)
     const int32_t hidden_dim = 64;
@@ -1041,6 +1141,7 @@ int main(int argc, char** argv) {
     int fails = 0;
     const SamplerBenchResult samp = run_ops_sampler_tests(args, fails);
     run_ops_mtp_draft_tests(args, fails);
+    run_ops_mtp_draft_all_nan_sentinel(fails);
     run_ops_sampler_determinism_and_nan_poison(fails);
     run_ops_uniprefill_compact_test(fails);
     run_ops_decode_graph_cross_phase(fails);

@@ -333,6 +333,71 @@ fn test_live_trace_account_percentiles_and_exports() {
 	acc_json := c.build_account_json('p99', 10)
 	acc := infra.decode_json_object(acc_json) or { panic('bad account json: ${err}') }
 	assert acc['total_spans'] or { json2.Any(0) }.int() == 101
+	ovh := acc['trace_overhead_ns_per_event'] or { json2.Any(-1) }.i64()
+	assert ovh >= 0 && ovh < 1_000_000
+	assert acc['wall_window_ns'] or { json2.Any(-1) }.i64() == 198_050_000
+	assert acc['attributed_ns'] or { json2.Any(-1) }.i64() == 50_550_000
+	assert acc['unattributed_ns'] or { json2.Any(-1) }.i64() == 147_500_000
+	assert (acc['attributed_ns'] or { json2.Any(0) }.i64() + acc['unattributed_ns'] or {
+		json2.Any(0)
+	}.i64()) == acc['wall_window_ns'] or { json2.Any(-1) }.i64()
+	tog_ovh := infra.decode_json_object(c.toggle_state_json()) or {
+		panic('bad toggle json: ${err}')
+	}
+	assert tog_ovh['trace_overhead_ns_per_event'] or { json2.Any(-1) }.i64() == ovh
+
+	// Overlapping and gapped spans reconcile wall_window_ns without double-counting or underflow.
+	mut co := infra.new_live_trace_collector_with_caps(8, 2, 4)
+	co.rewind_threshold_ns = 0
+	osid, _ := co.span_enter('route', 'overlap', u64(1))
+	assert co.span_record_window(osid, u64(1), u64(1_000), u64(5_000))
+	assert co.span_record_window(osid, u64(2), u64(3_000), u64(8_000))
+	co_acc1 := infra.decode_json_object(co.build_account_json('p99', 5)) or {
+		panic('bad overlap account json: ${err}')
+	}
+	assert co_acc1['wall_window_ns'] or { json2.Any(-1) }.i64() == 7_000
+	assert co_acc1['attributed_ns'] or { json2.Any(-1) }.i64() == 7_000
+	assert co_acc1['unattributed_ns'] or { json2.Any(-1) }.i64() == 0
+	assert co.span_record_window(osid, u64(1), u64(10_000), u64(13_000))
+	co_acc2 := infra.decode_json_object(co.build_account_json('p99', 5)) or {
+		panic('bad gap account json: ${err}')
+	}
+	assert co_acc2['wall_window_ns'] or { json2.Any(-1) }.i64() == 12_000
+	assert co_acc2['attributed_ns'] or { json2.Any(-1) }.i64() == 10_000
+	assert co_acc2['unattributed_ns'] or { json2.Any(-1) }.i64() == 2_000
+
+	// Empty spans collector reconciles to zero without underflow.
+	mut ce := infra.new_live_trace_collector_with_caps(8, 2, 4)
+	ce_acc := infra.decode_json_object(ce.build_account_json('p99', 5)) or {
+		panic('bad empty account json: ${err}')
+	}
+	assert ce_acc['wall_window_ns'] or { json2.Any(-1) }.i64() == 0
+	assert ce_acc['attributed_ns'] or { json2.Any(-1) }.i64() == 0
+	assert ce_acc['unattributed_ns'] or { json2.Any(-1) }.i64() == 0
+
+	// Nested spans and inverted windows reconcile cleanly.
+	mut cn := infra.new_live_trace_collector_with_caps(8, 2, 4)
+	cn.rewind_threshold_ns = 0
+	nsid, _ := cn.span_enter('route', 'nested', u64(1))
+	assert cn.span_record_window(nsid, u64(1), u64(1_000), u64(10_000))
+	assert cn.span_record_window(nsid, u64(2), u64(3_000), u64(6_000))
+	cn_acc := infra.decode_json_object(cn.build_account_json('p99', 5)) or {
+		panic('bad nested account json: ${err}')
+	}
+	assert cn_acc['wall_window_ns'] or { json2.Any(-1) }.i64() == 9_000
+	assert cn_acc['attributed_ns'] or { json2.Any(-1) }.i64() == 9_000
+	assert cn_acc['unattributed_ns'] or { json2.Any(-1) }.i64() == 0
+	mut ci := infra.new_live_trace_collector_with_caps(8, 2, 4)
+	ci.rewind_threshold_ns = 0
+	isid, _ := ci.span_enter('route', 'inverted', u64(1))
+	assert ci.span_record_window(isid, u64(1), u64(10_000), u64(5_000))
+	ci_acc := infra.decode_json_object(ci.build_account_json('p99', 5)) or {
+		panic('bad inverted account json: ${err}')
+	}
+	assert ci_acc['wall_window_ns'] or { json2.Any(-1) }.i64() == 0
+	assert ci_acc['attributed_ns'] or { json2.Any(-1) }.i64() == 0
+	assert ci_acc['unattributed_ns'] or { json2.Any(-1) }.i64() == 0
+
 	rows := (acc['rows'] or { json2.Any([]json2.Any{}) }).as_array()
 	assert rows.len == 2
 	r0 := rows[0].as_map()

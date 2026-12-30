@@ -1116,3 +1116,97 @@ fn test_w7c3_17_shred_bytes() {
 	shred_bytes(mut secret)
 	assert secret == [u8(0), 0, 0, 0, 0]
 }
+
+fn test_w8c2_03_scoped_api_key_dedup_narrowing_and_cap() {
+	mut st := new_scoped_api_key_store()
+	st.register_key('shared-k', [.admin], 'init')
+	assert st.authorize('shared-k', .admin)
+	// Narrowing .admin -> .read revokes .admin immediately.
+	st.register_key('shared-k', [.read], 'narrowed')
+	assert st.keys.len == 1
+	rec, ok_r := st.authorize_status('shared-k', .read)
+	_, ok_a := st.authorize_status('shared-k', .admin)
+	assert rec && ok_r && !ok_a
+	// Fill to max_scoped_api_keys and verify key #1025 fails closed without evicting key #0.
+	mut full := new_scoped_api_key_store()
+	for i in 0 .. max_scoped_api_keys {
+		full.register_key('k-${i}', [.read], 'l-${i}')
+	}
+	assert full.keys.len == max_scoped_api_keys
+	full.register_key('k-overflow', [.admin], 'ovf')
+	assert full.keys.len == max_scoped_api_keys
+	assert full.authorize('k-0', .read)
+	assert !full.authorize('k-overflow', .read)
+	// Updating an existing key at capacity still succeeds in place.
+	full.register_key('k-0', [.inference], 'promoted')
+	assert full.authorize('k-0', .inference)
+	assert full.keys.len == max_scoped_api_keys
+}
+
+fn test_w8c2_03_policy_dir_depth_count_and_size_caps() {
+	base := os.join_path(os.temp_dir(), 'esv_pol_caps_${os.getpid()}')
+	os.rmdir_all(base) or {}
+	os.mkdir_all(os.join_path(base, 'd1', 'd2')) or { panic(err) }
+	defer {
+		os.rmdir_all(base) or {}
+	}
+	os.write_file(os.join_path(base, 'd1', 'd2', 'a.txt'), '0123456789') or { panic(err) }
+	mut out := []string{}
+	mut dc := 0
+	if _ := collect_policy_dir_files_with_limits(base, '', 0, 1, mut &dc, 10, 10, 1024, mut out) {
+		assert false, 'depth cap must reject'
+	}
+	out = []string{}
+	dc = 0
+	if _ := collect_policy_dir_files_with_limits(base, '', 0, 4, mut &dc, 1, 10, 1024, mut out) {
+		assert false, 'directory count cap must reject'
+	}
+	out = []string{}
+	dc = 0
+	if _ := collect_policy_dir_files_with_limits(base, '', 0, 4, mut &dc, 10, 0, 1024, mut out) {
+		assert false, 'file count cap must reject'
+	}
+	out = []string{}
+	dc = 0
+	if _ := collect_policy_dir_files_with_limits(base, '', 0, 4, mut &dc, 10, 10, 5, mut out) {
+		assert false, 'file size cap must reject'
+	}
+	mut total := u64(0)
+	if _, _ := hash_policy_file_bounded(os.join_path(base, 'd1', 'd2', 'a.txt'), 'd1/d2/a.txt', 1024, mut &total, 5) {
+		assert false, 'total size cap must reject'
+	}
+	// FIFO/special file must fail closed immediately without blocking.
+	fifo_path := os.join_path(base, 'pipe.fifo')
+	mk := os.exec(['mkfifo', fifo_path])
+	assert mk.exit_code == 0, 'mkfifo must succeed in test temp dir: ${mk.output}'
+	if _ := compute_dir_sha256_manifest(base) {
+		assert false, 'FIFO in policy dir must fail closed'
+	}
+}
+
+fn test_w8c2_06_escape_unsafe_diagnostic_chars_and_c1_strip() {
+	adv := 'a\x00\x1b\x7f\u0085\x9b31m\u202e\u2028\u2029\ufeff\u00ad\U000e0041\xed\xa0\x80\xffz'
+	esc := escape_unsafe_diagnostic_chars(adv)
+	for tok in ['\\u0000', '\\u001b', '\\u007f', '\\u0085', '\\x9b', '\\u202e', '\\u2028', '\\u2029',
+		'\\ufeff', '\\u00ad', '\\u{e0041}', '\\ud800', '\\xff'] {
+		assert esc.contains(tok), 'missing escape ${tok} in ${esc}'
+	}
+	assert !esc.contains('\u202e') && !esc.contains('\u2028') && !esc.contains('\u2029')
+	assert !esc.contains('\n') && !esc.contains('\r')
+	// 256-char cap (+ '...' ellipsis) never overflows and never splits a multi-char escape.
+	long_raw := 'x'.repeat(400)
+	capped := escape_unsafe_diagnostic_chars(long_raw)
+	assert capped.ends_with('...') && capped.len == max_diagnostic_chars + 3
+	edge_esc := escape_unsafe_diagnostic_chars('x'.repeat(253) + '\x1b')
+	assert edge_esc == 'x'.repeat(253) + '...'
+	// C1 0x9B CSI, C1 0x9D/U+009D OSC with ST 0x9C/U+009C (incl. ✅ inside title), valid UTF-8, and bare CR escape.
+	assert strip_ansi_and_osc_escapes('\x9b31mERR\x9b0m') == 'ERR'
+	assert strip_ansi_and_osc_escapes('\u009b31mOK\u009b0m') == 'OK'
+	assert strip_ansi_and_osc_escapes('\x9d0;title\x9cREAL TEXT') == 'REAL TEXT'
+	assert strip_ansi_and_osc_escapes('\u009d0;title✅\u009cREAL TEXT') == 'REAL TEXT'
+	assert strip_ansi_and_osc_escapes('❤ ❌ ⛅ ok') == '❤ ❌ ⛅ ok'
+	assert strip_ansi_and_osc_escapes('line1\rline2') == 'line1\\u000dline2'
+	bidi_out := strip_ansi_and_osc_escapes('hi\u202e\u2028\ufeff')
+	assert bidi_out.contains('\\u202e') && bidi_out.contains('\\u2028') && bidi_out.contains('\\ufeff')
+	assert !bidi_out.contains('\u202e')
+}

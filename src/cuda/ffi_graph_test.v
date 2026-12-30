@@ -317,3 +317,16 @@ fn test_graph_bucket_runner_sightings_pruned_and_bounded() {
 	}
 	r.end_capture_and_instantiate(k_after_cd, cap_stream) or { panic(err) }
 }
+
+fn test_graph_bucket_runner_lock_capture_lazy_init() {
+	mut r := GraphBucketRunner{}
+	r.capture_mu = unsafe { nil }
+	r.lock_capture()
+	assert r.capture_mu != unsafe { nil }
+	mu_ptr := voidptr(r.capture_mu)
+	r.capture_mu.unlock()
+	// Re-locking must reuse the same mutex instance without re-allocating.
+	r.lock_capture()
+	assert voidptr(r.capture_mu) == mu_ptr
+	r.capture_mu.unlock()
+}

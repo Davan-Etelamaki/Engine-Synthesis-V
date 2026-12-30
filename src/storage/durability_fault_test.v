@@ -596,6 +596,100 @@ fn test_durability_disk_tier_fault_atlas() {
 	dt_ns.close_all()
 }
 
+fn build_legacy_index_for_test(ver u32) []u8 {
+	mut buf := []u8{}
+	magic := match ver {
+		3 { disk_tier_index_magic_v3 }
+		4 { disk_tier_index_magic_v4 }
+		else { disk_tier_index_magic_v5 }
+	}
+	buf << magic.bytes()
+	append_u32_le(mut buf, ver)
+	if ver >= 4 {
+		append_u64_le(mut buf, u64(0)) // namespace_hash
+	}
+	append_i32_le(mut buf, 0) // cur_seg_id
+	append_u64_le(mut buf, 4096) // cur_seg_off
+	append_u64_le(mut buf, 1) // access_tick
+	append_u32_le(mut buf, 1) // seg_count
+	append_i32_le(mut buf, 0) // seg_id
+	append_u64_le(mut buf, 4096) // size_bytes
+	append_u32_le(mut buf, 1) // page_count
+	append_u64_le(mut buf, u64(0xabc123)) // phash
+	append_i32_le(mut buf, 0) // sid
+	append_u64_le(mut buf, 0) // off
+	append_i32_le(mut buf, 128) // length
+	append_u64_le(mut buf, 1) // last_access
+	if ver >= 4 {
+		append_u32_le(mut buf, u32(0)) // crc32
+	}
+	if ver >= 5 {
+		for _ in 0 .. 32 {
+			buf << u8(0)
+		}
+		append_u32_le(mut buf, u32(0)) // ntoks
+	}
+	return buf
+}
+
+fn test_w8c3_02_legacy_v3_v4_v5_rejected_unless_migration_and_runtime_align() {
+	root := os.join_path(os.temp_dir(), 'es_legacy_idx_gate_${os.getpid()}')
+	os.rmdir_all(root) or {}
+	os.mkdir_all(root) or { panic(err) }
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	seg_data := []u8{len: 4096, init: u8(0x42)}
+	for ver in [u32(3), u32(4), u32(5)] {
+		d := os.join_path(root, 'v${ver}')
+		os.mkdir_all(d) or { panic(err) }
+		os.write_file_array(os.join_path(d, 'seg_0000.bin'), seg_data) or { panic(err) }
+		os.write_file_array(os.join_path(d, disk_tier_index_file), build_legacy_index_for_test(ver)) or {
+			panic(err)
+		}
+		// Default (allow_legacy_index=false) must refuse unauthenticated legacy index.
+		mut dt_def := new_disk_tier(d, 16)
+		assert dt_def.page_index.len == 0, 'legacy v${ver} index must fail closed by default'
+		dt_def.close_all()
+
+		// Explicit migration flag allows load and persists upgraded v6 index.
+		mut dt_mig := new_disk_tier_with_config(DiskTierConfig{
+			dir:                d
+			max_mb:             16
+			allow_legacy_index: true
+		})
+		assert dt_mig.page_index.len == 1, 'legacy v${ver} index must load with allow_legacy_index=true'
+		dt_mig.persist_index_locked() or { panic(err) }
+		dt_mig.close_all()
+
+		mut dt_v6 := new_disk_tier(d, 16)
+		assert dt_v6.page_index.len == 1, 'upgraded v6 index from v${ver} must load by default'
+		dt_v6.close_all()
+	}
+
+	// acquire_aligned_buf obeys runtime o_direct_align_bytes() and rejects invalid sizes.
+	mut dt_al := new_disk_tier(os.join_path(root, 'align'), 16)
+	defer {
+		dt_al.close_all()
+	}
+	align := o_direct_align_bytes()
+	p1, c1 := dt_al.acquire_aligned_buf(100)
+	assert p1 != unsafe { nil }
+	assert (u64(p1) & (align - 1)) == 0
+	assert c1 >= 100 && (u64(c1) & (align - 1)) == 0
+	dt_al.release_aligned_buf(p1, c1)
+	p2, c2 := dt_al.acquire_aligned_buf(100)
+	assert p2 != unsafe { nil } && (u64(p2) & (align - 1)) == 0
+	assert c2 >= 100 && (u64(c2) & (align - 1)) == 0
+	dt_al.release_aligned_buf(p2, c2)
+	pz, cz := dt_al.acquire_aligned_buf(0)
+	assert pz == unsafe { nil } && cz == 0
+	pn, cn := dt_al.acquire_aligned_buf(-1)
+	assert pn == unsafe { nil } && cn == 0
+	po, co := dt_al.acquire_aligned_buf(0x7fffffff)
+	assert po == unsafe { nil } && co == 0
+}
+
 fn test_durability_cold_tier_aead_fault_atlas() {
 	dir := os.join_path(os.temp_dir(), 'es_dur_aead_atlas_${os.getpid()}')
 	os.rmdir_all(dir) or {}

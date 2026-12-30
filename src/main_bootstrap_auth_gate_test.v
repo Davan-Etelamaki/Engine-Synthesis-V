@@ -4,7 +4,18 @@
 module main
 
 import config
+import contracts
+import kv.core as kv_core
+import net
+import scheduler
+import scheduler.core as sched_core
+import server.http as srv_http
+import server.image_routes
+import server.infra as srv_infra
 import server.security
+import sync
+import sync.stdatomic
+import time
 
 fn test_bootstrap_non_loopback_bind_accepts_config_file_api_key_only() {
 	mut store := config.new_config_store(config.RuntimeConfig{})
@@ -130,4 +141,62 @@ fn test_should_clamp_nemochonk_boot_slots_matrix() {
 	assert !should_clamp_nemochonk_boot_slots(true, true, 98)
 	assert !should_clamp_nemochonk_boot_slots(false, false, 98)
 	assert !should_clamp_nemochonk_boot_slots(false, true, 0)
+}
+
+fn test_w8c2_05_signal_shutdown_all_before_conn_drain() {
+	mut listener := net.listen_tcp(.ip, '127.0.0.1:0') or { panic(err) }
+	conn_jobs := chan &TcpConnJob{cap: 1}
+	fast_jobs := chan &TcpConnJob{cap: 1}
+	watchdog_stop := chan bool{cap: 1}
+	watchdog_done := chan bool{cap: 1}
+	mut cs := config.new_config_store(config.RuntimeConfig{})
+	mut pt := kv_core.new_page_table(4, 16, false, false)
+	mut sched := scheduler.new_scheduler(cs, unsafe { nil }, &pt)
+	mut ol := sched_core.new_owner_loop(&sched, .continuous)
+	ol.start()
+	mut h := srv_http.Handler{
+		cfg_store:    cs
+		sched:        &sched
+		owner:        ol
+		metrics:      &srv_infra.ServerMetrics{}
+		loop_breaker: contracts.LoopBreakerPort(&srv_infra.UnwiredLoopBreaker{})
+	}
+	mut conn_wg := sync.new_waitgroup()
+	// Hold conn_wg open to simulate a stalled client connection during shutdown.
+	conn_wg.add(1)
+	t0 := time.sys_mono_now()
+	plan := signal_shutdown_all(mut listener, conn_jobs, fast_jobs, mut h, mut conn_wg,
+		watchdog_stop, watchdog_done)
+	elapsed_ms := (time.sys_mono_now() - t0) / 1_000_000
+	assert elapsed_ms < 250, 'signal_shutdown_all blocked before conn_wg drain: ${elapsed_ms}ms'
+	assert stdatomic.load_u64(&h.rss_watchdog_stopping) == 1
+	assert image_routes.is_image_gen_interrupted(mut h.image_st)
+	mut wd_got := false
+	select {
+		_ := <-watchdog_stop {
+			wd_got = true
+		}
+		else {
+		}
+	}
+	assert wd_got, 'watchdog_stop must be signaled immediately'
+	assert plan.has_owner
+	assert await_done(plan.owner_done, 4 * time.second, '', 'owner stop timed out')
+	// Releasing stalled connection completes conn_wg drain cleanly.
+	conn_wg.done()
+	assert await_done(plan.wg_done, 2 * time.second, '', 'conn_wg drain timed out')
+
+	// Nil image_st must not panic during shutdown signaling.
+	mut listener2 := net.listen_tcp(.ip, '127.0.0.1:0') or { panic(err) }
+	mut h_nil := srv_http.Handler{
+		cfg_store:    cs
+		sched:        &sched
+		image_st:     unsafe { nil }
+		metrics:      &srv_infra.ServerMetrics{}
+		loop_breaker: contracts.LoopBreakerPort(&srv_infra.UnwiredLoopBreaker{})
+	}
+	mut wg2 := sync.new_waitgroup()
+	_ = signal_shutdown_all(mut listener2, chan &TcpConnJob{cap: 1}, chan &TcpConnJob{cap: 1},
+		mut h_nil, mut wg2, chan bool{cap: 1}, chan bool{cap: 1})
+	assert stdatomic.load_u64(&h_nil.rss_watchdog_stopping) == 1
 }

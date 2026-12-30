@@ -1,4 +1,5 @@
 #include "common/es_l2_hint.cuh"
+#include "common/es_nvfp4_4over6.cuh"
 #include "common/es_stream_scratch.cuh"
 #include "gemv/exl3_wide/gemv_wide_common.cuh"
 #include <atomic>
@@ -281,7 +282,7 @@ void build_draft_lm_head_32k_exl3_kernel(
             mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
         }
 
-        const float scale = mx * (1.0f / 127.0f);
+        const float scale = es_internal::es_fdiv127_rn_fast(mx);
         const float inv_scale = (mx > 1e-12f) ? (127.0f / mx) : 0.0f;
 
         auto q8 = [&](float v) -> uint32_t {
@@ -352,7 +353,7 @@ void draft_lm_head_32k_dp4a_argmax_kernel(
         for (int off = 16; off > 0; off >>= 1) {
             mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
         }
-        const float xs = mx * (1.0f / 127.0f);
+        const float xs = es_internal::es_fdiv127_rn_fast(mx);
         const float inv_xs = (mx > 1e-12f) ? (127.0f / mx) : 0.0f;
         auto q8 = [&](float v) -> uint32_t {
             int q = __float2int_rn(v * inv_xs);
@@ -618,7 +619,7 @@ __device__ __forceinline__ void screen_quant_x_group_128(
         mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
         sx2 += __shfl_xor_sync(0xffffffffu, sx2, off);
     }
-    const float xs = mx * (1.0f / 127.0f), inv_xs = (mx > 1e-12f) ? (127.0f / mx) : 0.0f;
+    const float xs = es_internal::es_fdiv127_rn_fast(mx), inv_xs = (mx > 1e-12f) ? (127.0f / mx) : 0.0f;
     const int32_t q0 = max(-127, min(127, __float2int_rn(lo.x * inv_xs)));
     const int32_t q1 = max(-127, min(127, __float2int_rn(lo.y * inv_xs)));
     const int32_t q2 = max(-127, min(127, __float2int_rn(hi.x * inv_xs)));

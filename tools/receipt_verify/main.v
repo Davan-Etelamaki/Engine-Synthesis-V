@@ -25,7 +25,13 @@ fn is_lower_hex64(s string) bool {
 	return true
 }
 
-fn verify_review_receipt_json(raw string, expected_tree_sha string) ReceiptVerifyResult {
+fn verify_review_receipt_json_for_phase(raw string, expected_tree_sha string, phase string) ReceiptVerifyResult {
+	if phase != 'pre-swap' && phase != 'post-swap' {
+		return ReceiptVerifyResult{
+			ok:     false
+			errors: ['invalid phase "${phase}" (expected pre-swap or post-swap)']
+		}
+	}
 	mut errs := []string{}
 	validate_receipt_json_strict(raw) or {
 		return ReceiptVerifyResult{
@@ -93,6 +99,65 @@ fn verify_review_receipt_json(raw string, expected_tree_sha string) ReceiptVerif
 			}
 		} else {
 			errs << 'artifact_sha256 must be a 64-char lowercase hex string'
+		}
+	}
+	mut receipt_phase := 'post-swap'
+	mut receipt_phase_valid := true
+	if p_any := m['phase'] {
+		if p_any is string {
+			if p_any != 'pre-swap' && p_any != 'post-swap' {
+				errs << 'invalid receipt phase "${p_any}" (expected pre-swap or post-swap)'
+				receipt_phase_valid = false
+			} else {
+				receipt_phase = p_any
+			}
+		} else {
+			errs << 'receipt phase must be a string (expected pre-swap or post-swap)'
+			receipt_phase_valid = false
+		}
+	}
+	if receipt_phase_valid {
+		if phase == 'post-swap' && receipt_phase == 'pre-swap' {
+			errs << 'receipt phase is "pre-swap" (expected post-swap)'
+		}
+		if receipt_phase == 'pre-swap' {
+			if l_any := m['live_behavioral_pass'] {
+				if l_any is bool {
+					if l_any {
+						errs << 'pre-swap receipt live_behavioral_pass must be false'
+					}
+				} else {
+					errs << 'live_behavioral_pass must be a boolean'
+				}
+			} else {
+				errs << 'missing live_behavioral_pass'
+			}
+			if 'e2e_receipt_sha256' in m {
+				errs << 'pre-swap receipt must omit e2e_receipt_sha256'
+			}
+		} else {
+			if l_any := m['live_behavioral_pass'] {
+				if l_any is bool {
+					if !l_any {
+						errs << 'post-swap receipt live_behavioral_pass must be true'
+					}
+				} else {
+					errs << 'live_behavioral_pass must be a boolean'
+				}
+			} else {
+				errs << 'missing live_behavioral_pass'
+			}
+			if e_any := m['e2e_receipt_sha256'] {
+				if e_any is string {
+					if !is_lower_hex64(e_any) {
+						errs << 'invalid e2e_receipt_sha256 format (expected 64 lowercase hex chars)'
+					}
+				} else {
+					errs << 'e2e_receipt_sha256 must be a 64-char lowercase hex string'
+				}
+			} else {
+				errs << 'missing e2e_receipt_sha256'
+			}
 		}
 	}
 	return ReceiptVerifyResult{
@@ -180,7 +245,13 @@ fn verify_verify_receipt_json(raw string, expected_tree_sha string) ReceiptVerif
 	}
 }
 
-fn verify_receipt_pair(review_path string, verify_path string, expected_tree_sha string) ReceiptVerifyResult {
+fn verify_receipt_pair_for_phase(review_path string, verify_path string, expected_tree_sha string, phase string) ReceiptVerifyResult {
+	if phase != 'pre-swap' && phase != 'post-swap' {
+		return ReceiptVerifyResult{
+			ok:     false
+			errors: ['invalid phase "${phase}" (expected pre-swap or post-swap)']
+		}
+	}
 	mut errs := []string{}
 	rev_raw := os.read_file(review_path) or {
 		return ReceiptVerifyResult{
@@ -194,7 +265,7 @@ fn verify_receipt_pair(review_path string, verify_path string, expected_tree_sha
 			errors: ['missing verify receipt: ${verify_path}']
 		}
 	}
-	rr := verify_review_receipt_json(rev_raw, expected_tree_sha)
+	rr := verify_review_receipt_json_for_phase(rev_raw, expected_tree_sha, phase)
 	vr := verify_verify_receipt_json(ver_raw, expected_tree_sha)
 	errs << rr.errors
 	errs << vr.errors
@@ -218,6 +289,7 @@ fn main() {
 	mut review_path := '.reviews/latest_review_receipt.json'
 	mut verify_path := '.reviews/latest_verify_receipt.json'
 	mut expected_sha := ''
+	mut phase := 'post-swap'
 	mut verify_table_path := ''
 	mut canonical_hash_path := ''
 	mut sidecar_hash_path := ''
@@ -248,6 +320,18 @@ fn main() {
 				expected_sha = args[i + 1]
 				i += 2
 			}
+			'--phase' {
+				if i + 1 >= args.len {
+					eprintln('FATAL: --phase requires pre-swap or post-swap')
+					exit(2)
+				}
+				phase = args[i + 1]
+				if phase != 'pre-swap' && phase != 'post-swap' {
+					eprintln('FATAL: --phase requires pre-swap or post-swap, got "${phase}"')
+					exit(2)
+				}
+				i += 2
+			}
 			'--verify-table' {
 				if i + 1 >= args.len {
 					eprintln('FATAL: --verify-table requires a markdown path')
@@ -273,7 +357,7 @@ fn main() {
 				i += 2
 			}
 			'-h', '--help' {
-				println('Usage: es-receipt-verify [--review <path>] [--verify <path>] [--expected-tree-sha <sha256>] [--verify-table <md>] [--canonical-hash <json>] [--sidecar-hash <json>]')
+				println('Usage: es-receipt-verify [--review <path>] [--verify <path>] [--expected-tree-sha <sha256>] [--phase <pre-swap|post-swap>] [--verify-table <md>] [--canonical-hash <json>] [--sidecar-hash <json>]')
 				exit(0)
 			}
 			else {
@@ -321,7 +405,7 @@ fn main() {
 		println('[PASS] verify-table: markdown tables consistent')
 		exit(0)
 	}
-	res := verify_receipt_pair(review_path, verify_path, expected_sha)
+	res := verify_receipt_pair_for_phase(review_path, verify_path, expected_sha, phase)
 	if !res.ok {
 		for e in res.errors {
 			eprintln('FAIL [receipt-verify] ${e}')

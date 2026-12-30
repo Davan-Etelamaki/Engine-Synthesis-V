@@ -1148,6 +1148,9 @@ fn (mut m NemoChonkEngine) run_nemochonk_mtp_step(prev_hidden_f16 voidptr, draft
 	mut best_id := i32(0)
 	nc_check(cuda.memcpy_sync(voidptr(&best_id), voidptr(m.nc.io.d_token_ids), 4, 2),
 		'memcpy_sync(mtp_best_id)')!
+	if best_id < 0 {
+		return error('run_nemochonk_mtp_step: argmax returned invalid sentinel token ${best_id} (all-NaN logits at slot=${slot_id} pos=${pos})')
+	}
 	return best_id
 }
 
@@ -1414,18 +1417,17 @@ pub fn (mut m NemoChonkEngine) propose_nemochonk_mtp_draft(next_tok u32, num_dra
 		// mtp_proj_buf (pre-mtp_norm residual output) into mtp_norm_h.
 		cur_hidden := if step == 0 { m.nc.scratch.last_hidden_f16 } else { m.nc.scratch.mtp_proj_buf }
 		next_t := m.run_nemochonk_mtp_step(cur_hidden, cur_tok, slot_id, i32(cur_pos), m.streams.compute)!
+		if next_t < 0 {
+			return error('propose_nemochonk_mtp_draft: argmax returned invalid sentinel token ${next_t} (all-NaN logits at step=${step} slot=${slot_id} pos=${cur_pos})')
+		}
 		if step == 0 && slot_id < m.nc.dsa.mtp_dsa_kv_lens.len {
 			m.nc.dsa.mtp_dsa_kv_lens[slot_id] = base_pos + 1
 			if slot_id < m.nc.slots.pending_mtp_valid.len {
 				m.nc.slots.pending_mtp_valid[slot_id] = false
 			}
 		}
-		if next_t >= 0 {
-			out << u32(next_t)
-			cur_tok = next_t
-		} else {
-			break
-		}
+		out << u32(next_t)
+		cur_tok = next_t
 	}
 	return out
 }

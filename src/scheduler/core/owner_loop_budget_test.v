@@ -28,6 +28,12 @@ fn test_monotonic_clock_anchor_and_deadline_resolution() {
 }
 
 fn test_owner_timeout_tree_order_tie_break_cancel_and_reuse() {
+	// Non-positive initial_cap defaults cleanly to 64 pre-allocated nodes.
+	def_zero := new_owner_timeout_tree(0)
+	assert def_zero.nodes.len == 64 && def_zero.free_nodes.len == 64
+	def_neg := new_owner_timeout_tree(-1)
+	assert def_neg.nodes.len == 64 && def_neg.free_nodes.len == 64
+
 	mut tree := new_owner_timeout_tree(8)
 	// Identical deadlines must pop in deterministic FIFO insertion order (seq).
 	tree.insert(10, 1000)
@@ -530,8 +536,8 @@ fn test_owner_loop_idle_submit_coalesce_and_barrier_bypass() {
 					probe.prev_blocked = ol.budget.blocked_ticks
 					assert ol.turn_ctrl.schedule_retry(77, 0, ol.turn_ctrl.current_turn(0),
 						time.sys_mono_now() - 1, fn [mut probe] () {
-						probe.fired++
-					})
+							probe.fired++
+						})
 					ol.inbox <- OwnerCmd{
 						kind: .barrier
 						work: fn [mut probe] () {
@@ -571,4 +577,16 @@ fn test_owner_loop_idle_submit_coalesce_and_barrier_bypass() {
 	assert idle_coalesce_window_ns(-1) == 150_000
 	assert idle_coalesce_window_ns(1) == 1
 	assert idle_coalesce_window_ns(200_000) == 150_000
+
+	// Adaptive backoff avoids <100 us sleeps while bounding max sleep to 1 ms.
+	assert adaptive_backoff_sleep_ns(-2147483648) == 0
+	assert adaptive_backoff_sleep_ns(-1) == 0
+	assert adaptive_backoff_sleep_ns(0) == 0
+	assert adaptive_backoff_sleep_ns(7) == 0
+	assert adaptive_backoff_sleep_ns(8) == 100_000
+	assert adaptive_backoff_sleep_ns(9) == 200_000
+	assert adaptive_backoff_sleep_ns(10) == 400_000
+	assert adaptive_backoff_sleep_ns(11) == 800_000
+	assert adaptive_backoff_sleep_ns(12) == 1_000_000
+	assert adaptive_backoff_sleep_ns(1000) == 1_000_000
 }

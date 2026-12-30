@@ -1001,6 +1001,11 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &infra.ForwardBatch, bsz i
 		$if es_stage_prof ? {
 			m.prof_end(.lm_head)
 		}
+		for si, ot in out_toks {
+			if ot < 0 {
+				return error('qwen4_forward_sample: invalid argmax sentinel token ${ot} (all-NaN logits at row ${si})')
+			}
+		}
 		if !batch.dry_run && m.cfg.draft_lm_32k_enabled && m.mtp_head.active && bsz == 1 && m.mtp_rt != unsafe { nil } {
 			mut saw_supp := false
 			for ot in out_toks {

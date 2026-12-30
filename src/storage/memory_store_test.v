@@ -586,3 +586,201 @@ fn test_concurrent_writer_and_compact_torture() {
 		}
 	}
 }
+
+fn test_w8c2_08_shadow_delete_removes_all_candidates_across_replay() {
+	tmp_dir := os.join_path(os.temp_dir(), 'v_mem_shadow_del_${time.utc().unix_nano()}')
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	mut s := new_native_memory_store(tmp_dir) or { panic(err) }
+	s.max_entries = 1 // force mixed cold + hot residency across foo and msg:foo
+	_ := s.store(MemoryRecord{
+		storage_key: 'foo'
+		content:     'plain foo'
+	}) or { panic(err) }
+	_ := s.store(MemoryRecord{
+		storage_key: 'msg:foo'
+		content:     'msg foo'
+	}) or { panic(err) }
+	_ := s.store(MemoryRecord{
+		storage_key: 'bar'
+		content:     'plain bar'
+	}) or { panic(err) }
+	_ := s.store(MemoryRecord{
+		storage_key: 'msg:bar'
+		content:     'msg bar'
+	}) or { panic(err) }
+
+	// Deleting 'foo' removes BOTH 'foo' and 'msg:foo' atomically in one WAL batch.
+	assert s.delete('foo') == true
+	assert s.retrieve('foo') == none
+	assert s.retrieve('msg:foo') == none
+	assert s.delete('foo') == false
+	assert s.list(MemoryFilter{}, 20).all(it.storage_key !in ['foo', 'msg:foo'])
+	assert s.search('foo', MemoryFilter{}, 20).all(it.storage_key !in ['foo', 'msg:foo'])
+
+	// Deleting 'msg:bar' removes only 'msg:bar', leaving unprefixed 'bar' intact.
+	assert s.delete('msg:bar') == true
+	assert s.retrieve('msg:bar') == none
+	assert (s.retrieve('bar') or { panic('expected bar to remain') }).content == 'plain bar'
+	s.close()
+
+	mut s2 := new_native_memory_store(tmp_dir) or { panic(err) }
+	defer {
+		s2.close()
+	}
+	assert s2.retrieve('foo') == none
+	assert s2.retrieve('msg:foo') == none
+	assert s2.list(MemoryFilter{}, 20).all(it.storage_key !in ['foo', 'msg:foo'])
+	assert s2.search('foo', MemoryFilter{}, 20).all(it.storage_key !in ['foo', 'msg:foo'])
+	assert s2.retrieve('msg:bar') == none
+	assert (s2.retrieve('bar') or { panic('expected bar after replay') }).content == 'plain bar'
+	assert (s2.compact() or { panic(err) }) == 1
+	s2.close()
+
+	mut s3 := new_native_memory_store(tmp_dir) or { panic(err) }
+	defer {
+		s3.close()
+	}
+	assert s3.retrieve('foo') == none
+	assert s3.retrieve('msg:foo') == none
+	assert (s3.retrieve('bar') or { panic('expected bar after compact') }).content == 'plain bar'
+}
+
+fn test_delete_memory_cross_conversation_isolation_and_compact_strict_cold() {
+	tmp_dir := os.join_path(os.temp_dir(), 'v_mem_cross_conv_${time.utc().unix_nano()}')
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	mut s := new_native_memory_store(tmp_dir) or { panic(err) }
+	s.max_entries = 1 // force cold + hot split across candidates
+	_ := s.store(MemoryRecord{
+		storage_key:     'foo'
+		content:         'owned by conv_a'
+		conversation_id: 'conv_a'
+	}) or { panic(err) }
+	_ := s.store(MemoryRecord{
+		storage_key:     'msg:foo'
+		content:         'owned by conv_b'
+		conversation_id: 'conv_b'
+	}) or { panic(err) }
+	_ := s.store(MemoryRecord{
+		storage_key:     'msg:baz'
+		content:         'only conv_b'
+		conversation_id: 'conv_b'
+	}) or { panic(err) }
+
+	// conv_a deleting 'foo' must delete ONLY 'foo' and leave conv_b's 'msg:foo' intact.
+	res_a := s.execute_memory_tool('delete_memory', '{"storage_key":"foo"}', 'conv_a')
+	assert res_a.contains('"deleted":true')
+	assert (s.retrieve('msg:foo') or { panic('conv_b msg:foo must survive') }).content == 'owned by conv_b'
+	ret_b := s.execute_memory_tool('retrieve_stored_message', '{"storage_key":"foo"}', 'conv_b')
+	assert ret_b.contains('"success":true') && ret_b.contains('owned by conv_b')
+
+	// conv_a trying to delete 'baz' (only conv_b owns 'msg:baz') must return deleted:false.
+	res_miss := s.execute_memory_tool('delete_memory', '{"storage_key":"baz"}', 'conv_a')
+	assert res_miss.contains('"deleted":false')
+	assert (s.retrieve('msg:baz') or { panic('conv_b msg:baz must survive') }).content == 'only conv_b'
+	s.close()
+
+	mut s2 := new_native_memory_store(tmp_dir) or { panic(err) }
+	assert (s2.retrieve('msg:foo') or { panic('conv_b msg:foo lost on replay') }).content == 'owned by conv_b'
+	assert (s2.retrieve('msg:baz') or { panic('conv_b msg:baz lost on replay') }).content == 'only conv_b'
+	assert s2.execute_memory_tool('retrieve_stored_message', '{"storage_key":"foo"}', 'conv_a').contains('"success":false')
+	s2.close()
+
+	// Corrupting a cold WAL record must make compact() fail closed without overwriting memories.jsonl.
+	wal_path := os.join_path(tmp_dir, 'memories.jsonl')
+	mut s3 := new_native_memory_store(tmp_dir) or { panic(err) }
+	s3.max_entries = 1
+	_ := s3.store(MemoryRecord{
+		storage_key: 'cold_keep'
+		content:     'must not vanish'
+	}) or { panic(err) }
+	_ := s3.store(MemoryRecord{
+		storage_key: 'hot_keep'
+		content:     'latest hot'
+	}) or { panic(err) }
+	assert 'cold_keep' !in s3.hot
+	cold_off := s3.offset_map['cold_keep'] or { panic('expected cold_keep offset') }
+	mut raw := os.read_bytes(wal_path) or { panic(err) }
+	raw[int(cold_off) + 25] ^= u8(0x01)
+	os.write_file_array(wal_path, raw) or { panic(err) }
+	if _ := s3.compact() {
+		s3.close()
+		assert false, 'compact() must fail closed on corrupt cold WAL record'
+	}
+	assert (os.read_bytes(wal_path) or { panic(err) }).len == raw.len
+	s3.close()
+}
+
+fn test_w8c3_01_wal_crc32c_framing_and_extended_key_wiring() {
+	tmp_dir := os.join_path(os.temp_dir(), 'v_mem_wal_crc_${time.utc().unix_nano()}')
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	mut s := new_native_memory_store(tmp_dir) or { panic(err) }
+	// Extended W8C2-07 rules wired through NativeMemoryStore across read/list/write/delete.
+	for bad in [
+		'foo:bar',
+		'seg ',
+		'seg.',
+		'NUL.txt',
+		'com²',
+		[u8(`a`), 0xe2, 0x80, 0xa8, `b`].bytestr(),
+		[u8(`a`), 0xe2, 0x80, 0xa9, `b`].bytestr(),
+		[u8(`a`), 0xe2, 0x80, 0x8b, `b`].bytestr(),
+		[u8(0xed), 0xa0, 0x80].bytestr(),
+	] {
+		if _ := s.store(MemoryRecord{ storage_key: bad, content: 'x' }) {
+			assert false, 'store must reject ${bad.bytes().hex()}'
+		}
+		assert s.retrieve(bad) == none
+		assert !s.delete(bad)
+		assert s.list(MemoryFilter{ key_prefix: bad }, 5).len == 0
+	}
+
+	_ := s.store(MemoryRecord{ storage_key: 'f1', content: 'alpha payload 1' }) or { panic(err) }
+	_ := s.store(MemoryRecord{ storage_key: 'f2', content: 'alpha payload 2' }) or { panic(err) }
+	s.close()
+
+	wal_path := os.join_path(tmp_dir, 'memories.jsonl')
+	orig := os.read_file(wal_path) or { panic(err) }
+	lines := orig.split_into_lines()
+	assert lines.len == 2
+	assert lines[0].starts_with('ESW1:') && lines[1].starts_with('ESW1:')
+
+	// Single-bit flip in CRC field and mid-line payload must fail closed on replay AND direct read.
+	for flip_pos in [15, lines[0].len / 2, lines[0].len - 2] {
+		mut corrupt_bytes := orig.bytes()
+		corrupt_bytes[flip_pos] ^= u8(0x01)
+		os.write_file(wal_path, corrupt_bytes.bytestr()) or { panic(err) }
+		if _ := new_native_memory_store(tmp_dir) {
+			assert false, 'replay must fail closed on bit flip at ${flip_pos}'
+		}
+		if _ := read_wal_at_unlocked(wal_path, -1, 0) {
+			assert false, 'read_wal_at_unlocked must fail closed on bit flip at ${flip_pos}'
+		}
+	}
+
+	// apply_wal_delta_offsets fails closed on a 1-bit flip in a framed delta line.
+	mut offsets := map[string]i64{}
+	apply_wal_delta_offsets(orig, 50, mut offsets) or { panic(err) }
+	assert offsets['f1'] == 50
+	assert offsets['f2'] == 50 + i64(lines[0].len + 1)
+	mut bad_delta := orig.bytes()
+	bad_delta[lines[0].len / 2] ^= u8(0x01)
+	if _ := apply_wal_delta_offsets(bad_delta.bytestr(), 0, mut offsets) {
+		assert false, 'compact delta check must fail closed on 1-bit flip'
+	}
+
+	// Legacy unframed JSONL remains readable on replay and upgrades to ESW1 on compact().
+	legacy_line := '{"storage_key":"leg1","content":"legacy val"}\n'
+	os.write_file(wal_path, legacy_line) or { panic(err) }
+	mut s_leg := new_native_memory_store(tmp_dir) or { panic(err) }
+	assert (s_leg.retrieve('leg1') or { panic('expected legacy record') }).content == 'legacy val'
+	assert (s_leg.compact() or { panic(err) }) == 1
+	s_leg.close()
+	upgraded := os.read_file(wal_path) or { panic(err) }
+	assert upgraded.starts_with('ESW1:')
+}

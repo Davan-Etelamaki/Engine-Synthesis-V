@@ -24,7 +24,6 @@ namespace es_attn {
 
 constexpr float kLog2e = 1.4426950408889634f;
 constexpr float kFp8Max = 448.0f;
-constexpr float kFp8InvMax = 1.0f / 448.0f;
 constexpr float kLog2Fp8Max = 8.807354922057604f;  // log2(448.0f)
 constexpr float kFp8MinAmax = 448.0f * FLT_MIN;
 constexpr float kI8Max = 127.0f;

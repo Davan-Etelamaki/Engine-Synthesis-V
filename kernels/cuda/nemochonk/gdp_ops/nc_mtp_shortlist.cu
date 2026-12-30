@@ -2,6 +2,7 @@
 // Clean-room, CUDA-graph-capture-safe (zero hidden malloc), STACK:0 LOCAL:0.
 #include "es_kernels/nemochonk.h"
 #include "common/es_l2_hint.cuh"
+#include "common/es_nvfp4_4over6.cuh"
 #include "common/es_pdl.cuh"
 
 #include <cuda_fp16.h>
@@ -17,7 +18,6 @@ constexpr int32_t kNcMtpSubvocabRowsPerCta = 16;   // 4 warps * 4 rows/warp reus
 constexpr int32_t kNcMtpFp8MaxRows = 8;
 constexpr float kInvSqrt128 = 0.08838834764831843f;
 constexpr float kMul24Fix = 4.0f * 887.0f / 131072.0f;
-constexpr float kFp8InvMax = 1.0f / 448.0f;
 constexpr float kFp8MinScale = 1e-6f;
 
 __device__ __forceinline__ float2 nc_sl_decode_mul24_x2(uint32_t x0, uint32_t x1) {
@@ -434,7 +434,7 @@ void nc_quant_f16_to_fp8_e4m3_rowwise_kernel(
         m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
         m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
         if (lane == 0) {
-            const float s = (isfinite(m) && m > 0.0f) ? (m * kFp8InvMax) : kFp8MinScale;
+            const float s = (isfinite(m) && m > 0.0f) ? es_internal::es_fdiv448_rn_fast(m) : kFp8MinScale;
             const float sc = (s > kFp8MinScale) ? s : kFp8MinScale;
             row_scales_f32[row] = sc;
             sh_inv_scale = 1.0f / sc;

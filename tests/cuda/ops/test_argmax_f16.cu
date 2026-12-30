@@ -1,6 +1,6 @@
-// Scope: Row-wise FP16 argmax verification with tie-breaking and NaN immunity.
+// Scope: Row-wise FP16 argmax verification with tie-breaking, NaN immunity, and all-NaN fail-closed sentinel.
 // Targets: es_argmax_f16_rows.
-// Invariants: exact index match across rows/vocab sizes including injected ties and NaN logits.
+// Invariants: exact index match across rows/vocab sizes; all-NaN rows emit -1 sentinel instead of silent token 0.
 #include "es_kernels/ops.h"
 #include "test_common.cuh"
 
@@ -78,6 +78,35 @@ static bool check_case(const char* name, int rows, int vocab, bool inject_tie_an
     return ok;
 }
 
+static bool check_all_nan_case(const char* name, int vocab, int nan_row, int& fails) {
+    constexpr int kRows = 2;
+    const int valid_row = 1 - nan_row;
+    const int expected_idx = (vocab > 19) ? (vocab - 19) : (vocab / 2);
+    std::vector<half> h_logits((size_t)kRows * (size_t)vocab);
+    for (int v = 0; v < vocab; ++v) {
+        h_logits[(size_t)nan_row * (size_t)vocab + (size_t)v] = __ushort_as_half(0x7E00u);
+        h_logits[(size_t)valid_row * (size_t)vocab + (size_t)v] = f32_to_f16(-1.0f);
+    }
+    h_logits[(size_t)valid_row * (size_t)vocab + (size_t)expected_idx] = f32_to_f16(3.5f);
+
+    law33::GuardedBuf<half> d_logits(h_logits.size());
+    law33::GuardedBuf<int32_t> d_out(static_cast<size_t>(kRows));
+    d_logits.upload(h_logits);
+    d_out.poison_and_verify();
+
+    es_status_t st = es_argmax_f16_rows(d_logits.ptr(), d_out.ptr(), kRows, vocab, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    const bool canary_ok = d_out.verify_canaries(name) && d_logits.verify_canaries(name);
+    std::vector<int32_t> h_out = d_out.download();
+    int mism = 0;
+    if (h_out[nan_row] != -1) ++mism;
+    if (h_out[valid_row] != expected_idx) ++mism;
+    const bool ok = (st == ES_OK) && (mism == 0) && canary_ok;
+    report_case(name, ok, (float)mism, 0.0f, 0.0f, 0.0, 0.0, fails);
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -93,6 +122,8 @@ int main(int argc, char** argv) {
     check_case("argmax_f16_rows512_v248320", 512, 248320, true, args, fails);
     check_case("argmax_f16_rows4_v5003_unaligned", 4, 5003, true, args, fails);
     check_case("argmax_f16_rows4_v127_small", 4, 127, true, args, fails);
+    check_all_nan_case("argmax_f16_all_nan_stage2_v4096", 4096, 0, fails);
+    check_all_nan_case("argmax_f16_all_nan_single_v127", 127, 1, fails);
 
     law33::GuardedBuf<int32_t> d_dummy(1);
     d_dummy.poison_and_verify();

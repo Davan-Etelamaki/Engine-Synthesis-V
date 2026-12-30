@@ -2,6 +2,7 @@
 
 #include "gr_mix/batch_fp16/gr_mix_common.cuh"
 #include "common/es_l2_hint.cuh"
+#include "common/es_nvfp4_4over6.cuh"
 #include "common/es_pdl.cuh"
 #include <cooperative_groups.h>
 #include <type_traits>
@@ -183,7 +184,7 @@ __device__ __forceinline__ void gr_quant128_halfwarp(
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
 
-    half sc_h = __float2half_rn(amax * (1.0f / 127.0f));
+    half sc_h = __float2half_rn(es_internal::es_fdiv127_rn_fast(amax));
     float sc_f = __half2float(sc_h);
     float inv_sc = (sc_f > 0.0f) ? __fdividef(1.0f, sc_f) : 0.0f;
     if (valid_g && hlane == 0) {

@@ -12,6 +12,41 @@ _fv_run_overlap_selftests() {
         echo "SELF-TEST FAIL [overlap-budget-split]: expected '4 2', '3 1', and rc!=0 for 1 (got '${ov_split}', '${ov_split4}', bad_rc=${ov_bad_rc})" >&2
         return 1
     fi
+    local wcj_trim="" wcj_nobld="" wcj_nopre="" wcj_done="" wcj_big="" wcj_floor="" wcj_part="" wcj_one=""
+    wcj_trim="$(_fv_overlap_wave_comp_jobs 6 1 2 1 1 0 2 1)"
+    wcj_nobld="$(_fv_overlap_wave_comp_jobs 6 0 2 1 1 0 2 1)"
+    wcj_nopre="$(_fv_overlap_wave_comp_jobs 6 1 2 1 0 0 2 1)"
+    wcj_done="$(_fv_overlap_wave_comp_jobs 6 1 2 1 1 1 2 1)"
+    wcj_big="$(_fv_overlap_wave_comp_jobs 7 1 2 1 1 0 2 1)"
+    wcj_floor="$(_fv_overlap_wave_comp_jobs 6 1 2 1 1 0 3 1)"
+    wcj_part="$(_fv_overlap_wave_comp_jobs 7 1 3 1 1 0 2 1)"
+    wcj_one="$(_fv_overlap_wave_comp_jobs 6 1 1 1 1 0 2 1)"
+    if [[ "${wcj_trim}" != "1" || "${wcj_nobld}" != "2" || "${wcj_nopre}" != "2" || "${wcj_done}" != "2" || "${wcj_big}" != "2" || "${wcj_floor}" != "1" || "${wcj_part}" != "2" || "${wcj_one}" != "1" ]]; then
+        echo "SELF-TEST FAIL [overlap-wave-comp-jobs]: got trim=${wcj_trim} nobld=${wcj_nobld} nopre=${wcj_nopre} done=${wcj_done} big=${wcj_big} floor=${wcj_floor} part=${wcj_part} one=${wcj_one}" >&2
+        return 1
+    fi
+    local wcj_re='^[[:space:]]*[^#]*_fv_overlap_wave_comp_jobs[[:space:]]' wcj_rc=0
+    grep -Eq "${wcj_re}" "${script_dir}/fast_verify.sh" || wcj_rc=$?
+    if [[ "${wcj_rc}" -ne 0 ]]; then
+        echo "SELF-TEST FAIL [overlap-wave-comp-jobs-wiring]: fast_verify.sh missing non-comment _fv_overlap_wave_comp_jobs call (rc=${wcj_rc})" >&2
+        return 1
+    fi
+    local wcj_sab="${base_tmp}/fast_verify_no_wcj.sh" wcj_inline="${base_tmp}/fast_verify_inline_wcj.sh"
+    grep -v '_fv_overlap_wave_comp_jobs' "${script_dir}/fast_verify.sh" > "${wcj_sab}"
+    wcj_rc=0
+    grep -Eq "${wcj_re}" "${wcj_sab}" || wcj_rc=$?
+    if [[ "${wcj_rc}" -ne 1 ]]; then
+        echo "SELF-TEST FAIL [overlap-wave-comp-jobs-sabotage]: stripped fixture expected rc=1 (got rc=${wcj_rc})" >&2
+        return 1
+    fi
+    printf 'comp_jobs=2 # _fv_overlap_wave_comp_jobs 6 1 2 1 1 0 2 1\n' > "${wcj_inline}"
+    wcj_rc=0
+    grep -Eq "${wcj_re}" "${wcj_inline}" || wcj_rc=$?
+    if [[ "${wcj_rc}" -ne 1 ]]; then
+        echo "SELF-TEST FAIL [overlap-wave-comp-jobs-inline-sabotage]: inline comment fixture expected rc=1 (got rc=${wcj_rc})" >&2
+        return 1
+    fi
+    echo "SELF-TEST PASS [overlap-wave-comp-jobs]: trim/floor/one=1, nobld/nopre/done/big/part=2, wiring+strip+inline sabotage ok"
     local ov_tmp="${base_tmp}/overlap_cpu_fail" ov_lib="${base_tmp}/mock_overlap_helper.sh" ov_fifo="${base_tmp}/ov_cb.fifo" ov_ready="${base_tmp}/ov_ready.fifo" ov_rc=0 ov_cb_pid="" ov_gc_pid=""
     mkdir -p "${ov_tmp}"
     mkfifo "${ov_fifo}" "${ov_ready}"

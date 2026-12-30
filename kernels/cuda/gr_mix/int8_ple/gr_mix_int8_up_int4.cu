@@ -109,7 +109,7 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : ((R_TILE <= 8) ? 5 : 4)) v
                     if (lane == 0) sh_wmax[warp] = local_max;
                     __syncthreads();
                     float block_max = fmaxf(fmaxf(sh_wmax[0], sh_wmax[1]), fmaxf(sh_wmax[2], sh_wmax[3]));
-                    float t_sc = __half2float(__float2half_rn(block_max * (1.0f / 127.0f)));
+                    float t_sc = __half2float(__float2half_rn(es_internal::es_fdiv127_rn_fast(block_max)));
                     float inv_t_sc = (t_sc > 0.0f) ? __fdividef(1.0f, t_sc) : 0.0f;
                     if (tid == 0) sh_t_sc[0] = t_sc;
                     #pragma unroll
@@ -136,7 +136,7 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : ((R_TILE <= 8) ? 5 : 4)) v
                     if (lane == 0) sh_wmax[warp] = local_max;
                     __syncthreads();
                     float block_max = fmaxf(fmaxf(sh_wmax[0], sh_wmax[1]), fmaxf(sh_wmax[2], sh_wmax[3]));
-                    float t_sc = __half2float(__float2half_rn(block_max * (1.0f / 127.0f)));
+                    float t_sc = __half2float(__float2half_rn(es_internal::es_fdiv127_rn_fast(block_max)));
                     float inv_t_sc = (t_sc > 0.0f) ? __fdividef(1.0f, t_sc) : 0.0f;
                     if (tid == 0) sh_t_sc[0] = t_sc;
                     #pragma unroll
@@ -184,7 +184,7 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : ((R_TILE <= 8) ? 5 : 4)) v
                             }
                         }
                         local_max = gr_warp_max(local_max);
-                        half sc_h = __float2half_rn(local_max * (1.0f / 127.0f));
+                        half sc_h = __float2half_rn(es_internal::es_fdiv127_rn_fast(local_max));
                         float t_sc = __half2float(sc_h);
                         float inv_t_sc = (t_sc > 0.0f) ? __fdividef(1.0f, t_sc) : 0.0f;
                         if (lane == 0) sh_t_sc[rr] = t_sc;
@@ -204,7 +204,7 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : ((R_TILE <= 8) ? 5 : 4)) v
                             if (blockIdx.x == 0 && t_out) t_out[(int64_t)r * lowrank + i] = t_val;
                         }
                         local_max = gr_warp_max(local_max);
-                        float t_sc = __half2float(__float2half_rn(local_max * (1.0f / 127.0f)));
+                        float t_sc = __half2float(__float2half_rn(es_internal::es_fdiv127_rn_fast(local_max)));
                         float inv_t_sc = (t_sc > 0.0f) ? __fdividef(1.0f, t_sc) : 0.0f;
                         if (lane == 0) sh_t_sc[rr] = t_sc;
                         for (int i = lane; i < lowrank_pad; i += 32) {
@@ -238,7 +238,7 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : ((R_TILE <= 8) ? 5 : 4)) v
                 float local_max = 0.0f;
                 for (int i = lane; i < lowrank; i += 32) local_max = fmaxf(local_max, fabsf(__half2float(gr_ldg_half(t_src + i))));
                 local_max = gr_warp_max(local_max);
-                float t_sc = __half2float(__float2half_rn(local_max * (1.0f / 127.0f)));
+                float t_sc = __half2float(__float2half_rn(es_internal::es_fdiv127_rn_fast(local_max)));
                 float inv_t_sc = (t_sc > 0.0f) ? __fdividef(1.0f, t_sc) : 0.0f;
                 if (lane == 0) sh_t_sc[rr] = t_sc;
                 for (int i = lane; i < lowrank_pad; i += 32)
@@ -734,8 +734,8 @@ __global__ __launch_bounds__(320, 2) void gr_norm_down_cluster_int4_kernel(
 
     const float bmax0 = fmaxf(fmaxf(sh_warps[0], sh_warps[1]), fmaxf(fmaxf(sh_warps[2], sh_warps[3]), sh_warps[4]));
     const float bmax1 = fmaxf(fmaxf(sh_warps[5], sh_warps[6]), fmaxf(fmaxf(sh_warps[7], sh_warps[8]), sh_warps[9]));
-    const float sc0_f = __half2float(__float2half_rn(bmax0 * (1.0f / 127.0f)));
-    const float sc1_f = __half2float(__float2half_rn(bmax1 * (1.0f / 127.0f)));
+    const float sc0_f = __half2float(__float2half_rn(es_internal::es_fdiv127_rn_fast(bmax0)));
+    const float sc1_f = __half2float(__float2half_rn(es_internal::es_fdiv127_rn_fast(bmax1)));
     const float inv_sc = (warp < 5)
         ? ((sc0_f > 0.0f) ? __fdividef(1.0f, sc0_f) : 0.0f)
         : ((sc1_f > 0.0f) ? __fdividef(1.0f, sc1_f) : 0.0f);
@@ -903,7 +903,7 @@ __global__ __launch_bounds__(160, 6) void gr_mix_up_int4_decode_v2_kernel(
     const float block_max = fmaxf(
         fmaxf(fmaxf(sh_wmax[0], sh_wmax[1]), fmaxf(sh_wmax[2], sh_wmax[3])),
         sh_wmax[4]);
-    const float t_sc = __half2float(__float2half_rn(block_max * (1.0f / 127.0f)));
+    const float t_sc = __half2float(__float2half_rn(es_internal::es_fdiv127_rn_fast(block_max)));
     const float inv_t_sc = (t_sc > 0.0f) ? __fdividef(1.0f, t_sc) : 0.0f;
 
     const int8_t q0 = gr_quant1_i8(t0, inv_t_sc);

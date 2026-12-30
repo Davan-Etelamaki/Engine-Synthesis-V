@@ -798,3 +798,25 @@ fn test_w6c2_02_duplicate_host_origin_smuggling_and_trace_label() {
 	// Empty live_cidr_rules skips cloning and returns empty slice.
 	assert h.live_cidr_rules().len == 0
 }
+
+fn test_w8c2_03_parse_scoped_api_keys_env_colons_dedup_and_cap() {
+	// Keys with ':' preserve full entropy; narrowing revokes .admin immediately.
+	s := parse_scoped_api_keys_env('ops:admin:sec:ret:with:colons,ro:read:rkey:1:2') or { panic(err) }
+	rec_a, ok_a := s.authorize_status('sec:ret:with:colons', .admin)
+	rec_trunc, _ := s.authorize_status('sec', .admin)
+	rec_r, ok_r := s.authorize_status('rkey:1:2', .read)
+	_, ok_r_adm := s.authorize_status('rkey:1:2', .admin)
+	assert rec_a && ok_a && !rec_trunc && rec_r && ok_r && !ok_r_adm
+	s_narrow := parse_scoped_api_keys_env('a:admin:dup:key,b:read:dup:key') or { panic(err) }
+	rec_n, ok_n_read := s_narrow.authorize_status('dup:key', .read)
+	_, ok_n_adm := s_narrow.authorize_status('dup:key', .admin)
+	assert s_narrow.keys.len == 1 && rec_n && ok_n_read && !ok_n_adm
+	// Key #1025 fails closed instead of silently evicting key #0.
+	mut entries := []string{cap: security.max_scoped_api_keys + 1}
+	for i in 0 .. security.max_scoped_api_keys + 1 {
+		entries << 'k${i}:read:secret-${i}'
+	}
+	if _ := parse_scoped_api_keys_env(entries.join(',')) {
+		assert false, 'parse_scoped_api_keys_env must reject key #1025'
+	}
+}

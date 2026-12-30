@@ -812,3 +812,16 @@ check_prod_matrix_health_and_metrics() {
 	printf '%s\n' "$res"
 	[[ "$res" == OK:* ]]
 }
+
+# Strict /health vision capability parser for Gate 15e.
+# Prints "true", "false", or "invalid" (fails closed on non-JSON, non-object,
+# empty input, or non-array/non-null .capabilities).
+parse_health_has_vision() {
+	local health_file="$1"
+	local res
+	res="$(jq -r 'if (type != "object") then "invalid" elif (has("capabilities") and (.capabilities != null) and ((.capabilities | type) != "array")) then "invalid" elif ((.capabilities // []) | index("vision")) != null then "true" else "false" end' "$health_file" 2>/dev/null || echo "invalid")"
+	case "$res" in
+		true|false) printf '%s\n' "$res" ;;
+		*) printf 'invalid\n' ;;
+	esac
+}

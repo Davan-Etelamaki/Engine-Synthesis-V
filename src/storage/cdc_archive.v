@@ -7,8 +7,9 @@ import os
 import sys
 
 pub const cdc_archive_magic = 'ESCDC001'
-const cdc_archive_version = u32(1)
+const cdc_archive_version = u32(2)
 const cdc_archive_trailer_bytes = 36 // crc32c(4) + sha256(32)
+const cdc_pack_min_header_bytes = 25 // gname_len(4) + gname(>=1) + raw_len(8) + comp_len(8) + pack_crc32c(4)
 pub const cdc_default_min_chunk = 512 * 1024
 pub const cdc_default_avg_chunk = 2 * 1024 * 1024
 pub const cdc_default_max_chunk = 8 * 1024 * 1024
@@ -57,16 +58,16 @@ pub:
 
 pub struct CdcArchiveStats {
 pub:
-	entry_count    int
-	pack_count     int
-	total_chunks   int
-	unique_chunks  int
-	dedup_chunks   int
-	raw_bytes      u64
-	dedup_bytes    u64
-	dedup_saved    u64
-	packed_bytes   u64
-	archive_bytes  u64
+	entry_count   int
+	pack_count    int
+	total_chunks  int
+	unique_chunks int
+	dedup_chunks  int
+	raw_bytes     u64
+	dedup_bytes   u64
+	dedup_saved   u64
+	packed_bytes  u64
+	archive_bytes u64
 }
 
 pub struct CdcEstimate {
@@ -89,6 +90,24 @@ pub:
 	chunks                 []CdcChunkRef
 	entries                []CdcEntryMeta
 	max_decompressed_bytes u64 = cdc_default_max_decompressed_bytes
+}
+
+pub struct CdcSalvageResult {
+pub:
+	archive         CdcArchive
+	trailer_valid   bool
+	corrupt_packs   []int
+	corrupt_entries []string
+}
+
+fn cdc_pack_crc32c(gname string, raw_len u64, comp_len u64, comp []u8) u32 {
+	mut hdr := []u8{cap: 20 + gname.len}
+	append_u32_le(mut hdr, u32(gname.len))
+	hdr << gname.bytes()
+	append_u64_le(mut hdr, raw_len)
+	append_u64_le(mut hdr, comp_len)
+	crc := sys.crc32c_update_ptr(0, hdr.data, hdr.len)
+	return if comp.len == 0 { crc } else { sys.crc32c_update_ptr(crc, comp.data, comp.len) }
 }
 
 struct CdcChunkSink {
@@ -238,19 +257,19 @@ pub fn cdc_chunk_bytes(data []u8, cfg CdcChunkConfig) ![]CdcChunkSpan {
 }
 
 struct CdcBuildState {
-	cfg           CdcChunkConfig
+	cfg CdcChunkConfig
 mut:
-	group_order   []string
-	group_raw     map[string][]u8
-	chunk_by_sha  map[string]int
-	chunks        []CdcChunkRef
-	entries       []CdcEntryMeta
-	seen_names    map[string]bool
-	total_chunks  int
-	dedup_chunks  int
-	raw_bytes     u64
-	dedup_bytes   u64
-	dedup_saved   u64
+	group_order  []string
+	group_raw    map[string][]u8
+	chunk_by_sha map[string]int
+	chunks       []CdcChunkRef
+	entries      []CdcEntryMeta
+	seen_names   map[string]bool
+	total_chunks int
+	dedup_chunks int
+	raw_bytes    u64
+	dedup_bytes  u64
+	dedup_saved  u64
 }
 
 fn new_cdc_build_state(cfg CdcChunkConfig) !CdcBuildState {
@@ -397,10 +416,12 @@ fn serialize_cdc_archive(st &CdcBuildState, packs [][]u8) []u8 {
 		g := st.group_order[i]
 		raw_len := u64(st.group_raw[g].len)
 		comp := packs[i]
+		comp_len := u64(comp.len)
 		append_u32_le(mut buf, u32(g.len))
 		buf << g.bytes()
 		append_u64_le(mut buf, raw_len)
-		append_u64_le(mut buf, u64(comp.len))
+		append_u64_le(mut buf, comp_len)
+		append_u32_le(mut buf, cdc_pack_crc32c(g, raw_len, comp_len, comp))
 		buf << comp
 	}
 	append_u32_le(mut buf, u32(st.chunks.len))
@@ -502,139 +523,271 @@ pub fn write_cdc_archive_atomic(path string, entries []CdcArchiveEntry, cfg CdcC
 	return stats
 }
 
-pub fn read_cdc_archive_verified(path string, cfg CdcChunkConfig) !CdcArchive {
-	vcfg := validate_cdc_config(cfg)!
-	raw := read_bytes_safe_nofollow(path)!
-	if raw.len < 16 + cdc_archive_trailer_bytes {
-		return error('read_cdc_archive_verified: archive truncated (${raw.len} B)')
+struct CdcParsedPacks {
+	packs         [][]u8
+	pack_ok       []bool
+	corrupt_packs []int
+	packed_bytes  u64
+	next_pos      int
+}
+
+struct CdcPackFrame {
+	gname        string
+	declared_raw u64
+	comp_len     u64
+	declared_crc u32
+	comp         []u8
+	next_pos     int
+}
+
+fn read_cdc_pack_frame(body []u8, start_pos int, body_len int, pi int) !CdcPackFrame {
+	mut pos := start_pos
+	if body_len - pos < 4 {
+		return error('read_cdc_archive_verified: truncated group length at pack ${pi}')
 	}
+	glen_u := read_u32_le(body, pos)
+	pos += 4
+	if glen_u == 0 || u64(glen_u) > u64(body_len - pos) || u64(body_len - pos) - u64(glen_u) < 20 {
+		return error('read_cdc_archive_verified: truncated group metadata at pack ${pi}')
+	}
+	gname := body[pos..pos + int(glen_u)].bytestr()
+	pos += int(glen_u)
+	declared_raw := read_u64_le(body, pos)
+	pos += 8
+	comp_len := read_u64_le(body, pos)
+	pos += 8
+	declared_crc := read_u32_le(body, pos)
+	pos += 4
+	if comp_len > u64(body_len - pos) || comp_len > u64(0x7fffffff) {
+		return error('read_cdc_archive_verified: truncated compressed pack ${pi}')
+	}
+	comp := body[pos..pos + int(comp_len)]
+	return CdcPackFrame{
+		gname:        gname
+		declared_raw: declared_raw
+		comp_len:     comp_len
+		declared_crc: declared_crc
+		comp:         comp
+		next_pos:     pos + int(comp_len)
+	}
+}
+
+fn scan_corrupt_cdc_packs_crc(body []u8, pack_count int) []int {
+	mut pos := 16
+	mut bad := []int{}
+	for pi := 0; pi < pack_count; pi++ {
+		fr := read_cdc_pack_frame(body, pos, body.len, pi) or {
+			eprintln('[cdc_archive] WARN: CRC scan stopped at pack ${pi}: ${err}')
+			break
+		}
+		pos = fr.next_pos
+		if cdc_pack_crc32c(fr.gname, fr.declared_raw, fr.comp_len, fr.comp) != fr.declared_crc {
+			bad << pi
+		}
+	}
+	return bad
+}
+
+fn parse_cdc_packs(body []u8, start_pos int, body_len int, pack_count int, vcfg CdcChunkConfig, allow_corrupt bool) !CdcParsedPacks {
+	mut pos := start_pos
+	mut packs := [][]u8{cap: pack_count}
+	mut pack_ok := []bool{len: pack_count, init: false}
+	mut corrupt_packs := []int{}
+	mut total_decompressed := u64(0)
+	mut packed_bytes := u64(0)
+	for pi := 0; pi < pack_count; pi++ {
+		fr := read_cdc_pack_frame(body, pos, body_len, pi)!
+		pos = fr.next_pos
+		actual_crc := cdc_pack_crc32c(fr.gname, fr.declared_raw, fr.comp_len, fr.comp)
+		if actual_crc != fr.declared_crc {
+			if !allow_corrupt {
+				bad := scan_corrupt_cdc_packs_crc(body, pack_count)
+				return error('read_cdc_archive_verified: pack ${pi} CRC32C mismatch (corrupt_packs=${bad})')
+			}
+			corrupt_packs << pi
+			packs << []u8{}
+			continue
+		}
+		validate_cdc_name(fr.gname) or {
+			if !allow_corrupt {
+				return err
+			}
+			corrupt_packs << pi
+			packs << []u8{}
+			continue
+		}
+		if fr.declared_raw > vcfg.max_decompressed_bytes
+			|| fr.declared_raw > vcfg.max_decompressed_bytes - total_decompressed {
+			if !allow_corrupt {
+				return error('read_cdc_archive_verified: pack ${pi} exceeds decompression bomb cap ${vcfg.max_decompressed_bytes} B')
+			}
+			corrupt_packs << pi
+			packs << []u8{}
+			continue
+		}
+		dec := zlib_decompress_bounded(fr.comp, vcfg.max_decompressed_bytes - total_decompressed) or {
+			if !allow_corrupt {
+				return err
+			}
+			corrupt_packs << pi
+			packs << []u8{}
+			continue
+		}
+		if u64(dec.len) != fr.declared_raw {
+			if !allow_corrupt {
+				return error('read_cdc_archive_verified: pack ${pi} decompressed len ${dec.len} != declared ${fr.declared_raw}')
+			}
+			corrupt_packs << pi
+			packs << []u8{}
+			continue
+		}
+		if fr.comp_len > ~u64(0) - packed_bytes {
+			return error('read_cdc_archive_verified: packed_bytes overflow at pack ${pi}')
+		}
+		packed_bytes += fr.comp_len
+		total_decompressed += u64(dec.len)
+		packs << dec
+		pack_ok[pi] = true
+	}
+	return CdcParsedPacks{
+		packs:         packs
+		pack_ok:       pack_ok
+		corrupt_packs: corrupt_packs
+		packed_bytes:  packed_bytes
+		next_pos:      pos
+	}
+}
+
+fn check_cdc_trailer(raw []u8) (bool, []u8) {
 	body_len := raw.len - cdc_archive_trailer_bytes
 	body := raw[..body_len]
 	exp_crc := read_u32_le(raw, body_len)
 	if crc32c(body) != exp_crc {
-		return error('read_cdc_archive_verified: CRC32C mismatch')
+		return false, body
 	}
 	mut exp_sha := [32]u8{}
 	for i := 0; i < 32; i++ {
 		exp_sha[i] = raw[body_len + 4 + i]
 	}
-	if !sha256_equal(sha256_bytes32(body), exp_sha) {
-		return error('read_cdc_archive_verified: SHA-256 mismatch')
+	return sha256_equal(sha256_bytes32(body), exp_sha), body
+}
+
+fn decode_cdc_archive_internal(path string, cfg CdcChunkConfig, allow_corrupt bool) !CdcSalvageResult {
+	op := if allow_corrupt { 'salvage_cdc_archive' } else { 'read_cdc_archive_verified' }
+	vcfg := validate_cdc_config(cfg)!
+	raw := read_bytes_safe_nofollow(path)!
+	if raw.len < 16 + cdc_archive_trailer_bytes {
+		return error('${op}: archive truncated (${raw.len} B)')
+	}
+	trailer_ok, body := check_cdc_trailer(raw)
+	body_len := body.len
+	if !allow_corrupt && !trailer_ok {
+		if body[..8].bytestr() == cdc_archive_magic && read_u32_le(body, 8) == cdc_archive_version {
+			pc := read_u32_le(body, 12)
+			if pc <= u32(cdc_max_groups)
+				&& u64(pc) <= u64(body_len - 16) / u64(cdc_pack_min_header_bytes) {
+				bad := scan_corrupt_cdc_packs_crc(body, int(pc))
+				if bad.len > 0 {
+					return error('${op}: archive trailer CRC32C/SHA-256 mismatch (corrupt_packs=${bad})')
+				}
+			}
+		}
+		return error('${op}: archive trailer CRC32C/SHA-256 mismatch')
 	}
 	if body[..8].bytestr() != cdc_archive_magic {
-		return error('read_cdc_archive_verified: invalid magic')
+		return error('${op}: invalid magic')
 	}
 	ver := read_u32_le(body, 8)
 	if ver != cdc_archive_version {
-		return error('read_cdc_archive_verified: unsupported version ${ver}')
+		return error('${op}: unsupported version ${ver}')
 	}
 	pack_count_u := read_u32_le(body, 12)
-	mut pos := 16
-	if pack_count_u > u32(cdc_max_groups) || u64(pack_count_u) > u64(body_len - pos) / 21 {
-		return error('read_cdc_archive_verified: invalid pack count ${pack_count_u}')
+	if pack_count_u > u32(cdc_max_groups)
+		|| u64(pack_count_u) > u64(body_len - 16) / u64(cdc_pack_min_header_bytes) {
+		return error('${op}: invalid pack count ${pack_count_u}')
 	}
-	pack_count := int(pack_count_u)
-	mut packs := [][]u8{cap: pack_count}
-	mut total_decompressed := u64(0)
-	mut packed_bytes := u64(0)
-	for pi := 0; pi < pack_count; pi++ {
-		if body_len - pos < 4 {
-			return error('read_cdc_archive_verified: truncated group length at pack ${pi}')
-		}
-		glen_u := read_u32_le(body, pos)
-		pos += 4
-		if glen_u == 0 || u64(glen_u) > u64(body_len - pos)
-			|| u64(body_len - pos) - u64(glen_u) < 16 {
-			return error('read_cdc_archive_verified: truncated group metadata at pack ${pi}')
-		}
-		glen := int(glen_u)
-		gname := body[pos..pos + glen].bytestr()
-		validate_cdc_name(gname)!
-		pos += glen
-		declared_raw := read_u64_le(body, pos)
-		pos += 8
-		comp_len := read_u64_le(body, pos)
-		pos += 8
-		if declared_raw > vcfg.max_decompressed_bytes
-			|| declared_raw > vcfg.max_decompressed_bytes - total_decompressed {
-			return error('read_cdc_archive_verified: pack ${pi} exceeds decompression bomb cap ${vcfg.max_decompressed_bytes} B')
-		}
-		if comp_len > u64(body_len - pos) || comp_len > u64(0x7fffffff) {
-			return error('read_cdc_archive_verified: truncated compressed pack ${pi}')
-		}
-		comp := body[pos..pos + int(comp_len)]
-		pos += int(comp_len)
-		if comp_len > ~u64(0) - packed_bytes {
-			return error('read_cdc_archive_verified: packed_bytes overflow at pack ${pi}')
-		}
-		packed_bytes += comp_len
-		remaining_cap := vcfg.max_decompressed_bytes - total_decompressed
-		dec := zlib_decompress_bounded(comp, remaining_cap)!
-		if u64(dec.len) != declared_raw {
-			return error('read_cdc_archive_verified: pack ${pi} decompressed len ${dec.len} != declared ${declared_raw}')
-		}
-		total_decompressed += u64(dec.len)
-		packs << dec
-	}
+	parsed_packs := parse_cdc_packs(body, 16, body_len, int(pack_count_u), vcfg, allow_corrupt)!
+	packs := parsed_packs.packs
+	pack_ok := parsed_packs.pack_ok
+	mut pos := parsed_packs.next_pos
 	if body_len - pos < 4 {
-		return error('read_cdc_archive_verified: truncated chunk count')
+		return error('${op}: truncated chunk count')
 	}
 	chunk_count_u := read_u32_le(body, pos)
 	pos += 4
 	if chunk_count_u > u32(cdc_max_unique_chunks)
 		|| u64(chunk_count_u) > u64(body_len - pos) / 44 {
-		return error('read_cdc_archive_verified: invalid chunk count ${chunk_count_u}')
+		return error('${op}: invalid chunk count ${chunk_count_u}')
 	}
 	chunk_count := int(chunk_count_u)
 	mut chunks := []CdcChunkRef{cap: chunk_count}
+	mut chunk_ok := []bool{len: chunk_count, init: false}
 	mut dedup_bytes := u64(0)
+	mut unique_ok := 0
 	for ci := 0; ci < chunk_count; ci++ {
 		mut raw_sha := [32]u8{}
-		for bi := 0; bi < 32; bi++ {
-			raw_sha[bi] = body[pos + bi]
-		}
+		copy(mut raw_sha[..], body[pos..pos + 32])
 		pos += 32
 		pidx_u := read_u32_le(body, pos)
 		poff_u := read_u32_le(body, pos + 4)
 		rlen_u := read_u32_le(body, pos + 8)
 		pos += 12
-		if u64(pidx_u) >= u64(packs.len) {
-			return error('read_cdc_archive_verified: chunk ${ci} out of pack bounds')
+		mut ok := u64(pidx_u) < u64(packs.len) && pack_ok[int(pidx_u)]
+		mut pidx := 0
+		mut poff := 0
+		mut rlen := 0
+		if ok {
+			pidx = int(pidx_u)
+			pack_len_u := u64(packs[pidx].len)
+			if u64(poff_u) > pack_len_u || u64(rlen_u) > pack_len_u - u64(poff_u) {
+				if !allow_corrupt {
+					return error('${op}: chunk ${ci} out of pack bounds')
+				}
+				ok = false
+			} else {
+				poff = int(poff_u)
+				rlen = int(rlen_u)
+				slice := unsafe { packs[pidx][poff..poff + rlen] }
+				if !sha256_equal(sha256_bytes32(slice), raw_sha) {
+					if !allow_corrupt {
+						return error('${op}: chunk ${ci} SHA-256 mismatch')
+					}
+					ok = false
+				} else if u64(rlen_u) > vcfg.max_decompressed_bytes
+					|| dedup_bytes > vcfg.max_decompressed_bytes - u64(rlen_u) {
+					if !allow_corrupt {
+						return error('${op}: chunk ${ci} exceeds decompression bomb cap ${vcfg.max_decompressed_bytes} B')
+					}
+					ok = false
+				} else {
+					dedup_bytes += u64(rlen_u)
+				}
+			}
+		} else if !allow_corrupt {
+			return error('${op}: chunk ${ci} out of pack bounds')
 		}
-		pidx := int(pidx_u)
-		pack_len_u := u64(packs[pidx].len)
-		if u64(poff_u) > pack_len_u || u64(rlen_u) > pack_len_u - u64(poff_u) {
-			return error('read_cdc_archive_verified: chunk ${ci} out of pack bounds')
+		chunk_ok[ci] = ok
+		if ok {
+			unique_ok++
 		}
-		poff := int(poff_u)
-		rlen := int(rlen_u)
-		slice := unsafe { packs[pidx][poff..poff + rlen] }
-		if !sha256_equal(sha256_bytes32(slice), raw_sha) {
-			return error('read_cdc_archive_verified: chunk ${ci} SHA-256 mismatch')
-		}
-		if u64(rlen_u) > vcfg.max_decompressed_bytes
-			|| dedup_bytes > vcfg.max_decompressed_bytes - u64(rlen_u) {
-			return error('read_cdc_archive_verified: chunk ${ci} exceeds decompression bomb cap ${vcfg.max_decompressed_bytes} B')
-		}
-		dedup_bytes += u64(rlen_u)
 		chunks << CdcChunkRef{
-			sha256_hex: hex.encode(raw_sha[..])
+			sha256_hex: if ok { hex.encode(raw_sha[..]) } else { '' }
 			sha256_raw: raw_sha
-			pack_idx:   pidx
-			pack_off:   poff
-			raw_len:    rlen
+			pack_idx:   if ok { pidx } else { -1 }
+			pack_off:   if ok { poff } else { 0 }
+			raw_len:    if ok { rlen } else { 0 }
 		}
 	}
 	if body_len - pos < 4 {
-		return error('read_cdc_archive_verified: truncated entry count')
+		return error('${op}: truncated entry count')
 	}
 	entry_count_u := read_u32_le(body, pos)
 	pos += 4
 	if entry_count_u > u32(cdc_max_entries) || u64(entry_count_u) > u64(body_len - pos) / 22 {
-		return error('read_cdc_archive_verified: invalid entry count ${entry_count_u}')
+		return error('${op}: invalid entry count ${entry_count_u}')
 	}
-	entry_count := int(entry_count_u)
-	mut entries := []CdcEntryMeta{cap: entry_count}
+	mut entries := []CdcEntryMeta{}
+	mut corrupt_entries := []string{}
 	mut seen_names := map[string]bool{}
 	mut total_chunks := 0
 	mut raw_bytes := u64(0)
@@ -643,95 +796,115 @@ pub fn read_cdc_archive_verified(path string, cfg CdcChunkConfig) !CdcArchive {
 	} else {
 		u64(0x7fffffff)
 	}
-	for ei := 0; ei < entry_count; ei++ {
+	for ei := 0; ei < int(entry_count_u); ei++ {
 		if body_len - pos < 4 {
-			return error('read_cdc_archive_verified: truncated entry name len at ${ei}')
+			return error('${op}: truncated entry name len at ${ei}')
 		}
 		nlen_u := read_u32_le(body, pos)
 		pos += 4
 		if nlen_u == 0 || u64(nlen_u) > u64(body_len - pos)
 			|| u64(body_len - pos) - u64(nlen_u) < 4 {
-			return error('read_cdc_archive_verified: truncated entry name at ${ei}')
+			return error('${op}: truncated entry name at ${ei}')
 		}
-		nlen := int(nlen_u)
-		name := body[pos..pos + nlen].bytestr()
+		name := body[pos..pos + int(nlen_u)].bytestr()
 		validate_cdc_name(name)!
 		if name in seen_names {
 			return error('cdc_archive: duplicate entry name "${name}"')
 		}
 		seen_names[name] = true
-		pos += nlen
+		pos += int(nlen_u)
 		glen_u := read_u32_le(body, pos)
 		pos += 4
 		if glen_u == 0 || u64(glen_u) > u64(body_len - pos)
 			|| u64(body_len - pos) - u64(glen_u) < 12 {
-			return error('read_cdc_archive_verified: truncated entry group at ${ei}')
+			return error('${op}: truncated entry group at ${ei}')
 		}
-		glen := int(glen_u)
-		group := body[pos..pos + glen].bytestr()
+		group := body[pos..pos + int(glen_u)].bytestr()
 		validate_cdc_name(group)!
-		pos += glen
+		pos += int(glen_u)
 		declared_sz := read_u64_le(body, pos)
 		pos += 8
 		n_cidx_u := read_u32_le(body, pos)
 		pos += 4
 		if u64(n_cidx_u) > u64(body_len - pos) / 4 {
-			return error('read_cdc_archive_verified: truncated entry chunk list at ${ei}')
+			return error('${op}: truncated entry chunk list at ${ei}')
 		}
-		n_cidx := int(n_cidx_u)
-		mut cidxs := []int{cap: n_cidx}
+		mut cidxs := []int{cap: int(n_cidx_u)}
 		mut calc_sz := u64(0)
-		for _ in 0 .. n_cidx {
+		mut entry_ok := true
+		for _ in 0 .. int(n_cidx_u) {
 			cidx_u := read_u32_le(body, pos)
 			pos += 4
-			if u64(cidx_u) >= u64(chunks.len) {
-				return error('read_cdc_archive_verified: entry "${name}" references invalid chunk ${cidx_u}')
+			if u64(cidx_u) >= u64(chunks.len) || !chunk_ok[int(cidx_u)] {
+				if !allow_corrupt {
+					return error('${op}: entry "${name}" references invalid chunk ${cidx_u}')
+				}
+				entry_ok = false
+				continue
 			}
 			cidx := int(cidx_u)
 			chunk_len_u := u64(chunks[cidx].raw_len)
 			if chunk_len_u > max_logical_cap || calc_sz > max_logical_cap - chunk_len_u {
-				return error('read_cdc_archive_verified: entry "${name}" exceeds decompression bomb cap ${max_logical_cap} B')
+				if !allow_corrupt {
+					return error('${op}: entry "${name}" exceeds decompression bomb cap ${max_logical_cap} B')
+				}
+				entry_ok = false
+				continue
 			}
 			calc_sz += chunk_len_u
 			cidxs << cidx
 		}
-		if calc_sz != declared_sz {
-			return error('read_cdc_archive_verified: entry "${name}" size mismatch (${calc_sz} != ${declared_sz})')
+		if entry_ok && calc_sz != declared_sz {
+			if !allow_corrupt {
+				return error('${op}: entry "${name}" size mismatch (${calc_sz} != ${declared_sz})')
+			}
+			entry_ok = false
 		}
-		if declared_sz > max_logical_cap || raw_bytes > max_logical_cap - declared_sz {
-			return error('read_cdc_archive_verified: total logical entry bytes exceed decompression bomb cap ${max_logical_cap} B')
+		if entry_ok && (declared_sz > max_logical_cap || raw_bytes > max_logical_cap - declared_sz) {
+			if !allow_corrupt {
+				return error('${op}: total logical entry bytes exceed decompression bomb cap ${max_logical_cap} B')
+			}
+			entry_ok = false
+		}
+		if !entry_ok {
+			corrupt_entries << name
+			continue
 		}
 		total_chunks += cidxs.len
 		raw_bytes += declared_sz
-		entries << CdcEntryMeta{
-			name:       name
-			group:      group
-			raw_size:   declared_sz
-			chunk_idxs: cidxs
-		}
+		entries << CdcEntryMeta{ name: name, group: group, raw_size: declared_sz, chunk_idxs: cidxs }
 	}
 	if pos != body_len {
-		return error('read_cdc_archive_verified: trailing bytes in archive body (${body_len - pos} B)')
+		return error('${op}: trailing bytes in archive body (${body_len - pos} B)')
 	}
 	dedup_saved := if raw_bytes >= dedup_bytes { raw_bytes - dedup_bytes } else { u64(0) }
-	return CdcArchive{
-		stats:                  CdcArchiveStats{
-			entry_count:   entries.len
-			pack_count:    packs.len
-			total_chunks:  total_chunks
-			unique_chunks: chunks.len
-			dedup_chunks:  total_chunks - chunks.len
-			raw_bytes:     raw_bytes
-			dedup_bytes:   dedup_bytes
-			dedup_saved:   dedup_saved
-			packed_bytes:  packed_bytes
-			archive_bytes: u64(raw.len)
+	return CdcSalvageResult{
+		archive:         CdcArchive{
+			stats:                  CdcArchiveStats{
+				entry_count:   entries.len
+				pack_count:    packs.len - parsed_packs.corrupt_packs.len
+				total_chunks:  total_chunks
+				unique_chunks: unique_ok
+				dedup_chunks:  if total_chunks >= unique_ok { total_chunks - unique_ok } else { 0 }
+				raw_bytes:     raw_bytes
+				dedup_bytes:   dedup_bytes
+				dedup_saved:   dedup_saved
+				packed_bytes:  parsed_packs.packed_bytes
+				archive_bytes: u64(raw.len)
+			}
+			packs:                  packs
+			chunks:                 chunks
+			entries:                entries
+			max_decompressed_bytes: vcfg.max_decompressed_bytes
 		}
-		packs:                  packs
-		chunks:                 chunks
-		entries:                entries
-		max_decompressed_bytes: vcfg.max_decompressed_bytes
+		trailer_valid:   trailer_ok
+		corrupt_packs:   parsed_packs.corrupt_packs
+		corrupt_entries: corrupt_entries
 	}
+}
+
+pub fn read_cdc_archive_verified(path string, cfg CdcChunkConfig) !CdcArchive {
+	return decode_cdc_archive_internal(path, cfg, false)!.archive
 }
 
 pub fn (a &CdcArchive) extract_entry(name string) ![]u8 {

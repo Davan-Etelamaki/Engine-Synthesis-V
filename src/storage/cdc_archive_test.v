@@ -4,6 +4,10 @@ module storage
 
 import compress.zlib
 import os
+import sys
+
+fn C.dup(oldfd int) int
+fn C.dup2(oldfd int, newfd int) int
 
 fn make_deterministic_bytes(length int, seed u32) []u8 {
 	mut out := []u8{len: length}
@@ -347,6 +351,8 @@ fn test_b3_cdc_archive_count_caps_and_dedup_bomb_rejected() {
 	b_dedup << `g`
 	append_u64_le(mut b_dedup, u64(chunk_raw.len))
 	append_u64_le(mut b_dedup, u64(chunk_comp.len))
+	append_u32_le(mut b_dedup, cdc_pack_crc32c('g', u64(chunk_raw.len), u64(chunk_comp.len),
+		chunk_comp))
 	b_dedup << chunk_comp
 	append_u32_le(mut b_dedup, u32(1)) // chunk_count
 	for b in chunk_sha {
@@ -425,4 +431,163 @@ fn test_b2_cdc_archive_rejects_duplicate_entry_names() {
 		CdcArchive{}
 	}
 	assert dup_err_msg.contains('duplicate entry name "dup/item.bin"'), 'expected duplicate entry rejection, got: ${dup_err_msg}'
+}
+
+fn test_w8c3_02_cdc_per_pack_crc32c_and_isolation_salvage() {
+	dir := os.join_path(os.temp_dir(), 'es_cdc_pack_crc_${os.getpid()}')
+	os.rmdir_all(dir) or { eprintln('cleanup warning: ${err}') }
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or { eprintln('cleanup warning: ${err}') }
+	}
+	cfg := CdcChunkConfig{
+		min_bytes:              64
+		avg_bytes:              128
+		max_bytes:              256
+		max_decompressed_bytes: 2 * 1024 * 1024
+	}
+	d0 := make_deterministic_bytes(1024, 11)
+	d1 := make_deterministic_bytes(1024, 22)
+	d2 := make_deterministic_bytes(1024, 33)
+	mut shared := d0.clone()
+	shared << d1
+	arch_path := os.join_path(dir, 'packs.cdc')
+	_ = write_cdc_archive_atomic(arch_path, [
+		CdcArchiveEntry{ name: 'p0/a.bin', group: 'p0', data: d0 },
+		CdcArchiveEntry{ name: 'p1/b.bin', group: 'p1', data: d1 },
+		CdcArchiveEntry{ name: 'p2/c.bin', group: 'p2', data: d2 },
+		CdcArchiveEntry{ name: 'p0/shared.bin', group: 'p0', data: shared },
+	], cfg) or { panic(err) }
+
+	// Clean archive reports trailer_valid=true and zero corrupt packs/entries.
+	clean_s := decode_cdc_archive_internal(arch_path, cfg, true) or { panic(err) }
+	assert clean_s.trailer_valid
+	assert clean_s.corrupt_packs.len == 0
+	assert clean_s.corrupt_entries.len == 0
+
+	// Locate byte offset of pack 0's raw_len field and pack 1's compressed payload.
+	raw := os.read_bytes(arch_path) or { panic(err) }
+	body_len := raw.len - cdc_archive_trailer_bytes
+	mut pos := 16
+	mut pack_raw_len_offs := []int{}
+	mut pack_comp_offs := []int{}
+	for _ in 0 .. 3 {
+		glen := int(read_u32_le(raw, pos))
+		pos += 4 + glen
+		pack_raw_len_offs << pos
+		pos += 8
+		comp_len := int(read_u64_le(raw, pos))
+		pos += 8 + 4
+		pack_comp_offs << pos
+		pos += comp_len
+	}
+
+	// 1-bit flip inside pack 1 compressed bytes: strict reader fails, salvage isolates to pack 1.
+	mut flip_p1 := raw.clone()
+	flip_p1[pack_comp_offs[1] + 2] ^= u8(0x01)
+	p1_path := os.join_path(dir, 'flip_p1.cdc')
+	os.write_file_array(p1_path, flip_p1) or { panic(err) }
+	mut p1_err := ''
+	_ = read_cdc_archive_verified(p1_path, cfg) or {
+		p1_err = err.msg()
+		CdcArchive{}
+	}
+	assert p1_err.contains('corrupt_packs=[1]'), 'expected isolated corrupt_packs=[1], got: ${p1_err}'
+	// Even with a re-signed trailer, per-pack CRC32C rejects pack 1 explicitly.
+	resigned_p1 := sign_cdc_body_for_test(flip_p1[..body_len])
+	resigned_path := os.join_path(dir, 'resigned_p1.cdc')
+	os.write_file_array(resigned_path, resigned_p1) or { panic(err) }
+	mut resign_err := ''
+	_ = read_cdc_archive_verified(resigned_path, cfg) or {
+		resign_err = err.msg()
+		CdcArchive{}
+	}
+	assert resign_err.contains('pack 1 CRC32C mismatch'), 'got: ${resign_err}'
+
+	salv1 := decode_cdc_archive_internal(p1_path, cfg, true) or { panic(err) }
+	assert !salv1.trailer_valid
+	assert salv1.corrupt_packs == [1]
+	assert salv1.archive.stats.packed_bytes < clean_s.archive.stats.packed_bytes
+	assert 'p1/b.bin' in salv1.corrupt_entries
+	assert 'p0/shared.bin' in salv1.corrupt_entries
+	assert (salv1.archive.extract_entry('p0/a.bin') or { panic(err) }) == d0
+	assert (salv1.archive.extract_entry('p2/c.bin') or { panic(err) }) == d2
+	if _ := salv1.archive.extract_entry('p1/b.bin') {
+		assert false, 'corrupted pack 1 entry must not be extractable'
+	}
+	if _ := salv1.archive.extract_entry('p0/shared.bin') {
+		assert false, 'entry referencing corrupted pack 1 must not be extractable'
+	}
+
+	// 1-bit flip in pack 0 raw_len header isolates to pack 0; packs 1 and 2 salvage intact.
+	mut flip_p0_hdr := raw.clone()
+	flip_p0_hdr[pack_raw_len_offs[0]] ^= u8(0x01)
+	p0_path := os.join_path(dir, 'flip_p0_hdr.cdc')
+	os.write_file_array(p0_path, flip_p0_hdr) or { panic(err) }
+	salv0 := decode_cdc_archive_internal(p0_path, cfg, true) or { panic(err) }
+	assert !salv0.trailer_valid
+	assert salv0.corrupt_packs == [0]
+	assert 'p0/a.bin' in salv0.corrupt_entries
+	assert 'p0/shared.bin' in salv0.corrupt_entries
+	assert (salv0.archive.extract_entry('p1/b.bin') or { panic(err) }) == d1
+	assert (salv0.archive.extract_entry('p2/c.bin') or { panic(err) }) == d2
+}
+
+fn test_cdc_archive_fd0_open_and_max_groups_crc_scan_boundaries() {
+	dir := os.join_path(os.temp_dir(), 'es_cdc_bounds_${os.getpid()}')
+	os.rmdir_all(dir) or { eprintln('cleanup warning: ${err}') }
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or { eprintln('cleanup warning: ${err}') }
+	}
+	cfg := CdcChunkConfig{
+		min_bytes:              64
+		avg_bytes:              128
+		max_bytes:              256
+		max_decompressed_bytes: 1024 * 1024
+	}
+	payload := make_deterministic_bytes(256, 77)
+	fd0_path := os.join_path(dir, 'fd0.cdc')
+
+	// Close fd 0 temporarily so sys.open_mode assigns fd == 0 (kills cdc_archive.v:494 `<` -> `<=`).
+	saved_stdin := C.dup(0)
+	if saved_stdin >= 0 {
+		_ = sys.close(0)
+	}
+	fd0_res := write_cdc_archive_atomic(fd0_path, [
+		CdcArchiveEntry{ name: 'g/item.bin', group: 'g', data: payload },
+	], cfg)
+	if saved_stdin >= 0 {
+		_ = C.dup2(saved_stdin, 0)
+		_ = sys.close(saved_stdin)
+	}
+	_ = fd0_res or { panic('write_cdc_archive_atomic must succeed when open_mode returns fd 0: ${err}') }
+	fd0_arch := read_cdc_archive_verified(fd0_path, cfg) or { panic(err) }
+	assert (fd0_arch.extract_entry('g/item.bin') or { panic(err) }) == payload
+
+	// Exact pack_count == cdc_max_groups (4096) with exact 25 B/pack body and invalid trailer
+	// kills cdc_archive.v:687 `pc <= u32(cdc_max_groups)` -> `<` (and body_len/25 equality).
+	valid_empty_crc := cdc_pack_crc32c('g', u64(0), u64(0), []u8{})
+	mut max_body := []u8{cap: 16 + cdc_max_groups * cdc_pack_min_header_bytes + cdc_archive_trailer_bytes}
+	max_body << cdc_archive_magic.bytes()
+	append_u32_le(mut max_body, cdc_archive_version)
+	append_u32_le(mut max_body, u32(cdc_max_groups))
+	for pi in 0 .. cdc_max_groups {
+		append_u32_le(mut max_body, u32(1))
+		max_body << `g`
+		append_u64_le(mut max_body, u64(0))
+		append_u64_le(mut max_body, u64(0))
+		append_u32_le(mut max_body, if pi == 0 { valid_empty_crc ^ u32(1) } else { valid_empty_crc })
+	}
+	for _ in 0 .. cdc_archive_trailer_bytes {
+		max_body << u8(0)
+	}
+	max_path := os.join_path(dir, 'max_groups_bad_crc.cdc')
+	os.write_file_array(max_path, max_body) or { panic(err) }
+	mut max_err := ''
+	_ = read_cdc_archive_verified(max_path, cfg) or {
+		max_err = err.msg()
+		CdcArchive{}
+	}
+	assert max_err.contains('corrupt_packs=[0]'), 'expected CRC scan at exact cdc_max_groups=${cdc_max_groups}, got: ${max_err}'
 }

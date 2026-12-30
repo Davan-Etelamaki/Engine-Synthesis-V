@@ -737,11 +737,14 @@ fn test_h165_asap_smooth_sma_and_telemetry_cache() {
 
 	// handle_telemetry wires ASAP_SMA, skips empty nvtx_events clone, and caches fallback api_monitor JSON.
 	mut cs := config.new_config_store(config.RuntimeConfig{
-		served_name: 'asap-test'
-		port:        0
+		served_name:    'asap-test'
+		port:           0
+		max_batch_size: 4
 	})
+	mut ecu_inst := telemetry.AdaptiveEcu{}
 	mut ah := new_admin_handler(unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
 		unsafe { nil })
+	ah.ecu = &ecu_inst
 	ah.cfg_store = cs
 	ah.buf_pool = infra.new_server_buffer_pool()
 	ah.recent_reqs_fn = fn () []AdminRecentReq {
@@ -772,6 +775,7 @@ fn test_h165_asap_smooth_sma_and_telemetry_cache() {
 	})
 	r1 := ah.handle_telemetry(http.Request{ method: .get })
 	assert r1.status_code == 200
+	assert r1.body.contains('"target_max_batch":4')
 	assert r1.body.contains('"nvtx_folded":{}')
 	assert r1.body.contains('"recent_latency_max_ms":500.000')
 	assert r1.body.contains('"recent_latency_asap_window":1')

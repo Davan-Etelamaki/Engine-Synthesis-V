@@ -176,9 +176,8 @@ fn test_validate_fetch_url_ssrf_guard() {
 	// Non-global private/CGNAT/ULA/IPv4-mapped-private refused by default
 	rfc1918_c := ['192', '168', '1', '1'].join('.')
 	for u in ['http://${rfc1918_a}/', 'http://${rfc1918_b}:8080/', 'http://172.16.0.1/',
-		'http://172.31.255.254/', 'http://${rfc1918_c}/', 'http://${cgnat_ip}/',
-		'http://[fc00::1]/', 'http://[::ffff:127.0.0.1]/', 'http://[::ffff:10.0.0.1]/',
-		'http://[::ffff:169.254.169.254]/'] {
+		'http://172.31.255.254/', 'http://${rfc1918_c}/', 'http://${cgnat_ip}/', 'http://[fc00::1]/',
+		'http://[::ffff:127.0.0.1]/', 'http://[::ffff:10.0.0.1]/', 'http://[::ffff:169.254.169.254]/'] {
 		if _ := validate_fetch_url(u, '') {
 			assert false, 'must refuse non-global ${u}'
 		} else {
@@ -269,6 +268,10 @@ fn test_execute_web_fetch_html_redirect_block_truncation_and_obscura() {
 			body := '<html><body><div id="root"></div><script>window.boot();</script></body></html>'
 			return 'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}'
 		}
+		if path == '/exact8000' {
+			body := strings.repeat(`E`, 8000)
+			return 'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}'
+		}
 		if path == '/long' {
 			body := strings.repeat(`Z`, 9000)
 			return 'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}'
@@ -315,6 +318,13 @@ fn test_execute_web_fetch_html_redirect_block_truncation_and_obscura() {
 	blk_obj := json2.decode[json2.Any](blk_out) or { panic(err) }.as_map()
 	assert blk_obj['error_code'] or { json2.Any('') }.str() == 'blocked'
 	assert blk_obj['block_reason'] or { json2.Any('') }.str() == 'challenge_page'
+
+	// Exact 8000-char boundary must NOT be marked truncated (kills > -> >= mutant).
+	exact_out := execute_web_fetch('{"url":"http://127.0.0.1:${port}/exact8000"}', cfg)
+	exact_obj := json2.decode[json2.Any](exact_out) or { panic(err) }.as_map()
+	assert (exact_obj['success'] or { json2.Any(false) }).bool() == true
+	exact_content := (exact_obj['content'] or { json2.Any('') }).str()
+	assert exact_content.len == 8000 && !exact_content.contains('[content truncated]')
 
 	// Truncation at 8000 chars
 	long_out := execute_web_fetch('{"url":"http://127.0.0.1:${port}/long"}', cfg)
@@ -536,4 +546,96 @@ fn test_web_tools_wave5_pub_fn_coverage() {
 	guarded, gres := wt_st.apply_output_security_guards(req_map, '/v1/chat/completions', 'prompt', 'hello world', []contracts.ParsedToolCall{}, 'stop')
 	assert guarded == 'hello world'
 	assert gres.audit_passed
+}
+
+fn test_w8c2_04_obscura_path_guards_tmp_home_pipe_deadlock_and_timeout() {
+	cwd := os.getwd()
+	// Candidate under cwd MUST be rejected even when executable.
+	cwd_bin := os.join_path(cwd, '.tmp-w8c2-04-obscura-${os.getpid()}.sh')
+	os.write_file(cwd_bin, '#!/bin/sh\necho ok\n') or { panic(err) }
+	os.chmod(cwd_bin, 0o755) or { panic(err) }
+	defer {
+		os.rm(cwd_bin) or {}
+	}
+	assert is_obscura_candidate_safe(cwd_bin, cwd, true) == ''
+	assert resolve_obscura_bin(WebToolsConfig{ obscura_bin: cwd_bin }) == ''
+	assert is_obscura_under_cwd('/app/obscura', '/app')
+	assert is_obscura_under_cwd('/app', '/app')
+	assert !is_obscura_under_cwd('/app2/obscura', '/app')
+	assert !is_obscura_under_cwd('/usr/bin/obscura', '/')
+
+	// Candidate inside euid-owned or world-writable non-sticky directory MUST be rejected.
+	tmp_dir := os.join_path(os.temp_dir(), 'w8c2-04-dir-${os.getpid()}-${time.now().unix_nano()}')
+	os.mkdir(tmp_dir, mode: 0o755) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	sub_bin := os.join_path(tmp_dir, 'obscura')
+	os.write_file(sub_bin, '#!/bin/sh\necho ok\n') or { panic(err) }
+	os.chmod(sub_bin, 0o755) or { panic(err) }
+	assert is_obscura_candidate_safe(sub_bin, cwd, true) == ''
+	assert resolve_obscura_bin(WebToolsConfig{ obscura_bin: sub_bin }) == ''
+
+	// Symlink loop fails closed cleanly.
+	loop_a := os.join_path(tmp_dir, 'loop_a')
+	loop_b := os.join_path(tmp_dir, 'loop_b')
+	os.symlink(loop_b, loop_a) or { panic(err) }
+	os.symlink(loop_a, loop_b) or { panic(err) }
+	assert is_obscura_candidate_safe(loop_a, cwd, true) == ''
+	assert resolve_obscura_bin(WebToolsConfig{ obscura_bin: loop_a }) == ''
+
+	// Group/world-writable leaf file in sticky /tmp MUST be rejected.
+	gw_bin := os.join_path(os.temp_dir(), 'w8c2-04-gw-${os.getpid()}-${time.now().unix_nano()}.sh')
+	os.write_file(gw_bin, '#!/bin/sh\necho ok\n') or { panic(err) }
+	os.chmod(gw_bin, 0o775) or { panic(err) }
+	defer {
+		os.rm(gw_bin) or {}
+	}
+	assert is_obscura_candidate_safe(gw_bin, cwd, true) == ''
+
+	// Atomic 0o700 tmp_home creation.
+	th := create_obscura_tmp_home() or { panic('create_obscura_tmp_home failed') }
+	th_st := os.lstat(th) or { panic(err) }
+	assert (th_st.mode & 0o170000) == 0o040000 && (th_st.mode & 0o077) == 0
+	os.rmdir_all(th) or {}
+
+	// Real subprocess: >64 KiB stderr does NOT deadlock, stdout capped cleanly, timeout kills & drains before return.
+	port, _ := start_mock_http_server(fn (_ string) string {
+		return 'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok'
+	}) or { panic(err) }
+	os.setenv('ESV_ENABLE_OBSCURA', '1', true)
+	defer {
+		os.unsetenv('ESV_ENABLE_OBSCURA')
+	}
+	noisy_bin := os.join_path(os.temp_dir(), 'w8c2-04-noisy-${os.getpid()}-${time.now().unix_nano()}.sh')
+	os.write_file(noisy_bin, '#!/bin/sh\nhead -c 131072 /dev/zero | tr "\\0" "E" >&2\nhead -c 4096 /dev/zero | tr "\\0" "O"\n') or {
+		panic(err)
+	}
+	os.chmod(noisy_bin, 0o755) or { panic(err) }
+	defer {
+		os.rm(noisy_bin) or {}
+	}
+	capped := render_with_obscura_timeout('http://127.0.0.1:${port}/x', WebToolsConfig{
+		allowed_nets:   '127.0.0.0/8'
+		obscura_bin:    noisy_bin
+		enable_obscura: true
+	}, 5000, 1024) or { panic('noisy obscura should succeed without stderr deadlock') }
+	assert capped.len == 1024
+
+	// Hanging subprocess killed & joined promptly on timeout.
+	hang_bin := os.join_path(os.temp_dir(), 'w8c2-04-hang-${os.getpid()}-${time.now().unix_nano()}.sh')
+	os.write_file(hang_bin, '#!/bin/sh\nsleep 30\n') or { panic(err) }
+	os.chmod(hang_bin, 0o755) or { panic(err) }
+	defer {
+		os.rm(hang_bin) or {}
+	}
+	t0 := time.sys_mono_now()
+	res_to := render_with_obscura_timeout('http://127.0.0.1:${port}/x', WebToolsConfig{
+		allowed_nets:   '127.0.0.0/8'
+		obscura_bin:    hang_bin
+		enable_obscura: true
+	}, 200, 1024)
+	elapsed_ms := (time.sys_mono_now() - t0) / 1_000_000
+	assert res_to == none
+	assert elapsed_ms < 4000, 'timeout kill+drain took too long: ${elapsed_ms}ms'
 }

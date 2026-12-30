@@ -432,53 +432,53 @@ pub type HttpRouter = Handler
 @[heap]
 pub struct Handler {
 pub mut:
-	cfg_store      &config.ConfigStore
-	sched          &scheduler.Scheduler
-	security_st    &security.AuthSecurityState     = &security.AuthSecurityState{}
-	infra_st       &infra.ServerInfraState         = &infra.ServerInfraState{}
-	image_st       &image_routes.ImageRoutesHandler = &image_routes.ImageRoutesHandler{}
-	image_agent_st &image_agent.ImageAgentRouteState = unsafe { nil }
-	prompt_assist_st &prompt_assist.PromptAssistState = unsafe { nil }
-	admin_st       &admin.AdminHandler             = &admin.AdminHandler{}
-	web_tools_st   &web_tools.WebToolsState        = web_tools.new_web_tools_state()
-	openai_st      &openai.OpenAiProtocolState     = openai.new_openai_protocol_state()
-	anthropic_st   &anthropic.AnthropicCtx         = &anthropic.AnthropicCtx{}
-	pt                   &scheduler.PageTable = unsafe { nil }
-	spill_vault          &scheduler.SessionSpillVault = unsafe { nil }
-	has_disk             bool
-	guest_guard_active_fn fn () bool          = unsafe { nil }
-	tok            ?tokenizer.BpeTokenizer
-	vocab_strs     []string
-	vocab_sig      u64
-	stop_ids       []u32
-	opts           ServerOptions
-	metrics        &infra.ServerMetrics
-	fwd_state      &LiveForwardState   = &LiveForwardState{}
-	s1_idem        &openai.SystemOneIdemStore = unsafe { nil }
-	tool_ctx_mu    sync.Mutex
-	tool_ctx       &web_tools.ServerToolContext = unsafe { nil }
-	next_job       int                          = 1
-	req_seq        i64                          = 1
-	mu             sync.Mutex
-	owner          &scheduler.OwnerLoop = unsafe { nil }
-	owner_mode     scheduler.SchedMode  = .off
-	draft_windows  &scheduler.DraftWindowRuntime = unsafe { nil }
-	eg2_model_path string
-	namespace_hash u64
-	recent_reqs    []infra.RecentRequestEntry
+	cfg_store              &config.ConfigStore
+	sched                  &scheduler.Scheduler
+	security_st            &security.AuthSecurityState       = &security.AuthSecurityState{}
+	infra_st               &infra.ServerInfraState           = &infra.ServerInfraState{}
+	image_st               &image_routes.ImageRoutesHandler  = &image_routes.ImageRoutesHandler{}
+	image_agent_st         &image_agent.ImageAgentRouteState = unsafe { nil }
+	prompt_assist_st       &prompt_assist.PromptAssistState  = unsafe { nil }
+	admin_st               &admin.AdminHandler               = &admin.AdminHandler{}
+	web_tools_st           &web_tools.WebToolsState          = web_tools.new_web_tools_state()
+	openai_st              &openai.OpenAiProtocolState       = openai.new_openai_protocol_state()
+	anthropic_st           &anthropic.AnthropicCtx           = &anthropic.AnthropicCtx{}
+	pt                     &scheduler.PageTable              = unsafe { nil }
+	spill_vault            &scheduler.SessionSpillVault      = unsafe { nil }
+	has_disk               bool
+	guest_guard_active_fn  fn () bool = unsafe { nil }
+	tok                    ?tokenizer.BpeTokenizer
+	vocab_strs             []string
+	vocab_sig              u64
+	stop_ids               []u32
+	opts                   ServerOptions
+	metrics                &infra.ServerMetrics
+	fwd_state              &LiveForwardState          = &LiveForwardState{}
+	s1_idem                &openai.SystemOneIdemStore = unsafe { nil }
+	tool_ctx_mu            sync.Mutex
+	tool_ctx               &web_tools.ServerToolContext = unsafe { nil }
+	next_job               int = 1
+	req_seq                i64 = 1
+	mu                     sync.Mutex
+	owner                  &scheduler.OwnerLoop          = unsafe { nil }
+	owner_mode             scheduler.SchedMode           = .off
+	draft_windows          &scheduler.DraftWindowRuntime = unsafe { nil }
+	eg2_model_path         string
+	namespace_hash         u64
+	recent_reqs            []infra.RecentRequestEntry
 	last_rss_watchdog_ms   u64
 	last_rss_post_gc_bytes u64
 	last_rss_gc_ms         u64
 	rss_watchdog_inflight  u64
 	rss_watchdog_stopping  u64
 	rss_wake_ch            chan bool = chan bool{cap: 1}
-	loop_breaker   contracts.LoopBreakerPort
-	answer_now     &infra.AnswerNowRegistry = infra.new_answer_now_registry(infra.default_answer_now_max_entries)
-	branch_memo    &infra.BranchReadoutMemo = infra.new_branch_readout_memo(infra.default_branch_memo_cap)
-	poll_cache     &admin.AdminPollCache    = admin.new_admin_poll_cache()
-	mcp_ctx_tmpl   mcp.McpCtx
-	bind_mu        sync.Mutex
-	callbacks_bound_ptr voidptr
+	loop_breaker           contracts.LoopBreakerPort
+	answer_now             &infra.AnswerNowRegistry = infra.new_answer_now_registry(infra.default_answer_now_max_entries)
+	branch_memo            &infra.BranchReadoutMemo = infra.new_branch_readout_memo(infra.default_branch_memo_cap)
+	poll_cache             &admin.AdminPollCache    = admin.new_admin_poll_cache()
+	mcp_ctx_tmpl           mcp.McpCtx
+	bind_mu                sync.Mutex
+	callbacks_bound_ptr    voidptr
 }
 
 pub fn parse_tenant_quotas_env(raw_tq string) ![]security.TenantKeyQuota {
@@ -547,7 +547,7 @@ fn parse_scoped_api_keys_env(raw_sk string) !security.ScopedApiKeyStore {
 		if trimmed.len == 0 {
 			continue
 		}
-		parts := trimmed.split(':')
+		parts := trimmed.split_nth(':', 3)
 		if parts.len < 3 {
 			return error('malformed entry (expected label:scope:key)')
 		}
@@ -561,7 +561,13 @@ fn parse_scoped_api_keys_env(raw_sk string) !security.ScopedApiKeyStore {
 			'admin' { security.ApiKeyScope.admin }
 			'inference' { security.ApiKeyScope.inference }
 			'read' { security.ApiKeyScope.read }
-			else { return error('unknown scope "${scope_raw}" (expected admin|inference|read)') }
+			else { return error('unknown_scope (expected admin|inference|read)') }
+		}
+		if store.keys.len >= security.max_scoped_api_keys {
+			recognized, _ := store.authorize_status(key, .read)
+			if !recognized {
+				return error('scoped API key store full (max ${security.max_scoped_api_keys})')
+			}
 		}
 		store.register_key(key, [scope], label)
 	}

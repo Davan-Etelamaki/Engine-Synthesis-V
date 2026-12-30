@@ -36,9 +36,9 @@ pub:
 	has_cfg      bool
 	// Owner-thread-only reads (I1); nil => callee fails open to default_admit.
 	adm         &infra.AdmissionAccounting = unsafe { nil }
-	sched       &Scheduler           = unsafe { nil }
-	forced_sink ForcedSink           = unsafe { nil }
-	loop_ref    &OwnerLoop           = unsafe { nil } // I1 owner-thread victim bookkeeping
+	sched       &Scheduler                 = unsafe { nil }
+	forced_sink ForcedSink                 = unsafe { nil }
+	loop_ref    &OwnerLoop                 = unsafe { nil } // I1 owner-thread victim bookkeeping
 }
 
 // AdmissionFn maps a step-boundary snapshot to admitted job ids.
@@ -99,19 +99,19 @@ pub:
 // OwnerCmd — the only way into scheduler state for non-owner threads.
 pub struct OwnerCmd {
 pub:
-	kind          CmdKind
-	req           SubmitReq            // .submit payload
-	job_id        int                  // .cancel / .preempt target
+	kind              CmdKind
+	req               SubmitReq            // .submit payload
+	job_id            int                  // .cancel / .preempt target
 	ack               chan int             // legacy reply: job id (negative = rejected)
 	out_slot          chan chan StepOutput // legacy out-channel slot
 	submit_result     chan SubmitAckResult // typed reply (preferred; zero nil-chan hazard)
 	use_submit_result bool                 // true when submit_result carries the .submit reply
-	work          ?fn ()               // .barrier synchronous callback executed on owner thread
-	done        chan bool            // .barrier completion signal
-	ctrl_job    ControlJob           // .control_job inline non-draining job
-	ctrl_result chan ControlJobResult
-	deadline_ms i64 // legacy unix ms deadline; anchored to monotonic clock; 0 = no deadline
-	deadline_ns i64 // monotonic deadline (time.sys_mono_now() domain); 0 = unset
+	work              ?fn ()               // .barrier synchronous callback executed on owner thread
+	done              chan bool            // .barrier completion signal
+	ctrl_job          ControlJob           // .control_job inline non-draining job
+	ctrl_result       chan ControlJobResult
+	deadline_ms       i64 // legacy unix ms deadline; anchored to monotonic clock; 0 = no deadline
+	deadline_ns       i64 // monotonic deadline (time.sys_mono_now() domain); 0 = unset
 }
 
 @[heap]
@@ -129,16 +129,16 @@ mut:
 	mode               SchedMode
 	step_no            i64 // atomic counter
 	admit_fn           AdmissionFn = unsafe { nil } // always set by new_owner_loop; nil default satisfies the fn-field notice
-	forced_sink ForcedSink = unsafe { nil } // §2 preemption hook for forced admits
-	on_retire   ?fn (int)
-	outs        map[int]chan StepOutput // job_id -> out-channel (I1)
-	waiting     []int                   // waiting FIFO (§2)
+	forced_sink        ForcedSink  = unsafe { nil } // §2 preemption hook for forced admits
+	on_retire          ?fn (int)
+	outs               map[int]chan StepOutput // job_id -> out-channel (I1)
+	waiting            []int                   // waiting FIFO (§2)
 pub mut:
 	pending map[int]SubmitReq // deferred-admit requests (I1)
 mut:
 	// §2 preemption discipline: at most one steal per victim before checkpoint.
-	checkpointed map[int]bool
-	forced_debt  i64 // atomic unresolved §2 preemption debt
+	checkpointed             map[int]bool
+	forced_debt              i64 // atomic unresolved §2 preemption debt
 	adm                      &infra.AdmissionAccounting = unsafe { nil } // owner-thread-only (I5)
 	ecu                      telemetry.AdaptiveEcu
 	nvml                     telemetry.NvmlProbe
@@ -153,17 +153,17 @@ mut:
 	nvml_sampler_interval_ms i64 = 2000
 	ecu_last_action          telemetry.EcuAction
 	// Double-buffered overlap scheduler (D8-01) and pre-admission cancel set (D8-04).
-	overlap             infra.OverlapScheduler
+	overlap               infra.OverlapScheduler
 	last_host_launch_ns   i64
 	last_step_dur_ns      i64
 	last_lead_ns          i64
 	last_preemptions_seen u64
 	cancelled_wait        map[int]bool
-	retired_jobs       map[int]bool // bounded idempotent receiver set
-	retired_order      []int
-	inbox_senders      i64 // atomic in-flight sender count (lock-free close fence)
-	dropped_full_total i64 // atomic counter
-	ctrl_jobs_total    i64 // atomic counter
+	retired_jobs          map[int]bool // bounded idempotent receiver set
+	retired_order         []int
+	inbox_senders         i64 // atomic in-flight sender count (lock-free close fence)
+	dropped_full_total    i64 // atomic counter
+	ctrl_jobs_total       i64 // atomic counter
 	// Reusable per-tick scratch buffers to avoid heap allocations on the hot path.
 	running_buf        []int
 	stage_pre_buf      []int
@@ -404,15 +404,11 @@ fn (mut o OwnerLoop) send_cmd_if_open(cmd &OwnerCmd) bool {
 				stdatomic.sub_i64(&o.inbox_senders, 1)
 				return true
 			}
-			else {}
+			else {
+			}
 		}
 		stdatomic.sub_i64(&o.inbox_senders, 1)
-		if spins < 4 {
-			spins++
-			sys.sched_yield()
-		} else {
-			time.sleep(50 * time.microsecond)
-		}
+		spins = adaptive_backoff_wait(spins)
 	}
 	return false
 }
@@ -595,8 +591,10 @@ pub fn (mut o OwnerLoop) stop() {
 			stdatomic.add_i64(&o.inbox_senders, 1)
 			if !o.is_closed() {
 				select {
-					o.inbox <- OwnerCmd{ kind: .shutdown } {}
-					else {}
+					o.inbox <- OwnerCmd{ kind: .shutdown } {
+					}
+					else {
+					}
 				}
 			}
 			stdatomic.sub_i64(&o.inbox_senders, 1)
@@ -1145,12 +1143,7 @@ fn (mut o OwnerLoop) run() {
 	mut warned_wait := false
 	wait_warn_ns := time.sys_mono_now() + i64(time.second)
 	for stdatomic.load_i64(&o.inbox_senders) > 0 {
-		if wait_spins < 4 {
-			wait_spins++
-			sys.sched_yield()
-		} else {
-			time.sleep(50 * time.microsecond)
-		}
+		wait_spins = adaptive_backoff_wait(wait_spins)
 		if !warned_wait && time.sys_mono_now() >= wait_warn_ns {
 			warned_wait = true
 			eprintln('[owner_loop] WARN: teardown waiting >1s for inbox_senders=${stdatomic.load_i64(&o.inbox_senders)}')

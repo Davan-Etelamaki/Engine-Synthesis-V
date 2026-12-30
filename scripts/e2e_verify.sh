@@ -12,7 +12,7 @@ else
 	MODEL_EXPLICIT=0
 	MODEL_NAME="engine-synthesis"
 fi
-API_KEY="${API_KEY:-}"
+API_KEY="${API_KEY:-${ESV_API_KEY:-}}"
 CURL_TIMEOUT="${CURL_TIMEOUT:-120}"
 MODE="all"
 OVERLAP_LANES="${OVERLAP_LANES:-2}"
@@ -87,8 +87,8 @@ E2E_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${E2E_SCRIPT_DIR}/.." && pwd)"
 
 # Receipt file for each e2e mode. ONLY full mode ("all") is the hash-bound live
-# behavioral receipt consumed by review_receipt_gate.sh; subset modes (notably
-# --prod-matrix, invoked by promote_prod.sh after the swap) MUST write distinct
+# behavioral receipt consumed by review_receipt_gate.sh; subset modes (e.g.
+# optional --prod-matrix override in promote_prod.sh) MUST write distinct
 # receipts so they can never delete or overwrite the bound all-mode receipt.
 e2e_receipt_filename_for_mode() {
 	local mode="$1"
@@ -193,7 +193,7 @@ fi
 
 # A real run starts by invalidating any stale receipt FOR ITS OWN MODE ONLY; a crash
 # or abort must never leave a prior GREEN receipt for this mode behind. Subset modes
-# (e.g. --prod-matrix from promote_prod.sh) use distinct receipt files and must not
+# (e.g. optional --prod-matrix override) use distinct receipt files and must not
 # delete the hash-bound all-mode receipt consumed by review_receipt_gate.sh.
 E2E_RECEIPT_NAME="$(e2e_receipt_filename_for_mode "$MODE")" || {
 	echo "[e2e_verify] FAIL: unsupported mode '${MODE}' for receipt emission" >&2

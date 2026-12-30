@@ -412,7 +412,7 @@ __global__ __launch_bounds__(256, 3) void gr_readout_reg480_int8_kernel(
         if (lane == 0) sh.up.warps[warp] = local_max;
         __syncthreads();
         const float block_max = fmaxf(fmaxf(sh.up.warps[0], sh.up.warps[1]), sh.up.warps[2]);
-        const float t_sc = __half2float(__float2half_rn(block_max * (1.0f / 127.0f)));
+        const float t_sc = __half2float(__float2half_rn(es_internal::es_fdiv127_rn_fast(block_max)));
         const float inv_t_sc = (t_sc > 0.0f) ? __fdividef(1.0f, t_sc) : 0.0f;
         if (tid == 0) sh.up.t_sc[0] = t_sc;
         if (tid < 80) {
@@ -468,7 +468,7 @@ __global__ __launch_bounds__(256, 3) void gr_readout_reg480_int8_kernel(
             if (lane == 0) sh.up.warps[warp] = local_max;
             __syncthreads();
             const float block_max = fmaxf(fmaxf(sh.up.warps[0], sh.up.warps[1]), sh.up.warps[2]);
-            const float t_sc = __half2float(__float2half_rn(block_max * (1.0f / 127.0f)));
+            const float t_sc = __half2float(__float2half_rn(es_internal::es_fdiv127_rn_fast(block_max)));
             const float inv_t_sc = (t_sc > 0.0f) ? __fdividef(1.0f, t_sc) : 0.0f;
             if (tid == 0) g_bf_t_sc[r] = t_sc;
             if (tid < 80) {

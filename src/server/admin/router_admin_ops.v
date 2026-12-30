@@ -851,7 +851,8 @@ pub fn (mut a AdminHandler) handle_telemetry(req http.Request) http.Response {
 	mut ecu_ptr := a.ecu
 	a.mu.unlock()
 	ecu_act := if ecu_ptr != unsafe { nil } {
-		ecu_ptr.evaluate_with_mode(telemetry.parse_power_mode(cfg.power_mode), nvml_s.temp_c, active, false)
+		ecu_ptr.evaluate_with_mode(telemetry.parse_power_mode(cfg.power_mode), nvml_s.temp_c,
+			cfg.max_batch_size, false)
 	} else {
 		telemetry.EcuAction{ reason: 'unavailable' }
 	}

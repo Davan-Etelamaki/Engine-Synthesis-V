@@ -334,6 +334,10 @@ fn (mut m NemoChonkEngine) run_nemochonk_mtp_graph_body(depth int, stream cuda.S
 	sm_scale := f32(1.0 / math.sqrt(f64(hd)))
 
 	for step := 0; step < depth; step++ {
+		// Captured graph cannot host-branch on out_tok_ptr == -1 between steps;
+		// embed_lookup_f16 / nc_embed_lookup_int8_w32_f16 zero-fill tok < 0 (no OOB),
+		// and propose_nemochonk_mtp_draft_graphed validates every token >= 0 before
+		// committing mtp_dsa_kv_lens or clearing pending_mtp_valid.
 		tok_in_ptr := if step == 0 {
 			m.nc.io.d_token_ids
 		} else {
@@ -734,14 +738,6 @@ fn (mut m NemoChonkEngine) propose_nemochonk_mtp_draft_graphed(next_tok u32, dep
 		entry = m.nc.graphs.mtp_graph.get_or_alloc(key)!
 	}
 	_ := m.nc.graphs.mtp_graph.launch_entry(mut entry, key, depth, 0, &m.streams)!
-	// Only step 0 advances mtp_dsa_kv_lens and clears pending_mtp_valid; commit immediately after launch.
-	if slot_id < m.nc.dsa.mtp_dsa_kv_lens.len {
-		m.nc.dsa.mtp_dsa_kv_lens[slot_id] = base_pos + 1
-	}
-	if slot_id < m.nc.slots.pending_mtp_valid.len {
-		m.nc.slots.pending_mtp_valid[slot_id] = false
-	}
-
 	out_bytes := u64(depth) * 4
 	nc_check(cuda.memcpy_async(voidptr(m.nc.io.h_pinned_mtp_out), voidptr(m.nc.io.d_mtp_out_ids),
 		out_bytes, cuda.cuda_memcpy_device_to_host, stream), 'memcpy_async(mtp_graph_out)')!
@@ -749,11 +745,18 @@ fn (mut m NemoChonkEngine) propose_nemochonk_mtp_draft_graphed(next_tok u32, dep
 	mut out := []u32{cap: depth}
 	for s := 0; s < depth; s++ {
 		t := unsafe { m.nc.io.h_pinned_mtp_out[s] }
-		if t >= 0 {
-			out << u32(t)
-		} else {
-			break
+		if t < 0 {
+			// Reject entire draft without committing mtp_dsa_kv_lens or clearing pending_mtp_valid.
+			return error('propose_nemochonk_mtp_draft_graphed: argmax returned invalid sentinel token ${t} (all-NaN logits at step=${s} slot=${slot_id} base_pos=${base_pos})')
 		}
+		out << u32(t)
+	}
+	// Only step 0 advances mtp_dsa_kv_lens and clears pending_mtp_valid; commit after validation.
+	if slot_id < m.nc.dsa.mtp_dsa_kv_lens.len {
+		m.nc.dsa.mtp_dsa_kv_lens[slot_id] = base_pos + 1
+	}
+	if slot_id < m.nc.slots.pending_mtp_valid.len {
+		m.nc.slots.pending_mtp_valid[slot_id] = false
 	}
 	return out
 }

@@ -610,7 +610,7 @@ fn skip_ansi_csi_tail(s string, start int) int {
 fn skip_ansi_osc_tail(s string, start int) int {
 	mut j := start
 	for j < s.len {
-		if s[j] == 0x07 {
+		if s[j] == 0x07 || s[j] == 0x9C {
 			return j + 1
 		}
 		if s[j] == 0x1B && j + 1 < s.len && s[j + 1] == `\\` {
@@ -618,6 +618,16 @@ fn skip_ansi_osc_tail(s string, start int) int {
 		}
 		if s[j] == `\\` && j + 1 < s.len && s[j + 1] == `a` {
 			return j + 2
+		}
+		if s[j] >= 0x80 {
+			cp, seq_len := decode_diag_utf8(s, j)
+			if seq_len > 0 {
+				if cp == 0x9C {
+					return j + seq_len
+				}
+				j += seq_len
+				continue
+			}
 		}
 		esc_len := match_escaped_esc_prefix(s, j)
 		if esc_len > 0 && j + esc_len < s.len && s[j + esc_len] == `\\` {
@@ -652,6 +662,30 @@ fn strip_ansi_osc_only(raw string) string {
 			i++
 			continue
 		}
+		if raw[i] >= 0x80 {
+			cp, seq_len := decode_diag_utf8(raw, i)
+			if seq_len > 0 {
+				if cp == 0x9B {
+					i = skip_ansi_csi_tail(raw, i + seq_len)
+					continue
+				}
+				if cp == 0x9D {
+					i = skip_ansi_osc_tail(raw, i + seq_len)
+					continue
+				}
+				sb.write_string(raw[i..i + seq_len])
+				i += seq_len
+				continue
+			}
+			if raw[i] == 0x9B || raw[i] == 0x9D {
+				i = if raw[i] == 0x9B {
+					skip_ansi_csi_tail(raw, i + 1)
+				} else {
+					skip_ansi_osc_tail(raw, i + 1)
+				}
+				continue
+			}
+		}
 		esc_len := match_escaped_esc_prefix(raw, i)
 		if esc_len > 0 && i + esc_len < raw.len {
 			nxt := raw[i + esc_len]
@@ -670,14 +704,22 @@ fn strip_ansi_osc_only(raw string) string {
 	return sb.str()
 }
 
-// strip_ansi_and_osc_escapes removes raw (\x1b[, \x1b]) and escaped (\033, \u001b,
-// \x1b, \e, \27) ANSI/OSC terminal escape sequences from log and tool outputs
-// and applies recursive Rule-43 secret redaction.
+pub const max_diagnostic_chars = 256
+
+// escape_unsafe_diagnostic_chars escapes C0/C1, Cf, Cs, Zl/Zp, Default_Ignorable_Code_Point,
+// and invalid UTF-8 bytes into single-line ASCII escapes capped at 256 chars (+ ellipsis).
+pub fn escape_unsafe_diagnostic_chars(raw string) string {
+	return escape_unsafe_diagnostic_runes(raw, max_diagnostic_chars, false)
+}
+
+// strip_ansi_and_osc_escapes removes raw (\x1b[, \x1b], C1 0x9B/0x9D) and escaped
+// (\033, \u001b, \x1b, \e, \27) ANSI/OSC escapes, escapes remaining unsafe control/bidi
+// characters, and applies recursive Rule-43 secret redaction.
 pub fn strip_ansi_and_osc_escapes(raw string) string {
 	if raw.len == 0 {
 		return raw
 	}
-	return redact_sensitive_payload(strip_ansi_osc_only(raw), unsafe { nil })
+	return redact_sensitive_payload(escape_unsafe_diagnostic_runes(strip_ansi_osc_only(raw), 0, true), unsafe { nil })
 }
 
 const max_redact_recursion_depth = 8

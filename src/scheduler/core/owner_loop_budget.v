@@ -6,6 +6,7 @@ module core
 
 import config
 import scheduler.infra
+import sys
 import time
 
 struct MonotonicClockAnchor {
@@ -699,4 +700,28 @@ fn idle_coalesce_window_ns(last_lead_ns i64) i64 {
 		return last_lead_ns
 	}
 	return idle_burst_coalesce_ns
+}
+
+// adaptive_backoff_sleep_ns returns 0 for the first 8 spins (yield), then backs
+// off exponentially from 100 us to 1 ms to avoid <100 us timer-slack sleeps.
+fn adaptive_backoff_sleep_ns(spins int) i64 {
+	if spins < 8 {
+		return 0
+	}
+	shift := spins - 8
+	if shift >= 4 {
+		return 1_000_000
+	}
+	ns := i64(100_000) << shift
+	return if ns > 1_000_000 { i64(1_000_000) } else { ns }
+}
+
+fn adaptive_backoff_wait(spins int) int {
+	wait_ns := adaptive_backoff_sleep_ns(spins)
+	if wait_ns == 0 {
+		sys.sched_yield()
+	} else {
+		time.sleep(time.Duration(wait_ns))
+	}
+	return if spins < 12 { spins + 1 } else { 12 }
 }

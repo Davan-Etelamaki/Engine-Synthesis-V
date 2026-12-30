@@ -100,6 +100,46 @@ fn reject_busy_conn(mut conn net.TcpConn, ext_chain &telemetry.RequestExtensionC
 	ext_chain.run_complete(rctx, 503, 0.0)
 }
 
+struct ShutdownAwaitPlan {
+	wg_done       chan bool
+	watchdog_done chan bool
+	owner_done    chan bool
+	has_owner     bool
+}
+
+fn signal_shutdown_all(mut listener net.TcpListener, conn_jobs chan &TcpConnJob, fast_jobs chan &TcpConnJob, mut handler srv_http.Handler, mut conn_wg sync.WaitGroup, watchdog_stop chan bool, watchdog_done chan bool) ShutdownAwaitPlan {
+	listener.close() or { eprintln('[engine-synthesis] warning: listener close failed: ${err}') }
+	conn_jobs.close()
+	fast_jobs.close()
+	if handler.image_st != unsafe { nil } {
+		image_routes.request_image_gen_interrupt(mut handler.image_st)
+	}
+	signaled_conns := handler.shutdown_active_conns()
+	stdatomic.store_u64(&handler.rss_watchdog_stopping, 1)
+	_ = try_send_bool(watchdog_stop)
+	has_owner := handler.owner != unsafe { nil }
+	owner_done := chan bool{cap: 1}
+	if has_owner {
+		mut owner_ptr := handler.owner
+		spawn fn [mut owner_ptr, owner_done] () {
+			owner_ptr.stop()
+			owner_done <- true
+		}()
+	}
+	println('[engine-synthesis] shutdown: active conns signaled (${signaled_conns})')
+	wg_done := chan bool{cap: 1}
+	spawn fn [mut conn_wg, wg_done] () {
+		conn_wg.wait()
+		wg_done <- true
+	}()
+	return ShutdownAwaitPlan{
+		wg_done:       wg_done
+		watchdog_done: watchdog_done
+		owner_done:    owner_done
+		has_owner:     has_owner
+	}
+}
+
 fn abort_shutdown_live_subsystem(msg string) {
 	eprintln('[engine-synthesis] warning: ${msg}; skipping unsafe teardown of live resources')
 	exit(1)
@@ -1307,38 +1347,16 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 	}
 	handler.sched.stage_prof.nvtx.pop_range()
 	println('[engine-synthesis] shutdown signal received; draining and closing resources')
-	listener.close() or { eprintln('[engine-synthesis] warning: listener close failed: ${err}') }
-	conn_jobs.close()
-	fast_jobs.close()
-	image_routes.request_image_gen_interrupt(mut handler.image_st)
-	signaled_conns := handler.shutdown_active_conns()
-	println('[engine-synthesis] shutdown: active conns signaled (${signaled_conns})')
-	wg_done := chan bool{cap: 1}
-	spawn fn [mut conn_wg, wg_done] () {
-		conn_wg.wait()
-		wg_done <- true
-	}()
-	conns_drained := await_done(wg_done, 6 * time.second, '[engine-synthesis] shutdown: conn_wg drained', '[engine-synthesis] warning: conn_wg drain timed out after 6s')
-	if !conns_drained {
+	plan := signal_shutdown_all(mut listener, conn_jobs, fast_jobs, mut handler, mut conn_wg,
+		watchdog_stop, watchdog_done)
+	if !await_done(plan.wg_done, 6 * time.second, '[engine-synthesis] shutdown: conn_wg drained', '[engine-synthesis] warning: conn_wg drain timed out after 6s') {
 		abort_shutdown_live_subsystem('connection workers still live; persist_long_lived_on_shutdown skipped to avoid racing live workers')
 	}
-	stdatomic.store_u64(&handler.rss_watchdog_stopping, 1)
-	_ = try_send_bool(watchdog_stop)
-	watchdog_stopped := await_done(watchdog_done, 5 * time.second, '', '[engine-synthesis] warning: watchdog shutdown timed out after 5s')
-	if !watchdog_stopped {
+	if !await_done(plan.watchdog_done, 5 * time.second, '', '[engine-synthesis] warning: watchdog shutdown timed out after 5s') {
 		abort_shutdown_live_subsystem('RSS watchdog still live; persist_long_lived_on_shutdown skipped to avoid racing watchdog')
 	}
-	if handler.owner != unsafe { nil } {
-		owner_done := chan bool{cap: 1}
-		mut owner_ptr := handler.owner
-		spawn fn [mut owner_ptr, owner_done] () {
-			owner_ptr.stop()
-			owner_done <- true
-		}()
-		owner_stopped := await_done(owner_done, 12 * time.second, '[engine-synthesis] shutdown: owner stopped', '[engine-synthesis] warning: owner stop timed out after 12s')
-		if !owner_stopped {
-			abort_shutdown_live_subsystem('owner loop still live; persist_long_lived_on_shutdown skipped to avoid racing owner loop')
-		}
+	if plan.has_owner && !await_done(plan.owner_done, 12 * time.second, '[engine-synthesis] shutdown: owner stopped', '[engine-synthesis] warning: owner stop timed out after 12s') {
+		abort_shutdown_live_subsystem('owner loop still live; persist_long_lived_on_shutdown skipped to avoid racing owner loop')
 	}
 	handler.owner = unsafe { nil }
 	handler.close_resources()

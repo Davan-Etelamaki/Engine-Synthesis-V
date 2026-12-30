@@ -3,7 +3,6 @@ module runtime
 import cuda
 import math
 import model.qwen4.infra
-import sync
 
 // MtpWindow tracks a sliding local KV anchor for the MTP draft head so
 // long-context prompts (32K-256K+) re-anchor cleanly onto the most recent
@@ -828,10 +827,7 @@ pub fn (mut rt Qwen4MtpRuntime) forward_mtp_draft(hidden_ptr voidptr, prev_token
 			// Warm up once un-captured so lazy device scratches initialize before graph capture.
 			mut capturing_mtp := can_mtp_graph && !m.mtp_head.step_graph_captured && rt.hot_cache.step_graph_warmed
 			if capturing_mtp {
-				if m.graph_runner.capture_mu == unsafe { nil } {
-					m.graph_runner.capture_mu = sync.new_mutex()
-				}
-				m.graph_runner.capture_mu.lock()
+				m.graph_runner.lock_capture()
 				mtp_capture_locked = true
 				if m.mtp_head.step_graph_captured {
 					capturing_mtp = false
@@ -1176,6 +1172,11 @@ pub fn (mut rt Qwen4MtpRuntime) forward_mtp_draft(hidden_ptr voidptr, prev_token
 		} else if d2h_bytes > 0 {
 			m.streams.dma_d2h_sync(drafts.data, voidptr(m.mtp_head.draft_tok_buf), d2h_bytes)
 		}
+		for si, dt in drafts {
+			if dt < 0 {
+				return error('qwen4_mtp: invalid argmax sentinel token ${dt} (all-NaN logits at draft idx ${si})')
+			}
+		}
 		if bsz == 1 && m.cfg.spec_adapt_k && m.ensure_spec_bucket_buffers() && drafts.len > 0 {
 			rc_sb := cuda.spec_select_bucket_dev(m.ptrs.d_spec_bucket, m.ptrs.d_spec_conf, drafts.len, rt.dflash.confidence_thresh, voidptr(m.streams.compute))
 			if rc_sb != 0 {
@@ -1190,7 +1191,7 @@ pub fn (mut rt Qwen4MtpRuntime) forward_mtp_draft(hidden_ptr voidptr, prev_token
 		if bsz == 1 && rt.dflash.loaded && drafts.len > 1 {
 			mut cand := []u32{cap: drafts.len}
 			for t in drafts {
-				cand << u32(if t >= 0 { t } else { 0 })
+				cand << u32(t)
 			}
 			kept_toks, _ := rt.dflash.propose_block(cand, []f32{}, []f32{})
 			if kept_toks.len > 0 && kept_toks.len < drafts.len {

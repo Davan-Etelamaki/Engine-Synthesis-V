@@ -25,7 +25,13 @@ const storage_name_max = 255
 
 fn unique_temp_path(target_path string) string {
 	trimmed := target_path.trim_right('/')
-	cleaned := if trimmed.len > 0 { trimmed } else if target_path.len > 0 { '/' } else { '' }
+	cleaned := if trimmed.len > 0 {
+		trimmed
+	} else if target_path.len > 0 {
+		'/'
+	} else {
+		''
+	}
 	d := os.dir(cleaned)
 	dir := if d.len > 0 { d } else { '.' }
 	leaf := '.${os.getpid()}.${random_hex_12()}.tmp'
@@ -197,7 +203,7 @@ fn crc32c_ptr(ptr &u8, length int) u32 {
 	if length <= 0 || ptr == unsafe { nil } {
 		return 0
 	}
-	$if (amd64 && sse42_crc32c ? ) || arm64_crc32c ? {
+	$if (amd64 && sse42_crc32c ?) || arm64_crc32c ? {
 		return sys.crc32c_hw(ptr, u64(length))
 	}
 	return sys.crc32c_ptr(ptr, length)
@@ -258,21 +264,21 @@ pub:
 
 pub struct DiskTierStats {
 pub:
-	total_pages          int
-	used_bytes           u64
-	max_bytes            u64
-	segment_count        int
-	hits                 u64
-	misses               u64
-	writes               u64
-	evictions            u64
-	flushes              u64
-	admit_after          int
-	admission_admitted   u64
-	admission_rejected   u64
-	branch_anchor_admits u64
-	io_uring_reads       u64
-	io_uring_fallbacks   u64
+	total_pages               int
+	used_bytes                u64
+	max_bytes                 u64
+	segment_count             int
+	hits                      u64
+	misses                    u64
+	writes                    u64
+	evictions                 u64
+	flushes                   u64
+	admit_after               int
+	admission_admitted        u64
+	admission_rejected        u64
+	branch_anchor_admits      u64
+	io_uring_reads            u64
+	io_uring_fallbacks        u64
 	range_cache_hits          u64
 	range_cache_bytes         u64
 	range_cache_invalidations u64
@@ -294,63 +300,64 @@ pub:
 	max_mb     int
 	format_ver int = 6
 pub mut:
-	namespace_hash        u64
-	segments              []DiskSegment
-	seg_idx               map[int]int
-	live_page_count       map[int]int
-	page_index            map[u64]PageLoc
-	lru_prev              map[u64]u64
-	lru_next              map[u64]u64
-	lru_head              u64
-	lru_tail              u64
-	lru_len               int
-	seg_fds               map[int]int
-	fd_pool               BoundedSegFdPool = new_bounded_seg_fd_pool(default_seg_fd_pool_cap)
-	in_flight_reads       map[int]int
-	deferred_close_fds    map[int][]int
-	deferred_unlink_paths map[int]string
-	cur_seg_id            int
-	cur_seg_off           u64
-	flushed_pages         u64
-	used_bytes            u64
-	access_tick           u64
-	hits                  u64
-	misses                u64
-	writes                u64
-	evictions             u64
-	flushes               u64
-	corrupt_purges        u64
-	use_o_direct          bool
-	o_direct_fallback     bool
-	verify_sha256         bool
-	demand_reads_active   int
-	write_yields          u64
-	lock_fd               int = -1
-	gen_pin               SessionGenerationPin
-	admit_after           int = 2
-	admission_hits        map[u64]u32
-	branch_anchors        map[u64]bool
-	admission_admitted    u64
-	admission_rejected    u64
-	branch_anchor_admits  u64
-	io_uring_reads        u64
-	io_uring_fallbacks    u64
-	echo_stats            EchoPrefetchStats
+	namespace_hash            u64
+	segments                  []DiskSegment
+	seg_idx                   map[int]int
+	live_page_count           map[int]int
+	page_index                map[u64]PageLoc
+	lru_prev                  map[u64]u64
+	lru_next                  map[u64]u64
+	lru_head                  u64
+	lru_tail                  u64
+	lru_len                   int
+	seg_fds                   map[int]int
+	fd_pool                   BoundedSegFdPool = new_bounded_seg_fd_pool(default_seg_fd_pool_cap)
+	in_flight_reads           map[int]int
+	deferred_close_fds        map[int][]int
+	deferred_unlink_paths     map[int]string
+	cur_seg_id                int
+	cur_seg_off               u64
+	flushed_pages             u64
+	used_bytes                u64
+	access_tick               u64
+	hits                      u64
+	misses                    u64
+	writes                    u64
+	evictions                 u64
+	flushes                   u64
+	corrupt_purges            u64
+	use_o_direct              bool
+	o_direct_fallback         bool
+	verify_sha256             bool
+	demand_reads_active       int
+	write_yields              u64
+	lock_fd                   int = -1
+	gen_pin                   SessionGenerationPin
+	admit_after               int = 2
+	admission_hits            map[u64]u32
+	branch_anchors            map[u64]bool
+	admission_admitted        u64
+	admission_rejected        u64
+	branch_anchor_admits      u64
+	io_uring_reads            u64
+	io_uring_fallbacks        u64
+	echo_stats                EchoPrefetchStats
 	range_cache_active        bool
 	range_cache               RangeReadCache = new_range_read_cache(RangeCacheConfig{})
 	range_cache_invalidations u64
 	range_cache_displacements u64
 	anchor_spills_drained     u64
-	prefetch_ring         DiskPrefetchRing = new_disk_prefetch_ring(4)
-	uring                 PersistentIoUring
-	aead                  ColdTierAeadContext
-	aead_load_blocked     bool
-	aligned_pool_mu       &sync.Mutex = sync.new_mutex()
-	aligned_ring          AlignedRingAllocator
-	aligned_pool          []AlignedBounceBuf
-	io_prio_mu            &sync.Mutex = sync.new_mutex()
-	index_persist_mu      &sync.Mutex = sync.new_mutex()
-	mu                    &sync.RwMutex = sync.new_rwmutex()
+	prefetch_ring             DiskPrefetchRing = new_disk_prefetch_ring(4)
+	uring                     PersistentIoUring
+	aead                      ColdTierAeadContext
+	aead_load_blocked         bool
+	allow_legacy_index        bool
+	aligned_pool_mu           &sync.Mutex = sync.new_mutex()
+	aligned_ring              AlignedRingAllocator
+	aligned_pool              []AlignedBounceBuf
+	io_prio_mu                &sync.Mutex   = sync.new_mutex()
+	index_persist_mu          &sync.Mutex   = sync.new_mutex()
+	mu                        &sync.RwMutex = sync.new_rwmutex()
 }
 
 pub struct DiskTierConfig {
@@ -359,6 +366,8 @@ pub:
 	max_mb          int
 	enable_o_direct bool
 	key_hex         string
+	// allow_legacy_index permits loading unauthenticated ESDTIDX3..5 indexes for migration; opening does not auto-persist ESDTIDX6 until a subsequent persist.
+	allow_legacy_index bool
 }
 
 struct DiskTierEnvState {
@@ -439,6 +448,7 @@ pub fn new_disk_tier_with_config(cfg DiskTierConfig) DiskTier {
 		deferred_close_fds:    map[int][]int{}
 		deferred_unlink_paths: map[int]string{}
 		use_o_direct:          enable_o_direct
+		allow_legacy_index:    cfg.allow_legacy_index
 		lock_fd:               -1
 		admit_after:           2
 		admission_hits:        map[u64]u32{}
@@ -582,15 +592,25 @@ fn (mut dt DiskTier) lru_pop_head_locked() u64 {
 }
 
 fn (mut dt DiskTier) acquire_aligned_buf(need int) (voidptr, int) {
-	aligned_need := int(align4k(u64(need)))
+	align := o_direct_align_bytes()
+	if align == 0 || align > u64(0x7fffffff) || need <= 0 || u64(need) > u64(0x7fffffff) - (align - 1) {
+		return unsafe { nil }, 0
+	}
+	align_mask := align - 1
+	aligned_need_u64 := (u64(need) + align_mask) & ~align_mask
+	aligned_need := int(aligned_need_u64)
 	dt.aligned_pool_mu.@lock()
 	ring_ptr, ring_cap := dt.aligned_ring.acquire(aligned_need)
 	if ring_ptr != unsafe { nil } {
-		dt.aligned_pool_mu.unlock()
-		return ring_ptr, ring_cap
+		if (u64(ring_ptr) & align_mask) == 0 {
+			dt.aligned_pool_mu.unlock()
+			return ring_ptr, ring_cap
+		}
+		dt.aligned_ring.release(ring_ptr)
 	}
 	for i := 0; i < dt.aligned_pool.len; i++ {
-		if dt.aligned_pool[i].cap >= aligned_need {
+		if dt.aligned_pool[i].cap >= aligned_need
+			&& (u64(dt.aligned_pool[i].ptr) & align_mask) == 0 {
 			b := dt.aligned_pool[i]
 			last := dt.aligned_pool.len - 1
 			if i != last {
@@ -602,7 +622,7 @@ fn (mut dt DiskTier) acquire_aligned_buf(need int) (voidptr, int) {
 		}
 	}
 	dt.aligned_pool_mu.unlock()
-	pm_rc, abuf := sys.posix_memalign(u64(4096), u64(aligned_need))
+	pm_rc, abuf := sys.posix_memalign(align, aligned_need_u64)
 	if pm_rc == 0 && abuf != unsafe { nil } {
 		return abuf, aligned_need
 	}
@@ -966,6 +986,10 @@ fn (mut dt DiskTier) load_index_locked() {
 	is_v4 := magic == disk_tier_index_magic_v4
 	is_v3 := magic == disk_tier_index_magic_v3
 	if !is_v6 && !is_v5 && !is_v4 && !is_v3 {
+		return
+	}
+	if (is_v5 || is_v4 || is_v3) && !dt.allow_legacy_index {
+		eprintln('[disk_tier] WARN: refusing unauthenticated legacy index (${magic}) in ${idx_path}; set allow_legacy_index=true to migrate')
 		return
 	}
 	if is_v3 && dt.namespace_hash != 0 {
@@ -1370,4 +1394,3 @@ fn (mut dt DiskTier) evict_oldest_segment_locked() bool {
 	dt.cleanup_dead_segments_locked()
 	return true
 }
-

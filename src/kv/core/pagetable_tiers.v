@@ -303,12 +303,14 @@ fn (mut pt PageTable) evict_ram_lru_if_needed(incoming_phash u64) {
 		}
 		if pt.disk_tier != unsafe { nil } {
 			pt.demote_ram_to_disk(oldest_k) or {
-				eprintln('[pagetable] demote_ram_to_disk failed for page ${oldest_k}: ${err}; retaining in RAM')
-				return
+				// Contract (Case C): match evict_ram_for_incoming_bytes — drop un-demotable
+				// entries under budget pressure so RAM usage cannot pin and leak unboundedly.
+				eprintln('[pagetable] demote_ram_to_disk failed for page ${oldest_k}: ${err}; dropping from RAM')
+				pt.drop_ram_evicted_page(oldest_k)
+				u64(0)
 			}
 		} else {
-			pt.ram_delete_page(oldest_k)
-			pt.host_kv_pool.remove_page(oldest_k, 0)
+			pt.drop_ram_evicted_page(oldest_k)
 		}
 		evicted++
 	}
@@ -362,39 +364,48 @@ pub fn (mut pt PageTable) demote_to_ram(phys_id int) !u64 {
 		pt.pages[phys_id].phash = phash
 	}
 	pt.access_tick++
+	if pt.max_ram_bytes > 0 && p.data.len > 0 && u64(p.data.len) > pt.max_ram_bytes {
+		if pt.disk_tier != unsafe { nil } {
+			return pt.demote_to_disk_with_payload(phys_id, p.data)!
+		}
+		return error('RAM tier full (${p.data.len} > ${pt.max_ram_bytes}); refusing eviction for oversized phash ${phash}')
+	}
+	// H269: free RAM page/byte budget strictly before inserting into host_kv_pool or ram_pages.
 	pt.evict_ram_lru_if_needed(phash)
+	if pt.max_ram_bytes > 0 && p.data.len > 0 {
+		pt.evict_ram_for_incoming_bytes(phash, u64(p.data.len), false)
+	}
 	mut stored_in_pool := false
-	if (pt.host_kv_pool.max_host_bytes > 0 || pt.host_kv_pool.resident_budget_pages > 0) && p.data.len > 0 {
-		mut put_ok := true
-		pt.host_kv_pool.put_page(phash, 0, p.data) or {
-			if pt.evict_one_host_kv_page(false) {
-				pt.host_kv_pool.put_page(phash, 0, p.data) or { put_ok = false }
-			} else {
-				put_ok = false
-			}
-		}
-		if put_ok {
-			pt.host_kv_pool.set_page_phash(phash, 0, phash)
-			stored_in_pool = true
-		}
+	pool_configured := pt.host_kv_pool.max_host_bytes > 0 || pt.host_kv_pool.resident_budget_pages > 0
+	if pool_configured && p.data.len > 0 && pt.host_kv_pool.can_ever_fit(u64(p.data.len)) {
+		stored_in_pool = pt.put_page_with_evict(phash, p.data, false)
 	}
 	if p.data.len > 0 && !stored_in_pool {
 		if pt.max_ram_bytes > 0 {
-			pt.evict_ram_for_incoming_bytes(phash, u64(p.data.len), false)
-			old_sz := if old_rp := pt.ram_pages[phash] {
-				u64(if old_rp.byte_len > 0 { old_rp.byte_len } else { old_rp.data.len })
-			} else {
-				u64(0)
-			}
+			old_sz := pt.ram_existing_unpending_bytes(phash, false)
 			live_ram := if pt.ram_bytes_used >= old_sz { pt.ram_bytes_used - old_sz } else { 0 }
 			if u64(p.data.len) > pt.max_ram_bytes || live_ram > pt.max_ram_bytes - u64(p.data.len) {
 				if pt.disk_tier != unsafe { nil } {
-					return pt.demote_to_disk_with_payload(phys_id, p.data)!
+					return pt.demote_to_disk_with_payload(phys_id, p.data) or {
+						pt.cleanup_orphaned_ram_entry(phash)
+						return err
+					}
 				}
+				pt.cleanup_orphaned_ram_entry(phash)
 				return error('RAM tier full (${live_ram} + ${p.data.len} > ${pt.max_ram_bytes}); refusing V-heap retention for phash ${phash}')
 			}
 		}
-		cuda.guard_host_ram_alloc(u64(p.data.len), 'kv.pagetable.ram_tier')!
+		cuda.guard_host_ram_alloc(u64(p.data.len), 'kv.pagetable.ram_tier') or {
+			pt.cleanup_orphaned_ram_entry(phash)
+			return err
+		}
+		if pool_configured {
+			// Clear any prior smaller host_kv_pool entry so reads never return stale data.
+			pt.host_kv_pool.remove_page(phash, 0)
+		}
+	}
+	if !stored_in_pool && p.data.len == 0 && pool_configured {
+		pt.host_kv_pool.remove_page(phash, 0)
 	}
 	pt.ram_insert_page(phash, &ArchivedPage{
 		phash:       phash

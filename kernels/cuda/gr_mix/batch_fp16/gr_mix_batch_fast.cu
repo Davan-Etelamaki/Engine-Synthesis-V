@@ -467,7 +467,7 @@ __global__ __launch_bounds__(256, (UP_CTAS == 160) ? 3 : 2) void gr_readout_batc
         float block_max = 0.0f;
         #pragma unroll
         for (int w = 0; w < 8; ++w) block_max = fmaxf(block_max, sh.up.warps[w]);
-        const float t_sc = __half2float(__float2half_rn(block_max * (1.0f / 127.0f)));
+        const float t_sc = __half2float(__float2half_rn(es_internal::es_fdiv127_rn_fast(block_max)));
         const float inv_t_sc = (t_sc > 0.0f) ? __fdividef(1.0f, t_sc) : 0.0f;
         if (tid == 0) sh.up.t_sc[0] = t_sc;
         #pragma unroll
@@ -590,7 +590,7 @@ __global__ __launch_bounds__(256, (UP_CTAS == 160) ? 3 : 2) void gr_readout_batc
                 float block_max = 0.0f;
                 #pragma unroll
                 for (int w = 0; w < 8; ++w) block_max = fmaxf(block_max, sh.up.warps[w]);
-                const float t_sc = __half2float(__float2half_rn(block_max * (1.0f / 127.0f)));
+                const float t_sc = __half2float(__float2half_rn(es_internal::es_fdiv127_rn_fast(block_max)));
                 const float inv_t_sc = (t_sc > 0.0f) ? __fdividef(1.0f, t_sc) : 0.0f;
                 if (tid == 0) g_bf_t_sc[r] = t_sc;
                 #pragma unroll

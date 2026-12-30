@@ -250,7 +250,7 @@ __global__ void sample_top_k_p_kernel(
 
     if (!isfinite(global_max) || argmax_id < 0) {
         if (tid == 0) {
-            d_out_tokens[b] = 0;
+            d_out_tokens[b] = -1;
             if (d_out_logprobs) d_out_logprobs[b] = 0.0f;
         }
         return;
@@ -1166,7 +1166,7 @@ __global__ void argmax_stage2_kernel(
             sh_val, sh_idx, sh_sum, num_warps,
             &gmax, &gid, &gsum);
         if (tid == 0) {
-            if (d_out_tokens) d_out_tokens[b] = (gid >= 0) ? gid : 0;
+            if (d_out_tokens) d_out_tokens[b] = (gid >= 0) ? gid : -1;
             if (d_out_logprobs) {
                 d_out_logprobs[b] = -logf(fmaxf(gsum, 1e-20f));
             }
@@ -1174,7 +1174,7 @@ __global__ void argmax_stage2_kernel(
     } else {
         sample_block_max_idx<false>(v, idx, sh_val, sh_idx, num_warps, &gmax, &gid);
         if (tid == 0) {
-            if (d_out_tokens) d_out_tokens[b] = (gid >= 0) ? gid : 0;
+            if (d_out_tokens) d_out_tokens[b] = (gid >= 0) ? gid : -1;
         }
     }
 }

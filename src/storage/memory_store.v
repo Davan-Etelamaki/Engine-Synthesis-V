@@ -4,6 +4,7 @@ import crypto.rand
 import encoding.hex
 import math
 import os
+import storage.wal_codec
 import strings
 import sync
 import sys
@@ -12,19 +13,6 @@ import x.json2
 
 const memory_store_max_wal_line_bytes = 16 * 1024 * 1024
 const memory_store_max_wal_file_bytes = u64(256 * 1024 * 1024)
-
-const memory_keywords = [
-	'retrieve_stored_message',
-	'search_stored_messages',
-	'store_memory',
-	'msg_store',
-	'search_memory',
-	'search_stored',
-	'find_stored',
-	'retrieve_stored',
-	'save_memory',
-	'recall_memory',
-]
 
 pub struct MemoryRecord {
 pub mut:
@@ -192,7 +180,7 @@ fn (mut s NativeMemoryStore) open_wal_fd_locked() ! {
 
 pub fn (mut s NativeMemoryStore) store(rec MemoryRecord) !string {
 	s.mu.lock()
-	key := validate_storage_key(rec.storage_key) or {
+	key := wal_codec.validate_storage_key(rec.storage_key) or {
 		s.mu.unlock()
 		return err
 	}
@@ -200,7 +188,7 @@ pub fn (mut s NativeMemoryStore) store(rec MemoryRecord) !string {
 	now_unix := now.unix()
 	mut r := rec
 	r.storage_key = key
-	r.conversation_id = sanitize_conversation_id(r.conversation_id)
+	r.conversation_id = wal_codec.sanitize_conversation_id(r.conversation_id)
 	if r.record_type == '' {
 		r.record_type = 'memory'
 	}
@@ -278,7 +266,7 @@ pub fn (mut s NativeMemoryStore) store(rec MemoryRecord) !string {
 }
 
 pub fn (mut s NativeMemoryStore) retrieve(storage_key string) ?MemoryRecord {
-	validate_storage_key(storage_key) or {
+	wal_codec.validate_storage_key(storage_key) or {
 		eprintln('[memory_store] WARN: retrieve invalid storage key: ${err}')
 		return none
 	}
@@ -360,8 +348,8 @@ pub fn (mut s NativeMemoryStore) retrieve(storage_key string) ?MemoryRecord {
 	return none
 }
 
-pub fn (mut s NativeMemoryStore) delete(storage_key string) bool {
-	validate_storage_key(storage_key) or {
+fn (mut s NativeMemoryStore) delete_for_conv(storage_key string, conv_id string) bool {
+	wal_codec.validate_storage_key(storage_key) or {
 		eprintln('[memory_store] WARN: delete invalid storage key: ${err}')
 		return false
 	}
@@ -370,31 +358,65 @@ pub fn (mut s NativeMemoryStore) delete(storage_key string) bool {
 		s.mu.unlock()
 	}
 	candidates := candidate_keys(storage_key)
+	mut matched := []string{cap: candidates.len}
 	for key in candidates {
 		in_hot := key in s.hot
 		in_cold := key in s.offset_map
-		if in_hot || in_cold {
-			if s.wal_path != '' {
-				tombstone := MemoryRecord{
-					storage_key: key
-					stored_unix: time.utc().unix()
-					deleted:     true
+		if !in_hot && !in_cold {
+			continue
+		}
+		if conv_id != '' {
+			if rec := s.hot[key] {
+				if !record_matches_conv(&rec, conv_id) {
+					continue
 				}
-				s.append_wal_locked(tombstone) or {
-					eprintln('[memory_store] delete tombstone WAL write failed for ${key}: ${err}')
-					return false
+			} else if off := s.offset_map[key] {
+				cold_rec := s.read_wal_at_locked(off) or {
+					eprintln('[memory_store] WARN: delete_for_conv read cold failed offset=${off}: ${err}')
+					continue
+				}
+				if !record_matches_conv(&cold_rec, conv_id) {
+					continue
 				}
 			}
-			if in_hot {
-				s.remove_hot_locked(key)
+		}
+		matched << key
+	}
+	if matched.len == 0 {
+		return false
+	}
+	if s.wal_path != '' {
+		now_unix := time.utc().unix()
+		mut tombstones := []MemoryRecord{cap: matched.len}
+		for key in matched {
+			tombstones << MemoryRecord{
+				storage_key: key
+				stored_unix: now_unix
+				deleted:     true
 			}
-			if in_cold {
-				s.offset_map.delete(key)
-			}
-			return true
+		}
+		offs := s.append_wal_batch_locked(tombstones) or {
+			eprintln('[memory_store] delete tombstone WAL batch write failed for ${storage_key}: ${err}')
+			return false
+		}
+		if offs.len != tombstones.len {
+			eprintln('[memory_store] delete tombstone WAL count mismatch for ${storage_key}: wrote=${offs.len} expected=${tombstones.len}')
+			return false
 		}
 	}
-	return false
+	for key in matched {
+		if key in s.hot {
+			s.remove_hot_locked(key)
+		}
+		if key in s.offset_map {
+			s.offset_map.delete(key)
+		}
+	}
+	return true
+}
+
+pub fn (mut s NativeMemoryStore) delete(storage_key string) bool {
+	return s.delete_for_conv(storage_key, '')
 }
 
 pub fn (mut s NativeMemoryStore) cleanup_expired(dry_run bool) int {
@@ -457,7 +479,10 @@ pub fn (mut s NativeMemoryStore) compact() !int {
 	}
 	snap_wal_size := s.wal_size
 	now_unix := time.utc().unix()
-	all_recs := s.collect_all_records_locked()
+	all_recs := s.collect_all_records_strict_locked() or {
+		s.mu.runlock()
+		return err
+	}
 	s.mu.runlock()
 
 	tmp_path := unique_temp_path('${wal_path}.compact')
@@ -483,7 +508,7 @@ pub fn (mut s NativeMemoryStore) compact() !int {
 		if rec.deleted || is_expired(rec, now_unix) {
 			continue
 		}
-		line := json2.encode(rec) + '\n'
+		line := wal_codec.frame_wal_record(json2.encode(rec))!
 		sb.write_string(line)
 		new_offsets[rec.storage_key] = cur_offset
 		cur_offset += i64(line.len)
@@ -585,17 +610,20 @@ fn apply_wal_delta_offsets(delta_str string, base_offset i64, mut offsets map[st
 	mut pos := 0
 	for pos < delta_str.len {
 		nl := delta_str.index_after('\n', pos) or { delta_str.len }
-		line := delta_str[pos..nl].trim_space()
+		raw_line := delta_str[pos..nl]
 		line_start := pos
 		pos = if nl < delta_str.len { nl + 1 } else { delta_str.len }
-		if line.len == 0 {
+		payload, _ := wal_codec.parse_wal_record_line(raw_line) or {
+			return error('corrupt WAL delta frame at offset ${base_offset + i64(line_start)}: ${err}')
+		}
+		if payload.len == 0 {
 			continue
 		}
-		rec := json2.decode[MemoryRecord](line) or {
+		rec := json2.decode[MemoryRecord](payload) or {
 			return error('corrupt WAL delta record at offset ${base_offset + i64(line_start)}: ${err}')
 		}
 		if rec.storage_key != '' {
-			validate_storage_key(rec.storage_key) or {
+			wal_codec.validate_storage_key(rec.storage_key) or {
 				return error('invalid storage_key in WAL delta record at offset ${base_offset + i64(line_start)}: ${err}')
 			}
 			if rec.deleted {
@@ -605,24 +633,6 @@ fn apply_wal_delta_offsets(delta_str string, base_offset i64, mut offsets map[st
 			}
 		}
 	}
-}
-
-fn rank_desc(indices []int, scores []f64) map[int]int {
-	mut order := indices.clone()
-	order.sort_with_compare(fn [scores] (a &int, b &int) int {
-		return if scores[*a] > scores[*b] {
-			-1
-		} else if scores[*a] < scores[*b] {
-			1
-		} else {
-			0
-		}
-	})
-	mut ranks := map[int]int{}
-	for rank_idx, doc_idx in order {
-		ranks[doc_idx] = rank_idx + 1
-	}
-	return ranks
 }
 
 fn (mut s NativeMemoryStore) finish_compact_swap_locked(tmp_path string, wal_path string, data_dir string, mut new_offsets map[string]i64, cur_offset i64) !int {
@@ -679,15 +689,15 @@ pub fn (mut s NativeMemoryStore) search(query string, filter MemoryFilter, limit
 		matched.sort(a.stored_unix > b.stored_unix)
 		return if matched.len > lim { matched[..lim] } else { matched }
 	}
-	q_tokens := tokenize_ascii(q_trimmed)
-	q_trigrams := extract_trigrams(q_trimmed.to_lower())
+	q_tokens := wal_codec.tokenize_ascii(q_trimmed)
+	q_trigrams := wal_codec.extract_trigrams(q_trimmed.to_lower())
 	n_docs := candidates.len
 	mut doc_texts := []string{cap: n_docs}
 	mut doc_tokens := [][]string{cap: n_docs}
 	mut total_len := 0
 	for rec in candidates {
 		dt := build_doc_text(rec).to_lower()
-		toks := tokenize_ascii(dt)
+		toks := wal_codec.tokenize_ascii(dt)
 		doc_texts << dt
 		doc_tokens << toks
 		total_len += toks.len
@@ -749,8 +759,8 @@ pub fn (mut s NativeMemoryStore) search(query string, filter MemoryFilter, limit
 	if matched_indices.len == 0 {
 		return []MemoryRecord{}
 	}
-	bm25_rank := rank_desc(matched_indices, bm25_scores)
-	tri_rank := rank_desc(matched_indices, tri_scores)
+	bm25_rank := wal_codec.rank_desc(matched_indices, bm25_scores)
+	tri_rank := wal_codec.rank_desc(matched_indices, tri_scores)
 	mut scored := []ScoredRecord{cap: matched_indices.len}
 	for idx in matched_indices {
 		rec := candidates[idx]
@@ -846,45 +856,45 @@ fn record_matches_conv(rec &MemoryRecord, caller_conv string) bool {
 	if caller_conv == '' {
 		return true
 	}
-	san := sanitize_conversation_id(caller_conv)
+	san := wal_codec.sanitize_conversation_id(caller_conv)
 	return rec.conversation_id == caller_conv || rec.conversation_id == san
 }
 
 pub fn (mut s NativeMemoryStore) execute_memory_tool(name string, args_json string, conv_id string) string {
-	args := parse_tool_args(args_json)
+	args := wal_codec.parse_tool_args(args_json)
 	match name {
 		'retrieve_stored_message' {
-			storage_key := get_str_arg(args, 'storage_key')
+			storage_key := wal_codec.get_str_arg(args, 'storage_key')
 			if storage_key == '' {
 				return '{"success":false,"error":"storage_key is required"}'
 			}
 			rec := s.retrieve(storage_key) or {
-				return '{"success":false,"error":"no stored message for key \'${escape_json_str(storage_key)}\'"}'
+				return '{"success":false,"error":"no stored message for key \'${wal_codec.escape_json_str(storage_key)}\'"}'
 			}
 			if conv_id != '' && !record_matches_conv(&rec, conv_id) {
-				return '{"success":false,"error":"no stored message for key \'${escape_json_str(storage_key)}\'"}'
+				return '{"success":false,"error":"no stored message for key \'${wal_codec.escape_json_str(storage_key)}\'"}'
 			}
-			return '{"success":true,"storage_key":"${escape_json_str(rec.storage_key)}","content":"${escape_json_str(rec.content)}","metadata":${encode_record_metadata_json(rec)}}'
+			return '{"success":true,"storage_key":"${wal_codec.escape_json_str(rec.storage_key)}","content":"${wal_codec.escape_json_str(rec.content)}","metadata":${encode_record_metadata_json(rec)}}'
 		}
 		'search_stored_messages' {
 			filter_conv := if conv_id != '' {
 				conv_id
 			} else {
-				get_str_arg(args, 'conversation_id')
+				wal_codec.get_str_arg(args, 'conversation_id')
 			}
-			matches := s.search(get_str_arg(args, 'query'), MemoryFilter{ conversation_id: filter_conv },
-				clamp_int(get_int_arg(args, 'limit', 10), 1, 50))
-			items := matches.map('{"storage_key":"${escape_json_str(it.storage_key)}","snippet":"${escape_json_str(truncate_utf8_bytes(it.content, 300))}","metadata":${encode_record_metadata_json(it)}}')
+			matches := s.search(wal_codec.get_str_arg(args, 'query'), MemoryFilter{ conversation_id: filter_conv },
+				wal_codec.clamp_int(wal_codec.get_int_arg(args, 'limit', 10), 1, 50))
+			items := matches.map('{"storage_key":"${wal_codec.escape_json_str(it.storage_key)}","snippet":"${wal_codec.escape_json_str(wal_codec.truncate_utf8_bytes(it.content, 300))}","metadata":${encode_record_metadata_json(it)}}')
 			return '{"success":true,"count":${matches.len},"results":[${items.join(',')}]}'
 		}
 		'store_memory' {
-			content := get_str_arg(args, 'content')
+			content := wal_codec.get_str_arg(args, 'content')
 			if content.trim_space().len == 0 {
 				return '{"success":false,"error":"content cannot be empty"}'
 			}
-			raw_title := get_str_arg(args, 'title')
+			raw_title := wal_codec.get_str_arg(args, 'title')
 			title := if raw_title.trim_space().len == 0 {
-				truncate_utf8_bytes(content, 60)
+				wal_codec.truncate_utf8_bytes(content, 60)
 			} else {
 				raw_title
 			}
@@ -892,148 +902,52 @@ pub fn (mut s NativeMemoryStore) execute_memory_tool(name string, args_json stri
 				storage_key:     'memory_' + random_hex_12()
 				content:         content
 				title:           title
-				tags:            get_str_array_arg(args, 'tags')
+				tags:            wal_codec.get_str_array_arg(args, 'tags')
 				conversation_id: conv_id
 				record_type:     'memory'
-			}) or { return '{"success":false,"error":"${escape_json_str(err.msg())}"}' }
-			return '{"success":true,"storage_key":"${escape_json_str(stored_key)}","message":"Memory stored."}'
+			}) or { return '{"success":false,"error":"${wal_codec.escape_json_str(err.msg())}"}' }
+			return '{"success":true,"storage_key":"${wal_codec.escape_json_str(stored_key)}","message":"Memory stored."}'
 		}
 		'list_memories' {
 			filter_conv := if conv_id != '' {
 				conv_id
 			} else {
-				get_str_arg(args, 'conversation_id')
+				wal_codec.get_str_arg(args, 'conversation_id')
 			}
 			matches := s.list(MemoryFilter{
 				conversation_id: filter_conv
-				tag:             get_str_arg(args, 'tag')
-			}, clamp_int(get_int_arg(args, 'limit', 20), 1, 100))
-			items := matches.map('{"storage_key":"${escape_json_str(it.storage_key)}","title":"${escape_json_str(it.title)}","snippet":"${escape_json_str(truncate_utf8_bytes(it.content, 300))}","stored_at":"${escape_json_str(it.stored_at)}","metadata":${encode_record_metadata_json(it)}}')
+				tag:             wal_codec.get_str_arg(args, 'tag')
+			}, wal_codec.clamp_int(wal_codec.get_int_arg(args, 'limit', 20), 1, 100))
+			items := matches.map('{"storage_key":"${wal_codec.escape_json_str(it.storage_key)}","title":"${wal_codec.escape_json_str(it.title)}","snippet":"${wal_codec.escape_json_str(wal_codec.truncate_utf8_bytes(it.content, 300))}","stored_at":"${wal_codec.escape_json_str(it.stored_at)}","metadata":${encode_record_metadata_json(it)}}')
 			return '{"success":true,"count":${matches.len},"results":[${items.join(',')}]}'
 		}
 		'delete_memory' {
-			storage_key := get_str_arg(args, 'storage_key')
+			storage_key := wal_codec.get_str_arg(args, 'storage_key')
 			if storage_key == '' {
 				return '{"success":false,"error":"storage_key is required"}'
 			}
-			if conv_id != '' {
-				existing := s.retrieve(storage_key) or {
-					return '{"success":true,"storage_key":"${escape_json_str(storage_key)}","deleted":false}'
-				}
-				if !record_matches_conv(&existing, conv_id) {
-					return '{"success":true,"storage_key":"${escape_json_str(storage_key)}","deleted":false}'
-				}
-			}
-			deleted := s.delete(storage_key)
+			deleted := s.delete_for_conv(storage_key, conv_id)
 			del_str := if deleted { 'true' } else { 'false' }
-			return '{"success":true,"storage_key":"${escape_json_str(storage_key)}","deleted":${del_str}}'
+			return '{"success":true,"storage_key":"${wal_codec.escape_json_str(storage_key)}","deleted":${del_str}}'
 		}
 		else {
-			return '{"success":false,"error":"unknown memory tool: ${escape_json_str(name)}"}'
+			return '{"success":false,"error":"unknown memory tool: ${wal_codec.escape_json_str(name)}"}'
 		}
 	}
 }
 
 pub fn has_memory_tool_name(tool_names []string) bool {
-	for raw in tool_names {
-		lower := raw.to_lower()
-		if lower.len == 0 {
-			continue
-		}
-		for kw in memory_keywords {
-			if lower.contains(kw) {
-				return true
-			}
-		}
-	}
-	return false
+	return wal_codec.has_memory_tool_name(tool_names)
 }
 
 // --- Internal helpers ---
 
-fn sanitize_conversation_id(conv_id string) string {
-	if conv_id.len == 0 {
-		return 'unknown'
-	}
-	max_len := if conv_id.len > 200 { 200 } else { conv_id.len }
-	mut sb := strings.new_builder(max_len)
-	for i in 0 .. max_len {
-		ch := conv_id[i]
-		if (ch >= `A` && ch <= `Z`) || (ch >= `a` && ch <= `z`) || (ch >= `0` && ch <= `9`)
-			|| ch == `_` || ch == `-` {
-			sb.write_u8(ch)
-		} else {
-			sb.write_u8(`_`)
-		}
-	}
-	res := sb.str()
-	if res.len == 0 {
-		return 'unknown'
-	}
-	return res
-}
-
-fn decode_utf8_scalar(bs []u8, pos int) !(u32, int) {
-	b0 := u32(bs[pos])
-	if b0 < 0x80 {
-		return b0, 1
-	}
-	if b0 >= 0xc2 && b0 <= 0xdf && pos + 1 < bs.len && (bs[pos + 1] & 0xc0) == 0x80 {
-		return ((b0 & 0x1f) << 6) | u32(bs[pos + 1] & 0x3f), 2
-	}
-	if b0 >= 0xe0 && b0 <= 0xef && pos + 2 < bs.len && (bs[pos + 1] & 0xc0) == 0x80
-		&& (bs[pos + 2] & 0xc0) == 0x80 {
-		cp := ((b0 & 0x0f) << 12) | (u32(bs[pos + 1] & 0x3f) << 6) | u32(bs[pos + 2] & 0x3f)
-		if cp >= 0x800 && !(cp >= 0xd800 && cp <= 0xdfff) {
-			return cp, 3
-		}
-	}
-	if b0 >= 0xf0 && b0 <= 0xf4 && pos + 3 < bs.len && (bs[pos + 1] & 0xc0) == 0x80
-		&& (bs[pos + 2] & 0xc0) == 0x80 && (bs[pos + 3] & 0xc0) == 0x80 {
-		cp := ((b0 & 0x07) << 18) | (u32(bs[pos + 1] & 0x3f) << 12) | (u32(bs[pos + 2] & 0x3f) << 6) | u32(bs[pos + 3] & 0x3f)
-		if cp >= 0x10000 && cp <= 0x10ffff {
-			return cp, 4
-		}
-	}
-	return error('storage_key contains invalid UTF-8')
-}
-
-fn validate_storage_key(key string) !string {
-	if key.len == 0 || key.starts_with('/') || key.ends_with('/') || key.contains('..')
-		|| key.contains('\\') || key.contains('//') {
-		return error('storage_key is empty or contains forbidden path syntax')
-	}
-	for seg in key.split('/') {
-		if seg.len == 0 || seg == '.' || seg == '..' {
-			return error('storage_key contains empty or dot segment')
-		}
-	}
-	bs := key.bytes()
-	for i := 0; i < bs.len; {
-		cp, step := decode_utf8_scalar(bs, i)!
-		if cp < 0x20 || cp == 0x7f || (cp >= 0x80 && cp <= 0x9f) || cp == 0x061c
-			|| cp == 0x200e || cp == 0x200f || (cp >= 0x202a && cp <= 0x202e)
-			|| (cp >= 0x2066 && cp <= 0x2069) {
-			return error('storage_key contains forbidden control or bidi character')
-		}
-		i += step
-	}
-	return key
-}
-
 fn candidate_keys(storage_key string) []string {
-	if storage_key.starts_with('msg:') {
-		return [storage_key]
-	}
-	return [storage_key, 'msg:' + storage_key]
+	return wal_codec.candidate_storage_keys(storage_key)
 }
 
 fn is_expired(rec MemoryRecord, now_unix i64) bool {
-	if rec.ttl_sec <= 0 || rec.stored_unix <= 0 {
-		return false
-	}
-	// Subtract instead of adding so backward wall-clock jumps and near-max_i64 timestamps never mis-expire.
-	return now_unix > rec.stored_unix && now_unix - rec.stored_unix >= rec.ttl_sec
+	return wal_codec.is_expired_unix(rec.stored_unix, rec.ttl_sec, now_unix)
 }
 
 fn format_iso8601_utc(t time.Time) string {
@@ -1041,60 +955,18 @@ fn format_iso8601_utc(t time.Time) string {
 }
 
 fn estimate_record_bytes(rec MemoryRecord) i64 {
-	mut total := i64(128) + i64(rec.storage_key.len) + i64(rec.content.len) + i64(rec.title.len) +
-		i64(rec.conversation_id.len) + i64(rec.record_type.len) + i64(rec.role.len) +
-		i64(rec.stored_at.len)
-	for t in rec.tags {
-		total += i64(t.len) + 16
-	}
-	for k, v in rec.metadata {
-		total += i64(k.len) + i64(v.len) + 32
-	}
-	return total
+	return wal_codec.estimate_record_fields_bytes(rec.storage_key, rec.content, rec.title,
+		rec.conversation_id, rec.record_type, rec.role, rec.stored_at, rec.tags, rec.metadata)
 }
 
 fn (mut s NativeMemoryStore) lru_remove_locked(key string) {
-	has_prev := key in s.lru_prev
-	has_next := key in s.lru_next
-	if !has_prev && !has_next {
-		if s.lru_head == key && s.lru_tail == key {
-			s.lru_head = ''
-			s.lru_tail = ''
-		}
-		return
-	}
-	if has_prev {
-		p := s.lru_prev[key]
-		if has_next {
-			n := s.lru_next[key]
-			s.lru_next[p] = n
-			s.lru_prev[n] = p
-		} else {
-			s.lru_next.delete(p)
-			s.lru_tail = p
-		}
-		s.lru_prev.delete(key)
-	} else if has_next {
-		n := s.lru_next[key]
-		s.lru_prev.delete(n)
-		s.lru_head = n
-	}
-	s.lru_next.delete(key)
+	s.lru_head, s.lru_tail = wal_codec.lru_remove(mut s.lru_prev, mut s.lru_next, s.lru_head,
+		s.lru_tail, key)
 }
 
 fn (mut s NativeMemoryStore) lru_touch_locked(key string) {
-	if s.lru_tail == key && s.lru_head != '' {
-		return
-	}
-	s.lru_remove_locked(key)
-	if s.lru_head == '' {
-		s.lru_head = key
-		s.lru_tail = key
-		return
-	}
-	s.lru_next[s.lru_tail] = key
-	s.lru_prev[key] = s.lru_tail
-	s.lru_tail = key
+	s.lru_head, s.lru_tail = wal_codec.lru_touch(mut s.lru_prev, mut s.lru_next, s.lru_head,
+		s.lru_tail, key)
 }
 
 fn (mut s NativeMemoryStore) remove_hot_locked(key string) {
@@ -1138,7 +1010,7 @@ fn (mut s NativeMemoryStore) append_wal_batch_locked(recs []MemoryRecord) ![]i64
 	mut cur := s.wal_size
 	for rec in recs {
 		offsets << cur
-		line := json2.encode(rec) + '\n'
+		line := wal_codec.frame_wal_record(json2.encode(rec))!
 		sb.write_string(line)
 		cur += i64(line.len)
 	}
@@ -1188,13 +1060,15 @@ fn read_wal_at_unlocked(wal_path string, persistent_fd int, offset i64) !MemoryR
 	mut buf := []u8{len: 4096}
 	mut line_bytes := []u8{}
 	mut cur_off := offset
+	max_raw_line := memory_store_max_wal_line_bytes + wal_codec.wal_frame_header_bytes
 	for {
 		n := sys.pread(fd, buf.data, u64(buf.len), cur_off)
 		if n < 0 {
-			if sys.last_errno() == sys.eintr {
+			err_no := sys.last_errno()
+			if err_no == sys.eintr {
 				continue
 			}
-			break
+			return error('pread failed on WAL at offset ${cur_off} (errno=${err_no})')
 		}
 		if n == 0 {
 			break
@@ -1205,8 +1079,8 @@ fn read_wal_at_unlocked(wal_path string, persistent_fd int, offset i64) !MemoryR
 				found_nl = true
 				break
 			}
-			if line_bytes.len >= memory_store_max_wal_line_bytes {
-				return error('WAL record exceeds max line size ${memory_store_max_wal_line_bytes} bytes at offset ${offset}')
+			if line_bytes.len >= max_raw_line {
+				return error('WAL record exceeds max line size ${max_raw_line} bytes at offset ${offset}')
 			}
 			line_bytes << buf[i]
 		}
@@ -1218,13 +1092,24 @@ fn read_wal_at_unlocked(wal_path string, persistent_fd int, offset i64) !MemoryR
 	if line_bytes.len == 0 {
 		return error('empty WAL record at offset ${offset}')
 	}
-	return json2.decode[MemoryRecord](line_bytes.bytestr())!
+	payload, _ := wal_codec.parse_wal_record_line(line_bytes.bytestr()) or {
+		return error('corrupt WAL record at offset ${offset}: ${err}')
+	}
+	if payload.len == 0 {
+		return error('empty WAL record at offset ${offset}')
+	}
+	return json2.decode[MemoryRecord](payload)!
 }
 
 fn (s &NativeMemoryStore) read_wal_at_locked(offset i64) !MemoryRecord {
 	return read_wal_at_unlocked(s.wal_path, s.wal_fd, offset)
 }
 
+// replay_wal_locked replays WAL records into memory. New writes use ESW1
+// per-record length+CRC32C framing and fail closed on any framing error,
+// single-bit flip, truncation, or corrupt JSON. Legacy unframed JSONL lines
+// starting with '{' remain readable for backward compatibility until compact()
+// rewrites them as ESW1 frames, and still fail closed on corrupt JSON.
 fn (mut s NativeMemoryStore) replay_wal_locked() ! {
 	wal_sz := os.file_size(s.wal_path)
 	if wal_sz > memory_store_max_wal_file_bytes {
@@ -1232,23 +1117,29 @@ fn (mut s NativeMemoryStore) replay_wal_locked() ! {
 	}
 	raw := os.read_file(s.wal_path)!
 	s.wal_size = i64(raw.len)
+	max_raw_line := memory_store_max_wal_line_bytes + wal_codec.wal_frame_header_bytes
 	mut pos := 0
 	for pos < raw.len {
 		line_start := pos
 		mut nl := raw.index_after('\n', pos) or { raw.len }
-		if nl - line_start > memory_store_max_wal_line_bytes {
-			return error('WAL line at offset ${line_start} exceeds cap ${memory_store_max_wal_line_bytes}')
+		if nl - line_start > max_raw_line {
+			return error('WAL line at offset ${line_start} exceeds cap ${max_raw_line}')
 		}
-		line := raw[line_start..nl].trim_space()
+		raw_line := raw[line_start..nl]
 		pos = if nl < raw.len { nl + 1 } else { raw.len }
-		if line.len == 0 {
+		payload, is_framed := wal_codec.parse_wal_record_line(raw_line) or {
+			return error('corrupt WAL record frame at offset ${line_start}: ${err}')
+		}
+		if payload.len == 0 {
 			continue
 		}
-		rec := json2.decode[MemoryRecord](line) or { continue }
+		rec := json2.decode[MemoryRecord](payload) or {
+			return error('corrupt WAL record JSON at offset ${line_start} (framed=${is_framed}): ${err}')
+		}
 		if rec.storage_key == '' {
 			continue
 		}
-		validate_storage_key(rec.storage_key) or {
+		wal_codec.validate_storage_key(rec.storage_key) or {
 			eprintln('[memory_store] WARN: replay skipped invalid storage_key at offset=${line_start}: ${err}')
 			continue
 		}
@@ -1261,6 +1152,25 @@ fn (mut s NativeMemoryStore) replay_wal_locked() ! {
 			s.evict_hot_locked()
 		}
 	}
+}
+
+fn (s &NativeMemoryStore) collect_all_records_strict_locked() ![]MemoryRecord {
+	mut out := []MemoryRecord{cap: s.hot.len + s.offset_map.len}
+	mut seen := map[string]bool{}
+	for k, v in s.hot {
+		seen[k] = true
+		out << v
+	}
+	if s.wal_path != '' {
+		for k, off in s.offset_map {
+			if k in seen {
+				continue
+			}
+			out << s.read_wal_at_locked(off)!
+			seen[k] = true
+		}
+	}
+	return out
 }
 
 fn (s &NativeMemoryStore) collect_all_records_locked() []MemoryRecord {
@@ -1293,13 +1203,13 @@ fn (s &NativeMemoryStore) collect_filtered_live_locked(filter MemoryFilter, now_
 		if p_check.len + 1 < filter.key_prefix.len {
 			return []MemoryRecord{}
 		}
-		validate_storage_key(p_check) or { return []MemoryRecord{} }
+		wal_codec.validate_storage_key(p_check) or { return []MemoryRecord{} }
 		tenant_prefix = p_check + '/'
 	}
 	all := s.collect_all_records_locked()
 	mut out := []MemoryRecord{}
 	san_conv := if filter.conversation_id != '' {
-		sanitize_conversation_id(filter.conversation_id)
+		wal_codec.sanitize_conversation_id(filter.conversation_id)
 	} else {
 		''
 	}
@@ -1307,7 +1217,7 @@ fn (s &NativeMemoryStore) collect_filtered_live_locked(filter MemoryFilter, now_
 		if rec.deleted || is_expired(rec, now_unix) {
 			continue
 		}
-		validate_storage_key(rec.storage_key) or {
+		wal_codec.validate_storage_key(rec.storage_key) or {
 			eprintln('[memory_store] WARN: list/search skipped invalid storage_key: ${err}')
 			continue
 		}
@@ -1339,87 +1249,6 @@ fn build_doc_text(rec MemoryRecord) string {
 	return parts.join(' ')
 }
 
-fn tokenize_ascii(text string) []string {
-	mut tokens := []string{}
-	mut cur := strings.new_builder(32)
-	for b in text.bytes() {
-		if b >= `A` && b <= `Z` {
-			cur.write_u8(b + 32)
-		} else if (b >= `a` && b <= `z`) || (b >= `0` && b <= `9`) {
-			cur.write_u8(b)
-		} else if cur.len > 0 {
-			tokens << cur.str()
-			cur = strings.new_builder(32)
-		}
-	}
-	if cur.len > 0 {
-		tokens << cur.str()
-	}
-	return tokens
-}
-
-fn extract_trigrams(text string) []string {
-	if text.len < 3 {
-		return []string{}
-	}
-	mut seen := map[string]bool{}
-	mut out := []string{}
-	for i in 0 .. text.len - 2 {
-		tri := text[i..i + 3]
-		if tri !in seen {
-			seen[tri] = true
-			out << tri
-		}
-	}
-	return out
-}
-
-fn parse_tool_args(args_json string) map[string]json2.Any {
-	trimmed := args_json.trim_space()
-	return if trimmed.len == 0 {
-		map[string]json2.Any{}
-	} else {
-		(json2.decode[json2.Any](trimmed) or { return map[string]json2.Any{} }).as_map()
-	}
-}
-
-fn get_str_arg(args map[string]json2.Any, key string) string {
-	return (args[key] or { return '' }).str()
-}
-
-fn get_int_arg(args map[string]json2.Any, key string, default_val int) int {
-	val := args[key] or { return default_val }
-	return match val {
-		int { val }
-		i64 { int(val) }
-		f64 { int(val) }
-		string { val.int() }
-		else { default_val }
-	}
-}
-
-fn get_str_array_arg(args map[string]json2.Any, key string) []string {
-	return (args[key] or { return []string{} }).as_array().map(it.str().trim_space()).filter(it.len > 0)
-}
-
-fn clamp_int(val int, lo int, hi int) int {
-	return math.min(math.max(val, lo), hi)
-}
-
-fn truncate_utf8_bytes(s string, max_bytes int) string {
-	if max_bytes <= 0 {
-		return ''
-	}
-	if s.len <= max_bytes {
-		return s
-	}
-	mut cut := max_bytes
-	for cut > 0 && (s[cut] & 0xc0) == 0x80 {
-		cut--
-	}
-	return s[..cut]
-}
-
 fn read_urandom_6() []u8 {
 	fd := sys.open('/dev/urandom', sys.o_rdonly | disk_open_safe_flags)
 	if fd < 0 {
@@ -1444,48 +1273,7 @@ fn random_hex_12() string {
 	return hex.encode(b)
 }
 
-fn escape_json_str(s string) string {
-	mut sb := strings.new_builder(s.len + 8)
-	for b in s.bytes() {
-		match b {
-			`"` { sb.write_string('\\"') }
-			`\\` { sb.write_string('\\\\') }
-			`\n` { sb.write_string('\\n') }
-			`\r` { sb.write_string('\\r') }
-			`\t` { sb.write_string('\\t') }
-			else {
-				if b < 0x20 {
-					sb.write_string('\\u00${b:02x}')
-				} else {
-					sb.write_u8(b)
-				}
-			}
-		}
-	}
-	return sb.str()
-}
-
 fn encode_record_metadata_json(rec MemoryRecord) string {
-	mut parts := []string{}
-	if rec.title.len > 0 {
-		parts << '"title":"${escape_json_str(rec.title)}"'
-	}
-	if rec.tags.len > 0 {
-		parts << '"tags":[${rec.tags.map('"${escape_json_str(it)}"').join(',')}]'
-	}
-	if rec.conversation_id.len > 0 {
-		parts << '"conversation_id":"${escape_json_str(rec.conversation_id)}"'
-	}
-	if rec.record_type.len > 0 {
-		parts << '"record_type":"${escape_json_str(rec.record_type)}"'
-	}
-	if rec.stored_at.len > 0 {
-		parts << '"stored_at":"${escape_json_str(rec.stored_at)}"'
-	}
-	for k, v in rec.metadata {
-		if k !in ['title', 'tags', 'conversation_id', 'record_type', 'stored_at'] {
-			parts << '"${escape_json_str(k)}":"${escape_json_str(v)}"'
-		}
-	}
-	return '{${parts.join(',')}}'
+	return wal_codec.encode_metadata_fields_json(rec.title, rec.tags, rec.conversation_id,
+		rec.record_type, rec.stored_at, rec.metadata)
 }

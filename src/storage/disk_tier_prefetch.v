@@ -573,10 +573,19 @@ fn (mut r AlignedRingAllocator) ensure_init() bool {
 	if r.base != unsafe { nil } {
 		return true
 	}
-	r.slot_size = aligned_ring_default_slot_bytes
+	align := o_direct_align_bytes()
+	if align == 0 || (align & (align - 1)) != 0 || align > u64(0x7fffffff) {
+		r.base = unsafe { nil }
+		return false
+	}
+	r.slot_size = if u64(aligned_ring_default_slot_bytes) < align {
+		int(align)
+	} else {
+		aligned_ring_default_slot_bytes
+	}
 	r.slots = aligned_ring_default_slots
 	total := u64(r.slot_size) * u64(r.slots)
-	pm_rc, mem := sys.posix_memalign(u64(4096), total)
+	pm_rc, mem := sys.posix_memalign(align, total)
 	if pm_rc == 0 && mem != unsafe { nil } {
 		r.base = mem
 		r.cursor = 0
@@ -588,10 +597,10 @@ fn (mut r AlignedRingAllocator) ensure_init() bool {
 }
 
 fn (mut r AlignedRingAllocator) acquire(aligned_need int) (voidptr, int) {
-	if aligned_need <= 0 || aligned_need > aligned_ring_default_slot_bytes {
+	if aligned_need <= 0 {
 		return unsafe { nil }, 0
 	}
-	if !r.ensure_init() {
+	if !r.ensure_init() || aligned_need > r.slot_size {
 		return unsafe { nil }, 0
 	}
 	for i := 0; i < r.slots; i++ {
@@ -642,4 +651,3 @@ struct LruSeedItem {
 	phash       u64
 	last_access u64
 }
-

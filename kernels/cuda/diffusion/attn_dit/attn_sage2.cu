@@ -542,8 +542,8 @@ __global__ __launch_bounds__(kTotalThr, 1) void sage_attn2_3stage_kernel(
                         sh_o_hi[(s_idx * 4 + 3) * kConsThr + tid_p] = fmaf(to[3], vs1, sh_o_hi[(s_idx * 4 + 3) * kConsThr + tid_p]);
                     }
                 }
-                psl *= kFp8InvMax;
-                psh *= kFp8InvMax;
+                psl = es_internal::es_fdiv448_rn_fast(psl);
+                psh = es_internal::es_fdiv448_rn_fast(psh);
             } else {
                 run_bf16_pv();
             }

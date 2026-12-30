@@ -4,7 +4,8 @@ set -o pipefail
 
 # Resolve the minimal test suite for a single mutated file (caller supplies pre-filtered non-GPU *_test.v list).
 # 1. Special override: src/main.v -> src/main_modes_test.v when present.
-# 2. Prefer matching <stem>_test.v and <stem>*_test.v files in the same dir.
+# 2. Prefer matching <stem>_test.v and <stem>_*_test.v files in the same dir
+#    (excluding distinct sibling <tstem>.v exact tests when repo_root is given).
 # 3. When zero stem matches exist, prefer caller-supplied *_test.v files in the same dir
 #    ranked by distinct (symbol + route) match count DESC, byte size ASC, path ASC
 #    (capped at 1 for heavy src/model & src/server pkgs, 2 otherwise).
@@ -34,8 +35,10 @@ resolve_test_suite() {
         tbase="$(basename "${t}")"
         if [[ "${tbase}" == "${stem}_test.v" ]]; then
             exact_matches+=("${t}")
-        elif [[ "${tbase}" == "${stem}"*_test.v ]]; then
-            prefix_matches+=("${t}")
+        elif [[ "${tbase}" == "${stem}_"*_test.v ]]; then
+            if [[ -z "${repo_root}" || ! -f "${repo_root}/${fdir}/${tbase%_test.v}.v" ]]; then
+                prefix_matches+=("${t}")
+            fi
         fi
         if [[ "${tbase}" == "${pkg_base}_test.v" || "${tbase}" == *_logic_test.v || "${tbase}" == *_regression_test.v ]]; then
             fallback_prio+=("${t}")

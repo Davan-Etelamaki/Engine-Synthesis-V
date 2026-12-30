@@ -10,23 +10,23 @@ const valid_sha_a = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789a
 const valid_sha_b = 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210'
 
 fn test_receipt_verify_positive_and_sabotage() {
-	good_rev := '{"source_tree_sha256":"${valid_sha_a}","findings_count":0,"cuda_gpu_test_pass":true,"artifact_sha256":"${valid_sha_b}"}'
+	good_rev := '{"phase":"post-swap","source_tree_sha256":"${valid_sha_a}","findings_count":0,"cuda_gpu_test_pass":true,"live_behavioral_pass":true,"e2e_receipt_sha256":"${valid_sha_b}","artifact_sha256":"${valid_sha_b}"}'
 	good_ver := '{"source_tree_sha256":"${valid_sha_a}","status":"GREEN","artifact_sha256":"${valid_sha_b}"}'
-	r_pos := verify_review_receipt_json(good_rev, valid_sha_a)
+	r_pos := verify_review_receipt_json_for_phase(good_rev, valid_sha_a, 'post-swap')
 	assert r_pos.ok, 'good_rev failed: ${r_pos.errors}'
 	assert verify_verify_receipt_json(good_ver, valid_sha_a).ok
 
 	// Sabotage: stale SHA, non-zero findings, false gpu test, malformed JSON, bad status.
-	assert !verify_review_receipt_json(good_rev, valid_sha_b).ok
-	assert !verify_review_receipt_json('{"source_tree_sha256":"${valid_sha_a}","findings_count":1,"cuda_gpu_test_pass":true}', '').ok
-	assert !verify_review_receipt_json('{"source_tree_sha256":"${valid_sha_a}","findings_count":0,"cuda_gpu_test_pass":false}', '').ok
-	assert !verify_review_receipt_json('{"source_tree_sha256":"${valid_sha_a}","findings_count":false,"cuda_gpu_test_pass":true}', '').ok
-	assert !verify_review_receipt_json('{"source_tree_sha256":"${valid_sha_a}","findings_count":"0","cuda_gpu_test_pass":true}', '').ok
-	assert !verify_review_receipt_json('{"source_tree_sha256":"${valid_sha_a}","findings_count":null,"cuda_gpu_test_pass":true}', '').ok
-	assert !verify_review_receipt_json('{"source_tree_sha256":"${valid_sha_a}","findings_count":0,"cuda_gpu_test_pass":"true"}', '').ok
-	assert !verify_review_receipt_json('{"source_tree_sha256":"${valid_sha_a}","findings_count":0,"cuda_gpu_test_pass":true,"artifact_sha256":""}', '').ok
+	assert !verify_review_receipt_json_for_phase(good_rev, valid_sha_b, 'post-swap').ok
+	assert !verify_review_receipt_json_for_phase('{"source_tree_sha256":"${valid_sha_a}","findings_count":1,"cuda_gpu_test_pass":true}', '', 'post-swap').ok
+	assert !verify_review_receipt_json_for_phase('{"source_tree_sha256":"${valid_sha_a}","findings_count":0,"cuda_gpu_test_pass":false}', '', 'post-swap').ok
+	assert !verify_review_receipt_json_for_phase('{"source_tree_sha256":"${valid_sha_a}","findings_count":false,"cuda_gpu_test_pass":true}', '', 'post-swap').ok
+	assert !verify_review_receipt_json_for_phase('{"source_tree_sha256":"${valid_sha_a}","findings_count":"0","cuda_gpu_test_pass":true}', '', 'post-swap').ok
+	assert !verify_review_receipt_json_for_phase('{"source_tree_sha256":"${valid_sha_a}","findings_count":null,"cuda_gpu_test_pass":true}', '', 'post-swap').ok
+	assert !verify_review_receipt_json_for_phase('{"source_tree_sha256":"${valid_sha_a}","findings_count":0,"cuda_gpu_test_pass":"true"}', '', 'post-swap').ok
+	assert !verify_review_receipt_json_for_phase('{"source_tree_sha256":"${valid_sha_a}","findings_count":0,"cuda_gpu_test_pass":true,"artifact_sha256":""}', '', 'post-swap').ok
 	assert !verify_verify_receipt_json('{"source_tree_sha256":"${valid_sha_a}","status":"GREEN","artifact_sha256":""}', '').ok
-	assert !verify_review_receipt_json('{bad json', '').ok
+	assert !verify_review_receipt_json_for_phase('{bad json', '', 'post-swap').ok
 	assert !verify_verify_receipt_json('{"source_tree_sha256":"${valid_sha_a}","status":"RED"}', '').ok
 
 	// Legacy "verdict" compatibility alongside "status": agree/single pass; disagree/invalid/missing fail.
@@ -48,14 +48,40 @@ fn test_receipt_verify_positive_and_sabotage() {
 	}
 	rp := os.join_path(dir, 'rev.json')
 	vp := os.join_path(dir, 'ver.json')
-	assert !verify_receipt_pair(rp, vp, '').ok
+	assert !verify_receipt_pair_for_phase(rp, vp, '', 'post-swap').ok
 	os.write_file(rp, good_rev) or { assert false }
 	os.write_file(vp, good_ver) or { assert false }
-	assert verify_receipt_pair(rp, vp, valid_sha_a).ok
+	assert verify_receipt_pair_for_phase(rp, vp, valid_sha_a, 'post-swap').ok
 
 	mismatch_ver := '{"source_tree_sha256":"${valid_sha_b}","status":"PASS"}'
 	os.write_file(vp, mismatch_ver) or { assert false }
-	assert !verify_receipt_pair(rp, vp, '').ok
+	assert !verify_receipt_pair_for_phase(rp, vp, '', 'post-swap').ok
+
+	// Phase validation: pre-swap and post-swap parity with review_receipt_gate.sh.
+	pre_rev := '{"phase":"pre-swap","source_tree_sha256":"${valid_sha_a}","findings_count":0,"cuda_gpu_test_pass":true,"live_behavioral_pass":false}'
+	legacy_post_rev := '{"source_tree_sha256":"${valid_sha_a}","findings_count":0,"cuda_gpu_test_pass":true,"live_behavioral_pass":true,"e2e_receipt_sha256":"${valid_sha_b}"}'
+	assert verify_review_receipt_json_for_phase(pre_rev, valid_sha_a, 'pre-swap').ok
+	assert verify_review_receipt_json_for_phase(good_rev, valid_sha_a, 'pre-swap').ok
+	assert verify_review_receipt_json_for_phase(legacy_post_rev, valid_sha_a, 'post-swap').ok
+	assert !verify_review_receipt_json_for_phase(pre_rev, valid_sha_a, 'post-swap').ok
+	assert !verify_review_receipt_json_for_phase(pre_rev, valid_sha_a, 'bogus').ok
+	assert !verify_review_receipt_json_for_phase(good_rev, valid_sha_a, '').ok
+	assert !verify_review_receipt_json_for_phase('{"phase":"pre-swap","source_tree_sha256":"${valid_sha_a}","findings_count":0,"cuda_gpu_test_pass":true,"live_behavioral_pass":true}', valid_sha_a, 'pre-swap').ok
+	assert !verify_review_receipt_json_for_phase('{"phase":"pre-swap","source_tree_sha256":"${valid_sha_a}","findings_count":0,"cuda_gpu_test_pass":true,"live_behavioral_pass":false,"e2e_receipt_sha256":"${valid_sha_b}"}', valid_sha_a, 'pre-swap').ok
+	assert !verify_review_receipt_json_for_phase('{"phase":"pre-swap","source_tree_sha256":"${valid_sha_a}","findings_count":0,"cuda_gpu_test_pass":true}', valid_sha_a, 'pre-swap').ok
+	assert !verify_review_receipt_json_for_phase('{"phase":"post-swap","source_tree_sha256":"${valid_sha_a}","findings_count":0,"cuda_gpu_test_pass":true,"live_behavioral_pass":false,"e2e_receipt_sha256":"${valid_sha_b}"}', valid_sha_a, 'post-swap').ok
+	assert !verify_review_receipt_json_for_phase('{"phase":"post-swap","source_tree_sha256":"${valid_sha_a}","findings_count":0,"cuda_gpu_test_pass":true,"e2e_receipt_sha256":"${valid_sha_b}"}', valid_sha_a, 'post-swap').ok
+	assert !verify_review_receipt_json_for_phase('{"phase":"post-swap","source_tree_sha256":"${valid_sha_a}","findings_count":0,"cuda_gpu_test_pass":true,"live_behavioral_pass":true}', valid_sha_a, 'post-swap').ok
+	assert !verify_review_receipt_json_for_phase('{"phase":"post-swap","source_tree_sha256":"${valid_sha_a}","findings_count":0,"cuda_gpu_test_pass":true,"live_behavioral_pass":true,"e2e_receipt_sha256":"bad"}', valid_sha_a, 'post-swap').ok
+	assert !verify_review_receipt_json_for_phase('{"phase":"post-swap","source_tree_sha256":"${valid_sha_a}","findings_count":0,"cuda_gpu_test_pass":true,"live_behavioral_pass":true,"e2e_receipt_sha256":123}', valid_sha_a, 'post-swap').ok
+	assert !verify_review_receipt_json_for_phase('{"phase":"post-swap","source_tree_sha256":"${valid_sha_a}","findings_count":0,"cuda_gpu_test_pass":true,"live_behavioral_pass":"true","e2e_receipt_sha256":"${valid_sha_b}"}', valid_sha_a, 'post-swap').ok
+	assert !verify_review_receipt_json_for_phase('{"phase":null,"source_tree_sha256":"${valid_sha_a}","findings_count":0,"cuda_gpu_test_pass":true,"live_behavioral_pass":true,"e2e_receipt_sha256":"${valid_sha_b}"}', valid_sha_a, 'post-swap').ok
+	assert !verify_review_receipt_json_for_phase('{"phase":"bogus","source_tree_sha256":"${valid_sha_a}","findings_count":0,"cuda_gpu_test_pass":true,"live_behavioral_pass":true,"e2e_receipt_sha256":"${valid_sha_b}"}', valid_sha_a, 'post-swap').ok
+	os.write_file(vp, good_ver) or { assert false }
+	os.write_file(rp, pre_rev) or { assert false }
+	assert verify_receipt_pair_for_phase(rp, vp, valid_sha_a, 'pre-swap').ok
+	assert !verify_receipt_pair_for_phase(rp, vp, valid_sha_a, 'post-swap').ok
+	assert !verify_receipt_pair_for_phase(rp, vp, valid_sha_a, 'invalid').ok
 }
 
 fn test_strict_preparse_caps_utf8_surrogates_bidi_and_dup_keys() {
@@ -120,8 +146,8 @@ fn test_strict_preparse_caps_utf8_surrogates_bidi_and_dup_keys() {
 		return
 	}
 	// Control and bidi escapes + raw UTF-8 RLO (U+202E = E2 80 AE).
-	for bad in ['"\\u0007"', '"\\u001b"', '"\\u007f"', '"\\u0085"', '"\\u202e"', '"\\u2066"',
-		'"\\u061c"', '"\\u200f"'] {
+	for bad in ['"\\u0007"', '"\\u001b"', '"\\u007f"', '"\\u0085"', '"\\u202e"', '"\\u2066"', '"\\u061c"',
+		'"\\u200f"'] {
 		if _ := validate_receipt_json_strict(bad) {
 			assert false, 'control/bidi escape ${bad} must fail'
 		}

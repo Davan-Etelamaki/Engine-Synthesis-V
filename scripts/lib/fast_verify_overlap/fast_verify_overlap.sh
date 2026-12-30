@@ -11,6 +11,16 @@ _fv_overlap_budget_split() {
     printf '%d %d\n' "${cuda_j}" "${cpu_j}"
 }
 
+_fv_overlap_wave_comp_jobs() {
+    local max_tot="$1" b_j="$2" c_j="$3" cs_j="$4" pre_s="$5" pre_d="$6" pre_j="$7" g_j="$8"
+    if [[ "${pre_s}" -eq 1 && "${pre_d}" -eq 0 ]] && (( c_j > 1 )) && (( b_j + c_j + cs_j + pre_j + g_j > max_tot )); then
+        local trimmed=$(( max_tot - b_j - cs_j - pre_j - g_j ))
+        if (( trimmed < 1 )); then trimmed=1; fi
+        if (( trimmed < c_j )); then c_j="${trimmed}"; fi
+    fi
+    printf '%d\n' "${c_j}"
+}
+
 _fv_drop_lane_slot() {
     local sf="$1/lane_slots" lf="$1/lane_slots.lock" drop_pid="$2"
     [[ -f "${sf}" ]] || return 0

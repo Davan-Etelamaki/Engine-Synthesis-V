@@ -1350,7 +1350,7 @@ fn run_weight_keeper_mode(cfg &config.RuntimeConfig) {
 	sock := if cfg.weight_keeper_sock.len > 0 {
 		cfg.weight_keeper_sock
 	} else {
-		wk_dir := config.ensure_private_dir(config.private_runtime_base_dir()) or {
+		wk_dir := sys.ensure_private_dir_fd(config.private_runtime_base_dir()) or {
 			eprintln('[engine-synthesis] weight-keeper runtime dir error: ${err}')
 			exit(1)
 		}

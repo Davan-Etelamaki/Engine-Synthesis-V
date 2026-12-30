@@ -1054,6 +1054,11 @@ pub fn (mut m NemoChonkEngine) run_nemochonk_forward(batch &infra.ForwardBatch) 
 	}
 	kv_lens_dirty = false
 	kv_lens_needs_sync = false
+	for si, ot in out_tokens {
+		if ot < 0 {
+			return error('run_nemochonk_forward: invalid argmax sentinel token ${ot} (all-NaN logits at row ${si})')
+		}
+	}
 	// Drafting is the caller's job: propose_nemochonk_mtp_draft is the single
 	// guarded path (desync check + alarm counter) after prefill/commit.
 	return infra.ForwardResult{

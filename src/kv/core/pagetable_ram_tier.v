@@ -253,15 +253,83 @@ fn (mut pt PageTable) spill_offloaded_prefix_to_disk(phash u64, data []u8) ! {
 	pt.prune_stale_disk_pages()
 }
 
+fn is_host_kv_space_error(err_msg string) bool {
+	return err_msg.contains('host RAM budget exceeded')
+}
+
+fn (mut pt PageTable) drop_ram_evicted_page(phash u64) {
+	pt.ram_delete_page(phash)
+	pt.host_kv_pool.remove_page(phash, 0)
+	pt.notify_offloaded_evicted(phash)
+}
+
+fn (mut pt PageTable) cleanup_orphaned_ram_entry(phash u64) {
+	if rp := pt.ram_pages[phash] {
+		if rp.data.len == 0 && rp.byte_len > 0 && !pt.host_kv_pool.has_page(phash, 0) {
+			pt.ram_delete_page(phash)
+			pt.notify_offloaded_evicted(phash)
+		}
+	}
+}
+
+fn (mut pt PageTable) put_page_with_evict(phash u64, data []u8, defer_disk_demote bool) bool {
+	mut put_ok := true
+	pt.host_kv_pool.put_page(phash, 0, data) or {
+		put_ok = false
+		if !is_host_kv_space_error(err.msg()) {
+			eprintln('[pagetable] WARN: host_kv_pool put_page non-space failure phash=${phash}: ${err}')
+			return false
+		}
+		// Evict lowest-GDSF pages (spilling to DiskTier when attached) until space is available or pool is empty.
+		for pt.host_kv_pool.pages.len > 0 {
+			if !pt.evict_one_host_kv_page(defer_disk_demote) {
+				break
+			}
+			_, _ = pt.host_kv_pool.reclaim_empty_slabs()
+			pt.host_kv_pool.put_page(phash, 0, data) or {
+				eprintln('[pagetable] WARN: host_kv_pool retry put_page failed phash=${phash}: ${err}')
+				if !is_host_kv_space_error(err.msg()) {
+					break
+				}
+				continue
+			}
+			put_ok = true
+			break
+		}
+	}
+	if put_ok {
+		pt.host_kv_pool.set_page_phash(phash, 0, phash)
+	}
+	return put_ok
+}
+
+fn (pt &PageTable) ram_existing_unpending_bytes(phash u64, defer_disk_demote bool) u64 {
+	old_rp := pt.ram_pages[phash] or { return u64(0) }
+	if defer_disk_demote && !pt.ram_lru_contains(phash) {
+		for h in pt.pending_ram_demotions {
+			if h == phash {
+				return u64(0)
+			}
+		}
+	}
+	return u64(if old_rp.byte_len > 0 { old_rp.byte_len } else { old_rp.data.len })
+}
+
 fn (mut pt PageTable) evict_ram_for_incoming_bytes(phash u64, incoming_bytes u64, defer_disk_demote bool) {
 	mut pending_bytes := if defer_disk_demote && pt.pending_ram_demotions.len > 0 {
 		pt.pending_ram_demotion_bytes()
 	} else {
 		u64(0)
 	}
+	old_sz := pt.ram_existing_unpending_bytes(phash, defer_disk_demote)
 	for pt.ram_lru_len > 0 {
-		live_ram := if pt.ram_bytes_used > pending_bytes {
-			pt.ram_bytes_used - pending_bytes
+		base_ram := if pt.ram_bytes_used >= old_sz {
+			pt.ram_bytes_used - old_sz
+		} else {
+			u64(0)
+		}
+		live_ram := if base_ram > pending_bytes {
+			base_ram - pending_bytes
 		} else {
 			u64(0)
 		}
@@ -291,17 +359,15 @@ fn (mut pt PageTable) evict_ram_for_incoming_bytes(phash u64, incoming_bytes u64
 				pt.pending_ram_demotions << old_h
 			} else {
 				pt.demote_ram_to_disk(old_h) or {
+					// Contract (Case C): under budget pressure an un-demotable page is dropped
+					// rather than retained in RAM so memory stays strictly bounded.
 					eprintln('[pagetable] demote_ram_to_disk failed for page ${old_h}: ${err}; dropping from RAM')
-					pt.ram_delete_page(old_h)
-					pt.host_kv_pool.remove_page(old_h, 0)
-					pt.notify_offloaded_evicted(old_h)
+					pt.drop_ram_evicted_page(old_h)
 					u64(0)
 				}
 			}
 		} else {
-			pt.ram_delete_page(old_h)
-			pt.host_kv_pool.remove_page(old_h, 0)
-			pt.notify_offloaded_evicted(old_h)
+			pt.drop_ram_evicted_page(old_h)
 		}
 	}
 }
@@ -326,46 +392,36 @@ fn (mut pt PageTable) store_offloaded_prefix_page_inner(phash u64, data []u8, de
 		}
 		return error('offloaded prefix page ${phash} (${data.len} B) exceeds max_ram_bytes (${pt.max_ram_bytes} B)')
 	}
-	mut stored_in_pool := false
 	pool_configured := pt.host_kv_pool.max_host_bytes > 0 || pt.host_kv_pool.resident_budget_pages > 0
-	if pool_configured && data.len > 0 {
-		mut put_ok := true
-		pt.host_kv_pool.put_page(phash, 0, data) or {
-			put_ok = false
-			// Evict lowest-GDSF pages (spilling to DiskTier when attached) until space is available or pool is empty.
-			for pt.host_kv_pool.pages.len > 0 {
-				if pt.evict_one_host_kv_page(defer_disk_demote) {
-					pt.host_kv_pool.put_page(phash, 0, data) or {
-						eprintln('[pagetable] WARN: host_kv_pool retry put_page failed phash=${phash}: ${err}')
-						continue
-					}
-					put_ok = true
-					break
-				} else {
-					break
-				}
-			}
+	if pool_configured && data.len > 0 && !pt.host_kv_pool.can_ever_fit(u64(data.len)) {
+		// Case B pre-check: slab-aligned size cannot fit in host_kv_pool; never evict live pages.
+		if pt.disk_tier != unsafe { nil } {
+			pt.spill_offloaded_prefix_to_disk(phash, data)!
+			return
 		}
-		if put_ok {
-			pt.host_kv_pool.set_page_phash(phash, 0, phash)
-			stored_in_pool = true
-		} else {
+		return error('offloaded prefix page ${phash} (${data.len} B) cannot fit in host_kv_pool (effective_max=${pt.host_kv_pool.effective_max_host_bytes()} B, slab_bytes=${pt.host_kv_pool.slab_bytes} B)')
+	}
+	// H269: evict capacity strictly before storing the incoming entry into host_kv_pool
+	// or ram_pages so eviction hooks precede store hooks and resident counts never exceed budget.
+	pt.evict_ram_for_incoming_bytes(phash, u64(data.len), defer_disk_demote)
+	mut stored_in_pool := false
+	if pool_configured && data.len > 0 {
+		stored_in_pool = pt.put_page_with_evict(phash, data, defer_disk_demote)
+		if !stored_in_pool {
 			// Case B: host_kv_pool put_page failed — never fall back to unbounded V-heap clone.
 			if pt.disk_tier != unsafe { nil } {
-				pt.spill_offloaded_prefix_to_disk(phash, data)!
+				pt.spill_offloaded_prefix_to_disk(phash, data) or {
+					pt.cleanup_orphaned_ram_entry(phash)
+					return err
+				}
 				return
 			}
+			pt.cleanup_orphaned_ram_entry(phash)
 			return error('host_kv_pool put_page failed for phash ${phash}; refusing V-heap fallback')
 		}
 	}
 	if !stored_in_pool && data.len > 0 {
-		// Evict before cloning onto V heap and guard host RAM allocation.
-		pt.evict_ram_for_incoming_bytes(phash, u64(data.len), defer_disk_demote)
-		old_sz := if old_rp := pt.ram_pages[phash] {
-			u64(if old_rp.byte_len > 0 { old_rp.byte_len } else { old_rp.data.len })
-		} else {
-			u64(0)
-		}
+		old_sz := pt.ram_existing_unpending_bytes(phash, defer_disk_demote)
 		base_bytes := if pt.ram_bytes_used >= old_sz { pt.ram_bytes_used - old_sz } else { 0 }
 		pend_bytes := if defer_disk_demote && pt.pending_ram_demotions.len > 0 {
 			pt.pending_ram_demotion_bytes()
@@ -376,12 +432,25 @@ fn (mut pt PageTable) store_offloaded_prefix_page_inner(phash u64, data []u8, de
 		if pt.max_ram_bytes > 0
 			&& (u64(data.len) > pt.max_ram_bytes || live_ram > pt.max_ram_bytes - u64(data.len)) {
 			if pt.disk_tier != unsafe { nil } {
-				pt.spill_offloaded_prefix_to_disk(phash, data)!
+				pt.spill_offloaded_prefix_to_disk(phash, data) or {
+					pt.cleanup_orphaned_ram_entry(phash)
+					return err
+				}
 				return
 			}
+			pt.cleanup_orphaned_ram_entry(phash)
 			return error('RAM tier full (${live_ram} + ${data.len} > ${pt.max_ram_bytes}); refusing V-heap clone for phash ${phash}')
 		}
-		cuda.guard_host_ram_alloc(u64(data.len), 'kv.pagetable.ram_tier')!
+		cuda.guard_host_ram_alloc(u64(data.len), 'kv.pagetable.ram_tier') or {
+			pt.cleanup_orphaned_ram_entry(phash)
+			return err
+		}
+		if pool_configured {
+			pt.host_kv_pool.remove_page(phash, 0)
+		}
+	}
+	if !stored_in_pool && data.len == 0 && pool_configured {
+		pt.host_kv_pool.remove_page(phash, 0)
 	}
 	pt.ram_insert_page(phash, &ArchivedPage{
 		phash:       phash
@@ -392,7 +461,6 @@ fn (mut pt PageTable) store_offloaded_prefix_page_inner(phash u64, data []u8, de
 		last_access: pt.access_tick
 	})
 	pt.ram_lru_touch(phash)
-	pt.evict_ram_for_incoming_bytes(phash, 0, defer_disk_demote)
 }
 
 pub fn (mut pt PageTable) store_offloaded_prefix_page(phash u64, data []u8) ! {

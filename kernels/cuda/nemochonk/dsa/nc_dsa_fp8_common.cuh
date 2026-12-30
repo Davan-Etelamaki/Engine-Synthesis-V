@@ -3,6 +3,8 @@
 // with branchless software fallback matching the hardware RNE satfinite encoding bit-for-bit.
 #pragma once
 
+#include "common/es_nvfp4_4over6.cuh"
+
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -14,7 +16,6 @@
 namespace es_nc_dsa_fp8 {
 
 constexpr float kFp8E4m3Max = 448.0f;
-constexpr float kFp8E4m3InvMax = 1.0f / 448.0f;
 constexpr float kFp8MinScale = 1e-6f;
 
 __host__ __device__ __forceinline__ float nc_sanitize_f32(float x) {
@@ -29,7 +30,11 @@ __host__ __device__ __forceinline__ float nc_compute_row_scale(float amax) {
     if (!isfinite(amax) || amax <= 0.0f) {
         return kFp8MinScale;
     }
-    const float s = amax * kFp8E4m3InvMax;
+#ifdef __CUDA_ARCH__
+    const float s = es_internal::es_fdiv448_rn_fast(amax);
+#else
+    const float s = amax / kFp8E4m3Max;
+#endif
     return (s > kFp8MinScale) ? s : kFp8MinScale;
 }
 

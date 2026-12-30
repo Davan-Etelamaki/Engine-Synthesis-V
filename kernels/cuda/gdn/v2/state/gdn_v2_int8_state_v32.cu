@@ -1,4 +1,5 @@
 #include "gdn_v2_int8_state_common.cuh"
+#include "common/es_nvfp4_4over6.cuh"
 #include "common/es_stream_scratch.cuh"
 #include <mutex>
 #include <type_traits>
@@ -430,7 +431,7 @@ __global__ __launch_bounds__(128, 4) void gdn_v2_step_int8state_v32_kernel(
                     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
                     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
 
-                    float sc = amax * (1.0f / 127.0f);
+                    float sc = es_internal::es_fdiv127_rn_fast(amax);
                     float inv_sc = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
                     if constexpr (USE_EF4) {
                         float inv_err_sc = (amax > 1e-30f) ? ((14.0f * 127.0f) / amax) : 0.0f;

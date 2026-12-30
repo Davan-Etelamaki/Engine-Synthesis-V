@@ -92,24 +92,7 @@ pub fn private_cache_base_dir() string {
 	return private_cache_base_dir_for(get_runtime_dirs_env())
 }
 
-pub fn ensure_private_dir(path string) !string {
-	if path.len == 0 {
-		return error('empty private dir path')
-	}
-	if os.is_link(path) {
-		return error('refusing symlink runtime directory: ${path}')
-	}
-	os.mkdir_all(path)!
-	if os.is_link(path) {
-		return error('refusing symlink runtime directory: ${path}')
-	}
-	os.chmod(path, 0o700)!
-	st := os.lstat(path)!
-	if st.get_filetype() != .directory || (st.mode & 0o077) != 0 {
-		return error('private dir verification failed: ${path}')
-	}
-	return path
-}
+// Note: use sys.ensure_private_dir_fd (src/sys/posix_fs.c.v) for TOCTOU-free fd-pinned 0700 dirs.
 
 pub fn create_private_temp_dir(prefix string) !string {
 	safe_pfx := prefix.replace('/', '_').replace('..', '_')

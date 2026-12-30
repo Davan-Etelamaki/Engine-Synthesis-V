@@ -317,7 +317,7 @@ fn test_h151_json_preflight_limits_and_diagnostic_escaping() {
 
 	// Diagnostic escaping neutralizes Cc, Cf, bidi, U+2028/2029, default-ignorable, lone surrogates, and invalid UTF-8.
 	raw_diag := 'bad\x00\x1b\x7f\u0085\u200b\u202e\u2066\u2069\u2028\u2029\ufeff\u00ad\u061c\U000e0041\xed\xa0\x80\xffcafé'
-	esc := mcp_escape_diagnostic(raw_diag)
+	esc := security.escape_unsafe_diagnostic_chars(raw_diag)
 	assert esc.contains('\\u0000') && esc.contains('\\u001b') && esc.contains('\\u007f')
 	assert esc.contains('\\u0085') && esc.contains('\\u200b') && esc.contains('\\u202e')
 	assert esc.contains('\\u2066') && esc.contains('\\u2069') && esc.contains('\\u2028')
@@ -329,4 +329,70 @@ fn test_h151_json_preflight_limits_and_diagnostic_escaping() {
 	// Raw bidi/control bytes in handle_mcp input never appear unescaped in diagnostic output.
 	r_bidi := handle_mcp(mut ctx, mcp_req_with_headers('{"\u202e":\x07}', ctx.active_key, ''))
 	assert r_bidi.body.contains('-32700') && !r_bidi.body.contains('\u202e') && !r_bidi.body.contains('\x07')
+}
+
+fn test_w8c2_02_duplicate_json_keys_rejected_incl_unicode_and_surrogates() {
+	mut ctx := McpCtx{
+		auth_ok:          true
+		active_key:       'tok_dup_key_123456'
+		principal_id:     'alice'
+		conn_scope:       'conn-dup'
+		scrubber_factory: mcp_test_scrubber_factory
+	}
+	for dup_payload in [
+		'{"tool":"read_only","tool":"admin_action"}',
+		'{"\\u0074ool":"read_only","tool":"admin_action"}',
+		'{"tool":"read_only","\\u0074\\u006f\\u006fl":"admin_action"}',
+		'{"a\\/b":1,"a/b":2}',
+		'{"\\n":1,"\\u000a":2}',
+		'{"\\uD83D\\uDE00":1,"😀":2}',
+		'{"":1,"":2}',
+		'{"params":{"x":1,"\\u0078":2}}',
+		'{"\\uD83D":1}',
+		'{"\\uDE00":1}',
+		'{"\\uD83D\\u0041":1}',
+		'{"\\uDE00\\uD83D":1}',
+		'{"\\b":1,"\\u0008":2}',
+		'{"\\f":1,"\\u000c":2}',
+		'{"\\r":1,"\\u000d":2}',
+		'{"\\t":1,"\\u0009":2}',
+		'{"\\"":1,"\\u0022":2}',
+		'{"\\\\":1,"\\u005c":2}',
+		'{"\\x41":1}',
+	] {
+		mut rejected := false
+		mcp_preflight_json(dup_payload) or { rejected = true }
+		assert rejected, 'preflight must reject duplicate/invalid key payload: ${dup_payload}'
+		r := handle_mcp(mut ctx, mcp_req_with_headers(dup_payload, ctx.active_key, ''))
+		assert r.body.contains('-32700'), 'handle_mcp must fail closed with -32700: ${r.body}'
+	}
+	// Identical key names in distinct sibling/nested object frames are valid.
+	mcp_preflight_json('{"a":{"a":1},"b":[{"a":2},{"a":3}],"emoji":"\\uD83D\\uDE00"}') or {
+		panic('distinct frame keys must pass: ${err}')
+	}
+	// Single-key, per-frame (256 KiB), and aggregate cross-frame (1 MiB) key-byte caps fail closed.
+	big_key := 'k'.repeat(mcp_json_max_key_bytes + 1)
+	mut key_too_big := false
+	mcp_preflight_json('{"${big_key}":1}') or { key_too_big = true }
+	assert key_too_big
+	mut frame_parts := []string{cap: 17}
+	for i in 0 .. 17 {
+		pfx := 'f${i:02d}_'
+		frame_parts << '"${pfx}' + 'a'.repeat(mcp_json_max_key_bytes - pfx.len) + '":0'
+	}
+	mut frame_too_big := false
+	mcp_preflight_json('{' + frame_parts.join(',') + '}') or { frame_too_big = true }
+	assert frame_too_big
+	mut outer_parts := []string{cap: 5}
+	for g in 0 .. 5 {
+		mut inner := []string{cap: 14}
+		for i in 0 .. 14 {
+			pfx := 'g${g}_${i:02d}_'
+			inner << '"${pfx}' + 'b'.repeat(mcp_json_max_key_bytes - pfx.len) + '":0'
+		}
+		outer_parts << '"o${g}":{' + inner.join(',') + '}'
+	}
+	mut total_too_big := false
+	mcp_preflight_json('{' + outer_parts.join(',') + '}') or { total_too_big = true }
+	assert total_too_big
 }

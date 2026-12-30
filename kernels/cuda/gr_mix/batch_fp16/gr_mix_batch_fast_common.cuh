@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gr_mix_common.cuh"
+#include "common/es_nvfp4_4over6.cuh"
 #include "common/es_pdl.cuh"
 #include <atomic>
 
@@ -372,7 +373,7 @@ __device__ __forceinline__ void bf_quant128_halfwarp(
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
     if (!valid_g) return;
 
-    const half sc_h = __float2half_rn(amax * (1.0f / 127.0f));
+    const half sc_h = __float2half_rn(es_internal::es_fdiv127_rn_fast(amax));
     const float sc_f = __half2float(sc_h);
     const float inv_sc = (sc_f > 0.0f) ? __fdividef(1.0f, sc_f) : 0.0f;
     if (hlane == 0) dst_sc[g_local] = sc_h;

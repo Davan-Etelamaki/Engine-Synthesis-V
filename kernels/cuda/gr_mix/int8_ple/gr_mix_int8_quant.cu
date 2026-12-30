@@ -1,4 +1,5 @@
 #include "gr_mix/batch_fp16/gr_mix_common.cuh"
+#include "common/es_nvfp4_4over6.cuh"
 
 namespace {
 
@@ -44,7 +45,7 @@ __global__ __launch_bounds__(128) void gr_quant_hc_int8_g128_kernel(
     float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
     amax = gr_warp_max(amax);
 
-    half sc_h = __float2half_rn(amax * (1.0f / 127.0f));
+    half sc_h = __float2half_rn(es_internal::es_fdiv127_rn_fast(amax));
     float sc_f = __half2float(sc_h);
     float inv_sc = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
     if (lane == 0) {
@@ -101,7 +102,7 @@ __global__ __launch_bounds__(128) void gr_quant_hc_int8_row_kernel(
     }
     amax = gr_warp_max(amax);
 
-    half sc_h = __float2half_rn(amax * (1.0f / 127.0f));
+    half sc_h = __float2half_rn(es_internal::es_fdiv127_rn_fast(amax));
     float sc_f = __half2float(sc_h);
     float inv_sc = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
     if (lane == 0) {
@@ -176,7 +177,7 @@ __global__ __launch_bounds__(128) void gr_quant_up_repack_i8_kernel(
     }
     amax = gr_warp_max(amax);
 
-    half sc_h = __float2half_rn(amax * (1.0f / 127.0f));
+    half sc_h = __float2half_rn(es_internal::es_fdiv127_rn_fast(amax));
     float sc_f = __half2float(sc_h);
     float inv_sc = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
     if (lane == 0) {

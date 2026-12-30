@@ -138,8 +138,8 @@ fn test_wire_validate_request_path_and_cors() {
 	for good in ['/', '*', '/v1/chat/completions', '/admin/assets/app.js', '/v1/models/qwen%2D3'] {
 		validate_request_path(good) or { assert false, 'valid path rejected: ${good}: ${err}' }
 	}
-	for bad in ['', 'v1/chat', '/a/../b', '/a/./b', '/a/%2e%2e/b', '/a/%2fb', '/a/%5cb',
-		'/a/%00b', '/a\\b', '/a%2', '/a%zz'] {
+	for bad in ['', 'v1/chat', '/a/../b', '/a/./b', '/a/%2e%2e/b', '/a/%2fb', '/a/%5cb', '/a/%00b',
+		'/a\\b', '/a%2', '/a%zz'] {
 		if _ := validate_request_path(bad) {
 			assert false, 'invalid/traversal path must be rejected: ${bad}'
 		}
@@ -174,6 +174,9 @@ fn test_wire_has_header_token_and_return_progress() {
 	assert has_header_token('close', 'close')
 	assert !has_header_token('keep-alive-x', 'keep-alive')
 	assert !has_header_token('', 'close')
+	assert !has_header_token(', keep-alive', '')
+	assert !has_header_token(' , ', '')
+	assert !has_header_token('', '')
 
 	m_true := decode_json_object('{"return_progress":true}') or { panic(err) }
 	m_false := decode_json_object('{"return_progress":false}') or { panic(err) }

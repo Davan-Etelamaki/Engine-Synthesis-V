@@ -48,16 +48,16 @@ kill_worker_tree() {
         kill_worker_tree "${child}"
     done
     set +e
-    pkill -TERM -P "${pid}" 2>/dev/null || true
+    pkill -TERM -P "${pid}" 2>/dev/null || :
     if [[ -n "${target_pgid}" && "${target_pgid}" =~ ^[0-9]+$ && "${target_pgid}" != "${my_pgid}" ]]; then
-        kill -TERM -- -"${target_pgid}" 2>/dev/null || true
+        kill -TERM -- -"${target_pgid}" 2>/dev/null || :
     fi
-    kill -TERM "${pid}" 2>/dev/null || true
-    pkill -KILL -P "${pid}" 2>/dev/null || true
+    kill -TERM "${pid}" 2>/dev/null || :
+    pkill -KILL -P "${pid}" 2>/dev/null || :
     if [[ -n "${target_pgid}" && "${target_pgid}" =~ ^[0-9]+$ && "${target_pgid}" != "${my_pgid}" ]]; then
-        kill -KILL -- -"${target_pgid}" 2>/dev/null || true
+        kill -KILL -- -"${target_pgid}" 2>/dev/null || :
     fi
-    kill -KILL "${pid}" 2>/dev/null || true
+    kill -KILL "${pid}" 2>/dev/null || :
     set -e
     return 0
 }
@@ -211,14 +211,18 @@ module_has_direct_host_test() {
     local dir="${path%/*}"
     local base="${path##*/}"
     base="${base%.v}"
-    local f bn
+    local f bn tstem
     for f in "${root}/${dir}/${base}_test.v" "${root}/${dir}/${base}_"*_test.v; do
         [[ -f "${f}" ]] || continue
         bn="${f##*/}"
         case "${bn}" in
-            *_gpu_test.v|*_gpu_integration_test.v) ;;
-            *) return 0 ;;
+            *_gpu_test.v|*_gpu_integration_test.v) continue ;;
         esac
+        if [[ "${bn}" != "${base}_test.v" ]]; then
+            tstem="${bn%_test.v}"
+            [[ -f "${root}/${dir}/${tstem}.v" ]] && continue
+        fi
+        return 0
     done
     return 1
 }
@@ -1238,6 +1242,70 @@ WRAP
             return 1
         fi
         echo "SELF-TEST PASS [flock-dedup]: concurrent positive dedup (invocations=${fl_inv_cnt}, receipts=${#fl_receipts[@]}) -> GREEN, concurrent sabotage -> RED"
+    fi
+    # Sibling-stem prefix-collision guard (module_has_direct_host_test + resolve_test_suite).
+    local st_pfx="${tmp_root}/sib_pfx" st_out=""
+    mkdir -p "${st_pfx}/src/pkg"
+    printf 'pub fn a() int { return 1 }\n' > "${st_pfx}/src/pkg/foo.v"
+    printf 'pub fn b() int { return 2 }\n' > "${st_pfx}/src/pkg/foo_bar.v"
+    printf 'fn test_b() { assert 1 == 1 }\n' > "${st_pfx}/src/pkg/foo_bar_test.v"
+    printf 'fn test_g() { assert 1 == 1 }\n' > "${st_pfx}/src/pkg/foo_bar_gpu_test.v"
+    printf 'fn test_nb() { assert 1 == 1 }\n' > "${st_pfx}/src/pkg/foobar_test.v"
+    if ! module_has_direct_host_test "${st_pfx}" "src/pkg/foo_bar.v" \
+        || module_has_direct_host_test "${st_pfx}" "src/pkg/foo.v"; then
+        echo "SELF-TEST FAIL [sibling-prefix-direct]: foo_bar.v must be 0 and foo.v must be 1 (ignoring sibling, GPU, and non-underscore tests)" >&2
+        return 1
+    fi
+    if [[ ! -f "${DEFAULT_REPO_ROOT}/scripts/lib/verify_cov/mutation_suite_resolve.sh" ]]; then
+        echo "SELF-TEST FAIL [sibling-prefix]: missing mutation_suite_resolve.sh" >&2
+        return 1
+    fi
+    # shellcheck source=scripts/lib/verify_cov/mutation_suite_resolve.sh
+    source "${DEFAULT_REPO_ROOT}/scripts/lib/verify_cov/mutation_suite_resolve.sh"
+    st_out="$(resolve_test_suite "src/pkg" "src/pkg/foo.v" "src/pkg/foo_bar_test.v src/pkg/foobar_test.v" 6 "${st_pfx}")"
+    if [[ "${st_out}" != *":fallback("* ]]; then
+        echo "SELF-TEST FAIL [sibling-prefix-resolve]: sibling/non-underscore test misattributed to foo.v: ${st_out}" >&2
+        return 1
+    fi
+    st_out="$(resolve_test_suite "src/pkg" "src/pkg/foo.v" "src/pkg/foo_bar_test.v src/pkg/foobar_test.v" 6 "")"
+    if [[ "${st_out}" != $'src/pkg/foo_bar_test.v\tsrc/pkg/foo_bar_test.v' ]]; then
+        echo "SELF-TEST FAIL [sibling-prefix-empty-root]: expected empty repo_root fallback to match foo_bar_test.v only, got: ${st_out}" >&2
+        return 1
+    fi
+    printf 'fn test_ext() { assert 1 == 1 }\n' > "${st_pfx}/src/pkg/foo_ext_test.v"
+    st_out="$(resolve_test_suite "src/pkg" "src/pkg/foo.v" "src/pkg/foo_bar_test.v src/pkg/foo_ext_test.v" 6 "${st_pfx}")"
+    if ! module_has_direct_host_test "${st_pfx}" "src/pkg/foo.v" \
+        || [[ "${st_out}" != $'src/pkg/foo_ext_test.v\tsrc/pkg/foo_ext_test.v' ]]; then
+        echo "SELF-TEST FAIL [sibling-prefix-ext]: expected foo_ext_test.v prefix match for foo.v, got: ${st_out}" >&2
+        return 1
+    fi
+    echo "SELF-TEST PASS [sibling-prefix]: sibling/GPU/non-underscore isolated from foo.v; empty-root fallback and foo_ext_test.v verified"
+    # V comptime $if / } $else $if lines must emit 0 mutants while runtime `if a || b {` emits log_or.
+    if [[ ! -f "${DEFAULT_REPO_ROOT}/scripts/lib/verify_cov/mutation_discover.sh" ]]; then
+        echo "SELF-TEST FAIL [comptime-if]: missing mutation_discover.sh" >&2
+        return 1
+    fi
+    # shellcheck source=scripts/lib/verify_cov/mutation_discover.sh
+    source "${DEFAULT_REPO_ROOT}/scripts/lib/verify_cov/mutation_discover.sh"
+    cat > "${st_pfx}/src/pkg/ct.v" <<'EOF'
+fn check_ct(a bool, b bool) bool {
+	$if (amd64 && sse42_crc32c ?) || arm64_crc32c ? {
+		return true
+	} $else $if arm64_crc32c ? && true {
+		return true
+	}
+	if a || b {
+		return true
+	}
+	return false
+}
+EOF
+    st_out="$(discover_mutants "${st_pfx}" "src/pkg/ct.v")"
+    if printf '%s\n' "${st_out}" | awk -F'\t' '$2==2 || $2==4 { bad=1 } END { exit bad+0 }' && printf '%s\n' "${st_out}" | grep -q $'^src/pkg/ct.v\t7\tlog_or\t'; then
+        echo "SELF-TEST PASS [comptime-if]: \$if and } \$else \$if emitted 0 mutants; runtime if a || b emitted log_or"
+    else
+        echo "SELF-TEST FAIL [comptime-if]: unexpected mutants: ${st_out}" >&2
+        return 1
     fi
     echo "SELF-TEST VERDICT: GREEN"
     return 0

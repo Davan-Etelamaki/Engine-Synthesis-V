@@ -4,6 +4,7 @@
 // and RunDeletionFence under sustained churn and failure injection.
 module core
 
+import cuda
 import kv.alloc
 import kv.codecs
 import os
@@ -472,4 +473,309 @@ fn test_b11_page_provenance_reissue_cookie_safety_and_compaction() {
 		}
 	}
 	assert prov.order.len <= (prov.stamps.len + prov.stale_count) * 2 + 1024
+}
+
+fn test_h269_eviction_before_store_and_oversized_preserves_live_entries() {
+	// 1. store_offloaded_prefix_page (pool-backed) must evict strictly before storing
+	//    the incoming entry in either host_kv_pool or ram_pages, never exceeding budget.
+	mut pt := new_page_table(8, 16, false, false)
+	pt.configure_host_kv(64, 2)
+	pt.max_ram_bytes = 8192
+	defer {
+		pt.close_pools()
+	}
+	mut events := []string{}
+	mut pt_ref := &pt
+	mut ev_ptr := &events
+	pt.on_evict_offloaded = fn [mut pt_ref, mut ev_ptr] (phash u64) {
+		unsafe {
+			assert u64(303) !in pt_ref.ram_pages, 'incoming phash 303 entered ram_pages before eviction hook'
+			assert !pt_ref.host_kv_pool.has_page(u64(303), 0), 'incoming phash 303 entered host_kv_pool before eviction hook'
+			assert pt_ref.ram_bytes_used <= pt_ref.max_ram_bytes
+			(*ev_ptr) << 'evict:${phash}'
+		}
+	}
+	p1 := []u8{len: 4096, init: u8(0x11)}
+	p2 := []u8{len: 4096, init: u8(0x22)}
+	p3 := []u8{len: 4096, init: u8(0x33)}
+	pt.store_offloaded_prefix_page(101, p1) or { panic(err) }
+	pt.store_offloaded_prefix_page(202, p2) or { panic(err) }
+	// Overwriting an existing phash at exact budget must not evict its live sibling.
+	pt.store_offloaded_prefix_page(202, p2) or { panic(err) }
+	assert events.len == 0
+	assert 101 in pt.ram_pages && 202 in pt.ram_pages
+	assert pt.ram_bytes_used == 8192
+	// Storing 303 must evict 101 strictly BEFORE inserting 303.
+	pt.store_offloaded_prefix_page(303, p3) or { panic(err) }
+	assert events == ['evict:101']
+	assert 101 !in pt.ram_pages && 202 in pt.ram_pages && 303 in pt.ram_pages
+	assert pt.ram_bytes_used == 8192
+
+	// 2. Oversized page (max_host_bytes < len <= max_ram_bytes) and slab-rounded
+	//    2.5 MiB inside 3 MiB max_host_bytes must fail closed WITHOUT evicting live entries.
+	pt.max_ram_bytes = 8 * 1024 * 1024
+	events.clear()
+	oversized := []u8{len: 3 * 1024 * 1024, init: u8(0x77)}
+	mut failed_big := false
+	pt.store_offloaded_prefix_page(u64(9002), oversized) or { failed_big = true }
+	assert failed_big
+	assert events.len == 0
+	assert 202 in pt.ram_pages && 303 in pt.ram_pages
+	assert pt.host_kv_pool.has_page(202, 0) && pt.host_kv_pool.has_page(303, 0)
+	assert pt.ram_bytes_used == 8192
+
+	mut pt_slab := new_page_table(4, 16, false, false)
+	pt_slab.configure_host_kv(64, 3)
+	pt_slab.max_ram_bytes = 8 * 1024 * 1024
+	defer {
+		pt_slab.close_pools()
+	}
+	mut ev_slab := []string{}
+	mut ev_slab_ptr := &ev_slab
+	pt_slab.on_evict_offloaded = fn [mut ev_slab_ptr] (phash u64) {
+		unsafe {
+			(*ev_slab_ptr) << 'evict:${phash}'
+		}
+	}
+	pt_slab.store_offloaded_prefix_page(u64(401), p1) or { panic(err) }
+	half_over := []u8{len: 2560 * 1024, init: u8(0x55)}
+	assert !pt_slab.host_kv_pool.can_ever_fit(u64(half_over.len))
+	mut failed_slab := false
+	pt_slab.store_offloaded_prefix_page(u64(402), half_over) or { failed_slab = true }
+	assert failed_slab
+	assert ev_slab.len == 0
+	assert 401 in pt_slab.ram_pages && pt_slab.host_kv_pool.has_page(401, 0)
+
+	// 3. demote_to_ram under ram_tier_limit_pages = 1 fires on_evict_offloaded strictly
+	//    before storing the incoming page.
+	mut pt2 := new_page_table(4, 16, false, false)
+	pt2.configure_host_kv(64, 4)
+	pt2.ram_tier_limit_pages = 1
+	pt2.max_ram_bytes = 8192
+	defer {
+		pt2.close_pools()
+	}
+	mut ev2 := []string{}
+	mut pt2_ref := &pt2
+	mut ev2_ptr := &ev2
+	pt2.on_evict_offloaded = fn [mut pt2_ref, mut ev2_ptr] (phash u64) {
+		unsafe {
+			assert u64(222) !in pt2_ref.ram_pages, 'incoming phash 222 entered ram_pages before eviction hook'
+			assert !pt2_ref.host_kv_pool.has_page(u64(222), 0), 'incoming phash 222 entered host_kv_pool before eviction hook'
+			assert pt2_ref.ram_bytes_used <= pt2_ref.max_ram_bytes
+			(*ev2_ptr) << 'evict:${phash}'
+		}
+	}
+	pid0 := pt2.alloc_page(false) or { panic(err) }
+	pt2.pages[pid0].phash = 111
+	pt2.pages[pid0].data = []u8{len: 4096, init: u8(0xaa)}
+	pt2.demote_to_ram(pid0) or { panic(err) }
+	pid1 := pt2.alloc_page(false) or { panic(err) }
+	pt2.pages[pid1].phash = 222
+	pt2.pages[pid1].data = []u8{len: 4096, init: u8(0xbb)}
+	pt2.demote_to_ram(pid1) or { panic(err) }
+	assert ev2 == ['evict:111']
+	assert 111 !in pt2.ram_pages && 222 in pt2.ram_pages
+	assert pt2.ram_pages.len == 1 && pt2.ram_bytes_used == 4096
+
+	// 4. demote_to_ram with p.data.len > max_ram_bytes fails closed without evicting live entries,
+	//    and byte-cap eviction (ram_tier_limit_pages == 0) fires strictly before storing incoming.
+	mut pt3 := new_page_table(4, 16, false, false)
+	pt3.configure_host_kv(64, 4)
+	pt3.ram_tier_limit_pages = 0
+	pt3.max_ram_bytes = 8192
+	defer {
+		pt3.close_pools()
+	}
+	mut ev3 := []string{}
+	mut pt3_ref := &pt3
+	mut ev3_ptr := &ev3
+	pt3.on_evict_offloaded = fn [mut pt3_ref, mut ev3_ptr] (phash u64) {
+		unsafe {
+			assert u64(503) !in pt3_ref.ram_pages, 'incoming phash 503 entered ram_pages before byte-cap eviction hook'
+			assert !pt3_ref.host_kv_pool.has_page(u64(503), 0), 'incoming phash 503 entered host_kv_pool before byte-cap eviction hook'
+			assert pt3_ref.ram_bytes_used <= pt3_ref.max_ram_bytes
+			(*ev3_ptr) << 'evict:${phash}'
+		}
+	}
+	d0 := pt3.alloc_page(false) or { panic(err) }
+	pt3.pages[d0].phash = 501
+	pt3.pages[d0].data = []u8{len: 4096, init: u8(0x12)}
+	pt3.demote_to_ram(d0) or { panic(err) }
+	d1 := pt3.alloc_page(false) or { panic(err) }
+	pt3.pages[d1].phash = 502
+	pt3.pages[d1].data = []u8{len: 4096, init: u8(0x34)}
+	pt3.demote_to_ram(d1) or { panic(err) }
+	d_big := pt3.alloc_page(false) or { panic(err) }
+	pt3.pages[d_big].phash = 599
+	pt3.pages[d_big].data = []u8{len: 16384, init: u8(0x99)}
+	mut demote_big_err := false
+	_ = pt3.demote_to_ram(d_big) or {
+		demote_big_err = true
+		u64(0)
+	}
+	assert demote_big_err
+	assert ev3.len == 0
+	assert 501 in pt3.ram_pages && 502 in pt3.ram_pages
+	assert pt3.ram_bytes_used == 8192
+	d2 := pt3.alloc_page(false) or { panic(err) }
+	pt3.pages[d2].phash = 503
+	pt3.pages[d2].data = []u8{len: 4096, init: u8(0x56)}
+	pt3.demote_to_ram(d2) or { panic(err) }
+	assert ev3 == ['evict:501']
+	assert 501 !in pt3.ram_pages && 502 in pt3.ram_pages && 503 in pt3.ram_pages
+	assert pt3.ram_bytes_used == 8192
+
+	// 5. demote_to_ram oversized V-heap overwrite removes stale smaller host_kv_pool entry
+	//    so subsequent reads never return shadowed old bytes.
+	mut pt_ow := new_page_table(4, 16, false, false)
+	pt_ow.configure_host_kv(64, 2)
+	pt_ow.max_ram_bytes = 8 * 1024 * 1024
+	defer {
+		pt_ow.close_pools()
+	}
+	o0 := pt_ow.alloc_page(false) or { panic(err) }
+	pt_ow.pages[o0].phash = 777
+	pt_ow.pages[o0].data = []u8{len: 4096, init: u8(0xaa)}
+	pt_ow.demote_to_ram(o0) or { panic(err) }
+	assert pt_ow.host_kv_pool.has_page(777, 0)
+	o1 := pt_ow.alloc_page(false) or { panic(err) }
+	pt_ow.pages[o1].phash = 777
+	big_new := []u8{len: 3 * 1024 * 1024, init: u8(0xdd)}
+	pt_ow.pages[o1].data = big_new.clone()
+	pt_ow.demote_to_ram(o1) or { panic(err) }
+	assert !pt_ow.host_kv_pool.has_page(777, 0), 'stale host_kv_pool entry must be cleared on V-heap overwrite'
+	got_ow, from_disk_ow := pt_ow.load_offloaded_prefix_page(777) or { panic(err) }
+	assert !from_disk_ow && got_ow.len == big_new.len && got_ow[0] == u8(0xdd)
+
+	// 6. defer_disk_demote with phash in pending_ram_demotions must not double-subtract old_sz.
+	tmp_pend := os.join_path(os.temp_dir(), 'es_h269_pend_${os.getpid()}')
+	os.mkdir_all(tmp_pend) or { panic(err) }
+	mut dt_pend := storage.new_disk_tier(tmp_pend, 4)
+	defer {
+		dt_pend.close_all()
+		os.rmdir_all(tmp_pend) or {}
+	}
+	mut pt_pend := new_page_table(4, 16, false, false)
+	pt_pend.configure_host_kv(64, 4)
+	pt_pend.attach_disk_tier(&dt_pend)
+	pt_pend.max_ram_bytes = 8192
+	defer {
+		pt_pend.close_pools()
+	}
+	pt_pend.store_offloaded_prefix_page(101, p1) or { panic(err) }
+	pt_pend.store_offloaded_prefix_page(202, p2) or { panic(err) }
+	pt_pend.ram_lru_remove(101)
+	pt_pend.pending_ram_demotions << u64(101)
+	assert pt_pend.ram_existing_unpending_bytes(101, true) == 0
+	pt_pend.max_ram_bytes = 4096
+	pt_pend.store_offloaded_prefix_page_inner(101, p1, true) or { panic(err) }
+	assert u64(202) in pt_pend.pending_ram_demotions, 'pending 101 must not be double-subtracted when admitting over budget'
+
+	// 7. host_kv_pool retry recovery on space error + zero-eviction stop on non-space error
+	//    + orphan ram_pages cleanup on failed overwrite.
+	assert is_host_kv_space_error('HostKvStreamPool host RAM budget exceeded (4 > 2)')
+	assert !is_host_kv_space_error('cannot store empty host KV page')
+	assert !is_host_kv_space_error('host RAM guard denied allocation')
+	mut pt_r := new_page_table(4, 16, false, false)
+	pt_r.configure_host_kv(64, 2)
+	pt_r.max_ram_bytes = 8 * 1024 * 1024
+	defer {
+		pt_r.close_pools()
+	}
+	mut ev_r := []string{}
+	mut pt_r_ref := &pt_r
+	mut ev_r_ptr := &ev_r
+	pt_r.on_evict_offloaded = fn [mut pt_r_ref, mut ev_r_ptr] (phash u64) {
+		unsafe {
+			assert u64(1003) !in pt_r_ref.ram_pages
+			assert !pt_r_ref.host_kv_pool.has_page(u64(1003), 0)
+			(*ev_r_ptr) << 'evict:${phash}'
+		}
+	}
+	mb1_a := []u8{len: 1024 * 1024, init: u8(0x11)}
+	mb1_b := []u8{len: 1024 * 1024, init: u8(0x22)}
+	mb1_c := []u8{len: 1024 * 1024, init: u8(0x33)}
+	pt_r.store_offloaded_prefix_page(1001, mb1_a) or { panic(err) }
+	pt_r.store_offloaded_prefix_page(1002, mb1_b) or { panic(err) }
+	pt_r.store_offloaded_prefix_page(1003, mb1_c) or { panic(err) }
+	assert ev_r == ['evict:1001']
+	assert pt_r.host_kv_pool.pages.len == 2 && pt_r.ram_pages.len == 2
+	assert pt_r.ram_bytes_used == 2 * 1024 * 1024
+
+	// Non-space failure (empty payload) must stop without evicting any live page.
+	ev_r.clear()
+	assert !pt_r.put_page_with_evict(u64(1004), []u8{}, false)
+	assert ev_r.len == 0
+	assert pt_r.host_kv_pool.pages.len == 2 && pt_r.ram_pages.len == 2
+
+	// Orphan cleanup removes dangling pool-backed ram_pages metadata when backing disappeared
+	// and preserves entries whose host_kv_pool backing is still live.
+	pt_r.on_evict_offloaded = fn [mut ev_r_ptr] (phash u64) {
+		unsafe {
+			(*ev_r_ptr) << 'evict:${phash}'
+		}
+	}
+	pt_r.cleanup_orphaned_ram_entry(1002)
+	assert 1002 in pt_r.ram_pages && ev_r.len == 0
+	assert pt_r.host_kv_pool.remove_page(1002, 0)
+	pt_r.cleanup_orphaned_ram_entry(1002)
+	assert 1002 !in pt_r.ram_pages && ev_r == ['evict:1002']
+	assert pt_r.ram_bytes_used == 1024 * 1024
+
+	// Failed guard_host_ram_alloc on demote_to_ram V-heap fallback keeps prior host_kv_pool
+	// backing intact and leaves no dangling hole or over-budget state.
+	cuda.configure_host_ram_guard(2048, 1)
+	defer {
+		cuda.configure_host_ram_guard(2048, 0)
+	}
+	g0 := pt_r.alloc_page(false) or { panic(err) }
+	pt_r.pages[g0].phash = 1003
+	pt_r.pages[g0].data = []u8{len: 3 * 1024 * 1024, init: u8(0xee)}
+	mut guard_err := false
+	_ = pt_r.demote_to_ram(g0) or {
+		guard_err = true
+		u64(0)
+	}
+	assert guard_err
+	assert 1003 in pt_r.ram_pages && pt_r.host_kv_pool.has_page(1003, 0)
+	assert pt_r.ram_bytes_used == 1024 * 1024
+	cuda.configure_host_ram_guard(2048, 0)
+
+	// 8. evict_ram_lru_if_needed drops un-demotable page on DiskTier failure (aligned with Case C).
+	tmp_lru := os.join_path(os.temp_dir(), 'es_h269_lru_drop_${os.getpid()}')
+	os.mkdir_all(tmp_lru) or { panic(err) }
+	mut dt_lru := storage.new_disk_tier(tmp_lru, 4)
+	defer {
+		dt_lru.close_all()
+		os.rmdir_all(tmp_lru) or {}
+	}
+	mut pt_lru := new_page_table(4, 16, false, false)
+	pt_lru.configure_host_kv(64, 4)
+	pt_lru.attach_disk_tier(&dt_lru)
+	pt_lru.ram_tier_limit_pages = 1
+	pt_lru.max_ram_bytes = 8192
+	defer {
+		pt_lru.close_pools()
+	}
+	mut ev_lru := []string{}
+	mut ev_lru_ptr := &ev_lru
+	pt_lru.on_evict_offloaded = fn [mut ev_lru_ptr] (phash u64) {
+		unsafe {
+			(*ev_lru_ptr) << 'evict:${phash}'
+		}
+	}
+	l0 := pt_lru.alloc_page(false) or { panic(err) }
+	pt_lru.pages[l0].phash = 801
+	pt_lru.pages[l0].data = p1.clone()
+	pt_lru.demote_to_ram(l0) or { panic(err) }
+	// Sabotage backing so demote_ram_to_disk(801) fails inside evict_ram_lru_if_needed.
+	assert pt_lru.host_kv_pool.remove_page(801, 0)
+	l1 := pt_lru.alloc_page(false) or { panic(err) }
+	pt_lru.pages[l1].phash = 802
+	pt_lru.pages[l1].data = p2.clone()
+	pt_lru.demote_to_ram(l1) or { panic(err) }
+	assert ev_lru == ['evict:801']
+	assert 801 !in pt_lru.ram_pages && 802 in pt_lru.ram_pages
+	assert pt_lru.ram_pages.len == 1 && pt_lru.ram_bytes_used == 4096
 }

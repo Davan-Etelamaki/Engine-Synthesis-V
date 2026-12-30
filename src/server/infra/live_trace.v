@@ -61,6 +61,19 @@ struct LiveTraceAccountRow {
 	sum_us f64
 }
 
+struct SpanInterval {
+	start_ns u64
+	end_ns   u64
+}
+
+struct LiveTraceAccountSummary {
+	rows            []LiveTraceAccountRow
+	total_spans     int
+	wall_window_ns  u64
+	attributed_ns   u64
+	unattributed_ns u64
+}
+
 @[heap]
 struct TraceChunk {
 	cap int
@@ -121,15 +134,40 @@ pub mut:
 	rewind_threshold_ns u64
 	drain_mu            sync.Mutex
 mut:
-	next_sym_id    u64
-	dropped_events u64
-	rewound_spans  u64
-	dropped_spans  u64
-	symbols        []LiveTraceSymbolEntry
-	shards         []TraceInternShard
-	chunks         []&TraceChunk
-	span_head      u64
-	span_slots     []SpanRingSlot
+	trace_overhead_ns_per_event u64
+	next_sym_id                 u64
+	dropped_events              u64
+	rewound_spans               u64
+	dropped_spans               u64
+	symbols                     []LiveTraceSymbolEntry
+	shards                      []TraceInternShard
+	chunks                      []&TraceChunk
+	span_head                   u64
+	span_slots                  []SpanRingSlot
+}
+
+fn calibrate_trace_overhead_ns() u64 {
+	samples := 64
+	mut probe := u64(1)
+	_ = time.sys_mono_now()
+	t0 := time.sys_mono_now()
+	mut sink := u64(0)
+	for _ in 0 .. samples {
+		a := time.sys_mono_now()
+		sink += stdatomic.load_u64(&probe)
+		b := time.sys_mono_now()
+		if b > a {
+			sink ^= u64(b - a)
+		}
+	}
+	t1 := time.sys_mono_now()
+	if sink == u64(0xdead_beef_cafe_babe) {
+		eprintln('[live_trace] calibration sentinel')
+	}
+	if t1 <= t0 {
+		return u64(0)
+	}
+	return u64(t1 - t0) / u64(samples)
 }
 
 pub fn new_live_trace_collector() &LiveTraceCollector {
@@ -142,6 +180,7 @@ pub fn new_live_trace_collector_with_caps(max_symbols int, num_chunks int, chunk
 	eff_chunks := if num_chunks > 0 { num_chunks } else { 1 }
 	eff_cap := if chunk_cap > 0 { chunk_cap } else { 1 }
 	eff_span_cap := if live_trace_default_span_cap >= 2 { live_trace_default_span_cap } else { 2 }
+	overhead_ns := calibrate_trace_overhead_ns()
 	mut chunks := []&TraceChunk{cap: eff_chunks}
 	for _ in 0 .. eff_chunks {
 		chunks << &TraceChunk{
@@ -151,14 +190,15 @@ pub fn new_live_trace_collector_with_caps(max_symbols int, num_chunks int, chunk
 		}
 	}
 	return &LiveTraceCollector{
-		max_symbols:         eff_syms
-		span_cap:            eff_span_cap
-		spans_enabled:       1
-		rewind_threshold_ns: live_trace_default_rewind_ns
-		symbols:             []LiveTraceSymbolEntry{len: eff_syms}
-		shards:              []TraceInternShard{len: live_trace_shard_count}
-		chunks:              chunks
-		span_slots:          []SpanRingSlot{len: eff_span_cap}
+		max_symbols:                 eff_syms
+		span_cap:                    eff_span_cap
+		spans_enabled:               1
+		rewind_threshold_ns:         live_trace_default_rewind_ns
+		trace_overhead_ns_per_event: overhead_ns
+		symbols:                     []LiveTraceSymbolEntry{len: eff_syms}
+		shards:                      []TraceInternShard{len: live_trace_shard_count}
+		chunks:                      chunks
+		span_slots:                  []SpanRingSlot{len: eff_span_cap}
 	}
 }
 
@@ -701,8 +741,68 @@ fn live_trace_percentile_us(sorted []f64, pct f64) f64 {
 	return sorted[idx]
 }
 
-fn (mut c LiveTraceCollector) compute_account_rows(sort_by string, top int) ([]LiveTraceAccountRow, int) {
+fn reconcile_span_wall_clock(spans []LiveTraceSpanRecord) (u64, u64, u64) {
+	mut ivs := []SpanInterval{cap: spans.len}
+	for sp in spans {
+		if sp.start_ns == 0 {
+			continue
+		}
+		end_ns := sp.start_ns + sp.duration_ns
+		if end_ns < sp.start_ns {
+			continue
+		}
+		ivs << SpanInterval{
+			start_ns: sp.start_ns
+			end_ns:   end_ns
+		}
+	}
+	if ivs.len == 0 {
+		return u64(0), u64(0), u64(0)
+	}
+	ivs.sort_with_compare(fn (a &SpanInterval, b &SpanInterval) int {
+		if a.start_ns < b.start_ns {
+			return -1
+		}
+		if a.start_ns > b.start_ns {
+			return 1
+		}
+		if a.end_ns < b.end_ns {
+			return -1
+		}
+		if a.end_ns > b.end_ns {
+			return 1
+		}
+		return 0
+	})
+	min_start := ivs[0].start_ns
+	mut max_end := ivs[0].end_ns
+	mut cur_start := ivs[0].start_ns
+	mut cur_end := ivs[0].end_ns
+	mut attributed := u64(0)
+	for i := 1; i < ivs.len; i++ {
+		iv := ivs[i]
+		if iv.end_ns > max_end {
+			max_end = iv.end_ns
+		}
+		if iv.start_ns <= cur_end {
+			if iv.end_ns > cur_end {
+				cur_end = iv.end_ns
+			}
+		} else {
+			attributed += cur_end - cur_start
+			cur_start = iv.start_ns
+			cur_end = iv.end_ns
+		}
+	}
+	attributed += cur_end - cur_start
+	wall := if max_end > min_start { max_end - min_start } else { u64(0) }
+	unattributed := if wall > attributed { wall - attributed } else { u64(0) }
+	return wall, attributed, unattributed
+}
+
+fn (mut c LiveTraceCollector) compute_account_summary(sort_by string, top int) LiveTraceAccountSummary {
 	spans := c.snapshot_spans()
+	wall_ns, attr_ns, unattr_ns := reconcile_span_wall_clock(spans)
 	mut buckets := map[int][]f64{}
 	for sp in spans {
 		buckets[sp.sym_id] << f64(sp.duration_ns) / 1000.0
@@ -766,7 +866,13 @@ fn (mut c LiveTraceCollector) compute_account_rows(sort_by string, top int) ([]L
 	if rows.len > eff_top {
 		rows = rows[..eff_top].clone()
 	}
-	return rows, spans.len
+	return LiveTraceAccountSummary{
+		rows:            rows
+		total_spans:     spans.len
+		wall_window_ns:  wall_ns
+		attributed_ns:   attr_ns
+		unattributed_ns: unattr_ns
+	}
 }
 
 pub fn (mut c LiveTraceCollector) build_account_json(sort_by string, top int) string {
@@ -778,14 +884,15 @@ pub fn (mut c LiveTraceCollector) build_account_json(sort_by string, top int) st
 	} else {
 		top
 	}
-	rows, total_spans := c.compute_account_rows(norm_sort, eff_top)
+	sum := c.compute_account_summary(norm_sort, eff_top)
 	enabled := stdatomic.load_u64(&c.spans_enabled) != 0
 	thresh := stdatomic.load_u64(&c.rewind_threshold_ns)
 	rewound := stdatomic.load_u64(&c.rewound_spans)
 	dropped_spans := stdatomic.load_u64(&c.dropped_spans)
-	mut sb := strings.new_builder(256 + rows.len * 128)
-	sb.write_string('{"enabled":${enabled},"rewind_threshold_ns":${thresh},"rewound_spans":${rewound},"dropped_spans":${dropped_spans},"total_spans":${total_spans},"sort":${jstr(norm_sort)},"top":${eff_top},"rows":[')
-	for i, r in rows {
+	overhead_ns := stdatomic.load_u64(&c.trace_overhead_ns_per_event)
+	mut sb := strings.new_builder(256 + sum.rows.len * 128)
+	sb.write_string('{"enabled":${enabled},"rewind_threshold_ns":${thresh},"rewound_spans":${rewound},"dropped_spans":${dropped_spans},"total_spans":${sum.total_spans},"trace_overhead_ns_per_event":${overhead_ns},"wall_window_ns":${sum.wall_window_ns},"attributed_ns":${sum.attributed_ns},"unattributed_ns":${sum.unattributed_ns},"sort":${jstr(norm_sort)},"top":${eff_top},"rows":[')
+	for i, r in sum.rows {
 		if i > 0 {
 			sb.write_u8(`,`)
 		}
@@ -870,7 +977,8 @@ pub fn (mut c LiveTraceCollector) toggle_state_json() string {
 	rewound := stdatomic.load_u64(&c.rewound_spans)
 	dropped_spans := stdatomic.load_u64(&c.dropped_spans)
 	dropped := stdatomic.load_u64(&c.dropped_events)
-	return '{"enabled":${enabled},"rewind_threshold_ns":${thresh},"rewound_spans":${rewound},"dropped_spans":${dropped_spans},"dropped_events":${dropped}}'
+	overhead_ns := stdatomic.load_u64(&c.trace_overhead_ns_per_event)
+	return '{"enabled":${enabled},"rewind_threshold_ns":${thresh},"rewound_spans":${rewound},"dropped_spans":${dropped_spans},"dropped_events":${dropped},"trace_overhead_ns_per_event":${overhead_ns}}'
 }
 
 pub fn (mut infra_st ServerInfraState) handle_admin_trace_account(req http.Request, query map[string]string) http.Response {
