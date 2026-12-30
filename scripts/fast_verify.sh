@@ -829,6 +829,9 @@ run_verify() {
                     _fv_record_lane "${WORK_TMP}" "${comp_pid}" "${lane1_jobs}"
                 fi
             else
+                if [[ "${selftest_fixture}" -eq 0 && "${mode}" == "required" && -f "${line_cov_script}" ]] && command -v gcc >/dev/null 2>&1 && command -v gcov >/dev/null 2>&1; then
+                    printf '%d\n' "$$" > "${WORK_TMP}/fv_owns_v_line_cov"
+                fi
                 if [[ -f "${comp_script}" && ! -f "${fail_fast_file}" ]] && _fv_throttle_wave_slot "${max_total_jobs}" "${comp_jobs}" "${fail_fast_file}" wave_pids; then
                     _fv_setsid_cmd bash -euo pipefail -c '
                         source "$1"; source "$2"
@@ -1043,6 +1046,10 @@ run_verify() {
                 fi
             elif [[ "${line_cov_rc}" -ne 0 ]]; then
                 v_line_coverage_state="FAILED"
+            elif [[ "${line_cov_rc}" -eq 0 && -f "${WORK_TMP}/fv_owns_v_line_cov" ]]; then
+                echo "FAIL [line_coverage] missing COVERAGE_SCOPE: v_line=measured in delegated v_line_coverage run" >&2
+                v_line_coverage_state="FAILED"
+                line_cov_rc=1
             fi
             if [[ "${line_cov_rc}" -eq 0 ]]; then
                 cpu_line_coverage_ok=1

@@ -613,3 +613,17 @@ fn test_radix_remove_portfolio_entry() {
 	rt.remove_portfolio_entry(999)
 	assert rt.portfolio.entries.len == 1 && rt.portfolio.entries[0].id == 22
 }
+
+fn test_drop_offloaded_by_phash_spares_live_vram_page_zero() {
+	mut rt := new_radix_tree()
+	leaf := rt.insert_prefix_with_state([u32(101), 102, 103, 104], [0], 4, -1, 0)
+	assert leaf > 0
+	assert rt.nodes[leaf].page_id == 0
+	rt.nodes[leaf].offloaded_to_ram = true
+	rt.nodes[leaf].offloaded_phash = u64(0x7777)
+	assert rt.drop_offloaded_by_phash(u64(0x7777)) == 0
+	assert rt.nodes[leaf].alive
+	assert rt.nodes[leaf].page_id == 0
+	assert rt.nodes[leaf].offloaded_to_ram
+	assert rt.nodes[leaf].offloaded_phash == u64(0x7777)
+}

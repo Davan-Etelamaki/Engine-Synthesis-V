@@ -1,4 +1,5 @@
 #include "es_kernels/kv_cache.h"
+#include "kv/index_photon/kv_cert_screen_internal.cuh"
 
 #include <cuda_runtime.h>
 #include <float.h>
@@ -12,6 +13,7 @@ namespace {
 // ============================================================================
 
 static constexpr int kKdThreads = 128;
+static constexpr int kKdWarps = kKdThreads / 32;
 static constexpr int kKdMaxPending = 1024;
 static constexpr int kKdMaxTopK = 256;
 static constexpr int kKdSmemQueryDim = 512;
@@ -123,6 +125,43 @@ __device__ __forceinline__ void best_insert(
     }
 }
 
+__device__ __forceinline__ double block_exact_dot_f64(
+    const float* __restrict__ k_row,
+    const float* __restrict__ q_ptr,
+    const float* __restrict__ s_q,
+    int32_t dim,
+    double* s_red_a)
+{
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    double dot = 0.0;
+    for (int32_t j = tid; j < dim; j += kKdThreads) {
+        const double qj = static_cast<double>((dim <= kKdSmemQueryDim) ? s_q[j] : q_ptr[j]);
+        dot += static_cast<double>(k_row[j]) * qj;
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        dot += __shfl_down_sync(0xFFFFFFFFu, dot, offset);
+    }
+    if (lane == 0) {
+        s_red_a[warp] = dot;
+    }
+    __syncthreads();
+    double out = 0.0;
+    if (tid == 0) {
+        #pragma unroll
+        for (int w = 0; w < kKdWarps; ++w) {
+            out += s_red_a[w];
+        }
+    }
+    return out;
+}
+
+// H68 fpcube 2-plane cum_and dual-bound screen (bit 0 = AABB, bit 1 = Ball).
+// When has_tau is true, evaluates AABB first (tighter on axis-aligned KD splits);
+// if strictly below tau under H58 directed rounding, early-prunes without reading
+// centroid/radius. Trailing __syncthreads() eliminates SMEM WAR races across calls.
 __device__ __forceinline__ double block_dual_bound(
     int32_t node_id,
     const float* __restrict__ node_centroids,
@@ -135,17 +174,108 @@ __device__ __forceinline__ double block_dual_bound(
     double q_norm,
     double gamma_leaf,
     double rad_rel_eps,
+    bool has_tau,
+    double tau,
     double* s_red_ball,
     double* s_red_box,
     double* s_red_ball_abs,
-    double* s_red_box_abs)
+    double* s_red_box_abs,
+    int32_t* s_stage_prune)
 {
     const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
     const size_t off = static_cast<size_t>(node_id) * dim;
     const float* cent = node_centroids + off;
     const float* bmin = node_aabb_min + off;
     const float* bmax = node_aabb_max + off;
 
+    uint32_t cum_and = es_kv_cert::fpcube_init_plane_mask(2);
+
+    if (has_tau) {
+        // Plane 0 (AABB): check tighter axis-aligned box bound first.
+        double box_ub = 0.0;
+        double box_abs = 0.0;
+        for (int32_t j = tid; j < dim; j += kKdThreads) {
+            const double qj = static_cast<double>((dim <= kKdSmemQueryDim) ? s_q[j] : q_ptr[j]);
+            const double lo = static_cast<double>(bmin[j]);
+            const double hi = static_cast<double>(bmax[j]);
+            const double corner = (qj >= 0.0) ? hi : lo;
+            box_ub = __dadd_ru(box_ub, __dmul_ru(qj, corner));
+            const double max_abs_b = (lo <= hi) ? fmax(fabs(lo), fabs(hi)) : INFINITY;
+            box_abs = __dadd_ru(box_abs, __dmul_ru(max_abs_b, fabs(qj)));
+        }
+        box_ub = es_kv_cert::fpcube_reduce_sum_ru_warp(box_ub);
+        box_abs = es_kv_cert::fpcube_reduce_sum_ru_warp(box_abs);
+        if (lane == 0) {
+            s_red_box[warp] = box_ub;
+            s_red_box_abs[warp] = box_abs;
+        }
+        __syncthreads();
+
+        double ub_box = INFINITY;
+        if (tid == 0) {
+            double box_sum = 0.0;
+            double box_abs_sum = 0.0;
+            #pragma unroll
+            for (int w = 0; w < kKdWarps; ++w) {
+                box_sum = __dadd_ru(box_sum, s_red_box[w]);
+                box_abs_sum = __dadd_ru(box_abs_sum, s_red_box_abs[w]);
+            }
+            ub_box = es_kv_cert::fpcube_box_upper_bound_ru(
+                box_sum, box_abs_sum, gamma_leaf);
+            const uint32_t box_out = es_kv_cert::fpcube_is_strictly_outside(ub_box, tau)
+                ? es_kv_cert::kFpcubeDualBoxBit
+                : 0u;
+            const uint32_t box_mask = es_kv_cert::fpcube_cum_and_step(cum_and, box_out);
+            *s_stage_prune = (box_mask != 0u) ? 1 : 0;
+        }
+        __syncthreads();
+
+        if (*s_stage_prune != 0) {
+            return ub_box;
+        }
+        cum_and = es_kv_cert::fpcube_cum_and_step(cum_and, es_kv_cert::kFpcubeDualBallBit);
+
+        // Plane 1 (Ball): only loaded when Plane 0 (AABB) did not separate the node.
+        double dot_c = 0.0;
+        double dot_c_abs = 0.0;
+        for (int32_t j = tid; j < dim; j += kKdThreads) {
+            const double qj = static_cast<double>((dim <= kKdSmemQueryDim) ? s_q[j] : q_ptr[j]);
+            const double cj = static_cast<double>(cent[j]);
+            dot_c = __dadd_ru(dot_c, __dmul_ru(cj, qj));
+            dot_c_abs = __dadd_ru(dot_c_abs, __dmul_ru(fabs(cj), fabs(qj)));
+        }
+        dot_c = es_kv_cert::fpcube_reduce_sum_ru_warp(dot_c);
+        dot_c_abs = es_kv_cert::fpcube_reduce_sum_ru_warp(dot_c_abs);
+        if (lane == 0) {
+            s_red_ball[warp] = dot_c;
+            s_red_ball_abs[warp] = dot_c_abs;
+        }
+        __syncthreads();
+
+        double out_ub = INFINITY;
+        if (tid == 0) {
+            double ball_sum = 0.0;
+            double ball_abs_sum = 0.0;
+            #pragma unroll
+            for (int w = 0; w < kKdWarps; ++w) {
+                ball_sum = __dadd_ru(ball_sum, s_red_ball[w]);
+                ball_abs_sum = __dadd_ru(ball_abs_sum, s_red_ball_abs[w]);
+            }
+            const double ub_ball = es_kv_cert::fpcube_ball_upper_bound_ru(
+                ball_sum, ball_abs_sum, node_radii[node_id], q_norm, gamma_leaf, rad_rel_eps);
+            const uint32_t ball_out = es_kv_cert::fpcube_is_strictly_outside(ub_ball, tau)
+                ? es_kv_cert::kFpcubeDualBallBit
+                : 0u;
+            cum_and = es_kv_cert::fpcube_cum_and_step(cum_and, ball_out);
+            out_ub = (cum_and != 0u) ? ub_ball : fmin(ub_ball, ub_box);
+        }
+        __syncthreads();
+        return out_ub;
+    }
+
+    // No active threshold yet (top-K heap still filling): fuse Ball + AABB in one sweep.
     double dot_c = 0.0;
     double box_ub = 0.0;
     double dot_c_abs = 0.0;
@@ -163,43 +293,35 @@ __device__ __forceinline__ double block_dual_bound(
         const double max_abs_b = (lo <= hi) ? fmax(fabs(lo), fabs(hi)) : INFINITY;
         box_abs = __dadd_ru(box_abs, __dmul_ru(max_abs_b, aq));
     }
-    s_red_ball[tid] = dot_c;
-    s_red_box[tid] = box_ub;
-    s_red_ball_abs[tid] = dot_c_abs;
-    s_red_box_abs[tid] = box_abs;
+    dot_c = es_kv_cert::fpcube_reduce_sum_ru_warp(dot_c);
+    box_ub = es_kv_cert::fpcube_reduce_sum_ru_warp(box_ub);
+    dot_c_abs = es_kv_cert::fpcube_reduce_sum_ru_warp(dot_c_abs);
+    box_abs = es_kv_cert::fpcube_reduce_sum_ru_warp(box_abs);
+    if (lane == 0) {
+        s_red_ball[warp] = dot_c;
+        s_red_box[warp] = box_ub;
+        s_red_ball_abs[warp] = dot_c_abs;
+        s_red_box_abs[warp] = box_abs;
+    }
     __syncthreads();
 
-    for (int s = kKdThreads >> 1; s > 0; s >>= 1) {
-        if (tid < s) {
-            s_red_ball[tid] = __dadd_ru(s_red_ball[tid], s_red_ball[tid + s]);
-            s_red_box[tid] = __dadd_ru(s_red_box[tid], s_red_box[tid + s]);
-            s_red_ball_abs[tid] = __dadd_ru(s_red_ball_abs[tid], s_red_ball_abs[tid + s]);
-            s_red_box_abs[tid] = __dadd_ru(s_red_box_abs[tid], s_red_box_abs[tid + s]);
-        }
-        __syncthreads();
-    }
-
-    // Directed-rounding upper bounds plus Higham gamma_n leaf dot-product error margin
-    // scaled by node magnitude (handles outliers 1e6..1e12 and catastrophic cancellation).
-    // Trailing __syncthreads() eliminates SMEM WAR races across back-to-back calls.
     double out_ub = INFINITY;
     if (tid == 0) {
-        const double rad = node_radii[node_id];
-        double ub_ball = INFINITY;
-        if (isfinite(s_red_ball[0]) && isfinite(s_red_ball_abs[0]) &&
-            isfinite(rad) && rad >= 0.0 && isfinite(q_norm) && isfinite(gamma_leaf)) {
-            const double rad_hi = __dmul_ru(rad, __dadd_ru(1.0, rad_rel_eps));
-            const double rq_hi = __dmul_ru(rad_hi, q_norm);
-            const double err_ball = __dmul_ru(gamma_leaf, __dadd_ru(s_red_ball_abs[0], rq_hi));
-            ub_ball = __dadd_ru(__dadd_ru(s_red_ball[0], rq_hi), err_ball);
+        double ball_sum = 0.0;
+        double box_sum = 0.0;
+        double ball_abs_sum = 0.0;
+        double box_abs_sum = 0.0;
+        #pragma unroll
+        for (int w = 0; w < kKdWarps; ++w) {
+            ball_sum = __dadd_ru(ball_sum, s_red_ball[w]);
+            box_sum = __dadd_ru(box_sum, s_red_box[w]);
+            ball_abs_sum = __dadd_ru(ball_abs_sum, s_red_ball_abs[w]);
+            box_abs_sum = __dadd_ru(box_abs_sum, s_red_box_abs[w]);
         }
-        double ub_box = INFINITY;
-        if (isfinite(s_red_box[0]) && isfinite(s_red_box_abs[0]) && isfinite(gamma_leaf)) {
-            const double err_box = __dmul_ru(gamma_leaf, s_red_box_abs[0]);
-            ub_box = __dadd_ru(s_red_box[0], err_box);
-        }
-        if (isnan(ub_ball)) ub_ball = INFINITY;
-        if (isnan(ub_box)) ub_box = INFINITY;
+        const double ub_ball = es_kv_cert::fpcube_ball_upper_bound_ru(
+            ball_sum, ball_abs_sum, node_radii[node_id], q_norm, gamma_leaf, rad_rel_eps);
+        const double ub_box = es_kv_cert::fpcube_box_upper_bound_ru(
+            box_sum, box_abs_sum, gamma_leaf);
         out_ub = fmin(ub_ball, ub_box);
     }
     __syncthreads();
@@ -235,17 +357,20 @@ __global__ void kv_kdtree_dual_bound_prune_f32_kernel(
     __shared__ int32_t s_pending_node[kKdMaxPending];
     __shared__ double s_best_score[kKdMaxTopK];
     __shared__ int32_t s_best_id[kKdMaxTopK];
-    __shared__ double s_red_a[kKdThreads];
-    __shared__ double s_red_b[kKdThreads];
-    __shared__ double s_red_c[kKdThreads];
-    __shared__ double s_red_d[kKdThreads];
+    __shared__ double s_red_a[kKdWarps];
+    __shared__ double s_red_b[kKdWarps];
+    __shared__ double s_red_c[kKdWarps];
+    __shared__ double s_red_d[kKdWarps];
     __shared__ float s_q[kKdSmemQueryDim];
 
     __shared__ double s_q_norm;
     __shared__ double s_gamma_leaf;
     __shared__ double s_rad_rel_eps;
+    __shared__ double s_tau;
     __shared__ int32_t s_pending_sz;
     __shared__ int32_t s_best_sz;
+    __shared__ int32_t s_has_tau;
+    __shared__ int32_t s_stage_prune;
     __shared__ int32_t s_cur_node;
     __shared__ int32_t s_done;
     __shared__ int32_t s_decoded;
@@ -262,20 +387,25 @@ __global__ void kv_kdtree_dual_bound_prune_f32_kernel(
         const double qd = static_cast<double>(qv);
         q_sq = __dadd_ru(q_sq, __dmul_ru(qd, qd));
     }
-    s_red_a[tid] = q_sq;
+    q_sq = es_kv_cert::fpcube_reduce_sum_ru_warp(q_sq);
+    if ((tid & 31) == 0) s_red_a[tid >> 5] = q_sq;
     __syncthreads();
-    for (int s = kKdThreads >> 1; s > 0; s >>= 1) {
-        if (tid < s) s_red_a[tid] = __dadd_ru(s_red_a[tid], s_red_a[tid + s]);
-        __syncthreads();
-    }
     if (tid == 0) {
-        s_q_norm = __dsqrt_ru(s_red_a[0]);
+        double q_sq_sum = 0.0;
+        #pragma unroll
+        for (int w = 0; w < kKdWarps; ++w) {
+            q_sq_sum = __dadd_ru(q_sq_sum, s_red_a[w]);
+        }
+        s_q_norm = __dsqrt_ru(q_sq_sum);
         const double u = 1.1102230246251565e-16;  // 2^-53 (IEEE-754 binary64 unit roundoff)
         const double nu = __dmul_ru(static_cast<double>(dim) + 8.0, u);
         s_gamma_leaf = (nu < 0.5) ? __ddiv_ru(nu, __dsub_rd(1.0, nu)) : INFINITY;
         s_rad_rel_eps = __dmul_ru(2.0 * (static_cast<double>(dim) + 4.0), u);
         s_pending_sz = 0;
         s_best_sz = 0;
+        s_has_tau = 0;
+        s_tau = -INFINITY;
+        s_stage_prune = 0;
         s_done = 0;
         s_decoded = 0;
         s_pruned = 0;
@@ -287,7 +417,8 @@ __global__ void kv_kdtree_dual_bound_prune_f32_kernel(
     const double root_ub = block_dual_bound(
         0, node_centroids, node_radii, node_aabb_min, node_aabb_max,
         q_ptr, s_q, dim, s_q_norm, s_gamma_leaf, s_rad_rel_eps,
-        s_red_a, s_red_b, s_red_c, s_red_d);
+        false, -INFINITY,
+        s_red_a, s_red_b, s_red_c, s_red_d, &s_stage_prune);
     if (tid == 0) {
         pending_push(s_pending_ub, s_pending_node, s_pending_sz, root_ub, 0);
     }
@@ -301,13 +432,15 @@ __global__ void kv_kdtree_dual_bound_prune_f32_kernel(
                 double pop_ub = 0.0;
                 int32_t pop_node = -1;
                 pending_pop(s_pending_ub, s_pending_node, s_pending_sz, pop_ub, pop_node);
-                if (s_best_sz == top_k && pop_ub < s_best_score[0]) {
+                if (s_best_sz == top_k && es_kv_cert::fpcube_is_strictly_outside(pop_ub, s_best_score[0])) {
                     // Best-first termination: all remaining nodes have UB <= pop_ub < best_min.
                     s_pruned += 1 + s_pending_sz;
                     s_pending_sz = 0;
                     s_done = 1;
                 } else {
                     s_cur_node = pop_node;
+                    s_has_tau = (s_best_sz == top_k && isfinite(s_best_score[0])) ? 1 : 0;
+                    s_tau = (s_has_tau != 0) ? s_best_score[0] : -INFINITY;
                 }
             }
         }
@@ -320,16 +453,20 @@ __global__ void kv_kdtree_dual_bound_prune_f32_kernel(
         const int32_t right = node_right[v];
 
         if (left >= 0 && right >= 0) {
+            const bool has_tau = (s_has_tau != 0);
+            const double tau = s_tau;
             const double ub_l = block_dual_bound(
                 left, node_centroids, node_radii, node_aabb_min, node_aabb_max,
                 q_ptr, s_q, dim, s_q_norm, s_gamma_leaf, s_rad_rel_eps,
-                s_red_a, s_red_b, s_red_c, s_red_d);
+                has_tau, tau,
+                s_red_a, s_red_b, s_red_c, s_red_d, &s_stage_prune);
             const double ub_r = block_dual_bound(
                 right, node_centroids, node_radii, node_aabb_min, node_aabb_max,
                 q_ptr, s_q, dim, s_q_norm, s_gamma_leaf, s_rad_rel_eps,
-                s_red_a, s_red_b, s_red_c, s_red_d);
+                has_tau, tau,
+                s_red_a, s_red_b, s_red_c, s_red_d, &s_stage_prune);
             if (tid == 0) {
-                if (s_best_sz == top_k && ub_l < s_best_score[0]) {
+                if (s_best_sz == top_k && es_kv_cert::fpcube_is_strictly_outside(ub_l, s_best_score[0])) {
                     ++s_pruned;
                 } else if (s_pending_sz < kKdMaxPending) {
                     pending_push(s_pending_ub, s_pending_node, s_pending_sz, ub_l, left);
@@ -339,7 +476,7 @@ __global__ void kv_kdtree_dual_bound_prune_f32_kernel(
                 }
 
                 if (s_done == 0) {
-                    if (s_best_sz == top_k && ub_r < s_best_score[0]) {
+                    if (s_best_sz == top_k && es_kv_cert::fpcube_is_strictly_outside(ub_r, s_best_score[0])) {
                         ++s_pruned;
                     } else if (s_pending_sz < kKdMaxPending) {
                         pending_push(s_pending_ub, s_pending_node, s_pending_sz, ub_r, right);
@@ -357,19 +494,9 @@ __global__ void kv_kdtree_dual_bound_prune_f32_kernel(
             for (int32_t i = 0; i < l_cnt; ++i) {
                 const int32_t row_id = leaf_row_ids[l_off + i];
                 const float* k_row = keys + static_cast<size_t>(row_id) * dim;
-                double dot = 0.0;
-                for (int32_t j = tid; j < dim; j += kKdThreads) {
-                    const double qj = static_cast<double>((dim <= kKdSmemQueryDim) ? s_q[j] : q_ptr[j]);
-                    dot += static_cast<double>(k_row[j]) * qj;
-                }
-                s_red_a[tid] = dot;
-                __syncthreads();
-                for (int s = kKdThreads >> 1; s > 0; s >>= 1) {
-                    if (tid < s) s_red_a[tid] += s_red_a[tid + s];
-                    __syncthreads();
-                }
+                const double dot = block_exact_dot_f64(k_row, q_ptr, s_q, dim, s_red_a);
                 if (tid == 0) {
-                    best_insert(s_best_score, s_best_id, s_best_sz, top_k, s_red_a[0], row_id);
+                    best_insert(s_best_score, s_best_id, s_best_sz, top_k, dot, row_id);
                     ++s_decoded;
                 }
                 __syncthreads();
@@ -387,19 +514,9 @@ __global__ void kv_kdtree_dual_bound_prune_f32_kernel(
         __syncthreads();
         for (int32_t row_id = 0; row_id < num_keys; ++row_id) {
             const float* k_row = keys + static_cast<size_t>(row_id) * dim;
-            double dot = 0.0;
-            for (int32_t j = tid; j < dim; j += kKdThreads) {
-                const double qj = static_cast<double>((dim <= kKdSmemQueryDim) ? s_q[j] : q_ptr[j]);
-                dot += static_cast<double>(k_row[j]) * qj;
-            }
-            s_red_a[tid] = dot;
-            __syncthreads();
-            for (int s = kKdThreads >> 1; s > 0; s >>= 1) {
-                if (tid < s) s_red_a[tid] += s_red_a[tid + s];
-                __syncthreads();
-            }
+            const double dot = block_exact_dot_f64(k_row, q_ptr, s_q, dim, s_red_a);
             if (tid == 0) {
-                best_insert(s_best_score, s_best_id, s_best_sz, top_k, s_red_a[0], row_id);
+                best_insert(s_best_score, s_best_id, s_best_sz, top_k, dot, row_id);
                 ++s_decoded;
             }
             __syncthreads();

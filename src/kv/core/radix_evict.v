@@ -412,12 +412,17 @@ fn (mut rt RadixTree) prune_empty_interior_ancestors(start_idx int) {
 			break
 		}
 		p := rt.nodes[cur].parent
-		ch := rt.nodes[cur].block_hash
-		if p >= 0 && p < rt.nodes.len {
+		if p < 0 {
+			if !rt.release_tenant_root_idx(cur) {
+				break
+			}
+		} else if p < rt.nodes.len {
+			ch := rt.nodes[cur].block_hash
 			rt.nodes[p].children.delete(ch)
 		}
 		rt.nodes[cur].alive = false
 		rt.nodes[cur].chained_hash = 0
+		rt.nodes[cur].key_sha256 = zero_radix_key_sha256
 		rt.nodes[cur].tokens = []u32{}
 		rt.nodes[cur].keys_u64 = []u64{}
 		rt.nodes[cur].photon_coarse_len = 0

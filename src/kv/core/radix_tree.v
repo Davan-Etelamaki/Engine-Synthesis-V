@@ -1,8 +1,11 @@
 module core
 
 import contracts
+import crypto.hmac
+import crypto.rand
 import crypto.sha256
 import encoding.binary
+import encoding.hex
 import kv.codecs
 
 pub struct RadixNode {
@@ -72,12 +75,13 @@ pub mut:
 	model_fp                 u64
 	lora_id                  string
 	kv_codec                 string
+	tenant_id                string
 	tier_pt                  &PageTable = unsafe { nil }
 	lru_heap                 []EvictHeapEntry
 	lru_heap_pos             map[int]int
 	lru_heap_ready           bool
 	img_span_hash_cache      map[u64]u64
-	last_replaced_ckpt       int = -1
+	last_replaced_ckpt       int              = -1
 	on_evict_gdn_ckpt        fn (ckpt_id int) = unsafe { nil }
 	discarded_gdn_ckpts      []int
 	portfolio                codecs.KvPortfolioEvaluator = codecs.new_kv_portfolio_evaluator(codecs.PrefillCostModel{})
@@ -87,8 +91,81 @@ pub mut:
 	planned_taps             []int
 	page_tokens              int
 	tomography_slots         []codecs.KvGroupSlotAllocation
-	refresh_interval         int = 16
+	refresh_interval         int                       = 16
 	seal_slot                &contracts.SealWindowSlot = unsafe { nil }
+mut:
+	hmac_secret        [32]u8
+	tenant_roots       map[string]int
+	tenant_root_owners map[int]string
+}
+
+const radix_tenant_root_domain = 'esv-radix-tenant-root-v1\x00'
+const radix_tenant_slot_domain = 'esv-radix-tenant-slot-v1\x00'
+const radix_tenant_salt_domain = 'esv-radix-tenant-salt-v1\x00'
+
+fn radix_secret_is_nonzero(secret [32]u8) bool {
+	mut acc := u8(0)
+	for b in secret {
+		acc |= b
+	}
+	return acc != 0
+}
+
+fn generate_radix_hmac_secret() [32]u8 {
+	bytes := rand.bytes(32) or { panic('radix_tree: CSPRNG unavailable for HMAC secret: ${err}') }
+	if bytes.len != 32 {
+		panic('radix_tree: CSPRNG returned ${bytes.len} bytes (expected 32)')
+	}
+	mut secret := [32]u8{}
+	for i := 0; i < 32; i++ {
+		secret[i] = bytes[i]
+	}
+	if !radix_secret_is_nonzero(secret) {
+		panic('radix_tree: CSPRNG returned all-zero HMAC secret')
+	}
+	return secret
+}
+
+fn (mut rt RadixTree) ensure_hmac_secret() {
+	if !radix_secret_is_nonzero(rt.hmac_secret) {
+		rt.hmac_secret = generate_radix_hmac_secret()
+	}
+}
+
+fn compute_radix_tenant_hmac(secret [32]u8, domain string, tenant_id string, payload []u8) [32]u8 {
+	if !radix_secret_is_nonzero(secret) {
+		panic('radix_tree: tenant HMAC requires non-zero CSPRNG secret')
+	}
+	mut msg := []u8{cap: domain.len + 8 + tenant_id.len + payload.len}
+	msg << domain.bytes()
+	mut lens := []u8{len: 8}
+	binary.little_endian_put_u32(mut lens[0..4], u32(tenant_id.len))
+	binary.little_endian_put_u32(mut lens[4..8], u32(payload.len))
+	msg << lens
+	msg << tenant_id.bytes()
+	if payload.len > 0 {
+		msg << payload
+	}
+	digest := hmac.new(secret[..], msg, sha256.sum, sha256.block_size)
+	mut out := [32]u8{}
+	for i := 0; i < 32 && i < digest.len; i++ {
+		out[i] = digest[i]
+	}
+	return out
+}
+
+fn compute_radix_tenant_salt_hmac(secret [32]u8, tenant_id string, base_salt u64) u64 {
+	mut salt_bytes := []u8{len: 8}
+	binary.little_endian_put_u64(mut salt_bytes, base_salt)
+	digest := compute_radix_tenant_hmac(secret, radix_tenant_salt_domain, tenant_id, salt_bytes)
+	h := binary.little_endian_u64(digest[0..8])
+	return if h == 0 { u64(1) } else { h }
+}
+
+fn (rt &RadixTree) tenant_slot_key(tenant_id string) string {
+	slot_digest := compute_radix_tenant_hmac(rt.hmac_secret, radix_tenant_slot_domain, tenant_id,
+		[]u8{})
+	return hex.encode(slot_digest[..])
 }
 
 fn (rt &RadixTree) current_root_page_tokens() int {
@@ -101,7 +178,7 @@ fn (rt &RadixTree) current_root_page_tokens() int {
 	return 0
 }
 
-fn (rt &RadixTree) compute_current_root_key_sha256(page_tokens int) [32]u8 {
+fn (rt &RadixTree) compute_base_root_key_sha256(page_tokens int) [32]u8 {
 	mut root_fp := [32]u8{}
 	mut root_schema := [32]u8{}
 	for i := 0; i < 8; i++ {
@@ -111,13 +188,120 @@ fn (rt &RadixTree) compute_current_root_key_sha256(page_tokens int) [32]u8 {
 		root_schema, rt.kv_codec, rt.lora_id)
 }
 
+fn (rt &RadixTree) compute_current_root_key_sha256(page_tokens int) [32]u8 {
+	base_root := rt.compute_base_root_key_sha256(page_tokens)
+	if rt.tenant_id.len == 0 {
+		return base_root
+	}
+	return compute_radix_tenant_hmac(rt.hmac_secret, radix_tenant_root_domain, rt.tenant_id,
+		base_root[..])
+}
+
+fn (rt &RadixTree) active_root_idx() int {
+	if rt.nodes.len == 0 {
+		return -1
+	}
+	if rt.tenant_id.len == 0 {
+		return 0
+	}
+	if !radix_secret_is_nonzero(rt.hmac_secret) {
+		return -1
+	}
+	slot_key := rt.tenant_slot_key(rt.tenant_id)
+	ridx := rt.tenant_roots[slot_key] or { return -1 }
+	if ridx <= 0 || ridx >= rt.nodes.len || !rt.nodes[ridx].alive || rt.nodes[ridx].parent != -1 {
+		return -1
+	}
+	eff_pt := rt.current_root_page_tokens()
+	if rt.nodes[ridx].key_sha256 != rt.compute_current_root_key_sha256(eff_pt) {
+		return -1
+	}
+	return ridx
+}
+
+fn (mut rt RadixTree) release_tenant_root_idx(ridx int) bool {
+	if slot_key := rt.tenant_root_owners[ridx] {
+		rt.tenant_roots.delete(slot_key)
+		rt.tenant_root_owners.delete(ridx)
+		return true
+	}
+	return false
+}
+
+fn (mut rt RadixTree) ensure_active_root_idx(page_size int) int {
+	if rt.max_nodes <= 0 {
+		rt.max_nodes = radix_tree_default_max_nodes
+	}
+	cap_nodes := rt.max_nodes
+	if rt.nodes.len == 0 {
+		if rt.nodes.len < cap_nodes {
+			rt.page_tokens = page_size
+			rt.nodes << RadixNode{
+				page_id:    -1
+				parent:     -1
+				children:   map[u64]int{}
+				alive:      true
+				key_sha256: rt.compute_base_root_key_sha256(page_size)
+			}
+		} else {
+			return -1
+		}
+	}
+	if rt.tenant_id.len == 0 {
+		rt.bind_root_page_tokens(page_size)
+		return 0
+	}
+	rt.ensure_hmac_secret()
+	eff_pt := if rt.page_tokens > 0 {
+		rt.page_tokens
+	} else {
+		rt.page_tokens = page_size
+		if rt.total_pages == 0 && rt.nodes.len == 1 {
+			rt.nodes[0].key_sha256 = rt.compute_base_root_key_sha256(page_size)
+		}
+		page_size
+	}
+	root_key_sha := rt.compute_current_root_key_sha256(eff_pt)
+	slot_key := rt.tenant_slot_key(rt.tenant_id)
+	if existing := rt.tenant_roots[slot_key] {
+		if existing <= 0 || existing >= rt.nodes.len || !rt.nodes[existing].alive
+			|| rt.nodes[existing].parent != -1 {
+			return -1
+		}
+		if rt.nodes[existing].key_sha256 != root_key_sha {
+			return -1
+		}
+		return existing
+	}
+	root := RadixNode{
+		page_id:    -1
+		parent:     -1
+		children:   map[u64]int{}
+		alive:      true
+		key_sha256: root_key_sha
+	}
+	mut ridx := -1
+	if rt.free_nodes.len > 0 {
+		ridx = rt.free_nodes.pop()
+		rt.nodes[ridx] = root
+	} else if rt.nodes.len < cap_nodes {
+		ridx = rt.nodes.len
+		rt.nodes << root
+	} else {
+		return -1
+	}
+	rt.tenant_roots[slot_key] = ridx
+	rt.tenant_root_owners[ridx] = slot_key
+	return ridx
+}
+
 fn (mut rt RadixTree) bind_root_page_tokens(page_size int) {
 	if page_size <= 0 || rt.page_tokens == page_size {
 		return
 	}
-	if rt.total_pages == 0 && rt.nodes.len == 1 {
+	if rt.tenant_id.len == 0 && rt.total_pages == 0 && rt.nodes.len == 1 {
 		rt.page_tokens = page_size
-		rt.nodes[0].key_sha256 = rt.compute_current_root_key_sha256(page_size)
+		rt.nodes[0].key_sha256 = rt.compute_base_root_key_sha256(page_size)
 	}
 }
 
@@ -180,7 +364,10 @@ pub fn (mut rt RadixTree) set_cache_salt(model_fp u64, lora_id string, kv_codec 
 	rt.kv_codec = kv_codec
 	page_tokens := rt.current_root_page_tokens()
 	rt.page_tokens = page_tokens
-	root_key_sha := rt.compute_current_root_key_sha256(page_tokens)
+	if rt.tenant_id.len > 0 {
+		rt.ensure_hmac_secret()
+	}
+	root_key_sha := rt.compute_base_root_key_sha256(page_tokens)
 	root := RadixNode{
 		page_id:    -1
 		parent:     -1
@@ -189,6 +376,8 @@ pub fn (mut rt RadixTree) set_cache_salt(model_fp u64, lora_id string, kv_codec 
 		key_sha256: root_key_sha
 	}
 	rt.nodes = [root]
+	rt.tenant_roots = map[string]int{}
+	rt.tenant_root_owners = map[int]string{}
 	rt.free_nodes = []int{}
 	rt.total_pages = 0
 	rt.gdsf_clock = 0
@@ -205,7 +394,7 @@ pub fn (mut rt RadixTree) set_cache_salt(model_fp u64, lora_id string, kv_codec 
 	rt.tomography_slots = []codecs.KvGroupSlotAllocation{}
 }
 
-pub fn (rt &RadixTree) salt_hash() u64 {
+fn (rt &RadixTree) base_salt_hash() u64 {
 	if rt.model_fp == 0 && rt.lora_id.len == 0 && rt.kv_codec.len == 0 {
 		return 0
 	}
@@ -224,6 +413,14 @@ pub fn (rt &RadixTree) salt_hash() u64 {
 	}
 	h = codecs.splitmix64(h)
 	return if h == 0 { u64(1) } else { h }
+}
+
+pub fn (rt &RadixTree) salt_hash() u64 {
+	base := rt.base_salt_hash()
+	if rt.tenant_id.len == 0 {
+		return base
+	}
+	return compute_radix_tenant_salt_hmac(rt.hmac_secret, rt.tenant_id, base)
 }
 
 pub fn new_radix_tree() RadixTree {
@@ -246,6 +443,9 @@ pub fn new_radix_tree() RadixTree {
 		portfolio:               codecs.new_kv_portfolio_evaluator(codecs.PrefillCostModel{})
 		portfolio_evict_enabled: true
 		planned_taps:            []int{}
+		hmac_secret:             generate_radix_hmac_secret()
+		tenant_roots:            map[string]int{}
+		tenant_root_owners:      map[int]string{}
 	}
 }
 
@@ -449,17 +649,9 @@ pub fn (mut rt RadixTree) insert_prefix_with_keys_u64_tracked(tokens []u32, keys
 		rt.max_nodes = radix_tree_default_max_nodes
 	}
 	cap_nodes := rt.max_nodes
-	if rt.nodes.len == 0 && rt.nodes.len < cap_nodes {
-		rt.page_tokens = page_size
-		rt.nodes << RadixNode{
-			page_id:    -1
-			parent:     -1
-			children:   map[u64]int{}
-			alive:      true
-			key_sha256: rt.compute_current_root_key_sha256(page_size)
-		}
-	} else {
-		rt.bind_root_page_tokens(page_size)
+	root_idx := rt.ensure_active_root_idx(page_size)
+	if root_idx < 0 {
+		return -1, []int{}
 	}
 	mut num_blocks := keys_u64.len / page_size
 	if page_ids.len < num_blocks {
@@ -472,7 +664,7 @@ pub fn (mut rt RadixTree) insert_prefix_with_keys_u64_tracked(tokens []u32, keys
 	salt := rt.salt_hash()
 	rt.last_replaced_ckpt = -1
 	rt.access_tick++
-	mut cur := 0
+	mut cur := root_idx
 	mut inserted_pids := []int{cap: num_blocks}
 	mut completed := true
 	for b := 0; b < num_blocks; b++ {
@@ -480,7 +672,7 @@ pub fn (mut rt RadixTree) insert_prefix_with_keys_u64_tracked(tokens []u32, keys
 		block_toks := radix_toks[start..start + page_size]
 		block_keys := keys_u64[start..start + page_size]
 		h := hash_token_block_salted(block_toks, salt)
-		parent_ch := if cur == 0 { salt } else { rt.nodes[cur].chained_hash }
+		parent_ch := if cur == root_idx { salt } else { rt.nodes[cur].chained_hash }
 		ch := chain_page_hash(parent_ch, h)
 		pid := page_ids[b]
 		node_key_sha := compute_radix_block_key_sha256(rt.nodes[cur].key_sha256,
@@ -559,7 +751,7 @@ pub fn (mut rt RadixTree) insert_prefix_with_keys_u64_tracked(tokens []u32, keys
 		rt.on_node_vram_added(new_idx)
 		cur = new_idx
 	}
-	if completed && cur > 0 {
+	if completed && cur != root_idx && cur > 0 {
 		if gdn_checkpoint_id >= 0 || photon_coarse_len > 0 {
 			_ = rt.attach_state(cur, gdn_checkpoint_id, if photon_coarse_len > 0 {
 				photon_coarse_len
@@ -575,10 +767,17 @@ pub fn (mut rt RadixTree) match_prefix_with_keys_u64(keys_u64 []u64, page_size i
 	if page_size <= 0 || keys_u64.len < page_size || rt.nodes.len == 0 {
 		return RadixPrefixMatch{}
 	}
+	if rt.tenant_id.len > 0 {
+		rt.ensure_hmac_secret()
+	}
+	root_idx := rt.active_root_idx()
+	if root_idx < 0 {
+		return RadixPrefixMatch{}
+	}
 	radix_toks := keys_u64_to_radix_tokens(keys_u64)
 	salt := rt.salt_hash()
 	num_blocks := keys_u64.len / page_size
-	mut cur := 0
+	mut cur := root_idx
 	mut matched_pages := []int{cap: num_blocks}
 	mut matched_node_indices := []int{cap: num_blocks}
 	mut matched_offloaded_hashes := []u64{cap: num_blocks}
@@ -877,8 +1076,15 @@ fn (mut rt RadixTree) match_prefix_vram_only(tokens []u32, page_size int) RadixP
 	if page_size <= 0 || tokens.len < page_size || rt.nodes.len == 0 {
 		return RadixPrefixMatch{}
 	}
+	if rt.tenant_id.len > 0 {
+		rt.ensure_hmac_secret()
+	}
+	root_idx := rt.active_root_idx()
+	if root_idx < 0 {
+		return RadixPrefixMatch{}
+	}
 	num_blocks := tokens.len / page_size
-	mut cur := 0
+	mut cur := root_idx
 	mut matched_pages := []int{cap: num_blocks}
 	mut matched_node_indices := []int{cap: num_blocks}
 	mut matched_offloaded_hashes := []u64{cap: num_blocks}
@@ -1034,30 +1240,52 @@ pub fn compute_radix_block_key_sha256(parent_key [32]u8, n_tokens u32, tokens []
 	return out
 }
 
-// export_node_frame_header builds and encodes the immutable 160-byte cold-node header
-// bound to node_idx's chained SHA-256 identity and parent key.
-pub fn (rt &RadixTree) export_node_frame_header(node_idx int, page_tokens u32, kv_bytes u64, index_bytes u64, recurrent_bytes u64, payload_sha256 [32]u8) ![codecs.radix_frame_header_bytes]u8 {
+fn (rt &RadixTree) verify_node_under_active_root(node_idx int, label string) !(u32, u32) {
+	active_root := rt.active_root_idx()
+	if active_root < 0 {
+		return error('${label}: no valid active root for current tenant')
+	}
 	if node_idx <= 0 || node_idx >= rt.nodes.len || !rt.nodes[node_idx].alive {
-		return error('export_node_frame_header: invalid or dead node_idx ${node_idx}')
+		return error('${label}: invalid or dead node_idx ${node_idx}')
 	}
 	node := &rt.nodes[node_idx]
 	if node.parent < 0 || node.parent >= rt.nodes.len || !rt.nodes[node.parent].alive {
-		return error('export_node_frame_header: invalid parent ${node.parent} for node ${node_idx}')
+		return error('${label}: invalid parent ${node.parent} for node ${node_idx}')
 	}
-	eff_page_tokens := if page_tokens > 0 { page_tokens } else { u32(rt.page_tokens) }
 	mut depth_pages := u32(0)
 	mut prefix_tokens := u32(0)
 	mut visited := map[int]bool{}
 	mut cur := node_idx
-	for steps := 0; steps < rt.nodes.len && cur > 0; steps++ {
-		if cur in visited || cur < 0 || cur >= rt.nodes.len || !rt.nodes[cur].alive {
-			return error('export_node_frame_header: cycle or dead ancestor at node ${cur}')
+	mut reached_root := false
+	for steps := 0; steps < rt.nodes.len; steps++ {
+		if cur < 0 || cur >= rt.nodes.len || !rt.nodes[cur].alive || cur in visited {
+			return error('${label}: cycle or dead ancestor at node ${cur}')
+		}
+		if cur == active_root {
+			reached_root = true
+			break
+		}
+		if rt.nodes[cur].parent < 0 {
+			return error('${label}: node ${node_idx} belongs to root ${cur} != active root ${active_root}')
 		}
 		visited[cur] = true
 		depth_pages++
 		prefix_tokens += u32(rt.nodes[cur].tokens.len)
 		cur = rt.nodes[cur].parent
 	}
+	if !reached_root {
+		return error('${label}: node ${node_idx} did not reach active root ${active_root}')
+	}
+	return depth_pages, prefix_tokens
+}
+
+// export_node_frame_header builds and encodes the immutable 160-byte cold-node header
+// bound to node_idx's chained SHA-256 identity and parent key.
+pub fn (rt &RadixTree) export_node_frame_header(node_idx int, page_tokens u32, kv_bytes u64, index_bytes u64, recurrent_bytes u64, payload_sha256 [32]u8) ![codecs.radix_frame_header_bytes]u8 {
+	depth_pages, prefix_tokens := rt.verify_node_under_active_root(node_idx,
+		'export_node_frame_header')!
+	node := &rt.nodes[node_idx]
+	eff_page_tokens := if page_tokens > 0 { page_tokens } else { u32(rt.page_tokens) }
 	mut flags := u32(0)
 	if index_bytes > 0 {
 		flags |= codecs.radix_flag_has_index
@@ -1086,13 +1314,8 @@ pub fn (rt &RadixTree) export_node_frame_header(node_idx int, page_tokens u32, k
 // validate_node_frame_header decodes a 160-byte cold-node header and verifies that
 // node_key and parent_key match the live RadixTree node chain.
 pub fn (rt &RadixTree) validate_node_frame_header(node_idx int, raw []u8) !codecs.RadixFrameHeader {
-	if node_idx <= 0 || node_idx >= rt.nodes.len || !rt.nodes[node_idx].alive {
-		return error('validate_node_frame_header: invalid or dead node_idx ${node_idx}')
-	}
+	_, _ := rt.verify_node_under_active_root(node_idx, 'validate_node_frame_header')!
 	node := &rt.nodes[node_idx]
-	if node.parent < 0 || node.parent >= rt.nodes.len || !rt.nodes[node.parent].alive {
-		return error('validate_node_frame_header: invalid parent ${node.parent} for node ${node_idx}')
-	}
 	hdr := codecs.decode_radix_frame_header(raw)!
 	if hdr.node_key != node.key_sha256 {
 		return error('validate_node_frame_header: node_key mismatch for node ${node_idx}')

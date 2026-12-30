@@ -4,6 +4,179 @@
 module storage
 
 import os
+import sys
+
+fn test_io_uring_single_issuer_and_noatime_flags_and_fallbacks() {
+	assert uring_setup_single_issuer == u32(1 << 12)
+	assert uring_setup_flag_candidates(false, true) == [u32(0)]
+	assert uring_setup_flag_candidates(false, false) == [u32(0)]
+	assert uring_setup_flag_candidates(true, false) == [
+		uring_setup_coop_taskrun,
+		u32(0),
+	]
+	assert uring_setup_flag_candidates(true, true) == [
+		uring_setup_coop_taskrun | uring_setup_single_issuer,
+		uring_setup_coop_taskrun,
+		u32(0),
+	]
+	$if linux {
+		assert uring_o_noatime == (1 << 18)
+	}
+
+	// Simulate older kernel rejecting SINGLE_ISSUER with EINVAL, then accepting COOP_TASKRUN.
+	mut setup_seen := []u32{}
+	setup_seen_ptr := &setup_seen
+	fd1, params1, err1 := uring_setup_with_fallback(16, true, true, fn [setup_seen_ptr] (_ u32, p &IoUringParams) (int, int) {
+		unsafe {
+			(*setup_seen_ptr) << p.flags
+		}
+		if (p.flags & uring_setup_single_issuer) != 0 {
+			return -1, sys.einval
+		}
+		return 7, 0
+	})
+	assert fd1 == 7 && err1 == 0
+	assert params1.flags == uring_setup_coop_taskrun
+	assert setup_seen == [
+		uring_setup_coop_taskrun | uring_setup_single_issuer,
+		uring_setup_coop_taskrun,
+	]
+
+	// Simulate oldest kernel rejecting both COOP_TASKRUN and SINGLE_ISSUER with EINVAL -> falls back to 0.
+	mut setup_seen2 := []u32{}
+	setup_seen2_ptr := &setup_seen2
+	fd2, params2, err2 := uring_setup_with_fallback(16, true, true, fn [setup_seen2_ptr] (_ u32, p &IoUringParams) (int, int) {
+		unsafe {
+			(*setup_seen2_ptr) << p.flags
+		}
+		if p.flags != 0 {
+			return -1, sys.einval
+		}
+		return 9, 0
+	})
+	assert fd2 == 9 && err2 == 0
+	assert params2.flags == 0
+	assert setup_seen2 == [
+		uring_setup_coop_taskrun | uring_setup_single_issuer,
+		uring_setup_coop_taskrun,
+		u32(0),
+	]
+
+	// Non-EINVAL setup error (e.g. ENOSYS) must fail fast without retrying.
+	mut setup_seen3 := []u32{}
+	setup_seen3_ptr := &setup_seen3
+	fd3, _, err3 := uring_setup_with_fallback(16, true, true, fn [setup_seen3_ptr] (_ u32, p &IoUringParams) (int, int) {
+		unsafe {
+			(*setup_seen3_ptr) << p.flags
+		}
+		return -1, sys.enosys
+	})
+	assert fd3 == -1 && err3 == sys.enosys
+	assert setup_seen3.len == 1
+
+	// O_NOATIME EPERM fallback retries without O_NOATIME; non-EPERM (ELOOP) fails fast.
+	$if linux {
+		base_flags := sys.o_rdonly | disk_open_safe_flags
+		mut open_seen := []int{}
+		open_seen_ptr := &open_seen
+		ofd, oerr, used_noatime := open_readonly_noatime_with_fallback('/tmp/fake', base_flags, fn [open_seen_ptr] (_ string, flags int) (int, int) {
+			unsafe {
+				(*open_seen_ptr) << flags
+			}
+			if (flags & uring_o_noatime) != 0 {
+				return -1, sys.eperm
+			}
+			return 11, 0
+		})
+		assert ofd == 11 && oerr == 0 && !used_noatime
+		assert open_seen == [base_flags | uring_o_noatime, base_flags]
+
+		mut open_seen2 := []int{}
+		open_seen2_ptr := &open_seen2
+		ofd2, oerr2, used_noatime2 := open_readonly_noatime_with_fallback('/tmp/sym', base_flags, fn [open_seen2_ptr] (_ string, flags int) (int, int) {
+			unsafe {
+				(*open_seen2_ptr) << flags
+			}
+			return -1, sys.eloop
+		})
+		assert ofd2 == -1 && oerr2 == sys.eloop && !used_noatime2
+		assert open_seen2.len == 1
+	}
+
+	// Live host kernel check: open_shard_readonly reads regular files, rejects symlinks, and io_uring_read_batch works with fd=-1.
+	tmp_dir := os.join_path(os.temp_dir(), 'esv_uring_harden_${os.getpid()}')
+	os.rmdir_all(tmp_dir) or {}
+	os.mkdir_all(tmp_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	shard_path := os.join_path(tmp_dir, 'shard.bin')
+	sym_path := os.join_path(tmp_dir, 'shard_sym.bin')
+	payload := []u8{len: 4096, init: u8((index * 17 + 5) & 0xff)}
+	os.write_file_array(shard_path, payload) or { panic(err) }
+	os.symlink(shard_path, sym_path) or { panic(err) }
+
+	sfd := open_shard_readonly(shard_path)
+	assert sfd >= 0
+	assert sys.close(sfd) == 0
+	assert open_shard_readonly(sym_path) == -1
+
+	mut dst := []u8{len: 4096}
+	res := io_uring_read_batch([
+		IoUringReadReq{
+			fd:     -1
+			path:   shard_path
+			offset: 0
+			length: dst.len
+			dst:    dst.data
+		},
+	])
+	assert res.bytes_read == [4096]
+	assert dst == payload
+	if res.used_io_uring {
+		assert res.fallback_reason == ''
+	} else {
+		assert res.fallback_reason.len > 0
+	}
+}
+
+fn test_shared_persistent_io_uring_cross_thread_no_teardown() {
+	tmp_dir := os.join_path(os.temp_dir(), 'esv_uring_xthread_${os.getpid()}')
+	os.rmdir_all(tmp_dir) or {}
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	mut dt := new_disk_tier(tmp_dir, 16)
+	defer {
+		dt.close_all()
+	}
+	p1 := []u8{len: 4096, init: u8((index * 3 + 9) & 0xff)}
+	dt.put_page(u64(303), p1) or { panic(err) }
+
+	pages_main, used_main := dt.read_pages_batch_uring([u64(303)])
+	assert pages_main == [p1]
+	fd_main := dt.uring.fd
+	flags_main := dt.uring.flags_used
+	assert !dt.uring.single_issuer
+	if used_main {
+		assert fd_main >= 0
+		assert (flags_main & uring_setup_single_issuer) == 0
+		assert flags_main == uring_setup_coop_taskrun || flags_main == 0
+	}
+
+	dt_ptr := &dt
+	worker := spawn fn [dt_ptr, p1] () (bool, int, u32) {
+		mut d := unsafe { dt_ptr }
+		pages_w, used_w := d.read_pages_batch_uring([u64(303)])
+		assert pages_w == [p1]
+		return used_w, d.uring.fd, d.uring.flags_used
+	}()
+	used_w, fd_w, flags_w := worker.wait()
+	if used_main && used_w {
+		assert fd_w == fd_main, 'shared PersistentIoUring must not tear down across threads'
+		assert flags_w == flags_main, 'shared PersistentIoUring must preserve COOP_TASKRUN across threads'
+	}
+}
 
 fn test_persistent_io_uring_ring_reuse_and_close() {
 	tmp_dir := os.join_path(os.temp_dir(), 'esv_uring_persist_${os.getpid()}')
@@ -24,6 +197,8 @@ fn test_persistent_io_uring_ring_reuse_and_close() {
 	fd_after_first := dt.uring.fd
 	if used1 {
 		assert fd_after_first >= 0
+		assert (dt.uring.flags_used & uring_setup_single_issuer) == 0
+		assert dt.uring.flags_used == uring_setup_coop_taskrun || dt.uring.flags_used == 0
 	}
 
 	pages2, used2 := dt.read_pages_batch_uring([u64(202), u64(101)])

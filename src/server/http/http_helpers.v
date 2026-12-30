@@ -1,8 +1,8 @@
 module http
+
 import server.infra
 import server.security
 import server.wire
-
 import config
 import json2
 import net.http as nhttp
@@ -13,9 +13,7 @@ import time
 
 // Validate UTF-8 and write a JSON-escaped quoted string directly into sb in one pass.
 
-const s1_expose_headers = 'X-Request-Id, X-Upstream-Request-Id, X-TypeSafe-Request-Id, X-System-One-Credits, X-Idempotency-Replayed, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, Retry-After, X-System-One-Error-Code, X-System-One-Error-Source, X-ESV-Max-Context-Tokens, X-ESV-Reserved-Pages'
-
-
+const s1_expose_headers = 'X-Request-Id, X-Upstream-Request-Id, X-TypeSafe-Request-Id, X-System-One-Credits, X-Idempotency-Replayed, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, Retry-After, X-System-One-Error-Code, X-System-One-Error-Source, X-ESV-Max-Context-Tokens, X-ESV-Reserved-Pages, Mcp-Session-Id'
 
 pub fn is_sensitive_cors_path(path string) bool {
 	return wire.is_sensitive_cors_path(path)
@@ -44,16 +42,16 @@ pub fn cors_preflight_resp_for_req(req nhttp.Request, path string) nhttp.Respons
 		'Authorization, Content-Type, X-API-Key, Idempotency-Key, *'
 	}
 	if !sensitive {
-		if req_hdrs := req.header.get_custom('Access-Control-Request-Headers') {
-			clean := req_hdrs.replace('\r', '').replace('\n', '').trim_space()
-			if clean.len > 0 && clean.len <= 1024 {
-				allow_hdrs = clean
-			}
-		} else if req_hdrs2 := req.header.get(.access_control_request_headers) {
-			clean := req_hdrs2.replace('\r', '').replace('\n', '').trim_space()
-			if clean.len > 0 && clean.len <= 1024 {
-				allow_hdrs = clean
-			}
+		raw_req_hdrs := if v := req.header.get_custom('Access-Control-Request-Headers') {
+			v
+		} else if v2 := req.header.get(.access_control_request_headers) {
+			v2
+		} else {
+			''
+		}
+		clean := raw_req_hdrs.replace('\r', '').replace('\n', '').trim_space()
+		if clean.len > 0 && clean.len <= 1024 {
+			allow_hdrs = clean
 		}
 	}
 	h.add(.access_control_allow_headers, allow_hdrs)
@@ -133,17 +131,13 @@ pub fn extract_chunked_prompt_logprobs(prompt_ids []u32, chunk_size int, eval_ch
 	}
 	mut pos := 0
 	for pos < prompt_ids.len - 1 {
-		mut end := pos + cs
-		if end > prompt_ids.len - 1 {
-			end = prompt_ids.len - 1
-		}
+		end := if pos + cs < prompt_ids.len - 1 { pos + cs } else { prompt_ids.len - 1 }
 		chunk := prompt_ids[pos..end]
 		lps := eval_chunk(chunk, pos)
 		for i := 0; i < chunk.len; i++ {
-			target_tok := prompt_ids[pos + i + 1]
 			lp_val := if i < lps.len { wire.sanitize_f32(lps[i]) } else { f32(0.0) }
 			out << infra.TokenLogprob{
-				token_id: target_tok
+				token_id: prompt_ids[pos + i + 1]
 				logprob:  lp_val
 			}
 		}
@@ -206,7 +200,6 @@ pub fn url_decode_query_component(s string) string {
 		ch := s[i]
 		if ch == `+` {
 			out << ` `
-			i++
 		} else if ch == `%` && i + 2 < s.len {
 			hi := hex_digit_val(s[i + 1])
 			lo := hex_digit_val(s[i + 2])
@@ -216,11 +209,10 @@ pub fn url_decode_query_component(s string) string {
 				continue
 			}
 			out << ch
-			i++
 		} else {
 			out << ch
-			i++
 		}
+		i++
 	}
 	return out.bytestr()
 }
@@ -242,16 +234,12 @@ pub fn parse_query_params(raw_url string) map[string]string {
 			break
 		}
 		count++
-		if pair.contains('=') {
-			k := url_decode_query_component(pair.all_before('='))
-			v := url_decode_query_component(pair.all_after('='))
-			if k !in out {
-				out[k] = v
-			}
-		} else {
-			k := url_decode_query_component(pair)
-			if k !in out {
-				out[k] = ''
+		k := url_decode_query_component(if pair.contains('=') { pair.all_before('=') } else { pair })
+		if k !in out {
+			out[k] = if pair.contains('=') {
+				url_decode_query_component(pair.all_after('='))
+			} else {
+				''
 			}
 		}
 	}
@@ -271,14 +259,11 @@ fn (mut h Handler) has_valid_api_key(req nhttp.Request) bool {
 	if expected.len == 0 {
 		return true
 	}
-	if xkey := req.header.get_custom('X-API-Key') {
-		if security.constant_time_eq(xkey.trim_space(), expected) {
-			return true
-		}
-	}
-	if xkey_lo := req.header.get_custom('x-api-key') {
-		if security.constant_time_eq(xkey_lo.trim_space(), expected) {
-			return true
+	for name in ['X-API-Key', 'x-api-key'] {
+		if xkey := req.header.get_custom(name) {
+			if security.constant_time_eq(xkey.trim_space(), expected) {
+				return true
+			}
 		}
 	}
 	if !req.header.contains(.authorization) {
@@ -317,8 +302,8 @@ pub fn (mut h Handler) check_auth(req nhttp.Request, path string) bool {
 	}
 	if expected.len == 0
 		|| ((req.method == .get || req.method == .head)
-			&& (norm_path == '/health' || norm_path == '/ping' || norm_path == '/ready'
-				|| norm_path == '/health/ready')) {
+			&& norm_path in ['/health', '/ping', '/ready', '/health/ready', '/health/live',
+				'/health/startup']) {
 		return true
 	}
 	// Static console assets are unauthenticated; all data/config endpoints stay guarded.
@@ -334,12 +319,3 @@ pub fn (mut h Handler) check_auth(req nhttp.Request, path string) bool {
 	}
 	return h.has_valid_api_key(req)
 }
-
-
-
-
-
-
-
-
-

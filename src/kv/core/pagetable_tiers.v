@@ -1221,7 +1221,7 @@ fn (rt &RadixTree) node_depth(node_idx int) int {
 	mut d := 0
 	mut cur := node_idx
 	mut guard := 0
-	for cur > 0 && cur < rt.nodes.len && guard < rt.nodes.len {
+	for cur > 0 && cur < rt.nodes.len && rt.nodes[cur].parent >= 0 && guard < rt.nodes.len {
 		d++
 		cur = rt.nodes[cur].parent
 		guard++

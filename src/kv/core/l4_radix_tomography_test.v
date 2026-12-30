@@ -269,3 +269,172 @@ fn test_staggered_refresh_and_tomography_slot_budget() {
 		assert false, 'min_slots sum overflow must fail'
 	}
 }
+
+fn test_h19_brewer_nash_tenant_hmac_radix_isolation() {
+	tokens := [u32(101), 102, 103, 104, 105, 106, 107, 108]
+	keys_u64 := [u64(101), 102, 103, 104, 105, 106, 107, 108]
+
+	// Default single-tenant mode keeps root 0 and exact unkeyed backward compatibility.
+	mut rt_default := new_radix_tree()
+	assert rt_default.tenant_id == ''
+	assert rt_default.salt_hash() == 0
+	assert radix_secret_is_nonzero(rt_default.hmac_secret)
+	def_leaf := rt_default.insert_prefix_with_state(tokens, [1, 2], 4, -1, 0)
+	assert def_leaf > 0
+	assert rt_default.active_root_idx() == 0
+	def_hit := rt_default.match_prefix_full(tokens, 4)
+	assert def_hit.matched_tokens == 8 && def_hit.page_ids == [1, 2]
+
+	// Tenant A inserts the exact same token prefix: strictly disjoint root, salt, and keys.
+	rt_default.tenant_id = 'tenant_a'
+	assert rt_default.salt_hash() != 0
+	assert rt_default.active_root_idx() == -1
+	assert rt_default.match_prefix_full(tokens, 4).matched_tokens == 0
+	assert rt_default.match_prefix_with_keys_u64(keys_u64, 4).matched_tokens == 0
+	leaf_a := rt_default.insert_prefix_with_state(tokens, [10, 11], 4, 7, 0)
+	assert leaf_a > 0
+	root_a := rt_default.active_root_idx()
+	assert root_a > 0
+	salt_a := rt_default.salt_hash()
+	root_key_a := rt_default.nodes[root_a].key_sha256
+	assert root_key_a != rt_default.nodes[0].key_sha256
+	hit_a := rt_default.match_prefix_full(tokens, 4)
+	assert hit_a.matched_tokens == 8 && hit_a.page_ids == [10, 11]
+	assert hit_a.gdn_checkpoint_id == 7
+	access_a_before := rt_default.nodes[leaf_a].access_count
+	last_a_before := rt_default.nodes[leaf_a].last_access
+
+	// Named-tenant 1-block leaf depth matches default tenant depth (1).
+	assert rt_default.node_depth(rt_default.nodes[leaf_a].parent) == 1
+	rt_default.tenant_id = ''
+	assert rt_default.node_depth(rt_default.nodes[def_leaf].parent) == 1
+	rt_default.tenant_id = 'tenant_a'
+
+	// Cold-frame header export/validate binds tenant A's HMAC-SHA256 root key.
+	mut pay_sha := [32]u8{}
+	pay_sha[0] = u8(0x33)
+	hdr_a := rt_default.export_node_frame_header(leaf_a, 4, 512, 0, 128, pay_sha) or {
+		panic(err.msg())
+	}
+	dec_a := rt_default.validate_node_frame_header(leaf_a, hdr_a[..]) or { panic(err.msg()) }
+	assert dec_a.depth_pages == 2
+	assert dec_a.prefix_tokens == 8
+
+	// Cross-tenant cold-frame export/validate must fail closed (both default '' and tenant_b).
+	rt_default.tenant_id = ''
+	if _ := rt_default.export_node_frame_header(leaf_a, 4, 512, 0, 128, pay_sha) {
+		assert false, 'default tenant must not export tenant_a cold frame'
+	}
+	if _ := rt_default.validate_node_frame_header(leaf_a, hdr_a[..]) {
+		assert false, 'default tenant must not validate tenant_a cold frame'
+	}
+	rt_default.tenant_id = 'tenant_a'
+	if _ := rt_default.export_node_frame_header(def_leaf, 4, 512, 0, 128, pay_sha) {
+		assert false, 'tenant_a must not export default tenant cold frame'
+	}
+
+	// Tenant B probing the exact same tokens gets zero hits and does not touch tenant A's node.
+	rt_default.tenant_id = 'tenant_b'
+	salt_b := rt_default.salt_hash()
+	assert salt_b != salt_a && salt_b != 0
+	assert rt_default.active_root_idx() == -1
+	assert rt_default.match_prefix_full(tokens, 4).matched_tokens == 0
+	assert rt_default.match_prefix_with_keys_u64(keys_u64, 4).matched_tokens == 0
+	assert rt_default.nodes[leaf_a].access_count == access_a_before
+	assert rt_default.nodes[leaf_a].last_access == last_a_before
+	if _ := rt_default.export_node_frame_header(leaf_a, 4, 512, 0, 128, pay_sha) {
+		assert false, 'tenant_b must not export tenant_a cold frame'
+	}
+	if _ := rt_default.validate_node_frame_header(leaf_a, hdr_a[..]) {
+		assert false, 'tenant_b must not validate tenant_a cold frame'
+	}
+
+	// Tenant B inserts the exact same tokens into its own disjoint root/pages without evicting tenant A.
+	leaf_b := rt_default.insert_prefix_with_state(tokens, [20, 21], 4, 9, 0)
+	assert leaf_b > 0 && leaf_b != leaf_a
+	root_b := rt_default.active_root_idx()
+	assert root_b > 0 && root_b != root_a
+	if _ := rt_default.export_node_frame_header(leaf_a, 4, 512, 0, 128, pay_sha) {
+		assert false, 'tenant_b with active root must not export tenant_a cold frame'
+	}
+	if _ := rt_default.validate_node_frame_header(leaf_a, hdr_a[..]) {
+		assert false, 'tenant_b with active root must not validate tenant_a cold frame'
+	}
+	assert rt_default.nodes[root_b].key_sha256 != root_key_a
+	assert rt_default.nodes[leaf_b].chained_hash != rt_default.nodes[leaf_a].chained_hash
+	assert rt_default.nodes[leaf_b].block_hash != rt_default.nodes[leaf_a].block_hash
+	assert rt_default.nodes[leaf_b].key_sha256 != rt_default.nodes[leaf_a].key_sha256
+	hit_b := rt_default.match_prefix_full(tokens, 4)
+	assert hit_b.matched_tokens == 8 && hit_b.page_ids == [20, 21]
+	assert hit_b.gdn_checkpoint_id == 9
+
+	// Tenant A and default single-tenant caches remain intact and completely isolated.
+	rt_default.tenant_id = 'tenant_a'
+	hit_a_again := rt_default.match_prefix_full(tokens, 4)
+	assert hit_a_again.matched_tokens == 8 && hit_a_again.page_ids == [10, 11]
+	assert hit_a_again.gdn_checkpoint_id == 7
+	rt_default.tenant_id = ''
+	def_hit_again := rt_default.match_prefix_full(tokens, 4)
+	assert def_hit_again.matched_tokens == 8 && def_hit_again.page_ids == [1, 2]
+
+	// Distinct instances with the SAME tenant_id have distinct per-instance CSPRNG HMAC secrets.
+	mut rt_inst2 := new_radix_tree()
+	assert rt_inst2.hmac_secret != rt_default.hmac_secret
+	rt_inst2.tenant_id = 'tenant_a'
+	assert rt_inst2.salt_hash() != salt_a
+	assert rt_inst2.compute_current_root_key_sha256(4) != root_key_a
+	// Boundary-collision test: 'tenant_a' + 'b' vs 'tenant_ab' + '' must differ.
+	assert compute_radix_tenant_hmac(rt_default.hmac_secret, radix_tenant_root_domain, 'tenant_a',
+		[u8(`b`)]) != compute_radix_tenant_hmac(rt_default.hmac_secret, radix_tenant_root_domain,
+		'tenant_ab', []u8{})
+
+	// Evicting tenant A's sole prefix cleanly releases its root so tenant B cannot alias it.
+	mut rt_ev := new_radix_tree()
+	rt_ev.portfolio_evict_enabled = false
+	rt_ev.tenant_id = 'tenant_a'
+	_ = rt_ev.insert_prefix_with_state([u32(1), 2, 3, 4], [50], 4, -1, 0)
+	ev_root_a := rt_ev.active_root_idx()
+	assert ev_root_a > 0
+	ev_pids, _ := rt_ev.evict_lru_with_checkpoints(1)
+	assert ev_pids == [50]
+	assert rt_ev.tenant_roots.len == 0
+	assert rt_ev.tenant_root_owners.len == 0
+	assert rt_ev.active_root_idx() == -1
+	rt_ev.tenant_id = 'tenant_b'
+	_ = rt_ev.insert_prefix_with_state([u32(1), 2, 3, 4], [60], 4, -1, 0)
+	ev_root_b := rt_ev.active_root_idx()
+	assert ev_root_b > 0
+	rt_ev.tenant_id = 'tenant_a'
+	assert rt_ev.active_root_idx() == -1
+	assert rt_ev.match_prefix_full([u32(1), 2, 3, 4], 4).matched_tokens == 0
+	_ = rt_ev.insert_prefix_with_state([u32(1), 2, 3, 4], [70], 4, -1, 0)
+	ev_root_a2 := rt_ev.active_root_idx()
+	assert ev_root_a2 > 0 && ev_root_a2 != ev_root_b
+
+	// Tampered root key_sha256 fails closed in both active_root_idx and ensure_active_root_idx.
+	rt_ev.nodes[ev_root_a2].key_sha256[0] ^= u8(0x55)
+	assert rt_ev.active_root_idx() == -1
+	assert rt_ev.ensure_active_root_idx(4) == -1
+
+	// set_cache_salt resets tenant roots cleanly while preserving tenant_id and CSPRNG secret.
+	secret_before := rt_default.hmac_secret
+	rt_default.tenant_id = 'tenant_a'
+	rt_default.set_cache_salt(u64(0x9999), 'lora_t', 'nvfp4')
+	assert rt_default.tenant_id == 'tenant_a'
+	assert rt_default.hmac_secret == secret_before
+	assert rt_default.tenant_roots.len == 0
+	assert rt_default.tenant_root_owners.len == 0
+	assert rt_default.match_prefix_full(tokens, 4).matched_tokens == 0
+	assert rt_default.insert_prefix_with_state(tokens, [30, 31], 4, -1, 0) > 0
+	assert rt_default.match_prefix_full(tokens, 4).page_ids == [30, 31]
+
+	// Direct zero-secret struct fails closed before insert and auto-initializes on insert/match.
+	mut rt_bare := RadixTree{
+		tenant_id: 'tenant_c'
+	}
+	assert !radix_secret_is_nonzero(rt_bare.hmac_secret)
+	assert rt_bare.active_root_idx() == -1
+	assert rt_bare.insert_prefix_with_state(tokens, [40, 41], 4, -1, 0) > 0
+	assert radix_secret_is_nonzero(rt_bare.hmac_secret)
+	assert rt_bare.match_prefix_full(tokens, 4).page_ids == [40, 41]
+}

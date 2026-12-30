@@ -15,6 +15,8 @@ import server.protocols.mcp
 import server.protocols.ollama
 import server.protocols.openai
 import server.security
+import server.wire
+import time
 
 pub fn (mut h Handler) handle_replica_identity_v2(req nhttp.Request) nhttp.Response {
 	h.ensure_callbacks_bound()
@@ -79,20 +81,48 @@ pub fn (mut h Handler) handle_metrics_with_image(req nhttp.Request, query map[st
 	return h.image_st.handle_metrics_with_image(req, query)
 }
 
-pub fn (mut h Handler) handle_mcp(req nhttp.Request) nhttp.Response {
+fn (mut h Handler) handle_mcp_with_peer(req nhttp.Request, peer_ip string) nhttp.Response {
 	h.ensure_callbacks_bound()
 	auth_ok, status, msg := h.check_scoped_auth(req, '/mcp')
 	if !auth_ok {
 		return infra.err_resp(status, msg, 'unauthorized')
 	}
+	h.admin_st.mu.@lock()
+	if h.mcp_ctx_tmpl.session_pins == unsafe { nil } {
+		h.mcp_ctx_tmpl.session_pins = mcp.new_mcp_session_pin_table()
+	}
+	pins := h.mcp_ctx_tmpl.session_pins
+	h.admin_st.mu.unlock()
 	cfg := h.cfg_store.snapshot()
+	mut principal_id := ''
+	if h.security_st.request_owner_principal_fn != unsafe { nil } {
+		principal_id = h.security_st.request_owner_principal_fn(req)
+	}
+	if principal_id.len == 0 {
+		presented := wire.extract_presented_api_key(req)
+		if presented.len > 0 {
+			principal_id = security.sha256_hex_str(presented)
+		} else {
+			cookie := wire.extract_session_cookie(req)
+			if cookie.len > 0 && h.security_st.cookie_signer.verify_session(cookie, time.now().unix()) {
+				principal_id = security.sha256_hex_str('session:${cookie}')
+			}
+		}
+	}
 	mut ctx := h.mcp_ctx_tmpl
+	ctx.session_pins = pins
 	ctx.served_name = cfg.served_name
 	ctx.max_seq_len = cfg.max_seq_len
 	ctx.auth_ok = true
 	ctx.active_key = h.active_api_key()
 	ctx.session_nonce = security.generate_content_boundary_nonce()
+	ctx.principal_id = principal_id
+	ctx.conn_scope = peer_ip.trim_space().to_lower()
 	return mcp.handle_mcp(mut ctx, req)
+}
+
+pub fn (mut h Handler) handle_mcp(req nhttp.Request) nhttp.Response {
+	return h.handle_mcp_with_peer(req, '')
 }
 
 pub fn (mut h Handler) shutdown_active_conns() int {

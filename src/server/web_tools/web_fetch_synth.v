@@ -380,20 +380,20 @@ mut:
 @[heap]
 pub struct WebToolsState {
 pub mut:
-	dns_hash_seed    &DnsHashSeedState    = &DnsHashSeedState{}
-	dns_cache        &PartitionedDnsCache = &PartitionedDnsCache{}
-	http_fetch_cache &HysteresisHttpCache = &HysteresisHttpCache{}
-	rfc9421_nonce    &Rfc9421NonceGen     = &Rfc9421NonceGen{}
-	cfg_store                           &config.ConfigStore                                                                                                                   = unsafe { nil }
-	infra_st                            &infra.ServerInfraState                                                                                                               = unsafe { nil }
-	tool_cfg                            WebToolsConfig
-	tool_parser_hooks                   infra.ToolParserHooks
-	tool_ctx_mu                         sync.Mutex
-	tool_ctx                            &ServerToolContext                                                                                                                    = unsafe { nil }
-	run_scheduled_request_with_cache_fn fn (string, &contracts.SamplerParams, contracts.LoopDecision, bool, string, string, string) ([]contracts.StreamDelta, int, int, string) = unsafe { nil }
+	dns_hash_seed                          &DnsHashSeedState       = &DnsHashSeedState{}
+	dns_cache                              &PartitionedDnsCache    = &PartitionedDnsCache{}
+	http_fetch_cache                       &HysteresisHttpCache    = &HysteresisHttpCache{}
+	rfc9421_nonce                          &Rfc9421NonceGen        = &Rfc9421NonceGen{}
+	cfg_store                              &config.ConfigStore     = unsafe { nil }
+	infra_st                               &infra.ServerInfraState = unsafe { nil }
+	tool_cfg                               WebToolsConfig
+	tool_parser_hooks                      infra.ToolParserHooks
+	tool_ctx_mu                            sync.Mutex
+	tool_ctx                               &ServerToolContext = unsafe { nil }
+	run_scheduled_request_with_cache_fn    fn (string, &contracts.SamplerParams, contracts.LoopDecision, bool, string, string, string) ([]contracts.StreamDelta, int, int, string) = unsafe { nil }
 	stream_scheduled_request_with_cache_fn fn (string, &contracts.SamplerParams, contracts.LoopDecision, bool, string, string, string, fn (int) bool, fn (contracts.StreamDelta) bool) (int, int, int, int, string) = unsafe { nil }
-	next_hex_id_fn                         fn (string) !string                                                                                                                                                = unsafe { nil }
-	thinking_sig_fn                        fn (string, string, string) string                                                                                                                                 = unsafe { nil }
+	next_hex_id_fn                         fn (string) !string                = unsafe { nil }
+	thinking_sig_fn                        fn (string, string, string) string = unsafe { nil }
 }
 
 pub fn new_web_tools_state() &WebToolsState {

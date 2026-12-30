@@ -271,4 +271,72 @@ inline float* acquire_spec_splitk_scratch(size_t need_floats, cudaStream_t strea
         s_slots, s_retired, s_mu, nullptr, 0u, need_floats, false, stream);
 }
 
+// H68 fpcube cumulative bitmask pruning (Green & Hatch, Graphics Gems V ch. 7-2)
+// paired with H58 IEEE-754 round-toward-+inf FP64 bounds (0 false prunes on 1e6..1e12).
+constexpr uint32_t kFpcubeDualBoxBit = 1u << 0;
+constexpr uint32_t kFpcubeDualBallBit = 1u << 1;
+
+__host__ __device__ __forceinline__ uint32_t fpcube_init_plane_mask(int32_t num_planes) {
+    if (num_planes <= 0) return 0u;
+    if (num_planes >= 32) return 0xFFFFFFFFu;
+    return (1u << num_planes) - 1u;
+}
+
+__host__ __device__ __forceinline__ uint32_t fpcube_cum_and_step(
+    uint32_t cum_and,
+    uint32_t outside_mask)
+{
+    return cum_and & outside_mask;
+}
+
+// Conservative strict half-space exclusion: non-finite ub or tau never prunes.
+__host__ __device__ __forceinline__ bool fpcube_is_strictly_outside(double ub, double tau) {
+    return isfinite(ub) && isfinite(tau) && (ub < tau);
+}
+
+// Directed-rounding FP64 warp-shuffle sum for full 32-lane warps (all lanes converge).
+__device__ __forceinline__ double fpcube_reduce_sum_ru_warp(double val) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val = __dadd_ru(val, __shfl_down_sync(0xFFFFFFFFu, val, offset));
+    }
+    return val;
+}
+
+// Directed-rounding FP64 ball upper bound with Higham gamma_leaf & radius rounding guard.
+__device__ __forceinline__ double fpcube_ball_upper_bound_ru(
+    double dot_c_hi,
+    double dot_c_abs_hi,
+    double rad,
+    double q_norm,
+    double gamma_leaf,
+    double rad_rel_eps)
+{
+    if (!isfinite(dot_c_hi) || !isfinite(dot_c_abs_hi) || dot_c_abs_hi < 0.0 ||
+        !isfinite(rad) || rad < 0.0 || !isfinite(q_norm) || q_norm < 0.0 ||
+        !isfinite(gamma_leaf) || gamma_leaf < 0.0 || !isfinite(rad_rel_eps) || rad_rel_eps < 0.0) {
+        return INFINITY;
+    }
+    const double rad_hi = __dmul_ru(rad, __dadd_ru(1.0, rad_rel_eps));
+    const double rq_hi = __dmul_ru(rad_hi, q_norm);
+    const double err_ball = __dmul_ru(gamma_leaf, __dadd_ru(dot_c_abs_hi, rq_hi));
+    const double ub = __dadd_ru(__dadd_ru(dot_c_hi, rq_hi), err_ball);
+    return !isfinite(ub) ? INFINITY : ub;
+}
+
+// Directed-rounding FP64 AABB upper bound with Higham gamma_leaf magnitude-scaled margin.
+__device__ __forceinline__ double fpcube_box_upper_bound_ru(
+    double box_ub_hi,
+    double box_abs_hi,
+    double gamma_leaf)
+{
+    if (!isfinite(box_ub_hi) || !isfinite(box_abs_hi) || box_abs_hi < 0.0 ||
+        !isfinite(gamma_leaf) || gamma_leaf < 0.0) {
+        return INFINITY;
+    }
+    const double err_box = __dmul_ru(gamma_leaf, box_abs_hi);
+    const double ub = __dadd_ru(box_ub_hi, err_box);
+    return !isfinite(ub) ? INFINITY : ub;
+}
+
 }  // namespace es_kv_cert

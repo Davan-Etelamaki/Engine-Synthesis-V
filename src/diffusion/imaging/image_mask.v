@@ -541,7 +541,10 @@ pub fn prepare_wired_edit_args(plan &core.WorkflowPlan, init_image ?core.Decoded
 		mut changed := false
 		mut stages := []core.WorkflowStage{cap: plan.stages.len}
 		for st in plan.stages {
-			if math.abs(f64(st.denoise - strength)) > 1e-6 {
+			// Compare against f32(1e-6) widened to f64 (exact truth-table parity with
+			// decimal 1e-6 for all f32 pairs since f32 has no value between
+			// 9.999999974752427e-7 and 1.0000001111620804e-6) so the boundary is reachable.
+			if math.abs(f64(st.denoise - strength)) > f64(f32(1e-6)) {
 				changed = true
 				stages << core.WorkflowStage{
 					...st
@@ -567,10 +570,29 @@ pub fn prepare_wired_edit_args(plan &core.WorkflowPlan, init_image ?core.Decoded
 	return eff_plan, eff_mask
 }
 
+const soft_blend_lut_steps = 256
+const soft_blend_lut_size = soft_blend_lut_steps + 1
+
+@[inline]
+fn eval_soft_blend_scalar(x f64, bias f64, use_sigmoid bool, k f64, center f64, s0 f64, span f64) f64 {
+	r := math.pow(x, bias)
+	if !use_sigmoid || span <= 1e-12 {
+		return r
+	}
+	sv := 1.0 / (1.0 + math.exp(-k * (r - center)))
+	normed := (sv - s0) / span
+	return math.max(0.0, math.min(1.0, normed))
+}
+
 // compute_soft_blend_mask shapes a normalized [0, 1] inpaint mask across denoising
-// progress step_frac using a power-curve transition ramp and normalized contrast
-// sigmoid. When cfg.enabled == false, returns base_mask bit-exact. Interior 1.0
-// and exterior 0.0 values are preserved exactly.
+// progress step_frac using a precomputed 256-interval (257-knot) LUT for the
+// power-curve transition ramp and normalized contrast sigmoid. Uses u=sqrt(x)
+// knot clustering for schedule_bias < 1.0, mirrored u=1-sqrt(1-x) clustering
+// for schedule_bias > 1.0, direct scalar fallback on sub-knot values below
+// 9/65536 (idx < 3) when schedule_bias < 0.5, and direct scalar evaluation for
+// small masks (< 256 elements) or extreme steep configs (bias < 0.2, bias > 8.0, or
+// transition_contrast > 16.0). When cfg.enabled == false, returns base_mask
+// bit-exact. Interior 1.0 and exterior 0.0 values are preserved exactly.
 pub fn compute_soft_blend_mask(base_mask []f32, step_frac f32, cfg core.SoftBlendConfig) ![]f32 {
 	if base_mask.len == 0 {
 		return error('compute_soft_blend_mask: base_mask must be non-empty')
@@ -595,6 +617,42 @@ pub fn compute_soft_blend_mask(base_mask []f32, step_frac f32, cfg core.SoftBlen
 	s1 := if use_sigmoid { 1.0 / (1.0 + math.exp(-k * (1.0 - center))) } else { 1.0 }
 	span := s1 - s0
 	mut out := []f32{len: base_mask.len}
+	use_lut := base_mask.len >= soft_blend_lut_steps && bias >= 0.2 && bias <= 8.0 && k <= 16.0
+	if !use_lut {
+		for i, raw in base_mask {
+			if raw <= 0.0 {
+				out[i] = 0.0
+				continue
+			}
+			if raw >= 1.0 {
+				out[i] = 1.0
+				continue
+			}
+			out[i] = f32(eval_soft_blend_scalar(f64(raw), bias, use_sigmoid, k, center,
+				s0, span))
+		}
+		return out
+	}
+	use_sqrt_lo := bias < 1.0
+	use_sqrt_hi := bias > 1.0
+	mut lut := [soft_blend_lut_size]f64{}
+	lut[0] = 0.0
+	lut[soft_blend_lut_steps] = 1.0
+	inv_steps := 1.0 / f64(soft_blend_lut_steps)
+	for j := 1; j < soft_blend_lut_steps; j++ {
+		u_j := f64(j) * inv_steps
+		x_j := if use_sqrt_lo {
+			u_j * u_j
+		} else if use_sqrt_hi {
+			t := 1.0 - u_j
+			1.0 - t * t
+		} else {
+			u_j
+		}
+		lut[j] = eval_soft_blend_scalar(x_j, bias, use_sigmoid, k, center, s0, span)
+	}
+	steps_f := f64(soft_blend_lut_steps)
+	steep_sub_knot := bias < 0.5
 	for i, raw in base_mask {
 		if raw <= 0.0 {
 			out[i] = 0.0
@@ -604,14 +662,26 @@ pub fn compute_soft_blend_mask(base_mask []f32, step_frac f32, cfg core.SoftBlen
 			out[i] = 1.0
 			continue
 		}
-		r := math.pow(f64(raw), bias)
-		if !use_sigmoid || span <= 1e-12 {
-			out[i] = f32(r)
+		x := f64(raw)
+		u := if use_sqrt_lo {
+			math.sqrt(x)
+		} else if use_sqrt_hi {
+			1.0 - math.sqrt(1.0 - x)
 		} else {
-			sv := 1.0 / (1.0 + math.exp(-k * (r - center)))
-			normed := (sv - s0) / span
-			out[i] = f32(math.max(0.0, math.min(1.0, normed)))
+			x
 		}
+		scaled := u * steps_f
+		idx := int(scaled)
+		if idx < 3 && steep_sub_knot {
+			out[i] = f32(eval_soft_blend_scalar(x, bias, use_sigmoid, k, center, s0, span))
+			continue
+		}
+		if idx >= soft_blend_lut_steps {
+			out[i] = 1.0
+			continue
+		}
+		frac := scaled - f64(idx)
+		out[i] = f32(lut[idx] + frac * (lut[idx + 1] - lut[idx]))
 	}
 	return out
 }

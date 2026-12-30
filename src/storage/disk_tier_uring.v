@@ -11,11 +11,86 @@ const uring_op_read = u8(22)
 const uring_enter_getevents = u32(1)
 const uring_feat_single_mmap = u32(1)
 const uring_setup_coop_taskrun = u32(1 << 8)
+const uring_setup_single_issuer = u32(1 << 12)
+const uring_o_noatime = linux_o_noatime()
 const uring_off_sq_ring = i64(0x0)
 const uring_off_cq_ring = i64(0x8000000)
 const uring_off_sqes = i64(0x10000000)
 const uring_max_quarantined_bufs = 256
 const uring_max_quarantined_rings = 4
+
+fn linux_o_noatime() int {
+	$if linux {
+		// Linux asm-generic/fcntl.h: O_NOATIME == 01000000 (1 << 18).
+		return 1 << 18
+	}
+	return 0
+}
+
+fn uring_setup_flag_candidates(allow_opt_flags bool, allow_single_issuer bool) []u32 {
+	if !allow_opt_flags {
+		return [u32(0)]
+	}
+	if allow_single_issuer {
+		return [
+			uring_setup_coop_taskrun | uring_setup_single_issuer,
+			uring_setup_coop_taskrun,
+			u32(0),
+		]
+	}
+	return [
+		uring_setup_coop_taskrun,
+		u32(0),
+	]
+}
+
+fn uring_setup_with_fallback(entries u32, allow_opt_flags bool, allow_single_issuer bool, setup_fn fn (u32, &IoUringParams) (int, int)) (int, IoUringParams, int) {
+	candidates := uring_setup_flag_candidates(allow_opt_flags, allow_single_issuer)
+	mut last_err := 0
+	for i, flags in candidates {
+		mut params := IoUringParams{
+			flags: flags
+		}
+		fd, err_no := setup_fn(entries, &params)
+		if fd >= 0 {
+			return fd, params, 0
+		}
+		last_err = err_no
+		if i + 1 < candidates.len && err_no != sys.einval {
+			return -1, IoUringParams{}, last_err
+		}
+	}
+	return -1, IoUringParams{}, last_err
+}
+
+fn open_readonly_noatime_with_fallback(path string, base_flags int, open_fn fn (string, int) (int, int)) (int, int, bool) {
+	if uring_o_noatime != 0 {
+		fd, err_no := open_fn(path, base_flags | uring_o_noatime)
+		if fd >= 0 {
+			return fd, 0, true
+		}
+		if err_no != sys.eperm {
+			return -1, err_no, false
+		}
+	}
+	fd, err_no := open_fn(path, base_flags)
+	if fd >= 0 {
+		return fd, 0, false
+	}
+	return -1, err_no, false
+}
+
+fn open_shard_readonly(path string) int {
+	base_flags := sys.o_rdonly | disk_open_safe_flags
+	fd, err_no, _ := open_readonly_noatime_with_fallback(path, base_flags, fn (p string, flags int) (int, int) {
+		res := sys.open(p, flags)
+		return res, if res < 0 { sys.last_errno() } else { 0 }
+	})
+	if fd < 0 && err_no != 0 && err_no != sys.enoent {
+		eprintln('[disk_tier_uring] WARN: open failed for ${path} (errno=${err_no})')
+	}
+	return fd
+}
 
 struct IoUringSqOffsets {
 mut:
@@ -126,7 +201,7 @@ fn fallback_pread_batch(reqs []IoUringReadReq, reason string) IoUringReadResult 
 		mut fd := req.fd
 		mut opened_tmp := false
 		if fd < 0 {
-			fd = sys.open(req.path, sys.o_rdonly)
+			fd = open_shard_readonly(req.path)
 			if fd < 0 {
 				continue
 			}
@@ -158,6 +233,7 @@ mut:
 	single_mmap        bool
 	params             IoUringParams
 	flags_used         u32
+	single_issuer      bool
 	quarantined        bool
 	reserved_q         int
 	quarantined_abufs  []voidptr
@@ -199,18 +275,22 @@ fn (mut r PersistentIoUring) ensure_open_locked(entries u32, allow_opt_flags boo
 	r.q_mu.@lock()
 	is_q := r.quarantined
 	r.q_mu.unlock()
-	if is_q { return 'io_uring_quarantined' }
-	if r.fd >= 0 { return '' }
-	mut params := IoUringParams{}
-	mut ring_fd := -1
-	if allow_opt_flags {
-		params.flags = uring_setup_coop_taskrun
-		ring_fd = int(sys.uring_syscall(uring_nr_setup, u64(entries), u64(voidptr(&params)), 0, 0, 0, 0))
+	if is_q {
+		return 'io_uring_quarantined'
 	}
+	if r.fd >= 0 {
+		return ''
+	}
+	ring_fd, params, setup_err := uring_setup_with_fallback(entries, allow_opt_flags,
+		r.single_issuer, fn (ent u32, p &IoUringParams) (int, int) {
+			fd := int(sys.uring_syscall(uring_nr_setup, u64(ent), u64(voidptr(p)), 0, 0, 0, 0))
+			if fd < 0 {
+				return -1, sys.last_errno()
+			}
+			return fd, 0
+		})
 	if ring_fd < 0 {
-		params = IoUringParams{}
-		ring_fd = int(sys.uring_syscall(uring_nr_setup, u64(entries), u64(voidptr(&params)), 0, 0, 0, 0))
-		if ring_fd < 0 { return 'io_uring_setup_errno_${sys.last_errno()}' }
+		return 'io_uring_setup_errno_${setup_err}'
 	}
 	sq_ring_sz := u64(params.sq_off.array) + u64(params.sq_entries) * u64(4)
 	cq_ring_sz := u64(params.cq_off.cqes) + u64(params.cq_entries) * u64(sizeof(IoUringCqe))
@@ -258,8 +338,12 @@ fn reap_ready_cqes(reqs []IoUringReadReq, fds []int, cq_head_ptr &u32, cq_tail_p
 				if got < reqs[req_idx].length && fds[req_idx] >= 0 {
 					rem := pread_all(fds[req_idx], unsafe { voidptr(u64(reqs[req_idx].dst) + u64(got)) }, reqs[req_idx].length - got, reqs[req_idx].offset + u64(got))
 					out[req_idx] = got + rem
-				} else { out[req_idx] = got }
-			} else { out[req_idx] = 0 }
+				} else {
+					out[req_idx] = got
+				}
+			} else {
+				out[req_idx] = 0
+			}
 		}
 		head++
 		reaped++
@@ -274,9 +358,12 @@ fn reap_ready_cqes(reqs []IoUringReadReq, fds []int, cq_head_ptr &u32, cq_tail_p
 // Returns non-empty fallback reason when caller should invoke fallback_pread_batch after unlocking r.mu.
 fn (mut r PersistentIoUring) read_batch_locked(reqs []IoUringReadReq, entries u32) (IoUringReadResult, string) {
 	if reqs.len == 0 { return IoUringReadResult{ bytes_read: []int{}, used_io_uring: false }, '' }
-	$if !linux { return IoUringReadResult{}, 'non_linux' }
+	$if !linux {
+		return IoUringReadResult{}, 'non_linux'
+	}
+	mut retry_allow_opt := true
 	for attempt := 0; attempt < 2; attempt++ {
-		err := r.ensure_open_locked(entries, attempt == 0)
+		err := r.ensure_open_locked(entries, retry_allow_opt)
 		if err.len > 0 {
 			return IoUringReadResult{}, err
 		}
@@ -312,7 +399,7 @@ fn (mut r PersistentIoUring) read_batch_locked(reqs []IoUringReadReq, entries u3
 				if req.length <= 0 || req.dst == unsafe { nil } { continue }
 				mut fd := req.fd
 				if fd < 0 {
-					fd = sys.open(req.path, sys.o_rdonly)
+					fd = open_shard_readonly(req.path)
 					if fd < 0 { continue }
 					opened_tmp[idx] = true
 				}
@@ -334,7 +421,11 @@ fn (mut r PersistentIoUring) read_batch_locked(reqs []IoUringReadReq, entries u3
 			mut reaped := 0
 			for reaped < batch_submitted {
 				consumed_u := unsafe { sys.atomic_load_acquire_u32(sq_head_ptr) } - sq_head_start
-				to_submit := if consumed_u < u32(batch_submitted) { u32(batch_submitted) - consumed_u } else { u32(0) }
+				to_submit := if consumed_u < u32(batch_submitted) {
+					u32(batch_submitted) - consumed_u
+				} else {
+					u32(0)
+				}
 				need := u32(batch_submitted - reaped)
 				erc := sys.uring_syscall(uring_nr_enter, u64(r.fd), u64(to_submit), u64(need), u64(uring_enter_getevents), 0, 0)
 				err_no := if erc < 0 { sys.last_errno() } else { 0 }
@@ -363,7 +454,15 @@ fn (mut r PersistentIoUring) read_batch_locked(reqs []IoUringReadReq, entries u3
 						break
 					}
 					if err_no == sys.eexist && r.flags_used != 0 && attempt == 0 && consumed == 0 {
+						had_single := (r.flags_used & uring_setup_single_issuer) != 0
 						r.close_locked()
+						if had_single {
+							// Drop SINGLE_ISSUER for multi-thread access while retaining COOP_TASKRUN.
+							r.single_issuer = false
+							retry_allow_opt = true
+						} else {
+							retry_allow_opt = false
+						}
 						retry_no_flags = true
 						break
 					}
@@ -394,7 +493,9 @@ fn (mut r PersistentIoUring) read_batch_locked(reqs []IoUringReadReq, entries u3
 
 fn (mut r PersistentIoUring) read_batch(reqs []IoUringReadReq, entries u32) IoUringReadResult {
 	if reqs.len == 0 { return IoUringReadResult{ bytes_read: []int{}, used_io_uring: false } }
-	$if !linux { return fallback_pread_batch(reqs, 'non_linux') }
+	$if !linux {
+		return fallback_pread_batch(reqs, 'non_linux')
+	}
 	r.mu.@lock()
 	res, fb_reason := r.read_batch_locked(reqs, entries)
 	r.mu.unlock()
@@ -405,7 +506,9 @@ fn (mut r PersistentIoUring) read_batch(reqs []IoUringReadReq, entries u32) IoUr
 }
 
 pub fn io_uring_read_batch(reqs []IoUringReadReq) IoUringReadResult {
-	mut ring := PersistentIoUring{}
+	mut ring := PersistentIoUring{
+		single_issuer: true
+	}
 	res := ring.read_batch(reqs, next_pow2_u32(reqs.len))
 	if !ring.quarantined {
 		ring.close()
@@ -475,7 +578,9 @@ pub fn (mut dt DiskTier) read_pages_batch_uring(hashes []u64) ([][]u8, bool) {
 			}
 			req_orig_idx << i
 			req_locs << loc
-		} else { dt.misses++ }
+		} else {
+			dt.misses++
+		}
 	}
 	dt.mu.unlock()
 	defer {
@@ -486,7 +591,11 @@ pub fn (mut dt DiskTier) read_pages_batch_uring(hashes []u64) ([][]u8, bool) {
 		}
 	}
 	if reqs.len == 0 { return out, false }
-	batch_peak := if reqs.len < uring_max_quarantined_bufs { reqs.len } else { uring_max_quarantined_bufs }
+	batch_peak := if reqs.len < uring_max_quarantined_bufs {
+		reqs.len
+	} else {
+		uring_max_quarantined_bufs
+	}
 	dt.uring.q_mu.@lock()
 	used_q := dt.uring.quarantined_abufs.len + dt.uring.quarantined_slices.len
 	can_submit := !dt.uring.quarantined && dt.uring.quarantined_rings.len < uring_max_quarantined_rings && used_q + dt.uring.reserved_q + batch_peak <= uring_max_quarantined_bufs
@@ -543,7 +652,7 @@ pub fn (mut dt DiskTier) read_pages_batch_uring(hashes []u64) ([][]u8, bool) {
 			dt.release_aligned_buf(req_abufs[j], req_acaps[j])
 		}
 		if (dt.use_o_direct || res.dma_unsafe) && got < loc.length {
-			bfd := sys.open(reqs[j].path, sys.o_rdonly)
+			bfd := open_shard_readonly(reqs[j].path)
 			if bfd >= 0 {
 				got = pread_all(bfd, out[orig_i].data, loc.length, loc.offset)
 				sys.close(bfd)
@@ -569,7 +678,11 @@ pub fn (mut dt DiskTier) read_pages_batch_uring(hashes []u64) ([][]u8, bool) {
 	dt.mu.@lock()
 	dt.hits += hits_add
 	dt.misses += misses_add
-	if res.used_io_uring { dt.io_uring_reads += u64(reqs.len) } else { dt.io_uring_fallbacks += u64(reqs.len) }
+	if res.used_io_uring {
+		dt.io_uring_reads += u64(reqs.len)
+	} else {
+		dt.io_uring_fallbacks += u64(reqs.len)
+	}
 	dt.mu.unlock()
 	return out, res.used_io_uring
 }

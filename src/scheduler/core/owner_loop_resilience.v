@@ -70,6 +70,14 @@ fn (mut o OwnerLoop) publish_resilience_stats(step_dur_ns i64, kv_used_pages u64
 	})
 	if ver == 0 {
 		eprintln('[owner_loop] WARN: stats_ch.publish returned version 0')
+		return
+	}
+	due, triple_collisions := o.stats_ch.read_watchdog_state()
+	if 0 in due {
+		o.verify_resilience_identity()
+	}
+	if due.len >= 3 {
+		eprintln('[owner_loop] WARN: coprime watchdog triple-beat collision (total=${triple_collisions})')
 	}
 }
 

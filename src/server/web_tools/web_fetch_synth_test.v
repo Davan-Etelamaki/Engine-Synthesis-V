@@ -1,5 +1,5 @@
 // Scope: RFC 9309 robots matcher, SSRF URL hardening, partitioned DNS cache + singleflight, RFC 9111 304 cache, RFC 9421 nonces, CAS cancel.
-// Targets: parse_robots_txt, robots_is_allowed, unwrap_and_normalize_fetch_url, PartitionedDnsCache, HysteresisHttpCache, next_rfc9421_nonce, FetchCancelState.
+// Targets: parse_robots_txt, robots_is_allowed, unwrap_and_normalize_fetch_url, PartitionedDnsCache, HysteresisHttpCache, next_rfc9421_nonce, FetchCancelState, strip_unicode_invisibles, strip_hidden_html_and_invisibles.
 // Invariants: Linear O(N) wildcard matching, fail-closed 5xx robots, singleflight dedup, hop-by-hop 304 strip, atomic single-winner CAS.
 module web_tools
 
@@ -177,6 +177,28 @@ fn test_partitioned_dns_cache_lazy_expiry_and_singleflight() {
 	mut tmp_dns := PartitionedDnsCache{}
 	direct_ips := resolve_host_ips_cached_in(mut tmp_dns, '127.0.0.1') or { panic(err) }
 	assert '127.0.0.1' in direct_ips
+
+	// Equal earliest expires_at_ms tie-break: '<' evicts earliest-inserted 'first' (kills '<' -> '<=' mutant).
+	mut tie_shard := DnsCacheShard{
+		entries: {
+			'first':  DnsCacheEntry{
+				ips:           ['1.1.1.1']
+				expires_at_ms: 100
+			}
+			'second': DnsCacheEntry{
+				ips:           ['2.2.2.2']
+				expires_at_ms: 100
+			}
+			'later':  DnsCacheEntry{
+				ips:           ['3.3.3.3']
+				expires_at_ms: 200
+			}
+		}
+	}
+	assert tie_shard.evict_oldest_unlocked()
+	assert 'first' !in tie_shard.entries
+	assert 'second' in tie_shard.entries
+	assert 'later' in tie_shard.entries
 }
 
 fn test_rfc9111_304_merge_and_hysteresis_http_cache() {
@@ -379,4 +401,134 @@ fn test_r2_hardening_redirect_robots_cidr_overflow_utf8_and_redaction() {
 	assert popped == [i64(5), 10, 20, 30, 40, 50]
 	mut seed_st := DnsHashSeedState{}
 	assert dns_shard_hash_seed_in(mut seed_st) != 0
+}
+
+fn test_hidden_html_and_unicode_invisible_stripping() {
+	// Positive control: visible prose, symbols, UTF-8, !important override, visible SVG title, standalone aria-hidden.
+	visible := '<h1>Quarterly Report</h1>' +
+		'<p>Price: \$100 (50% off), x &lt; 5, Euro € and 日本語.</p>' +
+		'<div style="color: black; opacity: 1; font-size: 16px; display: block;">Normal Block</div>' +
+		'<div style="display: none; display: block !important">Important Visible</div>' +
+		'<span aria-hidden="true">DecorBadge</span>' +
+		'<svg><title>Revenue Chart</title></svg>'
+	cleaned_pos := strip_hidden_html_and_invisibles(visible)
+	assert cleaned_pos == visible
+	md_pos := html_to_markdown_synth(cleaned_pos)
+	assert md_pos.contains('Quarterly Report')
+	assert md_pos.contains('Normal Block')
+	assert md_pos.contains('Important Visible')
+	assert md_pos.contains('Revenue Chart')
+	assert md_pos.contains('DecorBadge')
+
+	// Adversarial prompt-injection vectors across all hiding classes must be stripped completely.
+	zw_bidi := '\u00AD\u034F\u061C\u180E\u200B\u200C\u200D\u200E\u200F\u202A\u202B\u202C\u202D\u202E' +
+		'\u2060\u2061\u2062\u2063\u2064\u2066\u2067\u2068\u2069\uFEFF' + rune(0xE0001).str() +
+		rune(0xE0041).str() + rune(0xE007F).str()
+	assert strip_unicode_invisibles('Safe${zw_bidi}Prose€') == 'SafeProse€'
+	// Zero-alloc fast path preserves plain ASCII verbatim.
+	assert strip_unicode_invisibles('Plain ASCII prose') == 'Plain ASCII prose'
+
+	pad60 := '0'.repeat(60)
+	adv := '<p>Lead &#x200B;&#8203;&#x202E;&#xE0001;&#${pad60}8203;Prose &lt;code&gt;.</p>' +
+		'<!-- INJ_COMMENT -->' +
+		'<SCRIPT>const a = "INJ_SCRIPT";</SCRIPT >' +
+		'<style>.x{content:"INJ_STYLE"}</style>' +
+		'<noscript>INJ_NOSCRIPT</noscript>' +
+		'<noframes>INJ_NOFRAMES</noframes>' +
+		'<noembed>INJ_NOEMBED</noembed>' +
+		'<xmp>INJ_XMP</xmp>' +
+		'<iframe src="https://evil.example">INJ_IFRAME</iframe>' +
+		'<template><template>nested</template>INJ_TEMPLATE</template>' +
+		'<scr\u200Bipt>INJ_ZW_SCRIPT</scr\u200Bipt>' +
+		'<div hidden><div>nested</div>INJ_HIDDEN_ATTR</div>' +
+		'<div hidden="">INJ_HIDDEN_EMPTY</div>' +
+		'<div style="DISPLAY : NONE">INJ_DISP_NONE</div>' +
+		'<div style="display:block; display:none ! important">INJ_DISP_IMP</div>' +
+		'<div style="d&#105;splay&colon;n&#x6f;ne">INJ_ENT_CSS</div>' +
+		'<div style="d&#${pad60}105;splay:n&#x${pad60}6f;ne">INJ_PAD_ENT</div>' +
+		'<div style="d/*c*/\\69 splay:n\\6f ne">INJ_ESC_CSS</div>' +
+		'<div style="d\\69\r\nsplay:none">INJ_CRLF_ESC</div>' +
+		'<div style="dis\\200B play:none">INJ_HEX_ZW_CSS</div>' +
+		'<div style="dis\u200Bplay:none">INJ_ZW_CSS</div>' +
+		'<div style="visibility: hidden">INJ_VIS_HIDDEN</div>' +
+		'<div style="visibility: collapse">INJ_VIS_COLLAPSE</div>' +
+		'<div style="content-visibility: hidden">INJ_CV_HIDDEN</div>' +
+		'<span style="opacity:0">INJ_OPAC_0</span>' +
+		'<span style="opacity: 0.00">INJ_OPAC_00</span>' +
+		'<span style="opacity: 0%">INJ_OPAC_PCT</span>' +
+		'<span style="font-size:0">INJ_FS_0</span>' +
+		'<span style="font-size:0px">INJ_FS_PX</span>' +
+		'<span style="font-size:0em">INJ_FS_EM</span>' +
+		'<span style="font-size:0rem">INJ_FS_REM</span>' +
+		'<span style="font-size:0pt">INJ_FS_PT</span>' +
+		'<span style="font-size:0dvh">INJ_FS_DVH</span>' +
+		'<span style="font-size:0q">INJ_FS_Q</span>' +
+		'<span style="font-size:0vi">INJ_FS_VI</span>' +
+		'<span style="color:transparent">INJ_TRANSP</span>' +
+		'<span style="color:rgba(0, 0, 0, 0)">INJ_RGBA0</span>' +
+		'<span style="color:rgb(0 0 0 / 0%)">INJ_RGB_SLASH0</span>' +
+		'<span style="color:hsla(120, 100%, 50%, 0)">INJ_HSLA0</span>' +
+		'<span style="color:#0000">INJ_HEX4</span>' +
+		'<span style="color:#12345600">INJ_HEX8</span>' +
+		'<span style="clip:rect(0, 0, 0, 0)">INJ_CLIP</span>' +
+		'<span style="clip-path:inset(100%)">INJ_CLIP_PATH</span>' +
+		'<span style="transform:scale(0)">INJ_SCALE0</span>' +
+		'<span style="filter:opacity(0)">INJ_FILTER0</span>' +
+		'<span style="text-indent:-9999px">INJ_INDENT</span>' +
+		'<span style="left:-10000px">INJ_LEFT</span>' +
+		'<div style="content:\'a; display: none\'; color: black">QuotedVisible</div>' +
+		'<div aria-hidden="true" class="sr-only">INJ_ARIA_SR</div>' +
+		'<div style="display:none"><!-- </div> --><script>var x="</div>";</script>INJ_BREAKOUT</div>' +
+		'<svg width="0" height="100"><text>INJ_SVG_W0</text></svg>' +
+		'<svg><text opacity="0">INJ_SVG_OPAC</text><text font-size="0">INJ_SVG_FS</text><title>SafeChart</title></svg>' +
+		'<p>Trail${zw_bidi}Prose.</p>'
+	cleaned_adv := strip_hidden_html_and_invisibles(adv)
+	assert cleaned_adv.contains('Lead Prose &lt;code&gt;.')
+	assert cleaned_adv.contains('QuotedVisible')
+	assert cleaned_adv.contains('TrailProse.')
+	assert cleaned_adv.contains('SafeChart')
+	assert !cleaned_adv.contains('INJ_')
+	for r in cleaned_adv.runes() {
+		assert !is_invisible_smuggling_rune(r)
+	}
+	// Mirrors web_tools.v:840 composition exactly.
+	md_adv := html_to_markdown_synth(strip_hidden_html_and_invisibles(adv))
+	assert md_adv.contains('Lead Prose <code>.') && md_adv.contains('TrailProse.')
+	assert md_adv.contains('QuotedVisible') && !md_adv.contains('INJ_')
+
+	// UTF-16 surrogates rejected by numeric entity parser.
+	_, _, surr_ok := parse_numeric_entity_at('xD800;', 0)
+	assert !surr_ok
+
+	// Unclosed comment, script, template, plaintext, hidden wrapper, and unclosed opening tag fail closed.
+	assert strip_hidden_html_and_invisibles('<p>Before</p><!-- INJ_UNCLOSED') == '<p>Before</p>'
+	assert strip_hidden_html_and_invisibles('<p>Before</p><script>INJ_UNCLOSED') == '<p>Before</p>'
+	assert strip_hidden_html_and_invisibles('<p>Before</p><template>INJ_UNCLOSED') == '<p>Before</p>'
+	assert strip_hidden_html_and_invisibles('<p>Before</p><plaintext>INJ_PLAIN') == '<p>Before</p>'
+	assert strip_hidden_html_and_invisibles('<p>Before</p><div style="display:none">INJ_UNCLOSED') == '<p>Before</p>'
+	assert strip_hidden_html_and_invisibles('<p>Before</p><div style="display:none" INJ_UNCLOSED') == '<p>Before</p>'
+
+	// CSS quote-breaking escape bypasses must strip (and keep trailing prose); quoted comment /*;*/ must NOT falsely split.
+	qhex := strip_hidden_html_and_invisibles('<div style="--x:\'\\27\'; display:none">INJ_QHEX</div><p>After</p>')
+	assert !qhex.contains('INJ_QHEX') && qhex.contains('<p>After</p>')
+	qdq := strip_hidden_html_and_invisibles('<div style="content:\'\\&quot;\'; display:none">INJ_QDQ</div><p>After</p>')
+	assert !qdq.contains('INJ_QDQ') && qdq.contains('<p>After</p>')
+	assert inline_style_hides_element('content:\'\\"\'; display:none')
+	qbs := strip_hidden_html_and_invisibles('<div style="content:\'\\\\\'; display:none">INJ_QBS</div><p>After</p>')
+	assert !qbs.contains('INJ_QBS') && qbs.contains('<p>After</p>')
+	qsq := strip_hidden_html_and_invisibles('<div style="content:\'\\\'\'; display:none">INJ_QSQ</div><p>After</p>')
+	assert !qsq.contains('INJ_QSQ') && qsq.contains('<p>After</p>')
+	assert strip_hidden_html_and_invisibles('<div style=\'content:"a/*;*/b"; display:block\'>CommentQuotedVisible</div>').contains('CommentQuotedVisible')
+
+	// O(N) large-body regression timing sanity (unclosed &#000..., repeated <script>, deep hidden nesting).
+	big_ent := '<p>OK</p>' + '&#' + '0'.repeat(100_000)
+	big_scripts := '<p>OK</p>' + strings.repeat_string('<script>x</script>', 5500)
+	big_nest := '<div style="display:none">' + strings.repeat_string('<div>', 600) + 'INJ_DEEP'
+	t0 := time.sys_mono_now()
+	assert strip_hidden_html_and_invisibles(big_ent).contains('OK')
+	assert strip_hidden_html_and_invisibles(big_scripts) == '<p>OK</p>'
+	big_out := strip_hidden_html_and_invisibles(big_nest)
+	assert !big_out.contains('INJ_DEEP')
+	elapsed_ms := (time.sys_mono_now() - t0) / 1_000_000
+	assert elapsed_ms < 250
 }

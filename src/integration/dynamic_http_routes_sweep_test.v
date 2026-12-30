@@ -75,8 +75,8 @@ fn route_sweep_req(method http.Method, url string, api_key string, body string) 
 }
 
 fn route_sweep_is_auth_exempt_get(path string) bool {
-	return path in ['/health', '/ping', '/ready', '/health/ready', '/admin', '/admin/app.js',
-		'/favicon.ico'] || path.starts_with('/admin/assets/')
+	return path in ['/health', '/ping', '/ready', '/health/ready', '/health/live', '/health/startup',
+		'/admin', '/admin/app.js', '/favicon.ico'] || path.starts_with('/admin/assets/')
 }
 
 fn route_sweep_is_allowed_unavailable(resp http.Response) bool {

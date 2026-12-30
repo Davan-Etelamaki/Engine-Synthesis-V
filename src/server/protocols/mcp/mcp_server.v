@@ -1,36 +1,226 @@
 module mcp
 
 import contracts
+import crypto.rand as crand
 import json2
 import net.http
 import os
 import server.security
 import server.wire
+import sync
+import time
 
 const mcp_max_response_bytes = 256 * 1024
 const mcp_untrusted_text_max_bytes = 64 * 1024
 const mcp_max_id_bytes = 128
 const mcp_max_passages = 256
+const mcp_max_session_id_bytes = 128
+const mcp_max_sessions = 1024
+const mcp_session_ttl_ns = i64(3600) * 1_000_000_000
+const mcp_session_max_lifetime_ns = i64(24) * 3600 * 1_000_000_000
+const mcp_session_header = 'Mcp-Session-Id'
+
+struct McpCallerIdentity {
+	principal_hash string
+	token_hash     string
+	conn_hash      string
+}
+
+struct McpSessionBinding {
+	principal_hash string
+	token_hash     string
+	conn_hash      string
+	created_ns     i64
+	last_seen_ns   i64
+}
+
+// McpSessionPinTable stores hashed connection- and principal-bound MCP session pins
+// with bounded capacity and monotonic TTL expiry (zero raw tokens or session IDs stored).
+@[heap]
+pub struct McpSessionPinTable {
+mut:
+	mu          sync.Mutex
+	sessions    map[string]McpSessionBinding
+	ttl_ns      i64 = mcp_session_ttl_ns
+	max_entries int = mcp_max_sessions
+}
+
+pub fn new_mcp_session_pin_table() &McpSessionPinTable {
+	return &McpSessionPinTable{
+		sessions:    map[string]McpSessionBinding{}
+		ttl_ns:      mcp_session_ttl_ns
+		max_entries: mcp_max_sessions
+	}
+}
+
+fn mcp_hash_field(domain string, val string) string {
+	return security.sha256_hex_str('${domain}\x00${val.len}:${val}')
+}
+
+fn mcp_caller_identity(ctx &McpCtx, presented_key string) McpCallerIdentity {
+	return McpCallerIdentity{
+		principal_hash: mcp_hash_field('esv-mcp-principal-v1', ctx.principal_id.trim_space())
+		token_hash:     mcp_hash_field('esv-mcp-token-v1', presented_key.trim_space())
+		conn_hash:      mcp_hash_field('esv-mcp-conn-v1', ctx.conn_scope.trim_space())
+	}
+}
+
+fn mcp_is_valid_session_id(sid string) bool {
+	if sid.len == 0 || sid.len > mcp_max_session_id_bytes {
+		return false
+	}
+	for b in sid.bytes() {
+		if b < 0x21 || b > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+fn mcp_extract_session_id(req http.Request) (string, bool, bool) {
+	mut found := false
+	mut sid := ''
+	for k in req.header.keys() {
+		if k.to_lower() != 'mcp-session-id' {
+			continue
+		}
+		vals := req.header.custom_values(k)
+		if vals.len == 0 {
+			continue
+		}
+		for raw_v in vals {
+			v := raw_v.trim_space()
+			if found {
+				// Duplicate Mcp-Session-Id headers fail closed to block smuggling.
+				return '', true, true
+			}
+			found = true
+			sid = v
+		}
+	}
+	if !found {
+		return '', false, false
+	}
+	if !mcp_is_valid_session_id(sid) {
+		return '', true, true
+	}
+	return sid, true, false
+}
+
+fn mcp_generate_session_id() !string {
+	raw := crand.bytes(32)!
+	return raw.hex()
+}
+
+fn (t &McpSessionPinTable) max_lifetime_ns() i64 {
+	ttl := if t.ttl_ns > 0 { t.ttl_ns } else { mcp_session_ttl_ns }
+	if ttl < mcp_session_max_lifetime_ns / 4 {
+		return ttl * 4
+	}
+	return mcp_session_max_lifetime_ns
+}
+
+fn (mut t McpSessionPinTable) prune_locked(now_ns i64) {
+	ttl := if t.ttl_ns > 0 { t.ttl_ns } else { mcp_session_ttl_ns }
+	max_life := t.max_lifetime_ns()
+	mut expired := []string{}
+	for k, b in t.sessions {
+		if now_ns < b.created_ns || now_ns < b.last_seen_ns || (now_ns - b.last_seen_ns) >= ttl
+			|| (now_ns - b.created_ns) >= max_life {
+			expired << k
+		}
+	}
+	for k in expired {
+		t.sessions.delete(k)
+	}
+	cap_limit := if t.max_entries > 0 { t.max_entries } else { mcp_max_sessions }
+	for t.sessions.len >= cap_limit {
+		mut oldest_key := ''
+		mut oldest_ns := i64(0)
+		mut has_oldest := false
+		for k, b in t.sessions {
+			if !has_oldest || b.last_seen_ns < oldest_ns {
+				oldest_key = k
+				oldest_ns = b.last_seen_ns
+				has_oldest = true
+			}
+		}
+		if !has_oldest {
+			break
+		}
+		t.sessions.delete(oldest_key)
+	}
+}
+
+fn (mut t McpSessionPinTable) issue_at(raw_sid string, id McpCallerIdentity, now_ns i64) {
+	sid_key := mcp_hash_field('esv-mcp-sid-v1', raw_sid)
+	t.mu.@lock()
+	defer {
+		t.mu.unlock()
+	}
+	t.prune_locked(now_ns)
+	t.sessions[sid_key] = McpSessionBinding{
+		principal_hash: id.principal_hash
+		token_hash:     id.token_hash
+		conn_hash:      id.conn_hash
+		created_ns:     now_ns
+		last_seen_ns:   now_ns
+	}
+}
+
+fn (mut t McpSessionPinTable) verify_at(raw_sid string, id McpCallerIdentity, now_ns i64) bool {
+	sid_key := mcp_hash_field('esv-mcp-sid-v1', raw_sid)
+	t.mu.@lock()
+	defer {
+		t.mu.unlock()
+	}
+	b := t.sessions[sid_key] or { return false }
+	ttl := if t.ttl_ns > 0 { t.ttl_ns } else { mcp_session_ttl_ns }
+	max_life := t.max_lifetime_ns()
+	if now_ns < b.created_ns || now_ns < b.last_seen_ns || (now_ns - b.last_seen_ns) >= ttl
+		|| (now_ns - b.created_ns) >= max_life {
+		t.sessions.delete(sid_key)
+		return false
+	}
+	// Evaluate all three constant-time checks unconditionally to avoid timing oracles.
+	p_ok := security.constant_time_eq(b.principal_hash, id.principal_hash)
+	t_ok := security.constant_time_eq(b.token_hash, id.token_hash)
+	c_ok := security.constant_time_eq(b.conn_hash, id.conn_hash)
+	if !(p_ok && t_ok && c_ok) {
+		return false
+	}
+	t.sessions[sid_key] = McpSessionBinding{
+		principal_hash: b.principal_hash
+		token_hash:     b.token_hash
+		conn_hash:      b.conn_hash
+		created_ns:     b.created_ns
+		last_seen_ns:   now_ns
+	}
+	return true
+}
 
 // McpCtx carries narrow caller-injected capabilities for pure MCP JSON-RPC translation.
 @[heap]
 pub struct McpCtx {
 pub mut:
-	served_name       string
-	max_seq_len       int
-	auth_ok           bool
-	active_key        string
-	session_nonce     string
-	authorize_scope   fn (http.Request, string) (bool, string)            = unsafe { nil }
-	props_status      fn (http.Request) http.Response                     = unsafe { nil }
-	telemetry_json_fn fn () (string, bool)                                = unsafe { nil }
-	knobs_get_fn      fn () string                                        = unsafe { nil }
-	knobs_set_fn      fn (map[string]string) !u64                         = unsafe { nil }
-	sanitize_boundary_fn fn (string) string                               = unsafe { nil }
-	benchmark_fn      fn () http.Response                                 = unsafe { nil }
-	prewarm_fn        fn (string) (int, bool, string)                     = unsafe { nil }
-	csr_search_fn     fn (string, []string, int, int) (string, bool)               = unsafe { nil }
-	scrubber_factory  fn (max_secrets int, min_secret_len int) contracts.SecretScrubberPort = unsafe { nil }
+	served_name          string
+	max_seq_len          int
+	auth_ok              bool
+	active_key           string
+	session_nonce        string
+	principal_id         string
+	conn_scope           string
+	session_pins         &McpSessionPinTable                      = new_mcp_session_pin_table()
+	authorize_scope      fn (http.Request, string) (bool, string) = unsafe { nil }
+	props_status         fn (http.Request) http.Response          = unsafe { nil }
+	telemetry_json_fn    fn () (string, bool)                     = unsafe { nil }
+	knobs_get_fn         fn () string                                                          = unsafe { nil }
+	knobs_set_fn         fn (map[string]string) !u64                                           = unsafe { nil }
+	sanitize_boundary_fn fn (string) string                                                    = unsafe { nil }
+	benchmark_fn         fn () http.Response                                                   = unsafe { nil }
+	prewarm_fn           fn (string) (int, bool, string)                                       = unsafe { nil }
+	csr_search_fn        fn (string, []string, int, int) (string, bool)                        = unsafe { nil }
+	scrubber_factory     fn (max_secrets int, min_secret_len int) contracts.SecretScrubberPort = unsafe { nil }
 }
 
 fn mcp_err_http_resp(status http.Status, msg string, code string) http.Response {
@@ -61,16 +251,7 @@ fn mcp_sanitize_control(raw string) string {
 }
 
 fn mcp_extract_bearer_or_key(req http.Request) string {
-	if auth := req.header.get(.authorization) {
-		tr := auth.trim_space()
-		if tr.len > 7 && tr[..7].to_lower() == 'bearer ' {
-			return tr[7..].trim_space()
-		}
-	}
-	if xk := req.header.get_custom('X-API-Key') {
-		return xk.trim_space()
-	}
-	return ''
+	return wire.extract_presented_api_key(req)
 }
 
 fn mcp_id_json_scrubbed(m map[string]json2.Any, scrubber &contracts.SecretScrubberPort) string {
@@ -176,19 +357,63 @@ pub fn handle_mcp(mut ctx McpCtx, req http.Request) http.Response {
 	if ctx.active_key.len > 0 {
 		scrubber.remember_secret(ctx.active_key)
 	}
+	presented_sid, has_sid, sid_bad := mcp_extract_session_id(req)
+	if sid_bad {
+		return mcp_err_http_resp(.forbidden, 'Forbidden: invalid MCP session binding',
+			'mcp_session_forbidden')
+	}
+	if presented_sid.len > 0 {
+		scrubber.remember_secret(presented_sid)
+	}
+	caller := mcp_caller_identity(ctx, presented_key)
+	now_ns := time.sys_mono_now()
 	m := mcp_decode_json_obj(req.data) or {
+		if has_sid {
+			if ctx.session_pins == unsafe { nil }
+				|| !ctx.session_pins.verify_at(presented_sid, caller, now_ns) {
+				return mcp_err_http_resp(.forbidden, 'Forbidden: invalid MCP session binding',
+					'mcp_session_forbidden')
+			}
+		}
 		return mcp_err_resp_scrubbed('null', -32700, 'Parse error: invalid JSON', &scrubber)
 	}
 	id_json := mcp_id_json_scrubbed(m, &scrubber)
 	raw_method := if v := m['method'] { v.str() } else { '' }
 	method := mcp_sanitize_control(raw_method)
+	if method == 'initialize' {
+		// Reject client-supplied Mcp-Session-Id on initialize to prevent session fixation.
+		if has_sid {
+			return mcp_err_http_resp(.forbidden, 'Forbidden: invalid MCP session binding',
+				'mcp_session_forbidden')
+		}
+	} else if has_sid {
+		if ctx.session_pins == unsafe { nil }
+			|| !ctx.session_pins.verify_at(presented_sid, caller, now_ns) {
+			return mcp_err_http_resp(.forbidden, 'Forbidden: invalid MCP session binding',
+				'mcp_session_forbidden')
+		}
+	}
 	if method.len == 0 {
 		return mcp_err_resp_scrubbed(id_json, -32600, 'Invalid Request: missing method', &scrubber)
 	}
 	session_nonce := ctx.session_nonce
 	match method {
 		'initialize' {
-			return mcp_ok_resp(id_json, '{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"engine-synthesis-v","version":"1.0.0"}}')
+			if ctx.session_pins == unsafe { nil } {
+				return mcp_err_http_resp(.service_unavailable, 'MCP session store unavailable',
+					'callback_unwired')
+			}
+			new_sid := mcp_generate_session_id() or {
+				return mcp_err_http_resp(.internal_server_error, 'Failed to allocate MCP session',
+					'session_alloc_failed')
+			}
+			ctx.session_pins.issue_at(new_sid, caller, now_ns)
+			mut resp := mcp_ok_resp(id_json, '{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"engine-synthesis-v","version":"1.0.0"}}')
+			resp.header.set_custom(mcp_session_header, new_sid) or {
+				return mcp_err_http_resp(.internal_server_error, 'Failed to set MCP session header',
+					'session_header_failed')
+			}
+			return resp
 		}
 		'notifications/initialized', 'ping' {
 			return mcp_ok_resp(id_json, '{}')

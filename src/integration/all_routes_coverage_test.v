@@ -140,9 +140,9 @@ fn test_group_a_ping_ready_health_ready_and_auth_discrepancy() {
 	assert (arc_json(r_hready_503)['status'] or { json2.Any('') }).str() == 'not_ready'
 
 	// Auth parity between check_scoped_auth and legacy check_auth when api_key is set:
-	// both exempt GET/HEAD on /health, /ping, /ready, and /health/ready.
+	// both exempt GET/HEAD on /health, /ping, /ready, /health/ready, /health/live, and /health/startup.
 	_, mut h_auth := arc_new_authed_handler('secret-arc-key')
-	for p in ['/health', '/ping', '/ready', '/health/ready'] {
+	for p in ['/health', '/ping', '/ready', '/health/ready', '/health/live', '/health/startup'] {
 		assert h_auth.handle(arc_req(.get, p, '')).status_code == 200
 		assert h_auth.handle(arc_req(.head, p, '')).status_code == 200
 		assert h_auth.check_auth(arc_req(.get, p, ''), p) == true

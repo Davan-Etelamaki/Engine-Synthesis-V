@@ -1,7 +1,8 @@
-// Scope: CPU unit and integration proofs for latency-hiding scheduler policies.
-// Targets: LateCommitPacer, BatchPrefixHoldback, should_admit_refill, OverlapScheduler, AdmissionAccounting.
+// Scope: CPU unit and integration proofs for latency-hiding scheduler policies and coprime watchdog jitter.
+// Targets: LateCommitPacer, BatchPrefixHoldback, should_admit_refill, OverlapScheduler, AdmissionAccounting, select_coprime_prime_periods, optimal_phase_offsets, new_coprime_watchdog_schedule, is_task_due, due_tasks, new_resilience_watchdog, step.
 // Verifies lead-time estimation with 0.9 overrun shrink, 32-token 1-round prefix holdback,
-// and batch-aware refill gating (max_running / 8 for max_running >= 128).
+// batch-aware refill gating (max_running / 8 for max_running >= 128), and 0/10,000 triple-beat
+// collisions under coprime-prime + optimal phase jitter vs harmonic baseline.
 module infra
 
 import math
@@ -258,4 +259,162 @@ fn test_should_admit_refill_batch_gating() {
 	})
 	// 16 free slots >= 128/8=16 -> admitted.
 	assert res_batched.admitted == [1]
+}
+
+fn test_coprime_watchdog_jitter_zero_triple_collisions_over_10k_ticks() {
+	ticks := 10_000
+	harmonic := [16, 32, 64]
+	mut harmonic_collisions := 0
+	for t := 0; t < ticks; t++ {
+		if t % harmonic[0] == 0 && t % harmonic[1] == 0 && t % harmonic[2] == 0 {
+			harmonic_collisions++
+		}
+	}
+	assert harmonic_collisions >= 50, 'expected harmonic baseline >= 50 collisions, got ${harmonic_collisions}'
+
+	// Default ResilienceWatchdog uses coprime primes >= [16, 32, 64] -> [17, 37, 67].
+	mut wd := new_resilience_watchdog([]int{})!
+	assert wd.schedule.periods == [17, 37, 67]
+	assert wd.schedule.super_period == u64(17 * 37 * 67)
+	assert wd.schedule.phases.len == 3
+	for t := 0; t < ticks; t++ {
+		due := wd.step()
+		assert due.len < 3, 'unexpected triple-beat collision at tick ${t}: ${due}'
+		// Verify is_task_due agrees with due_tasks for all valid indices and fails closed on OOB.
+		for idx in 0 .. wd.schedule.periods.len {
+			assert wd.schedule.is_task_due(idx, u64(t)) == (idx in wd.schedule.due_tasks(u64(t)))
+		}
+		assert !wd.schedule.is_task_due(-1, u64(t))
+		assert !wd.schedule.is_task_due(3, u64(t))
+	}
+	assert wd.triple_collisions == 0
+	assert wd.identity_checks > 500
+	assert wd.stats_publishes > 250
+	assert wd.rtt_audits > 140
+
+	// Verify invalid negative/OOB phase or non-positive period fails closed in is_task_due.
+	bad_sched := CoprimeWatchdogSchedule{
+		periods: [0, 7, 11]
+		phases:  [0, -1, 11]
+	}
+	assert !bad_sched.is_task_due(0, 0)
+	assert !bad_sched.is_task_due(1, 0)
+	assert !bad_sched.is_task_due(2, 0)
+
+	// Direct check on compact coprime triple [23, 29, 31] (L = 20,677 > 2 * 10,000):
+	// assert phase bounds and that simultaneous CRT alignment falls in [L/2, L).
+	compact_periods := [23, 29, 31]
+	compact_super := 23 * 29 * 31
+	compact_phases := optimal_phase_offsets(compact_periods)!
+	for i in 0 .. compact_periods.len {
+		assert compact_phases[i] >= 0 && compact_phases[i] < compact_periods[i]
+	}
+	mut compact_hits := 0
+	mut first_align := -1
+	for t := 0; t < compact_super; t++ {
+		if t % 23 == compact_phases[0] && t % 29 == compact_phases[1]
+			&& t % 31 == compact_phases[2] {
+			if first_align < 0 {
+				first_align = t
+			}
+			if t < ticks {
+				compact_hits++
+			}
+		}
+	}
+	assert compact_hits == 0
+	assert first_align >= compact_super / 2 && first_align < compact_super
+
+	// Large-product overflow witness checks (including exact max_i64 = 9_223_372_036_854_775_807).
+	large_periods := [1_000_003, 1_000_033, 1_000_037]
+	large_phases := optimal_phase_offsets(large_periods)!
+	assert large_phases.len == 3
+	for i in 0 .. large_periods.len {
+		assert large_phases[i] >= 0 && large_phases[i] < large_periods[i]
+	}
+	max_i64_periods := [49, 73, 127, 337, 92737, 649657]
+	max_i64_phases := optimal_phase_offsets(max_i64_periods)!
+	assert max_i64_phases.len == max_i64_periods.len
+	for i in 0 .. max_i64_periods.len {
+		assert max_i64_phases[i] >= 0 && max_i64_phases[i] < max_i64_periods[i]
+	}
+
+	// CowStatsChannel preserves caller-supplied keys verbatim and publishes typed watchdog fields.
+	mut ch := CowStatsChannel{}
+	ch.publish({
+		'watchdog_due_count':         i64(777)
+		'watchdog_triple_collisions': i64(999)
+	})
+	mut snap := ch.read()
+	assert snap.payload['watchdog_due_count'] == 777
+	assert snap.payload['watchdog_triple_collisions'] == 999
+	assert snap.watchdog_triple_collisions == 0
+	mut seen_due := false
+	for _ in 0 .. 100 {
+		ch.publish({
+			'watchdog_due_count': i64(777)
+		})
+		snap = ch.read()
+		assert snap.payload['watchdog_due_count'] == 777
+		assert snap.watchdog_triple_collisions == 0
+		assert snap.watchdog_due.len < 3
+		if snap.watchdog_due.len > 0 {
+			seen_due = true
+		}
+	}
+	assert seen_due
+	// Returned watchdog_due slice must be an independent clone (distinct backing buffer).
+	mut snap_with_due := ch.read()
+	for _ in 0 .. 100 {
+		if snap_with_due.watchdog_due.len > 0 {
+			break
+		}
+		ch.publish({
+			'watchdog_due_count': i64(777)
+		})
+		snap_with_due = ch.read()
+	}
+	assert snap_with_due.watchdog_due.len > 0
+	wd_due, wd_coll := ch.read_watchdog_state()
+	assert wd_due == snap_with_due.watchdog_due
+	assert wd_coll == 0
+	assert voidptr(wd_due.data) != voidptr(ch.cur.watchdog_due.data)
+	orig_due := snap_with_due.watchdog_due.clone()
+	assert voidptr(snap_with_due.watchdog_due.data) != voidptr(ch.cur.watchdog_due.data)
+	ch.publish({
+		'watchdog_due_count': i64(777)
+	})
+	assert snap_with_due.watchdog_due == orig_due
+
+	// Check distinct prime selection handles duplicate bases and small inputs cleanly.
+	assert select_coprime_prime_periods([1, 2, 2, 4])! == [2, 3, 5, 7]
+	assert optimal_phase_offsets([17])! == [0]
+	custom_sched := new_coprime_watchdog_schedule([20, 40, 80])!
+	assert custom_sched.periods == [23, 41, 83]
+	for t := 0; t < ticks; t++ {
+		assert custom_sched.due_tasks(u64(t)).len < 3
+	}
+
+	// Fail-closed guards on invalid/non-coprime/overflowing specs.
+	if _ := select_coprime_prime_periods([]int{}) {
+		assert false, 'empty base_periods must fail closed'
+	}
+	if _ := select_coprime_prime_periods([0, 10]) {
+		assert false, 'zero base period must fail closed'
+	}
+	if _ := select_coprime_prime_periods([-5, 10]) {
+		assert false, 'negative base period must fail closed'
+	}
+	if _ := select_coprime_prime_periods([1_000_001]) {
+		assert false, 'base period > max_coprime_base_period must fail closed'
+	}
+	if _ := optimal_phase_offsets([4, 6]) {
+		assert false, 'non-coprime periods must fail closed'
+	}
+	if _ := optimal_phase_offsets([1, 3]) {
+		assert false, 'period < 2 must fail closed'
+	}
+	if _ := optimal_phase_offsets([1_000_003, 1_000_033, 1_000_037, 1_000_039]) {
+		assert false, 'super_period overflow must fail closed'
+	}
 }

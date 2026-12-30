@@ -1,5 +1,5 @@
 // Scope: Unit tests for AdminHandler, admin routes/KV callbacks, runtime probes, telemetry snapshot/bus helpers, and DSA/prefix-ring eviction invalidation.
-// Targets: new_admin_handler, record_expert_heat_by_layer, close, run_runtime_cognition_probe, run_runtime_parser_splade_probe, sched_metrics_to_infra, publish_telemetry_snapshot, collect_telemetry_snapshot_from_refs, collect_telemetry_snapshot_from_refs_ex, refresh_telemetry_bus_from_refs, refresh_telemetry_bus_from_refs_ex, read_process_rss_plus_swap_bytes, release_prefix_ring_entry, invalidate_evicted_dsa_pages.
+// Targets: new_admin_handler, record_expert_heat_by_layer, close, run_runtime_cognition_probe, run_runtime_parser_splade_probe, sched_metrics_to_infra, publish_telemetry_snapshot, collect_telemetry_snapshot_from_refs, collect_telemetry_snapshot_from_refs_ex, refresh_telemetry_bus_from_refs, refresh_telemetry_bus_from_refs_ex, read_process_rss_plus_swap_bytes, release_prefix_ring_entry, invalidate_evicted_dsa_pages, advance_alarm_hysteresis, evaluate_health_phase_state, evaluate_health_phase_state_with_readiness, handle_health_live, handle_health_startup, handle_health_ready, try_handle_health_probe.
 // Invariants: safe no-op on nil trackers, real probe execution, bus state updates, digest-checked ring release, and stale portfolio cleanup on DSA eviction.
 module admin
 
@@ -267,7 +267,10 @@ fn test_runtime_probes_and_telemetry_snapshot_helpers() {
 	p0 := pt.alloc_page(false) or { panic(err) }
 	p1 := pt.alloc_page(false) or { panic(err) }
 	n0 := sched.radix_tree.insert_prefix_with_state([u32(1), 2, 3, 4], [p0], 4, -1, 0)
-	n1 := sched.radix_tree.insert_prefix_with_state([u32(1), 2, 3, 4, 5, 6, 7, 8], [p0, p1], 4, 7, 0)
+	n1 := sched.radix_tree.insert_prefix_with_state([u32(1), 2, 3, 4, 5, 6, 7, 8], [
+		p0,
+		p1,
+	], 4, 7, 0)
 	assert n0 > 0 && n1 > 0 && n1 != n0
 	sched.radix_tree.portfolio.entries << kv_codecs.PortfolioEntry{
 		id:            n0
@@ -313,4 +316,245 @@ fn test_runtime_probes_and_telemetry_snapshot_helpers() {
 	assert m_after.matched_tokens == 4 && m_after.page_ids == [p0]
 	assert !sched.radix_tree.portfolio.entries.any(it.id == n1), 'evicted node n1 must be removed from radix portfolio'
 	assert sched.radix_tree.portfolio.entries.any(it.id == n0), 'surviving node n0 must remain in radix portfolio'
+}
+
+fn test_h54_alert_hysteresis_noise_suppression_clock_skew_and_bounds() {
+	mut ah := new_admin_handler(unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
+		unsafe { nil })
+	spike := [WiringAlarm{
+		subsystem: 'recovery'
+		code:      'eager_fallback_stuck'
+		severity:  'CRITICAL'
+		message:   'stuck'
+	}]
+	for_ns := i64(30) * 1_000_000_000
+	mut t := i64(10_000_000_000)
+
+	// 20 transient 5s spikes (< 30s) must stay pending and fire 0 times (100% noise suppression).
+	mut fired_on_spikes := 0
+	for _ in 0 .. 20 {
+		f0, p0 := ah.advance_alarm_hysteresis(spike, t, for_ns)
+		assert f0.len == 0 && p0 == 1
+		fired_on_spikes += f0.len
+		t += 5_000_000_000
+		f1, p1 := ah.advance_alarm_hysteresis(spike, t, for_ns)
+		assert f1.len == 0 && p1 == 1
+		fired_on_spikes += f1.len
+		t += 5_000_000_000
+		fc, pc := ah.advance_alarm_hysteresis([]WiringAlarm{}, t, for_ns)
+		assert fc.len == 0 && pc == 0
+		assert ah.wiring_alarms.len == 0
+		t += 5_000_000_000
+	}
+	assert fired_on_spikes == 0
+
+	// Sustained breach stays pending at 29s, fires at 30s, stays firing, and clears immediately on resolve.
+	f_start, p_start := ah.advance_alarm_hysteresis(spike, t, for_ns)
+	assert f_start.len == 0 && p_start == 1
+	f_29, p_29 := ah.advance_alarm_hysteresis(spike, t + 29_000_000_000, for_ns)
+	assert f_29.len == 0 && p_29 == 1
+	f_30, p_30 := ah.advance_alarm_hysteresis(spike, t + 30_000_000_000, for_ns)
+	assert f_30.len == 1 && p_30 == 0 && f_30[0].state == 'firing'
+	assert wiring_alarms_json(f_30).contains('"state":"firing"')
+	f_35, p_35 := ah.advance_alarm_hysteresis(spike, t + 35_000_000_000, for_ns)
+	assert f_35.len == 1 && p_35 == 0
+	// Backward clock step on an already-firing alert keeps it active safely without underflow.
+	f_back_fire, p_back_fire := ah.advance_alarm_hysteresis(spike, t + 1_000_000_000, for_ns)
+	assert f_back_fire.len == 1 && p_back_fire == 0
+	// Resolve clears promptly.
+	f_res, p_res := ah.advance_alarm_hysteresis([]WiringAlarm{}, t + 40_000_000_000, for_ns)
+	assert f_res.len == 0 && p_res == 0 && ah.wiring_alarms.len == 0
+
+	// Backward step and massive forward clock jump (>1h) on pending alerts reset pending timer (fail-safe).
+	t2 := i64(100_000_000_000)
+	f_p0, p_p0 := ah.advance_alarm_hysteresis(spike, t2, for_ns)
+	assert f_p0.len == 0 && p_p0 == 1
+	f_back, p_back := ah.advance_alarm_hysteresis(spike, t2 - 5_000_000_000, for_ns)
+	assert f_back.len == 0 && p_back == 1
+	f_jump, p_jump := ah.advance_alarm_hysteresis(spike, t2 + i64(7200) * 1_000_000_000, for_ns)
+	assert f_jump.len == 0 && p_jump == 1
+
+	// Per-rule default: mtp_desync_skips_nonzero fires immediately (for: 0); others stay pending (30s).
+	desync := [WiringAlarm{
+		subsystem: 'speculation'
+		code:      'mtp_desync_skips_nonzero'
+		severity:  'CRITICAL'
+		message:   'desync'
+	}]
+	fd, pd := ah.advance_alarm_hysteresis([desync[0], spike[0]], t2 + i64(7205) * 1_000_000_000, -1)
+	assert fd.len == 1 && fd[0].code == 'mtp_desync_skips_nonzero' && pd == 1
+
+	// Bounded capacity cap prevents unbounded growth.
+	mut many := []WiringAlarm{cap: 100}
+	for i in 0 .. 100 {
+		many << WiringAlarm{
+			subsystem: 'test'
+			code:      'alarm_${i}'
+			severity:  'WARN'
+			message:   'm'
+		}
+	}
+	_, p_many := ah.advance_alarm_hysteresis(many, t2 + i64(7210) * 1_000_000_000, for_ns)
+	assert ah.wiring_alarms.len == max_alert_hysteresis_entries
+	assert p_many == max_alert_hysteresis_entries
+
+	// Eviction prefers pending over active firing alarms (and never evicts firing for new pending).
+	mut ah_ev := new_admin_handler(unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
+		unsafe { nil })
+	mut sixty_three := []WiringAlarm{cap: 64}
+	for i in 0 .. 63 {
+		sixty_three << WiringAlarm{
+			subsystem: 'core'
+			code:      'fire_${i}'
+			severity:  'CRITICAL'
+			message:   'm'
+		}
+	}
+	t3 := i64(200_000_000_000)
+	_, _ = ah_ev.advance_alarm_hysteresis(sixty_three, t3, for_ns)
+	f_63, _ := ah_ev.advance_alarm_hysteresis(sixty_three, t3 + for_ns, for_ns)
+	assert f_63.len == 63
+	mut with_old_and_new_pending := sixty_three.clone()
+	with_old_and_new_pending << WiringAlarm{
+		subsystem: 'core'
+		code:      'pend_old'
+		severity:  'WARN'
+		message:   'm'
+	}
+	f_mid, p_mid := ah_ev.advance_alarm_hysteresis(with_old_and_new_pending, t3 + for_ns + 1, for_ns)
+	assert f_mid.len == 63 && p_mid == 1
+	with_old_and_new_pending << WiringAlarm{
+		subsystem: 'core'
+		code:      'pend_new'
+		severity:  'WARN'
+		message:   'm'
+	}
+	f_ev, p_ev := ah_ev.advance_alarm_hysteresis(with_old_and_new_pending, t3 + for_ns + 2, for_ns)
+	assert f_ev.len == 63 && p_ev == 1
+	assert ah_ev.wiring_alarms.any(it.code == 'pend_new')
+	assert !ah_ev.wiring_alarms.any(it.code == 'pend_old')
+	// 64 firing alarms reject a brand-new pending alarm rather than dropping a firing CRITICAL alert.
+	mut sixty_four := sixty_three.clone()
+	sixty_four << WiringAlarm{
+		subsystem: 'core'
+		code:      'fire_63'
+		severity:  'CRITICAL'
+		message:   'm'
+	}
+	mut ah_full := new_admin_handler(unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
+		unsafe { nil })
+	_, _ = ah_full.advance_alarm_hysteresis(sixty_four, t3, for_ns)
+	f_64, _ := ah_full.advance_alarm_hysteresis(sixty_four, t3 + for_ns, for_ns)
+	assert f_64.len == 64
+	mut sixty_four_plus_p := sixty_four.clone()
+	sixty_four_plus_p << WiringAlarm{
+		subsystem: 'core'
+		code:      'pend_blocked'
+		severity:  'WARN'
+		message:   'm'
+	}
+	f_keep, p_drop := ah_full.advance_alarm_hysteresis(sixty_four_plus_p, t3 + for_ns + 1, for_ns)
+	assert f_keep.len == 64 && p_drop == 0
+	assert !ah_full.wiring_alarms.any(it.code == 'pend_blocked')
+
+	// /metrics exposes pending gauge alongside firing gauge.
+	ah.cfg_store = config.new_config_store(config.RuntimeConfig{
+		draft_mode:    'dflash'
+		disk_cache_mb: 0
+	})
+	ah.has_model = true
+	ah.has_disk = true
+	ah.model_dflash_ready = false
+	ah.wiring_alarms.clear()
+	m_prom := ah.handle_metrics(http.Request{ method: .get }, map[string]string{})
+	assert m_prom.status_code == 200
+	assert m_prom.body.contains('es_wiring_alarms_total 0\n')
+	assert m_prom.body.contains('es_wiring_alarms_pending_total 1\n')
+	m_json := ah.handle_metrics(http.Request{ method: .get }, {
+		'format': 'json'
+	})
+	assert m_json.status_code == 200
+	assert m_json.body.contains('"wiring_alarms_total":0')
+	assert m_json.body.contains('"wiring_alarms_pending_total":1')
+}
+
+fn test_h56_decoupled_three_phase_health_probes_and_lockfree_live() {
+	mut ah := new_admin_handler(unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
+		unsafe { nil })
+	// Lock both AdminHandler.mu and p3_state.mu while calling handle_health_live -> must NOT deadlock!
+	ah.mu.@lock()
+	ah.p3_state.mu.@lock()
+	live_get := ah.handle_health_live(http.Request{ method: .get })
+	live_head := ah.handle_health_live(http.Request{ method: .head })
+	live_post := ah.handle_health_live(http.Request{ method: .post })
+	live_disp := ah.try_handle_health_probe(http.Request{ method: .get }, '/health/live') or {
+		panic('expected /health/live dispatch')
+	}
+	ah.p3_state.mu.unlock()
+	ah.mu.unlock()
+	assert live_get.status_code == 200 && live_get.body == '{"status":"ok","phase":"live"}'
+	assert live_head.status_code == 200
+	assert live_post.status_code == 405
+	assert live_disp.status_code == 200 && live_disp.body == '{"status":"ok","phase":"live"}'
+
+	// Before init: startup=503, ready=503, live=200.
+	st0 := ah.evaluate_health_phase_state()
+	assert !st0.initialized && !st0.prefill_ready && !st0.decode_ready && !st0.draining
+	r_su0 := ah.try_handle_health_probe(http.Request{ method: .get }, '/health/startup') or {
+		panic('expected /health/startup dispatch')
+	}
+	r_rd0 := ah.try_handle_health_probe(http.Request{ method: .get }, '/health/ready') or {
+		panic('expected /health/ready dispatch')
+	}
+	assert r_su0.status_code == 503 && r_su0.body.contains('"status":"starting"')
+	assert r_rd0.status_code == 503 && r_rd0.body.contains('"status":"not_ready"')
+	assert ah.handle_health_startup(http.Request{ method: .post }, st0).status_code == 405
+	assert ah.handle_health_ready(http.Request{ method: .post }, st0).status_code == 405
+
+	// Partial phase: prefill ready but decode not ready -> ready MUST stay 503.
+	r_half := ah.handle_health_ready(http.Request{ method: .get }, HealthPhaseState{
+		initialized:   true
+		prefill_ready: true
+		decode_ready:  false
+		draining:      false
+	})
+	assert r_half.status_code == 503 && r_half.body.contains('"prefill_ready":true')
+
+	// Initialized and serving: startup=200, ready=200.
+	ah.has_model = true
+	st1 := ah.evaluate_health_phase_state()
+	assert st1.initialized && st1.prefill_ready && st1.decode_ready && !st1.draining
+	r_su1 := ah.handle_health_startup(http.Request{ method: .get }, st1)
+	r_rd1 := ah.handle_health_ready(http.Request{ method: .get }, st1)
+	assert r_su1.status_code == 200 && r_su1.body.contains('"phase":"startup"')
+	assert r_rd1.status_code == 200 && r_rd1.body.contains('"phase":"ready"')
+
+	// Shutdown drain / pause: startup stays 200, live stays 200, ready flips to 503 draining.
+	ah.p3_state.supervisor.paused = true
+	st2 := ah.evaluate_health_phase_state()
+	assert st2.initialized && st2.draining && !st2.decode_ready
+	assert ah.handle_health_startup(http.Request{ method: .get }, st2).status_code == 200
+	r_drain := ah.handle_health_ready(http.Request{ method: .get }, st2)
+	assert r_drain.status_code == 503 && r_drain.body.contains('"status":"draining"')
+	assert ah.handle_health_live(http.Request{ method: .get }).status_code == 200
+
+	// Legacy /health and /ready remain completely untouched by try_handle_health_probe.
+	assert ah.try_handle_health_probe(http.Request{ method: .get }, '/health') == none
+	assert ah.try_handle_health_probe(http.Request{ method: .get }, '/ready') == none
+
+	// evaluate_health_phase_state_with_readiness mirrors live readiness_fn semantics + drain.
+	ah.p3_state.supervisor.paused = false
+	st_r0 := ah.evaluate_health_phase_state_with_readiness(true, false)
+	assert !st_r0.initialized && st_r0.prefill_ready && !st_r0.decode_ready
+	assert ah.handle_health_startup(http.Request{ method: .get }, st_r0).status_code == 503
+	assert ah.handle_health_ready(http.Request{ method: .get }, st_r0).status_code == 503
+	st_r1 := ah.evaluate_health_phase_state_with_readiness(true, true)
+	assert st_r1.initialized && st_r1.prefill_ready && st_r1.decode_ready && !st_r1.draining
+	assert ah.handle_health_startup(http.Request{ method: .get }, st_r1).status_code == 200
+	assert ah.handle_health_ready(http.Request{ method: .get }, st_r1).status_code == 200
+	ah.p3_state.supervisor.paused = true
+	st_r2 := ah.evaluate_health_phase_state_with_readiness(true, true)
+	assert st_r2.initialized && st_r2.draining && !st_r2.decode_ready
+	assert ah.handle_health_startup(http.Request{ method: .get }, st_r2).status_code == 200
+	assert ah.handle_health_ready(http.Request{ method: .get }, st_r2).status_code == 503
 }

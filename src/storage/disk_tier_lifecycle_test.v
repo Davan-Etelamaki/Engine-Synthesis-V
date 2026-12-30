@@ -28,6 +28,24 @@ fn test_wal_compaction_valve_baseline_relative_and_overflow_safe() {
 	mut ceil_valve := new_wal_compaction_valve(1, 4, 3)
 	ceil_valve.record_compacted(10)
 	assert ceil_valve.threshold_bytes() == 14
+
+	// Exact division boundary: baseline == ~u64(0) / extra_num must NOT saturate early.
+	exact_boundary := WalCompactionValve{
+		baseline_bytes:   ~u64(0) / 2
+		growth_ratio_num: 6
+		growth_ratio_den: 4
+		min_growth_bytes: default_wal_valve_min_growth_bytes
+	}
+	assert exact_boundary.threshold_bytes() == u64(0xbfff_ffff_ffff_ffff)
+
+	// min_growth_bytes == 0 must fall back to default_wal_valve_min_growth_bytes (kills line 89 > -> >=).
+	zero_min := WalCompactionValve{
+		baseline_bytes:   1000
+		growth_ratio_num: 1
+		growth_ratio_den: 1
+		min_growth_bytes: 0
+	}
+	assert zero_min.threshold_bytes() == 1000 + default_wal_valve_min_growth_bytes
 }
 
 fn test_bounded_seg_fd_pool_lru_and_inode_replacement_detection() {
@@ -229,6 +247,15 @@ fn test_session_generation_pin_protects_live_and_reaps_dead_or_stale_boot() {
 	pin.release() or { panic(err) }
 	assert pin.released
 	assert !os.exists(pin.pin_path)
+	// Removing pin file externally before release() must remain ENOENT-idempotent.
+	mut ghost_pin := acquire_session_generation_pin(dir, live_gen) or { panic(err) }
+	os.rm(ghost_pin.pin_path) or { panic(err) }
+	assert !ghost_pin.released
+	ghost_pin.release() or { panic(err) }
+	assert ghost_pin.released
+	mut fsync_pin_err := ''
+	fsync_pins_dir_checked(-1, dir) or { fsync_pin_err = err.msg() }
+	assert fsync_pin_err.contains('SessionGenerationPin.release: fsync pins dir failed')
 	removed2 := gc_stale_generations(dir, active) or { panic(err) }
 	assert removed2 == 1
 	assert !os.exists(os.join_path(dir, '${live_gen}.bin'))
@@ -260,26 +287,36 @@ fn test_atomic_exchange_files_and_safe_spill_verification() {
 	assert (os.read_file(path_a) or { panic(err) }) == 'beta-payload'
 	assert (os.read_file(path_b) or { panic(err) }) == 'alpha-payload'
 
-	// Reject self-exchange, missing file, symlink, and directory.
+	// Reject self-exchange, missing file, symlink, and directory — naming the exact bad path.
 	mut self_err := false
 	atomic_exchange_files(path_a, path_a) or { self_err = true }
 	assert self_err
 
-	mut miss_err := false
-	atomic_exchange_files(path_a, os.join_path(dir, 'missing.bin')) or { miss_err = true }
-	assert miss_err
+	missing_path := os.join_path(dir, 'missing.bin')
+	mut miss_err_b := ''
+	atomic_exchange_files(path_a, missing_path) or { miss_err_b = err.msg() }
+	assert miss_err_b.contains(missing_path) && !miss_err_b.contains(path_a)
+	mut miss_err_a := ''
+	atomic_exchange_files(missing_path, path_b) or { miss_err_a = err.msg() }
+	assert miss_err_a.contains(missing_path) && !miss_err_a.contains(path_b)
 
 	sym_path := os.join_path(dir, 'sym.bin')
 	os.symlink(path_a, sym_path) or { panic(err) }
-	mut sym_err := false
-	atomic_exchange_files(path_a, sym_path) or { sym_err = true }
-	assert sym_err
+	mut sym_err_b := ''
+	atomic_exchange_files(path_a, sym_path) or { sym_err_b = err.msg() }
+	assert sym_err_b.contains(sym_path) && !sym_err_b.contains(path_a)
+	mut sym_err_a := ''
+	atomic_exchange_files(sym_path, path_b) or { sym_err_a = err.msg() }
+	assert sym_err_a.contains(sym_path) && !sym_err_a.contains(path_b)
 
 	sub_dir := os.join_path(dir, 'subdir')
 	os.mkdir_all(sub_dir) or { panic(err) }
-	mut dir_err := false
-	atomic_exchange_files(path_a, sub_dir) or { dir_err = true }
-	assert dir_err
+	mut dir_err_b := ''
+	atomic_exchange_files(path_a, sub_dir) or { dir_err_b = err.msg() }
+	assert dir_err_b.contains(sub_dir) && !dir_err_b.contains(path_a)
+	mut dir_err_a := ''
+	atomic_exchange_files(sub_dir, path_b) or { dir_err_a = err.msg() }
+	assert dir_err_a.contains(sub_dir) && !dir_err_a.contains(path_b)
 
 	// Safe q4state write (mode 0600 + cold readback verify) and symlink read refusal.
 	q4_path := os.join_path(dir, 'sess.q4state')
@@ -459,4 +496,261 @@ fn test_unlinked_kv_spill_no_ftruncate_while_in_flight_and_evict_gen_isolation()
 	store.mark_prefix_evicted_locked(u64(999))
 	assert (store.evicted_prefixes[u64(42)] or { 0 }) == g2, 'stale ring slot must not delete newer eviction generation'
 	store.mu.unlock()
+}
+
+fn test_h53_scrub_cursor_checkpoint_resume_and_corrupt_fail_closed() {
+	dir := os.join_path(os.temp_dir(), 'es_h53_scrub_ckpt_${os.getpid()}')
+	os.rmdir_all(dir) or {}
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+
+	active := 'gen_99'
+	os.write_file(os.join_path(dir, '${active}.bin'), 'keep-active') or { panic(err) }
+	for i := 0; i < 10; i++ {
+		os.write_file(os.join_path(dir, 'gen_${i:02}.bin'), 'stale_${i}') or { panic(err) }
+	}
+
+	// Pass 1: stop after 2 chunks (chunk_size=2 => gen_00..gen_03 deleted, cursor persisted).
+	p1 := gc_stale_generations_with_chunk_limit(dir, active, 2, 2) or { panic(err) }
+	assert !p1.completed
+	assert !p1.resumed
+	assert !p1.corrupt_reset
+	assert p1.removed == 4
+	assert p1.chunks_done == 2
+	assert p1.next_chunk == 2
+	assert p1.inspected_names == ['gen_00.bin', 'gen_01.bin', 'gen_02.bin', 'gen_03.bin']
+	ckpt_path := os.join_path(dir, scrub_cursor_file)
+	assert os.is_file(ckpt_path)
+	st := os.stat(ckpt_path) or { panic(err) }
+	assert (st.mode & 0o777) == 0o600
+	for entry in (os.ls(dir) or { panic(err) }) {
+		assert !entry.ends_with('.tmp'), 'leftover tmp file after checkpoint: ${entry}'
+	}
+	assert !os.exists(os.join_path(dir, 'gen_00.bin'))
+	assert !os.exists(os.join_path(dir, 'gen_03.bin'))
+	assert os.exists(os.join_path(dir, 'gen_04.bin'))
+
+	// Simulate mid-chunk crash inside chunk 2: gen_04.bin deleted before cursor advanced past gen_03.bin.
+	os.rm(os.join_path(dir, 'gen_04.bin')) or { panic(err) }
+	// Plant an entry <= 'gen_03.bin' strictly to prove recovery resumes after the checkpointed cursor.
+	os.write_file(os.join_path(dir, 'gen_02_marker.bin'), 'before-cursor') or { panic(err) }
+
+	// Pass 2: resume after crash; only entries > 'gen_03.bin' are inspected (<= 1 chunk repeated).
+	p2 := gc_stale_generations_with_chunk_limit(dir, active, 2, 0) or { panic(err) }
+	assert p2.completed
+	assert p2.resumed
+	assert !p2.corrupt_reset
+	assert 'gen_02_marker.bin' !in p2.inspected_names
+	assert p2.inspected_names == ['gen_05.bin', 'gen_06.bin', 'gen_07.bin', 'gen_08.bin', 'gen_09.bin',
+		'gen_99.bin']
+	assert p2.removed == 5
+	assert os.exists(os.join_path(dir, '${active}.bin'))
+	assert os.exists(os.join_path(dir, 'gen_02_marker.bin'))
+
+	// Corrupt checkpoint cases must ALL fail closed and trigger a safe rescan from 0.
+	dir_st_rc, dir_st := sys.stat(dir)
+	assert dir_st_rc == 0
+	scope_h := scrub_scope_hash(active, dir_st.dev, dir_st.ino)
+	valid_cursor := ScrubCursor{
+		completed:      false
+		chunk_size:     2
+		next_chunk:     2
+		total_chunks:   5
+		scope_hash:     scope_h
+		items_scrubbed: 4
+		last_name:      'gen_03.bin'
+	}
+	valid_bytes := encode_scrub_cursor(valid_cursor) or { panic(err) }
+
+	// 1. Flipped byte (CRC32C + SHA-256 mismatch).
+	mut flipped := valid_bytes.clone()
+	flipped[24] ^= u8(0x01)
+	os.write_file_array(ckpt_path, flipped) or { panic(err) }
+	l_flip := load_scrub_cursor_or_reset(dir, scope_h)
+	assert l_flip.corrupt_reset && !l_flip.resumed && l_flip.cursor.next_chunk == 0
+
+	// 1b. Flipped payload byte with recomputed valid CRC32C: only SHA-256 catches tampering.
+	mut crc_forged := valid_bytes.clone()
+	crc_forged[24] ^= u8(0x01)
+	forged_crc_off := 56 + valid_cursor.last_name.len
+	new_crc := crc32c(crc_forged[..forged_crc_off])
+	crc_forged[forged_crc_off + 0] = u8(new_crc & 0xff)
+	crc_forged[forged_crc_off + 1] = u8((new_crc >> 8) & 0xff)
+	crc_forged[forged_crc_off + 2] = u8((new_crc >> 16) & 0xff)
+	crc_forged[forged_crc_off + 3] = u8((new_crc >> 24) & 0xff)
+	mut sha_err := ''
+	_ = decode_scrub_cursor(crc_forged) or {
+		sha_err = err.msg()
+		ScrubCursor{}
+	}
+	assert sha_err.contains('SHA-256 mismatch'), 'expected SHA-256 mismatch, got: ${sha_err}'
+
+	// 2. Truncated checkpoint file.
+	os.write_file_array(ckpt_path, valid_bytes[..16]) or { panic(err) }
+	l_trunc := load_scrub_cursor_or_reset(dir, scope_h)
+	assert l_trunc.corrupt_reset && !l_trunc.resumed
+
+	// 3. Explicit decode_scrub_cursor rejections: magic, version, flags, chunk_size, name_len, traversal, bounds, canonicality.
+	mut bad_magic := valid_bytes.clone()
+	bad_magic[0] = u8(`X`)
+	mut err_seen := false
+	_ = decode_scrub_cursor(bad_magic) or {
+		err_seen = true
+		ScrubCursor{}
+	}
+	assert err_seen
+	for case_idx in 0 .. 5 {
+		mut mutated := valid_bytes.clone()
+		match case_idx {
+			0 { mutated[8] = u8(2) } // unsupported version
+			1 { mutated[12] = u8(0x80) } // unknown flag bit
+			2 { mutated[16] = u8(0) } // zero chunk_size
+			3 {
+				mutated[20] = u8(0)
+				mutated[21] = u8(1)
+			} // name_len == 256 (> 255)
+			4 { mutated[56] = u8(`/`) } // traversal slash in last_name
+			else {}
+		}
+		mut c_off := 56 + valid_cursor.last_name.len
+		mcrc := crc32c(mutated[..c_off])
+		mutated[c_off + 0] = u8(mcrc & 0xff)
+		mutated[c_off + 1] = u8((mcrc >> 8) & 0xff)
+		mutated[c_off + 2] = u8((mcrc >> 16) & 0xff)
+		mutated[c_off + 3] = u8((mcrc >> 24) & 0xff)
+		msha := sha256_bytes32(mutated[..c_off + 4])
+		for bi := 0; bi < 32; bi++ {
+			mutated[c_off + 4 + bi] = msha[bi]
+		}
+		mut case_err := false
+		_ = decode_scrub_cursor(mutated) or {
+			case_err = true
+			ScrubCursor{}
+		}
+		assert case_err, 'decode_scrub_cursor must reject case_idx=${case_idx}'
+	}
+	for bad_cursor in [
+		ScrubCursor{
+			completed:  false
+			chunk_size: 2
+			next_chunk: 1
+			last_name:  ''
+		},
+		ScrubCursor{
+			completed:    false
+			chunk_size:   2
+			next_chunk:   1
+			total_chunks: 0
+			last_name:    'gen_01.bin'
+		},
+		ScrubCursor{
+			completed:    false
+			chunk_size:   2
+			next_chunk:   3
+			total_chunks: 2
+			last_name:    'gen_01.bin'
+		},
+		ScrubCursor{
+			completed:    true
+			chunk_size:   2
+			next_chunk:   1
+			total_chunks: 1
+		},
+		ScrubCursor{
+			completed:    false
+			chunk_size:   2
+			next_chunk:   1
+			total_chunks: 2
+			last_name:    '../escape'
+		},
+		ScrubCursor{
+			completed:    false
+			chunk_size:   2
+			next_chunk:   1
+			total_chunks: 2
+			last_name:    'bad\x00name'
+		},
+	] {
+		mut enc_err := false
+		_ = encode_scrub_cursor(bad_cursor) or {
+			enc_err = true
+			[]u8{}
+		}
+		assert enc_err, 'encode_scrub_cursor must reject invalid cursor: ${bad_cursor}'
+	}
+
+	// Verify decode_scrub_cursor rejects next_chunk > total_chunks, next_chunk > 0 && total_chunks == 0, and non-canonical completed directly.
+	for raw_case in 0 .. 3 {
+		mut buf := []u8{cap: scrub_cursor_fixed_bytes + 4}
+		buf << scrub_cursor_magic.bytes()
+		append_u32_le(mut buf, scrub_cursor_version)
+		append_u32_le(mut buf, if raw_case == 2 { scrub_cursor_flag_completed } else { u32(0) })
+		append_u32_le(mut buf, u32(2))
+		append_u32_le(mut buf, if raw_case == 2 { u32(0) } else { u32(4) })
+		append_u64_le(mut buf, if raw_case == 0 { u64(3) } else { u64(1) })
+		append_u64_le(mut buf, if raw_case == 1 {
+			u64(0)
+		} else if raw_case == 0 {
+			u64(2)
+		} else {
+			u64(1)
+		})
+		append_u64_le(mut buf, scope_h)
+		append_u64_le(mut buf, u64(1))
+		if raw_case != 2 {
+			buf << 'g001'.bytes()
+		}
+		rcrc := crc32c(buf)
+		append_u32_le(mut buf, rcrc)
+		rsha := sha256_bytes32(buf)
+		buf << rsha[..]
+		mut dec_err := false
+		_ = decode_scrub_cursor(buf) or {
+			dec_err = true
+			ScrubCursor{}
+		}
+		assert dec_err, 'decode_scrub_cursor must reject invalid bounds raw_case=${raw_case}'
+	}
+
+	// 4. Scope mismatch (different active_gen or copied across directories with different dev/ino) fails closed.
+	save_scrub_cursor_atomic(dir, valid_cursor) or { panic(err) }
+	l_scope := load_scrub_cursor_or_reset(dir, scrub_scope_hash('gen_other', dir_st.dev, dir_st.ino))
+	assert l_scope.corrupt_reset && !l_scope.resumed
+	dir_b := os.join_path(os.temp_dir(), 'es_h53_scrub_other_${os.getpid()}')
+	os.rmdir_all(dir_b) or {}
+	os.mkdir_all(dir_b) or { panic(err) }
+	defer {
+		os.rmdir_all(dir_b) or {}
+	}
+	dir_b_rc, dir_b_st := sys.stat(dir_b)
+	assert dir_b_rc == 0
+	os.write_file_array(os.join_path(dir_b, scrub_cursor_file), valid_bytes) or { panic(err) }
+	l_copy := load_scrub_cursor_or_reset(dir_b, scrub_scope_hash(active, dir_b_st.dev, dir_b_st.ino))
+	assert l_copy.corrupt_reset && !l_copy.resumed
+
+	// 5. Corrupt cursor triggers full safe rescan in gc_stale_generations_with_chunk_limit (reclaims gen_02_marker.bin).
+	os.write_file_array(ckpt_path, flipped) or { panic(err) }
+	p_rescan := gc_stale_generations_with_chunk_limit(dir, active, 2, 0) or { panic(err) }
+	assert p_rescan.completed
+	assert p_rescan.corrupt_reset
+	assert !p_rescan.resumed
+	assert !os.exists(os.join_path(dir, 'gen_02_marker.bin'))
+	assert os.exists(os.join_path(dir, '${active}.bin'))
+
+	// 6. Symlink at checkpoint path fails closed on both load (O_NOFOLLOW) and save (refuses overwrite).
+	victim_path := os.join_path(dir, 'victim.txt')
+	os.write_file(victim_path, 'do-not-clobber') or { panic(err) }
+	os.rm(ckpt_path) or { panic(err) }
+	os.symlink(victim_path, ckpt_path) or { panic(err) }
+	l_sym := load_scrub_cursor_or_reset(dir, scope_h)
+	assert l_sym.corrupt_reset && !l_sym.resumed
+	mut sym_save_err := false
+	save_scrub_cursor_atomic(dir, valid_cursor) or { sym_save_err = true }
+	assert sym_save_err
+	assert (os.read_file(victim_path) or { panic(err) }) == 'do-not-clobber'
+	for entry in (os.ls(dir) or { panic(err) }) {
+		assert !entry.ends_with('.tmp'), 'leftover tmp file after symlink refusal: ${entry}'
+	}
 }

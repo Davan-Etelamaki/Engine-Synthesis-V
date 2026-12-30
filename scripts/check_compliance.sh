@@ -421,6 +421,19 @@ run_zero_compiler_warnings_gate() {
     return 0
 }
 
+_cc_is_valid_fv_owner() {
+    local _dir="${1:-${ESV_FV_WORK_TMP:-}}" _f="" _pid="" _arg=""
+    [[ -n "${_dir}" && ! -L "${_dir}" && -d "${_dir}" ]] || return 1
+    _f="${_dir}/fv_owns_v_line_cov"
+    [[ ! -L "${_f}" && -f "${_f}" && -O "${_f}" ]] || return 1
+    IFS= read -r _pid < "${_f}" 2>/dev/null || return 1
+    [[ "${_pid}" =~ ^[1-9][0-9]*$ ]] && kill -0 "${_pid}" 2>/dev/null || return 1
+    local -a _args=()
+    mapfile -d '' -t _args < "/proc/${_pid}/cmdline" 2>/dev/null || return 1
+    for _arg in "${_args[@]}"; do [[ "${_arg##*/}" != "fast_verify.sh" ]] || return 0; done
+    return 1
+}
+
 run_scorecard() {
     local target_repo="$1" strict_mode="$2" repo_override="$3"
     if [[ ! -d "${target_repo}" ]]; then
@@ -429,6 +442,10 @@ run_scorecard() {
     fi
     target_repo="$(cd "${target_repo}" && pwd)"
     pb_init "check_compliance" 120
+    local fv_owns_vcov=0
+    if [[ "${SELF_TEST:-0}" -eq 0 && "${repo_override}" -eq 0 ]] && _cc_is_valid_fv_owner; then
+        fv_owns_vcov=1
+    fi
     local cc_top_hash="" cc_cap_file="" cc_err_file=""
     if [[ "${SELF_TEST:-0}" -eq 0 && "${repo_override}" -eq 0 && "${strict_mode}" -eq 1 && "${STATIC_ONLY:-0}" -eq 0 ]] \
         && declare -F compliance_top_cache_compute_hash >/dev/null 2>&1 \
@@ -503,7 +520,7 @@ run_scorecard() {
     echo "coverage_gate: execution-backed verification runs via scripts/check_full_coverage_gate.sh in Makefile build:"
     local vcov_script="${target_repo}/scripts/check_line_coverage.sh"
     local vcov_pid=""
-    if [[ -f "${vcov_script}" && -d "${target_repo}/kernels/cpu" ]]; then
+    if [[ "${fv_owns_vcov}" -eq 0 && -f "${vcov_script}" && -d "${target_repo}/kernels/cpu" ]]; then
         local _vcov_jobs=1
         if [[ -z "${ESV_FV_WORK_TMP:-}" ]] && (( max_total_jobs >= 4 )); then
             _vcov_jobs=2
@@ -718,7 +735,11 @@ run_scorecard() {
     wait "${_peg_pid}"
     set -e
     local vcov_rc=0 vcov_state="UNMEASURED" vcov_detail="not exercised (check_line_coverage.sh or kernels/cpu absent)" vcov_pct="" vcov_ms=0
-    if [[ -f "${work_dir}/vcov.rc" ]]; then
+    if [[ "${fv_owns_vcov}" -eq 1 ]]; then
+        vcov_state="delegated"
+        vcov_detail="enforced by parent fast_verify line_coverage lane (--target all --v-target derived)"
+        vcov_rc=0
+    elif [[ -f "${work_dir}/vcov.rc" ]]; then
         vcov_rc="$(<"${work_dir}/vcov.rc")"
         [[ -f "${work_dir}/vcov.ms" ]] && vcov_ms="$(<"${work_dir}/vcov.ms")"
         vcov_pct=""
@@ -830,7 +851,7 @@ run_scorecard() {
         echo "VERDICT: WARN (warn-only; gate_rc=${gate_rc}, sibling_rc=${sibling_rc}, strict_rc=${scan_rc}, v_line_coverage_rc=${vcov_rc}, zero_warn_rc=${zw_rc}, impure_ffi_rc=${impure_rc})"
         return 0
     fi
-    if [[ -n "${cc_top_hash}" && -n "${cc_cap_file}" && -s "${cc_cap_file}" ]]; then
+    if [[ "${fv_owns_vcov}" -eq 0 && -n "${cc_top_hash}" && -n "${cc_cap_file}" && -s "${cc_cap_file}" ]]; then
         compliance_top_cache_store "${target_repo}" "${cc_top_hash}" "${cc_cap_file}" "${cc_err_file}"
     fi
     pb_finish "GREEN"
@@ -1292,6 +1313,23 @@ EOF
 
     # Sabotage 13 (HAL-ABI-01 / LAY-LEAF-01): impure_ffi_gate allows .c.v in src/cuda & src/sys, rejects C./asm in plain src/*.v
     run_impure_ffi_selftest "${tmp_dir}" || return 1
+
+    # Sabotage 14 (_cc_is_valid_fv_owner): reject missing/symlink/dead/malformed/non-fv PIDs; accept live fast_verify.sh argv[0]
+    local fd="${tmp_dir}/fo" fs="${tmp_dir}/fs" ff="${tmp_dir}/ff" fr="${tmp_dir}/fr" fb="" fp="" ok=0
+    mkdir -p "${fd}" && ln -s "${fd}" "${fs}" && mkfifo "${ff}" "${fr}"
+    for fb in 999999999 0 01 abc "$$" "" sym dir; do
+        rm -f "${fd}/fv_owns_v_line_cov"
+        [[ "${fb}" != sym ]] || ln -s /dev/null "${fd}/fv_owns_v_line_cov"
+        [[ "${fb}" == "" || "${fb}" == sym ]] || printf '%s\n' "$([[ "${fb}" == dir ]] && echo "$$" || echo "${fb}")" > "${fd}/fv_owns_v_line_cov"
+        ! _cc_is_valid_fv_owner "$([[ "${fb}" == dir ]] && echo "${fs}" || echo "${fd}")" || return 1
+    done
+    exec -a fast_verify.sh bash -c 'printf "ok\n" > "$1" && read -r _ <> "$2"' _ "${fr}" "${ff}" >/dev/null 2>&1 &
+    fp=$!
+    read -r _ < "${fr}" && printf '%d\n' "${fp}" > "${fd}/fv_owns_v_line_cov"
+    _cc_is_valid_fv_owner "${fd}" && ok=1 || :
+    kill "${fp}" 2>/dev/null || :
+    wait "${fp}" 2>/dev/null || :
+    [[ "${ok}" -eq 1 ]] || return 1
 
     echo "=== check_compliance.sh --self-test ==="
     echo "  [PASS] Positive control (clean fixture default strict + --strict alias): GREEN, all 14 scorecard keys present"

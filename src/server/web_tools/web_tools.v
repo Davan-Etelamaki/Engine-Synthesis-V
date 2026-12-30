@@ -803,7 +803,11 @@ pub fn execute_web_fetch_with_state(args_json string, cfg WebToolsConfig, mut wt
 			check_robots_for_fetch(next_url, cfg, cancel_state, mut wt_st, mut infra_st) or {
 				_ = cancel_state.cancel_if_pending()
 				rmsg := err.msg()
-				rc := if rmsg.starts_with('ssrf_refused:') { 'ssrf_refused' } else { 'robots_disallowed' }
+				rc := if rmsg.starts_with('ssrf_refused:') {
+					'ssrf_refused'
+				} else {
+					'robots_disallowed'
+				}
 				return encode_json_error(rc, rmsg, {
 					'url': json2.Any(redact_url_for_log(url))
 				})
@@ -837,7 +841,11 @@ pub fn execute_web_fetch_with_state(args_json string, cfg WebToolsConfig, mut wt
 		resp.body
 	}
 	is_html := ct.to_lower().contains('html')
-	mut text := if is_html { html_to_markdown_synth(raw) } else { raw.trim_space() }
+	mut text := if is_html {
+		html_to_markdown_synth(strip_hidden_html_and_invisibles(raw))
+	} else {
+		strip_unicode_invisibles(raw.trim_space())
+	}
 
 	is_blocked, block_reason, block_detail := detect_fetch_block(resp.status_code, hdr_map,
 		raw, text)

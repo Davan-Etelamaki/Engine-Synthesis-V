@@ -1,7 +1,9 @@
-// Scope: Unit proof for time-share scheduling policy credit-banking bounds, Banker KV page growth guard, and sm_87 SKU calibration.
-// Targets: new_time_share_policy, record_step, banker_kv_growth_safe, apply_kv_lease_bound, apply_kv_lease_bound_for_slots, read_cgroup_mem_stats, hardware_physics_for_sku, orin_nano_8g_host_ram_bytes.
-// Invariants: quiet decode-only steps never bank unbounded negative prefill credit; Banker admission avoids deadlocks (0/2000) while tightening unsafe multi-slot leases; sm_87 matches real 7912505344-byte Orin Nano.
+// Scope: Unit proof for time-share scheduling policy credit-banking bounds, Banker KV page growth guard, sm_87 SKU calibration, and order-3 Whittaker-Eilers thermal smoother.
+// Targets: new_time_share_policy, record_step, banker_kv_growth_safe, apply_kv_lease_bound, apply_kv_lease_bound_for_slots, read_cgroup_mem_stats, hardware_physics_for_sku, orin_nano_8g_host_ram_bytes, smooth3, whittaker_band3_ldlt_solve, PowerClockGovernor.
+// Invariants: quiet decode-only steps never bank unbounded negative prefill credit; Banker admission avoids deadlocks (0/2000) while tightening unsafe multi-slot leases; sm_87 matches real 7912505344-byte Orin Nano; smooth3 preserves quadratics, cuts noise variance, and fails closed on invalid inputs/pivots.
 module policy
+
+import math
 
 fn test_time_share_no_negative_credit_banking_after_quiet_decode() {
 	mut ts := new_time_share_policy()
@@ -264,4 +266,259 @@ fn test_banker_2000_concurrent_kv_growth_schedules_zero_deadlocks() {
 	}
 	assert banker_deadlocks == 0, 'Banker-guarded admission deadlocked ${banker_deadlocks}/2000 schedules'
 	assert greedy_deadlocks > 0, 'expected greedy baseline to deadlock on contending schedules'
+}
+
+fn calc_diff_variance(xs []f64) f64 {
+	if xs.len < 2 {
+		return 0.0
+	}
+	mut sum := 0.0
+	for i := 1; i < xs.len; i++ {
+		d := xs[i] - xs[i - 1]
+		sum += d * d
+	}
+	return sum / f64(xs.len - 1)
+}
+
+fn verify_whittaker_residual(y []f64, z []f64, lambda f64) f64 {
+	n := y.len
+	coeffs := [-1.0, 3.0, -3.0, 1.0]
+	mut az := z.clone()
+	for r := 0; r <= n - 4; r++ {
+		mut d3 := 0.0
+		for a := 0; a < 4; a++ {
+			d3 += coeffs[a] * z[r + a]
+		}
+		for a := 0; a < 4; a++ {
+			az[r + a] += lambda * coeffs[a] * d3
+		}
+	}
+	mut max_res := 0.0
+	for i := 0; i < n; i++ {
+		err_i := math.abs(az[i] - y[i])
+		if err_i > max_res {
+			max_res = err_i
+		}
+	}
+	return max_res
+}
+
+fn test_whittaker_smooth3_recovery_guards_and_governor_wiring() {
+	// Short lengths (0, 1, 2, 3) return finite clones with zero OOB.
+	s0 := smooth3([]f64{}, 10.0)!
+	assert s0.len == 0
+	for len_k in 1 .. 4 {
+		mut short_y := []f64{len: len_k}
+		for i in 0 .. len_k {
+			short_y[i] = f64(i * 3 + 1)
+		}
+		got := smooth3(short_y, 25.0)!
+		assert got == short_y
+	}
+	// Exact normal-equation residual check for boundary sizes 4, 5, 6 and interior 16.
+	for n in [4, 5, 6, 16] {
+		mut yn := []f64{len: n}
+		for i in 0 .. n {
+			yn[i] = 10.0 + f64(i) * 1.5 + if i % 2 == 0 { 2.0 } else { -2.0 }
+		}
+		zn := smooth3(yn, 12.0)!
+		assert zn.len == n
+		assert verify_whittaker_residual(yn, zn, 12.0) < 1e-10
+	}
+	// lambda == 0 reproduces input bit-exact.
+	y_raw := [1.0, 5.0, 2.0, 8.0, 3.0, 9.0]
+	assert smooth3(y_raw, 0.0)! == y_raw
+
+	// Order-3 penalty annihilates quadratic polynomials (D_3 y == 0).
+	mut quad := []f64{len: 24}
+	for i in 0 .. 24 {
+		x := f64(i)
+		quad[i] = 3.0 - 0.5 * x + 0.1 * x * x
+	}
+	quad_out := smooth3(quad, 50.0)!
+	for i in 0 .. 24 {
+		assert math.abs(quad_out[i] - quad[i]) < 1e-9
+	}
+
+	// Noisy ramp + step recovery: variance of first differences and MSE vs clean signal drop sharply.
+	n_sig := 64
+	mut clean := []f64{len: n_sig}
+	mut noisy := []f64{len: n_sig}
+	for i in 0 .. n_sig {
+		base := 40.0 + 0.4 * f64(i) + if i >= 32 { 15.0 } else { 0.0 }
+		noise := if i % 2 == 0 { 2.5 } else { -2.5 }
+		clean[i] = base
+		noisy[i] = base + noise
+	}
+	sm := smooth3(noisy, 25.0)!
+	assert verify_whittaker_residual(noisy, sm, 25.0) < 1e-9
+	var_in := calc_diff_variance(noisy)
+	var_out := calc_diff_variance(sm)
+	assert var_out < 0.08 * var_in, 'expected diff variance reduction: out=${var_out} in=${var_in}'
+	mut mse_in := 0.0
+	mut mse_out := 0.0
+	for i in 0 .. n_sig {
+		di := noisy[i] - clean[i]
+		do_ := sm[i] - clean[i]
+		mse_in += di * di
+		mse_out += do_ * do_
+	}
+	assert mse_out < 0.35 * mse_in, 'expected MSE reduction: out=${mse_out} in=${mse_in}'
+
+	// Fail-closed error paths: negative/NaN/Inf lambda and non-finite samples.
+	if _ := smooth3(y_raw, -1.0) {
+		assert false, 'negative lambda must fail closed'
+	}
+	if _ := smooth3(y_raw, math.nan()) {
+		assert false, 'NaN lambda must fail closed'
+	}
+	if _ := smooth3(y_raw, math.inf(1)) {
+		assert false, 'Inf lambda must fail closed'
+	}
+	if _ := smooth3(y_raw, 1e10) {
+		assert false, 'ill-conditioned lambda > max_smooth3_lambda (1e10) must fail closed'
+	}
+	if _ := smooth3(y_raw, 1e15) {
+		assert false, 'ill-conditioned lambda > max_smooth3_lambda (1e15) must fail closed'
+	}
+	if _ := smooth3([1.0, math.nan()], 1.0) {
+		assert false, 'NaN input (n=2) must fail closed'
+	}
+	if _ := smooth3([1.0, 2.0, 3.0, math.inf(-1), 5.0], 1.0) {
+		assert false, 'Inf input (n=5) must fail closed'
+	}
+
+	// Direct non-positive / singular / mismatched LDL^T pivot guard checks.
+	if _ := whittaker_band3_ldlt_solve([1.0, 1.0, 1.0, 1.0], [2.0, 2.0, 2.0, 0.0],
+		[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0])
+	{
+		assert false, 'indefinite matrix non-positive pivot must fail closed'
+	}
+	if _ := whittaker_band3_ldlt_solve([0.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0],
+		[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0])
+	{
+		assert false, 'zero pivot must fail closed'
+	}
+	if _ := whittaker_band3_ldlt_solve([1.0, 1.0], [0.0], [0.0, 0.0], [0.0, 0.0], [
+		1.0,
+		1.0,
+	]) {
+		assert false, 'mismatched band lengths must fail closed'
+	}
+	if _ := whittaker_band3_ldlt_solve([1.0, math.nan()], [0.0, 0.0], [0.0, 0.0], [
+		0.0,
+		0.0,
+	],
+		[1.0, 1.0])
+	{
+		assert false, 'non-finite band entry must fail closed'
+	}
+
+	// Real PowerClockGovernor wiring: elevated trend keeps boost conservative on a single dip,
+	// hot smoothed trend keeps power_capped when raw dips below temp_warn_c, non-finite temps
+	// (NaN/+Inf/-Inf) clamp immediately, cold->crit/emerg trip immediately, and FIFO eviction
+	// drops oldest hot values once > temp_history_cap samples arrive.
+	mut gov := new_power_clock_governor()
+	for i in 0 .. 8 {
+		tmp := f32(74.0) + f32(i) * f32(0.5)
+		_ = gov.evaluate(PowerClockTelemetry{
+			temp_c:         tmp
+			power_w:        250.0
+			tdp_w:          450.0
+			sm_util_pct:    80.0
+			active_decodes: 1
+		})
+	}
+	assert gov.temp_history.len == 8
+	assert gov.smoothed_temp_c > 75.0 && gov.smoothed_temp_c < 79.0
+	dip := gov.evaluate(PowerClockTelemetry{
+		temp_c:         70.0
+		power_w:        250.0
+		tdp_w:          450.0
+		sm_util_pct:    80.0
+		active_decodes: 1
+	})
+	assert dip.state == .nominal && dip.target_sm_mhz == gov.base_sm_mhz
+
+	// Hot trend >= temp_warn_c keeps .power_capped even when raw sample dips slightly below warn.
+	mut hot_gov := new_power_clock_governor()
+	for _ in 0 .. 8 {
+		_ = hot_gov.evaluate(PowerClockTelemetry{
+			temp_c:         81.0
+			power_w:        250.0
+			tdp_w:          450.0
+			sm_util_pct:    80.0
+			active_decodes: 1
+		})
+	}
+	hot_dip := hot_gov.evaluate(PowerClockTelemetry{
+		temp_c:         77.0
+		power_w:        250.0
+		tdp_w:          450.0
+		sm_util_pct:    80.0
+		active_decodes: 1
+	})
+	assert hot_gov.smoothed_temp_c >= hot_gov.temp_warn_c
+	assert hot_dip.state == .power_capped
+
+	// Non-finite readings (NaN, +Inf, -Inf) fail closed to emergency_clamp without polluting history.
+	prev_hist_len := gov.temp_history.len
+	for bad_temp in [f32(math.nan()), f32(math.inf(1)), f32(math.inf(-1))] {
+		trip := gov.evaluate(PowerClockTelemetry{
+			temp_c:         bad_temp
+			power_w:        200.0
+			tdp_w:          450.0
+			sm_util_pct:    50.0
+			active_decodes: 1
+		})
+		assert trip.state == .emergency_clamp
+		assert gov.temp_history.len == prev_hist_len
+	}
+
+	// Externally poisoned NaN inside temp_history is sanitized cleanly on next evaluate.
+	gov.temp_history << math.nan()
+	_ = gov.evaluate(PowerClockTelemetry{
+		temp_c:         60.0
+		power_w:        200.0
+		tdp_w:          450.0
+		sm_util_pct:    50.0
+		active_decodes: 1
+	})
+	for hv in gov.temp_history {
+		assert is_finite_f64(hv)
+	}
+
+	// FIFO eviction: after 40 samples at 60.0, all retained entries are 60.0 and smoothed converges.
+	for _ in 0 .. 40 {
+		_ = gov.evaluate(PowerClockTelemetry{
+			temp_c:         60.0
+			power_w:        200.0
+			tdp_w:          450.0
+			sm_util_pct:    50.0
+			active_decodes: 1
+		})
+	}
+	assert gov.temp_history.len == temp_history_cap
+	for hv in gov.temp_history {
+		assert math.abs(hv - 60.0) < 1e-6
+	}
+	assert math.abs(f64(gov.smoothed_temp_c) - 60.0) < 1e-4
+
+	// Immediate raw critical and emergency trips bypass cold history.
+	crit_trip := gov.evaluate(PowerClockTelemetry{
+		temp_c:         gov.temp_crit_c
+		power_w:        200.0
+		tdp_w:          450.0
+		sm_util_pct:    80.0
+		active_decodes: 1
+	})
+	assert crit_trip.state == .thermal_back_off
+	emerg_trip := gov.evaluate(PowerClockTelemetry{
+		temp_c:         gov.temp_emerg_c
+		power_w:        200.0
+		tdp_w:          450.0
+		sm_util_pct:    80.0
+		active_decodes: 1
+	})
+	assert emerg_trip.state == .emergency_clamp
 }

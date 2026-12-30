@@ -60,10 +60,9 @@ fn (mut h Handler) verify_named_admin_key(candidate string, require_write bool) 
 
 fn (mut h Handler) has_named_admin_keys() bool {
 	h.mu.@lock()
-	defer {
-		h.mu.unlock()
-	}
-	return h.security_st.token_store.has_named_admin_keys()
+	ok := h.security_st.token_store.has_named_admin_keys()
+	h.mu.unlock()
+	return ok
 }
 
 fn (mut h Handler) has_valid_scoped_or_master_key(req nhttp.Request, path string) bool {
@@ -96,8 +95,8 @@ fn (mut h Handler) check_scoped_auth(req nhttp.Request, path string) (bool, nhtt
 	}
 	if req.method == .options
 		|| ((req.method == .get || req.method == .head)
-			&& (norm_path == '/health' || norm_path == '/ping' || norm_path == '/ready'
-				|| norm_path == '/health/ready')) {
+			&& norm_path in ['/health', '/ping', '/ready', '/health/ready', '/health/live',
+				'/health/startup']) {
 		return true, .ok, ''
 	}
 	if h.has_valid_session_cookie(req) {
@@ -109,10 +108,11 @@ fn (mut h Handler) check_scoped_auth(req nhttp.Request, path string) (bool, nhtt
 			req_scope := security.required_scope_for_route(req.method.str(), norm_path)
 			adm_rec, _, adm_ok := h.verify_named_admin_key(presented, req_scope == .admin)
 			if adm_rec {
-				if adm_ok {
-					return true, .ok, ''
+				return adm_ok, if adm_ok { .ok } else { .forbidden }, if adm_ok {
+					''
+				} else {
+					'insufficient_scope'
 				}
-				return false, .forbidden, 'insufficient_scope'
 			}
 		}
 		if h.check_auth(req, path) {
@@ -138,19 +138,21 @@ fn (mut h Handler) check_scoped_auth(req nhttp.Request, path string) (bool, nhtt
 	req_scope := security.required_scope_for_route(req.method.str(), norm_path)
 	adm_rec, _, adm_ok := h.verify_named_admin_key(presented, req_scope == .admin)
 	if adm_rec {
-		if adm_ok {
-			return true, .ok, ''
+		return adm_ok, if adm_ok { .ok } else { .forbidden }, if adm_ok {
+			''
+		} else {
+			'insufficient_scope'
 		}
-		return false, .forbidden, 'insufficient_scope'
 	}
 	recognized, allowed := h.security_st.scoped_auth.authorize_status(presented, req_scope)
 	if !recognized {
 		return false, .unauthorized, 'unauthorized'
 	}
-	if !allowed {
-		return false, .forbidden, 'insufficient_scope'
+	return allowed, if allowed { .ok } else { .forbidden }, if allowed {
+		''
+	} else {
+		'insufficient_scope'
 	}
-	return true, .ok, ''
 }
 
 pub fn (mut h Handler) handle(req nhttp.Request) nhttp.Response {
@@ -265,7 +267,8 @@ fn (h &Handler) cors_preflight_resp(req nhttp.Request, path string) nhttp.Respon
 
 fn canonical_trace_route_template(path string) string {
 	match path {
-		'/ping', '/ready', '/health/ready', '/v1/consensus/select', '/health', '/',
+		'/ping', '/ready', '/health/ready', '/health/live', '/health/startup',
+		'/v1/consensus/select', '/health', '/',
 		'/api/version', '/api/status', '/api/tags', '/api/ps', '/api/show', '/v1/model',
 		'/v1/models', '/v1/chat/completions', '/v1/completions', '/v1/responses',
 		'/v1/responses/input_tokens', '/v1/responses/compact', '/v1/messages', '/v1/messages/',
@@ -321,23 +324,12 @@ fn is_readonly_poll_path(method nhttp.Method, path string) bool {
 		return false
 	}
 	return path in ['/health', '/metrics', '/v1/telemetry', '/v1/status', '/props', '/api/expert-heat',
-		'/ready', '/health/ready', '/ping']
+		'/ready', '/health/ready', '/health/live', '/health/startup', '/ping']
 }
 
 fn fast_trace_route_label(method nhttp.Method, path string) string {
-	if method == .get {
-		match path {
-			'/health' { return 'GET /health' }
-			'/metrics' { return 'GET /metrics' }
-			'/v1/telemetry' { return 'GET /v1/telemetry' }
-			'/v1/status' { return 'GET /v1/status' }
-			'/props' { return 'GET /props' }
-			'/api/expert-heat' { return 'GET /api/expert-heat' }
-			'/ready' { return 'GET /ready' }
-			'/health/ready' { return 'GET /health/ready' }
-			'/ping' { return 'GET /ping' }
-			else {}
-		}
+	if method == .get && is_readonly_poll_path(method, path) {
+		return 'GET ${path}'
 	}
 	return '${method.str()} ${canonical_trace_route_template(path)}'
 }
@@ -372,13 +364,18 @@ fn (mut h Handler) handle_with_peer_admitted(req nhttp.Request, peer_ip string, 
 			}
 			return h.apply_cors(infra.err_resp(auth_status, auth_msg, auth_code), req, path)
 		}
-		if path != '/health' && h.security_st.rate_limiter != unsafe { nil }
+		if path != '/health' && path != '/health/live' && h.security_st.rate_limiter != unsafe { nil }
 			&& !rate_limit_allow_client_with_state(mut h.security_st.rate_limiter, request_client_key_trusted(req, peer_ip, h.security_st.trusted_proxies), h.security_st.rate_limit_rps) {
 			mut rl_resp := infra.err_resp(.too_many_requests, 'Rate limit exceeded', 'rate_limit_exceeded')
 			rl_resp.header.set(.retry_after, '1')
 			infra.header_add_custom_logged(mut rl_resp.header, 'X-RateLimit-Window', '1')
 			infra.header_add_custom_logged(mut rl_resp.header, 'X-RateLimit-Remaining', '0')
 			return h.apply_cors(rl_resp, req, path)
+		}
+	}
+	if (req.method == .get || req.method == .head) && path == '/health/live' {
+		if live_resp := h.admin_st.try_handle_health_probe(req, path) {
+			return h.apply_cors(live_resp, req, path)
 		}
 	}
 	if req.method in [.post, .put, .patch, .delete] && h.has_valid_session_cookie(req)
@@ -401,8 +398,9 @@ fn (mut h Handler) handle_with_peer_admitted(req nhttp.Request, peer_ip string, 
 		}
 	}
 	mut acquired_tenant_key := ''
-	if h.security_st.tenant_quotas.tenants.len > 0 && path != '/health' && path != '/ping'
-		&& path != '/ready' && path != '/health/ready' && path != '/favicon.ico' {
+	if h.security_st.tenant_quotas.tenants.len > 0
+		&& path !in ['/health', '/ping', '/ready', '/health/ready', '/health/live', '/health/startup',
+			'/favicon.ico'] {
 		presented := extract_presented_api_key(req)
 		if presented.len == 0 {
 			return h.apply_cors(infra.err_resp(.unauthorized, 'Tenant API key required', 'missing_api_key'), req, path)
@@ -460,7 +458,11 @@ fn (mut h Handler) handle_with_peer_admitted(req nhttp.Request, peer_ip string, 
 	route_label := fast_trace_route_label(req.method, path)
 	span_id, span_start_ns := infra.live_trace_span_enter(mut h.infra_st, 'route',
 		route_label, span_tid)
-	mut resp := h.handle_route(routed_req, path, query)
+	mut resp := if path == '/mcp' {
+		h.handle_mcp_with_peer(routed_req, peer_ip)
+	} else {
+		h.handle_route(routed_req, path, query)
+	}
 	infra.live_trace_span_exit(mut h.infra_st, span_id, span_tid, span_start_ns)
 	h.apply_cors_inplace(mut resp, req, path)
 	if req_id.len > 0 {
@@ -540,14 +542,13 @@ fn parse_loopback_host_port(host_raw string) (string, int, bool) {
 			h = h[..colon]
 		}
 	}
-	if h == '::ffff:127.0.0.1' {
-		h = '127.0.0.1'
+	norm_h := match h {
+		'::ffff:127.0.0.1' { '127.0.0.1' }
+		'localhost.' { 'localhost' }
+		else { h }
 	}
-	if h == 'localhost.' {
-		h = 'localhost'
-	}
-	if h == 'localhost' || h == '127.0.0.1' || h == '::1' {
-		return h, port, true
+	if norm_h in ['localhost', '127.0.0.1', '::1'] {
+		return norm_h, port, true
 	}
 	return '', -1, false
 }
@@ -567,8 +568,7 @@ pub fn (h &Handler) check_loopback_dns_rebinding(req nhttp.Request, _path string
 	} else if bind_host == '::ffff:127.0.0.1' {
 		bind_host = '127.0.0.1'
 	}
-	is_loopback_bind := bind_host == '127.0.0.1' || bind_host == 'localhost' || bind_host == '::1'
-	if !is_loopback_bind {
+	if bind_host !in ['127.0.0.1', 'localhost', '::1'] {
 		return true
 	}
 	mut h_port := -1
@@ -620,8 +620,24 @@ pub fn (mut h Handler) handle_route(req nhttp.Request, path string, query map[st
 		'/ping' {
 			return h.handle_ping(req)
 		}
-		'/ready', '/health/ready' {
+		'/ready' {
 			return h.handle_health_readiness(req)
+		}
+		'/health/live' {
+			if live_resp := h.admin_st.try_handle_health_probe(req, path) {
+				return live_resp
+			}
+			return infra.err_resp(.service_unavailable, 'Live probe unavailable', 'health_unavailable')
+		}
+		'/health/startup' {
+			p_ready, d_ready := h.security_st.compute_readiness_phases()
+			return h.admin_st.handle_health_startup(req, h.admin_st.evaluate_health_phase_state_with_readiness(p_ready,
+				d_ready))
+		}
+		'/health/ready' {
+			p_ready, d_ready := h.security_st.compute_readiness_phases()
+			return h.admin_st.handle_health_ready(req, h.admin_st.evaluate_health_phase_state_with_readiness(p_ready,
+				d_ready))
 		}
 		'/v1/consensus/select' {
 			return h.handle_consensus_select(req)
@@ -1182,24 +1198,20 @@ pub fn (mut h Handler) handle_route(req nhttp.Request, path string, query map[st
 			argv := security.build_engine_ctl_ssh_args(host, user, port, action) or {
 				return infra.err_resp(.bad_request, err.msg(), 'invalid_remote_target')
 			}
-			mut argv_json := []string{cap: argv.len}
-			for a in argv {
-				argv_json << infra.jstr(a)
-			}
-			return infra.json_resp(.ok, '{"ok":true,"argv":[${argv_json.join(',')}]}')
+			return infra.json_resp(.ok, '{"ok":true,"argv":[${argv.map(infra.jstr(it)).join(',')}]}')
 		}
 		'/api/events' {
 			if (h.security_st.scoped_auth.is_configured() || h.has_named_admin_keys())
 				&& !h.has_valid_session_cookie(req) {
 				presented := extract_presented_api_key(req)
 				master_key := h.active_api_key()
-				is_master := master_key.len > 0 && security.constant_time_eq(presented, master_key)
-				_, _, is_named_admin_write := h.verify_named_admin_key(presented, true)
-				is_scoped_admin := h.security_st.scoped_auth.is_configured()
-					&& h.security_st.scoped_auth.authorize(presented, .admin)
-				if !is_master && !is_named_admin_write && !is_scoped_admin {
-					return infra.err_resp(.forbidden, 'Forbidden: admin scope required on /api/events',
-						'insufficient_scope')
+				_, _, is_adm_w := h.verify_named_admin_key(presented, true)
+				ok_ev := (master_key.len > 0 && security.constant_time_eq(presented, master_key))
+					|| is_adm_w
+					|| (h.security_st.scoped_auth.is_configured()
+						&& h.security_st.scoped_auth.authorize(presented, .admin))
+				if !ok_ev {
+					return infra.err_resp(.forbidden, 'Forbidden: admin scope required on /api/events', 'insufficient_scope')
 				}
 			}
 			return h.handle_api_events(req, query)
@@ -1251,7 +1263,7 @@ pub fn (mut h Handler) handle_route(req nhttp.Request, path string, query map[st
 					return h.handle_slots_action(req, slot_id_str, query)
 				}
 			}
-			if path.all_after('/v1/responses/') != path && path.starts_with('/v1/responses/') {
+			if path.starts_with('/v1/responses/') {
 				id := path.all_after('/v1/responses/')
 				if req.method == .get {
 					return h.handle_get_response(req, id)
@@ -1274,26 +1286,23 @@ pub fn (mut h Handler) handle_route(req nhttp.Request, path string, query map[st
 
 pub fn (mut h Handler) live_cidr_rules() []security.CidrRule {
 	h.mu.@lock()
-	defer {
-		h.mu.unlock()
-	}
-	return h.security_st.cidr_rules.clone()
+	rules := h.security_st.cidr_rules.clone()
+	h.mu.unlock()
+	return rules
 }
 
 fn (mut h Handler) has_metrics_token() bool {
 	h.mu.@lock()
-	defer {
-		h.mu.unlock()
-	}
-	return h.security_st.token_store.metrics_token_hash.len > 0
+	ok := h.security_st.token_store.metrics_token_hash.len > 0
+	h.mu.unlock()
+	return ok
 }
 
 fn (mut h Handler) verify_metrics_token_locked(candidate string) bool {
 	h.mu.@lock()
-	defer {
-		h.mu.unlock()
-	}
-	return h.security_st.token_store.verify_metrics_token(candidate)
+	ok := h.security_st.token_store.verify_metrics_token(candidate)
+	h.mu.unlock()
+	return ok
 }
 
 fn (mut h Handler) apply_knobs_and_sync(updates map[string]string) !u64 {
@@ -1351,18 +1360,10 @@ fn (mut h Handler) apply_knobs_and_sync(updates map[string]string) !u64 {
 	mut pt_ref := h.pt
 	mut sched_ref := h.sched
 	h.run_serialized(fn [next_cfg, mut mdl_ref, mut pt_ref, mut sched_ref] () {
-		scheduler.gpu_set_moe_ballot_verify_enabled(if next_cfg.moe_ballot_verify_enabled {
-			1
-		} else {
-			0
-		})
-		scheduler.gpu_set_nvfp4_4over6_enabled(if next_cfg.nvfp4_4over6_enabled {
-			1
-		} else {
-			0
-		})
-		scheduler.gpu_set_moe_lda_enabled(if next_cfg.moe_lda_enabled { 1 } else { 0 })
-		scheduler.gpu_set_pdl_enabled(if next_cfg.pdl_enabled { 1 } else { 0 })
+		scheduler.gpu_set_moe_ballot_verify_enabled(int(next_cfg.moe_ballot_verify_enabled))
+		scheduler.gpu_set_nvfp4_4over6_enabled(int(next_cfg.nvfp4_4over6_enabled))
+		scheduler.gpu_set_moe_lda_enabled(int(next_cfg.moe_lda_enabled))
+		scheduler.gpu_set_pdl_enabled(int(next_cfg.pdl_enabled))
 		if pt_ref != unsafe { nil } {
 			pt_ref.apply_kv_policy_config(next_cfg)
 		}
@@ -1397,25 +1398,17 @@ fn parse_cluster_hosts_json(raw string) string {
 		if p.len == 0 || p.contains('\r') || p.contains('\n') {
 			continue
 		}
-		mut label := ''
-		mut url := ''
-		if p.contains('=') {
-			label = p.all_before('=').trim_space()
-			url = p.all_after('=').trim_space()
+		url := if p.contains('=') { p.all_after('=').trim_space() } else { p }
+		raw_label := if p.contains('=') {
+			p.all_before('=').trim_space()
 		} else {
-			url = p
-			label = p.all_after('://').all_before('/')
+			url.all_after('://').all_before('/')
 		}
 		low := url.to_lower()
-		if !(low.starts_with('http://') || low.starts_with('https://')) {
+		if !(low.starts_with('http://') || low.starts_with('https://')) || url.contains(' ') {
 			continue
 		}
-		if url.contains('\r') || url.contains('\n') || url.contains(' ') || label.contains('\r') || label.contains('\n') {
-			continue
-		}
-		if label.len == 0 {
-			label = url
-		}
+		label := if raw_label.len > 0 { raw_label } else { url }
 		items << '{"label":${infra.jstr(label)},"url":${infra.jstr(url)}}'
 	}
 	return '{"hosts":[${items.join(',')}]}'

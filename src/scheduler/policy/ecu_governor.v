@@ -1,9 +1,14 @@
 module policy
 
 import cuda
+import math
 import os
 import strconv
 import sys
+
+const temp_history_cap = 32
+const temp_smooth_lambda = 25.0
+const max_smooth3_lambda = 1e9
 
 // ---------------------------------------------------------------------------
 // D8-06: Active NVML SM clock governor (PowerClockGovernor), Linux PSI /
@@ -41,17 +46,178 @@ pub:
 
 pub struct PowerClockGovernor {
 pub mut:
-	enabled        bool = true
-	min_sm_mhz     int  = 900
-	base_sm_mhz    int  = 2100
-	max_sm_mhz     int  = 2850
-	idle_sm_mhz    int  = 1200
-	temp_warn_c    f32  = 78.0
-	temp_crit_c    f32  = 86.0
-	temp_emerg_c   f32  = 92.0
-	last_sm_mhz    int  = 2100
-	last_state     ClockGovernorState = .nominal
-	cool_streak    int
+	enabled         bool               = true
+	min_sm_mhz      int                = 900
+	base_sm_mhz     int                = 2100
+	max_sm_mhz      int                = 2850
+	idle_sm_mhz     int                = 1200
+	temp_warn_c     f32                = 78.0
+	temp_crit_c     f32                = 86.0
+	temp_emerg_c    f32                = 92.0
+	last_sm_mhz     int                = 2100
+	last_state      ClockGovernorState = .nominal
+	cool_streak     int
+	temp_history    []f64
+	smoothed_temp_c f32
+}
+
+@[inline]
+fn is_finite_f64(v f64) bool {
+	return !math.is_nan(v) && !math.is_inf(v, 0)
+}
+
+// whittaker_band3_ldlt_solve solves a symmetric heptadiagonal system A z = y
+// (half-bandwidth 3, upper superdiagonals a1/a2/a3) via unit-lower LDL^T
+// factorization with explicit bounds checks and fail-closed non-positive pivot
+// rejection.
+fn whittaker_band3_ldlt_solve(a0 []f64, a1 []f64, a2 []f64, a3 []f64, y []f64) ![]f64 {
+	n := y.len
+	if n == 0 {
+		return error('whittaker smooth3: empty system')
+	}
+	if a0.len != n || a1.len != n || a2.len != n || a3.len != n {
+		return error('whittaker smooth3: band length mismatch')
+	}
+	for i := 0; i < n; i++ {
+		if !is_finite_f64(a0[i]) || !is_finite_f64(a1[i]) || !is_finite_f64(a2[i])
+			|| !is_finite_f64(a3[i]) || !is_finite_f64(y[i]) {
+			return error('whittaker smooth3: non-finite input at index ${i}')
+		}
+	}
+	mut d := []f64{len: n}
+	mut u1 := []f64{len: n}
+	mut u2 := []f64{len: n}
+	mut u3 := []f64{len: n}
+	for i := 0; i < n; i++ {
+		mut diag := a0[i]
+		if i >= 1 {
+			diag -= d[i - 1] * u1[i - 1] * u1[i - 1]
+		}
+		if i >= 2 {
+			diag -= d[i - 2] * u2[i - 2] * u2[i - 2]
+		}
+		if i >= 3 {
+			diag -= d[i - 3] * u3[i - 3] * u3[i - 3]
+		}
+		if !is_finite_f64(diag) || diag <= 0.0 {
+			return error('whittaker smooth3: non-positive or non-finite LDL^T pivot ${diag} at index ${i}')
+		}
+		d[i] = diag
+		if i + 1 < n {
+			mut s1 := a1[i]
+			if i >= 1 {
+				s1 -= d[i - 1] * u2[i - 1] * u1[i - 1]
+			}
+			if i >= 2 {
+				s1 -= d[i - 2] * u3[i - 2] * u2[i - 2]
+			}
+			q1 := s1 / diag
+			if !is_finite_f64(q1) {
+				return error('whittaker smooth3: non-finite u1 at index ${i}')
+			}
+			u1[i] = q1
+		}
+		if i + 2 < n {
+			mut s2 := a2[i]
+			if i >= 1 {
+				s2 -= d[i - 1] * u3[i - 1] * u1[i - 1]
+			}
+			q2 := s2 / diag
+			if !is_finite_f64(q2) {
+				return error('whittaker smooth3: non-finite u2 at index ${i}')
+			}
+			u2[i] = q2
+		}
+		if i + 3 < n {
+			q3 := a3[i] / diag
+			if !is_finite_f64(q3) {
+				return error('whittaker smooth3: non-finite u3 at index ${i}')
+			}
+			u3[i] = q3
+		}
+	}
+	// Forward substitution: L w = y.
+	mut w := []f64{len: n}
+	for i := 0; i < n; i++ {
+		mut acc := y[i]
+		if i >= 1 {
+			acc -= u1[i - 1] * w[i - 1]
+		}
+		if i >= 2 {
+			acc -= u2[i - 2] * w[i - 2]
+		}
+		if i >= 3 {
+			acc -= u3[i - 3] * w[i - 3]
+		}
+		w[i] = acc
+	}
+	// Diagonal solve: v = D^-1 w.
+	mut v := []f64{len: n}
+	for i := 0; i < n; i++ {
+		v[i] = w[i] / d[i]
+	}
+	// Backward substitution: L^T z = v.
+	mut z := []f64{len: n}
+	for i := n - 1; i >= 0; i-- {
+		mut acc := v[i]
+		if i + 1 < n {
+			acc -= u1[i] * z[i + 1]
+		}
+		if i + 2 < n {
+			acc -= u2[i] * z[i + 2]
+		}
+		if i + 3 < n {
+			acc -= u3[i] * z[i + 3]
+		}
+		if !is_finite_f64(acc) {
+			return error('whittaker smooth3: non-finite solution at index ${i}')
+		}
+		z[i] = acc
+	}
+	return z
+}
+
+// smooth3 applies order-3 Whittaker-Eilers smoothing minimizing
+// ||y - z||^2 + lambda * ||D_3 z||^2 via banded LDL^T factorization.
+// Rejects negative or non-finite lambda, non-finite inputs, and non-positive
+// pivots fail-closed.
+pub fn smooth3(y []f64, lambda f64) ![]f64 {
+	if !is_finite_f64(lambda) || lambda < 0.0 || lambda > max_smooth3_lambda {
+		return error('whittaker smooth3: lambda must be finite in [0, ${max_smooth3_lambda}], got ${lambda}')
+	}
+	for i, val in y {
+		if !is_finite_f64(val) {
+			return error('whittaker smooth3: non-finite y[${i}] = ${val}')
+		}
+	}
+	n := y.len
+	if n == 0 {
+		return []f64{}
+	}
+	if n <= 3 || lambda == 0.0 {
+		return y.clone()
+	}
+	mut a0 := []f64{len: n, init: 1.0}
+	mut a1 := []f64{len: n}
+	mut a2 := []f64{len: n}
+	mut a3 := []f64{len: n}
+	coeffs := [-1.0, 3.0, -3.0, 1.0]
+	for r := 0; r <= n - 4; r++ {
+		for a := 0; a < 4; a++ {
+			ca := lambda * coeffs[a]
+			a0[r + a] += ca * coeffs[a]
+			if a + 1 < 4 {
+				a1[r + a] += ca * coeffs[a + 1]
+			}
+			if a + 2 < 4 {
+				a2[r + a] += ca * coeffs[a + 2]
+			}
+			if a + 3 < 4 {
+				a3[r + a] += ca * coeffs[a + 3]
+			}
+		}
+	}
+	return whittaker_band3_ldlt_solve(a0, a1, a2, a3, y)
 }
 
 pub fn new_power_clock_governor() PowerClockGovernor {
@@ -75,8 +241,12 @@ pub fn (mut g PowerClockGovernor) evaluate(t PowerClockTelemetry) ClockGovernorD
 		}
 	}
 
-	// Emergency thermal or hardware thermal-slowdown trip: immediate hard clamp.
-	if t.thermal_hw_slow || t.temp_c >= g.temp_emerg_c {
+	// Emergency thermal, non-finite sensor reading, or hardware thermal-slowdown trip: immediate hard clamp.
+	raw_temp_ok := is_finite_f64(f64(t.temp_c))
+	if t.thermal_hw_slow || !raw_temp_ok || t.temp_c >= g.temp_emerg_c {
+		if raw_temp_ok {
+			g.record_temp_trend(t.temp_c)
+		}
 		g.cool_streak = 0
 		g.last_sm_mhz = min_mhz
 		g.last_state = .emergency_clamp
@@ -87,11 +257,19 @@ pub fn (mut g PowerClockGovernor) evaluate(t PowerClockTelemetry) ClockGovernorD
 			chunk_scale:     0.25
 		}
 	}
+	smoothed_temp := g.record_temp_trend(t.temp_c)
+	// Keep warning/recovery decisions conservative against lingering hot trends
+	// while never masking an instantaneous thermal spike.
+	eff_warn_temp := if t.temp_c > smoothed_temp { t.temp_c } else { smoothed_temp }
 
 	// Critical thermal band: linear back-off between base and min.
 	if t.temp_c >= g.temp_crit_c {
 		g.cool_streak = 0
-		span := if g.temp_emerg_c > g.temp_crit_c { g.temp_emerg_c - g.temp_crit_c } else { f32(6.0) }
+		span := if g.temp_emerg_c > g.temp_crit_c {
+			g.temp_emerg_c - g.temp_crit_c
+		} else {
+			f32(6.0)
+		}
 		frac := clamp_f32((t.temp_c - g.temp_crit_c) / span, 0.0, 1.0)
 		target := clamp_int(base_mhz - int(f32(base_mhz - min_mhz) * (f32(0.4) + f32(0.6) * frac)),
 			min_mhz, max_mhz)
@@ -105,9 +283,9 @@ pub fn (mut g PowerClockGovernor) evaluate(t PowerClockTelemetry) ClockGovernorD
 		}
 	}
 
-	// Power-capped regime: power draw >= 95% of TDP.
+	// Power-capped regime: power draw >= 95% of TDP or warning thermal trend.
 	tdp := if t.tdp_w > 0.0 { t.tdp_w } else { f32(450.0) }
-	if t.power_w >= tdp * f32(0.95) || t.temp_c >= g.temp_warn_c {
+	if t.power_w >= tdp * f32(0.95) || eff_warn_temp >= g.temp_warn_c {
 		g.cool_streak = 0
 		ratio := clamp_f32(tdp / if t.power_w > 1.0 { t.power_w } else { tdp }, 0.75, 1.0)
 		target := clamp_int(int(f32(base_mhz) * ratio), min_mhz, base_mhz)
@@ -136,7 +314,7 @@ pub fn (mut g PowerClockGovernor) evaluate(t PowerClockTelemetry) ClockGovernorD
 
 	// Nominal active load: gradual recovery with hysteresis after thermal back-off.
 	g.cool_streak++
-	desired := if t.active_decodes > 0 && t.temp_c < g.temp_warn_c - 6.0 {
+	desired := if t.active_decodes > 0 && eff_warn_temp < g.temp_warn_c - 6.0 {
 		max_mhz
 	} else {
 		base_mhz
@@ -357,12 +535,12 @@ pub:
 
 pub struct EcuSupervisor {
 pub mut:
-	enabled          bool
-	clock_gov        PowerClockGovernor
-	oomd_pacer       OomdPacer
-	commit_guard     CommitLimitGuard
-	last_verdict     EcuSupervisionVerdict
-	evaluations      u64
+	enabled      bool
+	clock_gov    PowerClockGovernor
+	oomd_pacer   OomdPacer
+	commit_guard CommitLimitGuard
+	last_verdict EcuSupervisionVerdict
+	evaluations  u64
 }
 
 pub fn new_ecu_supervisor(enabled bool) EcuSupervisor {
@@ -564,6 +742,35 @@ pub fn format_cpu_list(cpus []int) string {
 		parts << c.str()
 	}
 	return parts.join(',')
+}
+
+fn (mut g PowerClockGovernor) record_temp_trend(temp_c f32) f32 {
+	// Sanitize any externally mutated non-finite history entries before smoothing.
+	mut clean := []f64{cap: temp_history_cap}
+	for v in g.temp_history {
+		if is_finite_f64(v) {
+			clean << v
+		}
+	}
+	if clean.len >= temp_history_cap {
+		drop := clean.len - temp_history_cap + 1
+		clean = clean[drop..].clone()
+	}
+	clean << f64(temp_c)
+	g.temp_history = clean
+	smoothed := smooth3(g.temp_history, temp_smooth_lambda) or {
+		eprintln('[ecu_governor] WARN: smooth3 thermal trend failed: ${err}')
+		g.smoothed_temp_c = temp_c
+		return temp_c
+	}
+	narrowed := f32(smoothed[smoothed.len - 1])
+	if !is_finite_f64(f64(narrowed)) {
+		eprintln('[ecu_governor] WARN: smooth3 thermal trend overflowed f32; keeping raw temp')
+		g.smoothed_temp_c = temp_c
+		return temp_c
+	}
+	g.smoothed_temp_c = narrowed
+	return narrowed
 }
 
 @[inline]

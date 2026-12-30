@@ -379,3 +379,35 @@ fn test_imaging_wave5_pub_fn_coverage() {
 	t_px, t_mask, t_ctrls, _ := prepare_tiled_upscale_tile(src, core.TileSpec{ x: 0, y: 0, w: 8, h: 8, pad_x: 0, pad_y: 0 }, none, []core.EncodedImage{}, 8, 8, .sdxl) or { panic(err) }
 	assert t_px.width >= 8 && t_mask == none && t_ctrls.len == 0
 }
+
+fn test_prepare_wired_edit_args_denoise_epsilon_boundary() {
+	init_img := cc_make_solid_rgb(8, 8, 64, 96, 128)
+	// Exact f32(1e-6) difference: f32(2e-6) - f32(1e-6) == f32(1e-6), so strict '>'
+	// leaves st.denoise untouched (kills rel_gt '>' -> '>=' mutant).
+	eq_plan := core.WorkflowPlan{
+		stages: [core.WorkflowStage{ width: 64, height: 64, steps: 4, denoise: f32(2e-6) }]
+	}
+	eq_out, _ := prepare_wired_edit_args(&eq_plan, init_img, none, f32(1e-6), 0)!
+	assert eq_out.stages[0].denoise == f32(2e-6)
+
+	// Strictly above f32(1e-6): updates stage denoise to strength.
+	gt_plan := core.WorkflowPlan{
+		stages: [core.WorkflowStage{ width: 64, height: 64, steps: 4, denoise: f32(1e-5) }]
+	}
+	gt_out, _ := prepare_wired_edit_args(&gt_plan, init_img, none, f32(1e-6), 0)!
+	assert gt_out.stages[0].denoise == f32(1e-6)
+
+	// Identical denoise and strength stays unchanged.
+	same_plan := core.WorkflowPlan{
+		stages: [core.WorkflowStage{ width: 64, height: 64, steps: 4, denoise: f32(0.5) }]
+	}
+	same_out, _ := prepare_wired_edit_args(&same_plan, init_img, none, f32(0.5), 0)!
+	assert same_out.stages[0].denoise == f32(0.5)
+
+	// Fail-closed invalid strength guards when init_image is present.
+	for bad in [f32(0.0), f32(-0.1), f32(1.1), f32(math.nan())] {
+		if _, _ := prepare_wired_edit_args(&same_plan, init_img, none, bad, 0) {
+			assert false, 'invalid strength ${bad} must fail closed'
+		}
+	}
+}

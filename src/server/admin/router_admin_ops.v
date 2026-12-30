@@ -1,5 +1,6 @@
 module admin
 
+import server.image_routes
 import server.infra
 import contracts
 import config
@@ -102,12 +103,20 @@ pub fn (mut a AdminHandler) handle_kv_pivot(req http.Request) http.Response {
 	return err_resp_status(501, 'KV split-layer pivot is not wired to live disaggregated scheduler', 'unsupported_operation')
 }
 
+pub const default_alarm_for_ns = i64(30) * 1_000_000_000
+const max_alert_hysteresis_entries = 64
+const max_alert_clock_jump_ns = i64(3600) * 1_000_000_000
+
 pub struct WiringAlarm {
 pub:
-	subsystem string
-	code      string
-	severity  string
-	message   string
+	subsystem       string
+	code            string
+	severity        string
+	message         string
+	state           string = 'firing'
+	first_seen_ns   i64
+	last_seen_ns    i64
+	for_duration_ns i64
 }
 
 pub struct WiringAlarmInput {
@@ -235,9 +244,121 @@ pub fn wiring_alarms_json(alarms []WiringAlarm) string {
 	}
 	mut items := []string{cap: alarms.len}
 	for a in alarms {
-		items << '{"subsystem":${infra.jstr(a.subsystem)},"code":${infra.jstr(a.code)},"severity":${infra.jstr(a.severity)},"message":${infra.jstr(a.message)}}'
+		st := if a.state.len > 0 { a.state } else { 'firing' }
+		items << '{"subsystem":${infra.jstr(a.subsystem)},"code":${infra.jstr(a.code)},"severity":${infra.jstr(a.severity)},"state":${infra.jstr(st)},"message":${infra.jstr(a.message)}}'
 	}
 	return '[${items.join(',')}]'
+}
+
+fn alarm_for_duration_ns(code string) i64 {
+	// Cumulative KV-desync counter is a hard corruption invariant and fires immediately.
+	if code == 'mtp_desync_skips_nonzero' {
+		return 0
+	}
+	return default_alarm_for_ns
+}
+
+// advance_alarm_hysteresis applies stateful per-code for:-duration hysteresis on
+// AdminHandler.wiring_alarms under a.mu (bounded to max_alert_hysteresis_entries,
+// monotonic-clock safe against backward steps and huge forward NTP/suspend jumps).
+// Returns only firing alarms plus the count of pending (suppressed) breaches.
+pub fn (mut a AdminHandler) advance_alarm_hysteresis(raw []WiringAlarm, now_ns i64, override_for_ns i64) ([]WiringAlarm, int) {
+	eff_now := if now_ns > 0 { now_ns } else { i64(0) }
+	a.mu.@lock()
+	defer {
+		a.mu.unlock()
+	}
+	if raw.len == 0 {
+		a.wiring_alarms.clear()
+		return []WiringAlarm{}, 0
+	}
+	mut prev_by_code := map[string]WiringAlarm{}
+	for entry in a.wiring_alarms {
+		prev_by_code[entry.code] = entry
+	}
+	mut seen := map[string]bool{}
+	mut next_state := []WiringAlarm{cap: if raw.len < max_alert_hysteresis_entries {
+		raw.len
+	} else {
+		max_alert_hysteresis_entries
+	}}
+	mut firing := []WiringAlarm{}
+	mut pending_count := 0
+	for alarm in raw {
+		if alarm.code in seen {
+			continue
+		}
+		seen[alarm.code] = true
+		eff_for := if override_for_ns >= 0 {
+			override_for_ns
+		} else {
+			alarm_for_duration_ns(alarm.code)
+		}
+		mut first_ns := eff_now
+		mut is_firing := eff_for == 0
+		if prev := prev_by_code[alarm.code] {
+			clock_back := eff_now < prev.first_seen_ns || eff_now < prev.last_seen_ns
+			clock_jump := eff_now > prev.last_seen_ns
+				&& (eff_now - prev.last_seen_ns) > max_alert_clock_jump_ns
+			if prev.state == 'firing' {
+				is_firing = true
+				first_ns = if clock_back { eff_now } else { prev.first_seen_ns }
+			} else if clock_back || clock_jump {
+				first_ns = eff_now
+				is_firing = eff_for == 0
+			} else {
+				first_ns = prev.first_seen_ns
+				is_firing = (eff_now - first_ns) >= eff_for
+			}
+		}
+		if next_state.len >= max_alert_hysteresis_entries {
+			// Prefer evicting oldest pending breach before any active firing alarm.
+			mut victim := -1
+			for i := 0; i < next_state.len; i++ {
+				if next_state[i].state == 'pending' {
+					if victim < 0 || next_state[i].last_seen_ns < next_state[victim].last_seen_ns
+						|| (next_state[i].last_seen_ns == next_state[victim].last_seen_ns
+							&& next_state[i].first_seen_ns < next_state[victim].first_seen_ns) {
+						victim = i
+					}
+				}
+			}
+			if victim < 0 && !is_firing {
+				continue
+			}
+			if victim < 0 {
+				victim = 0
+				for i := 1; i < next_state.len; i++ {
+					if next_state[i].last_seen_ns < next_state[victim].last_seen_ns
+						|| (next_state[i].last_seen_ns == next_state[victim].last_seen_ns
+							&& next_state[i].first_seen_ns < next_state[victim].first_seen_ns) {
+						victim = i
+					}
+				}
+			}
+			next_state.delete(victim)
+		}
+		updated := WiringAlarm{
+			subsystem:       alarm.subsystem
+			code:            alarm.code
+			severity:        alarm.severity
+			message:         alarm.message
+			state:           if is_firing { 'firing' } else { 'pending' }
+			first_seen_ns:   first_ns
+			last_seen_ns:    eff_now
+			for_duration_ns: eff_for
+		}
+		next_state << updated
+	}
+	for entry in next_state {
+		if entry.state == 'firing' {
+			firing << entry
+		} else {
+			pending_count++
+		}
+	}
+	a.wiring_alarms = next_state
+	return firing, pending_count
 }
 
 fn (mut a AdminHandler) log_new_wiring_alarms(alarms []WiringAlarm) {
@@ -251,7 +372,7 @@ fn (mut a AdminHandler) log_new_wiring_alarms(alarms []WiringAlarm) {
 	}
 }
 
-pub fn (mut a AdminHandler) collect_wiring_alarms(cfg &config.RuntimeConfig, sched_m &scheduler.SchedulerMetrics, req_tot u64, acc_tot u64, prop_tot u64, dflash_drafts u64, dflash_ctx_appends u64, eager_fb bool) []WiringAlarm {
+fn (mut a AdminHandler) collect_wiring_alarms_with_pending(cfg &config.RuntimeConfig, sched_m &scheduler.SchedulerMetrics, req_tot u64, acc_tot u64, prop_tot u64, dflash_drafts u64, dflash_ctx_appends u64, eager_fb bool) ([]WiringAlarm, int) {
 	has_mdl := a.has_model
 	df_ready := has_mdl && a.model_dflash_ready
 	df_bs := if df_ready { a.model_dflash_block_size } else { 0 }
@@ -265,7 +386,7 @@ pub fn (mut a AdminHandler) collect_wiring_alarms(cfg &config.RuntimeConfig, sch
 	} else {
 		a.model_mtp_desync_skips
 	}
-	alarms := evaluate_wiring_alarms_from_input(&WiringAlarmInput{
+	raw_alarms := evaluate_wiring_alarms_from_input(&WiringAlarmInput{
 		cfg:                  cfg
 		has_model:            has_mdl
 		dflash_ready:         df_ready
@@ -288,8 +409,117 @@ pub fn (mut a AdminHandler) collect_wiring_alarms(cfg &config.RuntimeConfig, sch
 			u64(0)
 		}
 	})
-	a.log_new_wiring_alarms(alarms)
-	return alarms
+	firing, pending_count := a.advance_alarm_hysteresis(raw_alarms, time.sys_mono_now(), -1)
+	a.log_new_wiring_alarms(firing)
+	return firing, pending_count
+}
+
+pub fn (mut a AdminHandler) collect_wiring_alarms(cfg &config.RuntimeConfig, sched_m &scheduler.SchedulerMetrics, req_tot u64, acc_tot u64, prop_tot u64, dflash_drafts u64, dflash_ctx_appends u64, eager_fb bool) []WiringAlarm {
+	firing, _ := a.collect_wiring_alarms_with_pending(cfg, sched_m, req_tot, acc_tot, prop_tot,
+		dflash_drafts, dflash_ctx_appends, eager_fb)
+	return firing
+}
+
+// HealthPhaseState captures decoupled startup/readiness/drain probe state.
+pub struct HealthPhaseState {
+pub:
+	initialized   bool
+	prefill_ready bool
+	decode_ready  bool
+	draining      bool
+}
+
+fn (a &AdminHandler) is_draining_phase() bool {
+	if a.p3_state == unsafe { nil } {
+		return false
+	}
+	mut p3 := unsafe { a.p3_state }
+	p3.mu.@lock()
+	draining := p3.supervisor.paused || p3.supervisor.restarting
+	p3.mu.unlock()
+	return draining
+}
+
+fn (a &AdminHandler) is_image_engine_ready() bool {
+	if a.image_st == unsafe { nil } {
+		return false
+	}
+	mut img_ref := unsafe { a.image_st }
+	return image_routes.image_engine_is_active(mut img_ref)
+}
+
+// evaluate_health_phase_state_with_readiness aligns startup/ready flags with
+// Handler's live readiness_fn (image-only, infer_fn, dry_run, embed-only, page count).
+// Never call from handle_health_live.
+pub fn (a &AdminHandler) evaluate_health_phase_state_with_readiness(prefill_ready bool, decode_ready bool) HealthPhaseState {
+	draining := a.is_draining_phase()
+	img_active := a.is_image_engine_ready()
+	eff_prefill := prefill_ready || img_active
+	eff_decode := decode_ready || img_active
+	return HealthPhaseState{
+		initialized:   eff_decode
+		prefill_ready: eff_prefill && !draining
+		decode_ready:  eff_decode && !draining
+		draining:      draining
+	}
+}
+
+// evaluate_health_phase_state derives startup and readiness probe flags without
+// touching scheduler/model execution locks. Never call from handle_health_live.
+pub fn (a &AdminHandler) evaluate_health_phase_state() HealthPhaseState {
+	img_active := a.is_image_engine_ready()
+	initialized := a.has_model || a.has_forward_fn || img_active
+	draining := a.is_draining_phase()
+	ready := initialized && !draining
+	return HealthPhaseState{
+		initialized:   initialized
+		prefill_ready: ready
+		decode_ready:  ready
+		draining:      draining
+	}
+}
+
+// handle_health_live is strictly lock-free: never acquires any mutex or inspects
+// model/scheduler state so /health/live responds 200 whenever the HTTP loop is alive.
+pub fn (a &AdminHandler) handle_health_live(req http.Request) http.Response {
+	if req.method != .get && req.method != .head {
+		return infra.err_resp(.method_not_allowed, 'GET or HEAD required on /health/live', 'method_not_allowed')
+	}
+	return infra.json_resp(.ok, '{"status":"ok","phase":"live"}')
+}
+
+pub fn (a &AdminHandler) handle_health_startup(req http.Request, state HealthPhaseState) http.Response {
+	if req.method != .get && req.method != .head {
+		return infra.err_resp(.method_not_allowed, 'GET or HEAD required on /health/startup', 'method_not_allowed')
+	}
+	if !state.initialized {
+		return infra.json_resp(.service_unavailable, '{"status":"starting","phase":"startup","initialized":false}')
+	}
+	return infra.json_resp(.ok, '{"status":"ok","phase":"startup","initialized":true}')
+}
+
+pub fn (a &AdminHandler) handle_health_ready(req http.Request, state HealthPhaseState) http.Response {
+	if req.method != .get && req.method != .head {
+		return infra.err_resp(.method_not_allowed, 'GET or HEAD required on /health/ready', 'method_not_allowed')
+	}
+	if state.draining {
+		return infra.json_resp(.service_unavailable, '{"status":"draining","phase":"ready","prefill_ready":${state.prefill_ready},"decode_ready":${state.decode_ready},"draining":true}')
+	}
+	if !state.prefill_ready || !state.decode_ready {
+		return infra.json_resp(.service_unavailable, '{"status":"not_ready","phase":"ready","prefill_ready":${state.prefill_ready},"decode_ready":${state.decode_ready},"draining":false}')
+	}
+	return infra.json_resp(.ok, '{"status":"ok","phase":"ready","prefill_ready":true,"decode_ready":true,"draining":false}')
+}
+
+// try_handle_health_probe dispatches decoupled 3-phase health routes while leaving
+// legacy /health and /ready untouched (returning none for those paths).
+pub fn (a &AdminHandler) try_handle_health_probe(req http.Request, path string) ?http.Response {
+	match path {
+		'/health/live' { return a.handle_health_live(req) }
+		'/health/startup' { return a.handle_health_startup(req, a.evaluate_health_phase_state()) }
+		'/health/ready' { return a.handle_health_ready(req, a.evaluate_health_phase_state()) }
+		else { return none }
+	}
 }
 
 pub fn (mut a AdminHandler) handle_metrics(req http.Request, query map[string]string) http.Response {
@@ -393,8 +623,8 @@ pub fn (mut a AdminHandler) handle_metrics(req http.Request, query map[string]st
 		prefix_ram_hits:     sched_m.prefix_ram_hits
 		prefix_disk_hits:    sched_m.prefix_disk_hits
 	}
-	alarms := a.collect_wiring_alarms(&cfg, &alarm_sched_m, req_tot, acc_tot, prop_tot, dflash_drafts,
-		dflash_ctx_appends, eager_fb)
+	alarms, pending_alarms := a.collect_wiring_alarms_with_pending(&cfg, &alarm_sched_m, req_tot,
+		acc_tot, prop_tot, dflash_drafts, dflash_ctx_appends, eager_fb)
 	alarms_json := wiring_alarms_json(alarms)
 
 	tok_per_sec := if dec_ms > 0.0 {
@@ -437,7 +667,7 @@ pub fn (mut a AdminHandler) handle_metrics(req http.Request, query map[string]st
 	}
 	want_json := (query['format'] or { '' }).to_lower() == 'json' || accept_hdr.contains('application/json')
 	if want_json {
-		return infra.json_resp(.ok, '{"epoch":${cfg.epoch},"requests_total":${req_tot},"tok_per_sec":${tok_per_sec:.3f},"prefill_tok_per_sec":${prefill_tok_per_sec:.3f},"ttft_ms":${ttft_ms:.3f},"draft_acc_rate":${acc_rate:.4f},"gs_hit_rate":${gs_rate:.4f},"active_jobs":${active_j},"xpool_pages":${used_pages},"kv_pages_total":${total_pages},"kv_cache_utilization_ratio":${kv_util_ratio:.4f},"kv_vram_bytes":${tel.kv_vram_bytes},"radix_index_bytes":${tel.radix_index_bytes},"evicted_pages":${tel.evicted_pages},"dropped_tokens":${tel.dropped_tokens},"es_kv_evictions_total":${tel.evicted_pages},"es_xpool_evictions_total":${tel.xpool_evictions},"disk_encrypted":${tel.disk_encrypted},"page_size":${tel.page_size},"sm_count":${tel.sm_count},"disk_tier_bytes":${disk_bytes},"gdn_staged_discards":${gdn_discards},"radix_prefix_hits":${radix_hits},"radix_prefix_tokens":${radix_toks},"radix_cached_pages":${radix_pages},"prefix_ram_pages":${sched_m.prefix_ram_pages},"prefix_disk_pages":${sched_m.prefix_disk_pages},"prefix_ram_hits":${sched_m.prefix_ram_hits},"prefix_disk_hits":${sched_m.prefix_disk_hits},"sysmem_kv_mb":${cfg.sysmem_kv_mb},"sysmem_recurrent_mb":${cfg.sysmem_recurrent_mb},"disk_cache_mb":${cfg.disk_cache_mb},"tpl_ff_chunks":${tpl_ff_chunks},"tpl_ff_tokens":${tpl_ff_toks},"dflash_drafts_total":${dflash_drafts},"dflash_trimmed_tokens_total":${dflash_trimmed},"dflash_ctx_kv_appends_total":${dflash_ctx_appends},"dflash_avg_draft_us":${dflash_avg_us:.2f},"dflash_lm32k_active":${dflash_lm32k},"dflash_block2_chains_total":${dflash_b2},"eager_fallback":${eager_fb},"mtp_desync_skips_total":${mtp_desync_skips},"slo":{"heartbeat_stale":${slo_snap.heartbeat_stale},"heartbeat_missing":${slo_snap.heartbeat_missing},"heartbeat_age_s":${slo_snap.heartbeat_age_s},"burn_1h_5m":${slo_snap.rules[0].long_burn:.4f},"alert_1h_5m":${slo_snap.rules[0].firing},"burn_6h_30m":${slo_snap.rules[1].long_burn:.4f},"alert_6h_30m":${slo_snap.rules[1].firing},"burn_3d_6h":${slo_snap.rules[2].long_burn:.4f},"alert_3d_6h":${slo_snap.rules[2].firing}},"wiring_alarms_total":${alarms.len},"wiring_alarms":${alarms_json}}')
+		return infra.json_resp(.ok, '{"epoch":${cfg.epoch},"requests_total":${req_tot},"tok_per_sec":${tok_per_sec:.3f},"prefill_tok_per_sec":${prefill_tok_per_sec:.3f},"ttft_ms":${ttft_ms:.3f},"draft_acc_rate":${acc_rate:.4f},"gs_hit_rate":${gs_rate:.4f},"active_jobs":${active_j},"xpool_pages":${used_pages},"kv_pages_total":${total_pages},"kv_cache_utilization_ratio":${kv_util_ratio:.4f},"kv_vram_bytes":${tel.kv_vram_bytes},"radix_index_bytes":${tel.radix_index_bytes},"evicted_pages":${tel.evicted_pages},"dropped_tokens":${tel.dropped_tokens},"es_kv_evictions_total":${tel.evicted_pages},"es_xpool_evictions_total":${tel.xpool_evictions},"disk_encrypted":${tel.disk_encrypted},"page_size":${tel.page_size},"sm_count":${tel.sm_count},"disk_tier_bytes":${disk_bytes},"gdn_staged_discards":${gdn_discards},"radix_prefix_hits":${radix_hits},"radix_prefix_tokens":${radix_toks},"radix_cached_pages":${radix_pages},"prefix_ram_pages":${sched_m.prefix_ram_pages},"prefix_disk_pages":${sched_m.prefix_disk_pages},"prefix_ram_hits":${sched_m.prefix_ram_hits},"prefix_disk_hits":${sched_m.prefix_disk_hits},"sysmem_kv_mb":${cfg.sysmem_kv_mb},"sysmem_recurrent_mb":${cfg.sysmem_recurrent_mb},"disk_cache_mb":${cfg.disk_cache_mb},"tpl_ff_chunks":${tpl_ff_chunks},"tpl_ff_tokens":${tpl_ff_toks},"dflash_drafts_total":${dflash_drafts},"dflash_trimmed_tokens_total":${dflash_trimmed},"dflash_ctx_kv_appends_total":${dflash_ctx_appends},"dflash_avg_draft_us":${dflash_avg_us:.2f},"dflash_lm32k_active":${dflash_lm32k},"dflash_block2_chains_total":${dflash_b2},"eager_fallback":${eager_fb},"mtp_desync_skips_total":${mtp_desync_skips},"slo":{"heartbeat_stale":${slo_snap.heartbeat_stale},"heartbeat_missing":${slo_snap.heartbeat_missing},"heartbeat_age_s":${slo_snap.heartbeat_age_s},"burn_1h_5m":${slo_snap.rules[0].long_burn:.4f},"alert_1h_5m":${slo_snap.rules[0].firing},"burn_6h_30m":${slo_snap.rules[1].long_burn:.4f},"alert_6h_30m":${slo_snap.rules[1].firing},"burn_3d_6h":${slo_snap.rules[2].long_burn:.4f},"alert_3d_6h":${slo_snap.rules[2].firing}},"wiring_alarms_total":${alarms.len},"wiring_alarms_pending_total":${pending_alarms},"wiring_alarms":${alarms_json}}')
 	}
 	mut sb := strings.new_builder(512)
 	sb.write_string('# HELP es_tok_per_sec Decode throughput in tokens per second\n')
@@ -531,6 +761,9 @@ pub fn (mut a AdminHandler) handle_metrics(req http.Request, query map[string]st
 	sb.write_string('# HELP es_wiring_alarms_total Active runtime wiring/liveness alarms across all subsystems\n')
 	sb.write_string('# TYPE es_wiring_alarms_total gauge\n')
 	sb.write_string('es_wiring_alarms_total ${alarms.len}\n')
+	sb.write_string('# HELP es_wiring_alarms_pending_total Pending runtime wiring alarms suppressed by for: hysteresis\n')
+	sb.write_string('# TYPE es_wiring_alarms_pending_total gauge\n')
+	sb.write_string('es_wiring_alarms_pending_total ${pending_alarms}\n')
 	for alarm in alarms {
 		sb.write_string('es_wiring_alarm{subsystem="${prometheus_escape_label(alarm.subsystem)}",code="${prometheus_escape_label(alarm.code)}",severity="${prometheus_escape_label(alarm.severity)}"} 1\n')
 	}

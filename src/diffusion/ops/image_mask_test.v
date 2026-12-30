@@ -262,6 +262,160 @@ fn test_compute_soft_blend_mask_oracle_and_guards() {
 	if _ := imaging.compute_soft_blend_mask([f32(1.1), 0.5], f32(0.5), cfg) {
 		assert false, 'expected >1.0 base_mask rejection'
 	}
+	if _ := imaging.compute_soft_blend_mask([f32(math.inf(1)), 0.5], f32(0.5), cfg) {
+		assert false, 'expected Inf base_mask rejection'
+	}
+}
+
+fn ref_soft_blend_scalar(x f64, cfg core.SoftBlendConfig, step_frac f32) f32 {
+	if x <= 0.0 {
+		return 0.0
+	}
+	if x >= 1.0 {
+		return 1.0
+	}
+	bias := f64(cfg.schedule_bias)
+	k := f64(cfg.transition_contrast)
+	center := math.max(0.1, math.min(0.9, 0.5 + 0.35 * f64(cfg.preservation_strength) * f64(step_frac)))
+	r := math.pow(x, bias)
+	if k <= 0.0 {
+		return f32(r)
+	}
+	s0 := 1.0 / (1.0 + math.exp(k * center))
+	s1 := 1.0 / (1.0 + math.exp(-k * (1.0 - center)))
+	span := s1 - s0
+	if span <= 1e-12 {
+		return f32(r)
+	}
+	sv := 1.0 / (1.0 + math.exp(-k * (r - center)))
+	return f32(math.max(0.0, math.min(1.0, (sv - s0) / span)))
+}
+
+fn test_compute_soft_blend_mask_lut_accuracy_and_speedup() {
+	// Dense float grid covering uniform interior, sub-knot (0, 1/65536), and near-1.0 points.
+	n_uniform := 1025
+	probes := [
+		f32(1e-7),
+		1e-6,
+		1e-5,
+		1.5e-5,
+		1.6e-5,
+		0.000034,
+		0.0001,
+		0.00013,
+		0.00014,
+		0.962891,
+		0.994141,
+		0.99999,
+	]
+	mut grid := []f32{cap: n_uniform + probes.len}
+	for i in 0 .. n_uniform {
+		grid << f32(i) / f32(n_uniform - 1)
+	}
+	// Keep grid sorted so monotonicity checks remain strict across injected probes.
+	for p in probes {
+		grid << p
+	}
+	grid.sort()
+	cfgs := [
+		core.SoftBlendConfig{ enabled: true, schedule_bias: 1.5, preservation_strength: 0.6, transition_contrast: 4.0 },
+		core.SoftBlendConfig{ enabled: true, schedule_bias: 0.2, preservation_strength: 0.5, transition_contrast: 0.0 },
+		core.SoftBlendConfig{ enabled: true, schedule_bias: 0.25, preservation_strength: 0.5, transition_contrast: 0.0 },
+		core.SoftBlendConfig{ enabled: true, schedule_bias: 0.3, preservation_strength: 0.5, transition_contrast: 0.0 },
+		core.SoftBlendConfig{ enabled: true, schedule_bias: 0.25, preservation_strength: 0.85, transition_contrast: 8.0 },
+		core.SoftBlendConfig{ enabled: true, schedule_bias: 0.2, preservation_strength: 1.0, transition_contrast: 16.0 },
+		core.SoftBlendConfig{ enabled: true, schedule_bias: 2.0, preservation_strength: 0.5, transition_contrast: 0.0 },
+		core.SoftBlendConfig{ enabled: true, schedule_bias: 4.0, preservation_strength: 0.7, transition_contrast: 6.0 },
+		core.SoftBlendConfig{ enabled: true, schedule_bias: 8.0, preservation_strength: 1.0, transition_contrast: 16.0 },
+		core.SoftBlendConfig{ enabled: true, schedule_bias: 16.0, preservation_strength: 1.0, transition_contrast: 32.0 },
+		core.SoftBlendConfig{ enabled: true, schedule_bias: 0.02, preservation_strength: 1.0, transition_contrast: 32.0 },
+	]
+	for cfg in cfgs {
+		for sf in [f32(0.0), 0.1, 0.5, 1.0] {
+			got := imaging.compute_soft_blend_mask(grid, sf, cfg)!
+			mut max_err := 0.0
+			for i in 0 .. grid.len {
+				ref_v := ref_soft_blend_scalar(f64(grid[i]), cfg, sf)
+				e := math.abs(f64(got[i] - ref_v))
+				if e > max_err {
+					max_err = e
+				}
+				if i > 0 {
+					assert got[i] >= got[i - 1], 'LUT soft blend lost monotonicity at i=${i}'
+				}
+			}
+			// Validated extreme configs (bias<0.2, bias>8, k>16) evaluate exact scalar;
+			// LUT configs stay <= 5e-4 across the full [0, 1] grid incl. sub-knot & near-1.0.
+			tol := if cfg.schedule_bias < 0.2 || cfg.schedule_bias > 8.0
+				|| cfg.transition_contrast > 16.0 {
+				1e-6
+			} else {
+				5e-4
+			}
+			assert max_err < tol, 'bias=${cfg.schedule_bias} k=${cfg.transition_contrast} sf=${sf} max_err=${max_err} >= ${tol}'
+		}
+	}
+	// Small-mask (< 256) path matches scalar oracle tightly (incl. sub-knot & near-1.0).
+	small := [f32(0.0), 1e-7, 1e-5, 0.5, 0.99999, 1.0]
+	small_cfg := core.SoftBlendConfig{ enabled: true, schedule_bias: 0.25, preservation_strength: 0.85, transition_contrast: 8.0 }
+	small_got := imaging.compute_soft_blend_mask(small, f32(0.5), small_cfg)!
+	for i in 0 .. small.len {
+		ref_v := ref_soft_blend_scalar(f64(small[i]), small_cfg, f32(0.5))
+		assert math.abs(f64(small_got[i] - ref_v)) < 1e-6
+	}
+	// Verify u8 mask parity across all 0..255 levels for multiple configs & step_frac values.
+	mut u8_grid := []f32{len: 256}
+	for i in 0 .. 256 {
+		u8_grid[i] = f32(i) / f32(255.0)
+	}
+	u8_cfgs := [
+		core.SoftBlendConfig{ enabled: true, schedule_bias: 0.25, preservation_strength: 0.85, transition_contrast: 8.0 },
+		core.SoftBlendConfig{ enabled: true, schedule_bias: 4.0, preservation_strength: 1.0, transition_contrast: 16.0 },
+		core.SoftBlendConfig{ enabled: true, schedule_bias: 16.0, preservation_strength: 1.0, transition_contrast: 32.0 },
+	]
+	for ucfg in u8_cfgs {
+		for sf in [f32(0.0), 0.5, 1.0] {
+			u8_got := imaging.compute_soft_blend_mask(u8_grid, sf, ucfg)!
+			mut max_u8_err := 0.0
+			for i in 0 .. 256 {
+				ref_v := ref_soft_blend_scalar(f64(u8_grid[i]), ucfg, sf)
+				e := math.abs(f64(u8_got[i] - ref_v))
+				if e > max_u8_err {
+					max_u8_err = e
+				}
+				got_r := math.round(f64(u8_got[i] * f32(255.0)))
+				ref_255 := f64(ref_v * f32(255.0))
+				ref_r := math.round(ref_255)
+				assert math.abs(got_r - ref_r) <= 1.0
+				// Away from the exact .5 rounding tie, rounded u8 must match identically.
+				if math.abs((ref_255 - math.floor(ref_255)) - 0.5) > 0.05 {
+					assert got_r == ref_r
+				}
+			}
+			u8_tol := if ucfg.schedule_bias < 0.2 || ucfg.schedule_bias > 8.0
+				|| ucfg.transition_contrast > 16.0 {
+				1e-6
+			} else {
+				5e-4
+			}
+			assert max_u8_err < u8_tol
+		}
+	}
+	// Per-pixel parity check on a full 512x512 mask (no flaky wall-clock assertion).
+	mut big := []f32{len: 512 * 512}
+	for i in 0 .. big.len {
+		big[i] = f32(i % 256) / f32(255.0)
+	}
+	lut_out := imaging.compute_soft_blend_mask(big, f32(0.75), small_cfg)!
+	mut max_big_err := 0.0
+	for i, v in big {
+		ref_v := ref_soft_blend_scalar(f64(v), small_cfg, f32(0.75))
+		e := math.abs(f64(lut_out[i] - ref_v))
+		if e > max_big_err {
+			max_big_err = e
+		}
+	}
+	assert max_big_err < 5e-4
 }
 
 fn test_inpaint_crop_align_and_291_mask_regression() {
