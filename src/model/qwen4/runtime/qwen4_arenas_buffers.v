@@ -633,7 +633,10 @@ pub fn (mut m Qwen4Arenas) acquire_step_meta_pinned(need_bytes u64) !(voidptr, i
 	if need_pair > 0 {
 		if m.pinned.step_meta_pinned == unsafe { nil } || m.pinned.step_meta_cap < need_pair {
 			if m.pinned.step_meta_pinned != unsafe { nil } {
-				cuda.stream_synchronize(m.streams.compute)
+				rc_sy := cuda.stream_synchronize(m.streams.compute)
+				if rc_sy != 0 {
+					return error('acquire_step_meta_pinned: stream_synchronize rc=${rc_sy}')
+				}
 				cuda.free_host_pinned(m.pinned.step_meta_pinned)
 				m.pinned.step_meta_pinned = unsafe { nil }
 				m.pinned.step_meta_cap = 0
@@ -684,8 +687,12 @@ pub fn (mut m Qwen4Arenas) release_step_meta_pinned(half int) {
 pub fn (mut m Qwen4Arenas) mark_compute_stream_synced() {
 	m.pinned.step_meta_ev_armed[0] = false
 	m.pinned.step_meta_ev_armed[1] = false
+	synced_stream := voidptr(m.streams.compute)
 	for i := 0; i < 8; i++ {
-		m.aux_ring.armed[i] = false
+		if m.aux_ring.armed[i] && m.aux_ring.armed_stream[i] == synced_stream {
+			m.aux_ring.armed[i] = false
+			m.aux_ring.armed_stream[i] = unsafe { nil }
+		}
 	}
 }
 
@@ -707,10 +714,14 @@ pub fn (mut m Qwen4Arenas) stage_aux_h2d_async(dst voidptr, src voidptr, bytes u
 			return error('stage_aux_h2d_async: event_synchronize rc=${rc_ev}')
 		}
 		m.aux_ring.armed[slot] = false
+		m.aux_ring.armed_stream[slot] = unsafe { nil }
 	}
 	if m.aux_ring.pinned[slot] == unsafe { nil } || m.aux_ring.cap[slot] < bytes {
 		if m.aux_ring.pinned[slot] != unsafe { nil } {
-			cuda.stream_synchronize(m.streams.compute)
+			rc_sy := cuda.stream_synchronize(m.streams.compute)
+			if rc_sy != 0 {
+				return error('stage_aux_h2d_async: stream_synchronize rc=${rc_sy}')
+			}
 			cuda.free_host_pinned(m.aux_ring.pinned[slot])
 			m.aux_ring.pinned[slot] = unsafe { nil }
 			m.aux_ring.cap[slot] = 0
@@ -727,9 +738,17 @@ pub fn (mut m Qwen4Arenas) stage_aux_h2d_async(dst voidptr, src voidptr, bytes u
 	if m.aux_ring.ev[slot] != unsafe { nil } {
 		rc_rec := cuda.event_record(m.aux_ring.ev[slot], m.streams.compute)
 		if rc_rec != 0 {
-			return error('stage_aux_h2d_async: cuda.event_record rc=${rc_rec}')
+			rc_fb := cuda.stream_synchronize(m.streams.compute)
+			if rc_fb != 0 {
+				m.aux_ring.pinned[slot] = unsafe { nil }
+				m.aux_ring.cap[slot] = 0
+				m.aux_ring.armed[slot] = false
+				m.aux_ring.armed_stream[slot] = unsafe { nil }
+			}
+			return error('stage_aux_h2d_async: cuda.event_record rc=${rc_rec} (fallback sync rc=${rc_fb})')
 		}
 		m.aux_ring.armed[slot] = true
+		m.aux_ring.armed_stream[slot] = voidptr(m.streams.compute)
 	}
 }
 

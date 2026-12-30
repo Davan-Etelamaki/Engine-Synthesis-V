@@ -7,7 +7,6 @@ import scheduler
 import server.admin
 import server.infra
 import server.web_tools
-import sys
 import sys.telemetry
 import time
 import tokenizer
@@ -35,7 +34,7 @@ pub fn record_forward_hidden_taps(mut dw &scheduler.DraftWindowRuntime, mdl &sch
 	}
 }
 
-fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler.PageTable, sched_in &scheduler.Scheduler, fwd_state_in &LiveForwardState, metrics_in &infra.ServerMetrics, watchdog_in &sys.KernelCoverageWatchdog, heat_in &sys.ExpertHeatTracker, heatmap_in &telemetry.ExpertHeatmap, admin_in &admin.AdminHandler, cancel_in &infra.CancelPipe, cs_ref &config.ConfigStore, is_dry bool, stop_ids []u32, tok_opt ?&tokenizer.BpeTokenizer, vocab_strs []string, vocab_sig u64, vocab_trie scheduler.TokenizerPrefixTree) scheduler.ForwardFn {
+fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler.PageTable, sched_in &scheduler.Scheduler, fwd_state_in &LiveForwardState, metrics_in &infra.ServerMetrics, watchdog_in &telemetry.KernelCoverageWatchdog, heat_in &telemetry.ExpertHeatTracker, heatmap_in &telemetry.ExpertHeatmap, admin_in &admin.AdminHandler, cancel_in &infra.CancelPipe, cs_ref &config.ConfigStore, is_dry bool, stop_ids []u32, tok_opt ?&tokenizer.BpeTokenizer, vocab_strs []string, vocab_sig u64, vocab_trie scheduler.TokenizerPrefixTree) scheduler.ForwardFn {
 	// Capture raw single pointers (T*) by value in the closure context instead of
 	// `mut &T` (which V lowers to T** pointing at the caller's stack frame, causing
 	// use-after-free once new_handler() returns and the owner loop thread runs).

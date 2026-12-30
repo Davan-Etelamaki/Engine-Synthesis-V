@@ -1,4 +1,4 @@
-module sys
+module telemetry
 
 import math
 import os
@@ -6,32 +6,20 @@ import strconv
 import strings
 import sync
 import sync.stdatomic
+import sys
 import time
 
-#flag linux -ldl
-#include <dlfcn.h>
-#include <sys/stat.h>
-
-@[nonnull: 'filename']
-@[noescape: 'filename']
-fn C.dlopen(filename &char, flags int) voidptr
-
-@[nonnull: 'symbol']
-@[noescape: 'handle, symbol']
-fn C.dlsym(handle voidptr, symbol &char) voidptr
-
-fn C.dlclose(handle voidptr) int
-
-@[nonnull: 'path']
-@[noescape: 'path']
-fn C.chmod(path &char, mode u32) int
-
-const rtld_lazy = 0x00001
-const rtld_local = 0x00000
 const nvml_success = 0
 const nvml_temperature_gpu = u32(0)
 const nvml_clock_sm = u32(1)
 const shm_telemetry_size = 4096
+const shm_telemetry_open_flags = sys.o_wronly | sys.o_creat | sys.o_excl | sys.o_nofollow | sys.o_nonblock | sys.o_cloexec
+
+fn telemetry_remove_tmp_checked(path string, label string) {
+	os.rm(path) or {
+		eprintln('[${label}] WARN: cleanup remove failed (${path}): ${err}')
+	}
+}
 
 struct NvmlUtilization {
 	gpu    u32
@@ -221,29 +209,35 @@ fn (mut p NvmlProbe) init_locked(device_index u32) bool {
 		p.gated_reason = 'desktop_safe'
 		return false
 	}
-	handle := C.dlopen(c'libnvidia-ml.so.1', rtld_lazy | rtld_local)
+	handle := sys.dlopen('libnvidia-ml.so.1', sys.rtld_lazy_flag | sys.rtld_local_flag)
 	if handle == unsafe { nil } {
 		p.available = false
 		p.gated_reason = 'libnvidia_ml_missing'
 		return false
 	}
-	mut sym_init := C.dlsym(handle, c'nvmlInit_v2')
+	mut sym_init := sys.dlsym(handle, 'nvmlInit_v2')
 	if sym_init == unsafe { nil } {
-		sym_init = C.dlsym(handle, c'nvmlInit')
+		sym_init = sys.dlsym(handle, 'nvmlInit')
 	}
-	mut sym_dev := C.dlsym(handle, c'nvmlDeviceGetHandleByIndex_v2')
+	mut sym_dev := sys.dlsym(handle, 'nvmlDeviceGetHandleByIndex_v2')
 	if sym_dev == unsafe { nil } {
-		sym_dev = C.dlsym(handle, c'nvmlDeviceGetHandleByIndex')
+		sym_dev = sys.dlsym(handle, 'nvmlDeviceGetHandleByIndex')
 	}
 	if sym_init == unsafe { nil } || sym_dev == unsafe { nil } {
-		C.dlclose(handle)
+		dl_rc := sys.dlclose(handle)
+		if dl_rc != 0 {
+			eprintln('[telemetry_ecu] WARN: dlclose failed (rc=${dl_rc})')
+		}
 		p.available = false
 		p.gated_reason = 'nvml_symbols_missing'
 		return false
 	}
 	init_fn := unsafe { FnNvmlInit(sym_init) }
 	if init_fn() != nvml_success {
-		C.dlclose(handle)
+		dl_rc := sys.dlclose(handle)
+		if dl_rc != 0 {
+			eprintln('[telemetry_ecu] WARN: dlclose failed (rc=${dl_rc})')
+		}
 		p.available = false
 		p.gated_reason = 'nvml_init_failed'
 		return false
@@ -251,26 +245,29 @@ fn (mut p NvmlProbe) init_locked(device_index u32) bool {
 	dev_fn := unsafe { FnNvmlDeviceGetHandleByIndex(sym_dev) }
 	mut dev := unsafe { nil }
 	if dev_fn(device_index, &dev) != nvml_success || dev == unsafe { nil } {
-		sym_sd := C.dlsym(handle, c'nvmlShutdown')
+		sym_sd := sys.dlsym(handle, 'nvmlShutdown')
 		if sym_sd != unsafe { nil } {
 			sd_fn := unsafe { FnNvmlShutdown(sym_sd) }
 			sd_fn()
 		}
-		C.dlclose(handle)
+		dl_rc := sys.dlclose(handle)
+		if dl_rc != 0 {
+			eprintln('[telemetry_ecu] WARN: dlclose failed (rc=${dl_rc})')
+		}
 		p.available = false
 		p.gated_reason = 'nvml_device_missing'
 		return false
 	}
 	p.lib_handle = handle
 	p.dev_handle = dev
-	p.fn_shutdown = C.dlsym(handle, c'nvmlShutdown')
-	p.fn_util = C.dlsym(handle, c'nvmlDeviceGetUtilizationRates')
-	p.fn_temp = C.dlsym(handle, c'nvmlDeviceGetTemperature')
-	p.fn_power = C.dlsym(handle, c'nvmlDeviceGetPowerUsage')
-	p.fn_power_limit = C.dlsym(handle, c'nvmlDeviceGetEnforcedPowerLimit')
-	p.fn_clock = C.dlsym(handle, c'nvmlDeviceGetClockInfo')
-	p.fn_mem = C.dlsym(handle, c'nvmlDeviceGetMemoryInfo')
-	p.fn_throttle = C.dlsym(handle, c'nvmlDeviceGetCurrentClocksThrottleReasons')
+	p.fn_shutdown = sys.dlsym(handle, 'nvmlShutdown')
+	p.fn_util = sys.dlsym(handle, 'nvmlDeviceGetUtilizationRates')
+	p.fn_temp = sys.dlsym(handle, 'nvmlDeviceGetTemperature')
+	p.fn_power = sys.dlsym(handle, 'nvmlDeviceGetPowerUsage')
+	p.fn_power_limit = sys.dlsym(handle, 'nvmlDeviceGetEnforcedPowerLimit')
+	p.fn_clock = sys.dlsym(handle, 'nvmlDeviceGetClockInfo')
+	p.fn_mem = sys.dlsym(handle, 'nvmlDeviceGetMemoryInfo')
+	p.fn_throttle = sys.dlsym(handle, 'nvmlDeviceGetCurrentClocksThrottleReasons')
 	p.available = true
 	p.gated_reason = ''
 	return true
@@ -300,7 +297,7 @@ fn tegra_read_confined(root_real string, rel_path string, max_bytes int) (string
 		return '', false
 	}
 	mut f := os.open(target) or {
-		if err.code() != C.ENOENT {
+		if err.code() != sys.enoent {
 			eprintln('[telemetry_ecu] WARN: tegra_sysfs_open_failed code=${err.code()}')
 		}
 		return '', false
@@ -311,7 +308,7 @@ fn tegra_read_confined(root_real string, rel_path string, max_bytes int) (string
 	lim := if max_bytes > 0 { max_bytes } else { tegra_max_leaf_bytes }
 	mut buf := []u8{len: lim}
 	n := f.read(mut buf) or {
-		if err !is os.Eof && err.code() != C.ENOENT {
+		if err !is os.Eof && err.code() != sys.enoent {
 			eprintln('[telemetry_ecu] WARN: tegra_sysfs_read_failed code=${err.code()}')
 		}
 		return '', false
@@ -336,7 +333,7 @@ fn tegra_ls_confined(root_real string, rel_dir string) []string {
 		return []string{}
 	}
 	entries := os.ls(target) or {
-		if err.code() != C.ENOENT {
+		if err.code() != sys.enoent {
 			eprintln('[telemetry_ecu] WARN: tegra_sysfs_ls_failed code=${err.code()}')
 		}
 		return []string{}
@@ -819,7 +816,10 @@ pub fn (mut p NvmlProbe) close() {
 		sd_fn()
 	}
 	if p.lib_handle != unsafe { nil } {
-		C.dlclose(p.lib_handle)
+		dl_rc := sys.dlclose(p.lib_handle)
+		if dl_rc != 0 {
+			eprintln('[telemetry_ecu] WARN: dlclose failed (rc=${dl_rc})')
+		}
 	}
 	p.lib_handle = unsafe { nil }
 	p.dev_handle = unsafe { nil }
@@ -849,7 +849,7 @@ pub fn shm_telemetry_dir_with_config(cfg RuntimeDirConfig) string {
 	if xdg.len > 0 && os.is_abs_path(xdg) && os.is_dir(xdg) {
 		return os.join_path(xdg, 'engine-synthesis-shm')
 	}
-	return '/dev/shm/esv-${u32(C.geteuid())}'
+	return '/dev/shm/esv-${sys.geteuid()}'
 }
 
 pub fn shm_telemetry_dir() string {
@@ -875,7 +875,9 @@ pub fn write_shm_telemetry_with_config(port int, payload_json string, cfg Runtim
 	if os.is_link(dir) {
 		return error('refusing symlink shm telemetry dir: ${dir}')
 	}
-	C.chmod(dir.str, 0o700)
+	if sys.chmod(dir, 0o700) != 0 {
+		return error('shm telemetry chmod(0700) failed on ${dir} (errno=${sys.last_errno()})')
+	}
 	path := shm_telemetry_path_with_config(port, cfg)
 	mut buf := []u8{len: shm_telemetry_size}
 	// Header: 4B magic "ESV1", 4B payload_len (LE), 8B unix_ms (LE)
@@ -896,20 +898,20 @@ pub fn write_shm_telemetry_with_config(port int, payload_json string, cfg Runtim
 	for i := 0; i < payload_len; i++ {
 		buf[16 + i] = payload_json[i]
 	}
-	tid := current_thread_id()
+	tid := sys.current_thread_id()
 	pid := os.getpid()
 	mut fd := -1
 	mut tmp_path := ''
 	for attempt := u64(0); attempt < 16; attempt++ {
 		seq := u64(time.sys_mono_now()) + attempt
 		tmp_path = '${path}.tmp.${pid}.${tid}.${seq}'
-		fd = C.open(&char(tmp_path.str), C.O_WRONLY | C.O_CREAT | C.O_EXCL | safe_io_flags,
-			u32(0o600))
+		fd = sys.open_mode(tmp_path, shm_telemetry_open_flags, u32(0o600))
 		if fd >= 0 {
 			break
 		}
-		if C.errno != C.EEXIST {
-			return error('shm telemetry tmp open failed: ${tmp_path} (errno=${C.errno})')
+		err_no := sys.last_errno()
+		if err_no != sys.eexist {
+			return error('shm telemetry tmp open failed: ${tmp_path} (errno=${err_no})')
 		}
 	}
 	if fd < 0 {
@@ -917,33 +919,33 @@ pub fn write_shm_telemetry_with_config(port int, payload_json string, cfg Runtim
 	}
 	mut written := 0
 	for written < buf.len {
-		nw := C.pwrite(fd, unsafe { voidptr(u64(buf.data) + u64(written)) },
+		nw := sys.pwrite(fd, unsafe { voidptr(u64(buf.data) + u64(written)) },
 			u64(buf.len - written), i64(written))
 		if nw < 0 {
-			if C.errno == C.EINTR {
+			err_no := sys.last_errno()
+			if err_no == sys.eintr {
 				continue
 			}
-			err_no := C.errno
-			_ = C.close(fd)
-			safe_io_remove_tmp_checked(tmp_path, 'telemetry_ecu.shm')
+			_ = sys.close(fd)
+			telemetry_remove_tmp_checked(tmp_path, 'telemetry_ecu.shm')
 			return error('shm telemetry pwrite failed: ${tmp_path} (errno=${err_no})')
 		}
 		if nw == 0 {
-			_ = C.close(fd)
-			safe_io_remove_tmp_checked(tmp_path, 'telemetry_ecu.shm')
+			_ = sys.close(fd)
+			telemetry_remove_tmp_checked(tmp_path, 'telemetry_ecu.shm')
 			return error('shm telemetry short write: ${written}/${buf.len}')
 		}
 		written += int(nw)
 	}
-	fs_rc := C.fsync(fd)
-	cl_rc := C.close(fd)
+	fs_rc := sys.fsync(fd)
+	cl_rc := sys.close(fd)
 	if fs_rc != 0 || cl_rc != 0 {
-		safe_io_remove_tmp_checked(tmp_path, 'telemetry_ecu.shm')
+		telemetry_remove_tmp_checked(tmp_path, 'telemetry_ecu.shm')
 		return error('shm telemetry fsync/close failed: ${tmp_path}')
 	}
-	if C.rename(&char(tmp_path.str), &char(path.str)) != 0 {
-		err_no := C.errno
-		safe_io_remove_tmp_checked(tmp_path, 'telemetry_ecu.shm')
+	if sys.renameat2(sys.at_fdcwd, tmp_path, sys.at_fdcwd, path, 0) != 0 {
+		err_no := sys.last_errno()
+		telemetry_remove_tmp_checked(tmp_path, 'telemetry_ecu.shm')
 		return error('shm telemetry atomic rename failed: ${tmp_path} -> ${path} (errno=${err_no})')
 	}
 	return path
@@ -1430,35 +1432,4 @@ pub fn (w &KernelCoverageWatchdog) to_detailed_json() string {
 	}
 	sb.write_string('}}')
 	return sb.str()
-}
-
-fn dl_rtld_noload() int {
-	$if linux {
-		return int(C.RTLD_NOLOAD)
-	}
-	return 0
-}
-
-pub const rtld_lazy_flag = int(C.RTLD_LAZY)
-pub const rtld_local_flag = int(C.RTLD_LOCAL)
-pub const rtld_noload_flag = dl_rtld_noload()
-
-pub fn dlopen(filename string, flags int) voidptr {
-	return C.dlopen(&char(filename.str), flags)
-}
-
-pub fn dlsym(handle voidptr, symbol string) voidptr {
-	return C.dlsym(handle, &char(symbol.str))
-}
-
-pub fn dlclose(handle voidptr) int {
-	return C.dlclose(handle)
-}
-
-pub fn chmod(path string, mode u32) int {
-	return C.chmod(&char(path.str), mode)
-}
-
-pub fn geteuid() u32 {
-	return u32(C.geteuid())
 }

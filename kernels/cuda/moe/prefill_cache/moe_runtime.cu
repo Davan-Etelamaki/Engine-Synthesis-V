@@ -839,6 +839,15 @@ static cudaError_t launch_moe_exl3_mixed_cb(
         }
     }
 
+    const int32_t dn_nchunks = (int32_t)(((int64_t)hidden_dim + 127) / 128);
+    const int32_t num_sms = moe_device_sm_count_impl();
+    const int64_t dn_base_ctas = (int64_t)dn_nchunks * (int64_t)top_k * (int64_t)rows;
+    const int32_t dn_split_k =
+        (num_sms >= 160 && dn_base_ctas < num_sms && inter_dim >= 256 && (inter_dim & 127) == 0) ? 2 : 1;
+    if (top_k <= 0 || top_k > 65535 || rows <= 0 || (int64_t)rows * (int64_t)dn_split_k > 65535) {
+        return cudaErrorInvalidValue;
+    }
+
     const bool fuse_dn_suh_decode = (d_down_suh != nullptr && (inter_dim & 127) == 0);
     err = es_internal::launch_moe_gu_decode(
         gate_up_bpw, cb, stream,
@@ -854,11 +863,6 @@ static cudaError_t launch_moe_exl3_mixed_cb(
     float* d_out_f32 = nullptr;
     int* d_done = nullptr;
     float* d_det_partials = nullptr;
-    const int32_t dn_nchunks = (hidden_dim + 127) / 128;
-    const int32_t num_sms = moe_device_sm_count_impl();
-    const int32_t dn_base_ctas = dn_nchunks * top_k * rows;
-    const int32_t dn_split_k =
-        (num_sms >= 160 && dn_base_ctas < num_sms && inter_dim >= 256 && (inter_dim & 127) == 0) ? 2 : 1;
     const bool use_fused_decode_out =
         (rows <= 16 && dn_nchunks <= MOE_DECODE_DONE_CHUNKS && out_elems <= MOE_DECODE_OUT_F32_CAP);
     if (use_fused_decode_out) {
@@ -975,6 +979,7 @@ cudaError_t launch_moe_det_reduce_f16_to_f16(
     cudaStream_t stream)
 {
     if (rows <= 0 || hidden_dim <= 0) return cudaSuccess;
+    if (rows > 65535) return cudaErrorInvalidValue;
     if ((hidden_dim & 7) == 0 &&
         ((((uintptr_t)det_partials) & 15) == 0) &&
         ((((uintptr_t)out_f16) & 15) == 0)) {
@@ -1010,7 +1015,8 @@ cudaError_t launch_moe_svh_scatter_add_padded_f16(
     half* det_partials)
 {
     if (B <= 0 || max_c <= 0) return cudaSuccess;
-    const int32_t hid_blk = (hidden_dim + 511) / 512;
+    const int64_t hid_blk = ((int64_t)hidden_dim + 511) / 512;
+    if (hid_blk <= 0 || hid_blk > 65535) return cudaErrorInvalidValue;
     dim3 scatter_grid((unsigned)(B * max_c), (unsigned)hid_blk, 1);
     moe_svh_scatter_add_padded_f16_kernel<<<scatter_grid, 128, 0, stream>>>(
         down_out, d_weights, sorted_pairs, d_batch_eids, d_batch_pair_off, d_batch_counts,

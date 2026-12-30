@@ -338,6 +338,7 @@ fn (mut m NemoChonkEngine) nc_stage_h2d_slot(need_bytes u64, stream cuda.Stream)
 	if m.aux_ring.armed[slot] {
 		nc_check(cuda.event_synchronize(m.aux_ring.ev[slot]), 'event_synchronize(nc_stage_h2d)')!
 		m.aux_ring.armed[slot] = false
+		m.aux_ring.armed_stream[slot] = unsafe { nil }
 	}
 	if m.aux_ring.pinned[slot] == unsafe { nil } || m.aux_ring.cap[slot] < need_bytes {
 		if m.aux_ring.pinned[slot] != unsafe { nil } {
@@ -357,8 +358,19 @@ fn (mut m NemoChonkEngine) nc_stage_h2d_commit(slot int, dst voidptr, bytes u64,
 	nc_check(cuda.memcpy_async(dst, m.aux_ring.pinned[slot], bytes,
 		cuda.cuda_memcpy_host_to_device, stream), 'memcpy_async(nc_stage_h2d)')!
 	if m.aux_ring.ev[slot] != unsafe { nil } {
-		nc_check(cuda.event_record(m.aux_ring.ev[slot], stream), 'event_record(nc_stage_h2d)')!
+		rc_rec := cuda.event_record(m.aux_ring.ev[slot], stream)
+		if rc_rec != 0 {
+			rc_fb := cuda.stream_synchronize(stream)
+			if rc_fb != 0 {
+				m.aux_ring.pinned[slot] = unsafe { nil }
+				m.aux_ring.cap[slot] = 0
+				m.aux_ring.armed[slot] = false
+				m.aux_ring.armed_stream[slot] = unsafe { nil }
+			}
+			return error('event_record(nc_stage_h2d) failed: rc=${rc_rec} (fallback sync rc=${rc_fb})')
+		}
 		m.aux_ring.armed[slot] = true
+		m.aux_ring.armed_stream[slot] = voidptr(stream)
 	}
 }
 

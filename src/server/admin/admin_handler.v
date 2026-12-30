@@ -11,7 +11,6 @@ import server.image_routes
 import server.infra
 import strings
 import sync
-import sys
 import sys.telemetry
 
 // AdminMetricsSnapshot carries read-only server metrics for AdminHandler routes.
@@ -61,12 +60,12 @@ pub mut:
 	slot_saves                              map[int]string
 	slot_saves_order                        []int
 	slot_save_base_dir                      string
-	p3_state                                &P3CompatState                   = new_p3_compat_state()
-	nvml_probe                              &sys.NvmlProbe                   = unsafe { nil }
-	ecu                                     &sys.AdaptiveEcu                 = unsafe { nil }
-	expert_heat                             &sys.ExpertHeatTracker           = unsafe { nil }
-	expert_heat_map                         &telemetry.ExpertHeatmap               = unsafe { nil }
-	kernel_watchdog                         &sys.KernelCoverageWatchdog      = unsafe { nil }
+	p3_state                                &P3CompatState                    = new_p3_compat_state()
+	nvml_probe                              &telemetry.NvmlProbe              = unsafe { nil }
+	ecu                                     &telemetry.AdaptiveEcu            = unsafe { nil }
+	expert_heat                             &telemetry.ExpertHeatTracker      = unsafe { nil }
+	expert_heat_map                         &telemetry.ExpertHeatmap          = unsafe { nil }
+	kernel_watchdog                         &telemetry.KernelCoverageWatchdog = unsafe { nil }
 	wiring_alarms                           []WiringAlarm
 	cfg_store                               &config.ConfigStore              = unsafe { nil }
 	req_id_state                            &infra.RequestIdStateBox         = unsafe { nil }
@@ -189,7 +188,7 @@ pub fn prometheus_escape_label(s string) string {
 	return sb.str()
 }
 
-pub fn new_admin_handler(nvml_probe &sys.NvmlProbe, ecu &sys.AdaptiveEcu, expert_heat &sys.ExpertHeatTracker, expert_heat_map &telemetry.ExpertHeatmap, kernel_watchdog &sys.KernelCoverageWatchdog) &AdminHandler {
+pub fn new_admin_handler(nvml_probe &telemetry.NvmlProbe, ecu &telemetry.AdaptiveEcu, expert_heat &telemetry.ExpertHeatTracker, expert_heat_map &telemetry.ExpertHeatmap, kernel_watchdog &telemetry.KernelCoverageWatchdog) &AdminHandler {
 	return &AdminHandler{
 		slot_saves:       map[int]string{}
 		slot_saves_order: []int{}

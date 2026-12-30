@@ -1,6 +1,6 @@
 // Scope: White-box unit and adversarial tests for cognition agent safety guards and markdown code-span masking.
-// Targets: ToolLoopDetector, tool_loop_max_keys, CodeFenceTracker, format_error_context_budget, validate_tool_exposure_name, has_unterminated_string, lex_shell_command, redact_outgoing_pii, normalize_post_tool_use_result, mask_markdown_code_spans.
-// Invariants: sorted-key loop detection soft=3/hard=5, bounded eviction at tool_loop_max_keys, code-fence suppression, 256/512 UTF-8 safe error truncation, reserved/banned tool rejection, quote-aware shell lexing, outgoing PII masking, is_error never masked.
+// Targets: ToolLoopDetector, tool_loop_max_keys, CodeFenceTracker, format_error_context_budget, validate_tool_exposure_name, has_unterminated_string, lex_shell_command, redact_outgoing_pii, normalize_post_tool_use_result, mask_markdown_code_spans, compile_thompson_nfa, ThompsonNfa.search.
+// Invariants: sorted-key loop detection soft=3/hard=5, bounded eviction at tool_loop_max_keys, code-fence suppression, 256/512 UTF-8 safe error truncation, reserved/banned tool rejection, quote-aware shell lexing, outgoing PII masking, is_error never masked, dangling backslash escapes fail closed, start anchor enforces pos==0.
 module parser
 
 fn test_tool_loop_detector_sorted_keys_and_thresholds() {
@@ -121,4 +121,56 @@ fn test_mask_markdown_code_spans_fence_vs_double_backtick() {
 	masked_inline := mask_markdown_code_spans(inline_bt)
 	assert !masked_inline.contains('tok')
 	assert masked_inline.contains('keep_inline')
+}
+
+fn test_thompson_nfa_dangling_escape_and_start_anchor() {
+	// Trailing lone backslash sets c.pos == c.pattern.len and must fail closed with dangling-escape error.
+	mut esc_err := ''
+	if _ := compile_thompson_nfa('abc\\') {
+		assert false, 'expected trailing backslash to fail closed'
+	} else {
+		esc_err = err.msg()
+	}
+	assert esc_err == 'thompson_nfa_dangling_escape', 'unexpected error: ${esc_err}'
+
+	mut solo_err := ''
+	if _ := compile_thompson_nfa('\\') {
+		assert false, 'expected lone backslash to fail closed'
+	} else {
+		solo_err = err.msg()
+	}
+	assert solo_err == 'thompson_nfa_dangling_escape', 'unexpected error: ${solo_err}'
+
+	// Escaped backslash immediately before end of pattern succeeds and matches literal '\'.
+	lit_bs := compile_thompson_nfa('a\\\\') or { panic(err) }
+	assert lit_bs.search('a\\').matched
+	assert !lit_bs.search('ab').matched
+
+	// Start anchor must traverse from pos==0 and reject matches starting at pos>0.
+	anchored := compile_thompson_nfa('^foo$') or { panic(err) }
+	assert anchored.search('foo').matched
+	assert !anchored.search('xfoo').matched
+	assert !anchored.search('foox').matched
+
+	// Anchored pattern with empty-match branch traverses anchor_start even when repeated at pos==0.
+	anc_opt := compile_thompson_nfa('^a?b') or { panic(err) }
+	assert anc_opt.search('b').matched
+	assert anc_opt.search('ab').matched
+	assert !anc_opt.search('xb').matched
+
+	// State index 0 is valid (sentinel is -1), so anchor_start -> state 0 must transition at pos==0.
+	idx0_nfa := ThompsonNfa{
+		pattern: '^'
+		start:   1
+		states:  [
+			NfaState{
+				kind: .match_state
+			},
+			NfaState{
+				kind: .anchor_start
+				out:  0
+			},
+		]
+	}
+	assert idx0_nfa.search('').matched
 }

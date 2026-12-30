@@ -6,6 +6,7 @@ import scheduler.infra
 import sync
 import sync.stdatomic
 import sys
+import sys.telemetry
 import time
 
 const idle_burst_coalesce_ns = i64(150_000)
@@ -139,10 +140,10 @@ mut:
 	checkpointed map[int]bool
 	forced_debt  i64 // atomic unresolved §2 preemption debt
 	adm                      &infra.AdmissionAccounting = unsafe { nil } // owner-thread-only (I5)
-	ecu                      sys.AdaptiveEcu
-	nvml                     sys.NvmlProbe
+	ecu                      telemetry.AdaptiveEcu
+	nvml                     telemetry.NvmlProbe
 	nvml_cache_mu            sync.Mutex
-	nvml_cached_sample       sys.NvmlSample
+	nvml_cached_sample       telemetry.NvmlSample
 	nvml_cached_ram_avail    u64
 	nvml_cached_ram_total    u64
 	nvml_refresh_inflight    bool
@@ -150,7 +151,7 @@ mut:
 	nvml_sampler_stop        chan bool
 	nvml_sampler_done        chan bool
 	nvml_sampler_interval_ms i64 = 2000
-	ecu_last_action          sys.EcuAction
+	ecu_last_action          telemetry.EcuAction
 	// Double-buffered overlap scheduler (D8-01) and pre-admission cancel set (D8-04).
 	overlap             infra.OverlapScheduler
 	last_host_launch_ns   i64
@@ -535,7 +536,7 @@ fn (mut o OwnerLoop) start_nvml_sampler() {
 }
 
 // read_nvml_sample_cached returns the latest cached NVML sample without spawning threads.
-pub fn (mut o OwnerLoop) read_nvml_sample_cached() sys.NvmlSample {
+pub fn (mut o OwnerLoop) read_nvml_sample_cached() telemetry.NvmlSample {
 	o.nvml_cache_mu.@lock()
 	samp := o.nvml_cached_sample
 	o.nvml_cache_mu.unlock()
@@ -959,7 +960,7 @@ fn (mut o OwnerLoop) run() {
 		}
 		cur_step_pre := stdatomic.load_i64(&o.step_no)
 		if cur_step_pre > 0 && (cur_step_pre % 16) == 0 && has_snap_cfg {
-			o.ecu.mode = sys.parse_power_mode(snap_cfg.power_mode)
+			o.ecu.mode = telemetry.parse_power_mode(snap_cfg.power_mode)
 			samp := o.read_nvml_sample_cached()
 			if samp.available && samp.temp_c > 0 {
 				mut has_pre := false
@@ -983,7 +984,7 @@ fn (mut o OwnerLoop) run() {
 		}
 		// 2b. Pre-admission cancel pruning (D8-04) and late-commit overlap pacing
 		// before building StepCtx.
-		if o.last_step_dur_ns > 0 && o.waiting.len == 0 && unsafe { o.sched.jobs.len > 0 } {
+		if o.waiting.len == 0 && unsafe { o.sched.jobs.len > 0 } {
 			rem_ns := o.last_step_dur_ns - o.last_lead_ns
 			if o.overlap.can_late_commit_prompt(rem_ns, o.last_host_launch_ns, o.last_step_dur_ns) {
 				if o.drain_inbox() && !o.alive {

@@ -126,6 +126,7 @@ es_status_t gdn_launch_commit_f32(
     const int32_t* d_slots, int32_t bsz, int32_t slots, int32_t num_gdn_layers,
     int64_t conv_per_ls, int64_t ssm_per_ls, cudaStream_t cu_stream)
 {
+    if (bsz <= 0 || bsz > 65535) return ES_ERR_INVALID_ARG;
     int commit_ctas = num_gdn_layers * 8;
     if (commit_ctas > 288) commit_ctas = 288;
     if (commit_ctas < 1) commit_ctas = 1;
@@ -148,6 +149,7 @@ es_status_t gdn_launch_commit_f16state(
     const int32_t* d_slots, int32_t bsz, int32_t slots, int32_t num_gdn_layers,
     int64_t conv_per_ls, int64_t ssm_per_ls, cudaStream_t cu_stream)
 {
+    if (bsz <= 0 || bsz > 65535) return ES_ERR_INVALID_ARG;
     int commit_ctas = num_gdn_layers * 8;
     if (commit_ctas > 288) commit_ctas = 288;
     if (commit_ctas < 1) commit_ctas = 1;

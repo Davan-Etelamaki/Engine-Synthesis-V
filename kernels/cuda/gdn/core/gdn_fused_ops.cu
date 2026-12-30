@@ -393,7 +393,7 @@ es_status_t es_gdn_deferred_replay_flush_f32(
     es_stream_t stream)
 {
     if (!S || !q_log || !k_log || !v_log || !g_log || !b_log ||
-        n_accepted < 0 || H <= 0 || Dk <= 0 || (Dk & (Dk - 1)) != 0 || Dk > GDN_MAX_D || Dv <= 0) {
+        n_accepted < 0 || H <= 0 || Dk <= 0 || (Dk & (Dk - 1)) != 0 || Dk > GDN_MAX_D || Dv <= 0 || Dv > 65535) {
         return ES_ERR_INVALID_ARG;
     }
     if (n_accepted == 0) return ES_OK;
@@ -428,11 +428,12 @@ es_status_t es_gdn_tree_spec_conv_verify_f32(
 {
     if (!x_tree || !conv_state || !conv_w || !conv_out_tree || !S_root || !S_tree ||
         !q_tree || !k_tree || !v_tree || !g_tree || !b_tree || !parent_idx || !y_tree ||
-        N <= 0 || C <= 0 || K <= 1 || H <= 0 || Dk <= 0 || (Dk & (Dk - 1)) != 0 || Dk > GDN_MAX_D || Dv <= 0) {
+        N <= 0 || C <= 0 || K <= 1 || H <= 0 || Dk <= 0 || (Dk & (Dk - 1)) != 0 || Dk > GDN_MAX_D || Dv <= 0 || Dv > 65535) {
         return ES_ERR_INVALID_ARG;
     }
     cudaStream_t cu_stream = (cudaStream_t)stream;
-    const int c_blocks = (C + 127) / 128;
+    const int64_t c_blocks = ((int64_t)C + 127) / 128;
+    if (c_blocks <= 0 || c_blocks > 65535) return ES_ERR_INVALID_ARG;
     gdn_tree_spec_conv_f32_kernel<<<dim3((unsigned int)N, (unsigned int)c_blocks, 1u), 128u, 0, cu_stream>>>(
         x_tree, conv_state, conv_w, parent_idx, conv_out_tree, N, C, K);
     if (cudaGetLastError() != cudaSuccess) return ES_ERR_CUDA;
@@ -459,7 +460,7 @@ es_status_t es_gdn_chunk32_bf16_splitk_wy_f32(
     es_stream_t stream)
 {
     if (!S || !q_bf16 || !k_bf16 || !v_bf16 || !g_f32 || !b_f32 || !y_out ||
-        T <= 0 || H <= 0 || Dk <= 0 || Dk > GDN_MAX_D || Dv <= 0) {
+        T <= 0 || H <= 0 || Dk <= 0 || Dk > GDN_MAX_D || Dv <= 0 || Dv > 65535) {
         return ES_ERR_INVALID_ARG;
     }
     gdn_chunk32_bf16_splitk_wy_kernel<<<
@@ -486,7 +487,7 @@ es_status_t es_gdn_per_key_channel_decay_pdl_f32(
     es_stream_t stream)
 {
     if (!S || !q || !k || !v || !g_kc || !beta || !y_out ||
-        H <= 0 || Dk <= 0 || (Dk & (Dk - 1)) != 0 || Dk > GDN_MAX_D || Dv <= 0) {
+        H <= 0 || Dk <= 0 || (Dk & (Dk - 1)) != 0 || Dk > GDN_MAX_D || Dv <= 0 || Dv > 65535) {
         return ES_ERR_INVALID_ARG;
     }
     cudaError_t err = gdn_launch_kernel_pdl(

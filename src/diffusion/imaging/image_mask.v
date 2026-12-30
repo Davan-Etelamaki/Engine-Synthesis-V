@@ -957,11 +957,13 @@ pub fn prepare_tiled_upscale_tile(tile_px core.DecodedPixels, spec core.TileSpec
 	t_box := core.InpaintCropBox{ x: spec.x, y: spec.y, w: spec.w, h: spec.h }
 	mut t_mask := work_mask
 	if wm := work_mask {
+		mask_validate_decoded(&wm, 'work_mask')!
 		fit_m := if wm.width != canvas_w || wm.height != canvas_h {
 			mask_resize_bilinear(&wm, canvas_w, canvas_h)
 		} else {
 			wm
 		}
+		mask_validate_decoded(&fit_m, 'work_mask')!
 		t_mask = crop_pixels(&fit_m, t_box)!
 	}
 	mut t_ctrl := crop_control_maps_for_box(work_ctrl_maps, t_box, canvas_w, canvas_h)!

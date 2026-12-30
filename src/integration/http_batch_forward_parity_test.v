@@ -16,7 +16,6 @@ import scheduler.core as sched_core
 import server.http as srv_http
 import server.infra
 import storage
-import sys
 import sys.telemetry
 import tokenizer
 import cognition.grammar
@@ -124,8 +123,8 @@ fn test_batch_forward_excludes_unsafe_lanes_and_skips_cancelled() {
 		kv_synced_len: 3
 	}
 
-	mut watchdog := &sys.KernelCoverageWatchdog{}
-	mut heat := &sys.ExpertHeatTracker{}
+	mut watchdog := &telemetry.KernelCoverageWatchdog{}
+	mut heat := &telemetry.ExpertHeatTracker{}
 	mut heat_map_val := telemetry.new_expert_heatmap(1, 1)
 	heat_map := &heat_map_val
 	mut metrics := &infra.ServerMetrics{}
@@ -213,8 +212,8 @@ fn test_batch_forward_hetero_decision_only_and_normal_lane() {
 	}
 
 	mut fb := &FallbackCounter{}
-	mut watchdog := &sys.KernelCoverageWatchdog{}
-	mut heat := &sys.ExpertHeatTracker{}
+	mut watchdog := &telemetry.KernelCoverageWatchdog{}
+	mut heat := &telemetry.ExpertHeatTracker{}
 	mut heat_map_val := telemetry.new_expert_heatmap(1, 1)
 	heat_map := &heat_map_val
 	mut metrics := &infra.ServerMetrics{}
@@ -313,8 +312,8 @@ fn test_batch_forward_mrope_and_template_ff_exclusion_multistep() {
 	}
 
 	mut fb := &FallbackCounter{}
-	mut watchdog := &sys.KernelCoverageWatchdog{}
-	mut heat := &sys.ExpertHeatTracker{}
+	mut watchdog := &telemetry.KernelCoverageWatchdog{}
+	mut heat := &telemetry.ExpertHeatTracker{}
 	mut heat_map_val := telemetry.new_expert_heatmap(1, 1)
 	heat_map := &heat_map_val
 	mut metrics := &infra.ServerMetrics{}
@@ -458,8 +457,8 @@ fn test_batch_forward_nemochonk_prefix_hit_both_initial_restore() {
 	}
 
 	mut fb := &FallbackCounter{}
-	mut watchdog := &sys.KernelCoverageWatchdog{}
-	mut heat := &sys.ExpertHeatTracker{}
+	mut watchdog := &telemetry.KernelCoverageWatchdog{}
+	mut heat := &telemetry.ExpertHeatTracker{}
 	mut heat_map_val := telemetry.new_expert_heatmap(1, 1)
 	heat_map := &heat_map_val
 	mut metrics := &infra.ServerMetrics{}
@@ -555,8 +554,8 @@ fn test_batch_forward_needle_position_routing_and_state_invariance() {
 	}
 
 	mut fb := &FallbackCounter{}
-	mut watchdog := &sys.KernelCoverageWatchdog{}
-	mut heat := &sys.ExpertHeatTracker{}
+	mut watchdog := &telemetry.KernelCoverageWatchdog{}
+	mut heat := &telemetry.ExpertHeatTracker{}
 	mut heat_map_val := telemetry.new_expert_heatmap(1, 1)
 	heat_map := &heat_map_val
 	mut metrics := &infra.ServerMetrics{}

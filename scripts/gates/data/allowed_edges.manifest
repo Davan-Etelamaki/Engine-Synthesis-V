@@ -4,7 +4,7 @@
 # zero_range_grants: true
 # schema: src_pkg<TAB>dst_pkg (exact single-edge grants only; no wildcards, braces, or ranges)
 #
-# Exact live acyclic production DAG (75 packages, 436 edges, 0 SCC cycles).
+# Exact live acyclic production DAG (75 packages, 437 edges, 0 SCC cycles).
 # All legacy substrate entries and TEMP_PRESPLIT_COMPAT sections retired.
 # Known live cross-edges retained verbatim to match current src/ without illegal edges:
 #   - config -> contracts (L0 -> L0 DTO types; src/config/runtime_config*.v)
@@ -241,7 +241,7 @@ scheduler	scheduler/infra
 scheduler	scheduler/policy
 scheduler	tokenizer
 
-# L4: scheduler/core (17 edges)
+# L4: scheduler/core (18 edges)
 scheduler/core	cognition/policy
 scheduler/core	config
 scheduler/core	contracts
@@ -259,6 +259,7 @@ scheduler/core	recovery
 scheduler/core	scheduler/infra
 scheduler/core	scheduler/policy
 scheduler/core	sys
+scheduler/core	sys/telemetry
 
 # L4: scheduler/infra (8 edges)
 scheduler/infra	config

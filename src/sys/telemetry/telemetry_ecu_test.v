@@ -1,8 +1,8 @@
-// Scope: L1 sys NVML desktop gate, SHM telemetry, profiler config, adaptive ECU thresholds, heat/entropy, and coverage watchdog.
-// Targets: nvml_allowed, NvmlProbeConfig, NvmlProbe, RuntimeDirConfig, ProfilerConfig, write_shm_telemetry, read_shm_telemetry,
+// Scope: L1 sys/telemetry NVML desktop gate, SHM telemetry, adaptive ECU thresholds, heat/entropy, and coverage watchdog.
+// Targets: nvml_allowed, NvmlProbeConfig, NvmlProbe, RuntimeDirConfig, write_shm_telemetry, read_shm_telemetry,
 //          shm_telemetry_dir, parse_power_mode, AdaptiveEcu, new_expert_heat_tracker, KernelCoverageWatchdog.
 // Invariants: NVML disabled cleanly by config, atomic SHM telemetry round-trip, and exact thermal/entropy bounds.
-module sys
+module telemetry
 
 import math
 import os
@@ -174,30 +174,22 @@ fn test_shm_telemetry_dir_config_and_fallback() {
 	assert shm_telemetry_dir_with_config(RuntimeDirConfig{}).starts_with('/dev/shm/esv-')
 }
 
-fn test_profiler_config_nvtx_gate() {
-	mut p_off := new_stage_profiler_with_config(false, ProfilerConfig{
-		enable_nvtx: false
-	})
+fn test_init_once_nvml_and_shm_telemetry() {
+	tmp_dir := os.join_path(os.temp_dir(), 'esv_shm_init_once_${os.getpid()}')
+	os.rmdir_all(tmp_dir) or {}
+	os.mkdir_all(tmp_dir) or { panic(err) }
 	defer {
-		p_off.nvtx.close()
+		os.rmdir_all(tmp_dir) or {}
 	}
-	assert !p_off.nvtx.enabled
-
-	mut p_on := new_stage_profiler_with_config(false, ProfilerConfig{
-		enable_nvtx: true
-	})
-	defer {
-		p_on.nvtx.close()
-	}
-	assert p_on.nvtx.enabled
-
-	mut t_direct := new_nvtx_tracer_with_config(false, ProfilerConfig{
-		enable_nvtx: true
-	})
-	defer {
-		t_direct.close()
-	}
-	assert t_direct.enabled
+	configure_nvml_probe(NvmlProbeConfig{ disable_nvml: true })
+	_ = desktop_compositor_present()
+	assert !nvml_allowed()
+	configure_runtime_dir(RuntimeDirConfig{ xdg_runtime_dir: tmp_dir })
+	assert shm_telemetry_dir().ends_with('engine-synthesis-shm')
+	assert shm_telemetry_path(18888).contains('esv_telemetry_18888.shm')
+	wrote_shm := write_shm_telemetry(18888, '{"ok":true}') or { panic(err) }
+	assert wrote_shm.len > 0
+	assert (read_shm_telemetry(18888) or { panic(err) }) == '{"ok":true}'
 }
 
 fn test_tegra_sm87_sysfs_fallback_and_ecu_throttle() {

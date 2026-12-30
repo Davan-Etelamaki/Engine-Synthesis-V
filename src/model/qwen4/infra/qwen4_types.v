@@ -765,11 +765,12 @@ pub:
 @[heap]
 pub struct AuxH2dRing {
 pub mut:
-	pinned   [8]voidptr
-	cap      [8]u64
-	ev       [8]cuda.Event
-	armed    [8]bool
-	ring_idx int
+	pinned       [8]voidptr
+	cap          [8]u64
+	ev           [8]cuda.Event
+	armed        [8]bool
+	armed_stream [8]voidptr
+	ring_idx     int
 }
 
 @[heap]

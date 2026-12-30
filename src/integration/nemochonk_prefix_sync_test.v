@@ -13,7 +13,6 @@ import scheduler.core as sched_core
 import server.http as srv_http
 import server.infra
 import storage
-import sys
 import sys.telemetry
 import tokenizer
 
@@ -88,8 +87,8 @@ fn test_batch_forward_allows_advanced_kv_synced_len_and_catches_initial_mismatch
 	fwd_state.jobs[39] = srv_http.JobForwardState{
 		kv_synced_len: 40704
 	}
-	mut watchdog := &sys.KernelCoverageWatchdog{}
-	mut heat := &sys.ExpertHeatTracker{}
+	mut watchdog := &telemetry.KernelCoverageWatchdog{}
+	mut heat := &telemetry.ExpertHeatTracker{}
 	mut heat_map_val := telemetry.new_expert_heatmap(1, 1)
 	heat_map := &heat_map_val
 	mut metrics := &infra.ServerMetrics{}

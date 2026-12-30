@@ -1059,11 +1059,13 @@ static cudaError_t launch_moe_gu_decode_evict(
     const uint8_t* d_gate_bpw, const uint8_t* d_up_bpw,
     const void* const* d_down_suh = nullptr)
 {
-    int32_t gu_nblocks = (inter_dim + 127) / 128;
-    int32_t gu_sk_nblocks = (inter_dim + 63) / 64;
-    int32_t base_ctas = gu_nblocks * top_k * rows;
-    if (gu_sk_nblocks * top_k * rows * 2 >= 376 && base_ctas <= MOE_GU_SPLITK_DONE_CAP &&
+    if (top_k <= 0 || top_k > 65535 || rows <= 0 || rows > 65535) return cudaErrorInvalidValue;
+    const int64_t gu_nblocks = ((int64_t)inter_dim + 127) / 128;
+    const int64_t gu_sk_nblocks = ((int64_t)inter_dim + 63) / 64;
+    const int64_t base_ctas = gu_nblocks * (int64_t)top_k * (int64_t)rows;
+    if (gu_sk_nblocks * (int64_t)top_k * (int64_t)rows * 2 >= 376 && base_ctas <= MOE_GU_SPLITK_DONE_CAP &&
         hidden_dim >= 512 && (hidden_dim & 127) == 0 &&
+        (int64_t)rows * 2 <= 65535 &&
         (size_t)rows * (size_t)top_k * 2 * (size_t)inter_dim <= MOE_SPLITK_PARTIALS_CAP) {
         constexpr int SPLIT_K = 1;
         es_internal::MoeStaticBufs sbufs{};
@@ -1081,13 +1083,14 @@ static cudaError_t launch_moe_gu_decode_evict(
             d_up_trellis, d_up_suh, d_up_svh,
             d_partials, d_done, act_buf, hidden_dim, inter_dim, top_k, d_gate_bpw, d_up_bpw, d_down_suh);
     }
-    const int32_t num_sms = moe_gu_device_sm_count();
-    const int32_t sk2_ctas = gu_sk_nblocks * top_k * rows * 4;
+    const int64_t num_sms = moe_gu_device_sm_count();
+    const int64_t sk2_ctas = gu_sk_nblocks * (int64_t)top_k * (int64_t)rows * 4;
     const bool prefer_sk4_high_sm =
         (num_sms >= 160 && sk2_ctas < num_sms * 2 && base_ctas <= 256 &&
          hidden_dim >= 512 && (hidden_dim & 127) == 0 &&
          (size_t)rows * (size_t)top_k * 4 * 2 * (size_t)inter_dim <= MOE_SPLITK_PARTIALS_CAP);
     if (!prefer_sk4_high_sm && base_ctas >= 32 && base_ctas <= 1024 && hidden_dim >= 1024 && (hidden_dim & 127) == 0 &&
+        (int64_t)rows * 4 <= 65535 &&
         (size_t)rows * (size_t)top_k * 2 * 2 * (size_t)inter_dim <= MOE_SPLITK_PARTIALS_CAP) {
         constexpr int SPLIT_K = 2;
         es_internal::MoeStaticBufs sbufs{};
@@ -1107,7 +1110,8 @@ static cudaError_t launch_moe_gu_decode_evict(
     }
     constexpr int SPLIT_K = 4;
     size_t need_floats = (size_t)rows * (size_t)top_k * (size_t)SPLIT_K * 2 * (size_t)inter_dim;
-    if (base_ctas <= 256 && hidden_dim >= 512 && (hidden_dim & 127) == 0 && need_floats <= MOE_SPLITK_PARTIALS_CAP) {
+    if (base_ctas <= 256 && hidden_dim >= 512 && (hidden_dim & 127) == 0 &&
+        (int64_t)rows * 8 <= 65535 && need_floats <= MOE_SPLITK_PARTIALS_CAP) {
         es_internal::MoeStaticBufs sbufs{};
         if (!es_internal::get_moe_static_bufs_stream(&sbufs, stream)) return cudaErrorInvalidSymbol;
         int* d_done = moe_gu_get_splitk_done_stream(stream);

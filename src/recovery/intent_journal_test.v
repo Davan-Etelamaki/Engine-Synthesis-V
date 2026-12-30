@@ -5,6 +5,29 @@
 module recovery
 
 import os
+import sys
+
+#include <unistd.h>
+
+fn C.dup(oldfd i32) i32
+fn C.dup2(oldfd i32, newfd i32) i32
+
+fn encode_test_wal_record_v1(rec_kind u8, op_kind u8, tx_id u64, payload []u8) []u8 {
+	mut rec := []u8{cap: intent_rec_hdr_len + payload.len + intent_rec_crc_len}
+	rec << rec_kind
+	rec << op_kind
+	wal_append_u32_le(mut rec, u32(payload.len))
+	wal_append_u64_le(mut rec, tx_id)
+	rec << payload
+	wal_append_u32_le(mut rec, sys.crc32c(rec))
+	return rec
+}
+
+fn build_raw_wal_header_v1() []u8 {
+	mut raw := intent_wal_magic.bytes()
+	wal_append_u32_le(mut raw, intent_wal_v1_version)
+	return raw
+}
 
 fn make_temp_wal_path(tag string) string {
 	dir := os.join_path(os.temp_dir(), 'es_intent_wal_test_${os.getpid()}_${tag}')
@@ -284,10 +307,15 @@ fn build_raw_wal_header() []u8 {
 }
 
 fn append_raw_wal_rec_hdr(mut raw []u8, kind u8, op u8, plen u32, tx_id u64) {
-	raw << kind
-	raw << op
-	wal_append_u32_le(mut raw, plen)
-	wal_append_u64_le(mut raw, tx_id)
+	mut hdr := []u8{cap: intent_rec_v2_hdr_len}
+	hdr << kind
+	hdr << op
+	wal_append_u32_le(mut hdr, plen)
+	wal_append_u64_le(mut hdr, tx_id)
+	wal_append_u32_le(mut hdr, u32(0)) // prev_crc at genesis
+	hdr_crc := sys.crc32c(hdr)
+	wal_append_u32_le(mut hdr, hdr_crc)
+	raw << hdr
 }
 
 struct WalBadCase {
@@ -324,9 +352,9 @@ fn test_intent_journal_truncated_begin_prefix_and_directory_read_error() {
 	wal_append_u32_le(mut valid_torn, u32(1))
 	os.write_file_array(path, valid_torn) or { panic(err) }
 	rep := recover_intent_journal(path) or { panic(err) }
-	assert rep.torn_tail_bytes == u64(intent_rec_hdr_len + 14)
+	assert rep.torn_tail_bytes == u64(intent_rec_v2_hdr_len + 14)
 
-	// Mismatched declared plen=16 vs 12+1+1+1=15 must fail closed.
+	// Mismatched declared plen=16 vs 12+1+1+1=15 (even with matching header_crc32c) must fail closed.
 	mut bad_mismatch := build_raw_wal_header()
 	append_raw_wal_rec_hdr(mut bad_mismatch, wal_rec_begin, u8(IntentOpKind.state_mutation), u32(16),
 		u64(1))
@@ -419,7 +447,8 @@ fn test_intent_journal_invalid_op_raw_abort_cap_and_broken_backup() {
 	bad_op_path := os.join_path(dir, 'bad_op.wal')
 	mut bad_op := build_raw_wal_header()
 	bad_payload := encode_begin_payload('k', 'b'.bytes(), 'a'.bytes())
-	bad_op << encode_wal_record(wal_rec_begin, u8(255), u64(1), bad_payload)
+	bad_op_rec, _ := encode_wal_record_v2(wal_rec_begin, u8(255), u64(1), u32(0), bad_payload)
+	bad_op << bad_op_rec
 	os.write_file_array(bad_op_path, bad_op) or { panic(err) }
 	mut bad_op_err := ''
 	_ := recover_intent_journal(bad_op_path) or {
@@ -442,8 +471,9 @@ fn test_intent_journal_invalid_op_raw_abort_cap_and_broken_backup() {
 	// 3. Oversized wal_rec_abort reason is rejected on replay; abort_intent caps writes cleanly.
 	abort_bad_path := os.join_path(dir, 'bad_abort.wal')
 	mut bad_abort := build_raw_wal_header()
-	bad_abort << encode_wal_record(wal_rec_abort, u8(IntentOpKind.state_mutation), u64(1),
-		[]u8{len: int(intent_max_abort_reason_bytes) + 1, init: u8(`x`)})
+	bad_abort_rec, _ := encode_wal_record_v2(wal_rec_abort, u8(IntentOpKind.state_mutation), u64(1),
+		u32(0), []u8{len: int(intent_max_abort_reason_bytes) + 1, init: u8(`x`)})
+	bad_abort << bad_abort_rec
 	os.write_file_array(abort_bad_path, bad_abort) or { panic(err) }
 	mut abort_err := ''
 	_ := recover_intent_journal(abort_bad_path) or {
@@ -515,4 +545,275 @@ fn test_intent_journal_invalid_op_raw_abort_cap_and_broken_backup() {
 	assert big_err.contains('byte cap'), 'got: ${big_err}'
 	assert os.exists('${big_path}.broken')
 	assert os.file_size('${big_path}.broken') == u64(intent_max_broken_backup_bytes)
+}
+
+fn test_intent_wal_v1_backward_read_and_upgrade_to_v2() {
+	dir := os.join_path(os.temp_dir(), 'es_intent_wal_v1_compat_${os.getpid()}')
+	os.rmdir_all(dir) or {}
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	v1_path := os.join_path(dir, 'legacy_v1.wal')
+	mut raw_v1 := build_raw_wal_header_v1()
+	p1 := encode_begin_payload('k_old', 'b0'.bytes(), 'a0'.bytes())
+	raw_v1 << encode_test_wal_record_v1(wal_rec_begin, u8(IntentOpKind.state_mutation), u64(1), p1)
+	raw_v1 << encode_test_wal_record_v1(wal_rec_commit, u8(IntentOpKind.state_mutation), u64(1),
+		[]u8{})
+	p2 := encode_begin_payload('k_open', 'b1'.bytes(), 'a1'.bytes())
+	raw_v1 << encode_test_wal_record_v1(wal_rec_begin, u8(IntentOpKind.quarantine_file), u64(2),
+		p2)
+	os.write_file_array(v1_path, raw_v1) or { panic(err) }
+
+	// Pure read-only recovery of legacy v1 WAL succeeds and preserves LIFO rollback.
+	rep_v1 := recover_intent_journal(v1_path) or { panic(err) }
+	assert rep_v1.wal_version == intent_wal_v1_version
+	assert rep_v1.committed_txs.len == 1 && rep_v1.committed_txs[0].target_key == 'k_old'
+	assert rep_v1.rollback_plan.len == 1 && rep_v1.rollback_plan[0].target_key == 'k_open'
+	assert rep_v1.torn_tail_bytes == 0
+
+	// Opening clean v1 WAL via new_intent_journal upgrades atomically to v2 without a .broken backup.
+	mut j := new_intent_journal(v1_path) or { panic(err) }
+	assert !os.exists('${v1_path}.broken'), 'clean v1->v2 upgrade must not emit .broken backup'
+	tx3 := j.begin_intent(.state_mutation, 'k_v2', 'b2'.bytes(), 'a2'.bytes()) or { panic(err) }
+	j.commit_intent(tx3) or { panic(err) }
+	rep_v2 := recover_intent_journal(v1_path) or { panic(err) }
+	assert rep_v2.wal_version == intent_wal_version
+	assert rep_v2.committed_txs.len == 2
+	assert rep_v2.committed_txs[0].target_key == 'k_old'
+	assert rep_v2.committed_txs[1].target_key == 'k_v2'
+	assert rep_v2.rollback_plan.len == 1 && rep_v2.rollback_plan[0].target_key == 'k_open'
+	assert rep_v2.torn_tail_bytes == 0
+
+	// Legacy v1 WAL with a torn tail saves exact .broken backup and upgrades atomically to v2.
+	v1_torn_path := os.join_path(dir, 'legacy_v1_torn.wal')
+	mut raw_v1_torn := raw_v1.clone()
+	raw_v1_torn << [u8(wal_rec_begin), u8(IntentOpKind.state_mutation), 32, 0, 0, 0, 0xaa]
+	os.write_file_array(v1_torn_path, raw_v1_torn) or { panic(err) }
+	mut jt := new_intent_journal(v1_torn_path) or { panic(err) }
+	assert os.exists('${v1_torn_path}.broken')
+	assert (os.read_bytes('${v1_torn_path}.broken') or { panic(err) }) == raw_v1_torn
+	tx4 := jt.begin_intent(.state_mutation, 'k_after_torn', 'b3'.bytes(), 'a3'.bytes()) or {
+		panic(err)
+	}
+	jt.commit_intent(tx4) or { panic(err) }
+	rep_v1t := recover_intent_journal(v1_torn_path) or { panic(err) }
+	assert rep_v1t.wal_version == intent_wal_version
+	assert rep_v1t.torn_tail_bytes == 0
+	assert rep_v1t.committed_txs.len == 2
+	assert rep_v1t.committed_txs[1].target_key == 'k_after_torn'
+}
+
+fn test_intent_wal_v2_h33_plen_tamper_and_prev_crc_chain_sabotage() {
+	dir := os.join_path(os.temp_dir(), 'es_intent_wal_v2_h33_${os.getpid()}')
+	os.rmdir_all(dir) or {}
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	// Construct a valid 4-record v2 WAL manually to pinpoint exact record byte offsets.
+	p1 := encode_begin_payload('slot_a', 'old_a'.bytes(), 'new_a'.bytes())
+	r1, c1 := encode_wal_record_v2(wal_rec_begin, u8(IntentOpKind.state_mutation), u64(1), u32(0),
+		p1)
+	r2, c2 := encode_wal_record_v2(wal_rec_commit, u8(IntentOpKind.state_mutation), u64(1), c1,
+		[]u8{})
+	p3 := encode_begin_payload('slot_b', 'old_b'.bytes(), 'new_b'.bytes())
+	r3, c3 := encode_wal_record_v2(wal_rec_begin, u8(IntentOpKind.fault_job), u64(2), c2, p3)
+	r4, _ := encode_wal_record_v2(wal_rec_commit, u8(IntentOpKind.fault_job), u64(2), c3, []u8{})
+
+	mut full := build_raw_wal_header()
+	full << r1
+	full << r2
+	full << r3
+	full << r4
+	path := os.join_path(dir, 'v2.wal')
+	os.write_file_array(path, full) or { panic(err) }
+	ok_rep := recover_intent_journal(path) or { panic(err) }
+	assert ok_rep.wal_version == intent_wal_version
+	assert ok_rep.committed_txs.len == 2
+
+	// 1. H33: mid-stream plen tamper (even inflating plen beyond EOF) is rejected by header_crc32c.
+	mut bad_plen_mid := full.clone()
+	bad_plen_mid[intent_wal_header_len + 2] ^= u8(0x04)
+	os.write_file_array(path, bad_plen_mid) or { panic(err) }
+	mut plen_mid_err := ''
+	_ := recover_intent_journal(path) or {
+		plen_mid_err = err.msg()
+		JournalRecoveryReport{}
+	}
+	assert plen_mid_err.contains('header CRC32C mismatch'), 'got: ${plen_mid_err}'
+
+	// 2. H33: tail record plen tamper (looks truncated under v1!) MUST fail closed under v2.
+	r3_off := intent_wal_header_len + r1.len + r2.len
+	mut bad_plen_tail := full[..r3_off + r3.len].clone()
+	bad_plen_tail[r3_off + 2] = u8(0xfe)
+	bad_plen_tail[r3_off + 3] = u8(0x00)
+	os.write_file_array(path, bad_plen_tail) or { panic(err) }
+	mut plen_tail_err := ''
+	_ := recover_intent_journal(path) or {
+		plen_tail_err = err.msg()
+		JournalRecoveryReport{}
+	}
+	assert plen_tail_err.contains('header CRC32C mismatch'), 'got: ${plen_tail_err}'
+
+	// 3. Dropped/deleted middle record (r1,r2 removed, leaving valid r3,r4) fails prev_crc check.
+	mut deleted_mid := build_raw_wal_header()
+	deleted_mid << r3
+	deleted_mid << r4
+	os.write_file_array(path, deleted_mid) or { panic(err) }
+	mut del_err := ''
+	_ := recover_intent_journal(path) or {
+		del_err = err.msg()
+		JournalRecoveryReport{}
+	}
+	assert del_err.contains('prev_crc chain mismatch'), 'got: ${del_err}'
+
+	// 4. Spliced foreign record with valid header_crc32c and full crc32c fails prev_crc check.
+	foreign_r, _ := encode_wal_record_v2(wal_rec_begin, u8(IntentOpKind.state_mutation), u64(99),
+		u32(0xdeadbeef), encode_begin_payload('x', 'y'.bytes(), 'z'.bytes()))
+	mut spliced := build_raw_wal_header()
+	spliced << r1
+	spliced << r2
+	spliced << foreign_r
+	os.write_file_array(path, spliced) or { panic(err) }
+	mut splice_err := ''
+	_ := recover_intent_journal(path) or {
+		splice_err = err.msg()
+		JournalRecoveryReport{}
+	}
+	assert splice_err.contains('prev_crc chain mismatch'), 'got: ${splice_err}'
+
+	// 5. Reordered valid records (r3 before r1) fail prev_crc check.
+	mut reordered := build_raw_wal_header()
+	reordered << r1
+	reordered << r3
+	reordered << r2
+	reordered << r4
+	os.write_file_array(path, reordered) or { panic(err) }
+	mut reorder_err := ''
+	_ := recover_intent_journal(path) or {
+		reorder_err = err.msg()
+		JournalRecoveryReport{}
+	}
+	assert reorder_err.contains('prev_crc chain mismatch'), 'got: ${reorder_err}'
+
+	// 6. Genuine torn tail (valid header + truncated payload at EOF) recovers committed tx1 cleanly.
+	mut torn_eof := full[..r3_off + intent_rec_v2_hdr_len + 6].clone()
+	os.write_file_array(path, torn_eof) or { panic(err) }
+	torn_rep := recover_intent_journal(path) or { panic(err) }
+	assert torn_rep.committed_txs.len == 1 && torn_rep.committed_txs[0].target_key == 'slot_a'
+	assert torn_rep.torn_tail_bytes == u64(intent_rec_v2_hdr_len + 6)
+	assert torn_rep.valid_bytes == u64(r3_off)
+	assert torn_rep.last_crc == c2
+}
+
+fn test_wal_write_temp_verified_fd_zero_and_nested_parent_dir() {
+	dir := os.join_path(os.temp_dir(), 'es_intent_wal_fd0_${os.getpid()}')
+	os.rmdir_all(dir) or {}
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+
+	// 1. Valid POSIX fd == 0 (e.g. daemon with stdin closed) must succeed in wal_write_temp_verified.
+	target := os.join_path(dir, 'fd0.wal')
+	payload := 'fd0-verified-payload'.bytes()
+	saved_stdin := int(C.dup(0))
+	assert saved_stdin > 0
+	mut restored := false
+	defer {
+		if !restored {
+			_ = C.dup2(i32(saved_stdin), 0)
+			_ = sys.close(saved_stdin)
+		}
+	}
+	assert sys.close(0) == 0
+	tmp_path := wal_write_temp_verified(target, payload, 'fd0_test') or {
+		_ = C.dup2(i32(saved_stdin), 0)
+		_ = sys.close(saved_stdin)
+		restored = true
+		panic('wal_write_temp_verified rejected valid fd 0: ${err}')
+	}
+	assert C.dup2(i32(saved_stdin), 0) == 0
+	assert sys.close(saved_stdin) == 0
+	restored = true
+	assert (os.read_bytes(tmp_path) or { panic(err) }) == payload
+	os.rm(tmp_path) or { panic(err) }
+
+	// 2. new_intent_journal creates a missing nested parent directory cleanly.
+	nested_wal := os.join_path(dir, 'sub', 'deep', 'nested.wal')
+	assert !os.is_dir(os.dir(nested_wal))
+	mut j := new_intent_journal(nested_wal) or { panic(err) }
+	assert os.is_dir(os.dir(nested_wal))
+	tx := j.begin_intent(.state_mutation, 'nested_k', 'old'.bytes(), 'new'.bytes()) or {
+		panic(err)
+	}
+	j.commit_intent(tx) or { panic(err) }
+	rep := recover_intent_journal(nested_wal) or { panic(err) }
+	assert rep.committed_txs.len == 1 && rep.committed_txs[0].target_key == 'nested_k'
+
+	// 3. Exact 12-byte header-only WAL is valid (kills < -> <= on raw.len < intent_wal_header_len).
+	empty_hdr_wal := os.join_path(dir, 'header_only.wal')
+	os.write_file_array(empty_hdr_wal, build_raw_wal_header()) or { panic(err) }
+	hdr_rep := recover_intent_journal(empty_hdr_wal) or { panic(err) }
+	assert hdr_rep.valid_bytes == u64(intent_wal_header_len)
+	assert hdr_rep.committed_txs.len == 0 && hdr_rep.torn_tail_bytes == 0
+
+	// 4. Exact klen == p.len - pos passes the klen bounds check and fails on truncated before_state length
+	//    (kills > -> >= on klen_u > p.len - pos).
+	mut exact_k := []u8{}
+	wal_append_u32_le(mut exact_k, u32(8))
+	exact_k << '12345678'.bytes()
+	mut exact_k_err := ''
+	_, _, _ = decode_begin_payload(exact_k) or {
+		exact_k_err = err.msg()
+		'', []u8{}, []u8{}
+	}
+	assert exact_k_err.contains('truncated before_state length'), 'got: ${exact_k_err}'
+
+	// 5. Exact intent_max_payload_bytes succeeds in-memory (kills > -> >= on payload.len > max).
+	mut mem_j := new_intent_journal('') or { panic(err) }
+	max_before := []u8{len: int(intent_max_payload_bytes) - 13}
+	max_tx := mem_j.begin_intent(.state_mutation, 'k', max_before, []u8{}) or {
+		panic('exact intent_max_payload_bytes must succeed: ${err}')
+	}
+	assert max_tx == u64(1)
+
+	// 6. append_durable against /dev/full fails on write while close succeeds cleanly,
+	//    so close_errno= must be absent (kills != -> == on sys.close(fd) != 0).
+	mut full_j := IntentJournal{
+		path:           '/dev/full'
+		next_tx_id:     1
+		active_intents: map[u64]IntentRecord{}
+		committed_txs:  []IntentRecord{}
+	}
+	mut full_err := ''
+	full_j.append_durable('x'.bytes()) or { full_err = err.msg() }
+	assert full_err.contains('write failed'), 'got: ${full_err}'
+	assert !full_err.contains('close_errno='), 'unexpected close_errno on clean close: ${full_err}'
+
+	// 7. Exact blen == p.len - pos passes blen bounds check and fails on truncated after_state length
+	//    (kills > -> >= on blen_u > p.len - pos).
+	mut exact_b := []u8{}
+	wal_append_u32_le(mut exact_b, u32(1))
+	exact_b << u8(`k`)
+	wal_append_u32_le(mut exact_b, u32(4))
+	exact_b << 'bbbb'.bytes()
+	mut exact_b_err := ''
+	_, _, _ = decode_begin_payload(exact_b) or {
+		exact_b_err = err.msg()
+		'', []u8{}, []u8{}
+	}
+	assert exact_b_err.contains('truncated after_state length'), 'got: ${exact_b_err}'
+
+	// 8. Truncated begin prefix with exact blen == plen - 12 - klen is tolerated cleanly
+	//    (kills > -> >= in validate_begin_prefix_matches_plen).
+	mut exact_bp := []u8{}
+	wal_append_u32_le(mut exact_bp, u32(1))
+	exact_bp << u8(`k`)
+	wal_append_u32_le(mut exact_bp, u32(2))
+	exact_bp << u8(`b`)
+	validate_begin_prefix_matches_plen(exact_bp, u32(15)) or {
+		panic('exact blen == plen - 12 - klen must be tolerated: ${err}')
+	}
 }

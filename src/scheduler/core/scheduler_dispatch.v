@@ -176,16 +176,32 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 	if cfg.log_prompt || cfg.log_chat_requests {
 		eprintln('[scheduler] submit job=${job_id} prompt_toks=${req.prompt_tokens.len} max_new=${req.max_new_tokens} temp=${req.temperature:.2f} thinking=${cfg.default_enable_thinking}')
 	}
-	mut active_jobs_cnt := 0
+	mut active_allocs := []int{}
+	mut active_max_needs := []int{}
 	for j in s.jobs {
 		if !j.finished && !j.cancelled && !j.faulted {
-			active_jobs_cnt++
+			alloc_i := j.page_ids.len
+			mut max_i := if j.reserved_pages > 0 {
+				j.reserved_pages
+			} else if j.max_context_tokens > 0 {
+				int((i64(j.max_context_tokens) + i64(ps) - 1) / i64(ps))
+			} else {
+				alloc_i + if j.max_new_tokens > 0 { (j.max_new_tokens + ps - 1) / ps } else { 0 }
+			}
+			if max_i < alloc_i {
+				max_i = alloc_i
+			}
+			active_allocs << alloc_i
+			active_max_needs << max_i
 		}
 	}
 	if s.pt != unsafe { nil } && s.pt.pages.len > 0 {
 		req_pages := (req.prompt_tokens.len + ps - 1) / ps
-		used_pages := s.pt.pages.len - s.pt.free_list.len
-		leased := policy.apply_kv_lease_bound(req_pages, used_pages, s.pt.pages.len, active_jobs_cnt, 1)
+		eff_max_new := if req.max_new_tokens > 0 { req.max_new_tokens } else { 128 }
+		new_max_i64 := i64(req.prompt_tokens.len) + i64(eff_max_new)
+		new_max_pages := int((new_max_i64 + i64(ps) - 1) / i64(ps))
+		leased := policy.apply_kv_lease_bound_for_slots(req_pages, new_max_pages, active_allocs,
+			active_max_needs, s.pt.free_list.len, 1)
 		if leased == 0 && s.should_throttle_prefix_admission(0.0) {
 			eprintln('[scheduler] WARN: kv lease zero job=${job_id}')
 		}

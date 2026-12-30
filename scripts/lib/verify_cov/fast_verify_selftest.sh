@@ -1246,8 +1246,13 @@ EOF
     fi
     echo "SELF-TEST PASS [watchdog-budget-jsonl]: watchdog abort recorded RED over_budget=true defect_origin=budget JSONL row"
 
+    # Overlap budget split + early CPU failure killing concurrent CUDA build PGID (zero sleep).
+    # shellcheck source=scripts/lib/fast_verify_overlap/fast_verify_overlap_selftest.sh
+    source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../fast_verify_overlap" && pwd)/fast_verify_overlap_selftest.sh"
+    _fv_run_overlap_selftests "${base_tmp}" "${bld_dir}" "${mock_fastv}" "${SCRIPT_DIR}" || return 1
+
     rm -rf "${base_tmp}"
     WORK_TMP=""
-    echo "SELF-TEST VERDICT: GREEN (positive + required-discovers-all + cuda-proof-manifest + cuda-mock + verify-receipt + required-stage-attestation + build-overlap + 8 sabotages + required-stage-skip sabotages passed)"
+    echo "SELF-TEST VERDICT: GREEN (positive + required-discovers-all + cuda-proof-manifest + cuda-mock + verify-receipt + required-stage-attestation + build-overlap + overlap-cuda-cpu + 8 sabotages + required-stage-skip sabotages passed)"
 }
 

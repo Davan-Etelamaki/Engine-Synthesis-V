@@ -1,6 +1,7 @@
 module security
 
 import strings
+import x.json2
 
 // Security guards for untrusted text boundaries, Markdown exfiltration/XSS,
 // ANSI/OSC terminal escape injection, and repeated-token DoS loops.
@@ -132,11 +133,11 @@ pub fn sanitize_control_text_boundary(raw string) ControlBoundarySanitizeResult 
 
 struct MarkdownSecurityResult {
 pub:
-	flagged           bool
+	flagged            bool
 	has_markdown_exfil bool
-	has_xss_uri       bool
-	blocked_uris      []string
-	sanitized         string
+	has_xss_uri        bool
+	blocked_uris       []string
+	sanitized          string
 }
 
 fn normalize_uri_scheme_probe(raw string) string {
@@ -627,9 +628,7 @@ fn skip_ansi_osc_tail(s string, start int) int {
 	return j
 }
 
-// strip_ansi_and_osc_escapes removes raw (\x1b[, \x1b]) and escaped (\033, \u001b,
-// \x1b, \e, \27) ANSI/OSC terminal escape sequences from log and tool outputs.
-pub fn strip_ansi_and_osc_escapes(raw string) string {
+fn strip_ansi_osc_only(raw string) string {
 	if raw.len == 0 {
 		return raw
 	}
@@ -668,16 +667,672 @@ pub fn strip_ansi_and_osc_escapes(raw string) string {
 		sb.write_u8(raw[i])
 		i++
 	}
-	return scrub_secrets_default(sb.str())
+	return sb.str()
 }
 
-// sanitize_untrusted_boundary_payload strips ANSI/OSC escapes, scrubs secrets
-// (longest-first LRU + PEM/token patterns), defuses invisible Unicode and chat-template
-// tokens, wraps in a per-session cryptographic nonce boundary, and truncates safely
-// via boundary-preserving cut_text.
+// strip_ansi_and_osc_escapes removes raw (\x1b[, \x1b]) and escaped (\033, \u001b,
+// \x1b, \e, \27) ANSI/OSC terminal escape sequences from log and tool outputs
+// and applies recursive Rule-43 secret redaction.
+pub fn strip_ansi_and_osc_escapes(raw string) string {
+	if raw.len == 0 {
+		return raw
+	}
+	return redact_sensitive_payload(strip_ansi_osc_only(raw), unsafe { nil })
+}
+
+const max_redact_recursion_depth = 8
+const max_embed_bracket_depth = 32
+
+fn ascii_lower_str(s string) string {
+	mut sb := strings.new_builder(s.len)
+	for b in s.bytes() {
+		sb.write_u8(ascii_lower_byte(b))
+	}
+	return sb.str()
+}
+
+fn redact_pem_blocks_ci(text string) string {
+	low := ascii_lower_str(text)
+	if (!low.contains('private key') && !low.contains('secret')) || !low.contains('-----begin ') {
+		return text
+	}
+	mut sb := strings.new_builder(text.len)
+	mut i := 0
+	for i < text.len {
+		begin_idx := low.index_after('-----begin ', i) or { -1 }
+		if begin_idx < 0 {
+			sb.write_string(text[i..])
+			break
+		}
+		hdr_end := low.index_after('-----', begin_idx + 11) or { -1 }
+		if hdr_end < 0 {
+			sb.write_string(text[i..])
+			break
+		}
+		label_low := low[begin_idx + 11..hdr_end]
+		// Reject multi-line or oversized spans so malformed markers cannot swallow content.
+		if label_low.contains('\n') || label_low.contains('\r') || label_low.len > 64 {
+			sb.write_string(text[i..begin_idx + 11])
+			i = begin_idx + 11
+			continue
+		}
+		if !label_low.contains('private key') && !label_low.contains('secret') {
+			sb.write_string(text[i..hdr_end + 5])
+			i = hdr_end + 5
+			continue
+		}
+		sb.write_string(text[i..begin_idx])
+		sb.write_string('[REDACTED_PEM_PRIVATE_KEY]')
+		end_marker := '-----end ${label_low}-----'
+		if end_idx := low.index_after(end_marker, hdr_end + 5) {
+			i = end_idx + end_marker.len
+		} else {
+			break
+		}
+	}
+	return sb.str()
+}
+
+fn is_auth_header_before(text string, pos int) bool {
+	mut j := pos - 1
+	for j >= 0 && (text[j] == ` ` || text[j] == `\t` || text[j] == `"` || text[j] == `'`) {
+		j--
+	}
+	if j < 0 || text[j] != `:` {
+		return false
+	}
+	j--
+	for j >= 0 && (text[j] == ` ` || text[j] == `\t` || text[j] == `"` || text[j] == `'`) {
+		j--
+	}
+	end := j + 1
+	for j >= 0 && is_alnum_dash_under(text[j]) {
+		j--
+	}
+	hdr := ascii_lower_str(text[j + 1..end])
+	return hdr == 'authorization' || hdr == 'proxy-authorization'
+}
+
+fn is_strict_basic_credential(tok string, auth_ctx bool) bool {
+	if tok.len < 8 {
+		return false
+	}
+	mut has_eq := false
+	mut has_sym := false
+	mut has_digit := false
+	mut has_alpha := false
+	mut case_transitions := 0
+	mut prev_is_upper := false
+	for idx, ch in tok.bytes() {
+		is_up := ch >= `A` && ch <= `Z`
+		is_lo := ch >= `a` && ch <= `z`
+		is_di := ch >= `0` && ch <= `9`
+		if is_up || is_lo {
+			has_alpha = true
+			if idx > 0 && is_up != prev_is_upper {
+				case_transitions++
+			}
+			prev_is_upper = is_up
+		} else if is_di {
+			has_digit = true
+		} else if ch == `=` {
+			has_eq = true
+		} else if ch == `+` || ch == `/` {
+			has_sym = true
+		} else {
+			return false
+		}
+	}
+	if auth_ctx {
+		return true
+	}
+	return has_eq || has_sym || (has_digit && has_alpha) || (tok.len >= 12 && case_transitions >= 3)
+}
+
+fn redact_extended_auth_tokens(text string) string {
+	if text.len < 12 {
+		return text
+	}
+	mut sb := strings.new_builder(text.len)
+	mut i := 0
+	n := text.len
+	for i < n {
+		// Bearer (tabs/spaces) and Basic (auth-header context or strict base64 shape).
+		if is_word_boundary_before(text, i) {
+			mut is_basic := false
+			mut scheme_len := 0
+			if ascii_eq_ignore_case_at(text, i, 'bearer') {
+				scheme_len = 6
+			} else if ascii_eq_ignore_case_at(text, i, 'basic') {
+				scheme_len = 5
+				is_basic = true
+			}
+			if scheme_len > 0 && i + scheme_len < n
+				&& (text[i + scheme_len] == ` ` || text[i + scheme_len] == `\t`) {
+				mut tok_start := i + scheme_len
+				for tok_start < n && (text[tok_start] == ` ` || text[tok_start] == `\t`) {
+					tok_start++
+				}
+				mut tok_end := tok_start
+				for tok_end < n && is_token_char(text[tok_end]) {
+					tok_end++
+				}
+				tok_len := tok_end - tok_start
+				should_redact := if is_basic {
+					is_strict_basic_credential(text[tok_start..tok_end], is_auth_header_before(text,
+						i))
+				} else {
+					tok_len >= 8
+				}
+				if should_redact {
+					sb.write_string(text[i..tok_start])
+					sb.write_string('[REDACTED_TOKEN]')
+					i = tok_end
+					continue
+				}
+			}
+		}
+		// Extended API key prefixes: sk_live_, sk_test_, rk_live_, sk- (>= 12 chars).
+		if is_word_boundary_before(text, i) {
+			mut pfx_len := 0
+			if i + 8 < n {
+				p8 := text[i..i + 8]
+				if p8 == 'sk_live_' || p8 == 'sk_test_' || p8 == 'rk_live_' {
+					pfx_len = 8
+				}
+			}
+			if pfx_len == 0 && i + 3 < n && text[i..i + 3] == 'sk-' {
+				pfx_len = 3
+			}
+			if pfx_len > 0 {
+				mut end := i + pfx_len
+				for end < n && is_alnum_dash_under(text[end]) {
+					end++
+				}
+				if end - (i + pfx_len) >= 12 {
+					sb.write_string('[REDACTED_API_KEY]')
+					i = end
+					continue
+				}
+			}
+		}
+		sb.write_u8(text[i])
+		i++
+	}
+	return sb.str()
+}
+
+fn is_ascii_digit(b u8) bool {
+	return b >= `0` && b <= `9`
+}
+
+fn luhn_check_digits(digits []u8) bool {
+	if digits.len < 13 || digits.len > 19 {
+		return false
+	}
+	mut all_same := true
+	first := digits[0]
+	for d in digits {
+		if d != first {
+			all_same = false
+			break
+		}
+	}
+	if all_same {
+		return false
+	}
+	mut sum := 0
+	mut dbl := false
+	for i := digits.len - 1; i >= 0; i-- {
+		mut v := int(digits[i] - `0`)
+		if dbl {
+			v *= 2
+			if v > 9 {
+				v -= 9
+			}
+		}
+		sum += v
+		dbl = !dbl
+	}
+	return sum % 10 == 0
+}
+
+fn is_plausible_card_iin(digits []u8) bool {
+	n := digits.len
+	if n < 13 || n > 19 {
+		return false
+	}
+	d0 := digits[0] - `0`
+	d2 := int(digits[0] - `0`) * 10 + int(digits[1] - `0`)
+	d3 := d2 * 10 + int(digits[2] - `0`)
+	d4 := d3 * 10 + int(digits[3] - `0`)
+	if d0 == 4 && (n == 13 || n == 16 || n == 19) {
+		return true // Visa
+	}
+	if n == 16 && ((d2 >= 51 && d2 <= 55) || (d4 >= 2221 && d4 <= 2720)) {
+		return true // Mastercard
+	}
+	if n == 15 && (d2 == 34 || d2 == 37) {
+		return true // Amex
+	}
+	if (n == 16 || n == 19) && (d4 == 6011 || (d3 >= 644 && d3 <= 649) || d2 == 65) {
+		return true // Discover
+	}
+	if n == 14 && ((d3 >= 300 && d3 <= 305) || d2 == 36 || d2 == 38) {
+		return true // Diners
+	}
+	if n == 16 && d4 >= 3528 && d4 <= 3589 {
+		return true // JCB
+	}
+	return n >= 16 && n <= 19 && d2 == 62 // UnionPay
+}
+
+fn is_standard_card_grouping(groups []int) bool {
+	if groups.len == 1 {
+		return false
+	}
+	if groups.len == 4 {
+		return groups[0] == 4 && groups[1] == 4 && groups[2] == 4
+			&& (groups[3] == 1 || groups[3] == 3 || groups[3] == 4)
+	}
+	if groups.len == 5 {
+		return groups[0] == 4 && groups[1] == 4 && groups[2] == 4 && groups[3] == 4
+			&& groups[4] == 3
+	}
+	if groups.len == 3 {
+		return groups[0] == 4 && groups[1] == 6 && (groups[2] == 4 || groups[2] == 5)
+	}
+	return false
+}
+
+fn has_pan_context_before(text string, pos int) bool {
+	start := if pos > 40 { pos - 40 } else { 0 }
+	win := ascii_lower_str(text[start..pos])
+	return win.contains('card') || win.contains('pan') || win.contains('visa')
+		|| win.contains('mastercard') || win.contains('amex') || win.contains('discover')
+		|| win.contains('cc=') || win.contains('cc:') || win.contains('cc ')
+}
+
+fn redact_luhn_pan_runs(text string) string {
+	if text.len < 13 {
+		return text
+	}
+	mut sb := strings.new_builder(text.len)
+	mut i := 0
+	n := text.len
+	for i < n {
+		if is_ascii_digit(text[i])
+			&& (i == 0 || (!is_alnum_under(text[i - 1]) && text[i - 1] != `.`)) {
+			mut j := i
+			mut digits := []u8{cap: 20}
+			mut groups := []int{cap: 6}
+			mut cur_group := 0
+			mut first_group_end := -1
+			mut sep_char := u8(0)
+			mut overflowed := false
+			for j < n {
+				b := text[j]
+				if is_ascii_digit(b) {
+					if digits.len < 20 {
+						digits << b
+					} else {
+						overflowed = true
+					}
+					cur_group++
+					j++
+				} else if (b == `-` || b == ` `) && cur_group > 0 && cur_group <= 6
+					&& (sep_char == 0 || b == sep_char) && j + 1 < n && is_ascii_digit(text[j + 1]) {
+					if groups.len == 0 {
+						first_group_end = j
+					}
+					groups << cur_group
+					cur_group = 0
+					sep_char = b
+					j++
+				} else {
+					break
+				}
+			}
+			if cur_group > 0 {
+				groups << cur_group
+			}
+			// Allow trailing period only when NOT followed by a digit (sentence punctuation).
+			trailing_dot_ok := j < n && text[j] == `.` && (j + 1 >= n || !is_ascii_digit(text[j + 1]))
+			valid_end := j == n || (!is_alnum_under(text[j]) && (text[j] != `.` || trailing_dot_ok))
+			should_redact := !overflowed && valid_end && digits.len >= 13 && digits.len <= 19
+				&& is_plausible_card_iin(digits) && luhn_check_digits(digits)
+				&& (is_standard_card_grouping(groups)
+					|| (groups.len == 1 && (digits.len == 15 || digits.len == 16))
+					|| has_pan_context_before(text, i))
+			if should_redact {
+				sb.write_string('[REDACTED_PAN]')
+				i = j
+				continue
+			}
+			if groups.len > 1 && first_group_end > i {
+				sb.write_string(text[i..first_group_end])
+				i = first_group_end
+				continue
+			}
+			sb.write_string(text[i..j])
+			i = j
+			continue
+		}
+		sb.write_u8(text[i])
+		i++
+	}
+	return sb.str()
+}
+
+fn is_sensitive_json_key(key string) bool {
+	return match key.to_lower() {
+		'password', 'passwd', 'client_secret', 'api_key', 'x-api-key', 'private_key',
+		'access_token', 'refresh_token', 'authorization' {
+			true
+		}
+		else {
+			false
+		}
+	}
+}
+
+fn redact_flat_secrets(text string, scrubber &SecretScrubber) string {
+	if text.len == 0 {
+		return text
+	}
+	mut cur := if scrubber != unsafe { nil } {
+		scrubber.scrub(text)
+	} else {
+		scrub_secrets_default(text)
+	}
+	cur = redact_pem_blocks_ci(cur)
+	cur = redact_extended_auth_tokens(cur)
+	cur = redact_luhn_pan_runs(cur)
+	return cur
+}
+
+fn redact_json_any(val json2.Any, scrubber &SecretScrubber, depth int, container_depth int) (json2.Any, bool) {
+	if container_depth > max_embed_bracket_depth {
+		return json2.Any('[REDACTED_DEEP_JSON]'), true
+	}
+	if depth > max_redact_recursion_depth {
+		return val, false
+	}
+	match val {
+		map[string]json2.Any {
+			mut changed := false
+			mut out := map[string]json2.Any{}
+			for k, v in val {
+				if is_sensitive_json_key(k) {
+					if v is string {
+						if v.len >= 4 && !v.starts_with('[REDACTED') {
+							out[k] = json2.Any('[REDACTED_SECRET]')
+							changed = true
+							continue
+						}
+					}
+				}
+				nv, ch := redact_json_any(v, scrubber, depth, container_depth + 1)
+				if ch {
+					changed = true
+				}
+				out[k] = nv
+			}
+			if !changed {
+				return val, false
+			}
+			return json2.Any(out), true
+		}
+		[]json2.Any {
+			mut changed := false
+			mut out := []json2.Any{cap: val.len}
+			for item in val {
+				ni, ch := redact_json_any(item, scrubber, depth, container_depth + 1)
+				if ch {
+					changed = true
+				}
+				out << ni
+			}
+			if !changed {
+				return val, false
+			}
+			return json2.Any(out), true
+		}
+		string {
+			red := redact_payload_depth(val, scrubber, depth + 1)
+			if red != val {
+				return json2.Any(red), true
+			}
+			return val, false
+		}
+		i64, u64 {
+			num_s := val.str()
+			if num_s.len >= 13 && num_s.len <= 19 {
+				red_num := redact_luhn_pan_runs(num_s)
+				if red_num != num_s {
+					return json2.Any(red_num), true
+				}
+			}
+			return val, false
+		}
+		f64 {
+			if val >= 1e12 && val <= 9_007_199_254_740_992.0 && f64(i64(val)) == val {
+				num_s := i64(val).str()
+				red_num := redact_luhn_pan_runs(num_s)
+				if red_num != num_s {
+					return json2.Any(red_num), true
+				}
+			}
+			return val, false
+		}
+		else {
+			return val, false
+		}
+	}
+}
+
+fn find_balanced_json_end(text string, start int, max_steps int) (int, int) {
+	mut stack := []u8{cap: max_embed_bracket_depth}
+	stack << text[start]
+	mut in_str := false
+	mut esc := false
+	mut j := start + 1
+	mut steps := 0
+	n := text.len
+	for j < n && stack.len > 0 && steps < max_steps {
+		b := text[j]
+		steps++
+		if in_str {
+			if esc {
+				esc = false
+			} else if b == `\\` {
+				esc = true
+			} else if b == `"` {
+				in_str = false
+			}
+		} else if b == `"` {
+			in_str = true
+		} else if b == `{` || b == `[` {
+			if stack.len >= max_embed_bracket_depth {
+				return -1, steps
+			}
+			stack << b
+		} else if b == `}` || b == `]` {
+			open := stack[stack.len - 1]
+			if (open == `{` && b == `}`) || (open == `[` && b == `]`) {
+				stack.pop()
+			} else {
+				return -1, steps
+			}
+		}
+		j++
+	}
+	if stack.len == 0 {
+		return j, steps
+	}
+	return -1, steps
+}
+
+fn find_escaped_json_obj_end(text string, start int, max_steps int) (int, int) {
+	mut depth := 1
+	mut in_str := false
+	mut j := start + 1
+	mut steps := 0
+	n := text.len
+	for j < n && depth > 0 && steps < max_steps {
+		b := text[j]
+		steps++
+		if b == `"` {
+			mut bs := 0
+			mut k := j - 1
+			for k > start && text[k] == `\\` {
+				bs++
+				k--
+			}
+			if bs == 0 {
+				return -1, steps
+			}
+			if (bs % 2) == 1 {
+				in_str = !in_str
+			}
+		} else if !in_str {
+			if b == `{` {
+				depth++
+				if depth > max_embed_bracket_depth {
+					return -1, steps
+				}
+			} else if b == `}` {
+				depth--
+			}
+		}
+		j++
+	}
+	if depth == 0 {
+		return j, steps
+	}
+	return -1, steps
+}
+
+fn unescape_one_json_level(s string) string {
+	mut sb := strings.new_builder(s.len)
+	mut i := 0
+	for i < s.len {
+		if s[i] == `\\` && i + 1 < s.len && (s[i + 1] == `"` || s[i + 1] == `\\`) {
+			sb.write_u8(s[i + 1])
+			i += 2
+			continue
+		}
+		sb.write_u8(s[i])
+		i++
+	}
+	return sb.str()
+}
+
+fn redact_embedded_json_and_flat(text string, scrubber &SecretScrubber, depth int) string {
+	if !text.contains(':') || (!text.contains('{') && !text.contains('[')) {
+		return redact_flat_secrets(text, scrubber)
+	}
+	max_scan_budget := text.len * 2
+	mut scanned := 0
+	mut sb := strings.new_builder(text.len)
+	mut plain_start := 0
+	mut i := 0
+	n := text.len
+	for i < n {
+		c := text[i]
+		if (c == `{` || c == `[`) && scanned < max_scan_budget {
+			rem_budget := max_scan_budget - scanned
+			// Handle escaped `{\"...\"}` JSON substrings embedded inside log lines.
+			if c == `{` && i + 2 < n && text[i + 1] == `\\` && text[i + 2] == `"` {
+				end_esc, used_esc := find_escaped_json_obj_end(text, i, rem_budget)
+				scanned += used_esc
+				if end_esc > i {
+					raw_esc := text[i..end_esc]
+					unesc := unescape_one_json_level(raw_esc)
+					if decoded := json2.decode[json2.Any](unesc) {
+						red_val, ch := redact_json_any(decoded, scrubber, depth + 1, 0)
+						sb.write_string(redact_flat_secrets(text[plain_start..i], scrubber))
+						if ch {
+							re_esc := red_val.json_str().replace('\\', '\\\\').replace('"', '\\"')
+							sb.write_string(re_esc)
+						} else {
+							sb.write_string(raw_esc)
+						}
+						plain_start = end_esc
+						i = end_esc
+						continue
+					}
+				}
+			} else {
+				end_idx, used := find_balanced_json_end(text, i, max_scan_budget - scanned)
+				scanned += used
+				if end_idx > i {
+					frag := text[i..end_idx]
+					if decoded := json2.decode[json2.Any](frag) {
+						red_val, ch := redact_json_any(decoded, scrubber, depth + 1, 0)
+						sb.write_string(redact_flat_secrets(text[plain_start..i], scrubber))
+						if ch {
+							sb.write_string(red_val.json_str())
+						} else {
+							sb.write_string(frag)
+						}
+						plain_start = end_idx
+						i = end_idx
+						continue
+					}
+				}
+			}
+		}
+		i++
+	}
+	if plain_start == 0 {
+		return redact_flat_secrets(text, scrubber)
+	}
+	if plain_start < n {
+		sb.write_string(redact_flat_secrets(text[plain_start..], scrubber))
+	}
+	return sb.str()
+}
+
+fn redact_payload_depth(raw string, scrubber &SecretScrubber, depth int) string {
+	if raw.len == 0 {
+		return raw
+	}
+	if depth >= max_redact_recursion_depth {
+		return redact_flat_secrets(raw, scrubber)
+	}
+	// JSON-first: parse valid JSON objects/arrays BEFORE flat PAN/PEM/token
+	// passes so numeric PANs, truncated PEMs, and \uXXXX escapes never corrupt
+	// JSON syntax or bypass sensitive-key redaction.
+	trimmed := raw.trim_space()
+	if trimmed.len >= 2
+		&& ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+			|| (trimmed.starts_with('[') && trimmed.ends_with(']'))) {
+		if decoded := json2.decode[json2.Any](trimmed) {
+			red_val, ch := redact_json_any(decoded, scrubber, depth, 0)
+			if ch {
+				return red_val.json_str()
+			}
+			return raw
+		}
+	}
+	return redact_embedded_json_and_flat(raw, scrubber, depth)
+}
+
+// redact_sensitive_payload applies JSON-first bounded-depth recursive secret
+// redaction (PEM/Bearer/strict-Basic/API-key/IIN+Luhn-PAN/sensitive JSON keys)
+// so unicode-escaped or nested-JSON secrets never leak per Rule 43.
+pub fn redact_sensitive_payload(raw string, scrubber &SecretScrubber) string {
+	return redact_payload_depth(raw, scrubber, 0)
+}
+
+// sanitize_untrusted_boundary_payload strips ANSI/OSC escapes once, recursively
+// scrubs secrets in a single pass, defuses invisible Unicode and chat-template
+// tokens, wraps in a per-session cryptographic nonce boundary, and truncates
+// safely via boundary-preserving cut_text.
 pub fn sanitize_untrusted_boundary_payload(raw string, nonce string, site string, max_bytes int, scrubber &SecretScrubber) string {
-	no_ansi := strip_ansi_and_osc_escapes(raw)
-	scrubbed := scrubber.scrub(no_ansi)
+	no_ansi := strip_ansi_osc_only(raw)
+	scrubbed := redact_sensitive_payload(no_ansi, scrubber)
 	framed := wrap_untrusted_content_boundary(scrubbed, nonce, site)
 	if max_bytes > 0 && framed.len > max_bytes {
 		return cut_text(framed, max_bytes, '[truncated]')

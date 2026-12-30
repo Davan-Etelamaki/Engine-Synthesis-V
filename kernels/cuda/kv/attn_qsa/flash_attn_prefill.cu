@@ -638,6 +638,9 @@ es_status_t fa2_prefill_dispatch(
         return ES_ERR_INVALID_ARG;
     }
     if (q_len <= 0 || kv_len <= 0) return ES_OK;
+    const int64_t q_tiles_br64 = ((int64_t)q_len + 63) / 64;
+    const int64_t q_tiles_br128 = ((int64_t)q_len + 127) / 128;
+    if (q_tiles_br128 > 65535) return ES_ERR_INVALID_ARG;
     uint32_t* d_scores_u32 = nullptr;
     const int32_t num_score_blocks = (kv_len + 63) >> 6;
     if constexpr (SCORED) {
@@ -650,7 +653,7 @@ es_status_t fa2_prefill_dispatch(
             }
         }
     }
-    const int ctas_br128 = num_q_heads * ((q_len + 127) / 128);
+    const int64_t ctas_br128 = (int64_t)num_q_heads * q_tiles_br128;
     int sm_count = 128;
     {
         static std::atomic<int> cached_sm[16];
@@ -671,7 +674,7 @@ es_status_t fa2_prefill_dispatch(
     const bool aligned16 = ((((uintptr_t)q_f16 | (uintptr_t)k_flat_f16 | (uintptr_t)v_flat_f16) & 15u) == 0u) &&
                            (((uintptr_t)out_f16 & 3u) == 0u);
     if (head_dim <= 128) {
-        if (head_dim == 128 && aligned16 && ctas_br128 < sm_count) {
+        if (head_dim == 128 && aligned16 && ctas_br128 < sm_count && q_tiles_br64 <= 65535) {
             size_t smem_br64_128 = 0;
             const int32_t s_blks = fa2_score_smem_plan(
                 sizeof(Fa2FlatSmemBr64<128>), 64, num_score_blocks, SCORED && d_block_scores != nullptr, smem_br64_128);
@@ -701,7 +704,7 @@ es_status_t fa2_prefill_dispatch(
                 sink_tokens, window_tokens, last_full_tokens, d_block_scores, d_scores_u32, s_blks);
         }
     } else {
-        if (head_dim == 256 && aligned16 && ctas_br128 < sm_count) {
+        if (head_dim == 256 && aligned16 && ctas_br128 < sm_count && q_tiles_br64 <= 65535) {
             size_t smem_br64_256 = 0;
             const int32_t s_blks = fa2_score_smem_plan(
                 sizeof(Fa2FlatSmemBr64<256>), 64, num_score_blocks, SCORED && d_block_scores != nullptr, smem_br64_256);

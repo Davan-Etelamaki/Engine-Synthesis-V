@@ -570,7 +570,7 @@ es_status_t es_split_vocab_gumbel_sample_f32(
     const uint64_t* token_positions,
     es_stream_t stream)
 {
-    if (!logits || !out_token_ids || !scratch_buf || B <= 0 || V <= 0 ||
+    if (!logits || !out_token_ids || !scratch_buf || B <= 0 || B > 65535 || V <= 0 ||
         !isfinite(temperature) ||
         scratch_bytes < (size_t)B * 8192u) {
         return ES_ERR_INVALID_ARG;

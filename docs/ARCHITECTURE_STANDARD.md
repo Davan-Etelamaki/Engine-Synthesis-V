@@ -110,7 +110,7 @@ Non-normative labels (`P1/P2`, `"Milestone 2"`, `"a few files"`, `"fast"`, `"thi
 
 ### Target Allowed-Edge Matrix (Exact Authority — Zero Range Grants)
 
-Live acyclic DAG snapshot: **`75` production packages, `436` exact single-edge grants, `0` SCC cycles** (bijection with `scripts/gates/data/allowed_edges.manifest`; all legacy `substrate` entries and `TEMP_PRESPLIT_COMPAT` sections retired).
+Live acyclic DAG snapshot: **`75` production packages, `437` exact single-edge grants, `0` SCC cycles** (bijection with `scripts/gates/data/allowed_edges.manifest`; all legacy `substrate` entries and `TEMP_PRESPLIT_COMPAT` sections retired).
 
 | Layer | Package / Subpackage | Explicitly Allowed Imports (exact list) |
 |---:|---|---|
@@ -131,7 +131,7 @@ Live acyclic DAG snapshot: **`75` production packages, `436` exact single-edge g
 | **5** | `server/web_tools` | `config`, `contracts`, `scheduler`, `server/infra`, `server/protocols/openai`, `server/protocols/shared`, `server/security`, `server/wire`, `sys`, `tokenizer` |
 | **5** | `server/wire` | Standard library **only** *(0 internal package imports)* |
 | **4** | `scheduler` | `cognition/consensus`, `cognition/dfa`, `cognition/grammar`, `cognition/jinja`, `cognition/parser`, `cognition/policy`, `config`, `contracts`, `cuda`, `draft/store`, `draft/template`, `kv/codecs`, `kv/core`, `model/adapters`, `model/dflash`, `model/qwen4`, `model/qwen4/infra`, `model/qwen4/runtime`, `multimodal`, `scheduler/core`, `scheduler/infra`, `scheduler/policy`, `tokenizer` |
-| **4** | `scheduler/core` | `cognition/policy`, `config`, `contracts`, `cuda`, `draft/control`, `draft/methods`, `draft/replay`, `draft/store`, `draft/template`, `kv/alloc`, `kv/core`, `kv/gdn`, `multimodal`, `recovery`, `scheduler/infra`, `scheduler/policy`, `sys` |
+| **4** | `scheduler/core` | `cognition/policy`, `config`, `contracts`, `cuda`, `draft/control`, `draft/methods`, `draft/replay`, `draft/store`, `draft/template`, `kv/alloc`, `kv/core`, `kv/gdn`, `multimodal`, `recovery`, `scheduler/infra`, `scheduler/policy`, `sys`, `sys/telemetry` |
 | **4** | `scheduler/infra` | `config`, `contracts`, `cuda`, `kv/core`, `model/adapters`, `model/qwen4`, `scheduler/policy`, `sys` |
 | **4** | `scheduler/policy` | `cuda`, `multimodal`, `sys` |
 | **3** | `diffusion/core` | `contracts`, `cuda`, `media` |

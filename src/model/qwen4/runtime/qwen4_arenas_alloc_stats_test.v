@@ -215,3 +215,51 @@ fn test_two_pass_vram_arena_measure_aligned_pass_guard() {
 	off2 := arena.measure_aligned('slice1', 64, 64) or { panic(err) }
 	assert off2 == 0
 }
+
+fn test_mark_compute_stream_synced_only_disarms_matching_stream() {
+	mut a := &Qwen4Arenas{
+		device_arena: loader_rt.DeviceArena{
+			dry_run: true
+		}
+	}
+	s0 := cuda.Stream(unsafe { voidptr(u64(0x1001)) })
+	s1 := cuda.Stream(unsafe { voidptr(u64(0x2002)) })
+	a.pinned.step_meta_ev_armed[0] = true
+	a.pinned.step_meta_ev_armed[1] = true
+	// Slot 0 recorded on s0 (compute), slot 1 on s1 (e.g., nc_eng), slot 2 on nil/default.
+	a.aux_ring.armed[0] = true
+	a.aux_ring.armed_stream[0] = voidptr(s0)
+	a.aux_ring.armed[1] = true
+	a.aux_ring.armed_stream[1] = voidptr(s1)
+	a.aux_ring.armed[2] = true
+	a.aux_ring.armed_stream[2] = unsafe { nil }
+
+	a.streams = cuda.StreamPair{
+		compute: s0
+	}
+	a.mark_compute_stream_synced()
+	assert !a.pinned.step_meta_ev_armed[0]
+	assert !a.pinned.step_meta_ev_armed[1]
+	assert !a.aux_ring.armed[0]
+	assert a.aux_ring.armed_stream[0] == unsafe { nil }
+	assert a.aux_ring.armed[1]
+	assert a.aux_ring.armed_stream[1] == voidptr(s1)
+	assert a.aux_ring.armed[2]
+
+	// Syncing s1 disarms slot 1 only; nil/default slot 2 stays armed.
+	a.streams = cuda.StreamPair{
+		compute: s1
+	}
+	a.mark_compute_stream_synced()
+	assert !a.aux_ring.armed[1]
+	assert a.aux_ring.armed_stream[1] == unsafe { nil }
+	assert a.aux_ring.armed[2]
+
+	// Syncing default stream (nil) disarms slot 2.
+	a.streams = cuda.StreamPair{
+		compute: cuda.Stream(unsafe { nil })
+	}
+	a.mark_compute_stream_synced()
+	assert !a.aux_ring.armed[2]
+	assert a.aux_ring.armed_stream[2] == unsafe { nil }
+}

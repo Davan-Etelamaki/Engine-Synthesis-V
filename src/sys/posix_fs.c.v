@@ -2,6 +2,8 @@
 // boundary so non-.c.v modules never reference C.* symbols or arch-specific flags.
 module sys
 
+#flag linux -ldl
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -34,6 +36,34 @@ fn C.posix_fadvise(fd int, offset i64, len i64, advice int) int
 @[nonnull: 'pathname, buf']
 @[noescape: 'pathname, buf']
 fn C.fstatat(dirfd int, pathname &char, buf &C.stat, flags int) int
+
+@[nonnull: 'filename']
+@[noescape: 'filename']
+fn C.dlopen(filename &char, flags int) voidptr
+
+@[nonnull: 'symbol']
+@[noescape: 'handle, symbol']
+fn C.dlsym(handle voidptr, symbol &char) voidptr
+
+fn C.dlclose(handle voidptr) int
+
+@[nonnull: 'path']
+@[noescape: 'path']
+fn C.chmod(path &char, mode u32) int
+
+fn dl_rtld_noload() int {
+	$if linux {
+		return int(C.RTLD_NOLOAD)
+	}
+	return 0
+}
+
+pub const rtld_lazy_flag = int(C.RTLD_LAZY)
+pub const rtld_local_flag = int(C.RTLD_LOCAL)
+pub const rtld_noload_flag = dl_rtld_noload()
+
+const rtld_lazy = rtld_lazy_flag
+const rtld_local = rtld_local_flag
 
 fn os_o_direct() int {
 	$if linux {
@@ -79,6 +109,7 @@ pub const o_direct = os_o_direct()
 // File mode masks and *at / renameat2 flags.
 pub const s_ifmt = u32(C.S_IFMT)
 pub const s_ifreg = u32(C.S_IFREG)
+pub const at_fdcwd = int(C.AT_FDCWD)
 pub const at_symlink_nofollow = int(C.AT_SYMLINK_NOFOLLOW)
 pub const rename_noreplace = os_rename_noreplace()
 pub const rename_exchange = os_rename_exchange()
@@ -263,4 +294,24 @@ pub fn fstatat(dirfd int, name string, flags int) (int, SysStat) {
 		return rc, SysStat{}
 	}
 	return 0, stat_from_c(&st)
+}
+
+pub fn dlopen(filename string, flags int) voidptr {
+	return C.dlopen(&char(filename.str), flags)
+}
+
+pub fn dlsym(handle voidptr, symbol string) voidptr {
+	return C.dlsym(handle, &char(symbol.str))
+}
+
+pub fn dlclose(handle voidptr) int {
+	return C.dlclose(handle)
+}
+
+pub fn chmod(path string, mode u32) int {
+	return C.chmod(&char(path.str), mode)
+}
+
+pub fn geteuid() u32 {
+	return u32(C.geteuid())
 }

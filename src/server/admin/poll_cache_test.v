@@ -60,7 +60,7 @@ fn test_poll_mix_bool_and_expert_heat_cache_key() {
 		unsafe { nil })
 	assert compute_expert_heat_cache_key(empty_ah) == k_nil
 
-	mut ht := sys.new_expert_heat_tracker(4, 8)
+	mut ht := telemetry.new_expert_heat_tracker(4, 8)
 	mut hm := telemetry.new_expert_heatmap(4, 8)
 	mut ah := new_admin_handler(unsafe { nil }, unsafe { nil }, &ht, &hm, unsafe { nil })
 	k_init := compute_expert_heat_cache_key(ah)
@@ -89,7 +89,7 @@ fn test_compute_poll_cache_key_sensitivity() {
 	mut infra_st := infra.new_server_infra_state(infra.LogConfig{}, infra.TransportConfig{},
 		infra.ServerToolConfig{}, unsafe { nil })
 	mut metrics := &infra.ServerMetrics{}
-	mut ht := sys.new_expert_heat_tracker(3, 4)
+	mut ht := telemetry.new_expert_heat_tracker(3, 4)
 	mut hm := telemetry.new_expert_heatmap(3, 4)
 	mut ah := new_admin_handler(unsafe { nil }, unsafe { nil }, &ht, &hm, unsafe { nil })
 	cs := config.new_config_store(config.RuntimeConfig{})
@@ -307,7 +307,7 @@ fn test_expert_heat_and_hardware_and_owner_builders() {
 	assert (nil_eh_doc['layer_imbalance'] or { panic('missing layer_imbalance') }).as_array().len == 0
 	assert (nil_eh_doc['layer_entropy_norm'] or { panic('missing layer_entropy_norm') }).as_array().len == 0
 
-	mut ht := sys.new_expert_heat_tracker(3, 4)
+	mut ht := telemetry.new_expert_heat_tracker(3, 4)
 	ht.record_route(0, [1, 2])
 	ht.record_route(2, [3])
 	ah := new_admin_handler(unsafe { nil }, unsafe { nil }, &ht, &hm, unsafe { nil })

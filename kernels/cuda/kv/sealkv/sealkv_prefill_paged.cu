@@ -608,7 +608,7 @@ es_status_t es_nvfp4_paged_attn_prefill(
     int32_t head_dim, int32_t page_size, float sm_scale, es_stream_t stream)
 {
     if (!q || !k_nvfp4 || !k_scales_e4m3 || !v_nvfp4 || !v_scales_e4m3 || !desc || !out ||
-        num_q_heads <= 0 || num_kv_heads <= 0 || (num_q_heads % num_kv_heads) != 0 ||
+        num_q_heads <= 0 || num_q_heads > 65535 || num_kv_heads <= 0 || (num_q_heads % num_kv_heads) != 0 ||
         head_dim <= 0 || head_dim > 1024 || (head_dim % 16) != 0 || page_size <= 0) {
         return ES_ERR_INVALID_ARG;
     }
@@ -616,6 +616,7 @@ es_status_t es_nvfp4_paged_attn_prefill(
     if ((!sealkv_fp16) != (!page_fp16_slot)) return ES_ERR_INVALID_ARG;
     if (total_tokens <= 0 || desc->active_rows <= 0) return ES_OK;
     if (head_dim <= 256) {
+        if (desc->active_rows > 65535) return ES_ERR_INVALID_ARG;
         int chunk_toks = (desc->extra_tokens > 0)
             ? desc->extra_tokens
             : (total_tokens / desc->active_rows > 0 ? total_tokens / desc->active_rows : 1);
@@ -678,7 +679,7 @@ int es_nvfp4_paged_prefill_gqa_tc(
 {
     if (!q || !k_nvfp4 || !k_scales || !v_nvfp4 || !v_scales || !block_table || !out ||
         rows < 0 || start_pos < 0 || kv_len < 0 || max_seq_pages < 0 ||
-        num_q_heads <= 0 || num_kv_heads <= 0 || (num_q_heads % num_kv_heads) != 0 ||
+        num_q_heads <= 0 || num_kv_heads <= 0 || num_kv_heads > 65535 || (num_q_heads % num_kv_heads) != 0 ||
         head_dim <= 0 || head_dim > 256 || (head_dim % 16) != 0 || page_size <= 0) {
         return (int)ES_ERR_INVALID_ARG;
     }

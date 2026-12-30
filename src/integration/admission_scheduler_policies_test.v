@@ -12,6 +12,7 @@ import scheduler.infra
 import scheduler.policy
 import storage
 import sys
+import sys.telemetry
 import es_cli
 
 fn helper_sched_default_forward(inp core.ForwardVerifyInput) !core.ForwardVerifyOutput {
@@ -815,9 +816,9 @@ fn test_d8_05_pf_auto_kv_lease_bound_seat_budget_and_dispatch_guard() {
 }
 
 fn test_d10_02_per_kernel_coverage_nvtx_and_stage_profiler() {
-	mut cov := sys.KernelCoverageWatchdog{
+	mut cov := telemetry.KernelCoverageWatchdog{
 		sm_count:   128
-		per_kernel: map[string]sys.KernelLaunchStat{}
+		per_kernel: map[string]telemetry.KernelLaunchStat{}
 	}
 	cov.record_graph_hit()
 	cov.record_kernel_launch('gemv_nvfp4_decode', 128, 42.5)

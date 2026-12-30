@@ -30,17 +30,23 @@ struct C.addrinfo {
 @[nonnull: 'src, dst']
 @[noescape: 'src, dst']
 fn C.inet_pton(af i32, src &char, dst voidptr) i32
+
 @[nonnull: 'node, hints, res']
 @[noescape: 'node, service, hints, res']
 fn C.getaddrinfo(node &char, service &char, hints &C.addrinfo, res &&C.addrinfo) i32
+
 fn C.freeaddrinfo(res &C.addrinfo)
+
 @[nonnull: 'sa, host']
 @[noescape: 'sa, host, serv']
 fn C.getnameinfo(sa voidptr, salen u32, host &char, hostlen u32, serv &char, servlen u32, flags i32) i32
+
 fn C.socket(domain i32, typ i32, protocol i32) i32
+
 @[nonnull: 'addr']
 @[noescape: 'addr']
 fn C.connect(sockfd i32, addr voidptr, addrlen u32) i32
+
 @[nonnull: 'optval, optlen']
 @[noescape: 'optval, optlen']
 fn C.getsockopt(sockfd i32, level i32, optname i32, optval voidptr, optlen &u32) i32
@@ -175,6 +181,17 @@ fn is_private_or_reserved_ipv4(a u8, b u8, c u8, d u8) bool {
 	return false
 }
 
+fn is_v4_translated_prefix(bytes [16]u8) bool {
+	return bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 0 && bytes[4] == 0
+		&& bytes[5] == 0 && bytes[6] == 0 && bytes[7] == 0 && bytes[8] == 0xFF
+		&& bytes[9] == 0xFF && bytes[10] == 0 && bytes[11] == 0
+}
+
+fn is_unconditionally_denied_ipv4(a u8, b u8, c u8, d u8) bool {
+	return a == 0 || a >= 224 || (a == 169 && b == 254)
+		|| (a == 100 && b == 100 && c == 100 && d == 200)
+}
+
 fn is_private_or_reserved_ipv6(bytes [16]u8) bool {
 	mut all_zero := true
 	for i := 0; i < 16; i++ {
@@ -203,16 +220,36 @@ fn is_private_or_reserved_ipv6(bytes [16]u8) bool {
 			break
 		}
 	}
-	if first10_zero && bytes[10] == 0xFF && bytes[11] == 0xFF {
+	if first10_zero && ((bytes[10] == 0xFF && bytes[11] == 0xFF)
+		|| (bytes[10] == 0 && bytes[11] == 0)) {
 		return is_private_or_reserved_ipv4(bytes[12], bytes[13], bytes[14], bytes[15])
 	}
-	if first10_zero && bytes[10] == 0 && bytes[11] == 0 {
+	// RFC 2765 IPv4-translated prefix ::ffff:0:0:0/96.
+	if is_v4_translated_prefix(bytes) {
 		return is_private_or_reserved_ipv4(bytes[12], bytes[13], bytes[14], bytes[15])
 	}
-	if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B
-		&& bytes[4] == 0 && bytes[5] == 0 && bytes[6] == 0 && bytes[7] == 0
-		&& bytes[8] == 0 && bytes[9] == 0 && bytes[10] == 0 && bytes[11] == 0 {
-		return is_private_or_reserved_ipv4(bytes[12], bytes[13], bytes[14], bytes[15])
+	// NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48.
+	if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B {
+		if bytes[4] == 0 && bytes[5] == 0 && bytes[6] == 0 && bytes[7] == 0
+			&& bytes[8] == 0 && bytes[9] == 0 && bytes[10] == 0 && bytes[11] == 0 {
+			return is_private_or_reserved_ipv4(bytes[12], bytes[13], bytes[14], bytes[15])
+		}
+		if bytes[4] == 0x00 && bytes[5] == 0x01 {
+			return true
+		}
+	}
+	// 6to4 prefix 2002::/16 embeds IPv4 in bytes[2..5].
+	if bytes[0] == 0x20 && bytes[1] == 0x02 {
+		return is_private_or_reserved_ipv4(bytes[2], bytes[3], bytes[4], bytes[5])
+	}
+	// Teredo 2001:0000::/32 embeds inverted IPv4 client address in bytes[12..15].
+	if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00 {
+		return is_private_or_reserved_ipv4(bytes[12] ^ 0xFF, bytes[13] ^ 0xFF, bytes[14] ^ 0xFF,
+			bytes[15] ^ 0xFF)
+	}
+	// RFC 3849 documentation prefix 2001:db8::/32.
+	if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0D && bytes[3] == 0xB8 {
+		return true
 	}
 	if (bytes[0] & 0xFE) == 0xFC {
 		return true
@@ -223,21 +260,70 @@ fn is_private_or_reserved_ipv6(bytes [16]u8) bool {
 	if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0xC0 {
 		return true
 	}
-	if bytes[0] == 0xFF {
+	return bytes[0] == 0xFF
+}
+
+fn strip_ip_brackets_and_trailing_dot(raw string) string {
+	mut s := raw.trim_space()
+	if s.starts_with('[') {
+		if s.ends_with(']') && s.len >= 2 {
+			return s[1..s.len - 1]
+		}
+		return s
+	}
+	if s.len > 1 && s.ends_with('.') && !s.ends_with('..') {
+		s = s[..s.len - 1]
+	}
+	return s
+}
+
+fn is_embedded_ipv4_ipv6(bytes [16]u8) bool {
+	mut first10_zero := true
+	for i := 0; i < 10; i++ {
+		if bytes[i] != 0 {
+			first10_zero = false
+			break
+		}
+	}
+	if first10_zero && bytes[10] == 0xFF && bytes[11] == 0xFF {
 		return true
+	}
+	if first10_zero && bytes[10] == 0 && bytes[11] == 0 {
+		is_unspec_or_loop := bytes[12] == 0 && bytes[13] == 0 && bytes[14] == 0
+			&& (bytes[15] == 0 || bytes[15] == 1)
+		return !is_unspec_or_loop
+	}
+	if is_v4_translated_prefix(bytes) {
+		return true
+	}
+	if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B {
+		if bytes[4] == 0x00 && bytes[5] == 0x01 {
+			return true
+		}
+		if bytes[4] == 0 && bytes[5] == 0 && bytes[6] == 0 && bytes[7] == 0
+			&& bytes[8] == 0 && bytes[9] == 0 && bytes[10] == 0 && bytes[11] == 0 {
+			return true
+		}
+	}
+	return (bytes[0] == 0x20 && bytes[1] == 0x02)
+		|| (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00)
+}
+
+fn has_obfuscated_host_chars(host string) bool {
+	for ch in host.bytes() {
+		if ch < 0x20 || ch == 0x7f || ch >= 0x80 || ch == `@` || ch == `\\` {
+			return true
+		}
 	}
 	return false
 }
 
 pub fn is_private_or_reserved_ip(ip_str string) bool {
-	mut s := ip_str.trim_space()
-	if s.starts_with('[') && s.ends_with(']') && s.len >= 2 {
-		s = s[1..s.len - 1]
-	}
+	mut s := strip_ip_brackets_and_trailing_dot(ip_str)
 	if pct := s.index('%') {
 		s = s[..pct]
 	}
-	if s.len == 0 {
+	if s.len == 0 || s.starts_with('[') {
 		return true
 	}
 	mut v4 := [4]u8{}
@@ -269,12 +355,43 @@ pub fn parse_strict_port(p_str string) !int {
 }
 
 pub fn is_obfuscated_ip_literal(host string) bool {
-	mut h := host.trim_space().to_lower()
+	if host.len == 0 {
+		return false
+	}
+	// Reject raw non-ASCII (Unicode dots \u3002/\uff0e/\uff61, fullwidth digits
+	// \uff10..\uff19, non-punycode IDNs), control/tab/CRLF, userinfo '@', and '\'.
+	if has_obfuscated_host_chars(host) {
+		return true
+	}
+	mut h := host.trim(' ').to_lower()
+	if h.len == 0 {
+		return false
+	}
+	if h.contains(' ') {
+		return true
+	}
+	if h.starts_with('[') && h.ends_with('].') {
+		return true
+	}
+	if h.starts_with('[') && h.ends_with(']') && h.len >= 2 {
+		h = h[1..h.len - 1]
+	}
+	if h.ends_with('..') {
+		return true
+	}
 	if h.ends_with('.') && h.len > 1 {
 		h = h[..h.len - 1]
 	}
-	if h.len == 0 || h.contains(':') {
+	if h.len == 0 {
 		return false
+	}
+	if h.contains(':') {
+		mut v6 := [16]u8{}
+		if C.inet_pton(C.AF_INET6, h.str, &v6[0]) == 1 {
+			return is_embedded_ipv4_ipv6(v6)
+		}
+		return h.contains('ffff:') || h.contains('ff9b:') || h.starts_with('2002:')
+			|| h.starts_with('2001:0:') || h.starts_with('2001:0000:') || h.contains('.')
 	}
 	parts := h.split('.')
 	if parts.len == 1 {
@@ -342,6 +459,11 @@ fn is_disallowed_outbound_port(port int) bool {
 }
 
 pub fn parse_outbound_url_parts(raw_url string) !OutboundUrlParts {
+	for ch in raw_url.bytes() {
+		if ch < 0x20 || ch == 0x7f || ch >= 0x80 {
+			return error('invalid outbound URL: control or non-ASCII bytes (${redact_url_for_log(raw_url)})')
+		}
+	}
 	u := raw_url.trim_space()
 	if u.len == 0 || has_control_or_unsafe_url_bytes_swar(u) {
 		return error('invalid outbound URL: empty or unsafe bytes (${redact_url_for_log(raw_url)})')
@@ -363,8 +485,8 @@ pub fn parse_outbound_url_parts(raw_url string) !OutboundUrlParts {
 		}
 	}
 	authority := rest[..auth_end]
-	if authority.contains('@') {
-		return error('blocked outbound URL with embedded userinfo (${redact_url_for_log(raw_url)})')
+	if authority.contains('@') || authority.contains('\\') {
+		return error('blocked outbound URL with embedded userinfo or backslash (${redact_url_for_log(raw_url)})')
 	}
 	if authority.contains('%') {
 		return error('blocked outbound URL with percent/zoneid in authority (${redact_url_for_log(raw_url)})')
@@ -393,7 +515,7 @@ pub fn parse_outbound_url_parts(raw_url string) !OutboundUrlParts {
 	} else {
 		host = authority.trim_space().to_lower()
 	}
-	if host.len == 0 || is_obfuscated_ip_literal(host) {
+	if host.len == 0 || host.contains('..') || is_obfuscated_ip_literal(host) {
 		return error('blocked obfuscated or empty outbound host (${redact_url_for_log(raw_url)})')
 	}
 	if is_disallowed_outbound_port(port) {
@@ -433,10 +555,7 @@ pub fn validate_outbound_url(raw_url string) ! {
 }
 
 fn is_loopback_ip_str(ip_str string) bool {
-	mut s := ip_str.trim_space()
-	if s.starts_with('[') && s.ends_with(']') && s.len >= 2 {
-		s = s[1..s.len - 1]
-	}
+	s := strip_ip_brackets_and_trailing_dot(ip_str)
 	if s.len == 0 || s.contains('%') {
 		return false
 	}
@@ -469,22 +588,13 @@ fn is_loopback_ip_str(ip_str string) bool {
 }
 
 pub fn is_unconditionally_denied_outbound_ip(ip_str string) bool {
-	mut s := ip_str.trim_space()
-	if s.starts_with('[') && s.ends_with(']') && s.len >= 2 {
-		s = s[1..s.len - 1]
-	}
-	if s.len == 0 || s.contains('%') {
+	s := strip_ip_brackets_and_trailing_dot(ip_str)
+	if s.len == 0 || s.contains('%') || s.starts_with('[') {
 		return true
 	}
 	mut v4 := [4]u8{}
 	if C.inet_pton(C.AF_INET, s.str, &v4[0]) == 1 {
-		if v4[0] == 0 || v4[0] >= 224 {
-			return true
-		}
-		if v4[0] == 169 && v4[1] == 254 {
-			return true
-		}
-		return v4[0] == 100 && v4[1] == 100 && v4[2] == 100 && v4[3] == 200
+		return is_unconditionally_denied_ipv4(v4[0], v4[1], v4[2], v4[3])
 	}
 	mut v6 := [16]u8{}
 	if C.inet_pton(C.AF_INET6, s.str, &v6[0]) == 1 {
@@ -506,13 +616,26 @@ pub fn is_unconditionally_denied_outbound_ip(ip_str string) bool {
 			}
 		}
 		if z10 && ((v6[10] == 0xff && v6[11] == 0xff) || (v6[10] == 0 && v6[11] == 0)) {
-			if v6[12] == 0 || v6[12] >= 224 {
+			return is_unconditionally_denied_ipv4(v6[12], v6[13], v6[14], v6[15])
+		}
+		if is_v4_translated_prefix(v6) {
+			return is_unconditionally_denied_ipv4(v6[12], v6[13], v6[14], v6[15])
+		}
+		if v6[0] == 0x00 && v6[1] == 0x64 && v6[2] == 0xff && v6[3] == 0x9b {
+			if v6[4] == 0 && v6[5] == 0 && v6[6] == 0 && v6[7] == 0 && v6[8] == 0
+				&& v6[9] == 0 && v6[10] == 0 && v6[11] == 0 {
+				return is_unconditionally_denied_ipv4(v6[12], v6[13], v6[14], v6[15])
+			}
+			if v6[4] == 0x00 && v6[5] == 0x01 {
 				return true
 			}
-			if v6[12] == 169 && v6[13] == 254 {
-				return true
-			}
-			return v6[12] == 100 && v6[13] == 100 && v6[14] == 100 && v6[15] == 200
+		}
+		if v6[0] == 0x20 && v6[1] == 0x02 {
+			return is_unconditionally_denied_ipv4(v6[2], v6[3], v6[4], v6[5])
+		}
+		if v6[0] == 0x20 && v6[1] == 0x01 && v6[2] == 0x00 && v6[3] == 0x00 {
+			return is_unconditionally_denied_ipv4(v6[12] ^ 0xff, v6[13] ^ 0xff, v6[14] ^ 0xff,
+				v6[15] ^ 0xff)
 		}
 		if v6[0] == 0xfd && v6[1] == 0x00 && v6[2] == 0x0e && v6[3] == 0xc2
 			&& v6[4] == 0 && v6[5] == 0 && v6[6] == 0 && v6[7] == 0
@@ -520,10 +643,7 @@ pub fn is_unconditionally_denied_outbound_ip(ip_str string) bool {
 			&& v6[12] == 0 && v6[13] == 0 && v6[14] == 0x02 && v6[15] == 0x54 {
 			return true
 		}
-		if v6[0] == 0xfe && (v6[1] & 0xc0) == 0x80 {
-			return true
-		}
-		if v6[0] == 0xfe && (v6[1] & 0xc0) == 0xc0 {
+		if v6[0] == 0xfe && ((v6[1] & 0xc0) == 0x80 || (v6[1] & 0xc0) == 0xc0) {
 			return true
 		}
 		return v6[0] == 0xff
@@ -532,14 +652,20 @@ pub fn is_unconditionally_denied_outbound_ip(ip_str string) bool {
 }
 
 fn is_literal_loopback_host(host string) bool {
-	return host == 'localhost' || is_loopback_ip_str(host)
+	h := if host.ends_with('.') && host.len > 1 { host[..host.len - 1] } else { host }
+	return h == 'localhost' || is_loopback_ip_str(host)
 }
 
 fn resolve_and_pin_outbound_target(raw_url string, allow_loopback bool) !OutboundPinnedTarget {
 	parts := parse_outbound_url_parts(raw_url)!
+	host_clean := if parts.host.ends_with('.') && parts.host.len > 1 {
+		parts.host[..parts.host.len - 1]
+	} else {
+		parts.host
+	}
 	host_is_loop := allow_loopback && is_literal_loopback_host(parts.host)
-	if !host_is_loop && (parts.host == 'localhost' || parts.host == 'localhost.localdomain'
-		|| parts.host.ends_with('.localhost')) {
+	if !host_is_loop && (host_clean == 'localhost' || host_clean == 'localhost.localdomain'
+		|| host_clean.ends_with('.localhost')) {
 		return error('ssrf_refused: blocked outbound host (${redact_url_for_log(raw_url)})')
 	}
 	if !host_is_loop && is_private_or_reserved_ip(parts.host) {
@@ -736,7 +862,13 @@ fn read_pinned_http_response_capped(mut r io.Reader, max_body_bytes int, deadlin
 			return error('outbound HTTP response read deadline exceeded')
 		}
 		rem := max_body_bytes - body.len
-		want := if rem <= 0 { 1 } else if rem < chunk.len { rem } else { chunk.len }
+		want := if rem <= 0 {
+			1
+		} else if rem < chunk.len {
+			rem
+		} else {
+			chunk.len
+		}
 		n := r.read(mut chunk[..want]) or {
 			if err is io.Eof {
 				break

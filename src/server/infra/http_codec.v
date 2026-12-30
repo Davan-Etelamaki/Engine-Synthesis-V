@@ -14,7 +14,6 @@ import strconv
 import strings
 import sync
 import sync.stdatomic
-import sys
 import sys.telemetry
 import tokenizer
 
@@ -934,10 +933,10 @@ pub mut:
 	req_logger                         &telemetry.RotatingRequestLogger = unsafe { nil }
 	metrics                            &ServerMetrics                   = unsafe { nil }
 	recent_reqs                        []RecentRequestEntry
-	kernel_watchdog                    &sys.KernelCoverageWatchdog = unsafe { nil }
-	expert_heat                        &sys.ExpertHeatTracker      = unsafe { nil }
-	nvml_probe                         &sys.NvmlProbe              = unsafe { nil }
-	ecu                                &sys.AdaptiveEcu            = unsafe { nil }
+	kernel_watchdog                    &telemetry.KernelCoverageWatchdog = unsafe { nil }
+	expert_heat                        &telemetry.ExpertHeatTracker      = unsafe { nil }
+	nvml_probe                         &telemetry.NvmlProbe              = unsafe { nil }
+	ecu                                &telemetry.AdaptiveEcu            = unsafe { nil }
 	scoped_auth                        security.ScopedApiKeyStore
 	cidr_rules                         []security.CidrRule
 	trusted_proxies                    []security.CidrRule

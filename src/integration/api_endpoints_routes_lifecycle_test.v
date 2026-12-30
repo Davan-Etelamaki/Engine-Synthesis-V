@@ -27,7 +27,7 @@ import server.protocols.openai
 import scheduler
 import server.security
 import server.wire as srv_wire
-import sys
+import sys.telemetry
 import tokenizer
 
 // =========================================================================
@@ -1246,8 +1246,8 @@ fn test_vram_cuda_fallback_and_fail_closed() {
 		}
 	}
 	os.setenv('ESV_DISABLE_NVML', '1', true)
-	mut disabled_probe := &sys.NvmlProbe{
-		cfg: sys.NvmlProbeConfig{
+	mut disabled_probe := &telemetry.NvmlProbe{
+		cfg: telemetry.NvmlProbeConfig{
 			disable_nvml: true
 		}
 	}

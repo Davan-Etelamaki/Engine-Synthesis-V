@@ -165,10 +165,10 @@ pub fn probe_host(model_dir string) HostCapabilities {
 	nvme_dir := if model_dir.len > 0 && os.exists(model_dir) { model_dir } else { '.' }
 	nvme_free := probe_nvme_free_gib(nvme_dir)
 	ple_ok := check_volume_ready(os.join_path(model_dir, 'ngram_embedding.safetensors'))
-	comp_live := sys.desktop_compositor_present()
-	nvml_ok := sys.nvml_allowed()
-	shm_dir := sys.shm_telemetry_dir()
-	shm_path := sys.shm_telemetry_path(8888)
+	comp_live := desktop_compositor_present()
+	nvml_ok := nvml_allowed()
+	shm_dir := shm_telemetry_dir()
+	shm_path := shm_telemetry_path(8888)
 	if gpu := probe_gpu_readonly() {
 		return HostCapabilities{
 			gpu_name: gpu.name

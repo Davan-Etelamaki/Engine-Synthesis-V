@@ -20,7 +20,7 @@ import sys.telemetry
 
 fn C.getsockopt(sockfd i32, level i32, optname i32, optval voidptr, optlen &u32) i32
 
-fn poll_churn_attach_fixtures(mut h srv_http.Handler, mut heat sys.ExpertHeatTracker, mut hmap telemetry.ExpertHeatmap) {
+fn poll_churn_attach_fixtures(mut h srv_http.Handler, mut heat telemetry.ExpertHeatTracker, mut hmap telemetry.ExpertHeatmap) {
 	// Populate realistic heavy telemetry state: 128 escaped API monitor records,
 	// 32x128 MoE expert heatmap, recent requests, active slots, and NVTX events.
 	for i := 0; i < 128; i++ {
@@ -89,7 +89,7 @@ fn poll_get(url string) http.Request {
 
 fn test_admin_poll_burst_allocation_bounded_under_15_mib() {
 	_, mut h := poll_churn_new_handler()
-	mut heat := sys.new_expert_heat_tracker(32, 128)
+	mut heat := telemetry.new_expert_heat_tracker(32, 128)
 	mut hmap := telemetry.new_expert_heatmap(32, 128)
 	poll_churn_attach_fixtures(mut h, mut heat, mut hmap)
 	defer {
@@ -174,7 +174,7 @@ fn test_admin_poll_burst_allocation_bounded_under_15_mib() {
 
 fn test_admin_poll_cache_invalidation_and_ttl_expiry() {
 	mut cs, mut h := poll_churn_new_handler()
-	mut heat := sys.new_expert_heat_tracker(32, 128)
+	mut heat := telemetry.new_expert_heat_tracker(32, 128)
 	mut hmap := telemetry.new_expert_heatmap(32, 128)
 	poll_churn_attach_fixtures(mut h, mut heat, mut hmap)
 	defer {

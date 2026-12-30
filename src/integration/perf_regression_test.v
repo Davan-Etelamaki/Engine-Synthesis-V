@@ -13,6 +13,7 @@ import scheduler.core as sched_core
 import scheduler.policy
 import sync.stdatomic
 import sys
+import sys.telemetry
 import es_cli
 
 fn helper_sched_default_forward(inp sched_core.ForwardVerifyInput) !sched_core.ForwardVerifyOutput {
@@ -667,9 +668,9 @@ fn test_owner_loop_barrier_nonblocking_cancel_and_clean_shutdown() {
 
 fn test_d10_02_per_kernel_coverage_nvtx_stage_profiler_and_reset() {
 	// 1. Per-kernel coverage tracker & SM-starvation sabotage proof.
-	mut cov := sys.KernelCoverageWatchdog{
+	mut cov := telemetry.KernelCoverageWatchdog{
 		sm_count:   128
-		per_kernel: map[string]sys.KernelLaunchStat{}
+		per_kernel: map[string]telemetry.KernelLaunchStat{}
 	}
 	cov.record_graph_hit()
 	cov.record_kernel_launch('gemv_nvfp4_decode', 128, 42.5)

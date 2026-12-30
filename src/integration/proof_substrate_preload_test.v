@@ -263,8 +263,8 @@ fn test_substrate_all_17_missing_pub_fns() {
 	assert math.abs(es_cli.tvd_distance(d1, d2) - 1.0) < 1e-12
 	assert math.abs(es_cli.jsd_divergence(d1, d2) - math.log(2.0)) < 1e-12
 
-	// telemetry_ecu.v: desktop_compositor_present
-	_ = sys.desktop_compositor_present()
+	// sys/telemetry/telemetry_ecu.v: desktop_compositor_present
+	_ = telemetry.desktop_compositor_present()
 
 	// telemetry_hub.v: is_valid_hex_id
 	assert telemetry.is_valid_hex_id('0123456789abcdef', 16) == true

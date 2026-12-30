@@ -5,7 +5,7 @@
 module core
 
 import kv.gdn
-import sys
+import sys.telemetry
 
 pub struct DynamicSlotConfig {
 pub mut:
@@ -413,7 +413,7 @@ pub fn (s &Scheduler) active_slot_capacity() int {
 // evaluate_dynamic_slots evaluates bidirectional slot scaling using live
 // concurrency, KV page budget, NVML VRAM, and host RAM headroom, then applies
 // the resize to both the backend hook (if wired) and gdn_mgr.
-pub fn (mut s Scheduler) evaluate_dynamic_slots(waiting_jobs int, free_kv_pages int, nvml sys.NvmlSample, free_ram_bytes u64, total_ram_bytes u64) DynamicSlotDecision {
+pub fn (mut s Scheduler) evaluate_dynamic_slots(waiting_jobs int, free_kv_pages int, nvml telemetry.NvmlSample, free_ram_bytes u64, total_ram_bytes u64) DynamicSlotDecision {
 	mut active_jobs := 0
 	for j in s.jobs {
 		if !j.finished && !j.cancelled && !j.faulted {

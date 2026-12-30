@@ -986,7 +986,8 @@ es_status_t es_mtp_chain_graph_stage_meta_i32(
     }
     if (padded_bs <= 0 || padded_bs > 256 || active_bs < 0 || active_bs > padded_bs ||
         num_steps <= 0 || dummy_row < 0 || dummy_row >= num_table_rows ||
-        num_table_rows <= 0 || max_seq_len <= 0) {
+        num_table_rows <= 0 || max_seq_len <= 0 ||
+        (gather_kv_indices != nullptr && max_gather_total > 0 && num_steps > 65535)) {
         return ES_ERR_INVALID_ARG;
     }
 

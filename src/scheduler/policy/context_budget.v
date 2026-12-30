@@ -4,19 +4,19 @@ pub struct RequestBudgetInput {
 pub:
 	prompt_tokens          int
 	cached_prefix_tokens   int
-	max_tokens             int    // 0 = omitted; covers max_tokens / max_completion_tokens / max_output_tokens
+	max_tokens             int // 0 = omitted; covers max_tokens / max_completion_tokens / max_output_tokens
 	min_tokens             int
-	n                      int    = 1
-	best_of                int    = 1
-	enable_thinking        bool   = true
+	n                      int  = 1
+	best_of                int  = 1
+	enable_thinking        bool = true
 	thinking_budget_tokens int
 	reasoning_effort       string // '', 'none', 'off', 'low', 'medium', 'high', 'xhigh', 'auto'
 	is_decision_only       bool   // System One choice/score/noul -> 1-token decision, 0 draft slack
 	is_extraction          bool   // System One clairic fields extraction
 	extraction_fields      int
 	draft_tokens           int
-	page_size              int    = 256
-	model_max_seq_len      int    = 393216
+	page_size              int = 256
+	model_max_seq_len      int = 393216
 }
 
 pub struct RequestContextBudget {
@@ -84,7 +84,9 @@ pub fn compute_request_context_budget(inp RequestBudgetInput) RequestContextBudg
 			'high' { 8192 }
 			'xhigh', 'max', 'maximum' { 32768 }
 			'auto', 'adaptive' { 4096 }
-			else { if !inp.enable_thinking { 2048 } else { 4096 } }
+			else {
+				if !inp.enable_thinking { 2048 } else { 4096 }
+			}
 		}
 	}
 
@@ -180,26 +182,100 @@ pub fn pf_auto(prompt_len int, active_decodes int, free_kv_pages int, page_size 
 	return target
 }
 
+const banker_inline_slot_cap = 64
+const banker_max_i32 = int(0x7fffffff)
+const banker_max_i64 = i64(0x7fffffffffffffff)
+
+fn banker_safety_loop(allocs []int, max_needs []int, available int, slot_idx int, grant_pages int, mut done []bool) bool {
+	n := allocs.len
+	mut work := i64(available) - i64(grant_pages)
+	mut finished_cnt := 0
+	for finished_cnt < n {
+		mut progressed := false
+		for i := 0; i < n; i++ {
+			if done[i] {
+				continue
+			}
+			alloc_i := if i == slot_idx {
+				i64(allocs[i]) + i64(grant_pages)
+			} else {
+				i64(allocs[i])
+			}
+			need_i := i64(max_needs[i]) - alloc_i
+			if need_i <= work {
+				done[i] = true
+				if alloc_i > banker_max_i64 - work {
+					work = banker_max_i64
+				} else {
+					work += alloc_i
+				}
+				finished_cnt++
+				progressed = true
+			}
+		}
+		if !progressed {
+			return false
+		}
+	}
+	return true
+}
+
+// banker_kv_growth_safe runs Dijkstra's Banker safety algorithm using pure
+// integer arithmetic with overflow checks and zero heap allocations for
+// up to 64 slots. Fails closed (false) on malformed inputs, negative values,
+// alloc > max_need, integer overflow, insufficient available pages, or any
+// post-grant state lacking a safe completion sequence.
+pub fn banker_kv_growth_safe(allocs []int, max_needs []int, available int, slot_idx int, grant_pages int) bool {
+	n := allocs.len
+	if n == 0 || max_needs.len != n {
+		return false
+	}
+	if slot_idx < 0 || slot_idx >= n {
+		return false
+	}
+	if available < 0 || grant_pages < 0 || grant_pages > available {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		if allocs[i] < 0 || max_needs[i] < 0 || allocs[i] > max_needs[i] {
+			return false
+		}
+	}
+	if i64(allocs[slot_idx]) + i64(grant_pages) > i64(banker_max_i32) {
+		return false
+	}
+	if i64(allocs[slot_idx]) + i64(grant_pages) > i64(max_needs[slot_idx]) {
+		return false
+	}
+	if n <= banker_inline_slot_cap {
+		mut done_buf := [banker_inline_slot_cap]bool{}
+		mut done := unsafe { done_buf[..n] }
+		return banker_safety_loop(allocs, max_needs, available, slot_idx, grant_pages, mut done)
+	}
+	mut done := []bool{len: n}
+	return banker_safety_loop(allocs, max_needs, available, slot_idx, grant_pages, mut done)
+}
+
 // apply_kv_lease_bound computes a tight adaptive-ceiling KV page lease for a
-// new or growing request. Prevents any single request from monopolizing the
-// pool when concurrent jobs are active while preserving safety_reserve_pages.
+// new or growing request using fair-share division while preserving
+// safety_reserve_pages. For real per-slot Banker safety enforcement, callers
+// with live job vectors should use apply_kv_lease_bound_for_slots.
 pub fn apply_kv_lease_bound(requested_pages int, active_pages int, total_pool_pages int, active_jobs int, safety_reserve_pages int) int {
 	if total_pool_pages <= 0 || requested_pages <= 0 {
 		return 0
 	}
 	reserve := if safety_reserve_pages > 0 { safety_reserve_pages } else { 0 }
 	used := if active_pages > 0 { active_pages } else { 0 }
-	avail := total_pool_pages - used - reserve
-	if avail <= 0 {
+	avail_i64 := i64(total_pool_pages) - i64(used) - i64(reserve)
+	if avail_i64 <= 0 {
 		return 0
 	}
-	// Fair-share ceiling when concurrent jobs exist: cap a single lease to
-	// max(1, ceil(avail / (active_jobs + 1))) when active_jobs > 0, or full avail
-	// when idle.
+	avail := if avail_i64 > i64(banker_max_i32) { banker_max_i32 } else { int(avail_i64) }
 	mut ceiling := avail
 	if active_jobs > 0 {
-		slots := active_jobs + 1
-		fair := (avail + slots - 1) / slots
+		slots_i64 := i64(active_jobs) + 1
+		fair_i64 := (i64(avail) + slots_i64 - 1) / slots_i64
+		fair := if fair_i64 > i64(banker_max_i32) { banker_max_i32 } else { int(fair_i64) }
 		if fair < ceiling {
 			ceiling = fair
 		}
@@ -208,6 +284,57 @@ pub fn apply_kv_lease_bound(requested_pages int, active_pages int, total_pool_pa
 		ceiling = 1
 	}
 	return if requested_pages < ceiling { requested_pages } else { ceiling }
+}
+
+// apply_kv_lease_bound_for_slots combines fair-share lease bounding
+// (apply_kv_lease_bound) with Dijkstra's Banker safety check
+// (banker_kv_growth_safe) against real per-slot active allocations and
+// maximum KV page needs, returning the largest safe grant in [0, requested].
+pub fn apply_kv_lease_bound_for_slots(requested_pages int, new_max_need_pages int, active_allocs []int, active_max_needs []int, free_pages int, safety_reserve_pages int) int {
+	n_active := active_allocs.len
+	if requested_pages <= 0 || free_pages <= 0 || active_max_needs.len != n_active {
+		return 0
+	}
+	reserve := if safety_reserve_pages > 0 { safety_reserve_pages } else { 0 }
+	avail_i64 := i64(free_pages) - i64(reserve)
+	if avail_i64 <= 0 {
+		return 0
+	}
+	avail := if avail_i64 > i64(banker_max_i32) { banker_max_i32 } else { int(avail_i64) }
+	candidate := apply_kv_lease_bound(requested_pages, 0, free_pages, n_active, reserve)
+	if candidate <= 0 {
+		return 0
+	}
+	eff_new_max := if new_max_need_pages < requested_pages {
+		requested_pages
+	} else {
+		new_max_need_pages
+	}
+	mut allocs := []int{len: n_active + 1}
+	mut max_needs := []int{len: n_active + 1}
+	for i := 0; i < n_active; i++ {
+		if active_allocs[i] < 0 || active_max_needs[i] < active_allocs[i] {
+			return 0
+		}
+		allocs[i] = active_allocs[i]
+		max_needs[i] = active_max_needs[i]
+	}
+	allocs[n_active] = 0
+	max_needs[n_active] = eff_new_max
+	if banker_kv_growth_safe(allocs, max_needs, avail, n_active, candidate) {
+		return candidate
+	}
+	mut lo := 0
+	mut hi := candidate - 1
+	for lo < hi {
+		mid := lo + (hi - lo + 1) / 2
+		if banker_kv_growth_safe(allocs, max_needs, avail, n_active, mid) {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return lo
 }
 
 pub struct SeatBudgetInput {
@@ -294,10 +421,10 @@ pub mut:
 
 pub struct DispatchVerdict {
 pub:
-	allowed          bool
-	clamped_rows     int
-	clamped_prefill  int
-	reason           string
+	allowed         bool
+	clamped_rows    int
+	clamped_prefill int
+	reason          string
 }
 
 pub fn classify_gpu_class(compute_cap string, vram_gib f64, is_uma bool) GpuClass {

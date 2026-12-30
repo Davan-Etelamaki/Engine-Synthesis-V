@@ -972,7 +972,7 @@ es_status_t es_kv_append_fp16(
     int32_t num_kv_heads, int32_t head_dim, int32_t page_size,
     es_stream_t stream)
 {
-    if (!k_new || !v_new || !sealkv_fp16 || !desc || num_kv_heads <= 0 || head_dim <= 0 || head_dim > 1024 || page_size <= 0) {
+    if (!k_new || !v_new || !sealkv_fp16 || !desc || num_kv_heads <= 0 || num_kv_heads > 65535 || head_dim <= 0 || head_dim > 1024 || page_size <= 0) {
         return ES_ERR_INVALID_ARG;
     }
     if (desc->bucket_rows <= 0) return ES_OK;
@@ -980,6 +980,7 @@ es_status_t es_kv_append_fp16(
     if (desc->extra_tokens > 1) {
         int active = desc->active_rows < desc->bucket_rows ? desc->active_rows : desc->bucket_rows;
         if (active <= 0) return ES_OK;
+        if (active > 65535) return ES_ERR_INVALID_ARG;
         dim3 grid((unsigned)desc->extra_tokens, (unsigned)num_kv_heads, (unsigned)active);
         return es_internal::launch_kernel_pdl(
                    kv_append_fp16_prefill_kernel, grid, block, 0, (cudaStream_t)stream,
@@ -1006,7 +1007,7 @@ es_status_t es_kv_append_nvfp4(
     es_stream_t stream)
 {
     if (!k_new || !v_new || !k_nvfp4 || !k_scales_e4m3 || !v_nvfp4 || !v_scales_e4m3 || !desc ||
-        num_kv_heads <= 0 || head_dim <= 0 || (head_dim % 16) != 0 || page_size <= 0) {
+        num_kv_heads <= 0 || num_kv_heads > 65535 || head_dim <= 0 || (head_dim % 16) != 0 || page_size <= 0) {
         return ES_ERR_INVALID_ARG;
     }
     if (desc->bucket_rows <= 0) return ES_OK;
@@ -1014,6 +1015,7 @@ es_status_t es_kv_append_nvfp4(
     if (desc->extra_tokens > 1) {
         int active = desc->active_rows < desc->bucket_rows ? desc->active_rows : desc->bucket_rows;
         if (active <= 0) return ES_OK;
+        if (active > 65535) return ES_ERR_INVALID_ARG;
         int toks_per_cta = (blocks_per_head <= 128) ? (128 / blocks_per_head) : 1;
         int grid_x = (desc->extra_tokens + toks_per_cta - 1) / toks_per_cta;
         dim3 grid((unsigned)grid_x, (unsigned)num_kv_heads, (unsigned)active);
@@ -1052,12 +1054,13 @@ es_status_t es_kv_append_nvfp4_indexed(
     es_stream_t stream)
 {
     if (!k_new || !v_new || !k_nvfp4 || !k_scales_e4m3 || !v_nvfp4 || !v_scales_e4m3 || !desc ||
-        num_kv_heads <= 0 || head_dim <= 0 || (head_dim % 16) != 0 || page_size <= 0) {
+        num_kv_heads <= 0 || num_kv_heads > 65535 || head_dim <= 0 || (head_dim % 16) != 0 || page_size <= 0) {
         return ES_ERR_INVALID_ARG;
     }
     if (desc->bucket_rows <= 0) return ES_OK;
     int active = desc->active_rows < desc->bucket_rows ? desc->active_rows : desc->bucket_rows;
     if (active <= 0) return ES_OK;
+    if (active > 65535) return ES_ERR_INVALID_ARG;
     int extra = desc->extra_tokens > 0 ? desc->extra_tokens : 1;
     int blocks_per_head = head_dim >> 4;
     int toks_per_cta = (blocks_per_head <= 128) ? (128 / blocks_per_head) : 1;
@@ -1110,6 +1113,7 @@ es_status_t es_qk_norm_rope_kv_append_v3(
     es_stream_t stream)
 {
     if (!q_f16 || !k_f16 || num_q_heads <= 0 || num_kv_heads <= 0 ||
+        (int64_t)num_q_heads + (int64_t)num_kv_heads > 65535 ||
         head_dim <= 0 || head_dim > 512 || rotary_dim <= 0 ||
         rotary_dim > head_dim || (rotary_dim & 1) != 0 || theta <= 1.0f) {
         return ES_ERR_INVALID_ARG;
@@ -1156,6 +1160,7 @@ es_status_t es_qsa_stage_and_pool_v2(
     if (bsz <= 0 || new_tokens <= 0 || max_blocks <= 0) return ES_OK;
     dim3 block((unsigned)QSA_POOL_DIM, 1, 1);
     if (new_tokens > 1) {
+        if (bsz > 65535) return ES_ERR_INVALID_ARG;
         int max_touched_blocks = (new_tokens - 2) / page_size + 2;
         if (max_touched_blocks > max_blocks) max_touched_blocks = max_blocks;
         dim3 grid((unsigned)max_touched_blocks, (unsigned)bsz, 1);
@@ -1188,7 +1193,7 @@ int es_relaxkv_rerope_k_f16(
     float yarn_mscale,
     es_stream_t stream)
 {
-    if (!k_in_f16 || !k_out_f16 || num_tokens < 0 || num_kv_heads <= 0 ||
+    if (!k_in_f16 || !k_out_f16 || num_tokens < 0 || num_kv_heads <= 0 || num_kv_heads > 65535 ||
         head_dim <= 0 || rot_dim <= 0 || rot_dim > head_dim ||
         (rot_dim & 1) != 0 || rope_theta <= 1.0f) {
         return ES_ERR_INVALID_ARG;
@@ -1235,7 +1240,7 @@ es_status_t es_sgf_rerope_slots_f16(
     float yarn_factor,
     es_stream_t stream)
 {
-    if (!k_f16 || !d_delta_pos || n_slots < 0 || n_kv_heads <= 0 ||
+    if (!k_f16 || !d_delta_pos || n_slots < 0 || n_kv_heads <= 0 || n_kv_heads > 65535 ||
         head_dim <= 0 || rot_dim <= 0 || rot_dim > head_dim ||
         (rot_dim & 1) != 0 || rope_theta <= 1.0f || yarn_factor <= 0.0f) {
         return ES_ERR_INVALID_ARG;

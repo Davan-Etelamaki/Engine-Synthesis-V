@@ -969,3 +969,144 @@ fn test_http_security_headers_and_405_allow_contract() {
 	apply_allow_header_on_405(mut r_preset, '/health')
 	assert (r_preset.header.get(.allow) or { '' }) == 'OPTIONS'
 }
+
+fn test_recursive_secret_pem_bearer_pan_and_json_redaction_rule43() {
+	mut sc := new_secret_scrubber(8, 6)
+	sc.remember_secret('mem_session_tok_xyz')
+
+	// Case-insensitive PEM private key & truncated secret block fail closed.
+	pem_ci := '-----begin ec private key-----\nMHcCAQEEI\n-----end ec private key-----'
+	pem_secret_trunc := '-----BEGIN SECRET BLOCK-----\ntop_secret_material'
+	r_pem := redact_sensitive_payload('a\n${pem_ci}\nb\n${pem_secret_trunc}', &sc)
+	assert !r_pem.contains('MHcCAQEEI')
+	assert !r_pem.contains('top_secret_material')
+	assert r_pem.count('[REDACTED_PEM_PRIVATE_KEY]') == 2
+
+	// Multi-line bogus PEM header must NOT swallow content across newlines.
+	ml_pem := '-----BEGIN note\nthis is normal text about a secret key\n-----end'
+	r_ml := redact_sensitive_payload(ml_pem, &sc)
+	assert r_ml.contains('this is normal text about a secret key')
+
+	// Non-ASCII UTF-8 prefix before PEM keeps byte offsets exact (ascii_lower_str).
+	r_utf8 := redact_sensitive_payload('İstanbül\n${pem_ci}\ntail', &sc)
+	assert r_utf8.starts_with('İstanbül\n[REDACTED_PEM_PRIVATE_KEY]\ntail')
+
+	// Bearer/Basic with tabs & multiple spaces, plus sk_live_/sk_test_/rk_live_/sk-.
+	tok_tab := 'Bearer\t  eyJhbGciOiJIUzI1NiJ9.tabbed'
+	basic_hdr := 'Basic dXNlcjpzdXBlcnNlY3JldA=='
+	basic_ctx := 'Authorization: Basic c2VjcmV0dG9r'
+	sk_live := 'sk_live_' + 'Z'.repeat(20)
+	sk_test := 'sk_test_' + 'y'.repeat(16)
+	rk_live := 'rk_live_' + '9'.repeat(16)
+	sk_short := 'sk-' + '1234567890ab'
+	r_tok := redact_sensitive_payload('${tok_tab} | ${basic_hdr} | ${basic_ctx} | ${sk_live} | ${sk_test} | ${rk_live} | ${sk_short} | mem_session_tok_xyz',
+		&sc)
+	assert !r_tok.contains('eyJhbGciOiJIUzI1NiJ9')
+	assert !r_tok.contains('dXNlcjpzdXBlcnNlY3JldA')
+	assert !r_tok.contains('c2VjcmV0dG9r')
+	assert !r_tok.contains(sk_live) && !r_tok.contains(sk_test) && !r_tok.contains(rk_live)
+	assert !r_tok.contains(sk_short) && !r_tok.contains('mem_session_tok_xyz')
+	assert r_tok.count('[REDACTED_TOKEN]') == 3
+	assert r_tok.count('[REDACTED_API_KEY]') == 4
+	assert r_tok.contains('[REDACTED_SECRET]')
+
+	// Benign English prose using "basic" must remain completely untouched.
+	benign_basic := 'Use basic settings or Basic authentication and Basic configuration.'
+	assert redact_sensitive_payload(benign_basic, &sc) == benign_basic
+
+	// Luhn-valid PANs (plain, dashed, spaced, trailing period, adjacent) redacted;
+	// invalid Luhn, all-same, timestamps, and 22-digit IDs kept.
+	pan_valid_visa := ['4111', '1111', '1111', '1111'].join('-')
+	pan_valid_mc := ['5500', '0000', '0000', '0004'].join(' ')
+	pan_valid_plain := ['4242', '4242', '4242', '4242'].join('')
+	pan_bad_luhn := ['4111', '1111', '1111', '1112'].join('-')
+	zeros_16 := '0'.repeat(16)
+	long_id_22 := '1234567890123456789012'
+	ts_ms := '1735550000123'
+	r_pan := redact_sensitive_payload('a=${pan_valid_visa} b=${pan_valid_mc} c=${pan_valid_plain} bad=${pan_bad_luhn} z=${zeros_16} id=${long_id_22}',
+		&sc)
+	assert !r_pan.contains(pan_valid_visa) && !r_pan.contains(pan_valid_mc)
+	assert !r_pan.contains(pan_valid_plain)
+	assert r_pan.count('[REDACTED_PAN]') == 3
+	assert r_pan.contains(pan_bad_luhn)
+	assert r_pan.contains(zeros_16)
+	assert r_pan.contains(long_id_22)
+	// Adjacent PANs, timestamp followed by PAN, and trailing sentence period.
+	assert redact_sensitive_payload('${pan_valid_plain} ${pan_valid_plain}', &sc) == '[REDACTED_PAN] [REDACTED_PAN]'
+	assert redact_sensitive_payload('${ts_ms} ${pan_valid_visa}.', &sc) == '${ts_ms} [REDACTED_PAN].'
+	assert redact_sensitive_payload('1735550000123 1234567890123456789', &sc) == '1735550000123 1234567890123456789'
+	// Short prefix group before grouped PAN must rewind to first group boundary and still redact.
+	assert redact_sensitive_payload('2026 4111 1111 1111 1111', &sc) == '2026 [REDACTED_PAN]'
+	assert redact_sensitive_payload('12 4111 1111 1111 1111', &sc) == '12 [REDACTED_PAN]'
+	assert redact_sensitive_payload('1234 4111-1111-1111-1111', &sc) == '1234 [REDACTED_PAN]'
+
+	// JSON-first: numeric PAN + password + \uXXXX escape + truncated PEM all stay valid JSON.
+	json_mixed := '{"ts":4242424242424242,"password":"hunter2","a":"\\u0042earer secret_tok_999","pem":"-----BEGIN SECRET BLOCK-----\\nabc"}'
+	r_mixed := redact_sensitive_payload(json_mixed, &sc)
+	assert !r_mixed.contains('4242424242424242')
+	assert !r_mixed.contains('hunter2')
+	assert !r_mixed.contains('secret_tok_999')
+	assert !r_mixed.contains('BEGIN SECRET BLOCK')
+	dec_mixed := json2.decode[json2.Any](r_mixed) or {
+		panic('JSON-first redaction broke JSON: ${r_mixed}')
+	}
+	assert dec_mixed.as_map()['ts'] or { json2.Any('') } == json2.Any('[REDACTED_PAN]')
+
+	// Double- and triple-encoded nested JSON with unicode-escaped secret and sensitive key name.
+	nested_json := '{"note":"ok","inner":"{\\"k\\":\\"\\u0042earer hidden_jwt_token_999\\",\\"password\\":\\"hunter2\\",\\"card\\":\\"4111-1111-1111-1111\\"}"}'
+	r_json := redact_sensitive_payload(nested_json, &sc)
+	assert !r_json.contains('hidden_jwt_token_999')
+	assert !r_json.contains('hunter2')
+	assert !r_json.contains('4111-1111-1111-1111')
+	assert r_json.contains('[REDACTED_TOKEN]')
+	assert r_json.contains('[REDACTED_SECRET]')
+	assert r_json.contains('[REDACTED_PAN]')
+	_ = json2.decode[json2.Any](r_json) or { panic('redacted JSON must stay valid: ${r_json}') }
+
+	triple_inner := json2.Any('{"password":"triple_layer_secret"}').json_str()
+	triple_mid := json2.Any('{"mid":${triple_inner}}').json_str()
+	triple_outer := '{"top":${triple_mid}}'
+	r_triple := redact_sensitive_payload(triple_outer, &sc)
+	assert !r_triple.contains('triple_layer_secret')
+	assert r_triple.contains('[REDACTED_SECRET]')
+
+	// Untouched clean JSON remains byte-for-byte identical.
+	clean_json := '{"cmd":"ls","count":3}'
+	assert redact_sensitive_payload(clean_json, &sc) == clean_json
+
+	// Embedded JSON fragments: spaced colon, escaped \" substring, and O(N) bracket-bomb DoS safety.
+	embedded := 'upstream err: {"auth":"\\u0042earer log_leak_token_abc123"}'
+	r_emb := redact_sensitive_payload(embedded, &sc)
+	assert !r_emb.contains('log_leak_token_abc123')
+	assert r_emb.contains('[REDACTED_TOKEN]')
+	spaced_emb := 'err: {"password" : "spaced_secret_pw"}'
+	r_spaced := redact_sensitive_payload(spaced_emb, &sc)
+	assert !r_spaced.contains('spaced_secret_pw') && r_spaced.contains('[REDACTED_SECRET]')
+	esc_emb := 'msg="{\\"password\\":\\"esc_log_secret\\"}"'
+	r_esc := redact_sensitive_payload(esc_emb, &sc)
+	assert !r_esc.contains('esc_log_secret') && r_esc.contains('[REDACTED_SECRET]')
+	esc_brace := 'msg="{\\"note\\":\\"a}b\\",\\"password\\":\\"esc_secret\\"}"'
+	r_esc_brace := redact_sensitive_payload(esc_brace, &sc)
+	assert !r_esc_brace.contains('esc_secret') && r_esc_brace.contains('[REDACTED_SECRET]')
+	bomb := '":' + '{'.repeat(20_000)
+	assert redact_sensitive_payload(bomb, &sc) == bomb
+
+	// Deeply nested JSON beyond max_embed_bracket_depth fails closed with [REDACTED_DEEP_JSON].
+	mut deep := '{"password":"buried_deep_secret"}'
+	for _ in 0 .. max_embed_bracket_depth + 4 {
+		deep = '{"a":${deep}}'
+	}
+	r_deep := redact_sensitive_payload(deep, &sc)
+	assert !r_deep.contains('buried_deep_secret') && r_deep.contains('[REDACTED_DEEP_JSON]')
+
+	// End-to-end wiring via sanitize_untrusted_boundary_payload.
+	nonce := generate_content_boundary_nonce()
+	framed := sanitize_untrusted_boundary_payload('payload={"password":"pw_secret_val","pan":"${pan_valid_visa}"}',
+		nonce, 'audit:test', 512, &sc)
+	assert !framed.contains('pw_secret_val')
+	assert !framed.contains(pan_valid_visa)
+	assert framed.contains('[REDACTED_SECRET]')
+	assert framed.contains('[REDACTED_PAN]')
+	assert framed.starts_with('<<<page-content ${nonce} site=audit:test>>>\n')
+	assert framed.ends_with('\n<<<end-page-content ${nonce}>>>')
+}

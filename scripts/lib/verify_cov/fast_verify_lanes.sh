@@ -1243,6 +1243,9 @@ _fv_run_cuda_build_pgid() {
     return "${rc}"
 }
 
+# shellcheck source=scripts/lib/fast_verify_overlap/fast_verify_overlap.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../fast_verify_overlap" && pwd)/fast_verify_overlap.sh"
+
 _fv_merge_mut_pre_result() {
     local work_tmp="$1" fail_fast_file="$2" mutation_gate_report="$3"
     local _mpre_rc=1 _mpre_ms=0 _ff_origin=""
@@ -1336,27 +1339,19 @@ _fv_run_cov_then_spills_lane() {
     cov_rc=$?
     echo "[lane] line_coverage done (rc=${cov_rc}, ms=$(( $(now_ms) - lc0 )))"
     if [[ "${cov_rc}" -ne 0 ]]; then
-        if [[ ! -f "${ff}" ]]; then
-            printf 'line_coverage\n' > "${ff}"
-        fi
+        [[ -f "${ff}" ]] || printf 'line_coverage\n' > "${ff}"
         return "${cov_rc}"
     fi
     if [[ "${mode}" == "required" ]]; then
-        if [[ -f "${ff}" ]]; then
-            return 1
-        fi
+        [[ ! -f "${ff}" ]] || return 1
         spills_eff="$(_fv_dynamic_spills_jobs "${work_tmp}" "${my_lane_pid}" "${cs_jobs}" "${max_tot}" "${max_tot}")"
         sp0="$(now_ms)"
         ESV_SPILLS_JOBS="${spills_eff}" _fv_run_script_stage_lane "${work_tmp}" "kernel_spills" "kernel_spills" "${ks_script}" "${ks_report}"
         sp_rc=$?
         echo "[lane] kernel_spills done (rc=${sp_rc}, ms=$(( $(now_ms) - sp0 )))"
-        if [[ "${sp_rc}" -ne 0 ]]; then
-            return "${sp_rc}"
-        fi
+        [[ "${sp_rc}" -eq 0 ]] || return "${sp_rc}"
         if [[ "${ct_chained}" -eq 1 && -n "${ct_list}" ]]; then
-            if [[ -f "${ff}" ]]; then
-                return 1
-            fi
+            [[ ! -f "${ff}" ]] || return 1
             mkdir -p "${work_tmp}/cpu_tools_tmp"
             ct_eff="$(_fv_dynamic_spills_jobs "${work_tmp}" "${my_lane_pid}" "${cs_jobs}" "${max_tot}" "${max_tot}")"
             ct0="$(now_ms)"
@@ -1367,9 +1362,7 @@ _fv_run_cov_then_spills_lane() {
             printf '%d\n' "${ct_ms}" > "${work_tmp}/cpu_tools.ms"
             printf '%d\n' "${ct_rc}" > "${work_tmp}/cpu_tools.rc"
             echo "[lane] cpu_tools done (rc=${ct_rc}, ms=${ct_ms})"
-            if [[ "${ct_rc}" -ne 0 && ! -f "${ff}" ]]; then
-                printf 'cpu_tools\n' > "${ff}"
-            fi
+            [[ "${ct_rc}" -eq 0 || -f "${ff}" ]] || printf 'cpu_tools\n' > "${ff}"
             return "${ct_rc}"
         fi
         return "${sp_rc}"

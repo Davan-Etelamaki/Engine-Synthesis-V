@@ -945,6 +945,7 @@ cudaError_t launch_i8_qk_conv_update(
     int64_t conv_per_ls, int32_t slots, int32_t layer_idx,
     cudaStream_t cu_stream)
 {
+    if (bsz <= 0 || k_heads <= 0 || k_heads > 65535) return cudaErrorInvalidValue;
     dim3 qk_grid((unsigned)bsz, (unsigned)k_heads, 1);
     dim3 qk_block((unsigned)(((k_dim + 31) / 32) * 32), 1, 1);
     return gdn_launch_kernel_pdl(
@@ -961,6 +962,7 @@ cudaError_t launch_i8_commit(
     int64_t conv_per_ls, int64_t ssm_per_ls, int64_t scale_per_ls, int64_t err_per_ls,
     cudaStream_t cu_stream)
 {
+    if (bsz <= 0 || bsz > 65535) return cudaErrorInvalidValue;
     int blocks_x = num_gdn_layers * 8;
     if (blocks_x > 288) blocks_x = 288;
     dim3 cgrid((unsigned)blocks_x, (unsigned)bsz, 1);
@@ -986,6 +988,9 @@ cudaError_t launch_i8_step_v64(
     half* out_had, float norm_eps, int32_t is_sigmoid, cudaStream_t cu_stream)
 {
     const int v_tiles = v_dim / GDN_I8_V_TILE;
+    if (bsz <= 0 || v_heads <= 0 || v_heads > 65535 || v_tiles <= 0 || v_tiles > 65535) {
+        return cudaErrorInvalidValue;
+    }
     dim3 step_grid((unsigned)bsz, (unsigned)v_heads, (unsigned)v_tiles);
     dim3 step_block((unsigned)GDN_I8_V_VEC8, (unsigned)GDN_I8_K_THREADS, 1);
     size_t smem_bytes = ((size_t)(2 * k_dim)
@@ -1136,6 +1141,7 @@ extern "C" es_status_t es_gdn_step_v2_int8state(
             !stage_conv_state || !stage_ssm_i8 || !stage_ssm_scales) {
             return ES_ERR_INVALID_ARG;
         }
+        if (bsz > 65535) return ES_ERR_INVALID_ARG;
         int blocks_x = num_gdn_layers * 8;
         if (blocks_x > 288) blocks_x = 288;
         dim3 cgrid((unsigned)blocks_x, (unsigned)bsz, 1);

@@ -74,6 +74,16 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &infra.ForwardBatch, bsz i
 	mut leviathan_used := false
 	mut leviathan_accepted := 0
 	mut leviathan_bonus := i32(0)
+	mut host_dma_in_flight := false
+	defer {
+		if host_dma_in_flight && cuda.is_cuda_enabled() {
+			rc_hd := cuda.stream_synchronize(m.streams.compute)
+			if rc_hd != 0 {
+				eprintln('[qwen4] WARN: run_lm_head_and_sample exit stream_synchronize failed: rc=${rc_hd}')
+			}
+			host_dma_in_flight = false
+		}
+	}
 	if batch.dry_run {
 		if batch.candidate_token_ids.len > 0 {
 			n_dry_rows := if rows == bsz && bsz > 1 { sample_rows } else { 1 }
@@ -196,7 +206,10 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &infra.ForwardBatch, bsz i
 					if lb_valid_mc > 0 {
 						if m.arenas.bias.cap < lb_valid_mc {
 							if m.arenas.bias.ids_pinned != unsafe { nil } {
-								cuda.stream_synchronize(m.streams.compute)
+								rc_bi_sy := cuda.stream_synchronize(m.streams.compute)
+								if rc_bi_sy != 0 {
+									return error('stream_synchronize(logit_bias chunked grow) failed: rc=${rc_bi_sy}')
+								}
 								m.graph_runner.invalidate_captured()
 								cuda.free_host_pinned(m.arenas.bias.ids_pinned)
 								cuda.free_host_pinned(m.arenas.bias.deltas_pinned)
@@ -243,8 +256,15 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &infra.ForwardBatch, bsz i
 								bi++
 							}
 						}
-						cuda.memcpy_async(voidptr(m.arenas.bias.d_ids), m.arenas.bias.ids_pinned, u64(lb_valid_mc) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
-						cuda.memcpy_async(voidptr(m.arenas.bias.d_deltas), m.arenas.bias.deltas_pinned, u64(lb_valid_mc) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+						host_dma_in_flight = true
+						rc_lb_ids := cuda.memcpy_async(voidptr(m.arenas.bias.d_ids), m.arenas.bias.ids_pinned, u64(lb_valid_mc) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+						if rc_lb_ids != 0 {
+							return error('memcpy_async(logit_bias ids chunked) failed: rc=${rc_lb_ids}')
+						}
+						rc_lb_deltas := cuda.memcpy_async(voidptr(m.arenas.bias.d_deltas), m.arenas.bias.deltas_pinned, u64(lb_valid_mc) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+						if rc_lb_deltas != 0 {
+							return error('memcpy_async(logit_bias deltas chunked) failed: rc=${rc_lb_deltas}')
+						}
 					}
 				}
 				eff_seed_mc := if batch.temperature <= 0.0 { u64(0) } else { batch.rng_seed }
@@ -369,6 +389,7 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &infra.ForwardBatch, bsz i
 						unsafe {
 							*acc_host_ptr = 0
 						}
+						host_dma_in_flight = true
 						rc_la_cp := cuda.memcpy_async(m.arenas.ptrs.lev_acc_pinned, voidptr(m.arenas.ptrs.d_lev_acc), 4, cuda.cuda_memcpy_device_to_host, m.streams.compute)
 						if rc_la_cp != 0 {
 							return error('memcpy_async(leviathan_accept chunked) failed: rc=${rc_la_cp}')
@@ -377,6 +398,7 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &infra.ForwardBatch, bsz i
 						if rc_la_sy != 0 {
 							return error('stream_synchronize(leviathan_accept chunked) failed: rc=${rc_la_sy}')
 						}
+						host_dma_in_flight = false
 						m.arenas.mark_compute_stream_synced()
 						mut acc_n := int(unsafe { *acc_host_ptr })
 						if acc_n < 0 {
@@ -600,7 +622,10 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &infra.ForwardBatch, bsz i
 					if valid_n > 0 {
 						if m.arenas.bias.cap < valid_n {
 							if m.arenas.bias.ids_pinned != unsafe { nil } {
-								cuda.stream_synchronize(m.streams.compute)
+								rc_bi_sy := cuda.stream_synchronize(m.streams.compute)
+								if rc_bi_sy != 0 {
+									return error('stream_synchronize(logit_bias grow) failed: rc=${rc_bi_sy}')
+								}
 								m.graph_runner.invalidate_captured()
 								cuda.free_host_pinned(m.arenas.bias.ids_pinned)
 								cuda.free_host_pinned(m.arenas.bias.deltas_pinned)
@@ -647,8 +672,15 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &infra.ForwardBatch, bsz i
 								bi++
 							}
 						}
-						cuda.memcpy_async(voidptr(m.arenas.bias.d_ids), m.arenas.bias.ids_pinned, u64(valid_n) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
-						cuda.memcpy_async(voidptr(m.arenas.bias.d_deltas), m.arenas.bias.deltas_pinned, u64(valid_n) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+						host_dma_in_flight = true
+						rc_lb_ids := cuda.memcpy_async(voidptr(m.arenas.bias.d_ids), m.arenas.bias.ids_pinned, u64(valid_n) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+						if rc_lb_ids != 0 {
+							return error('memcpy_async(logit_bias ids) failed: rc=${rc_lb_ids}')
+						}
+						rc_lb_deltas := cuda.memcpy_async(voidptr(m.arenas.bias.d_deltas), m.arenas.bias.deltas_pinned, u64(valid_n) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+						if rc_lb_deltas != 0 {
+							return error('memcpy_async(logit_bias deltas) failed: rc=${rc_lb_deltas}')
+						}
 						for sr := 0; sr < sample_rows; sr++ {
 							row_logits := unsafe { &f32(u64(m.act.logits) + u64(sr) * u64(vocab_size) * 4) }
 							rc_lb := cuda.apply_logit_bias_f32(row_logits, m.arenas.bias.d_ids, m.arenas.bias.d_deltas, valid_n, vocab_size, m.streams.compute)
@@ -770,6 +802,7 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &infra.ForwardBatch, bsz i
 								unsafe {
 									*acc_host_ptr = 0
 								}
+								host_dma_in_flight = true
 								rc_lev_cp := cuda.memcpy_async(m.arenas.ptrs.lev_acc_pinned, voidptr(m.arenas.ptrs.d_lev_acc), 4, cuda.cuda_memcpy_device_to_host, m.streams.compute)
 								if rc_lev_cp != 0 {
 									return error('memcpy_async(leviathan_accept) failed: rc=${rc_lev_cp}')
@@ -778,6 +811,7 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &infra.ForwardBatch, bsz i
 								if rc_lev_sync != 0 {
 									return error('stream_synchronize(leviathan_accept) failed: rc=${rc_lev_sync}')
 								}
+								host_dma_in_flight = false
 								m.arenas.mark_compute_stream_synced()
 								mut step_acc := int(unsafe { *acc_host_ptr })
 								if step_acc < 0 {
@@ -846,7 +880,10 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &infra.ForwardBatch, bsz i
 		if d2h_bytes > 0 && cuda.is_cuda_enabled() {
 			if m.arenas.pinned.sample_out_pinned == unsafe { nil } || m.arenas.pinned.sample_out_cap < d2h_bytes {
 				if m.arenas.pinned.sample_out_pinned != unsafe { nil } {
-					cuda.stream_synchronize(m.streams.compute)
+					rc_so_sy := cuda.stream_synchronize(m.streams.compute)
+					if rc_so_sy != 0 {
+						return error('stream_synchronize(sample_out_pinned grow) failed: rc=${rc_so_sy}')
+					}
 					cuda.free_host_pinned(m.arenas.pinned.sample_out_pinned)
 					m.arenas.pinned.sample_out_pinned = unsafe { nil }
 					m.arenas.pinned.sample_out_cap = 0
@@ -858,9 +895,16 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &infra.ForwardBatch, bsz i
 			}
 			tok_dst := m.arenas.pinned.sample_out_pinned
 			lp_dst := unsafe { voidptr(u64(m.arenas.pinned.sample_out_pinned) + u64(sample_rows) * 4) }
-			cuda.memcpy_async(tok_dst, m.act.d_out_tokens, u64(d2h_rows) * 4, cuda.cuda_memcpy_device_to_host, m.streams.compute)
+			host_dma_in_flight = true
+			rc_tok_cp := cuda.memcpy_async(tok_dst, m.act.d_out_tokens, u64(d2h_rows) * 4, cuda.cuda_memcpy_device_to_host, m.streams.compute)
+			if rc_tok_cp != 0 {
+				return error('memcpy_async(sample_out tokens) failed: rc=${rc_tok_cp}')
+			}
 			if copy_logprob {
-				cuda.memcpy_async(lp_dst, m.act.d_out_logprob, u64(d2h_rows) * 4, cuda.cuda_memcpy_device_to_host, m.streams.compute)
+				rc_lp_cp := cuda.memcpy_async(lp_dst, m.act.d_out_logprob, u64(d2h_rows) * 4, cuda.cuda_memcpy_device_to_host, m.streams.compute)
+				if rc_lp_cp != 0 {
+					return error('memcpy_async(sample_out logprobs) failed: rc=${rc_lp_cp}')
+				}
 			}
 			want_cands := batch.candidate_token_ids.len > 0 && m.act.logits_f16 != unsafe { nil } && vocab_size > 0
 			is_multi_cand := rows == bsz && bsz > 1
@@ -871,12 +915,19 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &infra.ForwardBatch, bsz i
 				n_f16 := n_cand_rows * vocab_size
 				cand_host_f16 = []u16{len: n_f16}
 				src_ptr := unsafe { voidptr(u64(m.act.logits_f16) + u64(src_row_start) * u64(vocab_size) * 2) }
-				cuda.memcpy_async(cand_host_f16.data, src_ptr, u64(n_f16) * 2, cuda.cuda_memcpy_device_to_host, m.streams.compute)
+				rc_cand_cp := cuda.memcpy_async(cand_host_f16.data, src_ptr, u64(n_f16) * 2, cuda.cuda_memcpy_device_to_host, m.streams.compute)
+				if rc_cand_cp != 0 {
+					return error('memcpy_async(sample_out candidates) failed: rc=${rc_cand_cp}')
+				}
 			}
 			if m.arenas.pinned.sample_sync_ev == unsafe { nil } {
 				m.arenas.pinned.sample_sync_ev = cuda.event_create()
 			}
-			cuda.event_poll_sync(m.arenas.pinned.sample_sync_ev, m.streams.compute)
+			rc_ev_sync := cuda.event_poll_sync(m.arenas.pinned.sample_sync_ev, m.streams.compute)
+			if rc_ev_sync != 0 {
+				return error('event_poll_sync(sample_out) failed: rc=${rc_ev_sync}')
+			}
+			host_dma_in_flight = false
 			m.arenas.mark_compute_stream_synced()
 			// Compute waited on dma via record_dma_wait_compute, so prior PLE DMA is complete.
 			m.ple_state.ple_dma_slot_in_flight[0] = false

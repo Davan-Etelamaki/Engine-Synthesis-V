@@ -719,15 +719,15 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt scheduler.PageTable,
 	pt.set_cow_snapshots(cfg.cow_snapshots)
 	pt.apply_kv_policy_config(cfg)
 
-	mut nvml_probe := &sys.NvmlProbe{}
+	mut nvml_probe := &telemetry.NvmlProbe{}
 	if !nvml_probe.init(0) {
 		nvml_reason := nvml_probe.sample().gated_reason
 		reason := if nvml_reason.len > 0 { nvml_reason } else { 'unknown' }
 		hint := if reason == 'desktop_safe' { ' (set ESV_ENABLE_NVML=1 to override)' } else { '' }
 		eprintln('[engine-synthesis] info: NVML unavailable for /v1/vram probe on device 0 (reason=${reason})${hint}')
 	}
-	mut ecu := &sys.AdaptiveEcu{
-		mode: sys.parse_power_mode(cfg.power_mode)
+	mut ecu := &telemetry.AdaptiveEcu{
+		mode: telemetry.parse_power_mode(cfg.power_mode)
 	}
 	n_heat_layers := if opts.model != unsafe { nil } && opts.model.layers.len > 0 {
 		opts.model.layers.len
@@ -739,11 +739,11 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt scheduler.PageTable,
 	} else {
 		128
 	}
-	mut expert_heat_val := sys.new_expert_heat_tracker(n_heat_layers, n_heat_experts)
+	mut expert_heat_val := telemetry.new_expert_heat_tracker(n_heat_layers, n_heat_experts)
 	mut expert_heat := &expert_heat_val
 	mut expert_heat_map_val := telemetry.new_expert_heatmap(n_heat_layers, n_heat_experts)
 	mut expert_heat_map := &expert_heat_map_val
-	mut kernel_watchdog := &sys.KernelCoverageWatchdog{}
+	mut kernel_watchdog := &telemetry.KernelCoverageWatchdog{}
 	guest_guard_val := scheduler.new_guest_mode_guard(contracts.guest_mode_max_spill_bytes)
 	mut guest_guard := &scheduler.GuestModeGuard{
 		max_spill_bytes: guest_guard_val.max_spill_bytes

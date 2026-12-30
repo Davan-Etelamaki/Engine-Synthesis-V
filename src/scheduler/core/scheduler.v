@@ -17,6 +17,7 @@ import scheduler.policy
 import strings
 import sync.stdatomic
 import sys
+import sys.telemetry
 
 pub struct SubmitReq {
 pub:
@@ -525,7 +526,7 @@ pub mut:
 	owner_cpu_list              string
 	pf_auto_enabled             bool
 	stage_prof                  sys.StageProfiler
-	kernel_cov                  sys.KernelCoverageWatchdog
+	kernel_cov                  telemetry.KernelCoverageWatchdog
 	ecu_sup                     policy.EcuSupervisor
 	placement_solver            policy.PlacementSolver
 	cluster_ctrl                policy.DistributedClusterController
@@ -833,9 +834,9 @@ pub fn new_scheduler(cfg_store &config.ConfigStore, store &draft_store.MmapStore
 		affinity_plan:       aff_plan
 		owner_cpu_list:      owner_cpus
 		stage_prof:          sys.new_stage_profiler(false)
-		kernel_cov:          sys.KernelCoverageWatchdog{
+		kernel_cov:          telemetry.KernelCoverageWatchdog{
 			sm_count:   128
-			per_kernel: map[string]sys.KernelLaunchStat{}
+			per_kernel: map[string]telemetry.KernelLaunchStat{}
 		}
 		ecu_sup:             policy.new_ecu_supervisor(false)
 		placement_solver:    policy.new_placement_solver(true, &default_hw, policy.ModelPhysics{})

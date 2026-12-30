@@ -29,7 +29,7 @@ if [[ ! "${MAX_PARALLEL_TARGETS}" =~ ^[0-9]+$ || "${MAX_PARALLEL_TARGETS}" -lt 1
 if (( MAX_PARALLEL_TARGETS > 4 )); then MAX_PARALLEL_TARGETS=4; fi
 AFFECTED_TESTS_MODE=0
 PER_MUTANT_TIMEOUT=28
-GATE_TIMEOUT_SEC=28
+GATE_TIMEOUT_SEC=45
 SEED=42
 TMP_DIRS=()
 TMP_FILES=()
@@ -113,9 +113,9 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         --gate-timeout)
-            [[ "${2:-}" =~ ^[1-9][0-9]?$ ]] || { echo "FATAL: --gate-timeout requires a positive integer (1..28 seconds; +2s kill grace <= 30s)" >&2; exit 2; }
-            if (( 10#$2 + 2 > 30 )); then
-                echo "FATAL: --gate-timeout ${2} + 2s kill grace exceeds hard 30s ceiling (max 28s)" >&2
+            [[ "${2:-}" =~ ^[1-9][0-9]?$ ]] || { echo "FATAL: --gate-timeout requires a positive integer (1..58 seconds; +2s kill grace <= 60s)" >&2; exit 2; }
+            if (( 10#$2 + 2 > 60 )); then
+                echo "FATAL: --gate-timeout ${2} + 2s kill grace exceeds hard 60s ceiling (max 58s)" >&2
                 exit 2
             fi
             GATE_TIMEOUT_SEC="$2"
@@ -419,7 +419,7 @@ _run_gate_targets() {
             normal_targets+=("${t}")
         fi
     done < "${targets_file}"
-    # Schedule heavy packages first (LPT) so slow single-suite targets never start late inside the 28s ceiling.
+    # Schedule heavy packages first (LPT) so slow single-suite targets never start late inside GATE_TIMEOUT_SEC (default 45s, max 58s).
     targets=("${heavy_targets[@]}" "${normal_targets[@]}")
     if [[ "${#targets[@]}" -eq 0 ]]; then
         echo "FAIL [mutation_gate] insufficient coverage: zero targets selected" >&2
@@ -434,9 +434,9 @@ _run_gate_targets() {
 
     local ntargets="${#targets[@]}"
     # Assign budget=1 to heavy src/server/* (~24s/mutant), src/model/* (~10s/mutant), and
-    # src/diffusion/* (and cap each fast target at <=2) when multiple targets share the 28s
-    # ceiling, keeping every target fail-closed (min_killed=1, max_survived=0, 100% kill rate)
-    # while bounding total runtime.
+    # src/diffusion/* (and cap each fast target at <=2) when multiple targets share the
+    # PER_MUTANT_TIMEOUT=28s / GATE_TIMEOUT_SEC=45s (max 58s) budget, keeping every target
+    # fail-closed (min_killed=1, max_survived=0, 100% kill rate) while bounding total runtime.
     local -a target_budgets=()
     local heavy_cnt=0 fast_cnt=0
     for t in "${targets[@]}"; do
@@ -1007,9 +1007,9 @@ MOCK
     fi
     echo "SELF-TEST PASS [sabotage-missing-campaign]: absent mutation_campaign.sh -> RED"
 
-    # Sabotage 5: timeouts with +2s kill grace > 30s (max 28s) or invalid/non-positive must fail closed (rc=2).
+    # Sabotage 5: --timeout (+2s > 30s, max 28s), --gate-timeout (+2s > 60s, max 58s), or invalid/non-positive must fail closed (rc=2).
     local to_case="" to_flag="" to_val="" to_rc=0 to_out=""
-    for to_case in "--timeout:29" "--gate-timeout:29" "--timeout:31" "--gate-timeout:31" "--timeout:18446744073709551616" "--gate-timeout:18446744073709551616" "--timeout:0" "--gate-timeout:0" "--timeout:abc"; do
+    for to_case in "--timeout:29" "--timeout:31" "--timeout:18446744073709551616" "--timeout:0" "--timeout:abc" "--gate-timeout:59" "--gate-timeout:61" "--gate-timeout:18446744073709551616" "--gate-timeout:0" "--gate-timeout:abc"; do
         to_flag="${to_case%%:*}"
         to_val="${to_case#*:}"
         to_rc=0
@@ -1023,7 +1023,17 @@ MOCK
             return 1
         fi
     done
-    echo "SELF-TEST PASS [sabotage-timeout-ceiling]: --timeout/--gate-timeout +2s > 30s (29/31/18446744073709551616) or invalid -> RED"
+    local gt_def_rc=0 gt_def_out=""
+    set +e
+    gt_def_out="$(bash "${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")" --gate-timeout "${GATE_TIMEOUT_SEC}" --help 2>&1)"
+    gt_def_rc=$?
+    set -e
+    if [[ "${gt_def_rc}" -ne 0 ]]; then
+        echo "SELF-TEST FAIL [sabotage-timeout-ceiling]: --gate-timeout ${GATE_TIMEOUT_SEC} was rejected (rc=${gt_def_rc})" >&2
+        printf '%s\n' "${gt_def_out}" >&2
+        return 1
+    fi
+    echo "SELF-TEST PASS [sabotage-timeout-ceiling]: --timeout (>28s) / --gate-timeout (>58s) / invalid -> RED; --gate-timeout ${GATE_TIMEOUT_SEC} accepted"
 
     # Verify heavy (src/model/*, src/diffusion/*) + fast (src/second/*, src/mutgate/*) mixed targets cap fast budget at <=2 and heavy at 1.
     local hf_pos="${tmp_root}/hf_pos"

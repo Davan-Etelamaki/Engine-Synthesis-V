@@ -16,27 +16,41 @@ fn wal_dir_safe_flags() int {
 // Append-only intent-logged crash recovery WAL journal.
 // Framing:
 //   File header (12 bytes): magic 'ESWALJ01' (8 B) + version u32 LE (4 B).
-//   Each record:
+//   Version 1 (legacy, read-only during recovery; upgraded atomically on open):
 //     record_kind  u8  (1=begin, 2=commit, 3=abort)
 //     op_kind      u8
-//     payload_len  u32 LE (bytes following this header up to crc32)
+//     payload_len  u32 LE (bytes following this header up to crc32c)
 //     tx_id        u64 LE
 //     payload      [payload_len]u8
 //     crc32c       u32 LE (Castagnoli CRC32C over record_kind..payload)
+//   Version 2 (current write/read format):
+//     record_kind    u8  (offset 0; 1=begin, 2=commit, 3=abort)
+//     op_kind        u8  (offset 1)
+//     payload_len    u32 LE (offset 2..5)
+//     tx_id          u64 LE (offset 6..13)
+//     prev_crc       u32 LE (offset 14..17; 0 at genesis, prior record crc32c thereafter)
+//     header_crc32c  u32 LE (offset 18..21; Castagnoli CRC32C over offsets 0..17)
+//     payload        [payload_len]u8 (offset 22..22+payload_len-1)
+//     crc32c         u32 LE (Castagnoli CRC32C over full header+payload, offsets 0..22+payload_len-1)
 //
 // Durability guarantees:
 //   - begin_intent / commit_intent / abort_intent append and fsync before return.
-//   - recover_intent_journal tolerates a torn/truncated tail record cleanly while
-//     failing closed on invalid header or mid-stream corruption, and emits
-//     deterministic reverse-order (LIFO) rollback actions for uncommitted intents.
-//   - compact() writes only live committed intents via atomic .tmp + fsync +
-//     rename + parent-dir fsync.
+//   - recover_intent_journal tolerates a torn/truncated tail record ONLY at EOF
+//     while failing closed on invalid header, header_crc32c mismatch (including
+//     tampered payload_len), prev_crc chain breaks (delete/splice/reorder), or
+//     mid-stream corruption, and emits deterministic reverse-order (LIFO) rollback
+//     actions for uncommitted intents.
+//   - compact() writes only live committed intents and active in-flight intents as
+//     a freshly chained v2 WAL via atomic .tmp + fsync + readback + rename + dir fsync.
 
 pub const intent_wal_magic = 'ESWALJ01'
 pub const max_committed_history = 256
-const intent_wal_version = u32(1)
+const intent_wal_v1_version = u32(1)
+const intent_wal_version = u32(2)
 const intent_wal_header_len = 12
-const intent_rec_hdr_len = 14 // kind(1) + op(1) + payload_len(4) + tx_id(8)
+const intent_rec_hdr_len = 14 // v1: kind(1) + op(1) + payload_len(4) + tx_id(8)
+const intent_rec_v2_meta_len = 18 // v2 protected meta: v1_hdr(14) + prev_crc(4)
+const intent_rec_v2_hdr_len = 22 // v2: meta(18) + header_crc32c(4)
 const intent_rec_crc_len = 4
 const intent_max_payload_bytes = u32(16 * 1024 * 1024)
 
@@ -71,11 +85,12 @@ fn wal_truncate_utf8_safe(s string, max_bytes int) string {
 
 fn wal_save_broken_backup(path string, parent string, raw []u8) !string {
 	base := '${path}.broken'
-	capped := if raw.len > intent_max_broken_backup_bytes {
-		raw[..intent_max_broken_backup_bytes]
+	cap_len := if raw.len > intent_max_broken_backup_bytes {
+		intent_max_broken_backup_bytes
 	} else {
-		raw
+		raw.len
 	}
+	capped := raw[..cap_len]
 	// Write and verify the new temp backup BEFORE shifting any existing .broken slots,
 	// so a write/fsync failure never drops prior backups.
 	tmp_path := wal_write_temp_verified(base, capped, 'broken_backup')!
@@ -137,6 +152,8 @@ pub:
 	valid_bytes     u64
 	torn_tail_bytes u64
 	highest_tx_id   u64
+	wal_version     u32
+	last_crc        u32
 }
 
 pub struct CompactionStats {
@@ -159,6 +176,8 @@ pub mut:
 	rolled_back      u64
 	compaction_count u64
 	durable_writes   u64
+mut:
+	last_crc u32
 }
 
 fn wal_unique_temp_path(target_path string) !string {
@@ -396,16 +415,51 @@ fn decode_begin_payload(p []u8) !(string, []u8, []u8) {
 	return key, before, after
 }
 
-fn encode_wal_record(rec_kind u8, op_kind u8, tx_id u64, payload []u8) []u8 {
-	mut rec := []u8{cap: intent_rec_hdr_len + payload.len + intent_rec_crc_len}
+fn encode_wal_record_v2(rec_kind u8, op_kind u8, tx_id u64, prev_crc u32, payload []u8) ([]u8, u32) {
+	mut rec := []u8{cap: intent_rec_v2_hdr_len + payload.len + intent_rec_crc_len}
 	rec << rec_kind
 	rec << op_kind
 	wal_append_u32_le(mut rec, u32(payload.len))
 	wal_append_u64_le(mut rec, tx_id)
+	wal_append_u32_le(mut rec, prev_crc)
+	hdr_crc := sys.crc32c(rec)
+	wal_append_u32_le(mut rec, hdr_crc)
 	rec << payload
-	crc := sys.crc32c(rec)
-	wal_append_u32_le(mut rec, crc)
-	return rec
+	full_crc := sys.crc32c(rec)
+	wal_append_u32_le(mut rec, full_crc)
+	return rec, full_crc
+}
+
+fn upgrade_v1_records_to_v2(raw []u8, valid_bytes int) !([]u8, u32) {
+	if valid_bytes < intent_wal_header_len || valid_bytes > raw.len {
+		return error('intent journal: invalid v1 upgrade bounds (${valid_bytes}/${raw.len})')
+	}
+	mut out := encode_wal_header()
+	mut chain_crc := u32(0)
+	mut pos := intent_wal_header_len
+	for pos < valid_bytes {
+		rem := valid_bytes - pos
+		if rem < intent_rec_hdr_len + intent_rec_crc_len {
+			return error('intent journal: truncated v1 record during upgrade at offset ${pos}')
+		}
+		rec_kind := raw[pos]
+		op_raw := raw[pos + 1]
+		plen := wal_read_u32_le(raw, pos + 2)
+		tx_id := wal_read_u64_le(raw, pos + 6)
+		if plen > intent_max_payload_bytes {
+			return error('intent journal: v1 payload overflow during upgrade at offset ${pos}')
+		}
+		total_u64 := u64(intent_rec_hdr_len) + u64(plen) + u64(intent_rec_crc_len)
+		if total_u64 > u64(rem) {
+			return error('intent journal: v1 record exceeds valid prefix at offset ${pos}')
+		}
+		payload := raw[pos + intent_rec_hdr_len..pos + intent_rec_hdr_len + int(plen)]
+		rec, rec_crc := encode_wal_record_v2(rec_kind, op_raw, tx_id, chain_crc, payload)
+		out << rec
+		chain_crc = rec_crc
+		pos += int(total_u64)
+	}
+	return out, chain_crc
 }
 
 pub fn new_intent_journal(path string) !IntentJournal {
@@ -414,34 +468,50 @@ pub fn new_intent_journal(path string) !IntentJournal {
 		next_tx_id:     1
 		active_intents: map[u64]IntentRecord{}
 		committed_txs:  []IntentRecord{}
+		last_crc:       0
 	}
 	if path.len == 0 {
 		return j
 	}
 	parent := os.dir(path)
-	if parent.len > 0 && !os.is_dir(parent) {
+	if !os.is_dir(parent) {
 		os.mkdir_all(parent)!
 	}
 	if os.exists(path) {
-		rep := recover_intent_journal(path) or {
-			raw_bad, _ := wal_read_bounded_safe(path, i64(intent_max_broken_backup_bytes)) or {
-				eprintln('[recovery] WARN: corrupt WAL backup skipped (unreadable) for ${path}: ${err}')
-				return err
-			}
-			if raw_bad.len > 0 {
-				wal_save_broken_backup(path, parent, raw_bad) or {
+		// Reuse the single validated `raw` buffer across .broken backup, v1->v2
+		// upgrade, and torn-tail repair to avoid a TOCTOU second read.
+		rep, raw, err_msg := recover_intent_journal_internal(path)
+		if err_msg.len > 0 {
+			if raw.len > 0 {
+				wal_save_broken_backup(path, parent, raw) or {
 					eprintln('[recovery] WARN: failed to save corrupt WAL backup for ${path}: ${err}')
 				}
 			} else {
-				eprintln('[recovery] WARN: corrupt WAL backup skipped (empty) for ${path}: ${err}')
+				eprintln('[recovery] WARN: corrupt WAL backup skipped (empty/unreadable) for ${path}')
 			}
-			return err
+			return error(err_msg)
 		}
-		if rep.torn_tail_bytes > 0 {
-			raw, _ := wal_read_bounded_safe(path, i64(intent_max_broken_backup_bytes))!
-			wal_save_broken_backup(path, parent, raw)!
-			valid_prefix := raw[..int(rep.valid_bytes)]
-			wal_write_temp_atomic(path, parent, valid_prefix, 'torn_tail_repair')!
+		if rep.torn_tail_bytes > 0 || rep.wal_version == intent_wal_v1_version {
+			if rep.torn_tail_bytes > 0 {
+				wal_save_broken_backup(path, parent, raw)!
+			}
+			if rep.wal_version == intent_wal_v1_version {
+				upgraded, upgraded_crc := upgrade_v1_records_to_v2(raw, int(rep.valid_bytes))!
+				wal_write_temp_atomic(path, parent, upgraded, 'wal_upgrade_v2')!
+				j.last_crc = upgraded_crc
+			} else {
+				valid_prefix := raw[..int(rep.valid_bytes)]
+				wal_write_temp_atomic(path, parent, valid_prefix, 'torn_tail_repair')!
+				j.last_crc = rep.last_crc
+			}
+			// Verify the newly atomically-renamed v2 WAL on disk is clean and chained.
+			post := recover_intent_journal(path)!
+			if post.wal_version != intent_wal_version || post.torn_tail_bytes != 0
+				|| post.last_crc != j.last_crc {
+				return error('intent journal: post-repair v2 verification failed for ${path}')
+			}
+		} else {
+			j.last_crc = rep.last_crc
 		}
 		j.committed_txs = rep.committed_txs.clone()
 		j.prune_committed_history()
@@ -464,10 +534,11 @@ fn (mut j IntentJournal) append_durable(rec []u8) ! {
 		return error('intent journal: failed to open ${j.path} for append (errno=${sys.last_errno()})')
 	}
 	wal_write_all(fd, rec) or {
+		mut close_detail := ''
 		if sys.close(fd) != 0 {
-			eprintln('[recovery] WARN: close failed after append error on ${j.path} (errno=${sys.last_errno()})')
+			close_detail = '; close_errno=${sys.last_errno()}'
 		}
-		return err
+		return error('${err.msg()}${close_detail}')
 	}
 	rc := sys.fsync(fd)
 	rc_err := if rc != 0 { sys.last_errno() } else { 0 }
@@ -490,11 +561,12 @@ pub fn (mut j IntentJournal) begin_intent(op_kind IntentOpKind, target_key strin
 	tx_id := j.next_tx_id
 	j.next_tx_id++
 	payload := encode_begin_payload(target_key, before_state, after_state)
-	if u32(payload.len) > intent_max_payload_bytes {
+	if u64(payload.len) > u64(intent_max_payload_bytes) {
 		return error('intent journal: payload exceeds max size')
 	}
-	rec := encode_wal_record(wal_rec_begin, u8(op_kind), tx_id, payload)
+	rec, rec_crc := encode_wal_record_v2(wal_rec_begin, u8(op_kind), tx_id, j.last_crc, payload)
 	j.append_durable(rec)!
+	j.last_crc = rec_crc
 	j.active_intents[tx_id] = IntentRecord{
 		tx_id:        tx_id
 		op_kind:      op_kind
@@ -519,8 +591,10 @@ pub fn (mut j IntentJournal) commit_intent(tx_id u64) ! {
 	intent := j.active_intents[tx_id] or {
 		return error('intent journal: commit unknown or already finalized tx_id=${tx_id}')
 	}
-	rec := encode_wal_record(wal_rec_commit, u8(intent.op_kind), tx_id, []u8{})
+	rec, rec_crc := encode_wal_record_v2(wal_rec_commit, u8(intent.op_kind), tx_id, j.last_crc,
+		[]u8{})
 	j.append_durable(rec)!
+	j.last_crc = rec_crc
 	j.active_intents.delete(tx_id)
 	j.committed_txs << intent
 	j.prune_committed_history()
@@ -532,8 +606,10 @@ pub fn (mut j IntentJournal) abort_intent(tx_id u64, reason string) ! {
 		return error('intent journal: abort unknown or already finalized tx_id=${tx_id}')
 	}
 	bounded_reason := wal_truncate_utf8_safe(reason, int(intent_max_abort_reason_bytes))
-	rec := encode_wal_record(wal_rec_abort, u8(intent.op_kind), tx_id, bounded_reason.bytes())
+	rec, rec_crc := encode_wal_record_v2(wal_rec_abort, u8(intent.op_kind), tx_id, j.last_crc,
+		bounded_reason.bytes())
 	j.append_durable(rec)!
+	j.last_crc = rec_crc
 	j.active_intents.delete(tx_id)
 	j.aborted_count++
 }
@@ -599,9 +675,11 @@ fn recover_intent_journal_internal(path string) (JournalRecoveryReport, []u8, st
 		return JournalRecoveryReport{}, raw, 'intent journal: invalid magic'
 	}
 	ver := wal_read_u32_le(raw, 8)
-	if ver != intent_wal_version {
+	if ver != intent_wal_v1_version && ver != intent_wal_version {
 		return JournalRecoveryReport{}, raw, 'intent journal: unsupported version ${ver}'
 	}
+	is_v2 := ver == intent_wal_version
+	hdr_len := if is_v2 { intent_rec_v2_hdr_len } else { intent_rec_hdr_len }
 
 	mut pos := intent_wal_header_len
 	mut active_order := []u64{}
@@ -610,12 +688,26 @@ fn recover_intent_journal_internal(path string) (JournalRecoveryReport, []u8, st
 	mut aborted := []u64{}
 	mut highest_tx := u64(0)
 	mut torn_tail := u64(0)
+	mut last_crc := u32(0)
 
 	for pos < raw.len {
 		rem := raw.len - pos
-		if rem < intent_rec_hdr_len + intent_rec_crc_len {
+		if rem < hdr_len + intent_rec_crc_len {
 			torn_tail = u64(rem)
 			break
+		}
+		if is_v2 {
+			// Verify header_crc32c before trusting payload_len or any header field
+			// so tampered plen/kind/op/tx_id/prev_crc fail closed even near EOF.
+			stored_hdr_crc := wal_read_u32_le(raw, pos + intent_rec_v2_meta_len)
+			got_hdr_crc := sys.crc32c(raw[pos..pos + intent_rec_v2_meta_len])
+			if got_hdr_crc != stored_hdr_crc {
+				return JournalRecoveryReport{}, raw, 'intent journal: header CRC32C mismatch at offset ${pos}'
+			}
+			rec_prev_crc := wal_read_u32_le(raw, pos + intent_rec_hdr_len)
+			if rec_prev_crc != last_crc {
+				return JournalRecoveryReport{}, raw, 'intent journal: prev_crc chain mismatch at offset ${pos}'
+			}
 		}
 		rec_kind := raw[pos]
 		op_raw := raw[pos + 1]
@@ -633,29 +725,33 @@ fn recover_intent_journal_internal(path string) (JournalRecoveryReport, []u8, st
 		if rec_kind == wal_rec_abort && plen > intent_max_abort_reason_bytes {
 			return JournalRecoveryReport{}, raw, 'intent journal: corrupt abort reason length ${plen} > max ${intent_max_abort_reason_bytes} at offset ${pos}'
 		}
-		total_rec := intent_rec_hdr_len + int(plen) + intent_rec_crc_len
+		total_rec_u64 := u64(hdr_len) + u64(plen) + u64(intent_rec_crc_len)
+		if total_rec_u64 > u64(0x7fffffff) {
+			return JournalRecoveryReport{}, raw, 'intent journal: record length overflow at offset ${pos}'
+		}
+		total_rec := int(total_rec_u64)
 		if rem < total_rec {
 			if rec_kind == wal_rec_begin {
-				validate_begin_prefix_matches_plen(raw[pos + intent_rec_hdr_len..], plen) or {
+				validate_begin_prefix_matches_plen(raw[pos + hdr_len..], plen) or {
 					return JournalRecoveryReport{}, raw, err.msg()
 				}
 			}
 			torn_tail = u64(rem)
 			break
 		}
-		body := raw[pos..pos + intent_rec_hdr_len + int(plen)]
-		stored_crc := wal_read_u32_le(raw, pos + intent_rec_hdr_len + int(plen))
+		body := raw[pos..pos + hdr_len + int(plen)]
+		stored_crc := wal_read_u32_le(raw, pos + hdr_len + int(plen))
 		got_crc := sys.crc32c(body)
 		if got_crc != stored_crc {
-			// If this is the final trailing record (torn crash write), stop cleanly;
-			// if more valid records exist after it, this is mid-stream corruption.
+			// If this is the final trailing record (torn crash payload write with valid
+			// header/chain), stop cleanly; otherwise this is mid-stream corruption.
 			if pos + total_rec == raw.len {
 				torn_tail = u64(rem)
 				break
 			}
 			return JournalRecoveryReport{}, raw, 'intent journal: mid-stream CRC32C mismatch at offset ${pos}'
 		}
-		payload := raw[pos + intent_rec_hdr_len..pos + intent_rec_hdr_len + int(plen)]
+		payload := raw[pos + hdr_len..pos + hdr_len + int(plen)]
 		if tx_id > highest_tx {
 			highest_tx = tx_id
 		}
@@ -692,6 +788,7 @@ fn recover_intent_journal_internal(path string) (JournalRecoveryReport, []u8, st
 				return JournalRecoveryReport{}, raw, 'intent journal: unknown record kind ${rec_kind} at offset ${pos}'
 			}
 		}
+		last_crc = got_crc
 		pos += total_rec
 	}
 
@@ -716,6 +813,8 @@ fn recover_intent_journal_internal(path string) (JournalRecoveryReport, []u8, st
 		valid_bytes:     u64(pos)
 		torn_tail_bytes: torn_tail
 		highest_tx_id:   highest_tx
+		wal_version:     ver
+		last_crc:        last_crc
 	}, raw, ''
 }
 
@@ -733,10 +832,17 @@ pub fn (mut j IntentJournal) compact() !CompactionStats {
 	}
 	before_bytes := if os.exists(j.path) { u64(os.file_size(j.path)) } else { u64(0) }
 	mut out := encode_wal_header()
+	mut chain_crc := u32(0)
 	for c in j.committed_txs {
 		payload := encode_begin_payload(c.target_key, c.before_state, c.after_state)
-		out << encode_wal_record(wal_rec_begin, u8(c.op_kind), c.tx_id, payload)
-		out << encode_wal_record(wal_rec_commit, u8(c.op_kind), c.tx_id, []u8{})
+		b_rec, b_crc := encode_wal_record_v2(wal_rec_begin, u8(c.op_kind), c.tx_id, chain_crc,
+			payload)
+		out << b_rec
+		chain_crc = b_crc
+		c_rec, c_crc := encode_wal_record_v2(wal_rec_commit, u8(c.op_kind), c.tx_id, chain_crc,
+			[]u8{})
+		out << c_rec
+		chain_crc = c_crc
 	}
 	// Preserve any currently open in-flight intents in tx_id order.
 	mut active_ids := j.active_intents.keys()
@@ -744,7 +850,10 @@ pub fn (mut j IntentJournal) compact() !CompactionStats {
 	for tid in active_ids {
 		act := j.active_intents[tid]
 		payload := encode_begin_payload(act.target_key, act.before_state, act.after_state)
-		out << encode_wal_record(wal_rec_begin, u8(act.op_kind), act.tx_id, payload)
+		a_rec, a_crc := encode_wal_record_v2(wal_rec_begin, u8(act.op_kind), act.tx_id, chain_crc,
+			payload)
+		out << a_rec
+		chain_crc = a_crc
 	}
 
 	parent := os.dir(j.path)
@@ -752,6 +861,7 @@ pub fn (mut j IntentJournal) compact() !CompactionStats {
 		os.mkdir_all(parent)!
 	}
 	wal_write_temp_atomic(j.path, parent, out, 'wal_compact')!
+	j.last_crc = chain_crc
 	j.compaction_count++
 	dropped := int(j.aborted_count) + pruned
 	j.aborted_count = 0

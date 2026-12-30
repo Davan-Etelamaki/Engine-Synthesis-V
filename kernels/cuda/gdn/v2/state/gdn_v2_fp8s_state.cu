@@ -1071,6 +1071,7 @@ extern "C" es_status_t es_gdn_step_v2_fp8s_state(
             !stage_conv_state || !stage_ssm_state || !stage_ssm_scales) {
             return ES_ERR_INVALID_ARG;
         }
+        if (bsz > 65535) return ES_ERR_INVALID_ARG;
         int blocks_x = num_gdn_layers * 8;
         if (blocks_x > 288) blocks_x = 288;
         dim3 cgrid((unsigned)blocks_x, (unsigned)bsz, 1);

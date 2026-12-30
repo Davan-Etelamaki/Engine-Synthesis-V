@@ -9,7 +9,7 @@ import kv.core as kv_core
 import scheduler.infra
 import scheduler.policy
 import sync.stdatomic
-import sys
+import sys.telemetry
 import time
 
 struct TreeVerifyProbe {
@@ -28,7 +28,7 @@ fn test_owner_loop_read_nvml_sample_cached_nonblocking() {
 	// Mark refresh inflight so read_nvml_sample_cached returns cached sample immediately without spawning
 	ol.nvml_cache_mu.@lock()
 	ol.nvml_refresh_inflight = true
-	ol.nvml_cached_sample = sys.NvmlSample{
+	ol.nvml_cached_sample = telemetry.NvmlSample{
 		available: true
 		temp_c:    68
 		power_w:   310.0
@@ -411,4 +411,51 @@ fn test_admission_preserves_starvation_age_and_owner_loop_priority_order() {
 		}
 	}
 	assert inter_done && bg_done
+}
+
+fn test_owner_loop_nil_store_prefill_and_nil_pt_step() {
+	// 1. Line 359 guard: prefill_prefix with non-empty prefix_tokens and nil store must not deref nil.
+	mut pt := kv_core.new_page_table(4, 16, false, false)
+	mut cfg_nil_store := config.new_config_store(config.RuntimeConfig{ max_batch_size: 4 })
+	mut sched_no_store := new_scheduler(cfg_nil_store, unsafe { nil }, &pt)
+	mut ol_no_store := new_owner_loop(&sched_no_store, .serial)
+	ctrl_res := ol_no_store.exec_control_job_inline(ControlJob{
+		kind:          .prefill_prefix
+		prefix_tokens: [u32(1), 2, 3]
+	})
+	assert ctrl_res.ok
+	assert ctrl_res.prefilled_toks == 3
+	assert ctrl_res.detail == 'prefill_prefix_inline_non_draining'
+	assert ol_no_store.control_jobs_executed() == 1
+
+	// 2. Line 1125 guard: OwnerLoop.run() with sched.pt == nil must survive step error recovery
+	//    without dereferencing pt_res when computing used_pages for resilience stats.
+	mut st := store.new_mmap_store('', 1024)
+	mut cfg_err := config.new_config_store(config.RuntimeConfig{
+		max_batch_size: 4
+		page_size:      16
+		chunk_size:     -1
+	})
+	mut sched_nil_pt := new_scheduler(cfg_err, unsafe { &st }, &pt)
+	sched_nil_pt.pt = unsafe { nil }
+	mut ol_nil_pt := new_owner_loop(&sched_nil_pt, .serial)
+	barrier_done := chan bool{cap: 1}
+	ol_nil_pt.inbox <- OwnerCmd{
+		kind: .barrier
+		done: barrier_done
+	}
+	ol_nil_pt.alive = true
+	ol_nil_pt.admit_fn = fn [mut ol_nil_pt] (ctx &StepCtx) []int {
+		_ = ctx
+		ol_nil_pt.inbox <- OwnerCmd{
+			kind: .shutdown
+		}
+		return []int{}
+	}
+	ol_nil_pt.run()
+	barrier_ok := <-barrier_done
+	assert barrier_ok
+	assert !ol_nil_pt.alive
+	assert ol_nil_pt.step_index() == 1
+	assert ol_nil_pt.kv_hwm.mark == 0
 }

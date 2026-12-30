@@ -6,7 +6,6 @@ import scheduler
 import server.admin
 import server.infra
 import server.web_tools
-import sys
 import sys.telemetry
 import sync
 import time
@@ -112,7 +111,7 @@ fn apply_host_candidate_logit_guards(mut job_cands []f32, prefix []u32, st &JobF
 	}
 }
 
-pub fn build_batch_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler.PageTable, sched_ref_in &scheduler.Scheduler, fwd_state_in &LiveForwardState, kernel_watchdog_in &sys.KernelCoverageWatchdog, expert_heat_in &sys.ExpertHeatTracker, expert_heat_map_in &telemetry.ExpertHeatmap, metrics_in &infra.ServerMetrics, tel_bus_in &infra.TelemetrySnapshotBus, disk_ref_in &scheduler.DiskTier, cancel_in &infra.CancelPipe, cs_ref &config.ConfigStore, is_dry bool, stop_ids []u32, tok_opt ?&tokenizer.BpeTokenizer, fwd fn (scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput) fn ([]scheduler.ForwardVerifyInput) ![]scheduler.ForwardVerifyOutput {
+pub fn build_batch_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler.PageTable, sched_ref_in &scheduler.Scheduler, fwd_state_in &LiveForwardState, kernel_watchdog_in &telemetry.KernelCoverageWatchdog, expert_heat_in &telemetry.ExpertHeatTracker, expert_heat_map_in &telemetry.ExpertHeatmap, metrics_in &infra.ServerMetrics, tel_bus_in &infra.TelemetrySnapshotBus, disk_ref_in &scheduler.DiskTier, cancel_in &infra.CancelPipe, cs_ref &config.ConfigStore, is_dry bool, stop_ids []u32, tok_opt ?&tokenizer.BpeTokenizer, fwd fn (scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput) fn ([]scheduler.ForwardVerifyInput) ![]scheduler.ForwardVerifyOutput {
 	mut mdl := unsafe { mdl_in }
 	mut sched_ref_batch := unsafe { sched_ref_in }
 	mut fwd_state := unsafe { fwd_state_in }

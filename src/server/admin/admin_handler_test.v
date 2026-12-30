@@ -12,11 +12,10 @@ import net.http
 import scheduler
 import scheduler.core as sched_core
 import server.infra
-import sys
 import sys.telemetry
 
 fn test_admin_handler_per_layer_expert_heat() {
-	mut ht := sys.new_expert_heat_tracker(4, 8)
+	mut ht := telemetry.new_expert_heat_tracker(4, 8)
 	mut hm := telemetry.new_expert_heatmap(4, 8)
 	mut ah := new_admin_handler(unsafe { nil }, unsafe { nil }, &ht, &hm, unsafe { nil })
 	ah.record_expert_heat_by_layer([[1, 3], [], [5], [7, 7]])
@@ -28,6 +27,22 @@ fn test_admin_handler_per_layer_expert_heat() {
 	mut nil_ah := new_admin_handler(unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
 		unsafe { nil })
 	nil_ah.record_expert_heat_by_layer([[0, 1]])
+	// Asymmetric single-tracker cases: each non-nil tracker must record even when the sibling is nil.
+	mut ht_only := telemetry.new_expert_heat_tracker(4, 8)
+	mut ah_ht := new_admin_handler(unsafe { nil }, unsafe { nil }, &ht_only, unsafe { nil },
+		unsafe { nil })
+	ah_ht.record_expert_heat_by_layer([[2, 2], [5]])
+	assert ht_only.total_routes == 3
+	assert ht_only.version() == 2
+	ht_top := ht_only.top_experts(4)
+	assert ht_top.len == 2 && ht_top[0].expert_id == 2 && ht_top[0].hits == 2
+	mut hm_only := telemetry.new_expert_heatmap(4, 8)
+	mut ah_hm := new_admin_handler(unsafe { nil }, unsafe { nil }, unsafe { nil }, &hm_only,
+		unsafe { nil })
+	ah_hm.record_expert_heat_by_layer([[1, 1], [], [3]])
+	assert hm_only.version() == 3
+	assert hm_only.layer_imbalance_ratio(0) > 0.0
+	assert hm_only.layer_imbalance_ratio(2) > 0.0
 }
 
 fn test_admin_routes_and_kv_callbacks() {

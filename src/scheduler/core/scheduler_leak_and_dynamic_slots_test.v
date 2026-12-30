@@ -14,6 +14,7 @@ import scheduler.infra
 import storage
 import sync
 import sys
+import sys.telemetry
 import time
 
 fn test_preempted_jobs_strictly_bounded_and_stripped_across_500_preemptions() {
@@ -99,7 +100,7 @@ fn test_owner_loop_nvml_read_cached_zero_spawns_and_clean_stop() {
 
 	// Calling read_nvml_sample_cached 1000 times must never spawn a thread or set inflight.
 	ol.nvml_cache_mu.@lock()
-	ol.nvml_cached_sample = sys.NvmlSample{
+	ol.nvml_cached_sample = telemetry.NvmlSample{
 		available:      true
 		temp_c:         62
 		vram_used_mib:  20000
@@ -248,7 +249,7 @@ fn test_dynamic_slots_bidirectional_scale_up_and_down_idle_and_pressure() {
 	assert cfg_store.snapshot().max_batch_size == 4
 
 	// 5. Verify evaluate_dynamic_slots with live NVML + host RAM sample scales UP and DOWN.
-	nvml_plenty := sys.NvmlSample{
+	nvml_plenty := telemetry.NvmlSample{
 		available:      true
 		vram_used_mib:  20480
 		vram_total_mib: 98304
@@ -257,7 +258,7 @@ fn test_dynamic_slots_bidirectional_scale_up_and_down_idle_and_pressure() {
 		u64(128) * 1024 * 1024 * 1024)
 	assert dec_eval_up.action == .scale_up
 	assert dec_eval_up.new_capacity == 10
-	nvml_tight := sys.NvmlSample{
+	nvml_tight := telemetry.NvmlSample{
 		available:      true
 		vram_used_mib:  97280
 		vram_total_mib: 98304

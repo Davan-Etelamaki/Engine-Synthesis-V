@@ -51,7 +51,7 @@ fn test_durability_rename_crash_boundaries_and_enospc_rollback() {
 
 	// Real ENOSPC / short-write test against /dev/full when available on host.
 	if os.exists('/dev/full') {
-		full_fd := C.open(&char('/dev/full'.str), C.O_WRONLY | C.O_CLOEXEC, u32(0))
+		full_fd := C.open(&char(c'/dev/full'), C.O_WRONLY | C.O_CLOEXEC, u32(0))
 		assert full_fd >= 0
 		sample := []u8{len: 4096, init: u8(0x42)}
 		wn := pwrite_all(full_fd, sample.data, sample.len, 0)
@@ -821,10 +821,11 @@ fn test_durability_intent_journal_fault_atlas() {
 		assert rej, 'intent_journal header truncation at ${cut} must fail closed'
 	}
 
-	// 2. Every-byte mid-stream bit-flip across the first record (tx1 begin),
-	// including every plen byte (14..17), must fail closed strictly.
+	// 2. Every-byte mid-stream bit-flip across the first v2 record (tx1 begin,
+	// 22-byte header including plen at 14..17, prev_crc, header_crc32c, payload,
+	// and 4-byte crc32c trailer) must fail closed strictly.
 	tx1_plen := int(read_u32_le(raw, 14))
-	tx1_rec_end := 12 + 14 + tx1_plen + 4
+	tx1_rec_end := 12 + 22 + tx1_plen + 4
 	assert tx1_rec_end < raw.len
 	for i := 12; i < tx1_rec_end; i++ {
 		mut bad := raw.clone()

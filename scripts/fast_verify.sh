@@ -305,6 +305,9 @@ run_verify() {
     local aborted_early=0
     local build_pid="" build_lane_mode="" cuda_build_ms=0 build_jobs=0
     local build_aborted_by_sibling=0 build_abort_origin=""
+    local defer_cuda_build=0 cpu_pre_started=0 cpu_pre_pid="" cpu_pre_done=0 cpu_pre_jobs=0 cuda_pre_jobs=0
+    local _fv_helpers="${SCRIPT_DIR}/lib/verify_cov/fast_verify_helpers.sh"
+    local _fv_cpu_budget="${SCRIPT_DIR}/lib/verify_cov/cpu_budget.sh"
     t_total_start="${t_pre0}"
     if [[ "${do_build}" -eq 1 ]]; then
         if [[ "${need_cuda_rc}" -eq 2 ]]; then
@@ -312,39 +315,12 @@ run_verify() {
             aborted_early=1
             pb_record_stage_ms "build" "0" "fail"
         elif [[ "${need_cuda_rc}" -eq 0 ]]; then
-            # CUDA sources newer or libes_kernels.so absent: refresh .so in its own PGID before GPU/spills/proofs wave.
-            local t_b0 t_b1
-            t_b0="$(now_ms)"
-            set +e
-            _fv_run_cuda_build_pgid "${root}" "${WORK_TMP}" "${jobs}" "${SCRIPT_DIR}/lib/verify_cov/cpu_budget.sh" "${SCRIPT_DIR}/lib/verify_cov/fast_verify_helpers.sh"
-            build_rc=$?
-            set -e
-            t_b1="$(now_ms)"
-            cuda_build_ms=$((t_b1 - t_b0))
-            build_ms="${cuda_build_ms}"
-            if [[ "${build_rc}" -ne 0 ]]; then
-                pb_record_stage_ms "build" "${build_ms}" "fail"
-                aborted_early=1
+            if [[ "${mode}" == "required" && "${selftest_fixture}" -eq 0 ]] && (( max_total_jobs >= 6 )); then
+                defer_cuda_build=1
             else
-                if needs_v_bin_rebuild "${root}"; then
-                    need_v_rc=0
-                else
-                    need_v_rc=$?
-                fi
-                if [[ "${need_v_rc}" -eq 2 ]]; then
-                    build_rc=1
-                    aborted_early=1
-                    pb_record_stage_ms "build" "${cuda_build_ms}" "fail"
-                elif [[ "${need_v_rc}" -eq 0 ]]; then
-                    build_lane_mode="v_bin"
-                    build_jobs=1
-                else
-                    echo "[build] bin/engine-synthesis already fresh -> skipping V build lane, freeing slot"
-                    build_lane_mode=""
-                    build_jobs=0
-                    build_rc=0
-                    build_ms="${cuda_build_ms}"
-                    pb_record_stage_ms "build" "${cuda_build_ms}" "ok"
+                _fv_run_sync_cuda_build_phase "${root}" "${jobs}"
+                if [[ "${aborted_early}" -eq 0 && "${build_rc}" -eq 0 ]]; then
+                    _fv_check_v_bin_after_cuda_build "${root}"
                 fi
             fi
         else
@@ -556,19 +532,32 @@ run_verify() {
             vcache="${V3CACHE:-${cache_base}/es_vcache_$(id -u)}"
             mkdir -p "${vcache}" "${WORK_TMP}/test_logs"
             local local_cuda_arch="" has_gpu_test=0 tf_item=""
+            local cpu_tools_chained=0 cpu_src_list="${WORK_TMP}/cpu_src.list" cpu_tools_list="${WORK_TMP}/cpu_tools.list"
+            local cpu_src_cnt=0 cpu_tools_cnt=0 cpu_lane_list="${cpu_list_file}"
+            local defer_full_cov=0 cpu_cov_trace="" merge_cpu_into_vcov=0
             while IFS= read -r tf_item; do
                 if is_cuda_test "${tf_item}"; then
                     has_gpu_test=1
-                    break
+                    printf '%s\n' "${tf_item}" >>"${gpu_list_file}"
+                else
+                    printf '%s\n' "${tf_item}" >>"${cpu_list_file}"
                 fi
             done < "${test_list_file}"
-            local_cuda_arch="$(resolve_local_cuda_arch)"
-            if ! local_cuda_dir="$(resolve_local_cuda_lib_dir "${root}")"; then
-                tests_rc=1
+            cpu_count="$(_fv_count_lines_file "${cpu_list_file}")"
+            gpu_count="$(_fv_count_lines_file "${gpu_list_file}")"
+            gpu_test_count="${gpu_count}"
+            if [[ "${defer_cuda_build}" -eq 1 && "${aborted_early}" -eq 0 ]]; then
+                _fv_run_deferred_cuda_build_phase "${root}"
             fi
-            IFS='|' read -r local_cuda_lib_state local_cuda_lib_path local_cuda_lib_sha local_cuda_kernels_dig \
-                <<< "$(local_cuda_lib_build_state "${root}" "${local_cuda_dir}")"
-            if [[ "${tests_rc}" -ne 0 ]]; then
+            if [[ "${aborted_early}" -eq 0 && "${tests_rc}" -eq 0 ]]; then
+                local_cuda_arch="$(resolve_local_cuda_arch)"
+                if ! local_cuda_dir="$(resolve_local_cuda_lib_dir "${root}")"; then
+                    tests_rc=1
+                fi
+                IFS='|' read -r local_cuda_lib_state local_cuda_lib_path local_cuda_lib_sha local_cuda_kernels_dig \
+                    <<< "$(local_cuda_lib_build_state "${root}" "${local_cuda_dir}")"
+            fi
+            if [[ "${aborted_early}" -ne 0 || "${tests_rc}" -ne 0 ]]; then
                 :
             elif [[ "${has_gpu_test}" -eq 1 && "${local_cuda_arch}" == "MISSING_NVIDIA_SMI" ]]; then
                 echo "FAIL [tests] /dev/nvidia0 present but nvidia-smi missing and no /proc GPU arch information; refusing silent CPU fallback" >&2
@@ -594,26 +583,12 @@ run_verify() {
                     echo "[tests] local CUDA GPU enabled (arch=${local_cuda_arch}, lib=${local_cuda_dir}, build_state=${local_cuda_lib_state}) for *_gpu_test.v"
                 fi
             fi
-            if [[ "${tests_rc}" -eq 0 ]]; then
-                while IFS= read -r tf_item; do
-                    if is_cuda_test "${tf_item}"; then
-                        printf '%s\n' "${tf_item}" >>"${gpu_list_file}"
-                    else
-                        printf '%s\n' "${tf_item}" >>"${cpu_list_file}"
-                    fi
-                done < "${test_list_file}"
-                cpu_count="$(_fv_count_lines_file "${cpu_list_file}")"
-                gpu_count="$(_fv_count_lines_file "${gpu_list_file}")"
-                gpu_test_count="${gpu_count}"
+            if [[ "${aborted_early}" -eq 0 && "${tests_rc}" -eq 0 ]]; then
                 local cov_jobs=1 gpu_jobs=0 spills_jobs=0 cpu_jobs=0 cov_spills_jobs=1
-                local merge_cpu_into_vcov=0
                 local gpu_run_jobs=1
                 local need_gpu_lane=0
                 local chain_cov_comp=0 lane1_jobs=1
-                local cpu_tools_chained=0 cpu_src_list="${WORK_TMP}/cpu_src.list" cpu_tools_list="${WORK_TMP}/cpu_tools.list"
-                local cpu_src_cnt=0 cpu_tools_cnt=0 cpu_lane_list="${cpu_list_file}"
-                local defer_full_cov=0 cpu_cov_trace=""
-                if [[ "${mode}" == "required" && "${cpu_count}" -gt 0 && "${merge_cpu_into_vcov:-0}" -eq 0 ]]; then
+                if [[ "${cpu_pre_started}" -eq 0 && "${mode}" == "required" && "${cpu_count}" -gt 0 && "${merge_cpu_into_vcov:-0}" -eq 0 ]]; then
                     defer_full_cov=1
                     cpu_cov_trace="${WORK_TMP}/cpu_cov_trace"
                 fi
@@ -706,17 +681,26 @@ run_verify() {
                     if [[ "${need_gpu_lane}" -eq 0 ]]; then
                         gpu_jobs=0
                         gpu_run_jobs=1
-                        cpu_jobs=$(( max_total_jobs - build_jobs - comp_jobs - cov_spills_jobs ))
-                    elif [[ "${cpu_count}" -eq 0 ]]; then
+                        if [[ "${cpu_pre_started}" -eq 1 ]]; then
+                            cpu_jobs=$([[ "${cpu_pre_done}" -eq 0 ]] && echo "${cpu_pre_jobs}" || echo 0)
+                        else
+                            cpu_jobs=$(( max_total_jobs - build_jobs - comp_jobs - cov_spills_jobs ))
+                        fi
+                    elif [[ "${cpu_count}" -eq 0 || ( "${cpu_pre_started}" -eq 1 && "${cpu_pre_done}" -eq 1 ) ]]; then
                         cpu_jobs=0
                         gpu_jobs=$(( max_total_jobs - build_jobs - comp_jobs - cov_spills_jobs ))
+                        if (( gpu_jobs < 1 )); then gpu_jobs=1; fi
+                        gpu_run_jobs=1
+                    elif [[ "${cpu_pre_started}" -eq 1 ]]; then
+                        cpu_jobs="${cpu_pre_jobs}"
+                        gpu_jobs=$(( max_total_jobs - build_jobs - comp_jobs - cov_spills_jobs - cpu_pre_jobs ))
                         if (( gpu_jobs < 1 )); then gpu_jobs=1; fi
                         gpu_run_jobs=1
                     else
                         cpu_jobs=$(( max_total_jobs - build_jobs - comp_jobs - cov_spills_jobs - gpu_jobs ))
                     fi
                 fi
-                if [[ "${mode}" == "required" && "${cpu_count}" -gt 0 && "${merge_cpu_into_vcov:-0}" -eq 0 ]]; then
+                if [[ "${cpu_pre_started}" -eq 0 && "${mode}" == "required" && "${cpu_count}" -gt 0 && "${merge_cpu_into_vcov:-0}" -eq 0 ]]; then
                     local _ct_counts=""
                     if _ct_counts="$(_fv_partition_cpu_src_tools "${cpu_list_file}" "${cpu_src_list}" "${cpu_tools_list}" "${cpu_count}")"; then
                         read -r cpu_src_cnt cpu_tools_cnt <<< "${_ct_counts}"
@@ -728,7 +712,7 @@ run_verify() {
                         tests_rc=1
                     fi
                 fi
-                if [[ "${cpu_count}" -gt 0 ]] && (( cpu_jobs < 1 )); then cpu_jobs=1; fi
+                if [[ "${cpu_count}" -gt 0 && ! ( "${cpu_pre_started}" -eq 1 && "${cpu_pre_done}" -eq 1 ) ]] && (( cpu_jobs < 1 )); then cpu_jobs=1; fi
                 if [[ "${need_gpu_lane}" -eq 1 ]] && (( gpu_jobs < 1 )); then gpu_jobs=1; fi
                 export ESV_COV_JOBS="${cov_spills_jobs}"
                 export ESV_MAX_GPU_RUN_JOBS="${gpu_run_jobs}"
@@ -743,6 +727,10 @@ run_verify() {
             echo "[tests] 0 test files selected (mode=${mode}, cuda=${include_cuda})"
         fi
         if [[ "${tests_rc}" -ne 0 ]]; then
+            if [[ -n "${cpu_pre_pid}" ]]; then
+                _fv_ov_stop_drop "${WORK_TMP}" "${cpu_pre_pid}"
+                cpu_pre_pid=""
+            fi
             aborted_early=1
             if [[ "${mode}" == "required" && "${do_cuda_proofs}" -eq 0 && "${selftest_fixture}" -eq 0 ]]; then
                 cuda_proofs_rc=1
@@ -771,12 +759,15 @@ run_verify() {
     local ui_gate_script="${root}/scripts/gates/parity_runtime/admin_ui_runtime_gate.sh"
     local ui_gate_report="${WORK_TMP}/admin_ui_runtime_gate_report.txt"
 
-    if [[ "${aborted_early}" -ne 0 && -n "${comp_pid}" ]]; then
-        _fv_kill_tree "${comp_pid}"
-        set +e
-        wait "${comp_pid}" >/dev/null 2>&1
-        set -e
-        comp_pid=""
+    if [[ "${aborted_early}" -ne 0 ]]; then
+        if [[ -n "${comp_pid}" ]]; then
+            _fv_ov_stop_drop "${WORK_TMP}" "${comp_pid}"
+            comp_pid=""
+        fi
+        if [[ -n "${cpu_pre_pid}" ]]; then
+            _fv_ov_stop_drop "${WORK_TMP}" "${cpu_pre_pid}"
+            cpu_pre_pid=""
+        fi
     fi
     if [[ "${aborted_early}" -eq 0 ]]; then
         local lane_pid="" pre_failed=0 wait_rc=0 apid=""
@@ -804,10 +795,8 @@ run_verify() {
 
         # Single parallel wave: each lane runs in its own setsid process group (PGID == PID)
         # so watchdog/fail-fast kills reap all grandchildren cleanly; sum <= max_total_jobs (< 50% host CPU).
-        local _fv_helpers="${SCRIPT_DIR}/lib/verify_cov/fast_verify_helpers.sh"
-        local _fv_cpu_budget="${SCRIPT_DIR}/lib/verify_cov/cpu_budget.sh"
         if [[ "${pre_failed}" -eq 0 && ! -f "${fail_fast_file}" ]]; then
-            if [[ "${selftest_fixture}" -eq 0 ]]; then
+            if [[ "${selftest_fixture}" -eq 0 && "${cpu_pre_started}" -eq 0 ]]; then
                 local _etr_rc=0
                 if _fv_ensure_test_runner >/dev/null; then
                     _etr_rc=0
@@ -817,8 +806,10 @@ run_verify() {
                 fi
             fi
             local -a wave_pids=()
+            _fv_prepare_cpu_pre_for_wave wave_pids
+            if [[ "${pre_failed}" -eq 0 && ! -f "${fail_fast_file}" ]]; then
             rm -f "${WORK_TMP}/lanes_recorded"
-            if [[ "${build_lane_mode}" == "v_bin" ]]; then
+            if [[ "${pre_failed}" -eq 0 && "${build_lane_mode}" == "v_bin" ]]; then
                 rm -f "${WORK_TMP}/build.ms" "${WORK_TMP}/build.rc"
                 if [[ ! -f "${fail_fast_file}" ]] && _fv_throttle_wave_slot "${max_total_jobs}" "${build_jobs}" "${fail_fast_file}" wave_pids; then
                     _fv_setsid_cmd bash -euo pipefail -c 'source "$1"; source "$2"; shift 2; _fv_run_v_bin_build_lane "$@"' _ "${_fv_cpu_budget}" "${_fv_helpers}" "${root}" "${WORK_TMP}" "${build_jobs}" "${fail_fast_file}" "${max_total_jobs}" </dev/null &
@@ -889,7 +880,9 @@ run_verify() {
                     _fv_record_lane "${WORK_TMP}" "${lane_pid}" 1
                 fi
             fi
-            t_tests0="$(now_ms)"
+            if [[ "${cpu_pre_started}" -eq 0 ]]; then
+                t_tests0="$(now_ms)"
+            fi
             if [[ "${gpu_count}" -gt 0 || "${do_cuda_proofs}" -eq 1 || ( "${mode}" == "required" && "${do_cuda_proofs}" -eq 0 ) ]] && [[ ! -f "${fail_fast_file}" ]] && _fv_throttle_wave_slot "${max_total_jobs}" "${gpu_jobs:-${jobs}}" "${fail_fast_file}" wave_pids; then
                 _fv_setsid_cmd bash -euo pipefail -c 'source "$1"; source "$2"; shift 2; _fv_run_gpu_chain_lane "$@"' _ "${_fv_cpu_budget}" "${_fv_helpers}" "${root}" "${v_bin}" "${vcache}" "${WORK_TMP}" "${gpu_jobs:-${jobs}}" "${local_cuda_dir}" "${gpu_list_file}" "${gpu_count}" "${do_cuda_proofs}" "${mode}" "${selftest_fixture}" "${local_cuda_lib_sha}" "${max_total_jobs}" </dev/null &
                 lane_pid=$!
@@ -897,7 +890,7 @@ run_verify() {
                 wave_pids+=("${lane_pid}")
                 _fv_record_lane "${WORK_TMP}" "${lane_pid}" "${gpu_jobs:-${jobs}}"
             fi
-            if [[ "${cpu_count}" -gt 0 && "${merge_cpu_into_vcov:-0}" -eq 0 && ! -f "${fail_fast_file}" ]] && _fv_throttle_wave_slot "${max_total_jobs}" "${cpu_jobs:-${jobs}}" "${fail_fast_file}" wave_pids; then
+            if [[ "${cpu_pre_started}" -eq 0 && "${cpu_count}" -gt 0 && "${merge_cpu_into_vcov:-0}" -eq 0 && ! -f "${fail_fast_file}" ]] && _fv_throttle_wave_slot "${max_total_jobs}" "${cpu_jobs:-${jobs}}" "${fail_fast_file}" wave_pids; then
                 _fv_setsid_cmd bash -euo pipefail -c '
                     source "$1"; source "$2"
                     root="$3"; v_bin="$4"; vcache="$5"; work_tmp="$6"; cjobs="$7"; clist="$8"; ff="$9"; ctrace="${10}"; max_tot="${11}"
@@ -962,12 +955,17 @@ run_verify() {
                 fi
                 wave_pids=("${remaining_pids[@]}")
             done
-        elif [[ -n "${comp_pid}" ]]; then
-            _fv_kill_tree "${comp_pid}"
-            set +e
-            wait "${comp_pid}" >/dev/null 2>&1
-            set -e
-            comp_pid=""
+            cpu_pre_pid=""
+            fi
+        elif [[ -n "${comp_pid}" || -n "${cpu_pre_pid}" ]]; then
+            if [[ -n "${comp_pid}" ]]; then
+                _fv_ov_stop_drop "${WORK_TMP}" "${comp_pid}"
+                comp_pid=""
+            fi
+            if [[ -n "${cpu_pre_pid}" ]]; then
+                _fv_ov_stop_drop "${WORK_TMP}" "${cpu_pre_pid}"
+                cpu_pre_pid=""
+            fi
         fi
         GPU_PID=""
         if [[ -n "${comp_pid}" ]]; then

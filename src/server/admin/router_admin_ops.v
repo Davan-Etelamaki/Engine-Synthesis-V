@@ -604,7 +604,7 @@ pub fn (mut a AdminHandler) handle_telemetry(req http.Request) http.Response {
 	nvml_s := if a.nvml_probe != unsafe { nil } {
 		a.nvml_probe.sample()
 	} else {
-		sys.NvmlSample{
+		telemetry.NvmlSample{
 			available:    false
 			gated_reason: 'probe_uninitialized'
 		}
@@ -619,9 +619,9 @@ pub fn (mut a AdminHandler) handle_telemetry(req http.Request) http.Response {
 	mut ecu_ptr := a.ecu
 	a.mu.unlock()
 	ecu_act := if ecu_ptr != unsafe { nil } {
-		ecu_ptr.evaluate_with_mode(sys.parse_power_mode(cfg.power_mode), nvml_s.temp_c, active, false)
+		ecu_ptr.evaluate_with_mode(telemetry.parse_power_mode(cfg.power_mode), nvml_s.temp_c, active, false)
 	} else {
-		sys.EcuAction{ reason: 'unavailable' }
+		telemetry.EcuAction{ reason: 'unavailable' }
 	}
 	mut recent_sb := strings.new_builder(256)
 	recent_sb.write_u8(`[`)
@@ -706,7 +706,7 @@ pub fn (mut a AdminHandler) handle_telemetry(req http.Request) http.Response {
 	}
 	nvtx_folded_json := '{${nvtx_folded_pairs.join(',')}}'
 	shm_payload := '{"served_name":${infra.jstr(cfg.served_name)},"active_jobs":${active},"requests_total":${reqs},"last_decode_tps":${last_dec_tps:.2f},"vram_used_pages":${used_pages},"ram_pages":${ram_pages},"disk_pages":${disk_pages}}'
-	shm_cand := sys.shm_telemetry_path(cfg.port)
+	shm_cand := telemetry.shm_telemetry_path(cfg.port)
 	now_sec := time.now().unix()
 	mut shm_path := ''
 	mut shm_ok := false
@@ -714,7 +714,7 @@ pub fn (mut a AdminHandler) handle_telemetry(req http.Request) http.Response {
 	if os.is_file(shm_cand) && !os.is_link(shm_cand) && os.file_size(shm_cand) == 4096 {
 		shm_mtime := os.file_last_mod_unix(shm_cand)
 		if now_sec >= shm_mtime && (now_sec - shm_mtime) < 2 {
-			read_back := sys.read_shm_telemetry(cfg.port) or {
+			read_back := telemetry.read_shm_telemetry(cfg.port) or {
 				eprintln('[engine-synthesis] /v1/telemetry cached read_shm_telemetry failed: ${err}')
 				''
 			}
@@ -726,12 +726,12 @@ pub fn (mut a AdminHandler) handle_telemetry(req http.Request) http.Response {
 		}
 	}
 	if !shm_fresh {
-		shm_path = sys.write_shm_telemetry(cfg.port, shm_payload) or {
+		shm_path = telemetry.write_shm_telemetry(cfg.port, shm_payload) or {
 			eprintln('[engine-synthesis] /v1/telemetry write_shm_telemetry failed: ${err}')
 			''
 		}
 		shm_ok = if shm_path.len > 0 {
-			read_back := sys.read_shm_telemetry(cfg.port) or {
+			read_back := telemetry.read_shm_telemetry(cfg.port) or {
 				eprintln('[engine-synthesis] /v1/telemetry read_shm_telemetry failed: ${err}')
 				''
 			}

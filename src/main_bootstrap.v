@@ -256,13 +256,13 @@ fn finalize_stage_profile(tag string, mut prof sys.StageProfiler) {
 }
 
 fn configure_sys_runtime_env() {
-	sys.configure_nvml_probe(sys.NvmlProbeConfig{
+	telemetry.configure_nvml_probe(telemetry.NvmlProbeConfig{
 		display_env:         os.getenv('DISPLAY')
 		wayland_display_env: os.getenv('WAYLAND_DISPLAY')
 		disable_nvml:        os.getenv('ESV_DISABLE_NVML').trim_space() == '1'
 		enable_nvml:         os.getenv('ESV_ENABLE_NVML').trim_space() == '1'
 	})
-	sys.configure_runtime_dir(sys.RuntimeDirConfig{
+	telemetry.configure_runtime_dir(telemetry.RuntimeDirConfig{
 		xdg_runtime_dir: os.getenv('XDG_RUNTIME_DIR')
 	})
 	sys.configure_profiler(sys.ProfilerConfig{
@@ -1204,7 +1204,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 		make_alert_rule('vram_high', 'vram_pct', 95.0),
 		make_alert_rule('gpu_temp_high', 'gpu_temp_c', 88.0),
 	])
-	mut nvml_probe := sys.NvmlProbe{}
+	mut nvml_probe := telemetry.NvmlProbe{}
 	nvml_ready := nvml_probe.init(0)
 	defer {
 		nvml_probe.close()
@@ -1381,7 +1381,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 	run_requests := handler.metrics.requests_total
 	handler.metrics.mu.unlock()
 	gpu_snap := gpu_health.snapshot()
-	nvml_sample := if nvml_ready { nvml_probe.sample() } else { sys.NvmlSample{} }
+	nvml_sample := if nvml_ready { nvml_probe.sample() } else { telemetry.NvmlSample{} }
 	vram_pct := if gpu_snap.last_total_bytes > 0 {
 		f64(gpu_snap.last_total_bytes - gpu_snap.last_free_bytes) * 100.0 / f64(gpu_snap.last_total_bytes)
 	} else {

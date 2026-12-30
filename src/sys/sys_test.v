@@ -1,7 +1,7 @@
-// Scope: Unit and live-host/loopback tests for L1 sys hardware_resource_guard and http_pinned.
+// Scope: Unit and live-host/loopback tests for L1 sys hardware_resource_guard, http_pinned, posix_fs, and profiler.
 // Targets: parse_proc_meminfo, read_cgroup_mem_for_root, guard_host_ram_alloc, reserve/release,
 //          clamp_host_ram_budget_bytes, probe_hardware_resources_with_gpu, validate_outbound_url,
-//          validate_outbound_redirect, is_private_or_reserved_ip, http_post_json_pinned_capped.
+//          validate_outbound_redirect, is_private_or_reserved_ip, http_post_json_pinned_capped, ProfilerConfig.
 // Invariants: Corrupt meminfo fails closed, GPU device stats merge cleanly, and SSRF/size/encoding caps reject unsafe targets.
 module sys
 
@@ -499,19 +499,36 @@ fn test_sys_posix_io_ipc_shm_atomic_and_config_helpers() {
 	assert dlsym(h, 'malloc') != unsafe { nil }
 	assert dlclose(h) == 0
 
-	// Init-once startup config cells + profiler + NVML gate + SHM telemetry.
+	// Init-once startup profiler config cell.
 	configure_profiler(ProfilerConfig{ enable_nvtx: false })
 	tr := new_nvtx_tracer_with_config(false, ProfilerConfig{ enable_nvtx: false })
 	assert !tr.enabled
-	configure_nvml_probe(NvmlProbeConfig{ disable_nvml: true })
-	_ = desktop_compositor_present()
-	assert !nvml_allowed()
-	configure_runtime_dir(RuntimeDirConfig{ xdg_runtime_dir: tmp_dir })
-	assert shm_telemetry_dir().ends_with('engine-synthesis-shm')
-	assert shm_telemetry_path(18888).contains('esv_telemetry_18888.shm')
-	wrote_shm := write_shm_telemetry(18888, '{"ok":true}') or { panic(err) }
-	assert wrote_shm.len > 0
-	assert (read_shm_telemetry(18888) or { panic(err) }) == '{"ok":true}'
+}
+
+fn test_profiler_config_nvtx_gate() {
+	mut p_off := new_stage_profiler_with_config(false, ProfilerConfig{
+		enable_nvtx: false
+	})
+	defer {
+		p_off.nvtx.close()
+	}
+	assert !p_off.nvtx.enabled
+
+	mut p_on := new_stage_profiler_with_config(false, ProfilerConfig{
+		enable_nvtx: true
+	})
+	defer {
+		p_on.nvtx.close()
+	}
+	assert p_on.nvtx.enabled
+
+	mut t_direct := new_nvtx_tracer_with_config(false, ProfilerConfig{
+		enable_nvtx: true
+	})
+	defer {
+		t_direct.close()
+	}
+	assert t_direct.enabled
 }
 
 fn test_sys_remaining_coverage_helpers() {
