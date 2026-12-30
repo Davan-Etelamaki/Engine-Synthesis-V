@@ -139,3 +139,23 @@ fn test_json_fsm_and_dfa_helper_primitives() {
 	dfa_epsilon_close([DfaAtom{ quant: .opt }, DfaAtom{ quant: .star }], mut cur)
 	assert cur[0] && cur[1] && cur[2]
 }
+
+fn test_linear_dfa_memo_and_table_oob_boundaries() {
+	mut m := LinearDfaMemo{}
+	m.reset(0)
+	assert m.dead_bits.len == 1
+	m.mark_dead(m.dead_bits.len * 64)
+	assert !m.is_dead(m.dead_bits.len * 64)
+	m.mark_dead(0)
+	assert m.is_dead(0)
+	assert !m.is_dead(-1)
+
+	t := TableByteDfa{
+		num_states: 2
+		dead_memo:  [u64(1) << 2]
+	}
+	assert !t.is_dead_state(-1)
+	assert !t.is_dead_state(-3)
+	assert !t.is_dead_state(t.num_states)
+	assert t.is_dead_state(dfa_dead_state)
+}
