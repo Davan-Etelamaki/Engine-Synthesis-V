@@ -115,7 +115,7 @@ __global__ void kv_gqa_splitkv_verify_stage1_mma_kernel(
     int tok_end = 0;
     const half* k_src = nullptr;
     const half* v_src = nullptr;
-    const int kv_seq_stride = num_kv_heads * kD;
+    const int64_t kv_seq_stride = (int64_t)num_kv_heads * kD;
 
     if (is_verify_split) {
         tok_start = 0;
@@ -477,14 +477,14 @@ __global__ void kv_gqa_splitkv_verify_stage1_kernel(
     int tok_end = 0;
     const half* k_src = nullptr;
     const half* v_src = nullptr;
-    int kv_seq_stride = 0;
+    int64_t kv_seq_stride = 0;
 
     if (is_verify_split) {
         tok_start = 0;
         tok_end = verify_len;
         k_src = k_verify + static_cast<size_t>(b) * verify_len * num_kv_heads * head_dim;
         v_src = v_verify + static_cast<size_t>(b) * verify_len * num_kv_heads * head_dim;
-        kv_seq_stride = num_kv_heads * head_dim;
+        kv_seq_stride = (int64_t)num_kv_heads * head_dim;
     } else {
         if (prefix_len > 0 && num_prefix_splits > 0) {
             int chunk = (prefix_len + num_prefix_splits - 1) / num_prefix_splits;
@@ -495,7 +495,7 @@ __global__ void kv_gqa_splitkv_verify_stage1_kernel(
         }
         k_src = k_prefix + static_cast<size_t>(b) * prefix_len * num_kv_heads * head_dim;
         v_src = v_prefix + static_cast<size_t>(b) * prefix_len * num_kv_heads * head_dim;
-        kv_seq_stride = num_kv_heads * head_dim;
+        kv_seq_stride = (int64_t)num_kv_heads * head_dim;
     }
 
     const int num_k_toks = tok_end - tok_start;

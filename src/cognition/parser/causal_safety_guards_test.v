@@ -337,3 +337,155 @@ fn test_thompson_nfa_features_redos_linear_scaling_and_caps() {
 	assert g.evaluate_and_record('nfa-sess', 'run_command', 'dd if=/dev/zero of=/dev/nvme0n1').rule_id == 'deny_mkfs_or_dd_raw_disk'
 	assert g.evaluate_and_record('nfa-sess', 'run_command', 'rm -rf /').rule_id == 'deny_rm_root'
 }
+
+fn test_shell_budget_indirect_taint_and_dialect_ambiguity_guards() {
+	mut g := new_causal_safety_guard()
+
+	// Oversized input fails closed with deny_shell_budget_exceeded.
+	oversized := 'echo ' + 'a'.repeat(causal_max_shell_input_bytes + 1)
+	ov_dec := g.evaluate_and_record('lex-b', 'run_command', oversized)
+	assert ov_dec.kind == .deny && ov_dec.rule_id == 'deny_shell_budget_exceeded'
+
+	// Exhausted ShellScanBudget fails closed even within nesting depth limit.
+	mut tight_budget := ShellScanBudget{
+		remaining: 4
+	}
+	tb_dec := check_immutable_shell_deny_budget('echo ok', []string{}, 0, mut tight_budget) or {
+		panic('expected budget deny')
+	}
+	assert tb_dec.kind == .deny && tb_dec.rule_id == 'deny_shell_budget_exceeded'
+
+	// new_shell_scan_budget clamps huge lengths to causal_max_shell_input_bytes (no overflow).
+	clamped_b := new_shell_scan_budget(1_000_000_000)
+	assert clamped_b.remaining == causal_max_shell_input_bytes * causal_max_shell_depth
+
+	// ANSI-C $'...' quote tracking (honoring \' and \\) across scanners.
+	assert g.evaluate_and_record('lex-ansi', 'run_command', "\$'\\'' ; rm -rf /").rule_id == 'deny_rm_root'
+	assert g.evaluate_and_record('lex-ansi', 'run_command', "\$'\\'' ; echo hi &> /tmp/out").rule_id == 'deny_shell_dialect_ambiguity'
+	assert g.evaluate_and_record('lex-ansi', 'run_command', "\$'\\'' ; a[\$(id)]=1").rule_id == 'deny_indirect_shell_eval'
+
+	// Unquoted heredoc apostrophe must not blind dialect or indirect-taint scanners after EOF,
+	// and expandable tokens (${~...}) inside unquoted heredoc bodies must still be caught.
+	assert g.evaluate_and_record('lex-hd', 'run_command', "cat <<EOF\ndon't\nEOF\necho hi &> /tmp/out").rule_id == 'deny_shell_dialect_ambiguity'
+	assert g.evaluate_and_record('lex-hd', 'run_command', 'cat <<EOF\necho \${~pattern}\nEOF').rule_id == 'deny_shell_dialect_ambiguity'
+	assert g.evaluate_and_record('lex-hd', 'run_command', "cat <<EOF\ndon't\nEOF\nx='a[\$(id)]'; echo \$((x))").rule_id == 'deny_indirect_shell_eval'
+
+	// Double-quoted apostrophe must not desync quote state in subscript-assign scanner.
+	assert g.evaluate_and_record('lex-dq', 'run_command', 'echo "it\'s" ; a[\$(id)]=1').rule_id == 'deny_indirect_shell_eval'
+
+	// Nested substitution DoS fails closed.
+	nested_dos := 'echo ' + '\$(echo '.repeat(8) + 'x' + ')'.repeat(8)
+	nd_dec := g.evaluate_and_record('lex-b', 'run_command', nested_dos)
+	assert nd_dec.kind == .deny
+
+	// Delayed indirect arithmetic / variable-sink taint fails closed (incl. monotonic taint,
+	// declare -n/-i, +=, builtin/command/env wrappers, $[, ${var:off:len}, [[ -eq ]], double-quoted ")").
+	indirect_attacks := [
+		"x='a[\$(cmd)]'; \$((x))",
+		"x='a[\$(id)]'; echo \$((x + 1))",
+		"x='a[\$(id)]'; ((x))",
+		'x=\'a[\$(id)]\'; (( 0 * ")" + x ))',
+		"x='a[\$(id)]'; echo \$[x + 1]",
+		"x='a[\$(id)]'; echo \${str:x:1}",
+		'x=\'a[\$(id)]\'; echo "\${str:-\$((x))}"',
+		'x=\'a[\$(id)]\'; echo "\${str:-\$(echo \$((x)))}"',
+		'x=\'a[\$(id)]\'; echo "\${a:-\${a:-\${a:-\${a:-\${a:-\${a:-\${a:-\${a:-\${a:-\$((x))}}}}}}}}}"',
+		"x='a[\$(id)]'; [[ x -eq 0 ]]",
+		"x='a[\$(id)]'; y=\$x; echo \$((y))",
+		"x='a[\$(id)]'; false && x=ok; echo \$((x))",
+		"x='a[\$(id)]'; (x=ok); echo \$((x))",
+		"x='a[\$(id)]'; true || printf -v x ok; echo \$((x))",
+		"x='a[\$(id)]'; declare -n ref=x; echo \$((ref))",
+		"declare -n ref=x; x='a[\$(id)]'; echo \$((ref))",
+		"declare -n ref2=ref; declare -n ref=x; x='a[\$(id)]'; echo \$((ref2))",
+		"x='a[\$(id)]'; declare -i n=x",
+		"x='a'; x+='[\$(id)]'; echo \$((x))",
+		"builtin declare x='a[\$(id)]'; echo \$((x))",
+		"command printf -v 'a[\$(id)]' ok",
+		"env PS4='\$(id)' bash -x -c 'true'",
+		"/usr/bin/env PS4='\$(id)' bash -x -c 'true'",
+		"sudo env PS4='\$(id)' bash -x",
+		"x='a[\$(id)]'; let x",
+		"declare x='a[\$(id)]'; echo \$((x))",
+		"printf -v 'a[\$(id)]' val",
+		'printf -v PS4 ok',
+		"printf -v x 'a[\$(id)]'; echo \$((x))",
+		"PS4='\$(id)' ls",
+		"export PS4='\$x'",
+		'a[\$(id)]=1',
+	]
+	for cmd in indirect_attacks {
+		dec := g.evaluate_and_record('lex-taint', 'run_command', cmd)
+		assert dec.kind == .deny && dec.rule_id == 'deny_indirect_shell_eval', 'expected indirect taint deny for: ${cmd} (got ${dec})'
+	}
+
+	// Dash &>/&>> ambiguity fails closed (direct and via dash -c).
+	for cmd in ['echo hi &> /tmp/out', 'echo hi &>>/tmp/out', "dash -c 'cmd &> /tmp/out'"] {
+		dec := g.evaluate_and_record('lex-dash', 'run_command', cmd)
+		assert dec.kind == .deny && dec.rule_id == 'deny_shell_dialect_ambiguity', 'expected dash &> deny for: ${cmd} (got ${dec})'
+	}
+
+	// Continuation-split operators fail closed both directly and through evaluate_and_record.
+	split_ops := [
+		'true &\\\n& echo pwn',
+		'false |\\\n| echo pwn',
+		'true |\\\n& echo pwn',
+		'echo hi &\\\n> /tmp/out',
+		'echo hi >\\\n> /tmp/out',
+		'cat <\\\n<EOF',
+		'true &\\\r\n& echo pwn',
+	]
+	for cmd in split_ops {
+		direct := check_immutable_shell_deny(cmd, []string{}, 0) or {
+			panic('expected direct continuation-split deny for: ${cmd}')
+		}
+		assert direct.rule_id == 'deny_continuation_split_operator'
+		guarded := g.evaluate_and_record('lex-split', 'run_command', cmd)
+		assert guarded.kind == .deny && guarded.rule_id == 'deny_continuation_split_operator', 'expected guarded continuation-split deny for: ${cmd} (got ${guarded})'
+	}
+
+	// Zsh globsubst fails closed (setopt, unsetopt noglobsubst, set -o/+o, wrapper+short clusters, ${~var}).
+	zsh_attacks := [
+		'setopt globsubst; echo \$x',
+		'setopt errexit GLOB_SUBST',
+		'setopt +o noglobsubst',
+		'unsetopt noglobsubst',
+		'set -o glob_subst',
+		'set +onoglobsubst',
+		"env zsh -o globsubst -c 'echo hi'",
+		"sudo zsh -o globsubst -c 'echo hi'",
+		'command setopt globsubst',
+		"zsh -eo globsubst -c 'echo hi'",
+		'echo \${~pattern}',
+		'echo "\${~pattern}"',
+	]
+	for cmd in zsh_attacks {
+		dec := g.evaluate_and_record('lex-zsh', 'run_command', cmd)
+		assert dec.kind == .deny && dec.rule_id == 'deny_shell_dialect_ambiguity', 'expected zsh globsubst deny for: ${cmd} (got ${dec})'
+	}
+
+	// Normal safe commands pass cleanly (no false positives).
+	safe_cmds := [
+		'x=5; echo \$((x + 1))',
+		'echo "\${str:-fallback}"',
+		'[[ x -eq 0 ]]',
+		'echo "a[\$(ok)]=1"',
+		'i=0; let i=i+1',
+		"printf -v out '%s' hello",
+		"PS4='+ ' echo ok",
+		'echo "a &> b"',
+		"echo 'a &> b'",
+		'true && echo ok 2>&1',
+		'msg=\'[info] ready\'; echo "\$msg"',
+		"echo '\${~pattern}'",
+		'echo "\${HOME}"',
+		'set -o pipefail',
+		'setopt extendedglob',
+		'bash -c "echo foo && grep bar baz"',
+		"cat <<'EOF'\ntrue &\\\n& echo inert\nEOF",
+	]
+	for cmd in safe_cmds {
+		dec := g.evaluate_and_record('lex-safe', 'run_command', cmd)
+		assert dec.kind == .allow, 'unexpected deny (${dec.rule_id}/${dec.reason}) on safe cmd: ${cmd}'
+	}
+}

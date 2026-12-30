@@ -16,13 +16,21 @@ LOG_FILE=""
 PID_FILE=""
 LOCK_FILE=""
 WK_SOCK=""
+SYSTEMD_UNIT=""
+SYSTEMD_UNIT_SET=0
+DEFAULT_SYSTEMD_UNIT="engine-synthesis-prod.service"
+ACTIVE_SYSTEMD_UNIT=""
 URL="http://127.0.0.1:8888"
+# shellcheck source=scripts/lib/promote_prod_helpers.sh
+source "${SCRIPT_DIR}/lib/promote_prod_helpers.sh"
 EXTRA_ARGS=()
 READY_TIMEOUT_TICKS=90
 STOP_TIMEOUT_TICKS=40
 LOCK_WAIT_SEC=10
 WAIT_FD=""
 LOCK_FD=""
+TEMP_PROBE_ERR=""
+TEMP_PID_ERR=""
 
 usage() {
 	cat <<'EOF'
@@ -35,6 +43,7 @@ Usage: promote_prod.sh (--stamp-receipt|--swap|--check|--diff|--self-test) [OPTI
   --pid-file PATH      PID file path for engine-synthesis
   --lock-file PATH     Lock file path for flock serialization
   --wk-sock PATH       Required weight-keeper UNIX socket path for --swap
+  --systemd-unit NAME  Managed systemd --user unit (auto-detected if engine-synthesis-prod.service is active)
   --url URL            Target server base URL (default: http://127.0.0.1:8888)
   --extra-args "ARGS"  Space-delimited extra flags (repeatable)
   -h, --help           Show this help
@@ -54,6 +63,12 @@ while [[ $# -gt 0 ]]; do
 		--pid-file) PID_FILE="$2"; shift 2 ;;
 		--lock-file) LOCK_FILE="$2"; shift 2 ;;
 		--wk-sock) WK_SOCK="$2"; shift 2 ;;
+		--systemd-unit)
+			[[ $# -ge 2 ]] || { echo "ERROR: --systemd-unit requires a value" >&2; exit 2; }
+			SYSTEMD_UNIT="$2"
+			SYSTEMD_UNIT_SET=1
+			shift 2
+			;;
 		--url) URL="$2"; shift 2 ;;
 		--extra-args)
 			read -r -a _parts <<< "$2"
@@ -93,6 +108,14 @@ cleanup_fds() {
 		eval "exec ${LOCK_FD}>&-" 2>/dev/null || fd_rc=$?
 		: "${fd_rc}"
 		LOCK_FD=""
+	fi
+	if [[ -n "${TEMP_PROBE_ERR:-}" ]]; then
+		rm -f "$TEMP_PROBE_ERR"
+		TEMP_PROBE_ERR=""
+	fi
+	if [[ -n "${TEMP_PID_ERR:-}" ]]; then
+		rm -f "$TEMP_PID_ERR"
+		TEMP_PID_ERR=""
 	fi
 }
 trap cleanup_fds EXIT
@@ -333,6 +356,13 @@ verify_receipt_and_freshness() {
 
 find_live_engine_pid() {
 	local port="$1" p="" cmd="" dir="" tr_rc=0
+	if [[ -n "$ACTIVE_SYSTEMD_UNIT" ]]; then
+		if p="$(systemd_unit_main_pid "$ACTIVE_SYSTEMD_UNIT" "$port")"; then
+			printf '%s\n' "$p"
+			return 0
+		fi
+		return 1
+	fi
 	if [[ -f "$PID_FILE" && -r "$PID_FILE" ]]; then
 		p="$(tr -d '[:space:]' < "$PID_FILE")" || tr_rc=$?
 		if (( tr_rc == 0 )) && [[ "$p" =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null && [[ -r "/proc/${p}/cmdline" ]]; then
@@ -342,10 +372,7 @@ find_live_engine_pid() {
 					return 2
 				fi
 			fi
-			cmd=""
-			tr_rc=0
-			cmd="$(tr '\0' ' ' < "/proc/${p}/cmdline")" || tr_rc=$?
-			if (( tr_rc == 0 )) && [[ "$cmd" == *"engine-synthesis"* && "$cmd" != *"weight-keeper"* ]]; then
+			if verify_engine_pid_cmdline "$p" "$port"; then
 				printf '%s\n' "$p"
 				return 0
 			fi
@@ -354,11 +381,7 @@ find_live_engine_pid() {
 	for dir in /proc/[0-9]*; do
 		p="${dir#/proc/}"
 		[[ -r "${dir}/cmdline" ]] || continue
-		tr_rc=0
-		cmd="$(tr '\0' ' ' < "${dir}/cmdline" 2>/dev/null)" || tr_rc=$?
-		(( tr_rc == 0 )) || continue
-		[[ "$cmd" == *"engine-synthesis"* && "$cmd" != *"weight-keeper"* ]] || continue
-		if [[ "$cmd" == *"--port ${port}"* || "$cmd" == *"--port=${port}"* || "$cmd" == *":${port}"* ]]; then
+		if verify_engine_pid_cmdline "$p" "$port" 1; then
 			printf '%s\n' "$p"
 			return 0
 		fi
@@ -367,10 +390,11 @@ find_live_engine_pid() {
 }
 
 snapshot_live_for_rollback() {
-	local repo="$1" live_pid="$2" rb_dir="${1}/bin/.rollback"
-	local src_eng="" src_lib=""
-	local map_info="" map_range="" map_deleted="0" mapped_lib="" map_file="" awk_rc=0
-	local eng_sha="" lib_sha=""
+	local repo="$1" live_pid="$2" rb_dir="${1}/bin/.rollback" bin_dir="${1}/bin"
+	local src_eng="" src_lib="" reuse_prior_lib=0 stage_dir=""
+	local map_info="" map_range="" map_dev="" map_inode="" map_deleted="0" mapped_lib="" map_file="" awk_rc=0
+	local eng_sha="" lib_sha="" live_exe_sha="" prior_lib_sha="" live_boot="" live_ticks=""
+	local probe_err="" probe_msg="" meta_body=""
 	if [[ -z "$live_pid" || ! "$live_pid" =~ ^[0-9]+$ ]]; then
 		echo "ERROR: live engine-synthesis PID not found; refusing unsafe rollback snapshot from mutable bin/" >&2
 		return 1
@@ -380,17 +404,21 @@ snapshot_live_for_rollback() {
 		return 1
 	fi
 	src_eng="/proc/${live_pid}/exe"
+	live_boot="$(read_boot_id)" || { echo "ERROR: cannot read boot_id for rollback metadata" >&2; return 1; }
+	live_ticks="$(read_proc_start_ticks "$live_pid")" || { echo "ERROR: cannot read start_ticks for PID ${live_pid}" >&2; return 1; }
 	if [[ ! -r "/proc/${live_pid}/maps" ]]; then
 		echo "ERROR: /proc/${live_pid}/maps is not readable; refusing unsafe rollback snapshot from mutable bin/" >&2
 		return 1
 	fi
 	map_info="$(awk '/libes_kernels\.so/ {
 		range = $1
+		dev = $4
+		inode = $5
 		path = $0
 		sub(/^([^[:space:]]+[[:space:]]+){5}/, "", path)
 		deleted = (path ~ / \(deleted\)$/) ? 1 : 0
 		sub(/ \(deleted\)$/, "", path)
-		print range "\t" deleted "\t" path
+		print range "\t" dev "\t" inode "\t" deleted "\t" path
 		exit
 	}' "/proc/${live_pid}/maps")" || awk_rc=$?
 	if (( awk_rc != 0 )); then
@@ -401,23 +429,69 @@ snapshot_live_for_rollback() {
 		echo "ERROR: libes_kernels.so mapping not found in /proc/${live_pid}/maps; refusing unsafe rollback snapshot from mutable bin/" >&2
 		return 1
 	fi
-	IFS=$'\t' read -r map_range map_deleted mapped_lib <<< "$map_info"
+	IFS=$'\t' read -r map_range map_dev map_inode map_deleted mapped_lib <<< "$map_info"
 	if [[ "$map_deleted" == "1" ]]; then
 		map_file="/proc/${live_pid}/map_files/${map_range}"
-		if [[ -n "$map_range" && -r "$map_file" ]]; then
+		TEMP_PROBE_ERR="$(mktemp /tmp/esv_promote_probe_XXXXXX)"
+		if [[ -n "$map_range" && -r "$map_file" ]] && head -c 1 "$map_file" >/dev/null 2>"$TEMP_PROBE_ERR"; then
+			rm -f "$TEMP_PROBE_ERR"
+			TEMP_PROBE_ERR=""
 			src_lib="$map_file"
 		else
-			echo "ERROR: running libes_kernels.so for PID ${live_pid} is (deleted) and ${map_file} is not readable; refusing unsafe rollback snapshot" >&2
-			return 1
+			probe_msg="$(tr '\n' ' ' < "$TEMP_PROBE_ERR" | cut -c1-120)"
+			rm -f "$TEMP_PROBE_ERR"
+			TEMP_PROBE_ERR=""
+			live_exe_sha="$(sha256_file "$src_eng" 2>/dev/null)" || live_exe_sha=""
+			if [[ -n "$live_exe_sha" ]] && is_real_dir "$rb_dir" && is_regular_readable_file "${rb_dir}/libes_kernels.so" && read_rollback_meta "${rb_dir}/rollback.sha256"; then
+				prior_lib_sha="$(sha256_file "${rb_dir}/libes_kernels.so" 2>/dev/null)" || prior_lib_sha=""
+				if rollback_prior_lib_identity_matches "$map_dev" "$map_inode" "$live_pid" "$live_boot" "$live_ticks" && [[ -n "$prior_lib_sha" && "$_RB_ENG" == "$live_exe_sha" && "$_RB_LIB" == "$prior_lib_sha" ]]; then
+					reuse_prior_lib=1
+					src_lib="${rb_dir}/libes_kernels.so"
+					echo "WARN: ${map_file} unreadable (${probe_msg:-EPERM/deleted}); reusing SHA+inode-verified prior rollback libes_kernels.so (sha256=${prior_lib_sha})" >&2
+				fi
+			fi
+			if (( reuse_prior_lib == 0 )); then
+				echo "ERROR: running libes_kernels.so for PID ${live_pid} is (deleted), ${map_file} is not readable (${probe_msg:-unreadable}), and no SHA+identity-verified prior rollback lib matches; refusing unsafe rollback snapshot" >&2
+				return 1
+			fi
 		fi
-	elif [[ -n "$mapped_lib" && -r "$mapped_lib" ]]; then
+	elif [[ -n "$mapped_lib" && -f "$mapped_lib" && -r "$mapped_lib" ]]; then
 		src_lib="$mapped_lib"
 	else
 		echo "ERROR: mapped libes_kernels.so (${mapped_lib}) for PID ${live_pid} is not readable; refusing unsafe rollback snapshot" >&2
 		return 1
 	fi
-	eng_sha="$(atomic_copy_verified "$src_eng" "${rb_dir}/engine-synthesis" "0755")"
-	lib_sha="$(atomic_copy_verified "$src_lib" "${rb_dir}/libes_kernels.so" "0644")"
+	mkdir -p "$bin_dir"
+	stage_dir="$(mktemp -d "${bin_dir}/.rollback.new.XXXXXX")"
+	chmod 0755 "$stage_dir" || { rm -rf "$stage_dir"; return 1; }
+	if ! eng_sha="$(atomic_copy_verified "$src_eng" "${stage_dir}/engine-synthesis" "0755")"; then
+		rm -rf "$stage_dir"
+		return 1
+	fi
+	if ! lib_sha="$(atomic_copy_verified "$src_lib" "${stage_dir}/libes_kernels.so" "0644")"; then
+		rm -rf "$stage_dir"
+		return 1
+	fi
+	if (( reuse_prior_lib == 1 )) && [[ "$lib_sha" != "$_RB_LIB" ]]; then
+		echo "ERROR: staged prior rollback lib sha256 mismatch (expected=${_RB_LIB}, got=${lib_sha})" >&2
+		rm -rf "$stage_dir"
+		return 1
+	fi
+	meta_body="$(printf 'engine_sha256=%s\nkernels_sha256=%s\nkernels_dev=%s\nkernels_inode=%s\nlive_pid=%s\nboot_id=%s\nstart_ticks=%s\n' "$eng_sha" "$lib_sha" "${map_dev:-00:00}" "${map_inode:-0}" "$live_pid" "$live_boot" "$live_ticks")"
+	if ! atomic_write_text_verified "${stage_dir}/rollback.sha256" "0644" "${meta_body}"$'\n'; then
+		rm -rf "$stage_dir"
+		return 1
+	fi
+	if ! verify_rollback_dir_files "$stage_dir"; then
+		echo "ERROR: staged rollback directory failed integrity verification" >&2
+		rm -rf "$stage_dir"
+		return 1
+	fi
+	if ! swap_rollback_dir_atomic "$stage_dir" "$rb_dir" "$bin_dir"; then
+		echo "ERROR: atomic rollback directory swap failed" >&2
+		rm -rf "$stage_dir"
+		return 1
+	fi
 	printf '[OK] snapshotted live artifacts to %s (eng_sha=%s lib_sha=%s)\n' "$rb_dir" "$eng_sha" "$lib_sha"
 }
 
@@ -507,14 +581,50 @@ wait_for_health() {
 }
 
 rollback_and_restart() {
-	local repo="$1" new_pid="$2" new_boot="${3:-}" new_ticks="${4:-}" rb_dir="${1}/bin/.rollback" rb_pid=""
+	local repo="$1" new_pid="${2:-}" new_boot="${3:-}" new_ticks="${4:-}" rb_dir="${1}/bin/.rollback" rb_pid=""
+	local copied_eng="" copied_lib="" live_rb_sha="" port="" restart_rc=0 wait_rc=0
 	echo "ERROR: promotion failed; rolling back from ${rb_dir}" >&2
-	if ! stop_engine_pid "$new_pid" "$new_boot" "$new_ticks"; then
-		echo "ERROR: failed stopping promoted PID ${new_pid} during rollback" >&2
+	if ! verify_rollback_dir_files "$rb_dir"; then
+		echo "ERROR: rollback directory ${rb_dir} failed integrity/metadata verification; aborting rollback" >&2
+		return 1
 	fi
-	atomic_copy_verified "${rb_dir}/engine-synthesis" "${repo}/bin/engine-synthesis" "0755" >/dev/null
-	atomic_copy_verified "${rb_dir}/libes_kernels.so" "${repo}/bin/libes_kernels.so" "0644" >/dev/null
-	rb_pid="$(launch_engine "$repo")"
+	port="$(url_port "$URL")"
+	if [[ -n "$ACTIVE_SYSTEMD_UNIT" ]]; then
+		copied_eng="$(atomic_copy_verified "${rb_dir}/engine-synthesis" "${repo}/bin/engine-synthesis" "0755")" || return 1
+		copied_lib="$(atomic_copy_verified "${rb_dir}/libes_kernels.so" "${repo}/bin/libes_kernels.so" "0644")" || return 1
+		if [[ "$copied_eng" != "$_RB_ENG" || "$copied_lib" != "$_RB_LIB" ]]; then
+			echo "ERROR: copied rollback artifact sha256 mismatch vs rollback.sha256" >&2
+			return 1
+		fi
+		systemctl --user restart -- "$ACTIVE_SYSTEMD_UNIT" || restart_rc=$?
+		if (( restart_rc != 0 )); then
+			echo "ERROR: systemctl --user restart failed during rollback (unit=${ACTIVE_SYSTEMD_UNIT}, rc=${restart_rc})" >&2
+			return 1
+		fi
+		rb_pid="$(wait_for_systemd_main_pid "$ACTIVE_SYSTEMD_UNIT" "$new_pid" "$port")" || wait_rc=$?
+		if (( wait_rc != 0 )) || [[ -z "$rb_pid" ]] || [[ -n "$new_pid" && "$rb_pid" == "$new_pid" ]]; then
+			echo "ERROR: failed obtaining new MainPID for rollback unit ${ACTIVE_SYSTEMD_UNIT} (rc=${wait_rc}, rb_pid=${rb_pid:-none})" >&2
+			return 1
+		fi
+	else
+		if [[ -n "$new_pid" ]] && ! stop_engine_pid "$new_pid" "$new_boot" "$new_ticks"; then
+			echo "ERROR: failed stopping promoted PID ${new_pid} during rollback" >&2
+		fi
+		copied_eng="$(atomic_copy_verified "${rb_dir}/engine-synthesis" "${repo}/bin/engine-synthesis" "0755")" || return 1
+		copied_lib="$(atomic_copy_verified "${rb_dir}/libes_kernels.so" "${repo}/bin/libes_kernels.so" "0644")" || return 1
+		if [[ "$copied_eng" != "$_RB_ENG" || "$copied_lib" != "$_RB_LIB" ]]; then
+			echo "ERROR: copied rollback artifact sha256 mismatch vs rollback.sha256" >&2
+			return 1
+		fi
+		rb_pid="$(launch_engine "$repo")"
+	fi
+	if [[ -r "/proc/${rb_pid}/exe" ]]; then
+		live_rb_sha="$(sha256_file "/proc/${rb_pid}/exe" 2>/dev/null)" || live_rb_sha=""
+		if [[ -n "$live_rb_sha" && "$live_rb_sha" != "$_RB_ENG" ]]; then
+			echo "ERROR: rollback PID ${rb_pid} exe sha256 mismatch (expected=${_RB_ENG}, got=${live_rb_sha})" >&2
+			return 1
+		fi
+	fi
 	if wait_for_health "$rb_pid"; then
 		echo "[ROLLBACK] previous binary restored and /health=200 (pid=${rb_pid})" >&2
 	else
@@ -563,26 +673,44 @@ do_check_diff() {
 		rc=1
 	fi
 	port="$(url_port "$URL")"
-	local pid_err="" gate_out="" gate_rc=0
-	pid_err="$(mktemp /tmp/esv_promote_piderr_XXXXXX)"
-	live_pid="$(find_live_engine_pid "$port" 2>"$pid_err")" || find_rc=$?
-	if (( find_rc == 2 )); then
-		printf '[FAIL] PID identity mismatch: %s\n' "$(cat "$pid_err")" >&2
+	local det_rc=0
+	ACTIVE_SYSTEMD_UNIT="$(detect_systemd_unit)" || det_rc=$?
+	if (( det_rc == 2 )); then
 		rc=1
-	elif (( find_rc == 0 )) && [[ -n "$live_pid" && -r "/proc/${live_pid}/exe" ]]; then
-		live_exe_sha="$(sha256_file "/proc/${live_pid}/exe" 2>/dev/null)" || live_exe_sha="<unreadable>"
-		if (( DIFF_ONLY == 1 )); then
-			printf '%s\n' "- live_pid=${live_pid} exe_sha256=${live_exe_sha}"
-			if [[ -n "$cur_eng" && "$live_exe_sha" == "$cur_eng" ]]; then
-				printf '[INFO] live binary matches candidate (no binary delta)\n'
-			else
-				printf '[INFO] live binary differs from candidate (swap would update exe)\n'
-			fi
-		fi
+		ACTIVE_SYSTEMD_UNIT=""
+	elif (( det_rc != 0 )); then
+		ACTIVE_SYSTEMD_UNIT=""
 	elif (( DIFF_ONLY == 1 )); then
-		printf '[INFO] live_pid=none (no live engine-synthesis detected for port %s)\n' "$port"
+		printf '[INFO] systemd_unit=%s (managed via systemctl --user)\n' "$ACTIVE_SYSTEMD_UNIT"
 	fi
-	rm -f "$pid_err"
+	if (( det_rc != 2 )); then
+		local pid_err_msg=""
+		TEMP_PID_ERR="$(mktemp /tmp/esv_promote_piderr_XXXXXX)"
+		live_pid="$(find_live_engine_pid "$port" 2>"$TEMP_PID_ERR")" || find_rc=$?
+		pid_err_msg="$(cat "$TEMP_PID_ERR" 2>/dev/null || printf '')"
+		rm -f "$TEMP_PID_ERR"
+		TEMP_PID_ERR=""
+		if (( find_rc == 2 )); then
+			printf '[FAIL] PID identity mismatch: %s\n' "$pid_err_msg" >&2
+			rc=1
+		elif (( find_rc != 0 )) && [[ -n "$ACTIVE_SYSTEMD_UNIT" ]]; then
+			printf '[FAIL] systemd unit %s has no valid live engine-synthesis MainPID for port %s\n' "$ACTIVE_SYSTEMD_UNIT" "$port" >&2
+			rc=1
+		elif (( find_rc == 0 )) && [[ -n "$live_pid" && -r "/proc/${live_pid}/exe" ]]; then
+			live_exe_sha="$(sha256_file "/proc/${live_pid}/exe" 2>/dev/null)" || live_exe_sha="<unreadable>"
+			if (( DIFF_ONLY == 1 )); then
+				printf '%s\n' "- live_pid=${live_pid} exe_sha256=${live_exe_sha}"
+				if [[ -n "$cur_eng" && "$live_exe_sha" == "$cur_eng" ]]; then
+					printf '[INFO] live binary matches candidate (no binary delta)\n'
+				else
+					printf '[INFO] live binary differs from candidate (swap would update exe)\n'
+				fi
+			fi
+		elif (( DIFF_ONLY == 1 )); then
+			printf '[INFO] live_pid=none (no live engine-synthesis detected for port %s)\n' "$port"
+		fi
+	fi
+	local gate_out="" gate_rc=0
 	risk_gate="${repo}/scripts/gates/release_integrity/release_risk_gate.sh"
 	[[ -f "$risk_gate" ]] || risk_gate="${SCRIPT_DIR}/gates/release_integrity/release_risk_gate.sh"
 	if [[ ! -f "$risk_gate" ]]; then
@@ -602,7 +730,7 @@ do_check_diff() {
 }
 
 do_swap() {
-	local repo="$1" port="" live_pid="" live_boot="" live_ticks="" xid_before="" xid_after="" new_pid="" new_boot="" new_ticks="" verifier="" risk_gate="" new_xids=0 find_rc=0
+	local repo="$1" port="" live_pid="" live_boot="" live_ticks="" xid_before="" xid_after="" new_pid="" new_boot="" new_ticks="" verifier="" risk_gate="" new_xids=0 find_rc=0 det_rc=0
 	acquire_promote_lock "$LOCK_FILE"
 	trap 'release_promote_lock; trap - RETURN' RETURN
 	verify_receipt_and_freshness "$repo"
@@ -611,8 +739,18 @@ do_swap() {
 	[[ -f "$risk_gate" ]] || { echo "ERROR: missing release_risk_gate.sh (${risk_gate})" >&2; return 1; }
 	bash "$risk_gate" --repo "$repo" || { echo "ERROR: release_risk_gate.sh blocked promotion" >&2; return 1; }
 	[[ -n "$WK_SOCK" && -S "$WK_SOCK" ]] || { echo "ERROR: --wk-sock must point to an existing UNIX socket (got '${WK_SOCK}')" >&2; return 1; }
+	ACTIVE_SYSTEMD_UNIT="$(detect_systemd_unit)" || det_rc=$?
+	if (( det_rc == 2 )); then
+		return 1
+	elif (( det_rc != 0 )); then
+		ACTIVE_SYSTEMD_UNIT=""
+	fi
 	port="$(url_port "$URL")"
-	live_pid="$(find_live_engine_pid "$port")" || find_rc=$?
+	if [[ -n "$ACTIVE_SYSTEMD_UNIT" ]]; then
+		live_pid="$(systemd_unit_main_pid "$ACTIVE_SYSTEMD_UNIT" "$port")" || find_rc=$?
+	else
+		live_pid="$(find_live_engine_pid "$port")" || find_rc=$?
+	fi
 	if (( find_rc != 0 )); then
 		echo "ERROR: live engine-synthesis PID not found or identity invalid for port ${port}; refusing unsafe swap/rollback snapshot" >&2
 		return 1
@@ -622,9 +760,26 @@ do_swap() {
 	verify_pid_identity "$live_pid" "$live_boot" "$live_ticks" || { echo "ERROR: live PID ${live_pid} identity changed before snapshot" >&2; return 1; }
 	snapshot_live_for_rollback "$repo" "$live_pid"
 	xid_before="$(snapshot_dmesg_xids)"
-	printf '[SWAP] stopping old engine-synthesis pid=%s (weight-keeper untouched)\n' "$live_pid"
-	stop_engine_pid "$live_pid" "$live_boot" "$live_ticks"
-	new_pid="$(launch_engine "$repo")"
+	if [[ -n "$ACTIVE_SYSTEMD_UNIT" ]]; then
+		printf '[SWAP] restarting systemd --user unit=%s (old pid=%s)\n' "$ACTIVE_SYSTEMD_UNIT" "$live_pid"
+		local restart_rc=0 wait_rc=0
+		systemctl --user restart -- "$ACTIVE_SYSTEMD_UNIT" || restart_rc=$?
+		if (( restart_rc != 0 )); then
+			echo "ERROR: systemctl --user restart failed (unit=${ACTIVE_SYSTEMD_UNIT}, rc=${restart_rc})" >&2
+			rollback_and_restart "$repo" "" "" ""
+			return 1
+		fi
+		new_pid="$(wait_for_systemd_main_pid "$ACTIVE_SYSTEMD_UNIT" "$live_pid" "$port")" || wait_rc=$?
+		if (( wait_rc != 0 )) || [[ -z "$new_pid" || "$new_pid" == "$live_pid" ]]; then
+			echo "ERROR: systemd restart did not produce a new live MainPID (rc=${wait_rc}, old=${live_pid}, new=${new_pid:-none})" >&2
+			rollback_and_restart "$repo" "${new_pid:-}" "" ""
+			return 1
+		fi
+	else
+		printf '[SWAP] stopping old engine-synthesis pid=%s (weight-keeper untouched)\n' "$live_pid"
+		stop_engine_pid "$live_pid" "$live_boot" "$live_ticks"
+		new_pid="$(launch_engine "$repo")"
+	fi
 	new_boot="$(read_boot_id)"
 	new_ticks="$(read_proc_start_ticks "$new_pid" 2>/dev/null)" || new_ticks=""
 	printf '[SWAP] launched new engine-synthesis pid=%s\n' "$new_pid"
@@ -646,182 +801,14 @@ do_swap() {
 	fi
 }
 
-assert_swap_refused() {
-	local repo="$1" expect_msg="$2" label="$3" err_f="${1}/.selftest_err"
-	if bash "${BASH_SOURCE[0]}" --repo "$repo" --swap --wk-sock "${repo}/nonexistent.sock" >/dev/null 2>"$err_f"; then
-		printf '[FAIL] self-test %s unexpectedly passed\n' "$label" >&2
-		return 1
-	fi
-	if ! grep -q -- "$expect_msg" "$err_f"; then
-		printf '[FAIL] self-test %s failed for unexpected reason: %s\n' "$label" "$(cat "$err_f")" >&2
-		return 1
-	fi
-	printf '[PASS] self-test %s\n' "$label"
-}
-
-run_self_test() {
-	local tmp="" pass_cnt=0 fail_cnt=0 rb_err="" lock_err="" id_err=""
-	tmp="$(mktemp -d /tmp/esv_promote_selftest_XXXXXX)"
-	trap 'rm -rf "$tmp"; cleanup_fds' RETURN
-	mkdir -p "${tmp}/bin" "${tmp}/src" "${tmp}/kernels"
-	printf 'src_v1\n' > "${tmp}/src/main.v"
-	printf 'ker_v1\n' > "${tmp}/kernels/op.cu"
-	touch -d '10 seconds ago' "${tmp}/src/main.v" "${tmp}/kernels/op.cu"
-	printf 'bin_v1\n' > "${tmp}/bin/engine-synthesis"
-	printf 'lib_v1\n' > "${tmp}/bin/libes_kernels.so"
-	chmod +x "${tmp}/bin/engine-synthesis"
-	LOCK_FILE="${tmp}/bin/.promote_prod.lock"
-	PID_FILE="${tmp}/bin/engine-synthesis.pid"
-	ID_FILE="${PID_FILE}.identity"
-
-	assert_swap_refused "$tmp" "missing ${tmp}/.build_gate.receipt" "--swap refused missing .build_gate.receipt" && pass_cnt=$((pass_cnt + 1)) || fail_cnt=$((fail_cnt + 1))
-	if stamp_receipt "$tmp" >/dev/null && verify_receipt_and_freshness "$tmp"; then
-		printf '[PASS] self-test --stamp-receipt + atomic fsync/readback verification passed\n'
-		pass_cnt=$((pass_cnt + 1))
-	else
-		printf '[FAIL] self-test --stamp-receipt + verification failed\n' >&2
-		fail_cnt=$((fail_cnt + 1))
-	fi
-	printf 'bin_tampered\n' > "${tmp}/bin/engine-synthesis"
-	assert_swap_refused "$tmp" "sha256 mismatch" "--swap refused mismatched sha256" && pass_cnt=$((pass_cnt + 1)) || fail_cnt=$((fail_cnt + 1))
-	printf 'bin_v1\n' > "${tmp}/bin/engine-synthesis"
-	stamp_receipt "$tmp" >/dev/null
-	assert_swap_refused "$tmp" "release_risk_gate.sh blocked promotion" "--swap refused missing review/verify receipts via release_risk_gate.sh" && pass_cnt=$((pass_cnt + 1)) || fail_cnt=$((fail_cnt + 1))
-	touch -d '+5 seconds' "${tmp}/src/unit_only_test.v" "${tmp}/src/unit_only_gpu_test.v" "${tmp}/src/unit_only_gpu_integration_test.v"
-	if verify_sources_not_newer "$tmp"; then
-		printf '[PASS] self-test verify_sources_not_newer ignored newer src/*_test.v, *_gpu_test.v, *_gpu_integration_test.v\n'
-		pass_cnt=$((pass_cnt + 1))
-	else
-		printf '[FAIL] self-test verify_sources_not_newer rejected newer src test file\n' >&2
-		fail_cnt=$((fail_cnt + 1))
-	fi
-	touch -d '+5 seconds' "${tmp}/src/main.v"
-	assert_swap_refused "$tmp" "newer than bin/ artifacts" "--swap refused stale binary older than src/main.v" && pass_cnt=$((pass_cnt + 1)) || fail_cnt=$((fail_cnt + 1))
-	touch -d '10 seconds ago' "${tmp}/src/main.v"
-	touch -d '+5 seconds' "${tmp}/kernels/op_test.cu"
-	assert_swap_refused "$tmp" "newer than bin/ artifacts" "--swap refused stale binary older than kernels/op_test.cu" && pass_cnt=$((pass_cnt + 1)) || fail_cnt=$((fail_cnt + 1))
-	rm -f "${tmp}/kernels/op_test.cu" "${tmp}/src/unit_only_test.v" "${tmp}/src/unit_only_gpu_test.v" "${tmp}/src/unit_only_gpu_integration_test.v"
-
-	rb_err="${tmp}/.rb_err"
-	if snapshot_live_for_rollback "$tmp" "" 2>"$rb_err"; then
-		printf '[FAIL] self-test snapshot_live_for_rollback unexpectedly succeeded with empty PID\n' >&2
-		fail_cnt=$((fail_cnt + 1))
-	elif grep -qF "live engine-synthesis PID not found" "$rb_err" && [[ ! -e "${tmp}/bin/.rollback/engine-synthesis" ]]; then
-		printf '[PASS] self-test snapshot_live_for_rollback refused empty PID without touching .rollback\n'
-		pass_cnt=$((pass_cnt + 1))
-	else
-		printf '[FAIL] self-test snapshot_live_for_rollback empty PID unexpected result: %s\n' "$(cat "$rb_err")" >&2
-		fail_cnt=$((fail_cnt + 1))
-	fi
-	if snapshot_live_for_rollback "$tmp" "99999999" 2>"$rb_err"; then
-		printf '[FAIL] self-test snapshot_live_for_rollback unexpectedly succeeded with missing /proc PID\n' >&2
-		fail_cnt=$((fail_cnt + 1))
-	elif grep -qF "not readable; refusing unsafe rollback snapshot" "$rb_err" && [[ ! -e "${tmp}/bin/.rollback/engine-synthesis" ]]; then
-		printf '[PASS] self-test snapshot_live_for_rollback refused unreadable /proc/<pid>/exe without touching .rollback\n'
-		pass_cnt=$((pass_cnt + 1))
-	else
-		printf '[FAIL] self-test snapshot_live_for_rollback missing /proc PID unexpected result: %s\n' "$(cat "$rb_err")" >&2
-		fail_cnt=$((fail_cnt + 1))
-	fi
-
-	# flock contention refusal (0s wait against active lock holder).
-	lock_err="${tmp}/.lock_err"
-	local hold_pid=""
-	flock -x "${LOCK_FILE}" -c 'read -r _' < <(wait_tick 2; printf 'done\n') &
-	hold_pid=$!
-	wait_tick 0.2
-	if bash -c 'LOCK_WAIT_SEC=1; exec 9>"$1"; flock -x -w 0 9' _ "$LOCK_FILE" 2>"$lock_err"; then
-		printf '[FAIL] self-test flock contention unexpectedly acquired lock\n' >&2
-		fail_cnt=$((fail_cnt + 1))
-	else
-		printf '[PASS] self-test flock contention refused concurrent access\n'
-		pass_cnt=$((pass_cnt + 1))
-	fi
-	wait "$hold_pid"
-
-	# Atomic copy + cold readback verification.
-	local dst_bin="${tmp}/bin/atomic_copy_check"
-	if atomic_copy_verified "${tmp}/bin/engine-synthesis" "$dst_bin" "0755" >/dev/null && [[ -x "$dst_bin" ]]; then
-		printf '[PASS] self-test atomic_copy_verified (mktemp + sync + mv -Tf + cold readback)\n'
-		pass_cnt=$((pass_cnt + 1))
-	else
-		printf '[FAIL] self-test atomic_copy_verified failed\n' >&2
-		fail_cnt=$((fail_cnt + 1))
-	fi
-
-	# {boot_id, start_ticks} identity verification: self passes, mismatched boot_id/ticks refused.
-	id_err="${tmp}/.id_err"
-	local my_bid="" my_ticks=""
-	my_bid="$(read_boot_id)"
-	my_ticks="$(read_proc_start_ticks "$$")"
-	if verify_pid_identity "$$" "$my_bid" "$my_ticks" && ! verify_pid_identity "$$" "00000000-0000-0000-0000-000000000000" "$my_ticks" && ! verify_pid_identity "$$" "$my_bid" "$((my_ticks + 99999))"; then
-		printf '[PASS] self-test {boot_id, start_ticks} identity match + mismatch refusal\n'
-		pass_cnt=$((pass_cnt + 1))
-	else
-		printf '[FAIL] self-test {boot_id, start_ticks} identity check failed\n' >&2
-		fail_cnt=$((fail_cnt + 1))
-	fi
-	printf '%s\n' "$$" > "$PID_FILE"
-	printf 'pid=%s\nboot_id=00000000-0000-0000-0000-000000000000\nstart_ticks=%s\n' "$$" "$my_ticks" > "$ID_FILE"
-	if find_live_engine_pid 8888 >/dev/null 2>"$id_err"; then
-		printf '[FAIL] self-test find_live_engine_pid accepted mismatched boot_id\n' >&2
-		fail_cnt=$((fail_cnt + 1))
-	elif grep -qF "PID identity mismatch" "$id_err"; then
-		printf '[PASS] self-test find_live_engine_pid refused stale/reused PID identity\n'
-		pass_cnt=$((pass_cnt + 1))
-	else
-		printf '[FAIL] self-test find_live_engine_pid unexpected error: %s\n' "$(cat "$id_err")" >&2
-		fail_cnt=$((fail_cnt + 1))
-	fi
-
-	# --check/--diff conflicts, missing/mismatched receipt (rc=1), PID identity mismatch (rc=1), and valid dry-run (rc=0).
-	local dry_out="" dry_rc=0
-	if bash "${BASH_SOURCE[0]}" --repo "$tmp" --check --swap >/dev/null 2>&1; then
-		printf '[FAIL] self-test --check --swap conflict unexpectedly succeeded\n' >&2
-		fail_cnt=$((fail_cnt + 1))
-	else
-		printf '[PASS] self-test --check --swap refused conflicting flags\n'
-		pass_cnt=$((pass_cnt + 1))
-	fi
-	dry_out="$(bash "${BASH_SOURCE[0]}" --repo "$tmp" --check --diff 2>&1)" || dry_rc=$?
-	if (( dry_rc == 1 )) && grep -qF '[DRY-RUN] read-only promotion preview' <<< "$dry_out" && grep -qF '[FAIL] PID identity mismatch' <<< "$dry_out" && [[ ! -e "${tmp}/bin/.rollback" ]]; then
-		printf '[PASS] self-test --check --diff failed closed (rc=1) on PID identity mismatch\n'
-		pass_cnt=$((pass_cnt + 1))
-	else
-		printf '[FAIL] self-test --check --diff mismatch test unexpected (rc=%d): %s\n' "$dry_rc" "$dry_out" >&2
-		fail_cnt=$((fail_cnt + 1))
-	fi
-	rm -f "$PID_FILE" "$ID_FILE" "${tmp}/.build_gate.receipt"
-	dry_rc=0
-	dry_out="$(bash "${BASH_SOURCE[0]}" --repo "$tmp" --check --diff 2>&1)" || dry_rc=$?
-	if (( dry_rc == 1 )) && grep -qF '[DIFF] missing receipt:' <<< "$dry_out"; then
-		printf '[PASS] self-test --check --diff failed closed (rc=1) on missing receipt\n'
-		pass_cnt=$((pass_cnt + 1))
-	else
-		printf '[FAIL] self-test --check --diff missing receipt unexpected (rc=%d): %s\n' "$dry_rc" "$dry_out" >&2
-		fail_cnt=$((fail_cnt + 1))
-	fi
-	stamp_receipt "$tmp" >/dev/null
-	mkdir -p "${tmp}/scripts/gates/release_integrity"
-	printf '#!/usr/bin/env bash\nexit 0\n' > "${tmp}/scripts/gates/release_integrity/release_risk_gate.sh"
-	chmod +x "${tmp}/scripts/gates/release_integrity/release_risk_gate.sh"
-	dry_rc=0
-	dry_out="$(bash "${BASH_SOURCE[0]}" --repo "$tmp" --check --diff 2>&1)" || dry_rc=$?
-	if (( dry_rc == 0 )) && grep -qF '[OK] dry-run check passed' <<< "$dry_out" && grep -qF 'engine_sha256=' <<< "$dry_out"; then
-		printf '[PASS] self-test --check --diff passed (rc=0) on valid receipt\n'
-		pass_cnt=$((pass_cnt + 1))
-	else
-		printf '[FAIL] self-test --check --diff valid receipt unexpected (rc=%d): %s\n' "$dry_rc" "$dry_out" >&2
-		fail_cnt=$((fail_cnt + 1))
-	fi
-
-	printf '=== promote_prod.sh self-test summary: PASS=%d FAIL=%d ===\n' "$pass_cnt" "$fail_cnt"
-	(( fail_cnt == 0 ))
-}
-
 case "$MODE" in
 	stamp) stamp_receipt "$REPO_ROOT" ;;
 	check) do_check_diff "$REPO_ROOT" ;;
 	swap) do_swap "$REPO_ROOT" ;;
-	self_test) run_self_test ;;
+	self_test)
+		PROMOTE_SCRIPT="${SCRIPT_DIR}/promote_prod.sh"
+		# shellcheck source=scripts/lib/promote_prod_selftest.sh
+		source "${SCRIPT_DIR}/lib/promote_prod_selftest.sh"
+		run_self_test
+		;;
 esac

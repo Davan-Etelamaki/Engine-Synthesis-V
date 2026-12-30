@@ -426,40 +426,75 @@ gate_9_scaling_and_mixed_samplers() {
 	if [[ "$c1" != "200" ]]; then
 		fail "Gate 9a (batch_scaling): c=1 baseline HTTP ${c1}"
 	else
-		tok1="$(jq -r '.usage.completion_tokens // 64' "${TMP_DIR}/g9/solo.json" 2>/dev/null || echo 64)"
-		single_tps="$(awk -v tok="$tok1" -v dt="$((t1 - t0))" 'BEGIN { if (dt <= 0) print 0; else printf "%.4f", tok / (dt / 1e9) }')"
-
-		local pids=() i
-		t0="$(date +%s%N)"
-		for i in 1 2 3 4; do
-			post_json "/v1/chat/completions" "${TMP_DIR}/g9/req_hom.json" "${TMP_DIR}/g9/hom_${i}.json" > "${TMP_DIR}/g9/hom_${i}.code" &
-			pids+=($!)
-		done
-		for i in "${pids[@]}"; do
-			wait "$i" || true
-		done
-		t1="$(date +%s%N)"
-
-		local hom_ok=1 total_tok=0 code tok
-		for i in 1 2 3 4; do
-			code="$(cat "${TMP_DIR}/g9/hom_${i}.code" 2>/dev/null || printf '000')"
-			if [[ "$code" != "200" ]]; then
-				hom_ok=0
-			else
-				tok="$(jq -r '.usage.completion_tokens // 64' "${TMP_DIR}/g9/hom_${i}.json" 2>/dev/null || echo 64)"
-				total_tok=$((total_tok + tok))
-			fi
-		done
-		if (( hom_ok == 0 )); then
-			fail "Gate 9a (batch_scaling): c=4 homogeneous batch had non-200 response"
+		tok1="$(jq -r '.usage.completion_tokens // empty' "${TMP_DIR}/g9/solo.json" 2>/dev/null || true)"
+		if [[ ! "$tok1" =~ ^[0-9]+$ ]] || (( tok1 <= 0 )); then
+			fail "Gate 9a (batch_scaling): c=1 baseline missing/invalid completion_tokens"
 		else
-			local batch_tps ratio
-			batch_tps="$(awk -v tok="$total_tok" -v dt="$((t1 - t0))" 'BEGIN { if (dt <= 0) print 0; else printf "%.4f", tok / (dt / 1e9) }')"
-			ratio="$(awk -v s="$single_tps" -v b="$batch_tps" 'BEGIN { if (s <= 0) print 0; else printf "%.2f", b / s }')"
-			if check_scaling_ratio "$single_tps" "$batch_tps" "1.5"; then
-				pass "Gate 9a (batch_scaling): c=4 aggregate ${batch_tps} tok/s vs c=1 ${single_tps} tok/s (${ratio}x >= 1.5x)"
+			single_tps="$(awk -v tok="$tok1" -v dt="$((t1 - t0))" 'BEGIN { if (dt <= 0) print 0; else printf "%.4f", tok / (dt / 1e9) }')"
+
+			local i curl_args=() curl_rc=0
+			for i in 1 2 3 4; do
+				printf '000\n' > "${TMP_DIR}/g9/hom_${i}.code"
+				if (( i > 1 )); then
+					curl_args+=(--next)
+				fi
+				curl_args+=(
+					-sS --max-time "$CURL_TIMEOUT"
+					-H 'Content-Type: application/json'
+					-H 'Connection: close'
+					"${AUTH_ARGS[@]}"
+					-X POST --data-binary "@${TMP_DIR}/g9/req_hom.json"
+					-o "${TMP_DIR}/g9/hom_${i}.json"
+					-w "${i}"$'\t''%{http_code}'$'\n'
+					"${BASE_URL}/v1/chat/completions"
+				)
+			done
+			t0="$(date +%s%N)"
+			curl -Z --parallel-immediate --parallel-max 4 "${curl_args[@]}" > "${TMP_DIR}/g9/hom_codes.txt" || curl_rc=$?
+			t1="$(date +%s%N)"
+			local _hi="" _hcode=""
+			while IFS=$'\t' read -r _hi _hcode; do
+				case "$_hi" in
+					1|2|3|4)
+						if [[ "$_hcode" =~ ^[0-9]{3}$ ]]; then
+							printf '%s\n' "$_hcode" > "${TMP_DIR}/g9/hom_${_hi}.code"
+						fi
+						;;
+				esac
+			done < "${TMP_DIR}/g9/hom_codes.txt"
+
+			local hom_ok=1 total_tok=0 code tok fr txt lane_codes="" bad_detail=""
+			if (( curl_rc != 0 )); then
+				hom_ok=0
+			fi
+			for i in 1 2 3 4; do
+				code="$(cat "${TMP_DIR}/g9/hom_${i}.code" 2>/dev/null || printf '000')"
+				lane_codes="${lane_codes} ${i}:${code}"
+				if [[ "$code" != "200" ]]; then
+					hom_ok=0
+				else
+					fr="$(jq -r '.choices[0].finish_reason // ""' "${TMP_DIR}/g9/hom_${i}.json" 2>/dev/null || true)"
+					txt="$(jq -r '(.choices[0].message.content // "") + (.choices[0].message.reasoning_content // "")' "${TMP_DIR}/g9/hom_${i}.json" 2>/dev/null || true)"
+					tok="$(jq -r '.usage.completion_tokens // empty' "${TMP_DIR}/g9/hom_${i}.json" 2>/dev/null || true)"
+					if is_bad_finish_reason "$fr" || [[ -z "$txt" ]] || [[ ! "$tok" =~ ^[0-9]+$ ]] || (( tok <= 0 )); then
+						hom_ok=0
+						bad_detail="${bad_detail}, lane${i}_invalid"
+					else
+						total_tok=$((total_tok + tok))
+					fi
+				fi
+			done
+			if (( hom_ok == 0 )); then
+				fail "Gate 9a (batch_scaling): c=4 homogeneous batch failed (curl_rc=${curl_rc}, codes=${lane_codes# }${bad_detail})"
 			else
-				fail "Gate 9a (batch_scaling): c=4 aggregate ${batch_tps} tok/s vs c=1 ${single_tps} tok/s (${ratio}x < 1.5x)"
+				local batch_tps ratio
+				batch_tps="$(awk -v tok="$total_tok" -v dt="$((t1 - t0))" 'BEGIN { if (dt <= 0) print 0; else printf "%.4f", tok / (dt / 1e9) }')"
+				ratio="$(awk -v s="$single_tps" -v b="$batch_tps" 'BEGIN { if (s <= 0) print 0; else printf "%.2f", b / s }')"
+				if check_scaling_ratio "$single_tps" "$batch_tps" "1.5"; then
+					pass "Gate 9a (batch_scaling): c=4 aggregate ${batch_tps} tok/s vs c=1 ${single_tps} tok/s (${ratio}x >= 1.5x)"
+				else
+					fail "Gate 9a (batch_scaling): c=4 aggregate ${batch_tps} tok/s vs c=1 ${single_tps} tok/s (${ratio}x < 1.5x)"
+				fi
 			fi
 		fi
 	fi

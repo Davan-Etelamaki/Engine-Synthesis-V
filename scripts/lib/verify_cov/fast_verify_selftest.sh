@@ -1069,6 +1069,74 @@ EOF
         return 1
     fi
     echo "SELF-TEST PASS [fail-fast-skip-cpu-blocked]: throttle aborts cpu(2) launch on mutation_gate fail_fast"
+    # Verify _fv_throttle_wave_slot fails closed on non-zero wait -n exit and never clobbers an existing fail_fast origin.
+    local twc_tmp="${base_tmp}/throttle_crash_test" twc_fifo="${base_tmp}/throttle_crash.fifo"
+    mkdir -p "${twc_tmp}"
+    mkfifo "${twc_fifo}"
+    : > "${twc_tmp}/lane_pids"
+    : > "${twc_tmp}/lane_slots"
+    _fv_setsid_cmd bash -c 'cat "$1" >/dev/null; exit 7' _ "${twc_fifo}" </dev/null &
+    local twc_pid=$!
+    _fv_record_lane "${twc_tmp}" "${twc_pid}" 4
+    local -a twc_pids=("${twc_pid}")
+    local twc_rc=0
+    wait() {
+        printf 'go\n' > "${twc_fifo}"
+        builtin wait "$@"
+    }
+    _fv_throttle_wave_slot 4 1 "${twc_tmp}/fail_fast" twc_pids || twc_rc=$?
+    unset -f wait
+    if [[ "${twc_rc}" -ne 1 || "$(cat "${twc_tmp}/fail_fast" 2>/dev/null || printf '')" != "wave_slot_wait_rc_7" ]]; then
+        echo "SELF-TEST FAIL [throttle-wait-rc-crash]: expected rc=1 and wave_slot_wait_rc_7 (got rc=${twc_rc}, ff='$(cat "${twc_tmp}/fail_fast" 2>/dev/null || printf '')')" >&2
+        return 1
+    fi
+    mkfifo "${twc_tmp}/nc.fifo"
+    : > "${twc_tmp}/lane_slots"
+    _fv_setsid_cmd bash -c 'cat "$1" >/dev/null; exit 9' _ "${twc_tmp}/nc.fifo" </dev/null &
+    local twc_nc_pid=$!
+    _fv_record_lane "${twc_tmp}" "${twc_nc_pid}" 4
+    twc_pids=("${twc_nc_pid}")
+    printf 'mutation_gate\n' > "${twc_tmp}/fail_fast"
+    twc_rc=0
+    wait() {
+        printf 'go\n' > "${twc_tmp}/nc.fifo"
+        builtin wait "$@"
+    }
+    _fv_throttle_wave_slot 4 1 "${twc_tmp}/fail_fast" twc_pids || twc_rc=$?
+    unset -f wait
+    if [[ "${twc_rc}" -ne 1 || "$(cat "${twc_tmp}/fail_fast" 2>/dev/null || printf '')" != "mutation_gate" ]]; then
+        echo "SELF-TEST FAIL [throttle-wait-rc-noclobber]: existing fail_fast was clobbered (rc=${twc_rc}, ff='$(cat "${twc_tmp}/fail_fast" 2>/dev/null || printf '')')" >&2
+        return 1
+    fi
+    echo "SELF-TEST PASS [throttle-wait-rc-fail-closed]: wait -n crash records wave_slot_wait_rc_7 atomically without clobbering existing origin"
+    # Direct test of _fv_fail_fast_skip_rc, _fv_apply_wave_wait_fail, and cleanup() with WORK_TMP outside run_verify().
+    local wwf_dir="${base_tmp}/wave_wait_helpers" wwf_rc_skip="" wwf_rc_crash="" wwf_overall=0 wwf_reason="" wwf_cln_tmp="${base_tmp}/cleanup_work_tmp"
+    mkdir -p "${wwf_dir}" "${wwf_cln_tmp}"
+    printf 'mutation_gate\n' > "${wwf_dir}/ff_mut"
+    printf 'wave_slot_wait_rc_7\n' > "${wwf_dir}/ff_wait"
+    wwf_rc_skip="$(_fv_fail_fast_skip_rc "${wwf_dir}/ff_mut")"
+    wwf_rc_crash="$(_fv_fail_fast_skip_rc "${wwf_dir}/ff_wait")"
+    if [[ "${wwf_rc_skip}" != "0" || "${wwf_rc_crash}" != "1" ]]; then
+        echo "SELF-TEST FAIL [wave-wait-skip-rc]: expected (0,1) got ('${wwf_rc_skip}','${wwf_rc_crash}')" >&2
+        return 1
+    fi
+    (
+        overall_rc=0
+        reason=""
+        pb_set_defect_origin() { printf '%s\n' "$1" > "${wwf_dir}/origin"; }
+        _fv_apply_wave_wait_fail "${wwf_dir}/ff_wait"
+        [[ "${overall_rc}" -eq 1 && "${reason}" == " wave_slot_wait_rc_7" && "$(cat "${wwf_dir}/origin")" == "wave_slot_wait" ]]
+    ) || { echo "SELF-TEST FAIL [apply-wave-wait-fail]: did not set overall_rc=1/origin" >&2; return 1; }
+    (
+        set -u
+        WATCHDOG_PID=""
+        GPU_PID=""
+        WORK_TMP="${wwf_cln_tmp}"
+        REPO_ROOT="${wwf_dir}"
+        cleanup
+        [[ ! -d "${wwf_cln_tmp}" && -z "${WORK_TMP}" ]]
+    ) || { echo "SELF-TEST FAIL [cleanup-set-u]: cleanup() failed or leaked WORK_TMP under set -u" >&2; return 1; }
+    echo "SELF-TEST PASS [wave-wait-helpers-and-cleanup]: skip_rc, apply_wave_wait_fail, and cleanup() under set -u verified"
     # Direct unit test of _fv_collect_v_bin_build_result + sibling-SIGTERM suppression in _fv_run_v_bin_build_lane.
     local cbr_tmp="${base_tmp}/collect_vbin_test" cbr_res=""
     mkdir -p "${cbr_tmp}"

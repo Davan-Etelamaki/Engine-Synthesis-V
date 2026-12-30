@@ -2,6 +2,8 @@
 // (normalized blank-line paragraphs + Z-array periodic tail suffix).
 module parser
 
+import encoding.utf8
+
 const rep_check_interval_chars = 256
 const rep_window_max_bytes = 8192
 const rep_block_min_chars = 24
@@ -25,6 +27,8 @@ mut:
 	cur_has_alnum     bool
 	cur_in_ws         bool
 	cur_has_bytes     bool
+	utf8_buf          [4]u8
+	utf8_len          int
 	pending_nl        int
 	triggered         bool
 }
@@ -34,15 +38,129 @@ fn is_rep_ascii_alnum(b u8) bool {
 	return (b >= `a` && b <= `z`) || (b >= `A` && b <= `Z`) || (b >= `0` && b <= `9`)
 }
 
+@[inline]
+fn is_rep_word_rune(r rune) bool {
+	if r < 128 {
+		return is_rep_ascii_alnum(u8(r))
+	}
+	return utf8.is_letter(r) || utf8.is_number(r)
+}
+
+@[inline]
+fn decode_utf8_bytes(b0 u8, b1 u8, b2 u8, b3 u8, need int) rune {
+	mut cp := u32(0)
+	if need == 2 {
+		cp = (u32(b0 & 0x1F) << 6) | u32(b1 & 0x3F)
+		if cp < 0x80 {
+			return rune(0xFFFD)
+		}
+	} else if need == 3 {
+		cp = (u32(b0 & 0x0F) << 12) | (u32(b1 & 0x3F) << 6) | u32(b2 & 0x3F)
+		if cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF) {
+			return rune(0xFFFD)
+		}
+	} else if need == 4 {
+		cp = (u32(b0 & 0x07) << 18) | (u32(b1 & 0x3F) << 12) | (u32(b2 & 0x3F) << 6) | u32(b3 & 0x3F)
+		if cp < 0x10000 || cp > 0x10FFFF {
+			return rune(0xFFFD)
+		}
+	} else {
+		return rune(0xFFFD)
+	}
+	return rune(cp)
+}
+
+fn decode_rep_utf8_at(s string, pos int, end int) (rune, int) {
+	b0 := s[pos]
+	if b0 < 0x80 {
+		return rune(b0), 1
+	}
+	if (b0 & 0xE0) == 0xC0 && pos + 1 < end {
+		b1 := s[pos + 1]
+		if (b1 & 0xC0) == 0x80 {
+			r := decode_utf8_bytes(b0, b1, 0, 0, 2)
+			return r, if r == rune(0xFFFD) { 1 } else { 2 }
+		}
+		return rune(0xFFFD), 1
+	}
+	if (b0 & 0xF0) == 0xE0 && pos + 2 < end {
+		b1 := s[pos + 1]
+		b2 := s[pos + 2]
+		if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
+			r := decode_utf8_bytes(b0, b1, b2, 0, 3)
+			return r, if r == rune(0xFFFD) { 1 } else { 3 }
+		}
+		return rune(0xFFFD), 1
+	}
+	if (b0 & 0xF8) == 0xF0 && pos + 3 < end {
+		b1 := s[pos + 1]
+		b2 := s[pos + 2]
+		b3 := s[pos + 3]
+		if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 {
+			r := decode_utf8_bytes(b0, b1, b2, b3, 4)
+			return r, if r == rune(0xFFFD) { 1 } else { 4 }
+		}
+		return rune(0xFFFD), 1
+	}
+	return rune(0xFFFD), 1
+}
+
+fn (mut s ProseRepetitionDetector) track_utf8_word_byte(b u8) {
+	if s.cur_has_alnum {
+		return
+	}
+	if b < 0x80 {
+		s.utf8_len = 0
+		if is_rep_ascii_alnum(b) {
+			s.cur_has_alnum = true
+		}
+		return
+	}
+	if (b & 0xC0) == 0xC0 {
+		if b >= 0xC2 && b <= 0xF4 {
+			s.utf8_buf[0] = b
+			s.utf8_len = 1
+		} else {
+			s.utf8_len = 0
+		}
+		return
+	}
+	if s.utf8_len > 0 && s.utf8_len < 4 {
+		s.utf8_buf[s.utf8_len] = b
+		s.utf8_len++
+		b0 := s.utf8_buf[0]
+		need := if (b0 & 0xE0) == 0xC0 {
+			2
+		} else if (b0 & 0xF0) == 0xE0 {
+			3
+		} else if (b0 & 0xF8) == 0xF0 {
+			4
+		} else {
+			0
+		}
+		if need == 0 {
+			s.utf8_len = 0
+			return
+		}
+		if s.utf8_len == need {
+			r := decode_utf8_bytes(b0, s.utf8_buf[1], s.utf8_buf[2], s.utf8_buf[3], need)
+			s.utf8_len = 0
+			if is_rep_word_rune(r) {
+				s.cur_has_alnum = true
+			}
+		}
+	} else {
+		s.utf8_len = 0
+	}
+}
+
 fn (mut s ProseRepetitionDetector) hash_norm_byte(b u8) {
 	if !s.cur_has_bytes {
 		s.cur_h1 = u64(14695981039346656037)
 		s.cur_h2 = u64(5381)
 		s.cur_has_bytes = true
 	}
-	if is_rep_ascii_alnum(b) {
-		s.cur_has_alnum = true
-	}
+	s.track_utf8_word_byte(b)
 	nb := if b >= `A` && b <= `Z` { b + 32 } else { b }
 	s.cur_h1 ^= u64(nb)
 	s.cur_h1 *= u64(1099511628211)
@@ -76,20 +194,24 @@ fn (mut s ProseRepetitionDetector) commit_block(is_think bool) string {
 	s.cur_has_alnum = false
 	s.cur_in_ws = false
 	s.cur_has_bytes = false
+	s.utf8_len = 0
 	return sig
 }
 
-// Require real word content (>= 2 distinct ASCII alnum bytes or >= 2 words) so
-// markdown dividers ('---'), rules ('==='), spaces, and hashes never false-positive.
+// Require real word content (>= 2 distinct UTF-8 word runes or >= 2 words) so
+// markdown dividers ('---'), rules ('==='), box-drawing ('───'), CJK punctuation ('。。。'),
+// spaces, and hashes never false-positive, while CJK/Cyrillic/non-ASCII loops are caught.
 fn periodic_unit_has_word_content(win string, start int, length int) bool {
-	mut seen_distinct := 0
-	mut seen_bits_lo := u64(0)
+	mut first_rune := rune(0)
+	mut has_first := false
 	mut words := 0
 	mut in_word := false
 	end := start + length
-	for idx := start; idx < end; idx++ {
-		ch := win[idx]
-		if is_rep_ascii_alnum(ch) {
+	mut idx := start
+	for idx < end {
+		r, rlen := decode_rep_utf8_at(win, idx, end)
+		idx += rlen
+		if is_rep_word_rune(r) {
 			if !in_word {
 				in_word = true
 				words++
@@ -97,19 +219,13 @@ fn periodic_unit_has_word_content(win string, start int, length int) bool {
 					return true
 				}
 			}
-			low := if ch >= `A` && ch <= `Z` { ch + 32 } else { ch }
-			bit_idx := if low >= `0` && low <= `9` {
-				u64(low - `0`)
-			} else {
-				u64(low - `a` + 10)
-			}
-			mask := u64(1) << bit_idx
-			if (seen_bits_lo & mask) == 0 {
-				seen_bits_lo |= mask
-				seen_distinct++
-				if seen_distinct >= 2 {
-					return true
-				}
+			// ASCII-only case folding for single-rune repeat suppression (non-ASCII compared verbatim).
+			lr := if r >= `A` && r <= `Z` { r + 32 } else { r }
+			if !has_first {
+				first_rune = lr
+				has_first = true
+			} else if lr != first_rune {
+				return true
 			}
 		} else {
 			in_word = false
@@ -208,6 +324,7 @@ fn (mut s ProseRepetitionDetector) observe(chunk string, is_think bool, is_eof b
 		for i := 0; i < slice.len; i++ {
 			ch := slice[i]
 			if ch == `\n` {
+				s.utf8_len = 0
 				s.cur_in_ws = s.cur_len > 0
 				s.pending_nl++
 				if s.pending_nl >= 2 {
@@ -220,6 +337,7 @@ fn (mut s ProseRepetitionDetector) observe(chunk string, is_think bool, is_eof b
 			}
 			// Normalize lone '\r', spaces, and tabs as whitespace (never fusing words across '\r').
 			if ch == `\r` || ch == ` ` || ch == `\t` {
+				s.utf8_len = 0
 				if s.cur_len > 0 {
 					s.cur_in_ws = true
 				}

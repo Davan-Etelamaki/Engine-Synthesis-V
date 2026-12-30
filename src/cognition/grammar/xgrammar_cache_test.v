@@ -5,6 +5,7 @@ module grammar
 
 import cognition.dfa
 import json2
+import tokenizer
 
 // Independent RFC 8259 code-point oracle: validates JSON string syntax via
 // `json2.decode[string]` (with minimal closing completion for open tokens) and
@@ -719,4 +720,208 @@ fn test_tag_dispatcher_fallback_matcher_and_offset_zero_tool_call() {
 	name_empty_close, s2, e2 := find_delimited_tag_trigger('<template:', '<template:', '',
 		tpls_with_empty)
 	assert name_empty_close == '' && s2 == -1 && e2 == -1
+}
+
+fn test_json_string_utf8_rem_rejects_stray_continuation_and_allows_split_utf8() {
+	cont_a9 := [u8(0xA9)].bytestr()
+	cont_80 := [u8(0x80)].bytestr()
+	cont_b8_ad := [u8(0xB8), 0xAD].bytestr()
+	lead_c3 := [u8(0xC3)].bytestr() // first byte of é (C3 A9)
+	lead_e4_b8 := [u8(0xE4), 0xB8].bytestr() // first 2 bytes of 中 (E4 B8 AD)
+	cont_ad := [u8(0xAD)].bytestr()
+	lead_f0_9f := [u8(0xF0), 0x9F].bytestr() // first 2 bytes of 😀 (F0 9F 98 80)
+	cont_98_80 := [u8(0x98), 0x80].bytestr()
+	bad_lead_c0 := [u8(0xC0)].bytestr()
+	bad_lead_f5 := [u8(0xF5)].bytestr()
+	bad_c3_quote := [u8(0xC3), `"`].bytestr()
+	cont_a9_quote := [u8(0xA9), `"`].bytestr()
+	vocab := [
+		cont_a9, // 0: stray continuation
+		cont_80, // 1: stray continuation
+		cont_b8_ad, // 2: 2 continuation bytes
+		lead_c3, // 3: 2-byte lead
+		lead_e4_b8, // 4: 3-byte prefix (rem=1)
+		cont_ad, // 5: 1 continuation byte
+		lead_f0_9f, // 6: 4-byte prefix (rem=2)
+		cont_98_80, // 7: 2 continuation bytes
+		bad_lead_c0, // 8: invalid overlong lead
+		bad_lead_f5, // 9: invalid >U+10FFFF lead
+		bad_c3_quote, // 10: incomplete UTF-8 closed by quote
+		cont_a9_quote, // 11: continuation completing codepoint then closing quote
+		'a', // 12: ASCII
+		'"', // 13: closing quote
+	]
+
+	// Classifier excludes stray continuation / invalid UTF-8 from regular_masks[0] / unbounded fast path.
+	assert tokenizer.classify_json_freetext_token(cont_a9) == .disallowed
+	assert tokenizer.classify_json_freetext_token(cont_b8_ad) == .disallowed
+	assert tokenizer.classify_json_freetext_token(bad_lead_c0) == .disallowed
+	assert tokenizer.classify_json_freetext_token(bad_lead_f5) == .disallowed
+	assert tokenizer.classify_json_freetext_token(bad_c3_quote) == .disallowed
+	assert tokenizer.classify_json_freetext_token(lead_c3) == .regular
+	assert tokenizer.classify_json_freetext_token(lead_e4_b8) == .regular
+	ft_cache := tokenizer.new_json_freetext_token_cache(vocab)
+	assert !tokenizer.json_freetext_mask_contains(ft_cache.regular_masks[0], 0)
+	assert !tokenizer.json_freetext_mask_contains(ft_cache.regular_masks[0], 1)
+	assert !tokenizer.json_freetext_mask_contains(ft_cache.regular_masks[0], 2)
+
+	empty_fsm := dfa.new_json_grammar_fsm()
+	mut ctrl := new_dynamic_template_controller({
+		'u': ResponseTemplate{
+			name:           'u'
+			prefix_literal: '{'
+			suffix_literal: '}'
+			fields:         [
+				TemplateField{
+					name:       's'
+					field_type: 'string'
+					required:   true
+					min_length: 1
+					max_length: 1
+				},
+			]
+		}
+	})
+	assert ctrl.activate('u')
+	_ = ctrl.next_fast_forward_chunk()
+	ctrl.value_in_string = true
+
+	// After ASCII 'a' at cur_len == max_len == 1: stray continuations rejected, '"' allowed.
+	ctrl.value_buf = 'a'
+	m_ascii := compile_template_mask(&ctrl, &empty_fsm, vocab)
+	assert !m_ascii.is_allowed(0) && !m_ascii.is_allowed(1) && !m_ascii.is_allowed(2)
+	assert !m_ascii.is_allowed(3) && !m_ascii.is_allowed(8) && !m_ascii.is_allowed(9)
+	assert !m_ascii.is_allowed(10) && !m_ascii.is_allowed(11) && !m_ascii.is_allowed(12)
+	assert m_ascii.is_allowed(13)
+
+	// Start of string (cur_len == 0, utf8_rem == 0): valid multi-byte prefixes allowed, stray cont rejected.
+	ctrl.value_buf = ''
+	m_start := compile_template_mask(&ctrl, &empty_fsm, vocab)
+	assert !m_start.is_allowed(0) && !m_start.is_allowed(2) && !m_start.is_allowed(8)
+		&& !m_start.is_allowed(9) && !m_start.is_allowed(10)
+	assert m_start.is_allowed(3) && m_start.is_allowed(4) && m_start.is_allowed(6)
+
+	// Mid 2-byte UTF-8 after [0xC3] (cur_len == 1, utf8_rem == 1): 1-byte continuation allowed, '"' / 'a' / 2-byte cont rejected.
+	ctrl.value_buf = lead_c3
+	st_c3 := json_string_len_state(ctrl.value_buf)
+	assert st_c3.cur_len == 1 && st_c3.utf8_rem == 1
+	m_c3 := compile_template_mask(&ctrl, &empty_fsm, vocab)
+	assert m_c3.is_allowed(0) && m_c3.is_allowed(1) && m_c3.is_allowed(5) && m_c3.is_allowed(11)
+	assert !m_c3.is_allowed(2) && !m_c3.is_allowed(7) && !m_c3.is_allowed(3)
+		&& !m_c3.is_allowed(12) && !m_c3.is_allowed(13)
+
+	// Completed 2-byte UTF-8 [0xC3, 0xA9] (cur_len == 1, utf8_rem == 0): '"' allowed, stray cont rejected.
+	ctrl.value_buf = lead_c3 + cont_a9
+	m_ea := compile_template_mask(&ctrl, &empty_fsm, vocab)
+	assert !m_ea.is_allowed(0) && m_ea.is_allowed(13)
+
+	// Mid 3-byte UTF-8 after [0xE4, 0xB8] (cur_len == 1, utf8_rem == 1): [0xAD] allowed, '"' & 2-byte cont rejected.
+	ctrl.value_buf = lead_e4_b8
+	m_e4 := compile_template_mask(&ctrl, &empty_fsm, vocab)
+	assert m_e4.is_allowed(5) && !m_e4.is_allowed(7) && !m_e4.is_allowed(13)
+
+	// Mid 4-byte UTF-8 after [0xF0, 0x9F] (cur_len == 1, utf8_rem == 2):
+	// 1-byte continuation advances utf8_rem 2 -> 1 (valid partial token); '"' and cont+'"' are rejected.
+	ctrl.value_buf = lead_f0_9f
+	m_f0 := compile_template_mask(&ctrl, &empty_fsm, vocab)
+	assert m_f0.is_allowed(5) && m_f0.is_allowed(7) && !m_f0.is_allowed(13) && !m_f0.is_allowed(11)
+
+	// RFC 3629 strict bounds: overlong (E0 80 AF, F0 80 80 AF), surrogates (ED A0 80), >U+10FFFF (F4 90 80 80).
+	ov_e0 := [u8(0xE0), 0x80, 0xAF].bytestr()
+	surr_ed := [u8(0xED), 0xA0, 0x80].bytestr()
+	ov_f0 := [u8(0xF0), 0x80, 0x80, 0xAF].bytestr()
+	hi_f4 := [u8(0xF4), 0x90, 0x80, 0x80].bytestr()
+	bad_80 := [u8(0x80)].bytestr()
+	bad_90 := [u8(0x90)].bytestr()
+	bad_a0 := [u8(0xA0)].bytestr()
+	lead_e0 := [u8(0xE0)].bytestr()
+	lead_ed := [u8(0xED)].bytestr()
+	lead_f0 := [u8(0xF0)].bytestr()
+	lead_f4 := [u8(0xF4)].bytestr()
+	rfc_vocab := [ov_e0, surr_ed, ov_f0, hi_f4, bad_80, bad_90, bad_a0, [u8(0x8F)].bytestr(),
+		[u8(0x9F)].bytestr()]
+	assert tokenizer.classify_json_freetext_token(ov_e0) == .disallowed
+	assert tokenizer.classify_json_freetext_token(surr_ed) == .disallowed
+	assert tokenizer.classify_json_freetext_token(ov_f0) == .disallowed
+	assert tokenizer.classify_json_freetext_token(hi_f4) == .disallowed
+	// Split-token bounds at utf8_rem == 2 and utf8_rem == 3.
+	ctrl.value_buf = lead_e0
+	m_le0 := compile_template_mask(&ctrl, &empty_fsm, rfc_vocab)
+	assert !m_le0.is_allowed(4) && !m_le0.is_allowed(5) && m_le0.is_allowed(6) // E0 requires >= 0xA0
+	ctrl.value_buf = lead_ed
+	m_led := compile_template_mask(&ctrl, &empty_fsm, rfc_vocab)
+	assert m_led.is_allowed(4) && m_led.is_allowed(8) && !m_led.is_allowed(6) // ED requires <= 0x9F
+	ctrl.value_buf = lead_f0
+	st_f0 := json_string_len_state(lead_f0)
+	assert st_f0.utf8_rem == 3 && st_f0.utf8_min_b == 0x90 && st_f0.utf8_max_b == 0xBF
+	m_lf0 := compile_template_mask(&ctrl, &empty_fsm, rfc_vocab)
+	assert !m_lf0.is_allowed(4) && m_lf0.is_allowed(5) && m_lf0.is_allowed(6) // F0 requires >= 0x90
+	ctrl.value_buf = lead_f4
+	m_lf4 := compile_template_mask(&ctrl, &empty_fsm, rfc_vocab)
+	assert m_lf4.is_allowed(4) && m_lf4.is_allowed(7) && !m_lf4.is_allowed(5) // F4 requires <= 0x8F
+	// Invalid prefix sets state.invalid, rejects all tokens, and emits :inv in cache key.
+	ctrl.value_buf = ov_e0
+	st_inv := json_string_len_state(ov_e0)
+	assert st_inv.invalid
+	m_inv := compile_template_mask(&ctrl, &empty_fsm, vocab)
+	for id := 0; id < vocab.len; id++ {
+		assert !m_inv.is_allowed(id)
+	}
+	// Cross-check complete ASCII/UTF-8 tokens at cur_len=0, max_len=1 against independent_json_str_oracle.
+	for tok in ['a', 'ab', '"', 'a"', '中', '中"'] {
+		ctrl.value_buf = ''
+		m_ck := compile_template_mask(&ctrl, &empty_fsm, [tok])
+		want := independent_json_str_oracle('', tok, 1, 1, false, false, '}', 0)
+		assert m_ck.is_allowed(0) == want
+	}
+
+	// Unbounded string cache isolation across utf8_rem=0, 1, 2, 3, bounds, and :inv.
+	mut unb_ctrl := new_dynamic_template_controller({
+		'unb_u': ResponseTemplate{
+			name:           'unb_u'
+			prefix_literal: '{'
+			suffix_literal: '}'
+			fields:         [
+				TemplateField{
+					name:       's'
+					field_type: 'string'
+					required:   true
+					min_length: 0
+					max_length: -1
+				},
+			]
+		}
+	})
+	assert unb_ctrl.activate('unb_u')
+	_ = unb_ctrl.next_fast_forward_chunk()
+	unb_ctrl.value_in_string = true
+	vsig := compute_vocab_signature(vocab)
+	mut ucache := new_cross_grammar_mask_cache(16)
+	unb_ctrl.value_buf = 'a'
+	k0 := canonical_mask_cache_key(&unb_ctrl, vsig)
+	w0 := ucache.compile_active_mask_words_cached_sig(&unb_ctrl, vocab, vsig)
+	unb_ctrl.value_buf = lead_c3
+	k1 := canonical_mask_cache_key(&unb_ctrl, vsig)
+	w1 := ucache.compile_active_mask_words_cached_sig(&unb_ctrl, vocab, vsig)
+	unb_ctrl.value_buf = lead_f0_9f
+	k2 := canonical_mask_cache_key(&unb_ctrl, vsig)
+	w2 := ucache.compile_active_mask_words_cached_sig(&unb_ctrl, vocab, vsig)
+	unb_ctrl.value_buf = lead_e0
+	k_e0 := canonical_mask_cache_key(&unb_ctrl, vsig)
+	unb_ctrl.value_buf = lead_ed
+	k_ed := canonical_mask_cache_key(&unb_ctrl, vsig)
+	unb_ctrl.value_buf = ov_e0
+	k_inv := canonical_mask_cache_key(&unb_ctrl, vsig)
+	assert k0 != k1 && k1 != k2 && k0 != k2 && k_e0 != k_ed && k_inv.contains(':inv')
+	// Kills xgrammar_cache.v:275 (> -> >=): utf8_rem == 0 must omit :ur and constraint suffix.
+	assert !k0.contains(':ur') && !k0.contains(':ml') && !k0.contains(':inv')
+	unb_ctrl.value_buf = ''
+	assert canonical_mask_cache_key(&unb_ctrl, vsig) == k0
+	unb_ctrl.value_buf = lead_c3 + cont_a9
+	assert canonical_mask_cache_key(&unb_ctrl, vsig) == k0
+	assert k1.contains(':ur1_80_bf') && k2.contains(':ur2_80_bf')
+	assert k_e0.contains(':ur2_a0_bf') && k_ed.contains(':ur2_80_9f')
+	assert ((w0[0] >> u32(13)) & u32(1)) == 1 && ((w0[0] >> u32(0)) & u32(1)) == 0
+	assert ((w1[0] >> u32(13)) & u32(1)) == 0 && ((w1[0] >> u32(0)) & u32(1)) == 1
+	assert ((w2[0] >> u32(13)) & u32(1)) == 0 && ((w2[0] >> u32(7)) & u32(1)) == 1
 }

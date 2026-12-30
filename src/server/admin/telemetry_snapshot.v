@@ -10,6 +10,7 @@ import scheduler
 import server.infra
 import strconv
 import strings
+import sync.stdatomic
 import sys
 
 // sched_metrics_to_infra projects scheduler.SchedulerMetrics onto the narrow
@@ -471,20 +472,168 @@ fn is_finite_nonneg(v f64) bool {
 	return v >= 0.0 && !math.is_nan(v) && !math.is_inf(v, 0)
 }
 
-fn observe_fixed_hist(mut buckets [8]u64, sum f64, count u64, bounds [8]f64, val f64) (f64, u64) {
+fn observe_fixed_hist_atomic(mut buckets [8]u64, sum_bits_ptr &u64, count_ptr &u64, bounds [8]f64, val f64) {
 	if !is_finite_nonneg(val) {
-		return sum, count
+		return
 	}
-	next_sum := sum + val
-	if !is_finite_nonneg(next_sum) {
-		return sum, count
-	}
-	for i, b in bounds {
-		if val <= b {
-			buckets[i]++
+	for {
+		cur_bits := stdatomic.load_u64(sum_bits_ptr)
+		cur_sum := math.f64_from_bits(cur_bits)
+		next_sum := cur_sum + val
+		if !is_finite_nonneg(next_sum) {
+			return
+		}
+		if stdatomic.compare_and_swap_u64(sum_bits_ptr, cur_bits, math.f64_bits(next_sum)) {
+			break
 		}
 	}
-	return next_sum, count + 1
+	// Update count then buckets high-to-low so ascending scrapes always observe
+	// monotonically non-decreasing reads with b[0] <= ... <= b[7] <= count.
+	stdatomic.fetch_add_u64(count_ptr, 1)
+	for i := bounds.len - 1; i >= 0; i-- {
+		if val <= bounds[i] {
+			stdatomic.fetch_add_u64(&buckets[i], 1)
+		}
+	}
+}
+
+fn snapshot_fixed_hist_atomic(buckets &[8]u64, sum_bits_ptr &u64, count_ptr &u64) ([8]u64, f64, u64) {
+	mut snap_b := [8]u64{}
+	for i in 0 .. 8 {
+		snap_b[i] = stdatomic.load_u64(&buckets[i])
+	}
+	snap_count := stdatomic.load_u64(count_ptr)
+	snap_sum := math.f64_from_bits(stdatomic.load_u64(sum_bits_ptr))
+	return snap_b, snap_sum, snap_count
+}
+
+fn asap_kurtosis(x []f64) f64 {
+	n := x.len
+	if n == 0 {
+		return 0.0
+	}
+	mut sum := 0.0
+	for v in x {
+		sum += v
+	}
+	mean := sum / f64(n)
+	mut m2 := 0.0
+	mut m4 := 0.0
+	for v in x {
+		d := v - mean
+		d2 := d * d
+		m2 += d2
+		m4 += d2 * d2
+	}
+	m2 /= f64(n)
+	m4 /= f64(n)
+	if m2 <= 1e-30 {
+		return 0.0
+	}
+	return m4 / (m2 * m2)
+}
+
+fn asap_roughness(x []f64) f64 {
+	if x.len < 2 {
+		return 0.0
+	}
+	m := x.len - 1
+	mut sum := 0.0
+	for i in 0 .. m {
+		sum += x[i + 1] - x[i]
+	}
+	mu := sum / f64(m)
+	mut sum_sq := 0.0
+	for i in 0 .. m {
+		d := (x[i + 1] - x[i]) - mu
+		sum_sq += d * d
+	}
+	variance := sum_sq / f64(m)
+	return if variance > 0.0 { math.sqrt(variance) } else { 0.0 }
+}
+
+fn asap_apply_sma(x []f64, prefix []f64, w int, use_direct bool, mut out []f64) {
+	n := x.len
+	half := w / 2
+	for i in 0 .. n {
+		mut lo := i - half
+		mut hi := lo + w
+		if lo < 0 {
+			hi -= lo
+			lo = 0
+		}
+		if hi > n {
+			lo -= (hi - n)
+			hi = n
+			if lo < 0 {
+				lo = 0
+			}
+		}
+		if use_direct {
+			mut s := 0.0
+			for j in lo .. hi {
+				s += x[j]
+			}
+			out[i] = s / f64(hi - lo)
+		} else {
+			out[i] = (prefix[hi] - prefix[lo]) / f64(hi - lo)
+		}
+	}
+}
+
+// asap_smooth_sma applies TS-ASAP kurtosis-preserving smoothing (H165): chooses the
+// window w in [1, w_max] minimizing first-difference roughness subject to
+// Kurt(Y) >= Kurt(X) so single outage spikes retain 100% amplitude while bursts smooth.
+// Runs in O(N * w_max) via prefix sums, falling back to direct window summation when
+// dynamic range exceeds 1e8 so post-spike windows avoid catastrophic cancellation.
+pub fn asap_smooth_sma(x []f64, w_max int) ([]f64, int) {
+	n := x.len
+	if n == 0 {
+		return []f64{}, 1
+	}
+	mut best := x.clone()
+	if n <= 2 || w_max <= 1 {
+		return best, 1
+	}
+	mut max_abs := 0.0
+	mut min_nonzero_abs := 0.0
+	for v in x {
+		if math.is_nan(v) || math.is_inf(v, 0) {
+			return best, 1
+		}
+		av := math.abs(v)
+		if av > max_abs {
+			max_abs = av
+		}
+		if av > 0.0 && (min_nonzero_abs == 0.0 || av < min_nonzero_abs) {
+			min_nonzero_abs = av
+		}
+	}
+	use_direct := min_nonzero_abs > 0.0 && max_abs > 1e8 * min_nonzero_abs
+	mut prefix := if use_direct { []f64{} } else { []f64{len: n + 1} }
+	if !use_direct {
+		for i, v in x {
+			prefix[i + 1] = prefix[i] + v
+		}
+	}
+	eff_w_max := if w_max > n { n } else { w_max }
+	kurt0 := asap_kurtosis(x)
+	mut best_rough := asap_roughness(x)
+	mut best_w := 1
+	mut tmp := []f64{len: n}
+	for w in 2 .. eff_w_max + 1 {
+		asap_apply_sma(x, prefix, w, use_direct, mut tmp)
+		k := asap_kurtosis(tmp)
+		r := asap_roughness(tmp)
+		if k >= kurt0 && r < best_rough {
+			best_rough = r
+			best_w = w
+			for i in 0 .. n {
+				best[i] = tmp[i]
+			}
+		}
+	}
+	return best, best_w
 }
 
 fn write_fixed_hist_prometheus(mut sb strings.Builder, metric string, help string, bounds [8]f64, buckets [8]u64, sum f64, count u64) {

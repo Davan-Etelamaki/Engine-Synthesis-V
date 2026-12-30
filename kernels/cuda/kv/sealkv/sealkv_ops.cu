@@ -28,17 +28,19 @@ __global__ __launch_bounds__(128) void sealkv_seal_kernel(
     int d_start = (blocks_per_head <= 128) ? ((int)threadIdx.x - local_pair * blocks_per_head) : (int)threadIdx.x;
     int d_step = (blocks_per_head <= 128) ? blocks_per_head : 128;
 
-    int pair_idx = (int)blockIdx.x * pairs_per_cta + local_pair;
-    int p_idx = pair_idx / num_kv_heads;
-    int h = pair_idx - p_idx * num_kv_heads;
-    if (p_idx >= num_pages) return;
+    int64_t pair_idx = (int64_t)blockIdx.x * pairs_per_cta + local_pair;
+    int64_t p_idx_64 = pair_idx / num_kv_heads;
+    int64_t h_64 = pair_idx - p_idx_64 * num_kv_heads;
+    if (p_idx_64 < 0 || p_idx_64 >= num_pages) return;
+    const int p_idx = (int)p_idx_64;
+    const int h = (int)h_64;
 
     int pid = page_ids ? page_ids[p_idx] : p_idx;  // physical page id
     if (pid < 0) return;
     int slot = page_fp16_slot ? page_fp16_slot[pid] : -1;
     if (slot < 0) return;  // page has no FP16 open tail — nothing to seal from
 
-    int stride_tok = num_kv_heads * head_dim;
+    int64_t stride_tok = (int64_t)num_kv_heads * head_dim;
     const int64_t slot_plane_stride = (int64_t)page_size * num_kv_heads * head_dim;
     float inv_p = 1.0f / (float)page_size;
 
@@ -96,11 +98,11 @@ __global__ __launch_bounds__(128) void sealkv_seal_kernel(
             es_internal::es_nvfp4_quant16_4over6(kv, kamax, use_4over6, ks, kpk);
             es_internal::es_nvfp4_quant16_4over6(vv, vamax, use_4over6, vs, vpk);
 
-            int64_t sc_off = ((int64_t)pid * page_size + t) * (num_kv_heads * blocks_per_head) + h * blocks_per_head + d_blk;
+            int64_t sc_off = ((int64_t)pid * page_size + t) * ((int64_t)num_kv_heads * blocks_per_head) + (int64_t)h * blocks_per_head + d_blk;
             k_scales[sc_off] = ks;
             v_scales[sc_off] = vs;
 
-            int64_t pk_off = ((int64_t)pid * page_size + t) * (num_kv_heads * (head_dim / 2)) + h * (head_dim / 2) + d_blk * 8;
+            int64_t pk_off = ((int64_t)pid * page_size + t) * ((int64_t)num_kv_heads * (head_dim / 2)) + (int64_t)h * (head_dim / 2) + d_blk * 8;
             #pragma unroll
             for (int b = 0; b < 8; ++b) {
                 k_nvfp4[pk_off + b] = kpk[b];
@@ -193,13 +195,13 @@ __global__ void nvfp4_mirror_page_kernel(
     const int tok_end = page_size;
     if (tok_end <= 0) return;
     const int pairs_per_head = head_dim / 2;
-    const int pairs_per_tok = num_kv_heads * pairs_per_head;
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= tok_end * pairs_per_tok) return;
-    const int t = idx / pairs_per_tok;
-    const int rem = idx - t * pairs_per_tok;
-    const int kvh = rem / pairs_per_head;
-    const int pr = rem - kvh * pairs_per_head;
+    const int64_t pairs_per_tok = (int64_t)num_kv_heads * pairs_per_head;
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (int64_t)tok_end * pairs_per_tok) return;
+    const int t = (int)(idx / pairs_per_tok);
+    const int64_t rem = idx - (int64_t)t * pairs_per_tok;
+    const int kvh = (int)(rem / pairs_per_head);
+    const int pr = (int)(rem - (int64_t)kvh * pairs_per_head);
     const int blocks_per_head = head_dim / 16;
     const int64_t pk_off = ((int64_t)phys * page_size + t) * ((int64_t)num_kv_heads * pairs_per_head)
                          + (int64_t)kvh * pairs_per_head + pr;
@@ -374,10 +376,24 @@ es_status_t es_sealkv_seal_page_kvarn(
         return ES_ERR_INVALID_ARG;
     }
     if (num_pages <= 0) return ES_OK;
+    constexpr int64_t kMaxSlotPlaneStride = INT64_MAX / 2;
+    if (page_size > kMaxSlotPlaneStride / head_dim ||
+        num_kv_heads > (kMaxSlotPlaneStride / head_dim) / page_size) {
+        return ES_ERR_INVALID_ARG;
+    }
     int blocks_per_head = head_dim >> 4;
     int pairs_per_cta = (blocks_per_head <= 128) ? (128 / blocks_per_head) : 1;
+    if (num_pages > INT64_MAX / num_kv_heads) {
+        return ES_ERR_INVALID_ARG;
+    }
     int64_t total_pairs = (int64_t)num_pages * num_kv_heads;
-    int grid_x = (int)((total_pairs + pairs_per_cta - 1) / pairs_per_cta);
+    if (total_pairs > INT64_MAX - (pairs_per_cta - 1)) {
+        return ES_ERR_INVALID_ARG;
+    }
+    int64_t grid_x = (total_pairs + pairs_per_cta - 1) / pairs_per_cta;
+    if (grid_x > 2147483647LL) {
+        return ES_ERR_INVALID_ARG;
+    }
     dim3 grid((unsigned)grid_x, 1, 1);
     dim3 block(128, 1, 1);
     sealkv_seal_kernel<<<grid, block, 0, (cudaStream_t)stream>>>(
@@ -414,11 +430,20 @@ es_status_t es_nvfp4_mirror_page(
         num_kv_heads <= 0 || head_dim <= 0 || head_dim > 1024 || page_size <= 0) {
         return ES_ERR_INVALID_ARG;
     }
-    // Launch upper bound for a full page; the kernel clamps to the live sequence length.
-    const int total = page_size * num_kv_heads * (head_dim / 2);
+    // Launch upper bound for a full page; validate via division before multiplying.
+    const int64_t pairs_per_head = head_dim / 2;
+    constexpr int64_t kMaxTotal = 2147483647LL * 256LL;
+    if (page_size > kMaxTotal / pairs_per_head ||
+        num_kv_heads > (kMaxTotal / pairs_per_head) / page_size) {
+        return ES_ERR_INVALID_ARG;
+    }
+    const int64_t total = (int64_t)page_size * num_kv_heads * pairs_per_head;
     const int threads = 256;
-    const int blocks = (total + threads - 1) / threads;
-    nvfp4_mirror_page_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
+    const int64_t blocks = (total + threads - 1) / threads;
+    if (blocks > 2147483647LL) {
+        return ES_ERR_INVALID_ARG;
+    }
+    nvfp4_mirror_page_kernel<<<(unsigned)blocks, threads, 0, (cudaStream_t)stream>>>(
         (const uint8_t*)k_nvfp4, (const __nv_fp8_e4m3*)k_scales_e4m3, (const half*)k_mean_fp16,
         (const uint8_t*)v_nvfp4, (const __nv_fp8_e4m3*)v_scales_e4m3, (half*)sealkv_fp16,
         *desc, page_idx, phys, slot, num_kv_heads, head_dim, page_size);

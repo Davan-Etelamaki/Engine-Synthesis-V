@@ -158,11 +158,11 @@ __global__ __launch_bounds__(128) void kv_append_nvfp4_kernel(
     int d_start = (blocks_per_head <= 128) ? ((int)threadIdx.x - local_pair * blocks_per_head) : (int)threadIdx.x;
     int d_step = (blocks_per_head <= 128) ? blocks_per_head : 128;
 
-    int pair_idx = (int)blockIdx.x * pairs_per_cta + local_pair;
-    int row = pair_idx / num_kv_heads;
-    int kvh = pair_idx - row * num_kv_heads;
+    int64_t pair_idx = (int64_t)blockIdx.x * pairs_per_cta + local_pair;
+    int64_t row = pair_idx / num_kv_heads;
+    int64_t kvh = pair_idx - row * num_kv_heads;
 
-    if (local_pair < pairs_per_cta && row < desc.active_rows) {
+    if (local_pair < pairs_per_cta && row >= 0 && row < desc.active_rows) {
         int extra = desc.extra_tokens > 0 ? desc.extra_tokens : 1;
         int base_pos = desc.d_cache_seqlens ? desc.d_cache_seqlens[row] : 0;
 
@@ -193,11 +193,11 @@ __global__ __launch_bounds__(128) void kv_append_nvfp4_kernel(
                 es_internal::es_nvfp4_quant16_4over6(kv, kamax, use_4over6, ks, kpk);
                 es_internal::es_nvfp4_quant16_4over6(vv, vamax, use_4over6, vs, vpk);
 
-                int64_t sc_off = ((int64_t)phys * page_size + t) * (num_kv_heads * blocks_per_head) + kvh * blocks_per_head + d_blk;
+                int64_t sc_off = ((int64_t)phys * page_size + t) * ((int64_t)num_kv_heads * blocks_per_head) + (int64_t)kvh * blocks_per_head + d_blk;
                 k_scales[sc_off] = ks;
                 v_scales[sc_off] = vs;
 
-                int64_t pk_off = ((int64_t)phys * page_size + t) * (num_kv_heads * (head_dim / 2)) + kvh * (head_dim / 2) + d_blk * 8;
+                int64_t pk_off = ((int64_t)phys * page_size + t) * ((int64_t)num_kv_heads * (head_dim / 2)) + (int64_t)kvh * (head_dim / 2) + d_blk * 8;
                 #pragma unroll
                 for (int b = 0; b < 8; ++b) {
                     k_nvfp4[pk_off + b] = kpk[b];
@@ -230,15 +230,15 @@ __global__ __launch_bounds__(128) void kv_append_nvfp4_prefill_kernel(
     int d_start = (blocks_per_head <= 128) ? ((int)threadIdx.x - local_tok * blocks_per_head) : (int)threadIdx.x;
     int d_step = (blocks_per_head <= 128) ? blocks_per_head : 128;
 
-    int t_off = (int)blockIdx.x * toks_per_cta + local_tok;
+    int64_t t_off = (int64_t)blockIdx.x * toks_per_cta + local_tok;
     int kvh = (int)blockIdx.y;
     int row = (int)blockIdx.z;
 
-    if (local_tok < toks_per_cta && row < desc.active_rows && t_off < desc.extra_tokens) {
+    if (local_tok < toks_per_cta && row < desc.active_rows && t_off >= 0 && t_off < desc.extra_tokens) {
         int extra = desc.extra_tokens;
         int base_pos = desc.d_cache_seqlens ? desc.d_cache_seqlens[row] : 0;
 
-        int pos = base_pos + t_off;
+        int pos = base_pos + (int)t_off;
         int p_idx = pos / page_size;
         int t = pos % page_size;
         if (p_idx < desc.max_seq_pages) {
@@ -263,11 +263,11 @@ __global__ __launch_bounds__(128) void kv_append_nvfp4_prefill_kernel(
                     es_internal::es_nvfp4_quant16_4over6(kv, kamax, use_4over6, ks, kpk);
                     es_internal::es_nvfp4_quant16_4over6(vv, vamax, use_4over6, vs, vpk);
 
-                    int64_t sc_off = ((int64_t)phys * page_size + t) * (num_kv_heads * blocks_per_head) + kvh * blocks_per_head + d_blk;
+                    int64_t sc_off = ((int64_t)phys * page_size + t) * ((int64_t)num_kv_heads * blocks_per_head) + (int64_t)kvh * blocks_per_head + d_blk;
                     k_scales[sc_off] = ks;
                     v_scales[sc_off] = vs;
 
-                    int64_t pk_off = ((int64_t)phys * page_size + t) * (num_kv_heads * (head_dim / 2)) + kvh * (head_dim / 2) + d_blk * 8;
+                    int64_t pk_off = ((int64_t)phys * page_size + t) * ((int64_t)num_kv_heads * (head_dim / 2)) + (int64_t)kvh * (head_dim / 2) + d_blk * 8;
                     #pragma unroll
                     for (int b = 0; b < 8; ++b) {
                         k_nvfp4[pk_off + b] = kpk[b];
@@ -303,14 +303,14 @@ __global__ __launch_bounds__(128) void kv_append_nvfp4_indexed_kernel(
     int d_step = (blocks_per_head <= 128) ? blocks_per_head : 128;
 
     int extra = desc.extra_tokens > 0 ? desc.extra_tokens : 1;
-    int t_off = (int)blockIdx.x * toks_per_cta + local_tok;
+    int64_t t_off = (int64_t)blockIdx.x * toks_per_cta + local_tok;
     int kvh = (int)blockIdx.y;
     int row = (int)blockIdx.z;
 
-    if (local_tok < toks_per_cta && row < desc.active_rows && t_off < extra) {
+    if (local_tok < toks_per_cta && row < desc.active_rows && t_off >= 0 && t_off < extra) {
         int pos = d_positions
             ? d_positions[(int64_t)row * extra + t_off]
-            : ((desc.d_cache_seqlens ? desc.d_cache_seqlens[row] : 0) + t_off);
+            : ((desc.d_cache_seqlens ? desc.d_cache_seqlens[row] : 0) + (int)t_off);
         if (pos >= 0) {
             int p_idx = pos / page_size;
             int t = pos % page_size;
@@ -336,11 +336,11 @@ __global__ __launch_bounds__(128) void kv_append_nvfp4_indexed_kernel(
                         es_internal::es_nvfp4_quant16_4over6(kv, kamax, use_4over6, ks, kpk);
                         es_internal::es_nvfp4_quant16_4over6(vv, vamax, use_4over6, vs, vpk);
 
-                        int64_t sc_off = ((int64_t)phys * page_size + t) * (num_kv_heads * blocks_per_head) + kvh * blocks_per_head + d_blk;
+                        int64_t sc_off = ((int64_t)phys * page_size + t) * ((int64_t)num_kv_heads * blocks_per_head) + (int64_t)kvh * blocks_per_head + d_blk;
                         k_scales[sc_off] = ks;
                         v_scales[sc_off] = vs;
 
-                        int64_t pk_off = ((int64_t)phys * page_size + t) * (num_kv_heads * (head_dim / 2)) + kvh * (head_dim / 2) + d_blk * 8;
+                        int64_t pk_off = ((int64_t)phys * page_size + t) * ((int64_t)num_kv_heads * (head_dim / 2)) + (int64_t)kvh * (head_dim / 2) + d_blk * 8;
                         #pragma unroll
                         for (int b = 0; b < 8; ++b) {
                             k_nvfp4[pk_off + b] = kpk[b];
@@ -602,6 +602,8 @@ __global__ __launch_bounds__(128) void qk_norm_rope_kv_append_kernel(
                 es_internal::es_nvfp4_quant16_4over6(kv, kamax, use_4over6, ks, kpk);
                 es_internal::es_nvfp4_quant16_4over6(vv, vamax, use_4over6, vs, vpk);
 
+                // Host bounds num_q_heads + num_kv_heads <= 65535 and head_dim <= 512,
+                // so per-token strides fit in int32 (<= 16.8M) without extra registers.
                 int64_t sc_off = ((int64_t)phys * page_size + t) * (num_kv_heads * blocks_per_head) + h * blocks_per_head + d_blk;
                 k_scales[sc_off] = ks;
                 v_scales[sc_off] = vs;
@@ -1017,7 +1019,10 @@ es_status_t es_kv_append_nvfp4(
         if (active <= 0) return ES_OK;
         if (active > 65535) return ES_ERR_INVALID_ARG;
         int toks_per_cta = (blocks_per_head <= 128) ? (128 / blocks_per_head) : 1;
-        int grid_x = (desc->extra_tokens + toks_per_cta - 1) / toks_per_cta;
+        int64_t grid_x = ((int64_t)desc->extra_tokens + toks_per_cta - 1) / toks_per_cta;
+        if (grid_x > 2147483647LL) {
+            return ES_ERR_INVALID_ARG;
+        }
         dim3 grid((unsigned)grid_x, (unsigned)num_kv_heads, (unsigned)active);
         dim3 block(128, 1, 1);
         return es_internal::launch_kernel_pdl(
@@ -1030,8 +1035,17 @@ es_status_t es_kv_append_nvfp4(
                    : ES_ERR_CUDA;
     } else {
         int pairs_per_cta = (blocks_per_head <= 128) ? (128 / blocks_per_head) : 1;
-        int total_pairs = desc->bucket_rows * num_kv_heads;
-        int grid_x = (total_pairs + pairs_per_cta - 1) / pairs_per_cta;
+        if (desc->bucket_rows > INT64_MAX / num_kv_heads) {
+            return ES_ERR_INVALID_ARG;
+        }
+        int64_t total_pairs = (int64_t)desc->bucket_rows * num_kv_heads;
+        if (total_pairs > INT64_MAX - (pairs_per_cta - 1)) {
+            return ES_ERR_INVALID_ARG;
+        }
+        int64_t grid_x = (total_pairs + pairs_per_cta - 1) / pairs_per_cta;
+        if (grid_x > 2147483647LL) {
+            return ES_ERR_INVALID_ARG;
+        }
         dim3 block(128, 1, 1);
         dim3 grid((unsigned)grid_x, 1, 1);
         return es_internal::launch_kernel_pdl(
@@ -1064,7 +1078,10 @@ es_status_t es_kv_append_nvfp4_indexed(
     int extra = desc->extra_tokens > 0 ? desc->extra_tokens : 1;
     int blocks_per_head = head_dim >> 4;
     int toks_per_cta = (blocks_per_head <= 128) ? (128 / blocks_per_head) : 1;
-    int grid_x = (extra + toks_per_cta - 1) / toks_per_cta;
+    int64_t grid_x = ((int64_t)extra + toks_per_cta - 1) / toks_per_cta;
+    if (grid_x > 2147483647LL) {
+        return ES_ERR_INVALID_ARG;
+    }
     dim3 grid((unsigned)grid_x, (unsigned)num_kv_heads, (unsigned)active);
     dim3 block(128, 1, 1);
     return es_internal::launch_kernel_pdl(

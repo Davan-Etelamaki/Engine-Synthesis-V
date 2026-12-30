@@ -7,9 +7,11 @@ module cuda
 @[nonnull: 'filename']
 @[noescape: 'filename']
 fn C.dlopen(filename &char, flags int) voidptr
+
 @[nonnull: 'symbol']
 @[noescape: 'handle, symbol']
 fn C.dlsym(handle voidptr, symbol &char) voidptr
+
 fn C.sched_yield() int
 
 #flag -I @VMODROOT/kernels/include
@@ -138,6 +140,8 @@ pub const cuda_err_not_permitted = 800
 const vmm_rtld_lazy = 0x00001
 const vmm_rtld_local = 0x00000
 const vmm_rtld_noload = 0x00004
+const cuda_event_blocking_sync = u32(0x01)
+const cuda_event_disable_timing = u32(0x02)
 const cu_mem_allocation_type_pinned = u32(1)
 const cu_mem_location_type_device = u32(1)
 const cu_mem_alloc_granularity_minimum = u32(0)
@@ -183,16 +187,23 @@ fn C.es_sample_top_k_p(logits &f32, d_history &i32, d_hist_lens &i32, d_out_toke
 fn C.es_apply_token_bitmask_f32(logits &f32, bitmask &u32, vocab_size i32, rows i32, stream voidptr) int
 fn C.es_min_p_filter_f32(logits &f32, vocab_size i32, rows i32, min_p f32, inv_temp f32, stream voidptr) int
 fn C.es_top_k_p_filter_f32(logits &f32, vocab_size i32, rows i32, temperature f32, top_k i32, top_p f32, stream voidptr) int
+
 @[noescape: 'host_ptr, dev_ptr']
 fn C.es_host_alloc_mapped(host_ptr &voidptr, dev_ptr &voidptr, bytes u64) int
+
 fn C.es_host_free_mapped(host_ptr voidptr) int
+
 @[noescape: 'out_bytes']
 fn C.es_host_query_mem_available(out_bytes &u64) int
+
 @[noescape: 'out_registered_chunks']
 fn C.es_host_register_chunked(host_ptr voidptr, bytes u64, flags u32, out_registered_chunks &u64) int
+
 fn C.es_host_unregister_chunked(host_ptr voidptr) int
+
 @[noescape: 'out_dev_ptr']
 fn C.es_host_register_embed_uva(host_ptr voidptr, bytes u64, out_dev_ptr &voidptr) int
+
 fn C.es_mtp_draft_step(hidden voidptr, tok_emb voidptr, proj_w voidptr, norm_w voidptr, lm_head_w voidptr, next_hidden_out voidptr, logits_out &f32, draft_tok_out &i32, bsz i32, hidden_dim i32, vocab_size i32, rms_eps f32, stream voidptr) int
 fn C.es_embed_lookup_f16(d_token_ids &i32, embed_w voidptr, out voidptr, rows i32, hidden_dim i32, vocab_size i32, stream voidptr) int
 fn C.es_residual_add_f16(dst voidptr, addend voidptr, elems i32, stream voidptr) int
@@ -740,11 +751,23 @@ pub fn (sp &StreamPair) record_dma_wait_compute() {
 pub fn event_create() Event {
 	$if cuda ? {
 		mut ev := voidptr(unsafe { nil })
-		if C.cudaEventCreateWithFlags(unsafe { voidptr(&ev) }, 2) == 0 {
+		if C.cudaEventCreateWithFlags(unsafe { voidptr(&ev) }, cuda_event_disable_timing) == 0 {
 			return ev
 		}
 	}
 	return unsafe { nil }
+}
+
+pub fn event_create_blocking() !Event {
+	$if cuda ? {
+		mut ev := voidptr(unsafe { nil })
+		rc := C.cudaEventCreateWithFlags(unsafe { voidptr(&ev) }, cuda_event_blocking_sync | cuda_event_disable_timing)
+		if rc != 0 || ev == unsafe { nil } {
+			return error('cudaEventCreateWithFlags(blocking) failed: rc=${rc}')
+		}
+		return ev
+	}
+	return error('cudaEventCreateWithFlags unavailable in CPU stub build')
 }
 
 pub fn event_destroy(ev Event) {

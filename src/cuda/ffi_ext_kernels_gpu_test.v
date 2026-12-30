@@ -660,3 +660,41 @@ fn test_ext_lmhead_sampler_graph_dma_gpu() {
 		free_device(d_o)
 	}
 }
+
+fn test_event_create_blocking_gpu() {
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
+	s := stream_create_non_blocking()
+	assert s != unsafe { nil }
+	ev := event_create_blocking() or { panic('event_create_blocking failed: ${err}') }
+	assert ev != unsafe { nil }
+
+	h_src := malloc_host_pinned(128) or { panic('malloc_host_pinned src failed: ${err}') }
+	h_dst := malloc_host_pinned(128) or { panic('malloc_host_pinned dst failed: ${err}') }
+	d_buf := gpu_alloc_zero(128)
+	defer {
+		free_device(d_buf)
+		free_host_pinned(h_src)
+		free_host_pinned(h_dst)
+		event_destroy(ev)
+		stream_destroy(s)
+	}
+	unsafe {
+		ps := &u8(h_src)
+		pd := &u8(h_dst)
+		for i in 0 .. 128 {
+			ps[i] = u8((i * 13 + 5) & 0xff)
+			pd[i] = u8(0xa5)
+		}
+	}
+	assert memcpy_async(d_buf, h_src, 128, cuda_memcpy_host_to_device, s) == 0
+	assert memcpy_async(h_dst, d_buf, 128, cuda_memcpy_device_to_host, s) == 0
+	assert event_record(ev, s) == 0
+	assert event_synchronize(ev) == 0
+	unsafe {
+		ps := &u8(h_src)
+		pd := &u8(h_dst)
+		for i in 0 .. 128 {
+			assert pd[i] == ps[i], 'blocking event DMA mismatch at byte ${i}'
+		}
+	}
+}

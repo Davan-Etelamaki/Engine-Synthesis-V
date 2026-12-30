@@ -222,3 +222,171 @@ fn test_critic_wave5_pub_fn_coverage() {
 	has_pt, px, py, prad := parse_agent_sample_point(pm) or { panic(err) }
 	assert has_pt && px == 0.5 && py == 0.25 && prad == 1
 }
+
+fn test_two_class_overflow_ladder_and_omission_reserve() {
+	// Class 1 (payload-too-large): strips intermediate media first, then anchor/pinned media,
+	// without burning overflow_stage or shrinking context_window.
+	mut comp := AgentContextCompactor{
+		context_window:    8192
+		max_output_tokens: 512
+	}
+	mut media_msgs := [
+		ImageAgentMessage{
+			role:    'user'
+			content: 'Edit this photo ' + 'E'.repeat(12000)
+			images:  [
+				ImageAgentAttachment{ b64: 'ANCHOR_B64', label: 'ORIGINAL source image:' },
+				ImageAgentAttachment{ b64: 'PINNED_B64', label: 'Ref 1', pinned: true },
+			]
+		},
+		ImageAgentMessage{
+			role:    'user'
+			content: 'Preview turn'
+			images:  [ImageAgentAttachment{ b64: 'MID_PREVIEW_B64', label: 'Preview S1' }]
+		},
+	]
+	o_mid := comp.recover_from_overflow_class(mut media_msgs, 100, 2, 0, true)
+	assert !o_mid.should_stop
+	assert o_mid.tokens_after < o_mid.tokens_before
+	assert comp.overflow_stage == 0
+	assert comp.context_window == 8192
+	assert media_msgs[0].images.len == 2
+	assert media_msgs[1].images.len == 0
+	assert media_msgs[1].content.contains('[omitted 1 media attachment(s)')
+
+	// (a) Class 2 (is_payload_too_large=false, stated_limit=0) must NOT strip preview media;
+	// it burns overflow_stage and shrinks context_window instead.
+	mut ctx_comp := AgentContextCompactor{
+		context_window:    8192
+		max_output_tokens: 512
+	}
+	mut ctx_msgs := [
+		ImageAgentMessage{
+			role:    'user'
+			content: 'Base ' + 'C'.repeat(12000)
+			images:  [ImageAgentAttachment{ b64: 'MID_PREVIEW_KEEP', label: 'Preview S1' }]
+		},
+	]
+	o_ctx := ctx_comp.recover_from_overflow_class(mut ctx_msgs, 100, 2, 0, false)
+	assert !o_ctx.should_stop
+	assert ctx_comp.overflow_stage == 1
+	assert ctx_comp.context_window < 8192
+	assert ctx_msgs[0].images.len == 1 && ctx_msgs[0].images[0].b64 == 'MID_PREVIEW_KEEP'
+
+	// (b) ORIGINAL label placed AFTER another unpinned image in msgs[0] must be preferred and kept.
+	mut orig_last_msgs := [
+		ImageAgentMessage{
+			role:    'user'
+			content: 'Edit'
+			images:  [
+				ImageAgentAttachment{ b64: 'UNPINNED_TMP', label: 'Temp preview' },
+				ImageAgentAttachment{ b64: 'TRUE_ORIG', label: 'ORIGINAL source image:' },
+			]
+		},
+	]
+	assert strip_media_for_payload_overflow(mut orig_last_msgs, true) == 1
+	assert orig_last_msgs[0].images.len == 1 && orig_last_msgs[0].images[0].b64 == 'TRUE_ORIG'
+
+	// Second pass with explicit payload-too-large strips remaining anchor + pinned media,
+	// still without burning overflow_stage or shrinking context_window.
+	o_all := comp.recover_from_overflow_class(mut media_msgs, 100, 3, 0, true)
+	assert !o_all.should_stop
+	assert o_all.tokens_after < o_all.tokens_before
+	assert comp.overflow_stage == 0
+	assert comp.context_window == 8192
+	assert media_msgs[0].images.len == 0
+
+	// Only once zero media remains does Class 2 burn overflow_stage and shrink context_window.
+	o_shr1 := comp.recover_from_overflow_class(mut media_msgs, 100, 4, 0, true)
+	assert !o_shr1.should_stop
+	assert comp.overflow_stage == 1
+	assert comp.context_window < 8192
+	_ = comp.recover_from_overflow_class(mut media_msgs, 100, 5, 0, true)
+	o_shr3 := comp.recover_from_overflow_class(mut media_msgs, 100, 6, 0, true)
+	assert o_shr3.should_stop
+	assert comp.overflow_stage == 3
+
+	// Omission-note reservation positive boundary test: keeping ex1 alone leaves less room than
+	// the omission note, so the dropper must drop ex1 too and never overshoot target_tokens.
+	anchor := ImageAgentMessage{ role: 'user', content: 'A'.repeat(40) }
+	ex_old_call := ImageAgentMessage{
+		role:       'assistant'
+		tool_calls: [ImageAgentToolCall{ id: 't1', name: 'analyze_image_region', arguments: '{}' }]
+	}
+	ex_old_res := ImageAgentMessage{ role: 'tool', tool_call_id: 't1', content: 'O'.repeat(200) }
+	ex_keep := ImageAgentMessage{ role: 'user', content: 'K'.repeat(80) }
+	mut msgs := [anchor, ex_old_call, ex_old_res, ex_keep]
+	sys_toks := 10
+	// Pick target so sys + anchor + ex_keep fits by 2 tokens (< omission note ~16 tokens).
+	bare_keep := sys_toks + estimate_messages_tokens([anchor, ex_keep])
+	target := bare_keep + 2
+	dropped := drop_exchanges_atomic_with_omission_reserve(mut msgs, sys_toks, target)
+	assert dropped == 2
+	final_toks := sys_toks + estimate_messages_tokens(msgs)
+	assert final_toks <= target, 'omission note pushed total ${final_toks} above target ${target}'
+	for m in msgs {
+		assert m.role != 'tool', 'tool exchange must be dropped atomically'
+	}
+
+	// (c) Image N label + media pair must be dropped atomically (never orphaned) while
+	// keeping Anchor + ORIGINAL and the newer Keep latest + LATEST exchange.
+	mut img_pair_msgs := [
+		ImageAgentMessage{
+			role:    'user'
+			content: 'Anchor'
+			images:  [ImageAgentAttachment{ b64: 'ORIG_ANCHOR', label: 'ORIGINAL source image:' }]
+		},
+		ImageAgentMessage{ role: 'user', content: 'Image 1 (from tool t1)' },
+		ImageAgentMessage{
+			role:   'user'
+			images: [ImageAgentAttachment{ b64: 'TOOL_IMG_1', label: 'tool preview' }]
+		},
+		ImageAgentMessage{
+			role:    'user'
+			content: 'Keep latest'
+			images:  [ImageAgentAttachment{ b64: 'LATEST_IMG', label: 'LATEST current image (S1)' }]
+		},
+	]
+	ex_ranges := group_atomic_exchanges(img_pair_msgs, 1)
+	assert ex_ranges.len == 2
+	assert ex_ranges[0].start == 1 && ex_ranges[0].end == 3
+	assert ex_ranges[1].start == 3 && ex_ranges[1].end == 4
+	keep_toks := 10 + estimate_messages_tokens([img_pair_msgs[0], img_pair_msgs[3]])
+	note_toks := estimate_agent_text_tokens(format_agent_omission_note(1, 2)) + 4
+	all_toks := 10 + estimate_messages_tokens(img_pair_msgs)
+	img_target := keep_toks + note_toks + 4
+	assert img_target < all_toks
+	assert drop_exchanges_atomic_with_omission_reserve(mut img_pair_msgs, 10, img_target) == 1
+	assert img_pair_msgs.any(it.content.contains('Keep latest'))
+	mut saw_orig := false
+	mut saw_latest := false
+	for m in img_pair_msgs {
+		assert !m.content.contains('Image 1 (from tool t1)'), 'Image N label must drop with its image'
+		for img in m.images {
+			assert img.b64 != 'TOOL_IMG_1', 'Image N attachment must drop with its label'
+			if img.b64 == 'ORIG_ANCHOR' {
+				saw_orig = true
+			}
+			if img.b64 == 'LATEST_IMG' {
+				saw_latest = true
+			}
+		}
+	}
+	assert saw_orig && saw_latest
+
+	// Negative test: impossible budget (sys + anchor > target) drops non-anchor exchanges cleanly
+	// without crashing, appending an inflating omission note, or rescuing unpinned LATEST media.
+	mut imp_msgs := [
+		ImageAgentMessage{ role: 'user', content: 'A'.repeat(400) },
+		ImageAgentMessage{
+			role:    'user'
+			content: 'B'.repeat(400)
+			images:  [ImageAgentAttachment{ b64: 'DROP_LATEST', label: 'LATEST current image (S2)' }]
+		},
+	]
+	imp_drop := drop_exchanges_atomic_with_omission_reserve(mut imp_msgs, 50, 40)
+	assert imp_drop == 1
+	assert imp_msgs.len == 1
+	assert !imp_msgs[0].content.contains('[omitted ')
+	assert !imp_msgs[0].images.any(it.b64 == 'DROP_LATEST')
+}

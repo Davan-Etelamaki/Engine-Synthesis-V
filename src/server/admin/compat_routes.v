@@ -136,16 +136,16 @@ pub mut:
 	request_history_count int
 	settings              map[string]string
 	ttft_hist_buckets     [8]u64
-	ttft_hist_sum         f64
+	ttft_hist_sum_bits    u64
 	ttft_hist_count       u64
 	tpot_hist_buckets     [8]u64
-	tpot_hist_sum         f64
+	tpot_hist_sum_bits    u64
 	tpot_hist_count       u64
 	itl_hist_buckets      [8]u64
-	itl_hist_sum          f64
+	itl_hist_sum_bits     u64
 	itl_hist_count        u64
 	queue_hist_buckets    [8]u64
-	queue_hist_sum        f64
+	queue_hist_sum_bits   u64
 	queue_hist_count      u64
 	slo_state             SloBurnState
 	control_modes         ControlPlaneModeState
@@ -364,29 +364,21 @@ const vllm_ttft_bounds = [0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 10.0]!
 const vllm_tpot_bounds = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0]!
 
 pub fn (mut s P3CompatState) observe_vllm_latency(ttft_sec f64, tpot_sec f64) {
-	s.mu.@lock()
-	defer {
-		s.mu.unlock()
-	}
-	s.ttft_hist_sum, s.ttft_hist_count = observe_fixed_hist(mut s.ttft_hist_buckets,
-		s.ttft_hist_sum, s.ttft_hist_count, vllm_ttft_bounds, ttft_sec)
-	s.tpot_hist_sum, s.tpot_hist_count = observe_fixed_hist(mut s.tpot_hist_buckets,
-		s.tpot_hist_sum, s.tpot_hist_count, vllm_tpot_bounds, tpot_sec)
+	observe_fixed_hist_atomic(mut s.ttft_hist_buckets, &s.ttft_hist_sum_bits, &s.ttft_hist_count,
+		vllm_ttft_bounds, ttft_sec)
+	observe_fixed_hist_atomic(mut s.tpot_hist_buckets, &s.tpot_hist_sum_bits, &s.tpot_hist_count,
+		vllm_tpot_bounds, tpot_sec)
 }
 
 pub fn (mut s P3CompatState) observe_latency_histograms(ttft_sec f64, itl_sec f64, queue_sec f64) {
-	s.mu.@lock()
-	defer {
-		s.mu.unlock()
-	}
-	s.ttft_hist_sum, s.ttft_hist_count = observe_fixed_hist(mut s.ttft_hist_buckets,
-		s.ttft_hist_sum, s.ttft_hist_count, vllm_ttft_bounds, ttft_sec)
-	s.tpot_hist_sum, s.tpot_hist_count = observe_fixed_hist(mut s.tpot_hist_buckets,
-		s.tpot_hist_sum, s.tpot_hist_count, vllm_tpot_bounds, itl_sec)
-	s.itl_hist_sum, s.itl_hist_count = observe_fixed_hist(mut s.itl_hist_buckets,
-		s.itl_hist_sum, s.itl_hist_count, slo_itl_bounds, itl_sec)
-	s.queue_hist_sum, s.queue_hist_count = observe_fixed_hist(mut s.queue_hist_buckets,
-		s.queue_hist_sum, s.queue_hist_count, slo_queue_bounds, queue_sec)
+	observe_fixed_hist_atomic(mut s.ttft_hist_buckets, &s.ttft_hist_sum_bits, &s.ttft_hist_count,
+		vllm_ttft_bounds, ttft_sec)
+	observe_fixed_hist_atomic(mut s.tpot_hist_buckets, &s.tpot_hist_sum_bits, &s.tpot_hist_count,
+		vllm_tpot_bounds, itl_sec)
+	observe_fixed_hist_atomic(mut s.itl_hist_buckets, &s.itl_hist_sum_bits, &s.itl_hist_count,
+		slo_itl_bounds, itl_sec)
+	observe_fixed_hist_atomic(mut s.queue_hist_buckets, &s.queue_hist_sum_bits, &s.queue_hist_count,
+		slo_queue_bounds, queue_sec)
 }
 
 pub fn (mut s P3CompatState) record_slo_outcome(now_s i64, is_error bool) {
@@ -410,19 +402,23 @@ pub fn (mut s P3CompatState) evaluate_slo_burn_rates(now_s i64) SloBurnSnapshot 
 }
 
 pub fn (mut s P3CompatState) render_vllm_prometheus_histograms() string {
-	s.mu.@lock()
-	defer {
-		s.mu.unlock()
-	}
+	ttft_b, ttft_sum, ttft_cnt := snapshot_fixed_hist_atomic(&s.ttft_hist_buckets,
+		&s.ttft_hist_sum_bits, &s.ttft_hist_count)
+	tpot_b, tpot_sum, tpot_cnt := snapshot_fixed_hist_atomic(&s.tpot_hist_buckets,
+		&s.tpot_hist_sum_bits, &s.tpot_hist_count)
+	itl_b, itl_sum, itl_cnt := snapshot_fixed_hist_atomic(&s.itl_hist_buckets,
+		&s.itl_hist_sum_bits, &s.itl_hist_count)
+	queue_b, queue_sum, queue_cnt := snapshot_fixed_hist_atomic(&s.queue_hist_buckets,
+		&s.queue_hist_sum_bits, &s.queue_hist_count)
 	mut sb := strings.new_builder(2048)
 	write_fixed_hist_prometheus(mut sb, 'vllm:time_to_first_token_seconds', 'Histogram of time to first token in seconds.',
-		vllm_ttft_bounds, s.ttft_hist_buckets, s.ttft_hist_sum, s.ttft_hist_count)
+		vllm_ttft_bounds, ttft_b, ttft_sum, ttft_cnt)
 	write_fixed_hist_prometheus(mut sb, 'vllm:time_per_output_token_seconds', 'Histogram of time per output token in seconds.',
-		vllm_tpot_bounds, s.tpot_hist_buckets, s.tpot_hist_sum, s.tpot_hist_count)
+		vllm_tpot_bounds, tpot_b, tpot_sum, tpot_cnt)
 	write_fixed_hist_prometheus(mut sb, 'es_itl_seconds', 'Fixed-bucket histogram of inter-token latency in seconds.',
-		slo_itl_bounds, s.itl_hist_buckets, s.itl_hist_sum, s.itl_hist_count)
+		slo_itl_bounds, itl_b, itl_sum, itl_cnt)
 	write_fixed_hist_prometheus(mut sb, 'es_queue_wait_seconds', 'Fixed-bucket histogram of request queue/admission wait time in seconds.',
-		slo_queue_bounds, s.queue_hist_buckets, s.queue_hist_sum, s.queue_hist_count)
+		slo_queue_bounds, queue_b, queue_sum, queue_cnt)
 	return sb.str()
 }
 

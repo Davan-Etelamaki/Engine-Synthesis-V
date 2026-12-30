@@ -1,5 +1,5 @@
 // Scope: Prompt-vs-output token penalty history splitting and application semantics.
-// Targets: split history slicing and two-pass penalty scoring against a reference implementation.
+// Targets: split history slicing, two-pass penalty scoring, duplicate Host/Origin DNS-rebinding rejection, fast_trace_route_label, and empty live_cidr_rules.
 // Invariants: prompt-only tokens receive repetition penalty only while output tokens receive all three.
 module http
 
@@ -63,7 +63,8 @@ fn test_penalty_split_slices_prompt_vs_output() {
 	assert web_tools.penalty_gen_history_slice(prompt_only, 3, f32(1.2), f32(0.5), f32(0.3)).len == 0
 
 	// Case 3: rep_penalty inactive (1.0), freq/pres active => hist is output-only, gen_hist empty.
-	assert web_tools.penalty_history_slice(prefix, prompt_len, f32(1.0)) == [u32(30), u32(40), u32(40)]
+	assert web_tools.penalty_history_slice(prefix, prompt_len, f32(1.0)) == [u32(30), u32(40),
+		u32(40)]
 	assert web_tools.penalty_gen_history_slice(prefix, prompt_len, f32(1.0), f32(0.5), f32(0.3)).len == 0
 
 	// Case 4: rep_penalty active, freq/pres both 0 => hist is full prefix, gen_hist empty.
@@ -203,7 +204,7 @@ fn test_refresh_telemetry_snapshot_binds_callbacks_for_non_loopback_serve() {
 	mut h_tcp_ptr := &h_tcp
 	mut ln := net.listen_tcp(.ip, '127.0.0.1:0') or { panic(err) }
 	defer {
-		ln.close() or {}
+		ln.close() or { panic(err) }
 	}
 	addr := ln.addr() or { panic(err) }
 	port := addr.port() or { panic(err) }
@@ -437,7 +438,8 @@ fn test_invalidate_evicted_dsa_pages_clears_radix_gdn_ring_and_unpinned_pages() 
 	a1 := pt2.alloc_page(false) or { panic('alloc a1 failed') }
 	a2 := pt2.alloc_page(false) or { panic('alloc a2 failed') }
 	a3 := pt2.alloc_page(false) or { panic('alloc a3 failed') }
-	sched2.radix_tree.insert_prefix_with_state([u32(100), 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115],
+	sched2.radix_tree.insert_prefix_with_state([u32(100), 101, 102, 103, 104, 105, 106, 107, 108,
+		109, 110, 111, 112, 113, 114, 115],
 		[a0, a1, a2, a3], 4, -1, 0)
 	for pid in [a0, a1, a2, a3] {
 		pt2.pages[pid].owner_count = 0
@@ -445,7 +447,8 @@ fn test_invalidate_evicted_dsa_pages_clears_radix_gdn_ring_and_unpinned_pages() 
 	}
 	inv2 := admin.invalidate_evicted_dsa_pages(mut &pt2, mut &sched2, [a1, a2, a3])
 	assert inv2 == 3, 'expected 3 invalidated nodes (a1, a2, a3), got ${inv2}'
-	m2 := sched2.radix_tree.match_prefix_full([u32(100), 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115], 4)
+	m2 := sched2.radix_tree.match_prefix_full([u32(100), 101, 102, 103, 104, 105, 106, 107, 108,
+		109, 110, 111, 112, 113, 114, 115], 4)
 	assert m2.matched_tokens == 4 && m2.page_ids == [a0]
 	assert pt2.pages[a0].state != .free_page
 	assert pt2.pages[a1].state == .free_page
@@ -716,4 +719,82 @@ fn test_extract_candidate_logits_for_ids_full_vocab_and_packed() {
 	apply_host_candidate_logit_guards(mut dup_guarded, [u32(12345)], &st_dup, f32(0.0))
 	assert math.abs(f64(dup_guarded[0]) - 3.0) < 1e-6
 	assert math.abs(f64(dup_guarded[1]) - 3.0) < 1e-6
+}
+
+fn send_raw_http_over_loopback(mut h Handler, raw_req string) string {
+	h.ensure_callbacks_bound()
+	mut ln := net.listen_tcp(.ip, '127.0.0.1:0') or { panic(err) }
+	defer {
+		ln.close() or { panic(err) }
+	}
+	addr := ln.addr() or { panic(err) }
+	port := addr.port() or { panic(err) }
+	mut infra_ref := h.infra_st
+	srv_t := spawn fn [mut ln, mut infra_ref] () {
+		mut sconn := ln.accept() or { return }
+		_ = infra.serve_tcp_conn_status(mut infra_ref, mut sconn)
+	}()
+	mut cli := net.dial_tcp('127.0.0.1:${port}') or { panic(err) }
+	defer {
+		cli.close() or { panic(err) }
+	}
+	cli.write_string(raw_req) or { panic(err) }
+	mut buf := [4096]u8{}
+	mut resp := ''
+	for {
+		n := cli.read(mut buf[..]) or { break }
+		if n <= 0 {
+			break
+		}
+		resp += buf[..n].bytestr()
+	}
+	srv_t.wait()
+	return resp
+}
+
+fn test_w6c2_02_duplicate_host_origin_smuggling_and_trace_label() {
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		served_name: 'dup-host-test'
+	})
+	mut pt := kv_core.new_page_table(16, 256, true, true)
+	mut h := new_handler(mut cs, mut pt, ServerOptions{
+		host: '127.0.0.1:8889'
+	})
+	defer {
+		h.close_resources()
+	}
+
+	// Valid single loopback Host + Origin (IPv4 and IPv6) succeed on wire.
+	ok_wire := send_raw_http_over_loopback(mut h, 'GET /health/live HTTP/1.1\r\nHost: 127.0.0.1:8889\r\nOrigin: http://localhost:8889\r\nConnection: close\r\n\r\n')
+	assert ok_wire.starts_with('HTTP/1.1 200 '), 'expected 200 for valid loopback request, got: ${ok_wire}'
+	ok_v6 := send_raw_http_over_loopback(mut h, 'GET /health/live HTTP/1.1\r\nHost: [::1]:8889\r\nOrigin: http://[::1]:8889\r\nConnection: close\r\n\r\n')
+	assert ok_v6.starts_with('HTTP/1.1 200 '), 'expected 200 for valid IPv6 loopback request, got: ${ok_v6}'
+
+	// Duplicate, missing, and comma-joined Host / Origin variants MUST fail closed with 403 dns_rebinding_blocked.
+	bad_reqs := [
+		'GET /health/live HTTP/1.1\r\nConnection: close\r\n\r\n',
+		'GET /health/live HTTP/1.1\r\nHost: 127.0.0.1:8889, evil.com:8889\r\nConnection: close\r\n\r\n',
+		'GET /health/live HTTP/1.1\r\nHost: 127.0.0.1:8889, 127.0.0.1:8889\r\nConnection: close\r\n\r\n',
+		'GET /health/live HTTP/1.1\r\nHost: 127.0.0.1:8889\r\nHost: evil.com:8889\r\nConnection: close\r\n\r\n',
+		'GET /health/live HTTP/1.1\r\nHost: evil.com:8889\r\nHost: 127.0.0.1:8889\r\nConnection: close\r\n\r\n',
+		'GET /health/live HTTP/1.1\r\nHost: 127.0.0.1:8889\r\nhost: 127.0.0.1:8889\r\nConnection: close\r\n\r\n',
+		'GET /health/live HTTP/1.1\r\nHost: 127.0.0.1:8889\r\nOrigin: http://127.0.0.1:8889\r\nOrigin: http://evil.com:8889\r\nConnection: close\r\n\r\n',
+		'GET /health/live HTTP/1.1\r\nHost: 127.0.0.1:8889\r\nOrigin: http://localhost:8889\r\norigin: http://localhost:8889\r\nConnection: close\r\n\r\n',
+	]
+	for raw in bad_reqs {
+		resp := send_raw_http_over_loopback(mut h, raw)
+		assert resp.starts_with('HTTP/1.1 403 '), 'expected 403 for smuggled request, got: ${resp}'
+		assert resp.contains('dns_rebinding_blocked'), 'missing dns_rebinding_blocked: ${resp}'
+	}
+
+	// fast_trace_route_label returns static literals for GET readonly poll paths.
+	assert fast_trace_route_label(.get, '/health') == 'GET /health'
+	assert fast_trace_route_label(.get, '/health/live') == 'GET /health/live'
+	assert fast_trace_route_label(.get, '/health/startup') == 'GET /health/startup'
+	assert fast_trace_route_label(.get, '/metrics') == 'GET /metrics'
+	assert fast_trace_route_label(.get, '/v1/telemetry') == 'GET /v1/telemetry'
+	assert fast_trace_route_label(.post, '/v1/models/foo') == 'POST /v1/models/:id'
+
+	// Empty live_cidr_rules skips cloning and returns empty slice.
+	assert h.live_cidr_rules().len == 0
 }

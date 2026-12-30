@@ -1127,8 +1127,10 @@ _fv_throttle_wave_slot() {
         if (( _tw_active_slots + need_j <= max_tot )); then
             break
         fi
+        local _tw_wrc=0
         set +e
         wait -n "${_tw_pids[@]}"
+        _tw_wrc=$?
         set -e
         _tw_keep=()
         for _tw_p in "${_tw_pids[@]}"; do
@@ -1137,11 +1139,43 @@ _fv_throttle_wave_slot() {
             fi
         done
         _tw_pids=("${_tw_keep[@]}")
+        if [[ "${_tw_wrc}" -ne 0 ]]; then
+            if [[ ! -f "${ff}" ]]; then
+                local _tw_tmp=""
+                if _tw_tmp="$(mktemp "${ff}.tmp.XXXXXX")"; then
+                    printf 'wave_slot_wait_rc_%d\n' "${_tw_wrc}" > "${_tw_tmp}" && ln "${_tw_tmp}" "${ff}" 2>/dev/null || :
+                    rm -f "${_tw_tmp}"
+                fi
+            fi
+            return 1
+        fi
         if [[ -f "${ff}" ]]; then
             return 1
         fi
     done
     return 0
+}
+
+_fv_fail_fast_skip_rc() {
+    local origin=""
+    [[ -f "$1" ]] || return 0
+    origin="$(cat "$1" 2>/dev/null)" || origin=""
+    if [[ "${origin}" == wave_slot_wait_rc_* ]]; then
+        printf '1\n'
+    else
+        printf '0\n'
+    fi
+}
+
+_fv_apply_wave_wait_fail() {
+    local origin=""
+    [[ -f "$1" ]] || return 0
+    origin="$(cat "$1" 2>/dev/null)" || origin=""
+    if [[ "${origin}" == wave_slot_wait_rc_* ]]; then
+        overall_rc=1
+        reason="${reason} ${origin}"
+        pb_set_defect_origin "wave_slot_wait"
+    fi
 }
 
 _fv_run_deferred_full_cov_gate() {

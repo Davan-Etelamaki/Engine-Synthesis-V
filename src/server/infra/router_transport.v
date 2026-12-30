@@ -525,12 +525,36 @@ fn write_http_response_pooled_ex_logged(infra_st &ServerInfraState, mut conn net
 	return true
 }
 
-fn append_str_bytes(mut buf []u8, s string) {
-	if s.len == 0 {
-		return
+fn render_http_response_into_sb(mut sb strings.Builder, orig &http.Response, http_ver_str string, http_ver http.Version, status_code int, status_msg string, keep_alive bool, omit_body bool, need_cl bool, has_conn bool, force_close_hdr bool) {
+	sb.write_string('HTTP/')
+	sb.write_string(http_ver_str)
+	sb.write_u8(` `)
+	sb.write_u_decimal(u64(status_code))
+	sb.write_u8(` `)
+	sb.write_string(status_msg)
+	sb.write_string('\r\n')
+	if force_close_hdr {
+		mut hdr := orig.header
+		hdr.set(.connection, 'close')
+		hdr.render_into_sb(mut sb, version: http_ver)
+	} else {
+		orig.header.render_into_sb(mut sb, version: http_ver)
 	}
-	unsafe {
-		buf.push_many(s.str, s.len)
+	if need_cl {
+		sb.write_string('Content-Length: ')
+		sb.write_u_decimal(u64(orig.body.len))
+		sb.write_string('\r\n')
+	}
+	if !has_conn {
+		if keep_alive {
+			sb.write_string('Connection: keep-alive\r\n')
+		} else {
+			sb.write_string('Connection: close\r\n')
+		}
+	}
+	sb.write_string('\r\n')
+	if !omit_body {
+		sb.write_string(orig.body)
 	}
 }
 
@@ -565,53 +589,31 @@ pub fn write_http_response_pooled_ex(box &RequestIdStateBox, mut conn net.TcpCon
 	} else {
 		set_conn_sse_outcome_if_unset(box, conn.handle, status_code, '')
 	}
-	// Render headers directly without mutating/copying the entire Response struct when already complete.
+	// Render headers directly into the pooled buffer via render_into_sb so Header.render
+	// never allocates a temporary 2.4 KiB strings.Builder + copy per response.
 	need_cl := !orig.header.contains(.content_length)
 	has_conn := orig.header.contains(.connection)
 	force_close_hdr := !keep_alive && has_conn
 		&& !wire.has_header_token(header_get_opt(orig.header, .connection), 'close')
-	hdr_str := if force_close_hdr {
-		mut hdr := orig.header
-		hdr.set(.connection, 'close')
-		hdr.render(version: http_ver)
-	} else {
-		orig.header.render(version: http_ver)
-	}
-	extra_cl := if need_cl { 'Content-Length: ${orig.body.len}\r\n' } else { '' }
-	extra_conn := if !has_conn {
-		if keep_alive { 'Connection: keep-alive\r\n' } else { 'Connection: close\r\n' }
-	} else {
-		''
-	}
-	head_prefix := 'HTTP/${http_ver_str} ${status_code} ${status_msg}\r\n'
 	body_len := if omit_body { 0 } else { orig.body.len }
-	total_len := head_prefix.len + hdr_str.len + extra_cl.len + extra_conn.len + 2 + body_len
-	if pool != unsafe { nil } && total_len <= pool.max_buf_cap {
-		mut buf := pool.acquire(total_len)
+	if pool != unsafe { nil } && body_len >= 0 && body_len <= pool.max_buf_cap - 320 {
+		est_len := 320 + body_len
+		mut buf := pool.acquire(est_len)
+		unsafe { buf.flags.set(.noslices) }
+		mut sb := strings.Builder(buf)
+		render_http_response_into_sb(mut sb, &orig, http_ver_str, http_ver, status_code,
+			status_msg, keep_alive, omit_body, need_cl, has_conn, force_close_hdr)
+		buf = unsafe { sb.reuse_as_plain_u8_array() }
 		defer {
 			pool.release(mut buf)
-		}
-		append_str_bytes(mut buf, head_prefix)
-		append_str_bytes(mut buf, hdr_str)
-		append_str_bytes(mut buf, extra_cl)
-		append_str_bytes(mut buf, extra_conn)
-		buf << `\r`
-		buf << `\n`
-		if !omit_body {
-			append_str_bytes(mut buf, orig.body)
 		}
 		conn.write(buf) or { return err }
 		return
 	}
-	mut sb := strings.new_builder(total_len)
-	sb.write_string(head_prefix)
-	sb.write_string(hdr_str)
-	sb.write_string(extra_cl)
-	sb.write_string(extra_conn)
-	sb.write_string('\r\n')
-	if !omit_body {
-		sb.write_string(orig.body)
-	}
+	fallback_cap := if body_len > max_int - 320 { max_int } else { 320 + body_len }
+	mut sb := strings.new_builder(fallback_cap)
+	render_http_response_into_sb(mut sb, &orig, http_ver_str, http_ver, status_code, status_msg,
+		keep_alive, omit_body, need_cl, has_conn, force_close_hdr)
 	conn.write_string(sb.str())!
 }
 

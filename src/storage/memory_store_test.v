@@ -4,6 +4,7 @@
 module storage
 
 import os
+import sync.stdatomic
 import time
 import x.json2
 
@@ -13,28 +14,28 @@ fn test_store_retrieve_and_sanitization() {
 	// Reject invalid storage keys
 	if _ := s.store(MemoryRecord{
 		storage_key: ''
-		content: 'bad'
+		content:     'bad'
 	})
 	{
 		assert false, 'empty key should fail'
 	}
 	if _ := s.store(MemoryRecord{
 		storage_key: '../etc/passwd'
-		content: 'bad'
+		content:     'bad'
 	})
 	{
 		assert false, 'traversal key should fail'
 	}
 	if _ := s.store(MemoryRecord{
 		storage_key: '/leading/slash'
-		content: 'bad'
+		content:     'bad'
 	})
 	{
 		assert false, 'leading slash key should fail'
 	}
 	if _ := s.store(MemoryRecord{
 		storage_key: 'bad\0key'
-		content: 'bad'
+		content:     'bad'
 	})
 	{
 		assert false, 'null byte key should fail'
@@ -43,14 +44,14 @@ fn test_store_retrieve_and_sanitization() {
 	// Sanitize conversation_id and store msg: prefixed key
 	long_conv := 'conv/with spaces!@#' + 'a'.repeat(250)
 	key := s.store(MemoryRecord{
-		storage_key: 'msg:abc123'
-		content: 'hello native memory'
-		title: 'Greeting'
-		tags: ['greet', 'test']
+		storage_key:     'msg:abc123'
+		content:         'hello native memory'
+		title:           'Greeting'
+		tags:            ['greet', 'test']
 		conversation_id: long_conv
-		record_type: 'message'
-		role: 'assistant'
-		metadata: {
+		record_type:     'message'
+		role:            'assistant'
+		metadata:        {
 			'source': 'unit'
 		}
 	}) or { panic(err) }
@@ -72,7 +73,7 @@ fn test_store_retrieve_and_sanitization() {
 	// Empty conversation_id falls back to 'unknown'
 	_ := s.store(MemoryRecord{
 		storage_key: 'mem_unknown_conv'
-		content: 'no conv'
+		content:     'no conv'
 	}) or { panic(err) }
 	r3 := s.retrieve('mem_unknown_conv') or { panic('expected record') }
 	assert r3.conversation_id == 'unknown'
@@ -90,21 +91,21 @@ fn test_wal_persistence_eviction_backfill_and_compact() {
 
 	now := time.utc().unix()
 	_ := s.store(MemoryRecord{
-		storage_key: 'k1'
-		content: 'first cold record'
-		stored_unix: now - 30
+		storage_key:   'k1'
+		content:       'first cold record'
+		stored_unix:   now - 30
 		accessed_unix: now - 30
 	}) or { panic(err) }
 	_ := s.store(MemoryRecord{
-		storage_key: 'k2'
-		content: 'second record'
-		stored_unix: now - 20
+		storage_key:   'k2'
+		content:       'second record'
+		stored_unix:   now - 20
 		accessed_unix: now - 20
 	}) or { panic(err) }
 	_ := s.store(MemoryRecord{
-		storage_key: 'k3'
-		content: 'third record'
-		stored_unix: now - 10
+		storage_key:   'k3'
+		content:       'third record'
+		stored_unix:   now - 10
 		accessed_unix: now - 10
 	}) or { panic(err) }
 
@@ -136,15 +137,15 @@ fn test_cleanup_expired() {
 
 	_ := s.store(MemoryRecord{
 		storage_key: 'exp_1'
-		content: 'expired item'
+		content:     'expired item'
 		stored_unix: now - 100
-		ttl_sec: 10
+		ttl_sec:     10
 	}) or { panic(err) }
 	_ := s.store(MemoryRecord{
 		storage_key: 'live_1'
-		content: 'live item'
+		content:     'live item'
 		stored_unix: now
-		ttl_sec: 3600
+		ttl_sec:     3600
 	}) or { panic(err) }
 
 	assert s.cleanup_expired(true) == 1
@@ -159,31 +160,31 @@ fn test_hybrid_search_and_list() {
 	now := time.utc().unix()
 
 	_ := s.store(MemoryRecord{
-		storage_key: 'doc_bm25'
-		content: 'distributed consensus raft leader election protocol'
-		title: 'Raft Notes'
-		tags: ['systems', 'consensus']
+		storage_key:     'doc_bm25'
+		content:         'distributed consensus raft leader election protocol'
+		title:           'Raft Notes'
+		tags:            ['systems', 'consensus']
 		conversation_id: 'conv_a'
-		record_type: 'memory'
-		stored_unix: now - 100
+		record_type:     'memory'
+		stored_unix:     now - 100
 	}) or { panic(err) }
 	_ := s.store(MemoryRecord{
-		storage_key: 'doc_code'
-		content: 'fix error code ERR_QUOTA_9941 in payment_gateway_v2'
-		title: 'Incident'
-		tags: ['ops']
+		storage_key:     'doc_code'
+		content:         'fix error code ERR_QUOTA_9941 in payment_gateway_v2'
+		title:           'Incident'
+		tags:            ['ops']
 		conversation_id: 'conv_a'
-		record_type: 'message'
-		stored_unix: now - 50
+		record_type:     'message'
+		stored_unix:     now - 50
 	}) or { panic(err) }
 	_ := s.store(MemoryRecord{
-		storage_key: 'doc_other'
-		content: 'go language routines and channels'
-		title: 'Go Notes'
-		tags: ['lang']
+		storage_key:     'doc_other'
+		content:         'go language routines and channels'
+		title:           'Go Notes'
+		tags:            ['lang']
 		conversation_id: 'conv_b'
-		record_type: 'memory'
-		stored_unix: now - 10
+		record_type:     'memory'
+		stored_unix:     now - 10
 	}) or { panic(err) }
 
 	// BM25 + RRF search
@@ -212,7 +213,7 @@ fn test_hybrid_search_and_list() {
 	assert listed[1].storage_key == 'doc_bm25'
 
 	tagged := s.list(MemoryFilter{
-		tag: 'ops'
+		tag:         'ops'
 		record_type: 'message'
 	}, 10)
 	assert tagged.len == 1
@@ -277,6 +278,25 @@ fn test_execute_memory_tool_parity() {
 		'c1')
 	assert del_res2.contains('"deleted":false')
 
+	// store_memory with empty/whitespace tags filters them out (kills memory_store.v:1353 > -> >=).
+	tag_res := s.execute_memory_tool('store_memory', '{"content":"alpha tenant note","tags":["","   ","real"]}',
+		'caller_conv')
+	parsed_tag := json2.decode[json2.Any](tag_res) or { panic(err) }
+	tag_key := (parsed_tag.as_map()['storage_key'] or { json2.Any('') }).str()
+	tag_rec := s.retrieve(tag_key) or { panic('expected tagged record') }
+	assert tag_rec.tags == ['real']
+
+	// search_stored_messages pins caller conv_id over mismatched JSON conversation_id
+	// (kills memory_store.v:865 != -> ==).
+	_ := s.execute_memory_tool('store_memory', '{"content":"alpha other tenant note"}',
+		'other_conv')
+	iso_res := s.execute_memory_tool('search_stored_messages', '{"query":"alpha","conversation_id":"other_conv","limit":10}',
+		'caller_conv')
+	iso_map := (json2.decode[json2.Any](iso_res) or { panic(err) }).as_map()
+	assert (iso_map['count'] or { json2.Any(0) }).int() == 1
+	iso_items := (iso_map['results'] or { json2.Any([]json2.Any{}) }).as_array()
+	assert (iso_items[0].as_map()['storage_key'] or { json2.Any('') }).str() == tag_key
+
 	// Unknown tool
 	unk_res := s.execute_memory_tool('nonexistent_tool', '{}', 'c1')
 	assert unk_res.contains('"success":false')
@@ -295,4 +315,166 @@ fn test_has_memory_tool_name() {
 	assert has_memory_tool_name(['retrieve_stored']) == true
 	assert has_memory_tool_name(['save_memory']) == true
 	assert has_memory_tool_name(['recall_memory']) == true
+}
+
+fn test_concurrent_writer_and_compact_torture() {
+	tmp_dir := os.join_path(os.temp_dir(), 'v_mem_store_compact_race_${time.utc().unix_nano()}')
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	mut s := new_native_memory_store(tmp_dir) or { panic(err) }
+	defer {
+		s.close()
+	}
+	s.max_entries = 8
+	now := time.utc().unix()
+	seed_count := 40
+	for i in 0 .. seed_count {
+		_ := s.store(MemoryRecord{
+			storage_key: 'seed_${i}'
+			content:     'seed_val_${i}'
+			stored_unix: now
+			ttl_sec:     3600
+		}) or { panic(err) }
+	}
+	// Verify exact byte offsets and fail-closed JSON decode in apply_wal_delta_offsets.
+	l0 := '{"storage_key":"a","content":"1"}\n'
+	l1 := '{"storage_key":"b","content":"1"}\n'
+	l2 := '{"storage_key":"a","deleted":true}\n'
+	l3 := '{"storage_key":"b","content":"2"}\n'
+	l4 := '{"storage_key":"c","content":"1"}\n'
+	l5 := '{"storage_key":"c","deleted":true}\n'
+	l6 := '{"storage_key":"c","content":"3"}\n'
+	mut test_offsets := map[string]i64{}
+	delta_sample := l0 + l1 + l2 + l3 + l4 + l5 + l6
+	apply_wal_delta_offsets(delta_sample, 100, mut test_offsets) or { panic(err) }
+	assert 'a' !in test_offsets
+	assert test_offsets['b'] == 100 + i64(l0.len + l1.len + l2.len)
+	assert test_offsets['c'] == 100 + i64(l0.len + l1.len + l2.len + l3.len + l4.len + l5.len)
+	if _ := apply_wal_delta_offsets('{not_json}\n', 0, mut test_offsets) {
+		assert false, 'expected corrupt delta record to fail closed'
+	}
+
+	num_writers := 4
+	per_writer := 35
+	mut stop_flag := stdatomic.new_atomic(i64(0))
+	mut compact_errs := stdatomic.new_atomic(i64(0))
+	mut compact_runs := stdatomic.new_atomic(i64(0))
+	mut read_errs := stdatomic.new_atomic(i64(0))
+
+	mut compactors := []thread{}
+	for _ in 0 .. 2 {
+		compactors << spawn fn [mut s, stop_flag, compact_errs, compact_runs] () {
+			for stop_flag.load() == 0 {
+				_ = s.compact() or {
+					compact_errs.add(1)
+					0
+				}
+				compact_runs.add(1)
+			}
+		}()
+	}
+
+	mut readers := []thread{}
+	readers << spawn fn [mut s, stop_flag, seed_count, read_errs] () {
+		mut idx := 0
+		for stop_flag.load() == 0 && idx < 4000 {
+			k := 'seed_${idx % seed_count}'
+			rec := s.retrieve(k) or {
+				read_errs.add(1)
+				MemoryRecord{}
+			}
+			if rec.content != 'seed_val_${idx % seed_count}' {
+				read_errs.add(1)
+			}
+			idx++
+		}
+	}()
+
+	mut writers := []thread{}
+	for wid in 0 .. num_writers {
+		writers << spawn fn [mut s, wid, per_writer, now] () {
+			for i in 0 .. per_writer {
+				key := 'w${wid}_${i}'
+				_ := s.store(MemoryRecord{
+					storage_key: key
+					content:     'v1_${wid}_${i}'
+					stored_unix: now
+					ttl_sec:     3600
+				}) or { panic(err) }
+				if i % 2 == 0 {
+					_ := s.store(MemoryRecord{
+						storage_key: key
+						content:     'v2_${wid}_${i}'
+						stored_unix: now
+						ttl_sec:     3600
+					}) or { panic(err) }
+				}
+				if i % 3 == 0 {
+					assert s.delete(key) == true
+					if i % 6 == 0 {
+						_ := s.store(MemoryRecord{
+							storage_key: key
+							content:     'v3_${wid}_${i}'
+							stored_unix: now
+							ttl_sec:     3600
+						}) or { panic(err) }
+					}
+				}
+			}
+		}()
+	}
+	writers.wait()
+	stop_flag.store(1)
+	compactors.wait()
+	readers.wait()
+	assert compact_errs.load() == 0
+	assert read_errs.load() == 0
+	assert compact_runs.load() >= 1
+	assert s.compact_delta_replays >= 1, 'expected at least one concurrent compact delta replay'
+
+	mut expected_live := seed_count
+	for wid in 0 .. num_writers {
+		for i in 0 .. per_writer {
+			if !(i % 3 == 0 && i % 6 != 0) {
+				expected_live++
+			}
+		}
+	}
+	final_kept := s.compact() or { panic(err) }
+	assert final_kept == expected_live
+
+	// Verify live in-memory + cold WAL retrieval AND fresh reopen parity.
+	mut s2 := new_native_memory_store(tmp_dir) or { panic(err) }
+	defer {
+		s2.close()
+	}
+	for i in 0 .. seed_count {
+		k := 'seed_${i}'
+		r1 := s.retrieve(k) or { panic('lost seed key ${k} live') }
+		r2 := s2.retrieve(k) or { panic('lost seed key ${k} after reload') }
+		assert r1.content == 'seed_val_${i}'
+		assert r2.content == 'seed_val_${i}'
+	}
+	for wid in 0 .. num_writers {
+		for i in 0 .. per_writer {
+			k := 'w${wid}_${i}'
+			if i % 3 == 0 && i % 6 != 0 {
+				assert s.retrieve(k) == none, 'deleted key ${k} resurrected live'
+				assert s2.retrieve(k) == none, 'deleted key ${k} resurrected on reload'
+			} else {
+				want := if i % 6 == 0 {
+					'v3_${wid}_${i}'
+				} else if i % 2 == 0 {
+					'v2_${wid}_${i}'
+				} else {
+					'v1_${wid}_${i}'
+				}
+				r1 := s.retrieve(k) or { panic('lost live key ${k}') }
+				r2 := s2.retrieve(k) or { panic('lost reloaded key ${k}') }
+				assert r1.content == want, 'live mismatch for ${k}: got ${r1.content}, want ${want}'
+				assert r2.content == want, 'reload mismatch for ${k}: got ${r2.content}, want ${want}'
+			}
+		}
+	}
 }

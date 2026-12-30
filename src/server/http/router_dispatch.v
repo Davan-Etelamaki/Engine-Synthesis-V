@@ -290,31 +290,25 @@ fn canonical_trace_route_template(path string) string {
 			return path
 		}
 		else {
-			if path.starts_with('/admin/assets/') {
-				return '/admin/assets/*'
+			return if path.starts_with('/admin/assets/') {
+				'/admin/assets/*'
+			} else if path.starts_with('/v1/models/') {
+				'/v1/models/:id'
+			} else if path.starts_with('/v1/cache/run/') {
+				'/v1/cache/run/:id'
+			} else if path.starts_with('/slots/') {
+				'/slots/:id'
+			} else if path.starts_with('/v1/responses/') {
+				'/v1/responses/:id'
+			} else if path.starts_with('/v1/image/') {
+				'/v1/image/*'
+			} else if path.starts_with('/v1/images/') {
+				'/v1/images/*'
+			} else if path.starts_with('/sdapi/') {
+				'/sdapi/*'
+			} else {
+				'/unmatched'
 			}
-			if path.starts_with('/v1/models/') {
-				return '/v1/models/:id'
-			}
-			if path.starts_with('/v1/cache/run/') {
-				return '/v1/cache/run/:id'
-			}
-			if path.starts_with('/slots/') {
-				return '/slots/:id'
-			}
-			if path.starts_with('/v1/responses/') {
-				return '/v1/responses/:id'
-			}
-			if path.starts_with('/v1/image/') {
-				return '/v1/image/*'
-			}
-			if path.starts_with('/v1/images/') {
-				return '/v1/images/*'
-			}
-			if path.starts_with('/sdapi/') {
-				return '/sdapi/*'
-			}
-			return '/unmatched'
 		}
 	}
 }
@@ -328,8 +322,21 @@ fn is_readonly_poll_path(method nhttp.Method, path string) bool {
 }
 
 fn fast_trace_route_label(method nhttp.Method, path string) string {
-	if method == .get && is_readonly_poll_path(method, path) {
-		return 'GET ${path}'
+	if method == .get {
+		match path {
+			'/health' { return 'GET /health' }
+			'/metrics' { return 'GET /metrics' }
+			'/v1/telemetry' { return 'GET /v1/telemetry' }
+			'/v1/status' { return 'GET /v1/status' }
+			'/props' { return 'GET /props' }
+			'/api/expert-heat' { return 'GET /api/expert-heat' }
+			'/ready' { return 'GET /ready' }
+			'/health/ready' { return 'GET /health/ready' }
+			'/health/live' { return 'GET /health/live' }
+			'/health/startup' { return 'GET /health/startup' }
+			'/ping' { return 'GET /ping' }
+			else {}
+		}
 	}
 	return '${method.str()} ${canonical_trace_route_template(path)}'
 }
@@ -572,30 +579,27 @@ pub fn (h &Handler) check_loopback_dns_rebinding(req nhttp.Request, _path string
 		return true
 	}
 	mut h_port := -1
-	if host_hdr := req.header.get(.host) {
-		_, parsed_hp, ok := parse_loopback_host_port(host_hdr)
-		if !ok {
-			return false
-		}
+	host_vals := req.header.values(.host)
+	if host_vals.len > 1 {
+		return false
+	}
+	if host_vals.len == 1 {
+		_, parsed_hp, ok := parse_loopback_host_port(host_vals[0])
 		h_port = parsed_hp
-		if bind_port > 0 {
-			eff_h_port := if h_port > 0 { h_port } else { 80 }
-			if eff_h_port != bind_port {
-				return false
-			}
+		if !ok || (bind_port > 0 && (if h_port > 0 { h_port } else { 80 }) != bind_port) {
+			return false
 		}
 	} else if req.version == .v1_1 {
 		return false
 	}
-	if orig_hdr := req.header.get(.origin) {
-		_, o_port, ok := parse_loopback_host_port(orig_hdr)
-		if !ok {
-			return false
-		}
-		if bind_port > 0 && o_port > 0 && o_port != bind_port {
-			return false
-		}
-		if h_port > 0 && o_port > 0 && o_port != h_port {
+	orig_vals := req.header.values(.origin)
+	if orig_vals.len > 1 {
+		return false
+	}
+	if orig_vals.len == 1 {
+		_, o_port, ok := parse_loopback_host_port(orig_vals[0])
+		if !ok || (bind_port > 0 && o_port > 0 && o_port != bind_port)
+			|| (h_port > 0 && o_port > 0 && o_port != h_port) {
 			return false
 		}
 	}
@@ -1286,7 +1290,11 @@ pub fn (mut h Handler) handle_route(req nhttp.Request, path string, query map[st
 
 pub fn (mut h Handler) live_cidr_rules() []security.CidrRule {
 	h.mu.@lock()
-	rules := h.security_st.cidr_rules.clone()
+	rules := if h.security_st.cidr_rules.len == 0 {
+		[]security.CidrRule{}
+	} else {
+		h.security_st.cidr_rules.clone()
+	}
 	h.mu.unlock()
 	return rules
 }

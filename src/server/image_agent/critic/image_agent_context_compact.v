@@ -3,10 +3,10 @@
 // code-written Action Ledger and 2-turn cooldown, silent-truncation detection,
 // and 5-bucket session token ledger.
 module critic
+
 import server.infra
 import server.prompt_assist
 import server.wire
-
 import contracts
 import diffusion.core
 import json2
@@ -43,15 +43,15 @@ pub:
 
 pub struct AgentContextCompactor {
 pub mut:
-	context_window      int = agent_default_context_window
-	max_output_tokens   int = agent_default_max_output_tokens
-	cooldown_until_turn int
-	overflow_stage      int
-	compactions_run     int
+	context_window       int = agent_default_context_window
+	max_output_tokens    int = agent_default_max_output_tokens
+	cooldown_until_turn  int
+	overflow_stage       int
+	compactions_run      int
 	elisions_run         int
 	ledger               []AgentActionLedgerEntry
 	split_tool_media_fn  fn (string, string, []string, int) !contracts.SyntheticMediaSplit = unsafe { nil }
-	lookup_model_arch_fn fn (string) string                                                = unsafe { nil }
+	lookup_model_arch_fn fn (string) string = unsafe { nil }
 }
 
 pub struct AgentCompactionOutcome {
@@ -386,6 +386,10 @@ pub fn merge_adjacent_agent_user_messages(msgs []ImageAgentMessage) []ImageAgent
 // (b) latest working image, and (c) all pinned:true reference images, attaching
 // any missing ones to the anchor/compacted user message.
 fn rescue_evicted_agent_images(orig_msgs []ImageAgentMessage, kept_start int, mut compacted []ImageAgentMessage) {
+	rescue_evicted_agent_images_ex(orig_msgs, kept_start, true, mut compacted)
+}
+
+fn rescue_evicted_agent_images_ex(orig_msgs []ImageAgentMessage, kept_start int, include_latest bool, mut compacted []ImageAgentMessage) {
 	if orig_msgs.len == 0 || kept_start <= 0 || compacted.len == 0 {
 		return
 	}
@@ -426,7 +430,7 @@ fn rescue_evicted_agent_images(orig_msgs []ImageAgentMessage, kept_start int, mu
 		}
 	}
 	mut rescued := []ImageAgentAttachment{}
-	if orig_att.b64.len > 0 && !present[orig_att.b64] {
+	if orig_att.b64.len > 0 && (include_latest || orig_preferred) && !present[orig_att.b64] {
 		present[orig_att.b64] = true
 		rescued << orig_att
 	}
@@ -442,7 +446,7 @@ fn rescue_evicted_agent_images(orig_msgs []ImageAgentMessage, kept_start int, mu
 			}
 		}
 	}
-	if latest_att.b64.len > 0 && !present[latest_att.b64] {
+	if include_latest && latest_att.b64.len > 0 && !present[latest_att.b64] {
 		present[latest_att.b64] = true
 		rescued << latest_att
 	}
@@ -700,9 +704,225 @@ pub fn (mut c AgentContextCompactor) compact_messages_with_offload(mut msgs []Im
 	}
 }
 
+struct AgentExchangeRange {
+	start int
+	end   int // exclusive
+}
+
+fn format_agent_omission_note(omitted_exchanges int, omitted_msgs int) string {
+	return '[omitted ${omitted_exchanges} earlier exchange(s) (${omitted_msgs} message(s)) to fit budget]'
+}
+
+fn group_atomic_exchanges(msgs []ImageAgentMessage, start_idx int) []AgentExchangeRange {
+	mut ranges := []AgentExchangeRange{}
+	mut i := start_idx
+	for i < msgs.len {
+		mut j := i + 1
+		for j < msgs.len {
+			prev := msgs[j - 1]
+			cur := msgs[j]
+			if !is_atomic_continuation_pair(&prev, &cur) {
+				break
+			}
+			j++
+		}
+		ranges << AgentExchangeRange{
+			start: i
+			end:   j
+		}
+		i = j
+	}
+	return ranges
+}
+
+// drop_exchanges_atomic_with_omission_reserve reserves worst-case omission-note tokens
+// before greedily keeping the newest atomic exchanges, rescues ORIGINAL and pinned:true
+// images onto the anchor, and re-verifies the actual merged transcript against target_tokens.
+fn drop_exchanges_atomic_with_omission_reserve(mut msgs []ImageAgentMessage, sys_prompt_tokens int, target_tokens int) int {
+	if msgs.len <= 1 || target_tokens <= 0 {
+		return 0
+	}
+	if sys_prompt_tokens + estimate_messages_tokens(msgs) <= target_tokens {
+		return 0
+	}
+	// Never split msgs[0] (e.g., assistant(tool_calls) or Image N label) from its continuation.
+	mut start_idx := 1
+	for start_idx < msgs.len {
+		prev := msgs[start_idx - 1]
+		cur := msgs[start_idx]
+		if !is_atomic_continuation_pair(&prev, &cur) {
+			break
+		}
+		start_idx++
+	}
+	if start_idx >= msgs.len {
+		return 0
+	}
+	exchanges := group_atomic_exchanges(msgs, start_idx)
+	if exchanges.len == 0 {
+		return 0
+	}
+	anchor_tokens := estimate_messages_tokens(msgs[..start_idx])
+	worst_note := format_agent_omission_note(exchanges.len, msgs.len - start_idx)
+	// +4 tokens cover merge separator newlines across up to two user-message merges.
+	worst_note_tokens := estimate_agent_text_tokens(worst_note) + 4
+	available_for_tail := target_tokens - sys_prompt_tokens - anchor_tokens - worst_note_tokens
+	mut keep_from_ex := exchanges.len
+	mut tail_tokens := 0
+	if available_for_tail >= 0 {
+		for ei := exchanges.len - 1; ei >= 0; ei-- {
+			ex := exchanges[ei]
+			ex_toks := estimate_messages_tokens(msgs[ex.start..ex.end])
+			if tail_tokens + ex_toks <= available_for_tail {
+				tail_tokens += ex_toks
+				keep_from_ex = ei
+			} else {
+				break
+			}
+		}
+	}
+	if keep_from_ex == 0 {
+		return 0
+	}
+	for {
+		dropped_ex := keep_from_ex
+		dropped_msgs := exchanges[keep_from_ex - 1].end - start_idx
+		tail_start := if keep_from_ex < exchanges.len {
+			exchanges[keep_from_ex].start
+		} else {
+			msgs.len
+		}
+		note := format_agent_omission_note(dropped_ex, dropped_msgs)
+		mut with_note := []ImageAgentMessage{}
+		with_note << msgs[..start_idx]
+		with_note << ImageAgentMessage{
+			role:    'user'
+			content: note
+		}
+		if tail_start < msgs.len {
+			with_note << msgs[tail_start..]
+		}
+		rescue_evicted_agent_images(msgs, tail_start, mut with_note)
+		merged_with_note := merge_adjacent_agent_user_messages(with_note)
+		if sys_prompt_tokens + estimate_messages_tokens(merged_with_note) <= target_tokens {
+			msgs = merged_with_note.clone()
+			return dropped_ex
+		}
+		if keep_from_ex < exchanges.len {
+			keep_from_ex++
+			continue
+		}
+		// All droppable exchanges are gone; omit the note and do not rescue unpinned LATEST media.
+		mut no_note := []ImageAgentMessage{}
+		no_note << msgs[..start_idx]
+		rescue_evicted_agent_images_ex(msgs, tail_start, false, mut no_note)
+		msgs = merge_adjacent_agent_user_messages(no_note)
+		return dropped_ex
+	}
+	return 0
+}
+
+// strip_media_for_payload_overflow removes embedded image payloads without shrinking
+// context_window or burning overflow_stage. When preserve_anchor_and_pinned is true,
+// the single preferred ORIGINAL/Current canvas anchor (or first unpinned image in msgs[0])
+// and all pinned:true references are retained.
+fn strip_media_for_payload_overflow(mut msgs []ImageAgentMessage, preserve_anchor_and_pinned bool) int {
+	mut pref_msg := -1
+	mut pref_img := -1
+	if preserve_anchor_and_pinned {
+		for mi, m in msgs {
+			for ii, img in m.images {
+				if img.b64.len == 0 || img.pinned {
+					continue
+				}
+				lbl := img.label.trim_space()
+				if lbl.starts_with('ORIGINAL') || lbl.starts_with('Current canvas') {
+					pref_msg = mi
+					pref_img = ii
+					break
+				}
+			}
+			if pref_msg >= 0 {
+				break
+			}
+		}
+		if pref_msg < 0 && msgs.len > 0 {
+			for ii, img in msgs[0].images {
+				if img.b64.len > 0 && !img.pinned {
+					pref_msg = 0
+					pref_img = ii
+					break
+				}
+			}
+		}
+	}
+	mut stripped := 0
+	for i := 0; i < msgs.len; i++ {
+		if msgs[i].images.len == 0 {
+			continue
+		}
+		mut kept_imgs := []ImageAgentAttachment{}
+		mut removed_here := 0
+		for ii, img in msgs[i].images {
+			if img.b64.len == 0 {
+				continue
+			}
+			keep_img := preserve_anchor_and_pinned
+				&& (img.pinned || (i == pref_msg && ii == pref_img))
+			if keep_img {
+				kept_imgs << img
+			} else {
+				removed_here++
+			}
+		}
+		if removed_here > 0 {
+			stripped += removed_here
+			note := '[omitted ${removed_here} media attachment(s) for payload size]'
+			new_content := if msgs[i].content.trim_space().len > 0 {
+				'${msgs[i].content}\n${note}'
+			} else {
+				note
+			}
+			msgs[i] = ImageAgentMessage{
+				role:         msgs[i].role
+				tool_call_id: msgs[i].tool_call_id
+				content:      new_content
+				reasoning:    msgs[i].reasoning
+				tool_calls:   msgs[i].tool_calls
+				images:       kept_imgs
+			}
+		}
+	}
+	return stripped
+}
+
 // Stage 4: Dynamic overflow / silent-truncation recovery.
 pub fn (mut c AgentContextCompactor) recover_from_overflow(mut msgs []ImageAgentMessage, sys_prompt_tokens int, current_turn int, stated_limit int) AgentCompactionOutcome {
+	return c.recover_from_overflow_class(mut msgs, sys_prompt_tokens, current_turn, stated_limit,
+		false)
+}
+
+// Two-class overflow ladder:
+// Class 1 (is_payload_too_large=true, e.g. HTTP 413): strip media first without burning
+// overflow_stage or shrinking context_window.
+// Class 2 (context-window overflow): shrink context_window, increment overflow_stage,
+// compact, and enforce atomic exchange drop with worst-case omission-note reservation.
+pub fn (mut c AgentContextCompactor) recover_from_overflow_class(mut msgs []ImageAgentMessage, sys_prompt_tokens int, current_turn int, stated_limit int, is_payload_too_large bool) AgentCompactionOutcome {
 	est := sys_prompt_tokens + estimate_messages_tokens(msgs)
+	if is_payload_too_large {
+		mut stripped := strip_media_for_payload_overflow(mut msgs, true)
+		if stripped == 0 {
+			stripped = strip_media_for_payload_overflow(mut msgs, false)
+		}
+		if stripped > 0 {
+			return AgentCompactionOutcome{
+				stage_applied: 4
+				tokens_before: est
+				tokens_after:  sys_prompt_tokens + estimate_messages_tokens(msgs)
+				should_stop:   false
+			}
+		}
+	}
 	if stated_limit > 0 && stated_limit < c.context_window {
 		c.context_window = stated_limit
 	} else {
@@ -723,10 +943,15 @@ pub fn (mut c AgentContextCompactor) recover_from_overflow(mut msgs []ImageAgent
 	// Bypass cooldown during emergency overflow recovery.
 	c.cooldown_until_turn = 0
 	res := c.compact_messages(mut msgs, sys_prompt_tokens, current_turn)
+	eff_target := c.effective_threshold_tokens()
+	target := if stated_limit > 0 && stated_limit < eff_target { stated_limit } else { eff_target }
+	if sys_prompt_tokens + estimate_messages_tokens(msgs) > target {
+		_ = drop_exchanges_atomic_with_omission_reserve(mut msgs, sys_prompt_tokens, target)
+	}
 	return AgentCompactionOutcome{
 		stage_applied:   if res.stage_applied > 0 { res.stage_applied } else { 4 }
 		tokens_before:   est
-		tokens_after:    res.tokens_after
+		tokens_after:    sys_prompt_tokens + estimate_messages_tokens(msgs)
 		ledger_rendered: res.ledger_rendered
 		should_stop:     false
 	}

@@ -1,8 +1,8 @@
-// Scope: Anthropic /v1/messages SSE streaming state-machine regression tests.
-// Targets: anthropic_messages.v (emit_anthropic_stream_delta) suppressed tool-call
-//   flush (Bug #3) and back-to-back streamed tool-call boundary handling (Bug #4).
+// Scope: Anthropic /v1/messages SSE streaming state-machine and StreamDelta.error_code tests.
+// Targets: anthropic_messages.v (handle_anthropic_messages, stream_anthropic_messages_map,
+//   emit_anthropic_stream_delta_with_sig) suppressed/back-to-back tools and strict error_code allowlist.
 // Invariants: buffered thinking/text events are never dropped on suppressed tool calls,
-//   and back-to-back td.is_start cleanly closes the prior tool call before starting or suppressing the next.
+//   back-to-back td.is_start closes prior calls cleanly, and only allowlisted error codes emit (H154/Rule 43).
 module integration
 
 import json2
@@ -11,7 +11,9 @@ import strings
 import time
 import tokenizer
 import cognition.parser
+import config
 import contracts
+import net.http
 import scheduler
 import server.infra
 import server.protocols.anthropic
@@ -522,4 +524,247 @@ fn test_anthropic_sig_secret_env_min_length() {
 		thinking_sig_key: good_key
 	}) or { panic(err) }
 	assert got == good_key.bytes()
+}
+
+fn make_anth_error_test_ctx(mut cs config.ConfigStore, req_id_st &infra.RequestIdStateBox) anthropic.AnthropicCtx {
+	hooks := scheduler.build_cognition_protocol_hooks()
+	return anthropic.AnthropicCtx{
+		cfg_store:                       &cs
+		req_id_state:                    req_id_st
+		cognition_ops:                   hooks
+		tool_parser_hooks:               make_anth_tool_parser_hooks()
+		canonicalize_tools_fn:           fn (tools []tokenizer.ChatTool) []tokenizer.ChatTool {
+			return tools
+		}
+		resolve_loop_decision_fn:        fn (_ int, _ bool, _ bool, _ int, _ ?bool) contracts.LoopDecision {
+			return contracts.LoopDecision{}
+		}
+		parse_request_budget_extras_fn:  fn (_ map[string]json2.Any, _ map[int]f32, _ bool, _ int) !infra.RequestForwardExtras {
+			return infra.RequestForwardExtras{}
+		}
+		apply_output_security_guards_fn: fn (_ map[string]json2.Any, _ string, _ string, text string, _ []contracts.ParsedToolCall, _ string) (string, bool) {
+			return text, true
+		}
+		next_hex_id_fn:                  fn (pfx string) !string {
+			return '${pfx}_errtest'
+		}
+	}
+}
+
+fn test_anthropic_stream_delta_error_code_sanitized_stream_and_nonstream() {
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		served_name: 'test-model'
+		max_seq_len: 1024
+	})
+	req_id_st := infra.new_request_id_state_box()
+	mut ctx := make_anth_error_test_ctx(mut cs, req_id_st)
+
+	// 1. Positive non-stream control: empty error_code returns HTTP 200.
+	ctx.run_scheduled_request_with_cache_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, string, int) {
+		return [contracts.StreamDelta{
+			content: 'ok'
+		}], 2, 1, 0, 0, 'stop', -1, '', 0
+	}
+	r_pos := anthropic.handle_anthropic_messages(mut ctx, http.Request{
+		method: .post
+		data:   '{"model":"test-model","messages":[{"role":"user","content":"hi"}]}'
+	})
+	assert r_pos.status_code == 200 && r_pos.body.contains('"ok"')
+
+	// 2. Non-stream error_code fails closed with HTTP 502 and strict allowlist (zero raw payload fragments).
+	ctx.run_scheduled_request_with_cache_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, string, int) {
+		return [contracts.StreamDelta{
+			error_code: 'tool_call_truncated:<secret prompt>\n'
+		}], 2, 1, 0, 0, 'stop', -1, '', 0
+	}
+	r_ns := anthropic.handle_anthropic_messages(mut ctx, http.Request{
+		method: .post
+		data:   '{"model":"test-model","messages":[{"role":"user","content":"hi"}]}'
+	})
+	assert r_ns.status_code == 502
+	assert r_ns.body.contains('Stream parser error: stream_parser_error')
+	assert !r_ns.body.contains('secret') && !r_ns.body.contains('prompt')
+	assert !r_ns.body.contains('<') && !r_ns.body.contains('>') && !r_ns.body.contains('\\n')
+
+	// 2b. Exact allowlisted producer codes pass through verbatim.
+	for ok_code in ['tool_call_truncated', 'tool_call_truncated:131072', 'tool_call_repetition_loop',
+		'content_repetition_loop:repeated_block', 'thinking_repetition_loop:repeated_tail'] {
+		if ok_code == 'tool_call_truncated' {
+			ctx.run_scheduled_request_with_cache_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, string, int) {
+				return [contracts.StreamDelta{
+					error_code: 'tool_call_truncated'
+				}], 2, 1, 0, 0, 'stop', -1, '', 0
+			}
+		} else if ok_code == 'tool_call_truncated:131072' {
+			ctx.run_scheduled_request_with_cache_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, string, int) {
+				return [contracts.StreamDelta{
+					error_code: 'tool_call_truncated:131072'
+				}], 2, 1, 0, 0, 'stop', -1, '', 0
+			}
+		} else if ok_code == 'tool_call_repetition_loop' {
+			ctx.run_scheduled_request_with_cache_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, string, int) {
+				return [contracts.StreamDelta{
+					error_code: 'tool_call_repetition_loop'
+				}], 2, 1, 0, 0, 'stop', -1, '', 0
+			}
+		} else if ok_code == 'content_repetition_loop:repeated_block' {
+			ctx.run_scheduled_request_with_cache_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, string, int) {
+				return [contracts.StreamDelta{
+					error_code: 'content_repetition_loop:repeated_block'
+				}], 2, 1, 0, 0, 'stop', -1, '', 0
+			}
+		} else {
+			ctx.run_scheduled_request_with_cache_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, string, int) {
+				return [contracts.StreamDelta{
+					error_code: 'thinking_repetition_loop:repeated_tail'
+				}], 2, 1, 0, 0, 'stop', -1, '', 0
+			}
+		}
+		r_allow := anthropic.handle_anthropic_messages(mut ctx, http.Request{
+			method: .post
+			data:   '{"model":"test-model","messages":[{"role":"user","content":"hi"}]}'
+		})
+		assert r_allow.status_code == 502 && r_allow.body.contains('Stream parser error: ${ok_code}')
+	}
+
+	// 3. Unknown / empty-after-sanitization / oversized error_code all collapse to stream_parser_error.
+	ctx.run_scheduled_request_with_cache_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, string, int) {
+		return [contracts.StreamDelta{
+			error_code: '< >\n'
+		}], 2, 1, 0, 0, 'stop', -1, '', 0
+	}
+	r_fb := anthropic.handle_anthropic_messages(mut ctx, http.Request{
+		method: .post
+		data:   '{"model":"test-model","messages":[{"role":"user","content":"hi"}]}'
+	})
+	assert r_fb.status_code == 502 && r_fb.body.contains('stream_parser_error')
+
+	ctx.run_scheduled_request_with_cache_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, string, int) {
+		return [contracts.StreamDelta{
+			error_code: 'tool_call_truncated:' + '9'.repeat(60)
+		}], 2, 1, 0, 0, 'stop', -1, '', 0
+	}
+	r_len := anthropic.handle_anthropic_messages(mut ctx, http.Request{
+		method: .post
+		data:   '{"model":"test-model","messages":[{"role":"user","content":"hi"}]}'
+	})
+	assert r_len.status_code == 502
+	assert r_len.body.contains('Stream parser error: stream_parser_error')
+
+	// 4a. handle_anthropic_messages stream=true with error_code on delta[0] returns HTTP 502 before message_start.
+	ctx.run_scheduled_request_with_cache_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, string, int) {
+		return [contracts.StreamDelta{
+			error_code: 'tool_call_truncated:131072'
+		}], 2, 1, 0, 0, 'stop', -1, '', 0
+	}
+	r_sse0 := anthropic.handle_anthropic_messages(mut ctx, http.Request{
+		method: .post
+		data:   '{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}]}'
+	})
+	assert r_sse0.status_code == 502
+	assert !r_sse0.body.contains('message_start')
+	assert r_sse0.body.contains('tool_call_truncated:131072')
+
+	// 4a2. Suppressed tool delta followed by error_code still returns HTTP 502 before message_start.
+	ctx.run_scheduled_request_with_cache_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, string, int) {
+		return [
+			contracts.StreamDelta{
+				tool_call: contracts.ParsedToolCall{
+					name: 'get_weather'
+					args: {
+						'city': 'NYC'
+					}
+				}
+			},
+			contracts.StreamDelta{
+				error_code: 'tool_call_repetition_loop'
+			},
+		], 2, 1, 0, 0, 'stop', -1, '', 0
+	}
+	r_sse_sup := anthropic.handle_anthropic_messages(mut ctx, http.Request{
+		method: .post
+		data:   '{"model":"test-model","stream":true,"tool_choice":{"type":"none"},"messages":[{"role":"user","content":"hi"}]}'
+	})
+	assert r_sse_sup.status_code == 502
+	assert !r_sse_sup.body.contains('message_start')
+	assert r_sse_sup.body.contains('tool_call_repetition_loop')
+
+	// 4b. handle_anthropic_messages stream=true closes prior thinking block (with signature_delta) and emits in-band SSE event: error (H154).
+	ctx.run_scheduled_request_with_cache_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, string, int) {
+		return [
+			contracts.StreamDelta{
+				reasoning: 'checking'
+			},
+			contracts.StreamDelta{
+				error_code: 'content_repetition_loop:<bad>\n'
+			},
+		], 2, 1, 0, 0, 'stop', -1, '', 0
+	}
+	r_sse := anthropic.handle_anthropic_messages(mut ctx, http.Request{
+		method: .post
+		data:   '{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}]}'
+	})
+	assert r_sse.status_code == 200
+	assert r_sse.body.contains('"type":"signature_delta"')
+	assert r_sse.body.contains('"type":"content_block_stop","index":0')
+	assert r_sse.body.contains('event: error')
+	assert r_sse.body.contains('Stream parser error: stream_parser_error')
+	assert !r_sse.body.contains('bad')
+	assert !r_sse.body.contains('event: message_stop')
+
+	// 5. stream_anthropic_messages_map post-flush emits single event: error (no duplicate on finish_reason=error).
+	{
+		mut listener, mut cli, mut srv := anth_loopback_pair()
+		defer {
+			cli.close() or {}
+			listener.close() or {}
+		}
+		ctx.stream_scheduled_request_with_cache_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras, on_start fn (int) bool, on_delta fn (contracts.StreamDelta) bool) (int, int, int, int, string, int, string, int) {
+			assert on_start(2)
+			assert on_delta(contracts.StreamDelta{
+				content: 'chunk'
+			})
+			assert !on_delta(contracts.StreamDelta{
+				error_code: 'content_repetition_loop:<secret>\n'
+			})
+			return 2, 1, 0, 0, 'error', -1, '', 0
+		}
+		req_map := infra.decode_json_object('{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}]}') or {
+			panic(err)
+		}
+		anthropic.stream_anthropic_messages_map(mut ctx, req_map, mut srv)
+		srv.close() or {}
+		wire := anth_read_all(mut cli)
+		assert wire.contains('event: message_start')
+		assert wire.contains('"type":"content_block_stop","index":0')
+		assert wire.count('event: error') == 1
+		assert wire.contains('Stream parser error: stream_parser_error')
+		assert !wire.contains('secret')
+		assert !wire.contains('event: message_stop')
+	}
+
+	// 6. stream_anthropic_messages_map pre-headers emits HTTP 502 JSON error with strict allowlist.
+	{
+		mut listener, mut cli, mut srv := anth_loopback_pair()
+		defer {
+			cli.close() or {}
+			listener.close() or {}
+		}
+		ctx.stream_scheduled_request_with_cache_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras, _ fn (int) bool, on_delta fn (contracts.StreamDelta) bool) (int, int, int, int, string, int, string, int) {
+			assert !on_delta(contracts.StreamDelta{
+				error_code: 'thinking_repetition_loop:<raw>\n'
+			})
+			return 2, 1, 0, 0, 'error', -1, '', 0
+		}
+		req_map := infra.decode_json_object('{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}]}') or {
+			panic(err)
+		}
+		anthropic.stream_anthropic_messages_map(mut ctx, req_map, mut srv)
+		srv.close() or {}
+		wire := anth_read_all(mut cli)
+		assert wire.contains('502')
+		assert wire.contains('Stream parser error: stream_parser_error')
+		assert !wire.contains('raw')
+		assert !wire.contains('event: error')
+	}
 }

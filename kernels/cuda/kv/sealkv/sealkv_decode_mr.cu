@@ -1,6 +1,7 @@
 // Multi-row shared-KV SealKV decode and accepted-path KV compaction kernels.
 
 #include "sealkv_decode_internal.cuh"
+#include "common/es_nvfp4_4over6.cuh"
 
 using namespace es_internal_sealkv;
 
@@ -692,8 +693,8 @@ __global__ __launch_bounds__(128) void kv_compact_accepted_path_kernel(
                         kamax = fmaxf(kamax, fabsf(kv[e]));
                         vamax = fmaxf(vamax, fabsf(vv[e]));
                     }
-                    __nv_fp8_e4m3 ks = __nv_fp8_e4m3(fminf(kamax / 6.0f, 448.0f));
-                    __nv_fp8_e4m3 vs = __nv_fp8_e4m3(fminf(vamax / 6.0f, 448.0f));
+                    __nv_fp8_e4m3 ks = __nv_fp8_e4m3(fminf(es_internal::es_fdiv6_rn_fast(kamax), 448.0f));
+                    __nv_fp8_e4m3 vs = __nv_fp8_e4m3(fminf(es_internal::es_fdiv6_rn_fast(vamax), 448.0f));
                     float kden = ((float)ks == 0.0f) ? 1.0f : (float)ks;
                     float vden = ((float)vs == 0.0f) ? 1.0f : (float)vs;
                     lk_sc[tok_sc_base + blk] = ks;
@@ -747,7 +748,7 @@ __global__ void nvfp4_paged_decode_splitkv_kernel(
     int ty = threadIdx.y;
 
     int seqlen = desc.d_cache_seqlens[row] + desc.extra_tokens;
-    const int64_t q_base = (int64_t)row * num_q_heads * head_dim + qh * head_dim;
+    const int64_t q_base = ((int64_t)row * num_q_heads + qh) * head_dim;
     if (seqlen <= 0) {
         if (ty == 0) {
             for (int d = lane; d < head_dim; d += 32) {
@@ -920,12 +921,12 @@ __global__ void nvfp4_paged_decode_kernel(
     int seqlen = desc.d_cache_seqlens[row] + desc.extra_tokens;
     if (seqlen <= 0) {
         if (active_d) {
-            out[(int64_t)row * num_q_heads * head_dim + qh * head_dim + d] = __float2half(0.0f);
+            out[((int64_t)row * num_q_heads + qh) * head_dim + d] = __float2half(0.0f);
         }
         return;
     }
 
-    float qv = active_d ? __half2float(q[(int64_t)row * num_q_heads * head_dim + qh * head_dim + d]) : 0.0f;
+    float qv = active_d ? __half2float(q[((int64_t)row * num_q_heads + qh) * head_dim + d]) : 0.0f;
     sm_scale *= 1.4426950408889634f;
     float m_max = -1e30f, l_sum = 0.0f;
     float o_acc = 0.0f;
@@ -954,8 +955,8 @@ __global__ void nvfp4_paged_decode_kernel(
                     kv = __half2float(sealkv_fp16[k_off]);
                     vv = __half2float(sealkv_fp16[v_off]);
                 } else {
-                    int64_t pk_off = ((int64_t)phys * page_size + t) * (num_kv_heads * (head_dim / 2)) + kvh * (head_dim / 2) + (d / 2);
-                    int64_t sc_off = ((int64_t)phys * page_size + t) * (num_kv_heads * blocks_per_head) + kvh * blocks_per_head + (d / 16);
+                    int64_t pk_off = ((int64_t)phys * page_size + t) * ((int64_t)num_kv_heads * (head_dim / 2)) + (int64_t)kvh * (head_dim / 2) + (d / 2);
+                    int64_t sc_off = ((int64_t)phys * page_size + t) * ((int64_t)num_kv_heads * blocks_per_head) + (int64_t)kvh * blocks_per_head + (d / 16);
                     half2 kd = decode_e2m1x2(k_nvfp4[pk_off]);
                     half2 vd = decode_e2m1x2(v_nvfp4[pk_off]);
                     float k_elem = (d & 1) ? __half2float(kd.y) : __half2float(kd.x);
@@ -975,7 +976,7 @@ __global__ void nvfp4_paged_decode_kernel(
         }
     }
     if (active_d) {
-        out[(int64_t)row * num_q_heads * head_dim + qh * head_dim + d] = __float2half(l_sum > 0.0f ? (o_acc / l_sum) : 0.0f);
+        out[((int64_t)row * num_q_heads + qh) * head_dim + d] = __float2half(l_sum > 0.0f ? (o_acc / l_sum) : 0.0f);
     }
 }
 
@@ -1143,6 +1144,9 @@ static es_status_t launch_nvfp4_paged_decode_mr_impl(
         sealkv_fp16, page_fp16_slot, desc, out, rows,
         num_q_heads, num_kv_heads, head_dim, page_size, sm_scale, stream);
     if (st != ES_OK || !fused_gate) return st;
+    if (static_cast<int64_t>(num_q_heads) * head_dim > INT32_MAX) {
+        return ES_ERR_INVALID_ARG;
+    }
     return es_attn_sigmoid_gate_suh_had_f16(
         out, gate_buf, o_suh, out_had, rows, num_q_heads * head_dim, stream);
 }

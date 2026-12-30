@@ -948,7 +948,6 @@ pub mut:
 	vocab_sig                          u64
 	vocab_trie                         contracts.VocabPrefixTreePort = contracts.VocabPrefixTreePort(&EmptyVocabPrefixTree{})
 	stop_ids                           []u32
-	api_monitor_mu                     sync.Mutex
 	api_monitor                        telemetry.ApiMonitorRing = telemetry.new_api_monitor_ring(128)
 	conn_fds_mu                        sync.Mutex
 	conn_fds                           map[u64]int
@@ -1083,16 +1082,10 @@ pub fn (mut st ServerInfraState) close_all() {
 }
 
 pub fn (mut st ServerInfraState) record_api_monitor(rec telemetry.ApiMonitorRecord) {
-	st.api_monitor_mu.@lock()
 	st.api_monitor.record(rec)
-	st.api_monitor_mu.unlock()
 }
 
 pub fn (mut st ServerInfraState) api_monitor_json() string {
-	st.api_monitor_mu.@lock()
-	defer {
-		st.api_monitor_mu.unlock()
-	}
 	return st.api_monitor.to_json()
 }
 

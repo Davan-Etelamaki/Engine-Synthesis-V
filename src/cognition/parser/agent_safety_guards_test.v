@@ -174,3 +174,25 @@ fn test_thompson_nfa_dangling_escape_and_start_anchor() {
 	}
 	assert idx0_nfa.search('').matched
 }
+
+fn test_nfa_git_flag_only_and_curl_dangling_x_boundaries() {
+	// Boundary for agent_safety_guards.v:737 (gi < raw_argv.len): when git flags consume
+	// all argv entries (gi == raw_argv.len), norm_seg must be 'git' (no trailing space).
+	git_exact_nfa := compile_thompson_nfa('^git$') or { panic(err) }
+	git_rule := CausalNfaRule{
+		rule_id: 'test_git_exact'
+		reason:  'git_exact'
+		nfa:     git_exact_nfa
+	}
+	dec_git := evaluate_immutable_nfa_rules('git -C /tmp', ['test_git_exact'], [git_rule]) or {
+		panic('expected exact git match when flags consume all argv entries')
+	}
+	assert dec_git.rule_id == 'test_git_exact'
+
+	// Boundary for agent_safety_guards.v:1138 (i + 2 < argv.len): trailing 'curl -X'
+	// (i + 2 == argv.len) must not index past argv.len.
+	mut g := new_causal_safety_guard()
+	assert g.evaluate_and_record('s-mut', 'web_fetch', 'https://example.com').kind == .allow
+	assert g.evaluate_and_record('s-mut', 'run_command', 'curl -X').kind == .allow
+	assert g.evaluate_and_record('s-mut', 'run_command', 'curl -X POST').rule_id == 'causal_network_taint_then_exfil'
+}

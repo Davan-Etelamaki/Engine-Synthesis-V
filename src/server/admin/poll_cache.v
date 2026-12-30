@@ -264,11 +264,11 @@ pub fn compute_poll_cache_key(slot int, cfg_epoch u64, kopts PollKeyOptions, ref
 	if kopts.include_p3_hist && refs.admin_st != unsafe { nil } {
 		mut admin_ref := unsafe { refs.admin_st }
 		mut p3 := p3_compat_state(mut admin_ref)
+		acc = poll_mix_u64(acc, stdatomic.load_u64(&p3.ttft_hist_count))
+		acc = poll_mix_u64(acc, stdatomic.load_u64(&p3.tpot_hist_count))
+		acc = poll_mix_u64(acc, stdatomic.load_u64(&p3.itl_hist_count))
+		acc = poll_mix_u64(acc, stdatomic.load_u64(&p3.queue_hist_count))
 		p3.mu.@lock()
-		acc = poll_mix_u64(acc, p3.ttft_hist_count)
-		acc = poll_mix_u64(acc, p3.tpot_hist_count)
-		acc = poll_mix_u64(acc, p3.itl_hist_count)
-		acc = poll_mix_u64(acc, p3.queue_hist_count)
 		acc = poll_mix_u64(acc, p3.slo_state.total_requests)
 		acc = poll_mix_u64(acc, p3.slo_state.total_errors)
 		p3.mu.unlock()

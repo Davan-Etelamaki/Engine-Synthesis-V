@@ -80,6 +80,7 @@ __global__ void nvfp4_paged_prefill_tiled_kernel(
     if (tile_kv_limit <= 0) {
         for (int r = warp_id; r < valid_q_rows; r += NUM_WARPS) {
             int tok_global = row_start + q_tile_start + r;
+            // Host bounds num_q_heads <= 65535 and head_dim <= 256 (qh * head_dim <= 16.8M).
             const int64_t out_base = (int64_t)tok_global * num_q_heads * head_dim + qh * head_dim;
             for (int d = lane; d < head_dim; d += 32) {
                 out[out_base + d] = __float2half(0.0f);
@@ -535,12 +536,12 @@ __global__ void nvfp4_paged_prefill_kernel(
     int kv_limit = prefix_len + q_tok + 1;  // Causal mask boundary
     if (kv_limit <= 0) {
         if (active_d) {
-            out[(int64_t)tok_global * num_q_heads * head_dim + qh * head_dim + d] = __float2half(0.0f);
+            out[((int64_t)tok_global * num_q_heads + qh) * head_dim + d] = __float2half(0.0f);
         }
         return;
     }
 
-    float qv = active_d ? __half2float(q[(int64_t)tok_global * num_q_heads * head_dim + qh * head_dim + d]) : 0.0f;
+    float qv = active_d ? __half2float(q[((int64_t)tok_global * num_q_heads + qh) * head_dim + d]) : 0.0f;
     float m_max = -1e30f;
     float l_sum = 0.0f;
     float o_acc = 0.0f;
@@ -566,8 +567,8 @@ __global__ void nvfp4_paged_prefill_kernel(
                     kv = __half2float(sealkv_fp16[((int64_t)fp16_slot * 2 + 0) * slot_plane_stride + tok_off]);
                     vv = __half2float(sealkv_fp16[((int64_t)fp16_slot * 2 + 1) * slot_plane_stride + tok_off]);
                 } else {
-                    int64_t pk_off = ((int64_t)phys * page_size + t) * (num_kv_heads * (head_dim / 2)) + kvh * (head_dim / 2) + (d / 2);
-                    int64_t sc_off = ((int64_t)phys * page_size + t) * (num_kv_heads * blocks_per_head) + kvh * blocks_per_head + (d / 16);
+                    int64_t pk_off = ((int64_t)phys * page_size + t) * ((int64_t)num_kv_heads * (head_dim / 2)) + (int64_t)kvh * (head_dim / 2) + (d / 2);
+                    int64_t sc_off = ((int64_t)phys * page_size + t) * ((int64_t)num_kv_heads * blocks_per_head) + (int64_t)kvh * blocks_per_head + (d / 16);
                     half2 kd = decode_e2m1x2(k_nvfp4[pk_off]);
                     half2 vd = decode_e2m1x2(v_nvfp4[pk_off]);
                     float k_elem = (d & 1) ? __half2float(kd.y) : __half2float(kd.x);
@@ -590,7 +591,7 @@ __global__ void nvfp4_paged_prefill_kernel(
         }
     }
     if (active_d) {
-        out[(int64_t)tok_global * num_q_heads * head_dim + qh * head_dim + d] =
+        out[((int64_t)tok_global * num_q_heads + qh) * head_dim + d] =
             __float2half(l_sum > 0.0f ? (o_acc / l_sum) : 0.0f);
     }
 }

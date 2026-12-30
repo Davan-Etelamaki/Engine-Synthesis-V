@@ -272,15 +272,25 @@ pub fn canonical_mask_cache_key(ctrl &DynamicTemplateController, vocab_sig u64) 
 	} else {
 		''
 	}
+	ur_tag := if is_str_in && str_st.utf8_rem > 0 {
+		':ur${str_st.utf8_rem}_${str_st.utf8_min_b:02x}_${str_st.utf8_max_b:02x}'
+	} else {
+		''
+	}
+	inv_tag := if is_str_in && str_st.invalid {
+		':inv'
+	} else {
+		''
+	}
 	constraints := if f.min_length > 0 || f.max_length >= 0 || f.pattern.len > 0 || hx_tag.len > 0
-		|| hs_tag.len > 0 {
+		|| hs_tag.len > 0 || ur_tag.len > 0 || inv_tag.len > 0 {
 		mut len_tag := ''
 		if f.field_type == 'string' && (f.min_length > 0 || f.max_length >= 0) {
 			min_rem := if f.min_length > str_st.cur_len { f.min_length - str_st.cur_len } else { 0 }
 			max_rem_tag := if f.max_length < 0 { 'u' } else { '${f.max_length - str_st.cur_len}' }
 			len_tag = ':cl${str_st.cur_len}:mr${min_rem}:xr${max_rem_tag}'
 		}
-		':ml${f.min_length}:xl${f.max_length}${len_tag}${hx_tag}${hs_tag}:p${hash_enum_values([f.pattern])}'
+		':ml${f.min_length}:xl${f.max_length}${len_tag}${hx_tag}${hs_tag}${ur_tag}${inv_tag}:p${hash_enum_values([f.pattern])}'
 	} else {
 		''
 	}

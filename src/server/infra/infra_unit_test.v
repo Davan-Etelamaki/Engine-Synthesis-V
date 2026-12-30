@@ -1,7 +1,8 @@
 // Scope: Pure zero-upward-import unit tests for infra float/UTF-8/JSON sanitization,
 //        strict Content-Length parsing, request ID sanitization, and SSE framing.
 // Targets: sanitize_f32, sanitize_f64, sanitize_utf8, jstr, parse_content_length_strict,
-//          sanitize_request_id, format_sse_frame, parse_strict_sse_seq.
+//          sanitize_request_id, format_sse_frame, parse_strict_sse_seq, write_http_response_pooled_ex,
+//          ServerInfraState.api_monitor_json, ServerInfraState.live_cidr_rules.
 // Invariants: NaN/Inf normalize to 0, invalid UTF-8 becomes U+FFFD, strict parsers reject
 //             non-digits and overflow, and SSE/request-ID helpers block CRLF injection.
 module infra
@@ -628,4 +629,131 @@ fn test_smart_cooldown_prompt_template_sha_and_holdback_reuse() {
 	assert '${d1.content}${d2.content}${d3.content}${d4.content}${df.content}' == 'hi ans'
 	assert '${d1.reasoning}${d2.reasoning}${d3.reasoning}${d4.reasoning}${df.reasoning}' == 'reason'
 	assert d4.stopped && d4.matched_stop == '<END>'
+}
+
+fn test_6r_pooled_response_render_and_api_monitor_cache() {
+	// 1. Pooled response rendering uses render_into_sb without Header.render temp Builder.
+	mut ln := net.listen_tcp(.ip, '127.0.0.1:0') or { panic(err) }
+	defer {
+		ln.close() or { panic(err) }
+	}
+	addr := ln.addr() or { panic(err) }
+	port := addr.port() or { panic(err) }
+	srv_t := spawn fn [mut ln] () {
+		mut sconn := ln.accept() or { return }
+		defer {
+			sconn.close() or { panic(err) }
+		}
+		mut pool := new_server_buffer_pool()
+		box := new_request_id_state_box()
+		mut hdr := http.new_header()
+		hdr.set(.content_type, 'application/json')
+		hdr.set(.connection, 'keep-alive')
+		hdr.add_custom('X-Test', 'ok') or { panic(err) }
+		r1 := http.Response{
+			http_version: '1.1'
+			status_code:  200
+			status_msg:   'OK'
+			header:       hdr
+			body:         '{"ok":true}'
+		}
+		write_http_response_pooled_ex(box, mut sconn, mut pool, r1, false, false) or { panic(err) }
+		mut hdr2 := http.new_header(key: .content_type, value: 'text/plain')
+		hdr2.add_custom('X-Large', 'z'.repeat(420)) or { panic(err) }
+		r2 := http.Response{
+			http_version: '1.1'
+			status_code:  200
+			status_msg:   'OK'
+			header:       hdr2
+			body:         'abcdef'
+		}
+		write_http_response_pooled_ex(box, mut sconn, mut pool, r2, true, true) or { panic(err) }
+		acq, hits, rel, _ := pool.stats()
+		assert acq == 2 && hits == 1 && rel == 2
+	}()
+	mut cli := net.dial_tcp('127.0.0.1:${port}') or { panic(err) }
+	defer {
+		cli.close() or { panic(err) }
+	}
+	mut buf := [4096]u8{}
+	mut wire_out := ''
+	for {
+		n := cli.read(mut buf[..]) or { break }
+		if n <= 0 {
+			break
+		}
+		wire_out += buf[..n].bytestr()
+	}
+	srv_t.wait()
+	r1_end := wire_out.index('{"ok":true}') or { panic('missing r1 body') }
+	r1_wire := wire_out[..r1_end + '{"ok":true}'.len]
+	r2_wire := wire_out[r1_end + '{"ok":true}'.len..]
+	assert r1_wire.contains('HTTP/1.1 200 OK\r\n')
+	assert r1_wire.contains('Connection: close\r\n')
+	assert !r1_wire.contains('Connection: keep-alive\r\n')
+	assert r1_wire.contains('Content-Length: 11\r\n\r\n{"ok":true}')
+	assert r1_wire.contains('X-Test: ok\r\n')
+	assert r2_wire.contains('X-Large: ${'z'.repeat(420)}\r\n')
+	assert r2_wire.contains('Content-Length: 6\r\nConnection: keep-alive\r\n\r\n')
+	assert !r2_wire.contains('abcdef')
+
+	// 2. Empty live_cidr_rules skips clone; api_monitor_json caches and invalidates on append, direct record, wrap, and reset.
+	mut st := new_server_infra_state(LogConfig{}, TransportConfig{}, ServerToolConfig{},
+		unsafe { nil })
+	st.api_monitor = telemetry.new_api_monitor_ring(2)
+	assert st.live_cidr_rules().len == 0
+	assert st.api_monitor_json() == '{"capacity":2,"dropped":0,"records":[]}'
+	st.record_api_monitor(telemetry.ApiMonitorRecord{
+		request_id: 'a1'
+		method:     'GET'
+		path:       '/health'
+		status:     200
+		latency_ms: 1.0
+		ts_unix:    10
+	})
+	j1 := st.api_monitor_json()
+	j2 := st.api_monitor_json()
+	assert j1 == j2 && j1.contains('"id":"a1"')
+	assert voidptr(j1.str) == voidptr(j2.str), 'expected cached api_monitor_json hit'
+	st.api_monitor.record(telemetry.ApiMonitorRecord{
+		request_id: 'a2'
+		method:     'GET'
+		path:       '/metrics'
+		status:     200
+		latency_ms: 2.0
+		ts_unix:    11
+	})
+	j3 := st.api_monitor_json()
+	assert j3.contains('"id":"a1"') && j3.contains('"id":"a2"')
+	st.record_api_monitor(telemetry.ApiMonitorRecord{
+		request_id: 'a3'
+		method:     'POST'
+		path:       '/v1/models'
+		status:     200
+		latency_ms: 3.0
+		ts_unix:    12
+	})
+	j4 := st.api_monitor_json()
+	assert j4.contains('"dropped":1') && !j4.contains('"id":"a1"') && j4.contains('"id":"a3"')
+	// Reset with same (cap, len, dropped) invalidates cached JSON.
+	st.api_monitor.records = [
+		telemetry.ApiMonitorRecord{
+			request_id: 'r0'
+			method:     'GET'
+			path:       '/ping'
+			status:     200
+			latency_ms: 0.2
+			ts_unix:    99
+		},
+		telemetry.ApiMonitorRecord{
+			request_id: 'r1'
+			method:     'GET'
+			path:       '/ping'
+			status:     200
+			latency_ms: 0.3
+			ts_unix:    100
+		},
+	]
+	j5 := st.api_monitor_json()
+	assert j5.contains('"id":"r0"') && !j5.contains('"id":"a3"')
 }

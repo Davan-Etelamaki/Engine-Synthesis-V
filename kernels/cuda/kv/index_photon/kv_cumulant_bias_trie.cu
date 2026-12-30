@@ -284,6 +284,7 @@ __global__ void fa2_bias_ssmax_f16_kernel(
     float m_max = -INFINITY;
     float l_sum = 0.0f;
 
+    // Host guards (int64_t)num_kv_heads * head_dim <= INT32_MAX, keeping REG:48.
     const int kv_stride_tok = num_kv_heads * head_dim;
     const half* k_batch = k + static_cast<size_t>(b) * seqlen_k * kv_stride_tok + kv_head * head_dim;
     const half* v_batch = v + static_cast<size_t>(b) * seqlen_k * kv_stride_tok + kv_head * head_dim;
@@ -619,13 +620,18 @@ es_status_t es_fa2_bias_ssmax_f16(
     if (!q || !k || !v || !out ||
         bsz <= 0 || seqlen_q <= 0 || seqlen_k <= 0 ||
         num_q_heads <= 0 || num_kv_heads <= 0 || (num_q_heads % num_kv_heads) != 0 ||
-        head_dim <= 0 || head_dim > kBiasAttnMaxHeadDim) {
+        head_dim <= 0 || head_dim > kBiasAttnMaxHeadDim ||
+        static_cast<int64_t>(num_kv_heads) * head_dim > INT32_MAX) {
         return ES_ERR_INVALID_ARG;
     }
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     const size_t smem_bytes = static_cast<size_t>(2) * kBiasAttnBlockN * head_dim * sizeof(half);
+    const int64_t grid_y = (static_cast<int64_t>(seqlen_q) + kBiasAttnWarpsPerCta - 1) / kBiasAttnWarpsPerCta;
+    if (grid_y > 65535 || bsz > 65535) {
+        return ES_ERR_INVALID_ARG;
+    }
     dim3 grid(static_cast<unsigned int>(num_q_heads),
-              static_cast<unsigned int>((seqlen_q + kBiasAttnWarpsPerCta - 1) / kBiasAttnWarpsPerCta),
+              static_cast<unsigned int>(grid_y),
               static_cast<unsigned int>(bsz));
     dim3 block(kBiasAttnWarpsPerCta * 32);
     fa2_bias_ssmax_f16_kernel<<<grid, block, smem_bytes, cu_stream>>>(

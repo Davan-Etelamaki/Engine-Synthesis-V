@@ -4,8 +4,6 @@ module parser
 
 import strings
 
-const causal_max_shell_depth = 4
-
 pub struct ShellSegment {
 pub:
 	argv []string
@@ -29,79 +27,34 @@ fn is_shell_comment_boundary(b u8) bool {
 // skipped continuations.
 pub fn strip_shell_comments(cmd string) string {
 	mut sb := strings.new_builder(cmd.len)
-	mut in_single := false
-	mut in_double := false
-	mut escaped := false
+	mut qs := ShellQuoteState{}
 	mut prev_was_boundary := true
 	mut i := 0
 	for i < cmd.len {
 		ch := cmd[i]
-		if escaped {
-			sb.write_u8(ch)
-			prev_was_boundary = false
-			escaped = false
-			i++
-			continue
-		}
-		if in_single {
-			sb.write_u8(ch)
-			if ch == `'` {
-				in_single = false
-			}
-			prev_was_boundary = false
-			i++
-			continue
-		}
-		if in_double {
-			sb.write_u8(ch)
-			if ch == `\\` {
-				escaped = true
-			} else if ch == `"` {
-				in_double = false
-			}
-			prev_was_boundary = false
-			i++
-			continue
-		}
-		if ch == `\\` {
-			if i + 1 < cmd.len && cmd[i + 1] == `\n` {
-				// Preserve prev_was_boundary unchanged across line continuation.
-				i += 2
+		if qs.is_unquoted() && ch == `\\` {
+			cont_end := skip_line_continuations(cmd, i)
+			if cont_end > i {
+				// Preserve continuation literally if it splits a multi-character operator
+				// so downstream deny checks fail closed on continuation-split operators.
+				if sb.len > 0 && cont_end < cmd.len && is_shell_op_char(sb[sb.len - 1])
+					&& is_split_operator_pair(sb[sb.len - 1], cmd[cont_end]) {
+					sb.write_string(cmd[i..cont_end])
+				}
+				i = cont_end
 				continue
 			}
-			if i + 2 < cmd.len && cmd[i + 1] == `\r` && cmd[i + 2] == `\n` {
-				i += 3
-				continue
-			}
-			escaped = true
-			sb.write_u8(ch)
-			prev_was_boundary = false
-			i++
-			continue
 		}
-		if ch == `'` {
-			in_single = true
-			sb.write_u8(ch)
-			prev_was_boundary = false
-			i++
-			continue
-		}
-		if ch == `"` {
-			in_double = true
-			sb.write_u8(ch)
-			prev_was_boundary = false
-			i++
-			continue
-		}
-		if ch == `#` && prev_was_boundary {
+		if qs.is_unquoted() && ch == `#` && prev_was_boundary {
 			for i < cmd.len && cmd[i] != `\n` {
 				i++
 			}
 			continue
 		}
-		sb.write_u8(ch)
-		prev_was_boundary = is_shell_comment_boundary(ch)
-		i++
+		step, next_i := qs.advance(cmd, i)
+		sb.write_string(cmd[i..next_i])
+		prev_was_boundary = if step == .unquoted { is_shell_comment_boundary(ch) } else { false }
+		i = next_i
 	}
 	return sb.str()
 }
@@ -164,13 +117,13 @@ fn extract_nested_wrapper_payloads(argv []string) []string {
 	return payloads
 }
 
-fn line_targets_interpreter_depth(line string, depth int) bool {
-	if depth > causal_max_shell_depth {
+fn line_targets_interpreter_depth(line string, depth int, mut budget ShellScanBudget) bool {
+	if depth > causal_max_shell_depth || !budget.charge(line.len) {
 		return true
 	}
-	for seg in lex_shell_command(line) {
+	for seg in lex_shell_command_raw(line) {
 		for p in extract_nested_wrapper_payloads(seg.argv) {
-			if line_targets_interpreter_depth(p, depth + 1) {
+			if line_targets_interpreter_depth(p, depth + 1, mut budget) {
 				return true
 			}
 		}
@@ -185,55 +138,14 @@ fn line_targets_interpreter_depth(line string, depth int) bool {
 	return false
 }
 
-fn line_targets_interpreter(line string) bool {
-	return line_targets_interpreter_depth(line, 0)
-}
-
 fn extract_heredoc_markers(line string) []HeredocMarker {
 	mut markers := []HeredocMarker{}
-	mut in_single := false
-	mut in_double := false
-	mut escaped := false
+	mut qs := ShellQuoteState{}
 	mut i := 0
 	for i < line.len {
 		ch := line[i]
-		if escaped {
-			escaped = false
-			i++
-			continue
-		}
-		if in_single {
-			if ch == `'` {
-				in_single = false
-			}
-			i++
-			continue
-		}
-		if in_double {
-			if ch == `\\` {
-				escaped = true
-			} else if ch == `"` {
-				in_double = false
-			}
-			i++
-			continue
-		}
-		if ch == `\\` {
-			escaped = true
-			i++
-			continue
-		}
-		if ch == `'` {
-			in_single = true
-			i++
-			continue
-		}
-		if ch == `"` {
-			in_double = true
-			i++
-			continue
-		}
-		if ch == `<` && i + 1 < line.len && line[i + 1] == `<` {
+		step, next_i := qs.advance(line, i)
+		if step == .unquoted && ch == `<` && i + 1 < line.len && line[i + 1] == `<` {
 			// Skip here-strings (<<<).
 			if i + 2 < line.len && line[i + 2] == `<` {
 				i += 3
@@ -294,16 +206,12 @@ fn extract_heredoc_markers(line string) []HeredocMarker {
 				continue
 			}
 		}
-		i++
+		i = next_i
 	}
 	return markers
 }
 
-// strip_data_text removes unquoted shell comments and inert quoted heredoc
-// bodies (CRLF-safe, supporting multiple heredocs per line and \EOF/<<-) ONLY
-// when the command line does not target a shell/interpreter/eval. Markdown
-// fences are intentionally NOT stripped from shell payloads.
-pub fn strip_data_text(raw string) string {
+fn strip_data_text_budgeted(raw string, mut budget ShellScanBudget) string {
 	no_comments := strip_shell_comments(raw)
 	lines := no_comments.split('\n')
 	mut out := []string{cap: lines.len}
@@ -328,14 +236,8 @@ pub fn strip_data_text(raw string) string {
 		out << ln
 		markers := extract_heredoc_markers(no_cr)
 		if markers.len > 0 {
-			is_exec := line_targets_interpreter(no_cr)
-			mut all_quoted := true
-			for mk in markers {
-				if !mk.quoted {
-					all_quoted = false
-					break
-				}
-			}
+			is_exec := line_targets_interpreter_depth(no_cr, 0, mut budget)
+			all_quoted := markers.all(it.quoted)
 			pending = markers.clone()
 			strip_active_line = !is_exec && all_quoted
 		}
@@ -343,65 +245,52 @@ pub fn strip_data_text(raw string) string {
 	return out.join('\n')
 }
 
+// strip_data_text removes unquoted shell comments and inert quoted heredoc
+// bodies (CRLF-safe, supporting multiple heredocs per line and \EOF/<<-) ONLY
+// when the command line does not target a shell/interpreter/eval. Markdown
+// fences are intentionally NOT stripped from shell payloads.
+pub fn strip_data_text(raw string) string {
+	if raw.len > causal_max_shell_input_bytes {
+		return raw
+	}
+	mut budget := new_shell_scan_budget(raw.len)
+	return strip_data_text_budgeted(raw, mut budget)
+}
+
 // lex_shell_command splits a command string into quote-aware segments for
 // safe telemetry classification without executing a shell.
 pub fn lex_shell_command(cmd string) []ShellSegment {
-	cleaned := strip_shell_comments(cmd)
+	return lex_shell_command_raw(mask_unquoted_heredoc_default(strip_shell_comments(cmd)))
+}
+
+fn lex_shell_command_raw(cleaned string) []ShellSegment {
 	mut segments := []ShellSegment{}
 	mut argv := []string{}
 	mut cur := strings.new_builder(32)
 	mut has_tok := false
-	mut in_single := false
-	mut in_double := false
-	mut escaped := false
 	mut param_brace_depth := 0
+	mut qs := ShellQuoteState{}
 	mut i := 0
 	for i < cleaned.len {
 		ch := cleaned[i]
-		if escaped {
-			cur.write_u8(ch)
-			has_tok = true
-			escaped = false
-			i++
-			continue
-		}
-		if in_single {
-			if ch == `'` {
-				in_single = false
-			} else {
-				cur.write_u8(ch)
-				has_tok = true
+		if !qs.is_unquoted() {
+			if (qs.in_double || qs.in_ansi_single) && !qs.escaped && ch == `\\` {
+				_, next_i := qs.advance(cleaned, i)
+				i = next_i
+				continue
 			}
-			i++
-			continue
-		}
-		if in_double {
-			if ch == `\\` {
-				escaped = true
-			} else if ch == `"` {
-				in_double = false
-			} else {
-				cur.write_u8(ch)
-				has_tok = true
+			step, next_i := qs.advance(cleaned, i)
+			has_tok = true
+			if step != .quote_delim {
+				cur.write_string(cleaned[i..next_i])
 			}
-			i++
+			i = next_i
 			continue
 		}
-		if ch == `\\` {
-			escaped = true
-			i++
-			continue
-		}
-		if ch == `'` {
-			in_single = true
-			has_tok = true
-			i++
-			continue
-		}
-		if ch == `"` {
-			in_double = true
-			has_tok = true
-			i++
+		if ch == `\\` || ch == `'` || ch == `"` || (ch == `$` && i + 1 < cleaned.len && cleaned[i + 1] == `'`) {
+			_, next_i := qs.advance(cleaned, i)
+			has_tok = has_tok || ch != `\\`
+			i = next_i
 			continue
 		}
 		if ch == `$` && i + 1 < cleaned.len && cleaned[i + 1] == `{` {
@@ -577,7 +466,7 @@ fn strip_shell_wrappers(argv []string) []string {
 			'exec' {
 				idx = consume_wrapper_flags(argv, idx + 1, ['-a'], false)
 			}
-			'command', 'nohup', 'time', 'setsid' {
+			'command', 'builtin', 'nohup', 'time', 'setsid' {
 				idx = consume_wrapper_flags(argv, idx + 1, [], false)
 			}
 			'busybox' {
@@ -690,78 +579,22 @@ fn has_combined_short_flag(arg string, flag u8) bool {
 	return found
 }
 
-fn extract_command_substitutions(cmd string) []string {
+fn extract_command_substitutions_raw(cmd string) []string {
 	mut subs := []string{}
-	mut in_single := false
-	mut in_double := false
-	mut escaped := false
+	mut qs := ShellQuoteState{}
 	mut i := 0
 	for i < cmd.len {
 		ch := cmd[i]
-		if escaped {
-			escaped = false
-			i++
-			continue
-		}
-		if in_single {
-			if ch == `'` {
-				in_single = false
-			}
-			i++
-			continue
-		}
-		if ch == `\\` {
-			escaped = true
-			i++
-			continue
-		}
-		if ch == `'` && !in_double {
-			in_single = true
-			i++
-			continue
-		}
-		if ch == `"` {
-			in_double = !in_double
-			i++
-			continue
-		}
-		if ch == `$` && i + 1 < cmd.len && cmd[i + 1] == `(` {
+		if (qs.is_unquoted() || qs.in_double) && ch == `$` && i + 1 < cmd.len
+			&& cmd[i + 1] == `(` {
 			start := i + 2
 			mut depth := 1
 			mut j := start
-			mut s_in_sq := false
-			mut s_in_dq := false
-			mut s_esc := false
+			mut sqs := ShellQuoteState{}
 			for j < cmd.len && depth > 0 {
 				c := cmd[j]
-				if s_esc {
-					s_esc = false
-					j++
-					continue
-				}
-				if s_in_sq {
-					if c == `'` {
-						s_in_sq = false
-					}
-					j++
-					continue
-				}
-				if c == `\\` {
-					s_esc = true
-					j++
-					continue
-				}
-				if c == `'` && !s_in_dq {
-					s_in_sq = true
-					j++
-					continue
-				}
-				if c == `"` {
-					s_in_dq = !s_in_dq
-					j++
-					continue
-				}
-				if !s_in_dq {
+				st, next_j := sqs.advance(cmd, j)
+				if st == .unquoted {
 					if c == `(` {
 						depth++
 					} else if c == `)` {
@@ -771,7 +604,7 @@ fn extract_command_substitutions(cmd string) []string {
 						}
 					}
 				}
-				j++
+				j = next_j
 			}
 			if j > start {
 				subs << cmd[start..j]
@@ -779,7 +612,7 @@ fn extract_command_substitutions(cmd string) []string {
 			i = if j < cmd.len { j + 1 } else { cmd.len }
 			continue
 		}
-		if ch == `\`` {
+		if (qs.is_unquoted() || qs.in_double) && ch == `\`` {
 			start := i + 1
 			mut j := start
 			mut b_esc := false
@@ -806,7 +639,7 @@ fn extract_command_substitutions(cmd string) []string {
 			i = if j < cmd.len { j + 1 } else { cmd.len }
 			continue
 		}
-		i++
+		_, i = qs.advance(cmd, i)
 	}
 	return subs
 }
@@ -834,7 +667,7 @@ fn deny_if_enabled(enabled []string, rule_id string, reason string) ?CausalDecis
 	return none
 }
 
-fn extract_interpreter_heredoc_bodies(cmd string) []string {
+fn extract_interpreter_heredoc_bodies(cmd string, mut budget ShellScanBudget) ([]string, bool) {
 	lines := cmd.split('\n')
 	mut bodies := []string{}
 	mut pending := []HeredocMarker{}
@@ -862,17 +695,27 @@ fn extract_interpreter_heredoc_bodies(cmd string) []string {
 		markers := extract_heredoc_markers(no_cr)
 		if markers.len > 0 {
 			pending = markers.clone()
-			capture_body = line_targets_interpreter(no_cr)
+			if !budget.charge(no_cr.len) {
+				return bodies, false
+			}
+			capture_body = line_targets_interpreter_depth(no_cr, 0, mut budget)
 			cur_body.clear()
 		}
 	}
 	if capture_body && cur_body.len > 0 {
 		bodies << cur_body.join('\n')
 	}
-	return bodies
+	return bodies, true
 }
 
-fn check_immutable_shell_deny(raw_cmd string, enabled_rules []string, depth int) ?CausalDecision {
+fn check_immutable_shell_deny_budget(raw_cmd string, enabled_rules []string, depth int, mut budget ShellScanBudget) ?CausalDecision {
+	if raw_cmd.len > causal_max_shell_input_bytes || !budget.charge(raw_cmd.len) {
+		return CausalDecision{
+			kind:    .deny
+			rule_id: 'deny_shell_budget_exceeded'
+			reason:  'immutable_deny_work_budget_exceeded'
+		}
+	}
 	if depth > causal_max_shell_depth {
 		return CausalDecision{
 			kind:    .deny
@@ -880,26 +723,60 @@ fn check_immutable_shell_deny(raw_cmd string, enabled_rules []string, depth int)
 			reason:  'immutable_deny_nesting_depth_exceeded'
 		}
 	}
-	cleaned := strip_data_text(raw_cmd)
+	cleaned := strip_data_text_budgeted(raw_cmd, mut budget)
+	scan_cleaned, mask_ok := mask_unquoted_heredoc_bodies(cleaned, mut budget)
+	if !mask_ok {
+		return CausalDecision{
+			kind:    .deny
+			rule_id: 'deny_shell_budget_exceeded'
+			reason:  'immutable_deny_work_budget_exceeded'
+		}
+	}
+	if hazard := scan_shell_dialect_hazards_raw(scan_cleaned) {
+		return hazard
+	}
 	compact := cleaned.replace(' ', '').replace('\t', '').replace('\n', '').replace('\r', '')
 	if compact.contains(':(){:|:&};:') {
 		return deny_if_enabled(enabled_rules, 'deny_fork_bomb', 'immutable_deny_fork_bomb')
 	}
-	for hd_body in extract_interpreter_heredoc_bodies(cleaned) {
-		if denied := check_immutable_shell_deny(hd_body, enabled_rules, depth + 1) {
+	hd_bodies, hd_ok := extract_interpreter_heredoc_bodies(cleaned, mut budget)
+	if !hd_ok {
+		return CausalDecision{
+			kind:    .deny
+			rule_id: 'deny_shell_budget_exceeded'
+			reason:  'immutable_deny_work_budget_exceeded'
+		}
+	}
+	for hd_body in hd_bodies {
+		if denied := check_immutable_shell_deny_budget(hd_body, enabled_rules, depth + 1, mut budget) {
 			return denied
 		}
 	}
-	for sub in extract_command_substitutions(cleaned) {
-		if denied := check_immutable_shell_deny(sub, enabled_rules, depth + 1) {
+	for sub in extract_command_substitutions_raw(scan_cleaned) {
+		if denied := check_immutable_shell_deny_budget(sub, enabled_rules, depth + 1, mut budget) {
 			return denied
 		}
 	}
-	segs := lex_shell_command(cleaned)
+	segs := lex_shell_command_raw(scan_cleaned)
+	taint_segs := lex_shell_command_raw(split_unquoted_newlines(scan_cleaned))
+	if check_indirect_shell_taint(scan_cleaned, taint_segs) {
+		return CausalDecision{
+			kind:    .deny
+			rule_id: 'deny_indirect_shell_eval'
+			reason:  'immutable_deny_indirect_arithmetic_taint'
+		}
+	}
 	for si, seg in segs {
+		if seg_enables_zsh_globsubst(seg.argv) {
+			return CausalDecision{
+				kind:    .deny
+				rule_id: 'deny_shell_dialect_ambiguity'
+				reason:  'immutable_deny_zsh_globsubst'
+			}
+		}
 		// Recursively inspect env -S/--split-string, su -c/--command, and shell -c/--command/<<< payloads.
 		for payload in extract_nested_wrapper_payloads(seg.argv) {
-			if denied := check_immutable_shell_deny(payload, enabled_rules, depth + 1) {
+			if denied := check_immutable_shell_deny_budget(payload, enabled_rules, depth + 1, mut budget) {
 				return denied
 			}
 		}
@@ -909,7 +786,7 @@ fn check_immutable_shell_deny(raw_cmd string, enabled_rules []string, depth int)
 		}
 		base := cmd_basename(argv[0])
 		if base == 'eval' && argv.len > 1 {
-			if denied := check_immutable_shell_deny(argv[1..].join(' '), enabled_rules, depth + 1) {
+			if denied := check_immutable_shell_deny_budget(argv[1..].join(' '), enabled_rules, depth + 1, mut budget) {
 				return denied
 			}
 		}
@@ -922,11 +799,7 @@ fn check_immutable_shell_deny(raw_cmd string, enabled_rules []string, depth int)
 					past_opts = true
 					continue
 				}
-				if !past_opts && arg == '--recursive' {
-					recursive = true
-					continue
-				}
-				if !past_opts && (has_combined_short_flag(arg, `r`)
+				if !past_opts && (arg == '--recursive' || has_combined_short_flag(arg, `r`)
 					|| has_combined_short_flag(arg, `R`)) {
 					recursive = true
 					continue
@@ -965,19 +838,11 @@ fn check_immutable_shell_deny(raw_cmd string, enabled_rules []string, depth int)
 				return deny_if_enabled(enabled_rules, 'deny_chmod_777_root', 'immutable_deny_chmod_777_root')
 			}
 		}
-		if base == 'mkfs' || base.starts_with('mkfs.') {
-			for arg in argv[1..] {
-				if arg.starts_with('/dev/') {
-					return deny_if_enabled(enabled_rules, 'deny_mkfs_or_dd_raw_disk', 'immutable_deny_raw_disk_write')
-				}
-			}
+		if (base == 'mkfs' || base.starts_with('mkfs.')) && argv[1..].any(it.starts_with('/dev/')) {
+			return deny_if_enabled(enabled_rules, 'deny_mkfs_or_dd_raw_disk', 'immutable_deny_raw_disk_write')
 		}
-		if base == 'dd' {
-			for arg in argv[1..] {
-				if arg.starts_with('of=/dev/') && arg != 'of=/dev/null' {
-					return deny_if_enabled(enabled_rules, 'deny_mkfs_or_dd_raw_disk', 'immutable_deny_raw_disk_write')
-				}
-			}
+		if base == 'dd' && argv[1..].any(it.starts_with('of=/dev/') && it != 'of=/dev/null') {
+			return deny_if_enabled(enabled_rules, 'deny_mkfs_or_dd_raw_disk', 'immutable_deny_raw_disk_write')
 		}
 		if base == 'git' {
 			gi := consume_wrapper_flags(argv, 1, ['-C', '-c', '--git-dir', '--work-tree', '--exec-path',
@@ -1010,4 +875,16 @@ fn check_immutable_shell_deny(raw_cmd string, enabled_rules []string, depth int)
 		}
 	}
 	return none
+}
+
+fn check_immutable_shell_deny(raw_cmd string, enabled_rules []string, depth int) ?CausalDecision {
+	if raw_cmd.len > causal_max_shell_input_bytes {
+		return CausalDecision{
+			kind:    .deny
+			rule_id: 'deny_shell_budget_exceeded'
+			reason:  'immutable_deny_work_budget_exceeded'
+		}
+	}
+	mut budget := new_shell_scan_budget(raw_cmd.len)
+	return check_immutable_shell_deny_budget(raw_cmd, enabled_rules, depth, mut budget)
 }

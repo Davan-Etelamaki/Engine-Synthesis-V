@@ -162,13 +162,65 @@ fn test_prose_and_thinking_repetition_detector_positive_and_negative() {
 	assert p_bound.text_rep.block_counts.len <= rep_max_tracked_blocks
 	assert !p_bound.text_rep.triggered
 
-	// Markdown dividers and punctuation-only blocks must never false-positive.
-	for div_ch in ['-', '=', ' ', '#'] {
+	// Markdown dividers and punctuation-only blocks (ASCII + CJK + box-drawing) must never false-positive.
+	for div_ch in ['-', '=', ' ', '#', '。', '─', '、', '…'] {
 		mut p_div := StreamParser{}
 		assert collect_error_codes(mut p_div, [div_ch.repeat(96)]).len == 0
 	}
+	mut p_cjk_sep := StreamParser{}
+	assert collect_error_codes(mut p_cjk_sep, [('。。。。。。。。。。。。\n\n').repeat(5)]).len == 0
+	mut p_box_sep := StreamParser{}
+	assert collect_error_codes(mut p_box_sep, [('────────────\n\n').repeat(5)]).len == 0
 	mut p_sep := StreamParser{}
 	assert collect_error_codes(mut p_sep, [('--------------------------------\n\n').repeat(5)]).len == 0
+
+	// H141: non-ASCII CJK and Cyrillic runaway block & tail loops MUST trigger cleanly (incl. split UTF-8 bytes).
+	cjk_para := 'これは繰り返しループを検出するためのテスト文章です。\n\n'
+	mut p_cjk_blk := StreamParser{}
+	assert collect_error_codes(mut p_cjk_blk, [cjk_para.repeat(4)]).any(it == 'content_repetition_loop:repeated_block')
+	mut p_cjk_split := StreamParser{}
+	cjk_all := cjk_para.repeat(4)
+	mut cjk_split_chunks := []string{cap: cjk_all.len}
+	for i := 0; i < cjk_all.len; i++ {
+		cjk_split_chunks << cjk_all[i..i + 1]
+	}
+	assert collect_error_codes(mut p_cjk_split, cjk_split_chunks).any(it == 'content_repetition_loop:repeated_block')
+	mut p_cjk_tail := StreamParser{}
+	cjk_phrase := '日本語の繰り返し出力テストです。'
+	assert collect_error_codes(mut p_cjk_tail, [cjk_phrase.repeat(8)]).any(it == 'content_repetition_loop:repeated_tail')
+
+	cyr_para := 'Это повторяющийся тестовый абзац для проверки детектора.\n\n'
+	mut p_cyr_blk := StreamParser{}
+	assert collect_error_codes(mut p_cyr_blk, [cyr_para.repeat(4)]).any(it == 'content_repetition_loop:repeated_block')
+	mut p_cyr_tail := StreamParser{}
+	cyr_phrase := 'Повторяющаяся фраза для проверки цикла. '
+	assert collect_error_codes(mut p_cyr_tail, [cyr_phrase.repeat(8)]).any(it == 'content_repetition_loop:repeated_tail')
+	// Single-repeated non-ASCII word rune must not trigger (matches single ASCII rune policy).
+	mut p_cjk_single := StreamParser{}
+	assert collect_error_codes(mut p_cjk_single, ['あ'.repeat(48)]).len == 0
+	// 2-byte Cyrillic and 4-byte emoji+CJK split UTF-8 byte-by-byte across chunk boundaries.
+	cyr_all := cyr_para.repeat(4)
+	mut cyr_split := []string{cap: cyr_all.len}
+	for i := 0; i < cyr_all.len; i++ {
+		cyr_split << cyr_all[i..i + 1]
+	}
+	mut p_cyr_split := StreamParser{}
+	assert collect_error_codes(mut p_cyr_split, cyr_split).any(it == 'content_repetition_loop:repeated_block')
+	emoji_para := '😀🚀テスト繰り返しの確認文です。\n\n'
+	emoji_all := emoji_para.repeat(4)
+	mut emoji_split := []string{cap: emoji_all.len}
+	for i := 0; i < emoji_all.len; i++ {
+		emoji_split << emoji_all[i..i + 1]
+	}
+	mut p_emoji_split := StreamParser{}
+	assert collect_error_codes(mut p_emoji_split, emoji_split).any(it == 'content_repetition_loop:repeated_block')
+	// Distinct CJK/Cyrillic paragraphs (non-repeating) emit zero errors.
+	mut p_cjk_ok := StreamParser{}
+	assert collect_error_codes(mut p_cjk_ok, [
+		'最初の段落ではアーキテクチャとメモリ境界について説明します。\n\n',
+		'二番目の段落ではトークナイザキャッシュの動作を確認します。\n\n',
+		'三番目の段落では障害分離と再試行制限について述べます。\n\n',
+	]).len == 0
 
 	// Code fences and inline backticks are skipped by repetition tracking.
 	mut p_code := StreamParser{}

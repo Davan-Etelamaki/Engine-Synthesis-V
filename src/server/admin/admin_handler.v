@@ -16,18 +16,18 @@ import sys.telemetry
 // AdminMetricsSnapshot carries read-only server metrics for AdminHandler routes.
 pub struct AdminMetricsSnapshot {
 pub:
-	active_jobs             int
-	requests_total          u64
-	prompt_tokens_total     u64
-	completion_tokens_total u64
-	decode_ms_sum           f64
-	ttft_ms_sum             f64
-	ttft_samples            u64
-	last_ttft_ms            f64
-	last_decode_tps         f64
-	last_prefill_tps        f64
-	hook_accepted_draft     u64
-	hook_proposed_draft     u64
+	active_jobs                 int
+	requests_total              u64
+	prompt_tokens_total         u64
+	completion_tokens_total     u64
+	decode_ms_sum               f64
+	ttft_ms_sum                 f64
+	ttft_samples                u64
+	last_ttft_ms                f64
+	last_decode_tps             f64
+	last_prefill_tps            f64
+	hook_accepted_draft         u64
+	hook_proposed_draft         u64
 	hook_gs_hits                u64
 	hook_gs_lookups             u64
 	hook_gs_misses              u64
@@ -74,9 +74,8 @@ pub mut:
 	branch_memo                             &infra.BranchReadoutMemo         = unsafe { nil }
 	lane_admission                          &infra.LaneAdmissionController   = unsafe { nil }
 	image_st                                &image_routes.ImageRoutesHandler = unsafe { nil }
-	req_logger                              &telemetry.RotatingRequestLogger       = unsafe { nil }
+	req_logger                              &telemetry.RotatingRequestLogger = unsafe { nil }
 	namespace_hash                          u64
-	api_monitor_mu                          sync.Mutex
 	api_monitor                             telemetry.ApiMonitorRing = telemetry.new_api_monitor_ring(128)
 	has_model                               bool
 	has_forward_fn                          bool
@@ -86,30 +85,30 @@ pub mut:
 	model_dflash_block_size                 int
 	model_is_nemochonk                      bool
 	model_mtp_desync_skips                  u64
-	set_model_cfg_fn                        fn (config.RuntimeConfig)                                                                        = unsafe { nil }
-	metrics_snap_fn                         fn () AdminMetricsSnapshot                                                                       = unsafe { nil }
-	recent_reqs_fn                          fn () []AdminRecentReq                                                                           = unsafe { nil }
-	alarm_mark_logged_fn                    fn (string) bool                                                                                 = unsafe { nil }
-	gpu_health_json_fn                      fn () string                                                                                     = unsafe { nil }
-	api_monitor_json_fn                     fn () string                                                                                     = unsafe { nil }
-	infra_telemetry_fn                      fn () contracts.InfraTelemetryCounts                                                             = unsafe { nil }
-	get_telemetry_snapshot_fn               fn () infra.TelemetrySnapshot                                                                    = unsafe { nil }
-	run_serialized_fn                       fn (fn ())                                                                                       = unsafe { nil }
-	encode_prompt_fn                        fn (string) []u32                                                                                = unsafe { nil }
+	set_model_cfg_fn                        fn (config.RuntimeConfig)            = unsafe { nil }
+	metrics_snap_fn                         fn () AdminMetricsSnapshot           = unsafe { nil }
+	recent_reqs_fn                          fn () []AdminRecentReq               = unsafe { nil }
+	alarm_mark_logged_fn                    fn (string) bool                     = unsafe { nil }
+	gpu_health_json_fn                      fn () string                         = unsafe { nil }
+	api_monitor_json_fn                     fn () string                         = unsafe { nil }
+	infra_telemetry_fn                      fn () contracts.InfraTelemetryCounts = unsafe { nil }
+	get_telemetry_snapshot_fn               fn () infra.TelemetrySnapshot        = unsafe { nil }
+	run_serialized_fn                       fn (fn ())        = unsafe { nil }
+	encode_prompt_fn                        fn (string) []u32 = unsafe { nil }
 	run_scheduled_request_opts_fn           fn (string, &contracts.SamplerParams, contracts.LoopDecision, bool, string, string, string) string = unsafe { nil }
-	try_handle_runtime_integration_route_fn fn (http.Request, string, map[string]string) ?http.Response                                      = unsafe { nil }
-	snapshot_create_fn                      fn ([]int, int, int, int) http.Response                                                          = unsafe { nil }
-	snapshot_release_fn                     fn (int) http.Response                                                                           = unsafe { nil }
-	snapshot_list_fn                        fn () http.Response                                                                              = unsafe { nil }
-	kv_export_fn                            fn (int, int) http.Response                                                                      = unsafe { nil }
-	rollback_slot_save_fn                   fn (int, int, []u64, []contracts.RecurrentTapeFrame)                                             = unsafe { nil }
-	sleep_spill_fn                          fn () (int, u64, bool)                                                                           = unsafe { nil }
-	wake_restore_fn                         fn () (int, bool)                                                                                = unsafe { nil }
-	cache_memory_fn                         fn () CacheMemoryStats                                                                           = unsafe { nil }
-	release_snapshot_id_fn                  fn (int)                                                                                         = unsafe { nil }
-	attach_snapshot_id_fn                   fn (int) (int, string)                                                                           = unsafe { nil }
+	try_handle_runtime_integration_route_fn fn (http.Request, string, map[string]string) ?http.Response = unsafe { nil }
+	snapshot_create_fn                      fn ([]int, int, int, int) http.Response                     = unsafe { nil }
+	snapshot_release_fn                     fn (int) http.Response      = unsafe { nil }
+	snapshot_list_fn                        fn () http.Response         = unsafe { nil }
+	kv_export_fn                            fn (int, int) http.Response = unsafe { nil }
+	rollback_slot_save_fn                   fn (int, int, []u64, []contracts.RecurrentTapeFrame) = unsafe { nil }
+	sleep_spill_fn                          fn () (int, u64, bool) = unsafe { nil }
+	wake_restore_fn                         fn () (int, bool)      = unsafe { nil }
+	cache_memory_fn                         fn () CacheMemoryStats = unsafe { nil }
+	release_snapshot_id_fn                  fn (int)               = unsafe { nil }
+	attach_snapshot_id_fn                   fn (int) (int, string) = unsafe { nil }
 	slot_save_fn                            fn (int, int) (int, int, int, int, []string, int, []u64, [][]u8, []contracts.RecurrentTapeFrame, string) = unsafe { nil }
-	disk_persist_slot_pages_fn              fn ([]u64, [][]u8) (int, []u64, string)                                                          = unsafe { nil }
+	disk_persist_slot_pages_fn              fn ([]u64, [][]u8) (int, []u64, string) = unsafe { nil }
 }
 
 // CacheMemoryStats carries tiered KV memory stats for /v1/cache/memory.

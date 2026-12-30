@@ -65,6 +65,33 @@ fn merge_cache_control_ttl(prev string, next string) string {
 	return ''
 }
 
+fn sanitize_anthropic_stream_error_code(code string) string {
+	if code in [
+		'tool_call_truncated',
+		'tool_call_repetition_loop',
+		'content_repetition_loop:repeated_block',
+		'content_repetition_loop:repeated_tail',
+		'thinking_repetition_loop:repeated_block',
+		'thinking_repetition_loop:repeated_tail',
+	] {
+		return code
+	}
+	if code.starts_with('tool_call_truncated:') && code.len > 20 && code.len <= 64 {
+		suffix := code[20..]
+		mut all_digits := true
+		for i := 0; i < suffix.len; i++ {
+			if suffix[i] < `0` || suffix[i] > `9` {
+				all_digits = false
+				break
+			}
+		}
+		if all_digits {
+			return code
+		}
+	}
+	return 'stream_parser_error'
+}
+
 fn heal_orphan_tool_use_ids(mut msgs []tokenizer.ChatMessage, mut pending_tool_use_ids []string) {
 	if pending_tool_use_ids.len == 0 {
 		return
@@ -189,7 +216,11 @@ pub fn handle_anthropic_messages(mut ctx AnthropicCtx, req http.Request) http.Re
 		contracts.LoopBreakerDecision{}
 	}
 	if lb.action == 'hardstop' {
-		req_id_lb := if ctx.next_req_id_fn != unsafe { nil } { ctx.next_req_id_fn('msg') } else { 'msg_lb' }
+		req_id_lb := if ctx.next_req_id_fn != unsafe { nil } {
+			ctx.next_req_id_fn('msg')
+		} else {
+			'msg_lb'
+		}
 		return infra.build_loop_hardstop_anthropic_resp(req_id_lb, (req_map['model'] or { json2.Any(cfg.served_name) }).str(), lb)
 	}
 	loop_dec := ctx.resolve_loop_decision_fn(cfg.loop_passes, cfg.loop_passes > 1, enable_think, 0, ?bool(none))
@@ -280,15 +311,42 @@ pub fn handle_anthropic_messages(mut ctx AnthropicCtx, req http.Request) http.Re
 	cache_ttl_hdr := anthropic_effective_cache_ttl(ckpt_ttls)
 	if stream {
 		mut sb := strings.new_builder(2048)
-		infra.sse_named_event(mut sb, 'message_start', '{"type":"message_start","message":{"id":${wire.jstr(msg_id)},"type":"message","role":"assistant","content":[],"model":${wire.jstr(model_name)},"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":${prompt_toks},"cache_read_input_tokens":${cache_read_toks},"cache_creation_input_tokens":${cache_create_toks}${cache_create_ext},"output_tokens":0}}}')
+		msg_start_evt := '{"type":"message_start","message":{"id":${wire.jstr(msg_id)},"type":"message","role":"assistant","content":[],"model":${wire.jstr(model_name)},"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":${prompt_toks},"cache_read_input_tokens":${cache_read_toks},"cache_creation_input_tokens":${cache_create_toks}${cache_create_ext},"output_tokens":0}}}'
+		mut msg_started := false
 		mut blk_idx := 0
 		mut blk_type := ''
 		mut tool_idx := 0
 		mut think_acc := strings.new_builder(128)
 		mut stream_text_acc := strings.new_builder(256)
 		for d in deltas {
+			if d.error_code.len > 0 {
+				safe_code := sanitize_anthropic_stream_error_code(d.error_code)
+				eprintln('[anthropic] err=stream_delta_error path=/v1/messages code=${safe_code} msg_id=${msg_id}')
+				if !msg_started {
+					return anthropic_err_resp(.bad_gateway, 'api_error', 'Stream parser error: ${safe_code}')
+				}
+				if blk_type.len > 0 {
+					if blk_type == 'thinking' {
+						sig := anthropic_thinking_signature_for_model_in(mut ctx.sig_state, ctx.sig_cfg, msg_id, model_name, think_acc.str())
+						think_acc.go_back_to(0)
+						infra.sse_named_event(mut sb, 'content_block_delta', '{"type":"content_block_delta","index":${blk_idx},"delta":{"type":"signature_delta","signature":${wire.jstr(sig)}}}')
+					}
+					infra.sse_named_event(mut sb, 'content_block_stop', '{"type":"content_block_stop","index":${blk_idx}}')
+				}
+				infra.sse_named_event(mut sb, 'error', '{"type":"error","error":{"type":"api_error","message":${wire.jstr('Stream parser error: ${safe_code}')}}}')
+				budget := if ctx.compute_budget_for_request_fn != unsafe { nil } {
+					ctx.compute_budget_for_request_fn(prompt_toks, &params, enable_think)
+				} else {
+					infra.InfraRequestBudget{}
+				}
+				return infra.apply_request_id_header(infra.with_budget_headers(wire.with_step_header(infra.text_resp(.ok, 'text/event-stream', sb.str()), esv_step), budget), active_req_id)
+			}
 			if d.reasoning.len > 0 {
 				if blk_type != 'thinking' {
+					if !msg_started {
+						infra.sse_named_event(mut sb, 'message_start', msg_start_evt)
+						msg_started = true
+					}
 					if blk_type.len > 0 {
 						infra.sse_named_event(mut sb, 'content_block_stop', '{"type":"content_block_stop","index":${blk_idx}}')
 						blk_idx++
@@ -301,6 +359,10 @@ pub fn handle_anthropic_messages(mut ctx AnthropicCtx, req http.Request) http.Re
 			}
 			if d.content.len > 0 {
 				if blk_type != 'text' {
+					if !msg_started {
+						infra.sse_named_event(mut sb, 'message_start', msg_start_evt)
+						msg_started = true
+					}
 					if blk_type.len > 0 {
 						if blk_type == 'thinking' {
 							sig_sec := anthropic_sig_secret(mut ctx.sig_state, ctx.sig_cfg) or {
@@ -329,6 +391,10 @@ pub fn handle_anthropic_messages(mut ctx AnthropicCtx, req http.Request) http.Re
 				}
 				if !allow_parallel_tools && tool_idx >= 1 {
 					continue
+				}
+				if !msg_started {
+					infra.sse_named_event(mut sb, 'message_start', msg_start_evt)
+					msg_started = true
 				}
 				if blk_type.len > 0 {
 					if blk_type == 'thinking' {
@@ -374,6 +440,9 @@ pub fn handle_anthropic_messages(mut ctx AnthropicCtx, req http.Request) http.Re
 			}
 			infra.sse_named_event(mut sb, 'content_block_stop', '{"type":"content_block_stop","index":${blk_idx}}')
 		}
+		if !msg_started {
+			infra.sse_named_event(mut sb, 'message_start', msg_start_evt)
+		}
 		if response_format_json.trim_space().len > 0
 			&& !validate_anthropic_structured_output(ctx.cognition_ops, ctx.validate_json_schema_output_fn, response_format_json, stream_text_acc.str(), ctx.vocab_strs) {
 			eprintln('[anthropic] warn=json_schema_validation_failed msg_id=${msg_id}')
@@ -401,6 +470,11 @@ pub fn handle_anthropic_messages(mut ctx AnthropicCtx, req http.Request) http.Re
 	mut content_blocks := []string{}
 	mut anth_parsed_tcs := []contracts.ParsedToolCall{}
 	for d in deltas {
+		if d.error_code.len > 0 {
+			safe_code := sanitize_anthropic_stream_error_code(d.error_code)
+			eprintln('[anthropic] err=stream_delta_error path=/v1/messages code=${safe_code} msg_id=${msg_id}')
+			return anthropic_err_resp(.bad_gateway, 'api_error', 'Stream parser error: ${safe_code}')
+		}
 		if d.reasoning.len > 0 {
 			reason_sb.write_string(d.reasoning)
 		}
@@ -731,6 +805,9 @@ pub fn stream_anthropic_messages_map(mut ctx AnthropicCtx, raw_map map[string]js
 	}
 	_, mut comp_toks, _, _, finish_reason, _, matched_stop, _ := ctx.stream_scheduled_request_with_cache_fn(prompt, &params,
 		loop_dec, false, tools_json, response_format_json, &fwd_extras, on_start, on_delta)
+	if !emit.write_ok {
+		return
+	}
 	if finish_reason == 'overloaded' {
 		if !emit.headers_sent {
 			infra.write_http_response_logged(mut conn, anthropic_err_resp(.service_unavailable, 'overloaded_error', 'Scheduler queue/batch capacity exceeded'), false, '/v1/messages')
@@ -862,7 +939,37 @@ pub mut:
 }
 
 pub fn emit_anthropic_stream_delta_with_sig(hooks infra.ToolParserHooks, d contracts.StreamDelta, mut emit infra.SseEmitState, mut conn net.TcpConn, mut srv_buf infra.StreamServerToolBuf, mut st AnthropicToolStreamState, mut stream_content infra.StreamFallbackCapture, srv_tools_on bool, msg_id string, model_name string, allow_parallel_tools bool, anth_tc_none bool, tools []tokenizer.ChatTool, capture_fallback_content bool, mut sig_state security.AnthropicSigSecretState, sig_cfg AnthropicSigConfig, req_id_state &infra.RequestIdStateBox) bool {
+	if !emit.write_ok {
+		return false
+	}
 	emit.out_sb.go_back_to(0)
+	if d.error_code.len > 0 {
+		safe_code := sanitize_anthropic_stream_error_code(d.error_code)
+		eprintln('[anthropic] err=stream_delta_error path=/v1/messages code=${safe_code} msg_id=${msg_id}')
+		if !emit.headers_sent {
+			infra.write_http_response(req_id_state, mut conn, anthropic_err_resp(.bad_gateway, 'api_error', 'Stream parser error: ${safe_code}'), false) or {
+				eprintln('[anthropic] warn=write_stream_error_resp_failed msg_id=${msg_id}')
+			}
+			emit.headers_sent = true
+		} else {
+			if emit.blk_type.len > 0 {
+				if emit.blk_type == 'thinking' {
+					sig := anthropic_thinking_signature_for_model_in(mut sig_state, sig_cfg, msg_id, model_name, emit.text_sb.str())
+					emit.text_sb.go_back_to(0)
+					infra.sse_named_event(mut emit.out_sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"signature_delta","signature":${wire.jstr(sig)}}}')
+				}
+				infra.sse_named_event(mut emit.out_sb, 'content_block_stop', '{"type":"content_block_stop","index":${emit.blk_idx}}')
+				emit.blk_type = ''
+			}
+			infra.sse_named_event(mut emit.out_sb, 'error', '{"type":"error","error":{"type":"api_error","message":${wire.jstr('Stream parser error: ${safe_code}')}}}')
+			infra.write_sse_chunk_sb(req_id_state, mut conn, mut emit.out_sb) or {
+				emit.write_ok = false
+			}
+			infra.finalize_sse_stream(mut conn, mut emit)
+		}
+		emit.write_ok = false
+		return false
+	}
 	if d.reasoning.len > 0 {
 		if emit.blk_type != 'thinking' {
 			if emit.blk_type.len > 0 {
@@ -942,7 +1049,11 @@ pub fn emit_anthropic_stream_delta_with_sig(hooks infra.ToolParserHooks, d contr
 			}
 			if st.tc_live && td.arg_key.len > 0 {
 				is_new_key := td.arg_key != st.tc_arg_st.cur_key && td.arg_key !in st.tc_arg_st.seen_keys
-				active_key := if st.tc_arg_st.cur_key.len > 0 && !st.tc_arg_st.ignore_cur && st.tc_arg_st.cur_key !in st.tc_arg_st.seen_keys { 1 } else { 0 }
+				active_key := if st.tc_arg_st.cur_key.len > 0 && !st.tc_arg_st.ignore_cur && st.tc_arg_st.cur_key !in st.tc_arg_st.seen_keys {
+					1
+				} else {
+					0
+				}
 				limit_hit := is_new_key && (st.tc_arg_st.seen_keys.len + active_key >= 512)
 				if !limit_hit {
 					schema := infra.find_tool_schema_json(tools, st.tc_name)

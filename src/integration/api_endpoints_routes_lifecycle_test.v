@@ -711,10 +711,10 @@ fn cov_reset_p3_compat_state(mut s admin.P3CompatState) {
 	s.request_history_count = 0
 	s.settings = map[string]string{}
 	s.ttft_hist_buckets = [8]u64{}
-	s.ttft_hist_sum = 0.0
+	s.ttft_hist_sum_bits = 0
 	s.ttft_hist_count = 0
 	s.tpot_hist_buckets = [8]u64{}
-	s.tpot_hist_sum = 0.0
+	s.tpot_hist_sum_bits = 0
 	s.tpot_hist_count = 0
 	s.control_modes = admin.ControlPlaneModeState{}
 	s.kernel_cov_resets = 0

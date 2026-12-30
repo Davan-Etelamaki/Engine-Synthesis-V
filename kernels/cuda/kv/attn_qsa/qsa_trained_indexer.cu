@@ -382,7 +382,11 @@ __global__ void kv_hot_cache_step_kernel(
     }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+__global__ __launch_bounds__(64, 20) void kv_nvfp4_pack_row128_kernel(
+#else
 __global__ void kv_nvfp4_pack_row128_kernel(
+#endif
     const float* __restrict__ src_f32,
     void* __restrict__ dst_packed,
     float* __restrict__ dst_decoded_f32,

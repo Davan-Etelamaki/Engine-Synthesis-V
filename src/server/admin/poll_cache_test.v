@@ -794,7 +794,7 @@ fn test_slo_burn_rates_histograms_and_poll_cache_burst_under_10_mib() {
 	assert st.ttft_hist_count == 1 && st.itl_hist_count == 1 && st.queue_hist_count == 1
 	st.observe_latency_histograms(1e308, 1e308, 1e308)
 	st.observe_latency_histograms(1e308, 1e308, 1e308)
-	assert st.ttft_hist_count == 2 && math.is_finite(st.ttft_hist_sum)
+	assert st.ttft_hist_count == 2 && math.is_finite(math.f64_from_bits(st.ttft_hist_sum_bits))
 	prom_h := st.render_vllm_prometheus_histograms()
 	assert prom_h.contains('es_itl_seconds_bucket{le="0.025"} 1\n')
 	assert prom_h.contains('es_queue_wait_seconds_bucket{le="0.005"} 1\n')

@@ -1063,7 +1063,7 @@ run_verify() {
             if [[ -f "${WORK_TMP}/sym_cov.rc" ]]; then
                 sym_cov_rc="$(cat "${WORK_TMP}/sym_cov.rc")"
             elif [[ -f "${fail_fast_file}" ]]; then
-                sym_cov_rc=0
+                sym_cov_rc="$(_fv_fail_fast_skip_rc "${fail_fast_file}")"
             else
                 sym_cov_rc=1
             fi
@@ -1151,7 +1151,7 @@ run_verify() {
             if [[ -f "${WORK_TMP}/mutation_gate.rc" ]]; then
                 mutation_gate_rc="$(cat "${WORK_TMP}/mutation_gate.rc")"
             elif [[ -f "${fail_fast_file}" ]]; then
-                mutation_gate_rc=0
+                mutation_gate_rc="$(_fv_fail_fast_skip_rc "${fail_fast_file}")"
             else
                 mutation_gate_rc=1
             fi
@@ -1298,6 +1298,7 @@ run_verify() {
         reason="${reason} budget_exceeded"
         pb_set_defect_origin "budget"
     fi
+    _fv_apply_wave_wait_fail "${fail_fast_file}"
     rm -rf "${WORK_TMP}"
     WORK_TMP=""
     if [[ "${overall_rc}" -eq 0 ]]; then

@@ -511,9 +511,13 @@ int es_hydragen_shared_prefix_qsa_f16(
         return ES_ERR_INVALID_ARG;
     }
 
-    int total_bq = B * num_q_heads;
+    int64_t total_bq_64 = (int64_t)B * num_q_heads;
     int gqa_group = num_q_heads / num_kv_heads;
-    int total_q_for_kvh = B * gqa_group;
+    int64_t total_q_for_kvh_64 = (int64_t)B * gqa_group;
+    if (total_bq_64 > INT32_MAX || total_q_for_kvh_64 > INT32_MAX) {
+        return ES_ERR_INVALID_ARG;
+    }
+    int total_bq = (int)total_bq_64;
 
     // Choose split count to saturate SMs (~64-128 tokens/split) while respecting workspace cap
     int num_splits = 1;
@@ -522,10 +526,10 @@ int es_hydragen_shared_prefix_qsa_f16(
         int max_fit = HYDRAGEN_MAX_SLOTS / total_bq;
         if (max_fit > HYDRAGEN_MAX_SPLITS) max_fit = HYDRAGEN_MAX_SPLITS;
         if (max_fit > sm_cap) max_fit = sm_cap;
-        int want = (shared_len + 127) / 128;
+        int64_t want = ((int64_t)shared_len + 127) / 128;
         if (want > max_fit) want = max_fit;
         if (want < 1) want = 1;
-        num_splits = want;
+        num_splits = (int)want;
     }
 
     cudaStream_t cu_stream = (cudaStream_t)stream;
@@ -539,7 +543,8 @@ int es_hydragen_shared_prefix_qsa_f16(
     if (head_dim <= 128) {
         constexpr int Q_PER_WARP = 2;
         constexpr int Q_TILE = HYDRAGEN_WARPS * Q_PER_WARP;  // 16 queries per CTA
-        int num_q_tiles = (total_q_for_kvh + Q_TILE - 1) / Q_TILE;
+        int64_t num_q_tiles = (total_q_for_kvh_64 + Q_TILE - 1) / Q_TILE;
+        if (num_q_tiles > 65535) return ES_ERR_INVALID_ARG;
         dim3 grid((unsigned)num_kv_heads, (unsigned)num_splits, (unsigned)num_q_tiles);
         dim3 block(HYDRAGEN_THREADS, 1, 1);
         err = sealkv_launch_pdl(
@@ -555,7 +560,8 @@ int es_hydragen_shared_prefix_qsa_f16(
     } else {
         constexpr int Q_PER_WARP = 1;
         constexpr int Q_TILE = HYDRAGEN_WARPS * Q_PER_WARP;  // 8 queries per CTA
-        int num_q_tiles = (total_q_for_kvh + Q_TILE - 1) / Q_TILE;
+        int64_t num_q_tiles = (total_q_for_kvh_64 + Q_TILE - 1) / Q_TILE;
+        if (num_q_tiles > 65535) return ES_ERR_INVALID_ARG;
         dim3 grid((unsigned)num_kv_heads, (unsigned)num_splits, (unsigned)num_q_tiles);
         dim3 block(HYDRAGEN_THREADS, 1, 1);
         err = sealkv_launch_pdl(
@@ -599,7 +605,11 @@ int es_hydragen_merge_prefix_suffix_f16(
         B <= 0 || num_q_heads <= 0 || head_dim <= 0) {
         return ES_ERR_INVALID_ARG;
     }
-    int total_bq = B * num_q_heads;
+    int64_t total_bq_64 = (int64_t)B * num_q_heads;
+    if (total_bq_64 > INT32_MAX) {
+        return ES_ERR_INVALID_ARG;
+    }
+    int total_bq = (int)total_bq_64;
     int threads = (head_dim <= 128) ? 64 : 128;
     cudaError_t err = sealkv_launch_pdl(
         hydragen_merge_prefix_suffix_f16_kernel,

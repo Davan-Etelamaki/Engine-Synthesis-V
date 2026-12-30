@@ -9,6 +9,7 @@ import net.http
 import os
 import scheduler
 import strings
+import sync.stdatomic
 import sys
 import sys.telemetry
 import time
@@ -377,9 +378,7 @@ fn (mut a AdminHandler) collect_wiring_alarms_with_pending(cfg &config.RuntimeCo
 	df_ready := has_mdl && a.model_dflash_ready
 	df_bs := if df_ready { a.model_dflash_block_size } else { 0 }
 	mut p3 := p3_compat_state(mut a)
-	p3.mu.@lock()
-	vllm_ttft_n := p3.ttft_hist_count
-	p3.mu.unlock()
+	vllm_ttft_n := stdatomic.load_u64(&p3.ttft_hist_count)
 	live_mtp_desync := if a.sched != unsafe { nil } { a.sched.mtp_desync_skips() } else { u64(0) }
 	eff_mtp_desync := if live_mtp_desync > a.model_mtp_desync_skips {
 		live_mtp_desync
@@ -858,6 +857,8 @@ pub fn (mut a AdminHandler) handle_telemetry(req http.Request) http.Response {
 	}
 	mut recent_sb := strings.new_builder(256)
 	recent_sb.write_u8(`[`)
+	mut recent_lats := if recent.len > 0 { []f64{cap: recent.len} } else { []f64{} }
+	mut recent_max_ms := 0.0
 	for i, r in recent {
 		if i > 0 {
 			recent_sb.write_u8(`,`)
@@ -868,9 +869,29 @@ pub fn (mut a AdminHandler) handle_telemetry(req http.Request) http.Response {
 			0.0
 		}
 		lat_ms := infra.sanitize_log_f64(r.ttft_ms + dec_ms)
+		recent_lats << lat_ms
+		if i == 0 || lat_ms > recent_max_ms {
+			recent_max_ms = lat_ms
+		}
 		recent_sb.write_string('{"timestamp_ms":${r.timestamp_ms},"prompt_tokens":${r.prompt_tokens},"completion_tokens":${r.completion_tokens},"ttft_ms":${r.ttft_ms:.3f},"decode_tps":${r.decode_tps:.3f},"latency_ms":${lat_ms:.3f},"finish_reason":${infra.jstr(r.finish_reason)}}')
 	}
 	recent_sb.write_u8(`]`)
+	mut asap_win := 1
+	mut asap_json := '[]'
+	if recent_lats.len > 0 {
+		asap_vals, chosen_w := asap_smooth_sma(recent_lats, 16)
+		asap_win = chosen_w
+		mut asap_sb := strings.new_builder(recent_lats.len * 8 + 2)
+		asap_sb.write_u8(`[`)
+		for i, v in asap_vals {
+			if i > 0 {
+				asap_sb.write_u8(`,`)
+			}
+			asap_sb.write_string('${infra.sanitize_log_f64(v):.3f}')
+		}
+		asap_sb.write_u8(`]`)
+		asap_json = asap_sb.str()
+	}
 	mut gm_cache := unsafe { scheduler.global_mask_cache() }
 	gmc_hits, gmc_misses := gm_cache.stats()
 	rl_stats := if a.req_logger != unsafe { nil } {
@@ -901,43 +922,48 @@ pub fn (mut a AdminHandler) handle_telemetry(req http.Request) http.Response {
 		mut sched_ref := a.sched
 		mut ev_ptr := &nvtx_events
 		a.run_serialized(fn [mut sched_ref, mut ev_ptr] () {
-			unsafe {
-				*ev_ptr = sched_ref.stage_prof.nvtx.events.clone()
+			if sched_ref.stage_prof.nvtx.events.len > 0 {
+				unsafe {
+					*ev_ptr = sched_ref.stage_prof.nvtx.events.clone()
+				}
 			}
 		})
 	}
-	mut nvtx_paths := []string{}
-	mut nvtx_samples := []telemetry.StackFrameSample{cap: nvtx_events.len}
-	for ev in nvtx_events {
-		if ev.is_pop {
+	mut nvtx_folded_json := '{}'
+	if nvtx_events.len > 0 {
+		mut nvtx_paths := []string{}
+		mut nvtx_samples := []telemetry.StackFrameSample{cap: nvtx_events.len}
+		for ev in nvtx_events {
+			if ev.is_pop {
+				if nvtx_paths.len > 0 {
+					nvtx_paths.pop()
+				}
+				continue
+			}
+			if ev.name.len > 0 {
+				next_path := if nvtx_paths.len == 0 {
+					ev.name
+				} else {
+					'${nvtx_paths.last()};${ev.name}'
+				}
+				nvtx_paths << next_path
+			}
 			if nvtx_paths.len > 0 {
-				nvtx_paths.pop()
-			}
-			continue
-		}
-		if ev.name.len > 0 {
-			next_path := if nvtx_paths.len == 0 {
-				ev.name
-			} else {
-				'${nvtx_paths.last()};${ev.name}'
-			}
-			nvtx_paths << next_path
-		}
-		if nvtx_paths.len > 0 {
-			nvtx_samples << telemetry.StackFrameSample{
-				frames: [nvtx_paths.last()]
-				weight: 1
+				nvtx_samples << telemetry.StackFrameSample{
+					frames: [nvtx_paths.last()]
+					weight: 1
+				}
 			}
 		}
+		nvtx_folded := telemetry.fold_stack_samples(nvtx_samples)
+		mut nvtx_folded_keys := nvtx_folded.keys()
+		nvtx_folded_keys.sort()
+		mut nvtx_folded_pairs := []string{cap: nvtx_folded_keys.len}
+		for fk in nvtx_folded_keys {
+			nvtx_folded_pairs << '${infra.jstr(fk)}:${nvtx_folded[fk]}'
+		}
+		nvtx_folded_json = '{${nvtx_folded_pairs.join(',')}}'
 	}
-	nvtx_folded := telemetry.fold_stack_samples(nvtx_samples)
-	mut nvtx_folded_keys := nvtx_folded.keys()
-	nvtx_folded_keys.sort()
-	mut nvtx_folded_pairs := []string{cap: nvtx_folded_keys.len}
-	for fk in nvtx_folded_keys {
-		nvtx_folded_pairs << '${infra.jstr(fk)}:${nvtx_folded[fk]}'
-	}
-	nvtx_folded_json := '{${nvtx_folded_pairs.join(',')}}'
 	shm_payload := '{"served_name":${infra.jstr(cfg.served_name)},"active_jobs":${active},"requests_total":${reqs},"last_decode_tps":${last_dec_tps:.2f},"vram_used_pages":${used_pages},"ram_pages":${ram_pages},"disk_pages":${disk_pages}}'
 	shm_cand := telemetry.shm_telemetry_path(cfg.port)
 	now_sec := time.now().unix()
@@ -981,12 +1007,9 @@ pub fn (mut a AdminHandler) handle_telemetry(req http.Request) http.Response {
 	api_monitor_json := if a.api_monitor_json_fn != unsafe { nil } {
 		a.api_monitor_json_fn()
 	} else {
-		a.api_monitor_mu.@lock()
-		res := a.api_monitor.to_json()
-		a.api_monitor_mu.unlock()
-		res
+		a.api_monitor.to_json()
 	}
-	body := '{"served_name":${infra.jstr(cfg.served_name)},"epoch":${cfg.epoch},"sm_count":${tel.sm_count},"prefill_jobs":${sm.prefill_jobs},"decode_jobs":${sm.decode_jobs},"active_slots":[${active_slots_json.join(',')}],"active_slot_count":${active_slots_json.len},"active_jobs":${active},"requests_total":${reqs},"prompt_tokens_total":${prompt_tot},"completion_tokens_total":${comp_tot},"last_decode_tps":${last_dec_tps:.3f},"last_prefill_tps":${last_pre_tps:.3f},"last_ttft_ms":${last_ttft:.3f},"kv_tiers":{"vram_pages_used":${used_pages},"vram_pages_total":${total_pages},"ram_pages":${ram_pages},"disk_pages":${disk_pages},"disk_tier_bytes":${disk_bytes},"radix_prefix_hits":${sm.radix_prefix_hits},"prefix_ram_hits":${sm.prefix_ram_hits},"prefix_disk_hits":${sm.prefix_disk_hits},"kv_vram_bytes":${tel.kv_vram_bytes},"radix_index_bytes":${tel.radix_index_bytes},"evicted_pages":${tel.evicted_pages},"dropped_tokens":${tel.dropped_tokens},"xpool_evictions":${tel.xpool_evictions},"page_size":${tel.page_size},"disk_encrypted":${tel.disk_encrypted}},"vision_encoder_cache":{"entries":${vision_cache_entries}},"xgrammar_cache":{"hits":${gmc_hits},"misses":${gmc_misses}},"buffer_pool":{"acquires":${buf_acq},"hits":${buf_hits},"releases":${buf_rel},"pooled":${buf_cur}},"branch_memo":{"hits":${bm_stats.hits},"misses":${bm_stats.misses},"evictions":${bm_stats.evictions},"size":${bm_stats.size}},"request_log":{"enabled":${rl_stats.enabled},"written_count":${rl_stats.written_count},"rotation_count":${rl_stats.rotation_count}},"expert_heat":{"top_k_count":${expert_top_n},"layer0_entropy":${expert_ent0:.4f},"sampling_mode":${infra.jstr(tel.expert_heat_mode)},"qmc_mode":${infra.jstr(tel.telemetry_qmc_mode)}},"nvtx_folded":${nvtx_folded_json},"nvml":${nvml_json},"gpu_health":${gpu_health_json},"api_monitor":${api_monitor_json},"ecu":{"mode":${infra.jstr(cfg.power_mode)},"throttle_level":${ecu_act.throttle_level},"target_max_batch":${ecu_act.target_max_batch},"chunk_size_scale":${ecu_act.chunk_size_scale:.2f},"reason":${infra.jstr(ecu_act.reason)}},"shm_path":${infra.jstr(shm_path)},"shm_ok":${shm_ok},"recent_requests":${recent_sb.str()}}'
+	body := '{"served_name":${infra.jstr(cfg.served_name)},"epoch":${cfg.epoch},"sm_count":${tel.sm_count},"prefill_jobs":${sm.prefill_jobs},"decode_jobs":${sm.decode_jobs},"active_slots":[${active_slots_json.join(',')}],"active_slot_count":${active_slots_json.len},"active_jobs":${active},"requests_total":${reqs},"prompt_tokens_total":${prompt_tot},"completion_tokens_total":${comp_tot},"last_decode_tps":${last_dec_tps:.3f},"last_prefill_tps":${last_pre_tps:.3f},"last_ttft_ms":${last_ttft:.3f},"kv_tiers":{"vram_pages_used":${used_pages},"vram_pages_total":${total_pages},"ram_pages":${ram_pages},"disk_pages":${disk_pages},"disk_tier_bytes":${disk_bytes},"radix_prefix_hits":${sm.radix_prefix_hits},"prefix_ram_hits":${sm.prefix_ram_hits},"prefix_disk_hits":${sm.prefix_disk_hits},"kv_vram_bytes":${tel.kv_vram_bytes},"radix_index_bytes":${tel.radix_index_bytes},"evicted_pages":${tel.evicted_pages},"dropped_tokens":${tel.dropped_tokens},"xpool_evictions":${tel.xpool_evictions},"page_size":${tel.page_size},"disk_encrypted":${tel.disk_encrypted}},"vision_encoder_cache":{"entries":${vision_cache_entries}},"xgrammar_cache":{"hits":${gmc_hits},"misses":${gmc_misses}},"buffer_pool":{"acquires":${buf_acq},"hits":${buf_hits},"releases":${buf_rel},"pooled":${buf_cur}},"branch_memo":{"hits":${bm_stats.hits},"misses":${bm_stats.misses},"evictions":${bm_stats.evictions},"size":${bm_stats.size}},"request_log":{"enabled":${rl_stats.enabled},"written_count":${rl_stats.written_count},"rotation_count":${rl_stats.rotation_count}},"expert_heat":{"top_k_count":${expert_top_n},"layer0_entropy":${expert_ent0:.4f},"sampling_mode":${infra.jstr(tel.expert_heat_mode)},"qmc_mode":${infra.jstr(tel.telemetry_qmc_mode)}},"nvtx_folded":${nvtx_folded_json},"nvml":${nvml_json},"gpu_health":${gpu_health_json},"api_monitor":${api_monitor_json},"ecu":{"mode":${infra.jstr(cfg.power_mode)},"throttle_level":${ecu_act.throttle_level},"target_max_batch":${ecu_act.target_max_batch},"chunk_size_scale":${ecu_act.chunk_size_scale:.2f},"reason":${infra.jstr(ecu_act.reason)}},"shm_path":${infra.jstr(shm_path)},"shm_ok":${shm_ok},"recent_latency_max_ms":${recent_max_ms:.3f},"recent_latency_asap_window":${asap_win},"recent_latency_asap":${asap_json},"recent_requests":${recent_sb.str()}}'
 	return infra.json_resp(.ok, body)
 }
 

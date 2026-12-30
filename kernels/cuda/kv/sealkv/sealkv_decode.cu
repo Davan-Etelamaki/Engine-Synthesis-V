@@ -98,7 +98,7 @@ __global__ void nvfp4_paged_decode_gqa_splitkv_part_kernel(
     if (seqlen <= 0) {
         if constexpr (FUSED_SINGLE_SPLIT) {
             if (owns_q) {
-                const int64_t q_base = (int64_t)q_row * num_q_heads * head_dim + qh * head_dim;
+                const int64_t q_base = ((int64_t)q_row * num_q_heads + qh) * head_dim;
                 for (int d = lane; d < head_dim; d += 32) {
                     out_had[q_base + d] = __float2half(0.0f);
                 }
@@ -128,7 +128,7 @@ __global__ void nvfp4_paged_decode_gqa_splitkv_part_kernel(
     if (vtok_start >= vtok_end) {
         if constexpr (FUSED_SINGLE_SPLIT) {
             if (owns_q) {
-                const int64_t q_base = (int64_t)q_row * num_q_heads * head_dim + qh * head_dim;
+                const int64_t q_base = ((int64_t)q_row * num_q_heads + qh) * head_dim;
                 for (int d = lane; d < head_dim; d += 32) {
                     out_had[q_base + d] = __float2half(0.0f);
                 }
@@ -154,7 +154,7 @@ __global__ void nvfp4_paged_decode_gqa_splitkv_part_kernel(
         o_acc[b] = make_float2(0.0f, 0.0f);
     }
     if (owns_q) {
-        const int64_t q_base = (int64_t)q_row * num_q_heads * head_dim + qh * head_dim;
+        const int64_t q_base = ((int64_t)q_row * num_q_heads + qh) * head_dim;
         if (vec_ok) {
             if (d_base < head_dim) {
                 if constexpr (ELEMS == 8) {
@@ -455,10 +455,10 @@ __global__ void nvfp4_paged_decode_gqa_splitkv_part_kernel(
             __syncthreads();
         }
         if (owns_q) {
-            const int64_t q_base = (int64_t)q_row * num_q_heads * head_dim + qh * head_dim;
+            const int64_t q_base = ((int64_t)q_row * num_q_heads + qh) * head_dim;
             const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
             if constexpr (MAX_HEAD_DIM == 128) {
-                const int col_base = qh * head_dim + lane * 4;
+                const int64_t col_base = (int64_t)qh * head_dim + lane * 4;
                 const int64_t g_off = q_base + lane * 4;
                 float g0, g1, g2, g3;
                 if ((reinterpret_cast<uintptr_t>(gate_buf + g_off) & 7u) == 0u) {
@@ -532,7 +532,7 @@ __global__ void nvfp4_paged_decode_gqa_splitkv_part_kernel(
                 for (int b128 = 0; b128 < 2; ++b128) {
                     if (b128 < n_h128) {
                         const int blk_off = b128 * 128;
-                        const int col_base = qh * head_dim + blk_off + lane * 4;
+                        const int64_t col_base = (int64_t)qh * head_dim + blk_off + lane * 4;
                         const int64_t g_off = q_base + blk_off + lane * 4;
                         float g0, g1, g2, g3;
                         if ((reinterpret_cast<uintptr_t>(gate_buf + g_off) & 7u) == 0u) {
@@ -659,7 +659,7 @@ __global__ void nvfp4_paged_decode_splitkv_combine_kernel(
     }
     const int qh = blockIdx.y;
     const int lane = threadIdx.x;
-    const int64_t q_base = (int64_t)row * num_q_heads * head_dim + qh * head_dim;
+    const int64_t q_base = ((int64_t)row * num_q_heads + qh) * head_dim;
 
     int seqlen = 0;
     if constexpr (TREE_MASK) {
@@ -756,7 +756,7 @@ __global__ void nvfp4_paged_decode_splitkv_combine_kernel(
         for (int b128 = 0; b128 < 2; ++b128) {
             if (b128 < n_h128) {
                 const int blk_off = b128 * 128;
-                const int col_base = qh * head_dim + blk_off + lane * 4;
+                const int64_t col_base = (int64_t)qh * head_dim + blk_off + lane * 4;
                 const int64_t g_off = q_base + blk_off + lane * 4;
                 float g0, g1, g2, g3;
                 if ((reinterpret_cast<uintptr_t>(gate_buf + g_off) & 7u) == 0u) {
@@ -1229,6 +1229,9 @@ es_status_t es_nvfp4_paged_attn_decode_gated_suh_had(
         page_fp16_slot, desc, out_had, num_q_heads, num_kv_heads, head_dim,
         page_size, sm_scale, d_topk_indices, top_k, stream);
     if (st != ES_OK) return st;
+    if (static_cast<int64_t>(num_q_heads) * head_dim > INT32_MAX) {
+        return ES_ERR_INVALID_ARG;
+    }
     return es_attn_sigmoid_gate_suh_had_f16(
         out_had, gate_buf, o_suh, out_had, desc->bucket_rows, num_q_heads * head_dim, stream);
 }

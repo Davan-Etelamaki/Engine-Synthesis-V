@@ -1,5 +1,5 @@
 // Scope: Unit tests for AdminHandler, admin routes/KV callbacks, runtime probes, telemetry snapshot/bus helpers, and DSA/prefix-ring eviction invalidation.
-// Targets: new_admin_handler, record_expert_heat_by_layer, close, run_runtime_cognition_probe, run_runtime_parser_splade_probe, sched_metrics_to_infra, publish_telemetry_snapshot, collect_telemetry_snapshot_from_refs, collect_telemetry_snapshot_from_refs_ex, refresh_telemetry_bus_from_refs, refresh_telemetry_bus_from_refs_ex, read_process_rss_plus_swap_bytes, release_prefix_ring_entry, invalidate_evicted_dsa_pages, advance_alarm_hysteresis, evaluate_health_phase_state, evaluate_health_phase_state_with_readiness, handle_health_live, handle_health_startup, handle_health_ready, try_handle_health_probe.
+// Targets: new_admin_handler, record_expert_heat_by_layer, close, run_runtime_cognition_probe, run_runtime_parser_splade_probe, sched_metrics_to_infra, publish_telemetry_snapshot, collect_telemetry_snapshot_from_refs, collect_telemetry_snapshot_from_refs_ex, refresh_telemetry_bus_from_refs, refresh_telemetry_bus_from_refs_ex, read_process_rss_plus_swap_bytes, release_prefix_ring_entry, invalidate_evicted_dsa_pages, advance_alarm_hysteresis, evaluate_health_phase_state, evaluate_health_phase_state_with_readiness, handle_health_live, handle_health_startup, handle_health_ready, try_handle_health_probe, observe_latency_histograms, observe_vllm_latency, render_vllm_prometheus_histograms, asap_smooth_sma, handle_telemetry.
 // Invariants: safe no-op on nil trackers, real probe execution, bus state updates, digest-checked ring release, and stale portfolio cleanup on DSA eviction.
 module admin
 
@@ -8,10 +8,14 @@ import contracts
 import draft.store as draft_store
 import kv.codecs as kv_codecs
 import kv.core as kv_core
+import math
 import net.http
 import scheduler
 import scheduler.core as sched_core
 import server.infra
+import strconv
+import sync
+import sync.stdatomic
 import sys.telemetry
 
 fn test_admin_handler_per_layer_expert_heat() {
@@ -557,4 +561,257 @@ fn test_h56_decoupled_three_phase_health_probes_and_lockfree_live() {
 	assert st_r2.initialized && st_r2.draining && !st_r2.decode_ready
 	assert ah.handle_health_startup(http.Request{ method: .get }, st_r2).status_code == 200
 	assert ah.handle_health_ready(http.Request{ method: .get }, st_r2).status_code == 503
+}
+
+fn parse_prom_hist_snapshot(text string, metric string) ([8]u64, u64, f64) {
+	mut b := [8]u64{}
+	mut b_idx := 0
+	mut inf_val := u64(0)
+	mut saw_inf := false
+	mut cnt := u64(0)
+	mut sum := 0.0
+	b_prefix := '${metric}_bucket{le="'
+	inf_prefix := '${metric}_bucket{le="+Inf"} '
+	cnt_prefix := '${metric}_count '
+	sum_prefix := '${metric}_sum '
+	for line in text.split('\n') {
+		if line.starts_with(inf_prefix) {
+			inf_val = strconv.parse_uint(line[inf_prefix.len..].trim_space(), 10, 64) or {
+				panic('bad +Inf bucket line: ${line}')
+			}
+			saw_inf = true
+		} else if line.starts_with(b_prefix) && b_idx < 8 {
+			val_str := line.all_after('} ').trim_space()
+			b[b_idx] = strconv.parse_uint(val_str, 10, 64) or { panic('bad bucket line: ${line}') }
+			b_idx++
+		} else if line.starts_with(cnt_prefix) {
+			cnt = strconv.parse_uint(line[cnt_prefix.len..].trim_space(), 10, 64) or {
+				panic('bad count line: ${line}')
+			}
+		} else if line.starts_with(sum_prefix) {
+			sum = strconv.atof64(line[sum_prefix.len..].trim_space()) or {
+				panic('bad sum line: ${line}')
+			}
+		}
+	}
+	assert b_idx == 8, 'expected 8 finite buckets for ${metric}, got ${b_idx}'
+	assert saw_inf && inf_val == cnt, '+Inf bucket ${inf_val} != count ${cnt} for ${metric}'
+	return b, cnt, sum
+}
+
+fn test_lockfree_histograms_concurrent_observe_and_scrape() {
+	mut st := new_p3_compat_state()
+	n_writers := 4
+	per_writer := 1500
+	mut wg := sync.new_waitgroup()
+	mut done_flag := stdatomic.new_atomic[bool](false)
+	wg.add(n_writers)
+	for wid in 0 .. n_writers {
+		spawn fn [mut st, mut wg, wid, per_writer] () {
+			defer {
+				wg.done()
+			}
+			for i in 0 .. per_writer {
+				if (i + wid) % 5 == 0 {
+					st.observe_vllm_latency(0.02, 0.008)
+				} else {
+					st.observe_latency_histograms(0.08, 0.02, 0.004)
+				}
+			}
+		}()
+	}
+	mut scraper_wg := sync.new_waitgroup()
+	scraper_wg.add(1)
+	spawn fn [mut st, mut scraper_wg, mut done_flag] () {
+		defer {
+			scraper_wg.done()
+		}
+		mut prev_b := [8]u64{}
+		mut prev_cnt := u64(0)
+		mut prev_sum := 0.0
+		mut scrapes := 0
+		for !done_flag.load() || scrapes < 20 {
+			txt := st.render_vllm_prometheus_histograms()
+			cur_b, cur_cnt, cur_sum := parse_prom_hist_snapshot(txt, 'vllm:time_to_first_token_seconds')
+			assert math.is_finite(cur_sum) && cur_sum >= prev_sum
+			assert cur_cnt >= prev_cnt
+			for i in 0 .. 8 {
+				assert cur_b[i] >= prev_b[i], 'bucket[${i}] regressed: ${cur_b[i]} < ${prev_b[i]}'
+				if i > 0 {
+					assert cur_b[i] >= cur_b[i - 1], 'buckets non-monotonic: b[${i}]=${cur_b[i]} < b[${i - 1}]=${cur_b[i - 1]}'
+				}
+			}
+			assert cur_cnt >= cur_b[7], 'count ${cur_cnt} < top bucket ${cur_b[7]}'
+			prev_b = cur_b
+			prev_cnt = cur_cnt
+			prev_sum = cur_sum
+			scrapes++
+		}
+	}()
+	wg.wait()
+	done_flag.store(true)
+	scraper_wg.wait()
+
+	final_txt := st.render_vllm_prometheus_histograms()
+	ttft_b, ttft_cnt, ttft_sum := parse_prom_hist_snapshot(final_txt, 'vllm:time_to_first_token_seconds')
+	want_total := u64(n_writers * per_writer)
+	assert ttft_cnt == want_total, 'expected ${want_total} TTFT observations, got ${ttft_cnt}'
+	assert ttft_b[7] == want_total
+	assert ttft_b[0] == 0
+	assert ttft_b[1] == u64(n_writers * (per_writer / 5))
+	want_sum := f64(ttft_b[1]) * 0.02 + f64(want_total - ttft_b[1]) * 0.08
+	assert math.abs(ttft_sum - want_sum) < 1e-3, 'sum mismatch: got ${ttft_sum} want ${want_sum}'
+	_, itl_cnt, _ := parse_prom_hist_snapshot(final_txt, 'es_itl_seconds')
+	assert itl_cnt == want_total - ttft_b[1]
+}
+
+fn test_h165_asap_smooth_sma_and_telemetry_cache() {
+	// Edge cases fail safe to w=1.
+	e_out, e_w := asap_smooth_sma([]f64{}, 16)
+	assert e_out.len == 0 && e_w == 1
+	c_out, c_w := asap_smooth_sma([5.0, 5.0, 5.0, 5.0], 4)
+	assert c_w == 1 && c_out == [5.0, 5.0, 5.0, 5.0]
+	n_out, n_w := asap_smooth_sma([1.0, math.nan(), 3.0, 4.0], 4)
+	assert n_w == 1 && n_out.len == 4
+	ip_out, ip_w := asap_smooth_sma([1.0, math.inf(1), 3.0, 4.0], 4)
+	assert ip_w == 1 && ip_out.len == 4
+	in_out, in_w := asap_smooth_sma([1.0, math.inf(-1), 3.0, 4.0], 4)
+	assert in_w == 1 && in_out.len == 4
+	w0_out, w0_w := asap_smooth_sma([1.0, 2.0, 3.0, 4.0], 0)
+	assert w0_w == 1 && w0_out == [1.0, 2.0, 3.0, 4.0]
+	wn_out, wn_w := asap_smooth_sma([1.0, 2.0, 3.0, 4.0], -5)
+	assert wn_w == 1 && wn_out == [1.0, 2.0, 3.0, 4.0]
+	// Two-pass variance avoids catastrophic cancellation on large-offset linear ramp.
+	assert asap_roughness([1e6, 1e6 + 1.0, 1e6 + 2.0, 1e6 + 3.0]) < 1e-12
+	// Extreme dynamic range (>1e8x) falls back to direct summation without post-spike precision loss.
+	extreme_x := [1e16, 10.0, 12.0, 14.0]
+	mut extreme_out := []f64{len: extreme_x.len}
+	asap_apply_sma(extreme_x, []f64{}, 2, true, mut extreme_out)
+	assert math.abs(extreme_out[2] - 11.0) < 1e-12
+	assert math.abs(extreme_out[3] - 13.0) < 1e-12
+	ex_sm, ex_w := asap_smooth_sma(extreme_x, 4)
+	assert ex_w == 1 && ex_sm == extreme_x
+
+	// Single sharp 10x and 50x spikes preserve 100.00% amplitude and kurtosis ratio 1.0.
+	for spike_val in [100.0, 500.0] {
+		mut sig := []f64{len: 128}
+		for i in 0 .. sig.len {
+			sig[i] = 10.0 + if i % 2 == 0 { -1.5 } else { 1.5 }
+		}
+		sig[64] = spike_val
+		out, w := asap_smooth_sma(sig, 16)
+		assert w == 1, 'expected w=1 for single spike ${spike_val}, got ${w}'
+		assert out[64] == spike_val
+		assert math.abs(asap_kurtosis(out) - asap_kurtosis(sig)) < 1e-12
+		// Confirm naive 3-point SMA crushes the single spike (~(11.5 + spike + 11.5) / 3).
+		mut prefix := []f64{len: sig.len + 1}
+		for i, v in sig {
+			prefix[i + 1] = prefix[i] + v
+		}
+		mut naive := []f64{len: sig.len}
+		asap_apply_sma(sig, prefix, 3, false, mut naive)
+		want_naive := (sig[63] + spike_val + sig[65]) / 3.0
+		assert math.abs(naive[64] - want_naive) < 1e-9
+		assert naive[64] < spike_val * 0.45
+	}
+
+	// 5-sample burst smooths background roughness while retaining >= 99.9% spike height.
+	mut burst := []f64{len: 128}
+	for i in 0 .. burst.len {
+		burst[i] = 10.0 + if i % 2 == 0 { -2.0 } else { 2.0 }
+	}
+	for j in 62 .. 67 {
+		burst[j] = 120.0
+	}
+	b_out, b_w := asap_smooth_sma(burst, 16)
+	assert b_w >= 2, 'expected smoothing window >= 2 on 5-sample burst, got ${b_w}'
+	assert asap_roughness(b_out) < asap_roughness(burst)
+	assert asap_kurtosis(b_out) >= asap_kurtosis(burst)
+	mut pk := 0.0
+	for v in b_out {
+		if v > pk {
+			pk = v
+		}
+	}
+	assert pk >= 120.0 * 0.999
+
+	// handle_telemetry wires ASAP_SMA, skips empty nvtx_events clone, and caches fallback api_monitor JSON.
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		served_name: 'asap-test'
+		port:        0
+	})
+	mut ah := new_admin_handler(unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
+		unsafe { nil })
+	ah.cfg_store = cs
+	ah.buf_pool = infra.new_server_buffer_pool()
+	ah.recent_reqs_fn = fn () []AdminRecentReq {
+		mut out := []AdminRecentReq{cap: 16}
+		for i in 0 .. 16 {
+			out << AdminRecentReq{
+				timestamp_ms: i64(1000 + i)
+				ttft_ms:      if i == 8 {
+					500.0
+				} else if i % 2 == 0 {
+					8.5
+				} else {
+					11.5
+				}
+				decode_tps:   0.0
+			}
+		}
+		return out
+	}
+	ah.api_monitor = telemetry.new_api_monitor_ring(2)
+	ah.api_monitor.record(telemetry.ApiMonitorRecord{
+		request_id: 'req-1'
+		method:     'GET'
+		path:       '/health'
+		status:     200
+		latency_ms: 1.5
+		ts_unix:    100
+	})
+	r1 := ah.handle_telemetry(http.Request{ method: .get })
+	assert r1.status_code == 200
+	assert r1.body.contains('"nvtx_folded":{}')
+	assert r1.body.contains('"recent_latency_max_ms":500.000')
+	assert r1.body.contains('"recent_latency_asap_window":1')
+	assert r1.body.contains('500.000')
+	assert r1.body.contains('"id":"req-1"')
+	c1 := ah.api_monitor.to_json()
+	c2 := ah.api_monitor.to_json()
+	assert voidptr(c1.str) == voidptr(c2.str)
+	r2 := ah.handle_telemetry(http.Request{ method: .get })
+	assert r2.status_code == 200 && r2.body.contains('"id":"req-1"')
+	ah.api_monitor.record(telemetry.ApiMonitorRecord{
+		request_id: 'req-2'
+		method:     'GET'
+		path:       '/metrics'
+		status:     200
+		latency_ms: 2.0
+		ts_unix:    101
+	})
+	r3 := ah.handle_telemetry(http.Request{ method: .get })
+	assert r3.status_code == 200 && r3.body.contains('"id":"req-2"')
+	// Wrap-around overwrite past capacity=2 invalidates cache cleanly.
+	ah.api_monitor.record(telemetry.ApiMonitorRecord{
+		request_id: 'req-3'
+		method:     'POST'
+		path:       '/v1/models'
+		status:     200
+		latency_ms: 3.0
+		ts_unix:    102
+	})
+	r4 := ah.handle_telemetry(http.Request{ method: .get })
+	assert r4.status_code == 200 && r4.body.contains('"dropped":1')
+	assert !r4.body.contains('"id":"req-1"') && r4.body.contains('"id":"req-3"')
+	// Same-(cap, len, dropped) replacement invalidates cache via edge-record check.
+	ah.api_monitor.records[0] = telemetry.ApiMonitorRecord{
+		request_id: 'req-reset'
+		method:     'GET'
+		path:       '/ping'
+		status:     200
+		latency_ms: 0.5
+		ts_unix:    200
+	}
+	assert ah.api_monitor.to_json().contains('"id":"req-reset"')
 }

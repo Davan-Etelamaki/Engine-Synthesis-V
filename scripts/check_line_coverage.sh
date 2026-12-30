@@ -28,14 +28,19 @@ if [[ -f "${SCRIPT_DIR}/lib/verify_cov/cpu_budget.sh" ]]; then
 fi
 esv_cov_jobs() {
     local j="${ESV_COV_JOBS:-6}"
-    if [[ ! "${j}" =~ ^[0-9]+$ || "${j}" -lt 1 ]]; then j=3; fi
+    if [[ -n "${ESV_FV_WORK_TMP:-}" ]]; then
+        j="${ESV_COV_JOBS:-1}"
+        if [[ ! "${j}" =~ ^[1-9][0-9]*$ ]]; then j=1; fi
+    elif [[ ! "${j}" =~ ^[0-9]+$ || "${j}" -lt 1 ]]; then
+        j=3
+    fi
     local cap=6
     if declare -F esv_max_cpu_jobs >/dev/null 2>&1; then
         cap="$(esv_max_cpu_jobs)"
     fi
     if [[ -n "${ESV_FV_WORK_TMP:-}" ]] && declare -F esv_claim_lane_slots >/dev/null 2>&1; then
         local maxt="${ESV_FV_MAX_TOTAL:-${cap}}"
-        if [[ ! "${maxt}" =~ ^[0-9]+$ || "${maxt}" -gt "${cap}" ]]; then maxt="${cap}"; fi
+        if [[ ! "${maxt}" =~ ^[1-9][0-9]*$ || "${maxt}" -gt "${cap}" ]]; then maxt="${cap}"; fi
         j="$(esv_claim_lane_slots "${ESV_FV_WORK_TMP}" "${ESV_FV_LANE_PID:-0}" "${j}" "${maxt}" "${cap}")"
     fi
     if (( j > cap )); then j="${cap}"; fi
@@ -134,81 +139,11 @@ if [[ -f "${SCRIPT_DIR}/lib/gate_helpers/gate_cache.sh" ]]; then
     source "${SCRIPT_DIR}/lib/gate_helpers/gate_cache.sh"
 fi
 
-if [[ "${SELF_TEST}" -eq 1 ]]; then
-    # shellcheck source=lib/verify_cov/line_coverage_selftest.sh
-    source "${SCRIPT_DIR}/lib/verify_cov/line_coverage_selftest.sh"
-    run_line_coverage_selftest "${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
-    exit 0
-fi
-
-for cmd in gcc gcov v; do
-    command -v "${cmd}" >/dev/null 2>&1 || { echo "FATAL: required tool not found: ${cmd}" >&2; exit 1; }
-done
-
-is_gpu_test_path() {
-    case "$(basename "$1")" in
-        *_gpu_test.v|*_gpu_integration_test.v) return 0 ;;
-        *) return 1 ;;
-    esac
-}
-
-# resolve_tests_for_target lives in scripts/lib/verify_cov/line_coverage_helpers.sh.
-
-TARGET_RELS=()
-if [[ "${TARGET_ARG}" == "none" ]]; then
-    :
-elif [[ "${TARGET_ARG}" == "all" ]]; then
-    _cpu_direct_abs=()
-    list_direct_entries_ordered "${REPO_ROOT}/kernels/cpu" _cpu_direct_abs
-    for _entry in "${_cpu_direct_abs[@]}"; do
-        _base="${_entry##*/}"
-        if [[ "${_base}" == *.c ]]; then
-            TARGET_RELS+=("${_entry#"${REPO_ROOT}/"}")
-        fi
-    done
-    [[ "${#TARGET_RELS[@]}" -gt 0 ]] || { echo "FATAL: no kernels/cpu/*.c targets found" >&2; exit 1; }
-else
-    norm_base="$(basename "${TARGET_ARG}" .c)"
-    norm_rel="kernels/cpu/${norm_base}.c"
-    [[ -f "${REPO_ROOT}/${norm_rel}" ]] || { echo "FATAL: target source not found: ${REPO_ROOT}/${norm_rel}" >&2; exit 2; }
-    TARGET_RELS+=("${norm_rel}")
-fi
-
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/es_line_cov.XXXXXX")"
-mkdir -p "${TMP_DIR}/encounters_tsv"
-
-EMIT_ENCOUNTERS_PATH=""
-if [[ "${EMIT_ENCOUNTERS_ARG}" != "none" ]]; then
-    if [[ "${EMIT_ENCOUNTERS_ARG}" == /* ]]; then
-        EMIT_ENCOUNTERS_PATH="${EMIT_ENCOUNTERS_ARG}"
-    else
-        EMIT_ENCOUNTERS_PATH="${REPO_ROOT}/${EMIT_ENCOUNTERS_ARG}"
-    fi
-fi
-
-V_TARGETS=()
-V_SCOPE_LABEL=""
-V_COVERAGE_MEASURED=0
-V_COVERAGE_PCT=""
-V_GPU_MAPPED=()
-
-# resolve_direct_v_tests and resolve_v_targets live in scripts/lib/verify_cov/line_coverage_v_helpers.sh.
-
 # Shared helpers for coverage toolchain, persistent V3CACHE, wrapper generation, and reporting.
 COV_LLD_FLAG=""
 COV_CCACHE_BIN=""
 COV_LINK_CC="gcc"
 COV_GCOV_LINK_ARG="-lgcov"
-
-resolve_c_vcache() {
-    if [[ -n "${V3CACHE:-}" ]]; then
-        printf '%s\n' "${V3CACHE}"
-    elif [[ -w /dev/shm ]]; then
-        printf '/dev/shm/es_vcache_%s\n' "$(id -u)"
-    else
-        printf '%s/.v3cache/v3_ccov_modcache\n' "${REPO_ROOT}"
-    fi
-}
 
 resolve_cov_toolchain() {
     COV_LLD_FLAG=""
@@ -347,6 +282,76 @@ EOF
         mv -Tf "${wrap_tmp}" "${wrap_path}"
     fi
     rm -f "${cand}"
+}
+
+if [[ "${SELF_TEST}" -eq 1 ]]; then
+    # shellcheck source=lib/verify_cov/line_coverage_selftest.sh
+    source "${SCRIPT_DIR}/lib/verify_cov/line_coverage_selftest.sh"
+    run_line_coverage_selftest "${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
+    exit 0
+fi
+
+for cmd in gcc gcov v; do
+    command -v "${cmd}" >/dev/null 2>&1 || { echo "FATAL: required tool not found: ${cmd}" >&2; exit 1; }
+done
+
+is_gpu_test_path() {
+    case "$(basename "$1")" in
+        *_gpu_test.v|*_gpu_integration_test.v) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# resolve_tests_for_target lives in scripts/lib/verify_cov/line_coverage_helpers.sh.
+
+TARGET_RELS=()
+if [[ "${TARGET_ARG}" == "none" ]]; then
+    :
+elif [[ "${TARGET_ARG}" == "all" ]]; then
+    _cpu_direct_abs=()
+    list_direct_entries_ordered "${REPO_ROOT}/kernels/cpu" _cpu_direct_abs
+    for _entry in "${_cpu_direct_abs[@]}"; do
+        _base="${_entry##*/}"
+        if [[ "${_base}" == *.c ]]; then
+            TARGET_RELS+=("${_entry#"${REPO_ROOT}/"}")
+        fi
+    done
+    [[ "${#TARGET_RELS[@]}" -gt 0 ]] || { echo "FATAL: no kernels/cpu/*.c targets found" >&2; exit 1; }
+else
+    norm_base="$(basename "${TARGET_ARG}" .c)"
+    norm_rel="kernels/cpu/${norm_base}.c"
+    [[ -f "${REPO_ROOT}/${norm_rel}" ]] || { echo "FATAL: target source not found: ${REPO_ROOT}/${norm_rel}" >&2; exit 2; }
+    TARGET_RELS+=("${norm_rel}")
+fi
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/es_line_cov.XXXXXX")"
+mkdir -p "${TMP_DIR}/encounters_tsv"
+
+EMIT_ENCOUNTERS_PATH=""
+if [[ "${EMIT_ENCOUNTERS_ARG}" != "none" ]]; then
+    if [[ "${EMIT_ENCOUNTERS_ARG}" == /* ]]; then
+        EMIT_ENCOUNTERS_PATH="${EMIT_ENCOUNTERS_ARG}"
+    else
+        EMIT_ENCOUNTERS_PATH="${REPO_ROOT}/${EMIT_ENCOUNTERS_ARG}"
+    fi
+fi
+
+V_TARGETS=()
+V_SCOPE_LABEL=""
+V_COVERAGE_MEASURED=0
+V_COVERAGE_PCT=""
+V_GPU_MAPPED=()
+
+# resolve_direct_v_tests and resolve_v_targets live in scripts/lib/verify_cov/line_coverage_v_helpers.sh.
+
+resolve_c_vcache() {
+    if [[ -n "${V3CACHE:-}" ]]; then
+        printf '%s\n' "${V3CACHE}"
+    elif [[ -w /dev/shm ]]; then
+        printf '/dev/shm/es_vcache_%s\n' "$(id -u)"
+    else
+        printf '%s/.v3cache/v3_ccov_modcache\n' "${REPO_ROOT}"
+    fi
 }
 
 compute_c_target_cache_hash() {

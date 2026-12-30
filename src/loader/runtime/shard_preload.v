@@ -437,9 +437,7 @@ pub fn (mut l ShardLoader) preload_shards_parallel(sp &cuda.StreamPair, skip_emb
 	}
 	for i := 0; i < num_slabs; i++ {
 		slabs[i] = cuda.malloc_host_pinned(slab_bytes)!
-		// Note: src/cuda/ffi.v currently exposes only cuda.event_create() (default flags);
-		// using cudaEventBlockingSync requires a dedicated helper in src/cuda/.
-		evs[i] = cuda.event_create()
+		evs[i] = cuda.event_create_blocking()!
 	}
 
 	free_ch := chan int{cap: num_slabs}

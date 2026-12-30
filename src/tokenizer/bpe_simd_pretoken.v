@@ -15,21 +15,54 @@ pub enum JsonFreetextClass {
 // classify_json_freetext_token partitions vocabulary tokens into context-independent
 // JSON string freetext classes:
 // - disallowed: empty, contains control byte < 0x20, contains backslash '\' (escape FSM),
-//   or contains '"' before the final byte.
-// - quote_closing: legal freetext bytes ending with '"'.
+//   contains '"' before the final byte, starts with a stray UTF-8 continuation byte
+//   (0x80..0xBF), or contains an invalid UTF-8 byte sequence / truncated quote closure.
+// - quote_closing: legal freetext bytes ending with '"' on a complete UTF-8 boundary.
 // - regular: legal freetext bytes not ending with '"'.
 pub fn classify_json_freetext_token(tok string) JsonFreetextClass {
 	if tok.len == 0 {
 		return .disallowed
 	}
 	last_idx := tok.len - 1
+	mut utf8_rem := 0
+	mut utf8_min_b := u8(0x80)
+	mut utf8_max_b := u8(0xBF)
 	for i := 0; i < tok.len; i++ {
 		b := tok[i]
+		if utf8_rem > 0 {
+			if b < utf8_min_b || b > utf8_max_b {
+				return .disallowed
+			}
+			utf8_min_b = 0x80
+			utf8_max_b = 0xBF
+			utf8_rem--
+			continue
+		}
 		if b < 0x20 || b == `\\` {
 			return .disallowed
 		}
 		if b == `"` && i != last_idx {
 			return .disallowed
+		}
+		if b >= 0x80 {
+			if (b & 0xC0) == 0x80 {
+				return .disallowed
+			}
+			if b >= 0xC2 && b <= 0xDF {
+				utf8_rem = 1
+				utf8_min_b = 0x80
+				utf8_max_b = 0xBF
+			} else if b >= 0xE0 && b <= 0xEF {
+				utf8_rem = 2
+				utf8_min_b = if b == 0xE0 { u8(0xA0) } else { u8(0x80) }
+				utf8_max_b = if b == 0xED { u8(0x9F) } else { u8(0xBF) }
+			} else if b >= 0xF0 && b <= 0xF4 {
+				utf8_rem = 3
+				utf8_min_b = if b == 0xF0 { u8(0x90) } else { u8(0x80) }
+				utf8_max_b = if b == 0xF4 { u8(0x8F) } else { u8(0xBF) }
+			} else {
+				return .disallowed
+			}
 		}
 	}
 	if tok[last_idx] == `"` {

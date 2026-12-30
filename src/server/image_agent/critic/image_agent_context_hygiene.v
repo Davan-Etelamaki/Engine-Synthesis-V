@@ -5,10 +5,10 @@
 //   - Batched tool-result elision (50k/30k thresholds + unmaskable allowlist)
 //   - Volatile-free prefix hash, generation-checked splice & transcript cap
 module critic
+
 import server.infra
 import server.wire
 import contracts
-
 import crypto.sha256
 import os
 import sys
@@ -148,6 +148,11 @@ pub fn split_tool_images_atomic_with_hook(msg ImageAgentMessage, split_fn fn (st
 	return text_only, media_msgs
 }
 
+fn is_atomic_continuation_pair(prev &ImageAgentMessage, cur &ImageAgentMessage) bool {
+	return cur.role == 'tool'
+		|| (cur.images.len > 0 && prev.role == 'user' && prev.content.starts_with('Image '))
+}
+
 // clamp_cut_to_atomic_media_boundary walks cut_idx backward so a compaction cut
 // never splits an inline "Image N" label from its image-bearing message or
 // cuts inside a contiguous role:"tool" reply block.
@@ -157,13 +162,9 @@ pub fn clamp_cut_to_atomic_media_boundary(msgs []ImageAgentMessage, cut_idx int)
 	}
 	mut idx := cut_idx
 	for idx > 1 {
-		cur := msgs[idx]
 		prev := msgs[idx - 1]
-		if cur.role == 'tool' {
-			idx--
-			continue
-		}
-		if cur.images.len > 0 && prev.role == 'user' && prev.content.starts_with('Image ') {
+		cur := msgs[idx]
+		if is_atomic_continuation_pair(&prev, &cur) {
 			idx--
 			continue
 		}

@@ -90,6 +90,10 @@ mut:
 	hex_digits        int
 	hex_val           u32
 	pending_high_surr bool
+	utf8_rem          int
+	utf8_min_b        u8 = 0x80
+	utf8_max_b        u8 = 0xBF
+	invalid           bool
 }
 
 @[inline]
@@ -105,6 +109,15 @@ fn json_hex_nibble(ch u8) u32 {
 
 @[inline]
 fn json_string_step_char(mut st JsonStringLenState, ch u8) bool {
+	if st.utf8_rem > 0 {
+		if ch < st.utf8_min_b || ch > st.utf8_max_b {
+			return false
+		}
+		st.utf8_min_b = 0x80
+		st.utf8_max_b = 0xBF
+		st.utf8_rem--
+		return true
+	}
 	if st.hex_rem > 0 {
 		if !dfa.is_json_hex_digit(ch) {
 			return false
@@ -149,16 +162,42 @@ fn json_string_step_char(mut st JsonStringLenState, ch u8) bool {
 		return false
 	}
 	st.pending_high_surr = false
-	if (ch & 0xC0) != 0x80 {
+	if ch < 0x80 {
 		st.cur_len++
+		return true
 	}
-	return true
+	if (ch & 0xC0) == 0x80 {
+		return false
+	}
+	if ch >= 0xC2 && ch <= 0xDF {
+		st.utf8_rem = 1
+		st.utf8_min_b = 0x80
+		st.utf8_max_b = 0xBF
+		st.cur_len++
+		return true
+	}
+	if ch >= 0xE0 && ch <= 0xEF {
+		st.utf8_rem = 2
+		st.utf8_min_b = if ch == 0xE0 { u8(0xA0) } else { u8(0x80) }
+		st.utf8_max_b = if ch == 0xED { u8(0x9F) } else { u8(0xBF) }
+		st.cur_len++
+		return true
+	}
+	if ch >= 0xF0 && ch <= 0xF4 {
+		st.utf8_rem = 3
+		st.utf8_min_b = if ch == 0xF0 { u8(0x90) } else { u8(0x80) }
+		st.utf8_max_b = if ch == 0xF4 { u8(0x8F) } else { u8(0xBF) }
+		st.cur_len++
+		return true
+	}
+	return false
 }
 
 fn json_string_len_state(buf string) JsonStringLenState {
 	mut st := JsonStringLenState{}
 	for i := 0; i < buf.len; i++ {
 		if !json_string_step_char(mut st, buf[i]) {
+			st.invalid = true
 			return st
 		}
 	}
@@ -175,8 +214,11 @@ pub fn new_vocab_bitmask(vocab_size int) contracts.VocabBitmask {
 
 // compile_json_mask builds a split-vocab bitmask for the current JsonGrammarFsm state:
 // context-independent string tokens take the fast path via the tokenizer's precomputed
-// freetext class cache, while structural/boundary tokens are validated against the
-// zero-allocation PDA transition probe.
+// freetext class cache (which excludes stray UTF-8 continuation bytes), while
+// structural/boundary tokens fall back to the zero-allocation PDA transition probe.
+// Note: `dfa.JsonGrammarFsm.feed_byte` does not yet track `utf8_rem`, so stray
+// continuation bytes routed to `fsm.allows_token_str` follow the DFA's byte rule until
+// the DFA is updated separately.
 pub fn compile_json_mask(fsm dfa.JsonGrammarFsm, vocab []string) VocabBitmask {
 	mut mask := new_vocab_bitmask(vocab.len)
 	fast_str := fsm.in_string && !fsm.escaped && fsm.unicode_hex_rem == 0
@@ -230,6 +272,9 @@ fn allows_post_value_tail_fast(more_req bool, has_opt bool, active_suffix string
 
 @[inline]
 fn allows_template_string_token_fast(in_str_init bool, init_st &JsonStringLenState, min_len int, max_len int, more_req bool, has_opt bool, active_suffix string, suffix_consumed int, tok string) bool {
+	if init_st.invalid {
+		return false
+	}
 	eff_min := if min_len < 0 { 0 } else { min_len }
 	if max_len >= 0 && (init_st.cur_len > max_len || eff_min > max_len) {
 		return false
@@ -239,7 +284,7 @@ fn allows_template_string_token_fast(in_str_init bool, init_st &JsonStringLenSta
 	for i := 0; i < tok.len; i++ {
 		ch := tok[i]
 		if in_str {
-			if st.hex_rem == 0 && !st.esc && ch == `"` {
+			if st.hex_rem == 0 && !st.esc && st.utf8_rem == 0 && ch == `"` {
 				if st.cur_len < eff_min || (max_len >= 0 && st.cur_len > max_len) {
 					return false
 				}
@@ -561,9 +606,9 @@ pub fn compile_template_mask(ctrl &DynamicTemplateController, fsm &dfa.JsonGramm
 			esc: true
 		}
 	}
-	fast_str := !is_enum && f.field_type == 'string' && ctrl.value_in_string && !str_st.esc
-		&& str_st.hex_rem == 0 && !(str_st.pending_high_surr && f.max_length >= 0
-		&& str_st.cur_len == f.max_length)
+	fast_str := !is_enum && f.field_type == 'string' && ctrl.value_in_string && !str_st.invalid
+		&& !str_st.esc && str_st.hex_rem == 0 && str_st.utf8_rem == 0 && !(str_st.pending_high_surr
+		&& f.max_length >= 0 && str_st.cur_len == f.max_length)
 	mut fast_mask := []u32{}
 	if fast_str {
 		entry := cached_json_freetext_entry(vocab)

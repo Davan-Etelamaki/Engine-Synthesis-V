@@ -148,7 +148,7 @@ __device__ __forceinline__ void nvfp4_key_encode_128(
                 if (av > amax) amax = av;
             }
         }
-        const uint8_t sc_u8 = es_internal::es_nvfp4_f32_to_ue4m3(amax / 6.0f);
+        const uint8_t sc_u8 = es_internal::es_nvfp4_f32_to_ue4m3(es_internal::es_fdiv6_rn_fast(amax));
         const float sc_f = nvfp4_ue4m3_safe_f32(sc_u8);
         const float inv = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
         dst->sc[g] = sc_u8;
@@ -205,7 +205,7 @@ __device__ __forceinline__ void nvfp4_scaled_encode_128(
             const float v = isfinite(r) ? fabsf(r * inv_row) : 0.0f;
             if (v > g_amax) g_amax = v;
         }
-        const uint8_t sc_u8 = es_internal::es_nvfp4_f32_to_ue4m3(g_amax / 6.0f);
+        const uint8_t sc_u8 = es_internal::es_nvfp4_f32_to_ue4m3(es_internal::es_fdiv6_rn_fast(g_amax));
         const float sc_f = nvfp4_ue4m3_safe_f32(sc_u8);
         const float inv = (sc_f > 0.0f) ? (inv_row / sc_f) : 0.0f;
         dst->sc[g] = sc_u8;

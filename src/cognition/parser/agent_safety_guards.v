@@ -1244,8 +1244,20 @@ pub fn (mut g CausalSafetyGuard) evaluate_and_record(session_id string, tool_nam
 	}
 	sid := if session_id.trim_space().len > 0 { session_id.trim_space() } else { 'default' }
 	tool := tool_name.trim_space().to_lower()
-	shell_cmd := if is_shell_exec_tool(tool) {
-		strip_data_text(extract_shell_command_arg(args_or_cmd))
+	raw_shell_cmd := if is_shell_exec_tool(tool) {
+		extract_shell_command_arg(args_or_cmd)
+	} else {
+		''
+	}
+	if raw_shell_cmd.len > causal_max_shell_input_bytes {
+		return CausalDecision{
+			kind:    .deny
+			rule_id: 'deny_shell_budget_exceeded'
+			reason:  'immutable_deny_work_budget_exceeded'
+		}
+	}
+	shell_cmd := if raw_shell_cmd.len > 0 {
+		strip_data_text(raw_shell_cmd)
 	} else {
 		''
 	}

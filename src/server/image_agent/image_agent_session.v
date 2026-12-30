@@ -2,11 +2,11 @@
 // and transactional layer commit route (POST /v1/image/agent/commit).
 // Reuses operator prompt-assist SSRF/DNS-pinning config, never logs raw payloads.
 module image_agent
+
 import server.image_agent.critic
 import server.infra
 import server.prompt_assist
 import server.wire
-
 import diffusion.imaging
 import json2
 import net
@@ -546,8 +546,8 @@ pub fn (mut irh ImageAgentRouteState) stream_image_agent_edit_map(m map[string]j
 				if attempt == 0 && (raw_err == 'upstream_http_400' || raw_err == 'upstream_http_413') {
 					sess.mu.@lock()
 					sys_toks_ov := critic.estimate_agent_text_tokens(sess.frozen_system_prompt)
-					ov := sess.compactor.recover_from_overflow(mut sess.messages, sys_toks_ov,
-						turn, 0)
+					ov := sess.compactor.recover_from_overflow_class(mut sess.messages, sys_toks_ov,
+						turn, 0, raw_err == 'upstream_http_413')
 					if !ov.should_stop {
 						req_body = build_agent_upstream_request_json_with_state(mut irh, model, reasoning_effort,
 							sess, enable_web_search, enable_web_fetch)
