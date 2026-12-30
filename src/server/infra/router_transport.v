@@ -535,6 +535,7 @@ fn render_http_response_into_sb(mut sb strings.Builder, orig &http.Response, htt
 	sb.write_string('\r\n')
 	if force_close_hdr {
 		mut hdr := orig.header
+		hdr.delete(.connection)
 		hdr.set(.connection, 'close')
 		hdr.render_into_sb(mut sb, version: http_ver)
 	} else {
@@ -592,9 +593,12 @@ pub fn write_http_response_pooled_ex(box &RequestIdStateBox, mut conn net.TcpCon
 	// Render headers directly into the pooled buffer via render_into_sb so Header.render
 	// never allocates a temporary 2.4 KiB strings.Builder + copy per response.
 	need_cl := !orig.header.contains(.content_length)
-	has_conn := orig.header.contains(.connection)
+	conn_vals := orig.header.values(.connection)
+	has_conn := conn_vals.len > 0
 	force_close_hdr := !keep_alive && has_conn
-		&& !wire.has_header_token(header_get_opt(orig.header, .connection), 'close')
+		&& (!header_values_have_token(orig.header, .connection, 'close')
+			|| header_values_have_token(orig.header, .connection, 'keep-alive')
+			|| conn_vals.len > 1)
 	body_len := if omit_body { 0 } else { orig.body.len }
 	if pool != unsafe { nil } && body_len >= 0 && body_len <= pool.max_buf_cap - 320 {
 		est_len := 320 + body_len
@@ -754,22 +758,85 @@ pub fn http_write_timeout_from_sec(write_timeout_sec int) time.Duration {
 	return time.Duration(sec) * time.second
 }
 
+// header_values_have_token checks every field line for `key` (RFC 9110 §5.3/§7.6.1).
+pub fn header_values_have_token(h http.Header, key http.CommonHeader, target_lower string) bool {
+	if target_lower.len == 0 {
+		return false
+	}
+	for val in h.values(key) {
+		if wire.has_header_token(val, target_lower) {
+			return true
+		}
+	}
+	return false
+}
+
+fn collect_connection_hop_by_hop_headers(h http.Header) []string {
+	mut out := []string{}
+	for val in h.values(.connection) {
+		for part in val.split(',') {
+			tok := part.trim_space().to_lower()
+			if tok.len == 0 || tok == 'close' || tok == 'keep-alive' || tok == 'upgrade'
+				|| tok == 'connection' {
+				continue
+			}
+			if tok !in out {
+				out << tok
+			}
+		}
+	}
+	return out
+}
+
+fn is_protected_connection_header(name string) bool {
+	return name in ['connection', 'host', 'content-length', 'transfer-encoding', 'authorization',
+		'proxy-authorization', 'cookie', 'content-type', 'origin', 'referer', 'x-api-key',
+		'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-real-ip', 'x-request-id',
+		'access-control-request-headers', 'access-control-request-method', 'accept', 'last-event-id',
+		'idempotency-key', 'mcp-session-id', 'x-es-include-progress']
+}
+
+// strip_connection_hop_by_hop_headers removes custom headers nominated across
+// every Connection field line (RFC 9110 §7.6.1) while protecting end-to-end,
+// auth, routing, framing, and security headers from client stripping.
+pub fn strip_connection_hop_by_hop_headers(mut h http.Header) []string {
+	names := collect_connection_hop_by_hop_headers(h)
+	mut stripped := []string{}
+	for name in names {
+		if is_protected_connection_header(name) {
+			continue
+		}
+		h.delete_custom(name)
+		stripped << name
+	}
+	return stripped
+}
+
 // is_websocket_upgrade validates an RFC-6455 GET WebSocket upgrade on supported paths.
 pub fn is_websocket_upgrade(req http.Request, path string) bool {
 	if req.method != .get || (path != '/v1/responses' && path != '/v1/ws/prefill') {
 		return false
 	}
-	mut upgrade_val := ''
-	if u := req.header.get(.upgrade) {
-		upgrade_val = u
-	} else if u2 := req.header.get_custom('Upgrade') {
-		upgrade_val = u2
-	}
-	if !wire.has_header_token(upgrade_val, 'websocket') {
+	upgrade_vals := req.header.values(.upgrade)
+	if upgrade_vals.len != 1 {
 		return false
 	}
-	conn_hdr := wire.header_get_opt(req.header, .connection)
-	if !wire.has_header_token(conn_hdr, 'upgrade') {
+	mut has_ws_token := false
+	for part in upgrade_vals[0].split(',') {
+		tok := part.trim_space().to_lower()
+		if tok.len == 0 {
+			continue
+		}
+		if tok != 'websocket' {
+			return false
+		}
+		has_ws_token = true
+	}
+	if !has_ws_token {
+		return false
+	}
+	if !header_values_have_token(req.header, .connection, 'upgrade')
+		|| header_values_have_token(req.header, .connection, 'close') {
 		return false
 	}
 	ws_ver := header_get_custom_opt(req.header, 'Sec-WebSocket-Version')
@@ -1093,7 +1160,7 @@ pub fn serve_tcp_conn_status(mut infra_st ServerInfraState, mut conn net.TcpConn
 		if infra_st.is_shutdown_requested() {
 			return last_status
 		}
-		req, err_opt, ok := if req_count == 0 {
+		mut req, err_opt, ok := if req_count == 0 {
 			read_http1_request_checked(mut infra_st, mut reader, mut conn, peer_ip)
 		} else {
 			read_http1_request_checked_ex(mut infra_st, mut reader, mut conn, peer_ip, true)
@@ -1186,6 +1253,7 @@ pub fn serve_tcp_conn_status(mut infra_st ServerInfraState, mut conn net.TcpConn
 			return if ws_st > 0 { ws_st } else { 101 }
 		}
 
+		strip_connection_hop_by_hop_headers(mut req.header)
 		is_sse, mut sse_map := detect_streaming_sse_request(req, path)
 		if is_sse {
 			if !infra_st.check_loopback_dns_rebinding(req, path) {
@@ -1281,17 +1349,15 @@ pub fn serve_tcp_conn_status(mut infra_st ServerInfraState, mut conn net.TcpConn
 
 		resp := infra_st.handle_with_peer_admitted(req, peer_ip, true)
 		last_status = resp.status_code
-		req_conn := header_get_opt(req.header, .connection)
-		resp_conn := header_get_opt(resp.header, .connection)
 		shutting_down := infra_st.is_shutdown_requested()
 		under_pressure := resp.status_code == 429 || resp.status_code == 503
 		keep_alive := if req_count >= 100 || shutting_down || under_pressure {
 			false
-		} else if wire.has_header_token(resp_conn, 'close') {
+		} else if header_values_have_token(resp.header, .connection, 'close') {
 			false
-		} else if wire.has_header_token(req_conn, 'close') {
+		} else if header_values_have_token(req.header, .connection, 'close') {
 			false
-		} else if wire.has_header_token(req_conn, 'keep-alive') {
+		} else if header_values_have_token(req.header, .connection, 'keep-alive') {
 			true
 		} else {
 			req.version == .v1_1

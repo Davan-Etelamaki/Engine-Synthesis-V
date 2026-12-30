@@ -63,6 +63,22 @@ fn test_facade_core_budget_guest_and_dflash_helpers() {
 		0, false, 0.0, 0.0, 1.0, 0.0, 0.0, false, false, 0, 0, 1)
 	assert !should_dispatch_dflash_tree_verify(true, 'nvfp4', false, false, 4, 4, 1, false,
 		0, false, 0.7, 0.7, 1.0, 0.0, 0.0, false, false, 0, 0, 1)
+	// Fail-closed W7C1-15 guard: grammar or active thinking disables tree verify at facade
+	// until intra-batch post-</think> trimming and bitmask activation are wired in HTTP callers.
+	assert !should_dispatch_dflash_tree_verify(true, 'nvfp4', false, false, 4, 4, 1, false,
+		0, true, 0.0, 0.0, 1.0, 0.0, 0.0, false, false, 0, 0, 1)
+	assert !should_dispatch_dflash_tree_verify(true, 'nvfp4', false, false, 4, 4, 1, false,
+		0, false, 0.0, 0.0, 1.0, 0.0, 0.0, true, true, 0, 0, 1)
+	assert !should_dispatch_dflash_tree_verify(true, 'nvfp4', false, false, 4, 4, 1, false,
+		0, false, 0.0, 0.0, 1.0, 0.0, 0.0, true, true, 100, 10, 1)
+	assert !should_dispatch_dflash_tree_verify(true, 'nvfp4', false, false, 4, 4, 1, false,
+		0, false, 0.0, 0.0, 1.0, 0.0, 0.0, true, false, 100, -1, 1)
+	assert !should_dispatch_dflash_tree_verify(true, 'nvfp4', false, false, 4, 4, 1, false,
+		0, false, 0.0, 0.0, 1.0, 0.0, 0.0, true, false, 0, -1, 1)
+	assert !should_dispatch_dflash_tree_verify(true, 'nvfp4', false, false, 4, 4, 1, false,
+		0, false, 0.0, 0.0, 1.0, 0.0, 0.0, true, false, -1, 0, 1)
+	assert should_dispatch_dflash_tree_verify(true, 'nvfp4', false, false, 4, 4, 1, false,
+		0, false, 0.0, 0.0, 1.0, 0.0, 0.0, true, false, 100, 99, 1)
 	acc, bonus, stopped := truncate_tree_accepted_on_stop([u32(10), 20, 30], 40, [u32(20)])
 	assert stopped
 	assert acc == [u32(10)]
@@ -340,15 +356,21 @@ fn test_facade_wave_a_protocol_helpers() {
 
 	rendered := render_chat_template_with_spans_for_protocol('{% for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}',
 		[tokenizer.ChatMessage{
-		role:    'user'
-		content: 'ping'
-	}], true, false, []tokenizer.ChatTool{}) or { assert false; return }
+			role:    'user'
+			content: 'ping'
+		}], true, false, []tokenizer.ChatTool{}) or {
+		assert false
+		return
+	}
 	assert rendered.text == 'user:ping'
 
 	mv_buf, mv_descs, mv_lens := pack_f16_multivector_for_protocol([
 		[f32(1.0), 2.0, -0.5],
 		[f32(3.5), 0.0],
-	]) or { assert false; return }
+	]) or {
+		assert false
+		return
+	}
 	assert mv_descs.len == 2
 	assert mv_descs[0].byte_offset == 0 && mv_descs[0].byte_len == 6 && mv_descs[0].num_tokens == 1
 	assert mv_descs[1].byte_offset == 6 && mv_descs[1].byte_len == 4 && mv_descs[1].num_tokens == 1

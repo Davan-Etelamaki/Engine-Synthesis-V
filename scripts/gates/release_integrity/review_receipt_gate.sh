@@ -12,6 +12,7 @@ REVIEWER=""
 FINDINGS=""
 CUDA_PASS=""
 LIVE_BEHAVIORAL_PASS=""
+PHASE="post-swap"
 DOMAINS_CSV=""
 ALL_DOMAINS=0
 MAX_AGE_SEC=7200
@@ -50,8 +51,8 @@ usage() {
     printf '%s\n' \
         "Usage:" \
         "  review_receipt_gate.sh --hash --repo <path>" \
-        "  review_receipt_gate.sh --stamp --repo <path> --reviewer <id> --findings <N> --cuda-pass <0|1> --live-behavioral-pass <0|1> (--domains <csv> | --all-domains)" \
-        "  review_receipt_gate.sh --verify --repo <path> [--max-age-sec 7200]" \
+        "  review_receipt_gate.sh --stamp --repo <path> --reviewer <id> --findings <N> --cuda-pass <0|1> --live-behavioral-pass <0|1> [--phase <pre-swap|post-swap>] (--domains <csv> | --all-domains)" \
+        "  review_receipt_gate.sh --verify --repo <path> [--phase <pre-swap|post-swap>] [--max-age-sec 7200]" \
         "  review_receipt_gate.sh --self-test"
 }
 
@@ -92,6 +93,10 @@ while [[ $# -gt 0 ]]; do
         --live-behavioral-pass)
             [[ $# -ge 2 && ( "${2}" == "0" || "${2}" == "1" ) ]] || { echo "FATAL: --live-behavioral-pass requires 0 or 1" >&2; exit 2; }
             LIVE_BEHAVIORAL_PASS="$2"
+            shift 2 ;;
+        --phase)
+            [[ $# -ge 2 && ( "${2}" == "pre-swap" || "${2}" == "post-swap" ) ]] || { echo "FATAL: --phase requires pre-swap or post-swap" >&2; exit 2; }
+            PHASE="$2"
             shift 2 ;;
         --domains)
             [[ $# -ge 2 && -n "${2}" ]] || { echo "FATAL: --domains requires a non-empty comma-separated list" >&2; exit 2; }
@@ -343,6 +348,16 @@ resolve_domains_json() {
     printf '%s\n' "${clean_tokens[@]}" | jq -R . | jq -cs 'sort | unique'
 }
 
+is_json_exact_zero() {
+    local file="$1" field="$2" compact=""
+    jq -e --arg f "${field}" '(.[$f] | type == "number") and (.[$f] | floor == .) and (.[$f] == 0)' >/dev/null 2>&1 < "${file}" || return 1
+    compact="$(tr -d '\r\n\t ' < "${file}")" || return 1
+    if [[ "${compact}" =~ \"${field}\":(-0|0([.eE])) ]]; then
+        return 1
+    fi
+    return 0
+}
+
 verify_bound_verify_receipt() {
     local repo="$1" max_age_sec="$2" expected_tree_hash="$3"
     local verify_path="${repo}/.reviews/latest_verify_receipt.json"
@@ -378,6 +393,10 @@ verify_bound_verify_receipt() {
     fi
     if ! jq -e '.cuda_proofs == true' >/dev/null 2>&1 < "${verify_path}"; then
         echo "FAIL [review_receipt] verify receipt cuda_proofs must be true" >&2
+        return 1
+    fi
+    if ! is_json_exact_zero "${verify_path}" "build_rc"; then
+        echo "FAIL [review_receipt] verify receipt build_rc must be integer 0" >&2
         return 1
     fi
     if ! jq -e '.full_coverage_ok == true' >/dev/null 2>&1 < "${verify_path}"; then
@@ -551,14 +570,19 @@ verify_bound_e2e_receipt() {
 }
 
 cmd_stamp() {
-    local repo="$1" reviewer="$2" findings="$3" cuda_pass="$4" domains_csv="$5" all_domains="$6" live_pass="$7"
+    local repo="$1" reviewer="$2" findings="$3" cuda_pass="$4" domains_csv="$5" all_domains="$6" live_pass="$7" phase="${8:-post-swap}"
     [[ -n "${reviewer}" ]] || { echo "FATAL: --stamp requires --reviewer <id>" >&2; return 2; }
     [[ -n "${findings}" ]] || { echo "FATAL: --stamp requires --findings <N>" >&2; return 2; }
     [[ -n "${cuda_pass}" ]] || { echo "FATAL: --stamp requires --cuda-pass <0|1>" >&2; return 2; }
     [[ -n "${live_pass}" ]] || { echo "FATAL: --stamp requires --live-behavioral-pass <0|1>" >&2; return 2; }
+    [[ "${phase}" == "pre-swap" || "${phase}" == "post-swap" ]] || { echo "FATAL: --phase requires pre-swap or post-swap" >&2; return 2; }
     [[ "${findings}" -eq 0 ]] || { echo "FAIL [review_receipt] refusing findings_count=${findings} (must be 0)" >&2; return 1; }
     [[ "${cuda_pass}" -eq 1 ]] || { echo "FAIL [review_receipt] refusing cuda-pass=${cuda_pass} (must be 1)" >&2; return 1; }
-    [[ "${live_pass}" -eq 1 ]] || { echo "FAIL [review_receipt] refusing live-behavioral-pass=${live_pass} (must be 1)" >&2; return 1; }
+    if [[ "${phase}" == "pre-swap" ]]; then
+        [[ "${live_pass}" -eq 0 ]] || { echo "FAIL [review_receipt] refusing live-behavioral-pass=${live_pass} in --phase pre-swap (run e2e_verify.sh --all after swap and stamp with --phase post-swap)" >&2; return 1; }
+    else
+        [[ "${live_pass}" -eq 1 ]] || { echo "FAIL [review_receipt] refusing live-behavioral-pass=${live_pass} (must be 1)" >&2; return 1; }
+    fi
     if [[ -d "${repo}/.git" || -f "${repo}/.git" ]]; then
         local git_status=""
         if ! git_status="$(git -C "${repo}" status --porcelain)"; then
@@ -583,58 +607,96 @@ cmd_stamp() {
     RR_TMP_FILES+=("${tmp_path}")
     tree_hash="$(compute_source_tree_hash "${repo}")"
     verify_receipt_sha="$(verify_bound_verify_receipt "${repo}" "${MAX_AGE_SEC}" "${tree_hash}")"
-    e2e_receipt_sha="$(verify_bound_e2e_receipt "${repo}" "${MAX_AGE_SEC}" "${tree_hash}")"
     local cuda_gpu_test_pass_json="false"
-    if jq -e '.include_cuda == true and .cuda_proofs == true and .tests_ok == true and (.gpu_test_count | type == "number") and (.gpu_test_count > 0)' >/dev/null 2>&1 < "${repo}/.reviews/latest_verify_receipt.json"; then
+    if jq -e '.include_cuda == true and .cuda_proofs == true and .tests_ok == true and (.build_rc == 0) and (.gpu_test_count | type == "number") and (.gpu_test_count > 0)' >/dev/null 2>&1 < "${repo}/.reviews/latest_verify_receipt.json"; then
         cuda_gpu_test_pass_json="true"
     else
-        echo "FAIL [review_receipt] bound verify receipt does not attest include_cuda && cuda_proofs && tests_ok && gpu_test_count>0" >&2
+        echo "FAIL [review_receipt] bound verify receipt does not attest include_cuda && cuda_proofs && tests_ok && build_rc==0 && gpu_test_count>0" >&2
         return 1
     fi
     local live_behavioral_pass_json="false"
-    if jq -e '.verdict == "GREEN" and .mode == "all" and .script == "scripts/e2e_verify.sh" and (.pass_count | type == "number") and (.pass_count > 0) and (.fail_count == 0) and (.skip_count == 0)' >/dev/null 2>&1 < "${repo}/.reviews/latest_e2e_receipt.json"; then
-        live_behavioral_pass_json="true"
-    else
-        echo "FAIL [review_receipt] bound e2e receipt does not attest executed GREEN live run (verdict=GREEN, mode=all, pass_count>0, fail_count=0, skip_count=0)" >&2
-        return 1
+    if [[ "${phase}" == "post-swap" ]]; then
+        e2e_receipt_sha="$(verify_bound_e2e_receipt "${repo}" "${MAX_AGE_SEC}" "${tree_hash}")"
+        if jq -e '.verdict == "GREEN" and .mode == "all" and .script == "scripts/e2e_verify.sh" and (.pass_count | type == "number") and (.pass_count > 0) and (.fail_count == 0) and (.skip_count == 0)' >/dev/null 2>&1 < "${repo}/.reviews/latest_e2e_receipt.json"; then
+            live_behavioral_pass_json="true"
+        else
+            echo "FAIL [review_receipt] bound e2e receipt does not attest executed GREEN live run (verdict=GREEN, mode=all, pass_count>0, fail_count=0, skip_count=0)" >&2
+            return 1
+        fi
     fi
     now_epoch="$(date +%s)"
     now_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     mkdir -p "${receipt_dir}"
-    # live_behavioral_pass is derived strictly from the bound latest_e2e_receipt.json (never trusted from caller flag).
-    jq -n \
-        --arg source_tree_sha256 "${tree_hash}" \
-        --arg verify_receipt_sha256 "${verify_receipt_sha}" \
-        --arg e2e_receipt_sha256 "${e2e_receipt_sha}" \
-        --arg checklist_sha256 "${checklist_hash}" \
-        --argjson checklist_domains_checked "${domains_json}" \
-        --argjson findings_count 0 \
-        --argjson cuda_gpu_test_pass "${cuda_gpu_test_pass_json}" \
-        --argjson live_behavioral_pass "${live_behavioral_pass_json}" \
-        --arg reviewer "${reviewer}" \
-        --argjson timestamp_epoch "${now_epoch}" \
-        --arg timestamp_utc "${now_utc}" \
-        '{source_tree_sha256:$source_tree_sha256,verify_receipt_sha256:$verify_receipt_sha256,e2e_receipt_sha256:$e2e_receipt_sha256,checklist_sha256:$checklist_sha256,checklist_domains_checked:$checklist_domains_checked,findings_count:$findings_count,cuda_gpu_test_pass:$cuda_gpu_test_pass,live_behavioral_pass:$live_behavioral_pass,reviewer:$reviewer,timestamp_epoch:$timestamp_epoch,timestamp_utc:$timestamp_utc}' \
-        > "${tmp_path}"
+    if [[ "${phase}" == "pre-swap" ]]; then
+        jq -n \
+            --arg phase "pre-swap" \
+            --arg source_tree_sha256 "${tree_hash}" \
+            --arg verify_receipt_sha256 "${verify_receipt_sha}" \
+            --arg checklist_sha256 "${checklist_hash}" \
+            --argjson checklist_domains_checked "${domains_json}" \
+            --argjson findings_count 0 \
+            --argjson cuda_gpu_test_pass "${cuda_gpu_test_pass_json}" \
+            --argjson live_behavioral_pass false \
+            --arg reviewer "${reviewer}" \
+            --argjson timestamp_epoch "${now_epoch}" \
+            --arg timestamp_utc "${now_utc}" \
+            '{phase:$phase,source_tree_sha256:$source_tree_sha256,verify_receipt_sha256:$verify_receipt_sha256,checklist_sha256:$checklist_sha256,checklist_domains_checked:$checklist_domains_checked,findings_count:$findings_count,cuda_gpu_test_pass:$cuda_gpu_test_pass,live_behavioral_pass:$live_behavioral_pass,reviewer:$reviewer,timestamp_epoch:$timestamp_epoch,timestamp_utc:$timestamp_utc}' \
+            > "${tmp_path}"
+    else
+        # live_behavioral_pass is derived strictly from the bound latest_e2e_receipt.json (never trusted from caller flag).
+        jq -n \
+            --arg phase "post-swap" \
+            --arg source_tree_sha256 "${tree_hash}" \
+            --arg verify_receipt_sha256 "${verify_receipt_sha}" \
+            --arg e2e_receipt_sha256 "${e2e_receipt_sha}" \
+            --arg checklist_sha256 "${checklist_hash}" \
+            --argjson checklist_domains_checked "${domains_json}" \
+            --argjson findings_count 0 \
+            --argjson cuda_gpu_test_pass "${cuda_gpu_test_pass_json}" \
+            --argjson live_behavioral_pass "${live_behavioral_pass_json}" \
+            --arg reviewer "${reviewer}" \
+            --argjson timestamp_epoch "${now_epoch}" \
+            --arg timestamp_utc "${now_utc}" \
+            '{phase:$phase,source_tree_sha256:$source_tree_sha256,verify_receipt_sha256:$verify_receipt_sha256,e2e_receipt_sha256:$e2e_receipt_sha256,checklist_sha256:$checklist_sha256,checklist_domains_checked:$checklist_domains_checked,findings_count:$findings_count,cuda_gpu_test_pass:$cuda_gpu_test_pass,live_behavioral_pass:$live_behavioral_pass,reviewer:$reviewer,timestamp_epoch:$timestamp_epoch,timestamp_utc:$timestamp_utc}' \
+            > "${tmp_path}"
+    fi
     chmod 644 "${tmp_path}"
     mv -f "${tmp_path}" "${receipt_path}"
-    echo "PASS [review_receipt] stamped ${receipt_path} (sha256=${tree_hash:0:12}, verify=${verify_receipt_sha:0:12}, e2e=${e2e_receipt_sha:0:12}, checklist=${checklist_hash:0:12}, domains=${domain_count}, live=${live_behavioral_pass_json}, reviewer=${reviewer}, utc=${now_utc})"
+    echo "PASS [review_receipt] stamped ${receipt_path} (phase=${phase}, sha256=${tree_hash:0:12}, verify=${verify_receipt_sha:0:12}, e2e=${e2e_receipt_sha:+${e2e_receipt_sha:0:12}}${e2e_receipt_sha:-none}, checklist=${checklist_hash:0:12}, domains=${domain_count}, live=${live_behavioral_pass_json}, reviewer=${reviewer}, utc=${now_utc})"
 }
 
 cmd_verify() {
-    local repo="$1" max_age_sec="$2" receipt_path="$1/.reviews/latest_review_receipt.json"
+    local repo="$1" max_age_sec="$2" phase="${3:-post-swap}" receipt_path="$1/.reviews/latest_review_receipt.json"
     local live_checklist_hash="" stamped_checklist_hash="" domain_count=0
-    local stamped_verify_sha="" live_verify_sha=""
+    local stamped_verify_sha="" live_verify_sha="" receipt_phase=""
+    [[ "${phase}" == "pre-swap" || "${phase}" == "post-swap" ]] || { echo "FATAL: --phase requires pre-swap or post-swap" >&2; return 2; }
     live_checklist_hash="$(compute_checklist_hash "${repo}")"
     [[ -f "${receipt_path}" ]] || { echo "FAIL [review_receipt] missing receipt: ${receipt_path}" >&2; return 1; }
     jq -e 'type == "object"' >/dev/null 2>&1 < "${receipt_path}" \
         || { echo "FAIL [review_receipt] invalid JSON in ${receipt_path}" >&2; return 1; }
-    jq -e '(.findings_count | type == "number") and (.findings_count == 0) and (.findings_count | floor == .)' >/dev/null 2>&1 < "${receipt_path}" \
+    receipt_phase="$(jq -r 'if has("phase") then (if (.phase | type == "string") then .phase else "__INVALID__" end) else "post-swap" end' "${receipt_path}")"
+    if [[ "${receipt_phase}" != "pre-swap" && "${receipt_phase}" != "post-swap" ]]; then
+        echo "FAIL [review_receipt] invalid phase '${receipt_phase}' in ${receipt_path}" >&2
+        return 1
+    fi
+    is_json_exact_zero "${receipt_path}" "findings_count" \
         || { echo "FAIL [review_receipt] findings_count must be integer 0 in ${receipt_path}" >&2; return 1; }
     jq -e '.cuda_gpu_test_pass == true' >/dev/null 2>&1 < "${receipt_path}" \
         || { echo "FAIL [review_receipt] cuda_gpu_test_pass must be true in ${receipt_path}" >&2; return 1; }
-    jq -e '.live_behavioral_pass == true' >/dev/null 2>&1 < "${receipt_path}" \
-        || { echo "FAIL [review_receipt] live_behavioral_pass must be true in ${receipt_path}" >&2; return 1; }
+    if [[ "${phase}" == "post-swap" ]]; then
+        if [[ "${receipt_phase}" == "pre-swap" ]]; then
+            echo "FAIL [review_receipt] receipt phase is 'pre-swap' (expected post-swap; run e2e_verify.sh --all and re-stamp with --phase post-swap)" >&2
+            return 1
+        fi
+        jq -e '.live_behavioral_pass == true' >/dev/null 2>&1 < "${receipt_path}" \
+            || { echo "FAIL [review_receipt] live_behavioral_pass must be true in ${receipt_path}" >&2; return 1; }
+    elif [[ "${receipt_phase}" == "pre-swap" ]]; then
+        jq -e '.live_behavioral_pass == false and (has("e2e_receipt_sha256") | not)' >/dev/null 2>&1 < "${receipt_path}" \
+            || { echo "FAIL [review_receipt] pre-swap receipt must have live_behavioral_pass=false and omit e2e_receipt_sha256" >&2; return 1; }
+    else
+        jq -e '.live_behavioral_pass == true' >/dev/null 2>&1 < "${receipt_path}" \
+            || { echo "FAIL [review_receipt] live_behavioral_pass must be true in ${receipt_path}" >&2; return 1; }
+    fi
     stamped_checklist_hash="$(jq -r 'if (.checklist_sha256 | type == "string") then .checklist_sha256 else "" end' "${receipt_path}")"
     if [[ ! "${stamped_checklist_hash}" =~ ^[0-9a-f]{64}$ ]]; then
         echo "FAIL [review_receipt] missing/invalid checklist_sha256 in ${receipt_path}" >&2
@@ -677,12 +739,14 @@ cmd_verify() {
     [[ "${stamped_verify_sha}" == "${live_verify_sha}" ]] \
         || { echo "FAIL [review_receipt] verify_receipt_sha256 mismatch (receipt=${stamped_verify_sha:0:12}, live=${live_verify_sha:0:12})" >&2; return 1; }
     local stamped_e2e_sha="" live_e2e_sha=""
-    stamped_e2e_sha="$(jq -r 'if (.e2e_receipt_sha256 | type == "string") then .e2e_receipt_sha256 else "" end' "${receipt_path}")"
-    [[ "${stamped_e2e_sha}" =~ ^[0-9a-f]{64}$ ]] \
-        || { echo "FAIL [review_receipt] missing/invalid e2e_receipt_sha256 in ${receipt_path}" >&2; return 1; }
-    live_e2e_sha="$(verify_bound_e2e_receipt "${repo}" "${max_age_sec}" "${live_hash}")"
-    [[ "${stamped_e2e_sha}" == "${live_e2e_sha}" ]] \
-        || { echo "FAIL [review_receipt] e2e_receipt_sha256 mismatch (receipt=${stamped_e2e_sha:0:12}, live=${live_e2e_sha:0:12})" >&2; return 1; }
+    if [[ "${phase}" == "post-swap" || "${receipt_phase}" == "post-swap" ]]; then
+        stamped_e2e_sha="$(jq -r 'if (.e2e_receipt_sha256 | type == "string") then .e2e_receipt_sha256 else "" end' "${receipt_path}")"
+        [[ "${stamped_e2e_sha}" =~ ^[0-9a-f]{64}$ ]] \
+            || { echo "FAIL [review_receipt] missing/invalid e2e_receipt_sha256 in ${receipt_path}" >&2; return 1; }
+        live_e2e_sha="$(verify_bound_e2e_receipt "${repo}" "${max_age_sec}" "${live_hash}")"
+        [[ "${stamped_e2e_sha}" == "${live_e2e_sha}" ]] \
+            || { echo "FAIL [review_receipt] e2e_receipt_sha256 mismatch (receipt=${stamped_e2e_sha:0:12}, live=${live_e2e_sha:0:12})" >&2; return 1; }
+    fi
     local rv_bin=""
     if [[ -x "${repo}/bin/es-receipt-verify" ]]; then
         rv_bin="${repo}/bin/es-receipt-verify"
@@ -710,7 +774,7 @@ cmd_verify() {
             return 1
         fi
     fi
-    echo "PASS [review_receipt] verified (sha256=${live_hash:0:12}, verify=${live_verify_sha:0:12}, e2e=${live_e2e_sha:0:12}, checklist=${live_checklist_hash:0:12}, domains=${domain_count}, reviewer=${reviewer}, age=${age_sec}s)"
+    echo "PASS [review_receipt] verified (phase=${phase}, sha256=${live_hash:0:12}, verify=${live_verify_sha:0:12}, e2e=${live_e2e_sha:0:12}, checklist=${live_checklist_hash:0:12}, domains=${domain_count}, reviewer=${reviewer}, age=${age_sec}s)"
 }
 
 assert_verify_fails() {
@@ -767,7 +831,7 @@ write_fixture_verify_receipt() {
         --arg sym_sha "${sym_sha}" \
         --arg full_sha "${full_sha}" \
         --arg spill_sha "${spill_sha}" \
-        '{source_tree_sha256:$h,verdict:$v,mode:"required",include_cuda:true,cuda_proofs:true,full_coverage_ok:true,kernel_spills_ok:true,kernel_spills_report_sha256:$spill_sha,test_count:1,gpu_test_count:1,compliance_ok:true,tests_ok:true,cpu_line_coverage_ok:true,v_cuda_symbol_coverage_ok:true,full_coverage_gate_ok:true,cpu_line_coverage_report_sha256:$cpu_sha,v_cuda_symbol_coverage_report_sha256:$sym_sha,full_coverage_gate_report_sha256:$full_sha,timestamp_epoch:$ts,timestamp_utc:$utc}' \
+        '{source_tree_sha256:$h,verdict:$v,mode:"required",include_cuda:true,cuda_proofs:true,build_rc:0,full_coverage_ok:true,kernel_spills_ok:true,kernel_spills_report_sha256:$spill_sha,test_count:1,gpu_test_count:1,compliance_ok:true,tests_ok:true,cpu_line_coverage_ok:true,v_cuda_symbol_coverage_ok:true,full_coverage_gate_ok:true,cpu_line_coverage_report_sha256:$cpu_sha,v_cuda_symbol_coverage_report_sha256:$sym_sha,full_coverage_gate_report_sha256:$full_sha,timestamp_epoch:$ts,timestamp_utc:$utc}' \
         > "${repo}/.reviews/latest_verify_receipt.json"
 }
 
@@ -819,6 +883,80 @@ run_self_test() {
     tree_hash="$(bash "${self_bin}" --hash --repo "${repo}")"
     write_fixture_verify_receipt "${repo}" "${tree_hash}" "GREEN"
 
+    # Pre-swap phase: allows stamping/verifying review receipt without a not-yet-executed
+    # post-swap latest_e2e_receipt.json, while strictly keeping default/post-swap fail-closed.
+    assert_stamp_fails "sabotage-pre-swap-live-pass-1" "refusing live-behavioral-pass=1 in --phase pre-swap" --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --phase pre-swap --all-domains
+    jq '.build_rc = 1' "${repo}/.reviews/latest_verify_receipt.json" > "${repo}/.reviews/vr.tmp"
+    mv -f "${repo}/.reviews/vr.tmp" "${repo}/.reviews/latest_verify_receipt.json"
+    assert_stamp_fails "sabotage-pre-swap-build-rc-nonzero" "verify receipt build_rc must be integer 0" --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 0 --phase pre-swap --all-domains
+    write_fixture_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    out="$(bash "${self_bin}" --stamp --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 0 --phase pre-swap --all-domains 2>&1)" \
+        || { echo "SELF-TEST FAIL: positive pre-swap stamp without e2e receipt failed: ${out}" >&2; return 1; }
+    out="$(bash "${self_bin}" --verify --phase pre-swap --repo "${repo}" --max-age-sec 7200 2>&1)" \
+        || { echo "SELF-TEST FAIL: positive pre-swap verify without e2e receipt failed: ${out}" >&2; return 1; }
+    echo "SELF-TEST PASS [positive-pre-swap-no-e2e]: pre-swap review receipt verified GREEN without e2e receipt"
+    assert_verify_fails "sabotage-post-swap-rejects-pre-swap-receipt" "${repo}" "receipt phase is 'pre-swap'"
+    jq '.live_behavioral_pass = true' "${repo}/.reviews/latest_review_receipt.json" > "${repo}/.reviews/rr.tmp"
+    mv -f "${repo}/.reviews/rr.tmp" "${repo}/.reviews/latest_review_receipt.json"
+    set +e
+    out="$(bash "${self_bin}" --verify --phase pre-swap --repo "${repo}" 2>&1)"
+    rc=$?
+    set -e
+    if [[ "${rc}" -eq 0 ]] || [[ "${out}" != *"live_behavioral_pass=false"* ]]; then
+        echo "SELF-TEST FAIL: sabotage-pre-swap-forged-live-true did not reject (rc=${rc}): ${out}" >&2
+        return 1
+    fi
+    echo "SELF-TEST PASS [sabotage-pre-swap-forged-live-true]: rejected RED"
+    set +e
+    out="$(bash "${self_bin}" --verify --phase bogus --repo "${repo}" 2>&1)"
+    rc=$?
+    set -e
+    if [[ "${rc}" -ne 2 ]] || [[ "${out}" != *"--phase requires pre-swap or post-swap"* ]]; then
+        echo "SELF-TEST FAIL: sabotage-invalid-phase did not fail with rc=2 (rc=${rc}): ${out}" >&2
+        return 1
+    fi
+    echo "SELF-TEST PASS [sabotage-invalid-phase]: rejected RED"
+
+    # Explicit pre-swap edge cases: phase null/int, build_rc null/string/missing/float, findings_count float.
+    local bad_f="" bad_v="" bad_tok="" bad_lbl=""
+    for bad_f in \
+        'build_rc=null|build_rc must be integer 0' \
+        'build_rc="0"|build_rc must be integer 0' \
+        'build_rc=DEL|build_rc must be integer 0' \
+        'build_rc=0.0|build_rc must be integer 0' \
+        'build_rc=-0|build_rc must be integer 0'; do
+        bad_v="${bad_f%%|*}"; bad_tok="${bad_f#*|}"
+        bad_lbl="sabotage-pre-swap-${bad_v//[^a-zA-Z0-9]/_}"
+        [[ "${bad_v}" == "build_rc=-0" ]] && bad_lbl="sabotage-pre-swap-build_rc_neg0"
+        write_fixture_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+        if [[ "${bad_v}" == "build_rc=DEL" ]]; then
+            jq 'del(.build_rc)' "${repo}/.reviews/latest_verify_receipt.json" > "${repo}/.reviews/vr.tmp"
+        elif [[ "${bad_v}" == "build_rc=-0" ]]; then
+            sed 's/"build_rc":[[:space:]]*0/"build_rc": -0/' "${repo}/.reviews/latest_verify_receipt.json" > "${repo}/.reviews/vr.tmp"
+        else
+            jq ".${bad_v}" "${repo}/.reviews/latest_verify_receipt.json" > "${repo}/.reviews/vr.tmp"
+        fi
+        mv -f "${repo}/.reviews/vr.tmp" "${repo}/.reviews/latest_verify_receipt.json"
+        assert_stamp_fails "${bad_lbl}" "${bad_tok}" --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 0 --phase pre-swap --all-domains
+    done
+    write_fixture_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    sed 's/"build_rc":[[:space:]]*0/"build_rc":\n0.0/' "${repo}/.reviews/latest_verify_receipt.json" > "${repo}/.reviews/vr.tmp"
+    mv -f "${repo}/.reviews/vr.tmp" "${repo}/.reviews/latest_verify_receipt.json"
+    assert_stamp_fails "sabotage-pre-swap-build_rc_multiline_float" "build_rc must be integer 0" --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 0 --phase pre-swap --all-domains
+    write_fixture_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    bash "${self_bin}" --stamp --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 0 --phase pre-swap --all-domains >/dev/null
+    for bad_f in 'phase=null|invalid phase' 'phase=123|invalid phase' 'findings_count=0.0|findings_count must be integer 0'; do
+        bad_v="${bad_f%%|*}"; bad_tok="${bad_f#*|}"
+        bad_lbl="sabotage-rr-${bad_v//[^a-zA-Z0-9]/_}"
+        bash "${self_bin}" --stamp --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 0 --phase pre-swap --all-domains >/dev/null
+        jq ".${bad_v}" "${repo}/.reviews/latest_review_receipt.json" > "${repo}/.reviews/rr.tmp"
+        mv -f "${repo}/.reviews/rr.tmp" "${repo}/.reviews/latest_review_receipt.json"
+        set +e; out="$(bash "${self_bin}" --verify --phase pre-swap --repo "${repo}" 2>&1)"; rc=$?; set -e
+        if [[ "${rc}" -eq 0 ]] || [[ "${out}" != *"${bad_tok}"* ]]; then
+            echo "SELF-TEST FAIL: ${bad_lbl} did not reject with '${bad_tok}' (rc=${rc}): ${out}" >&2; return 1
+        fi
+        echo "SELF-TEST PASS [${bad_lbl}]: rejected RED"
+    done
     # Sabotage 0b: stamping --live-behavioral-pass 1 without a bound e2e receipt must fail closed.
     assert_stamp_fails "sabotage-0b-stamp-missing-e2e-receipt" "missing bound e2e receipt" --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains
 
@@ -1122,13 +1260,13 @@ run_self_test() {
         echo "SELF-TEST PASS [sabotage-20-max-age-${bad_age}]: rejected RED"
     done
 
-    echo "SELF-TEST VERDICT: GREEN (positive + 65 sabotage RED proofs passed)"
+    echo "SELF-TEST VERDICT: GREEN (3 positives + 81 sabotage RED proofs passed)"
 }
 
 case "${ACTION}" in
     hash) compute_source_tree_hash "${REPO_ROOT}" ;;
-    stamp) cmd_stamp "${REPO_ROOT}" "${REVIEWER}" "${FINDINGS}" "${CUDA_PASS}" "${DOMAINS_CSV}" "${ALL_DOMAINS}" "${LIVE_BEHAVIORAL_PASS}" ;;
-    verify) cmd_verify "${REPO_ROOT}" "${MAX_AGE_SEC}" ;;
+    stamp) cmd_stamp "${REPO_ROOT}" "${REVIEWER}" "${FINDINGS}" "${CUDA_PASS}" "${DOMAINS_CSV}" "${ALL_DOMAINS}" "${LIVE_BEHAVIORAL_PASS}" "${PHASE}" ;;
+    verify) cmd_verify "${REPO_ROOT}" "${MAX_AGE_SEC}" "${PHASE}" ;;
     self_test) run_self_test ;;
     *)
         echo "FATAL: specify one of --hash, --stamp, --verify, or --self-test" >&2

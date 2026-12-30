@@ -22,6 +22,8 @@ const cold_obj_magic = 'ESVOB002'
 const cold_obj_header_bytes = 16
 const cold_obj_tag_bytes = 16
 const cold_obj_envelope_overhead = cold_obj_header_bytes + cold_obj_tag_bytes
+const cold_aead_purpose_raw = 'raw_buf'
+const cold_aead_purpose_idx_v2 = 'idx_page_v2'
 
 // shred_bytes overwrites every byte of buf with zero using a volatile store
 // loop to defeat dead-store elimination when wiping keys or plaintext scratch.
@@ -87,6 +89,30 @@ pub mut:
 	metrics           &ColdTierAeadMetrics = &ColdTierAeadMetrics{}
 mut:
 	master_key []u8
+pub:
+	purpose string
+}
+
+fn (ctx &ColdTierAeadContext) effective_purpose() string {
+	return if ctx.purpose.len > 0 { ctx.purpose } else { cold_aead_purpose_raw }
+}
+
+fn (ctx &ColdTierAeadContext) with_purpose(purpose string) ColdTierAeadContext {
+	return ColdTierAeadContext{
+		enabled:           ctx.enabled
+		aead_load_blocked: ctx.aead_load_blocked
+		allow_legacy_v1:   ctx.allow_legacy_v1
+		namespace_hash:    ctx.namespace_hash
+		generation:        ctx.generation
+		read_generation:   ctx.read_generation
+		write_epoch:       ctx.write_epoch
+		min_valid_epoch:   ctx.min_valid_epoch
+		nonce_seq:         ctx.nonce_seq
+		last_term:         ctx.last_term
+		metrics:           ctx.metrics
+		master_key:        ctx.master_key
+		purpose:           purpose
+	}
 }
 
 pub fn new_cold_tier_aead_context(master_key []u8, namespace_hash u64, generation u64) !ColdTierAeadContext {
@@ -108,6 +134,7 @@ pub fn new_cold_tier_aead_context(master_key []u8, namespace_hash u64, generatio
 		last_term:       generation
 		metrics:         &ColdTierAeadMetrics{}
 		master_key:      master_key.clone()
+		purpose:         cold_aead_purpose_raw
 	}
 }
 
@@ -119,15 +146,29 @@ pub fn (mut ctx ColdTierAeadContext) close() {
 	ctx.enabled = false
 }
 
-fn (ctx &ColdTierAeadContext) derive_subkey_for_gen(tenant string, page_id u64, gen u64) ![]u8 {
+fn (ctx &ColdTierAeadContext) derive_subkey_with_info(gen u64, info string) ![]u8 {
 	if !ctx.enabled || ctx.master_key.len != cold_aead_key_len {
 		return error('ColdTierAeadContext is disabled or lacks a valid master key')
 	}
 	mut salt := []u8{cap: 16}
 	append_u64_le(mut salt, ctx.namespace_hash)
 	append_u64_le(mut salt, gen)
-	info := 'esv-cold-aead-v1|tenant=${tenant}|ns=${ctx.namespace_hash:016x}|gen=${gen}|page=${page_id}'.bytes()
-	return hkdf_sha256(ctx.master_key, salt, info, cold_aead_key_len)
+	return hkdf_sha256(ctx.master_key, salt, info.bytes(), cold_aead_key_len)
+}
+
+fn (ctx &ColdTierAeadContext) derive_subkey_for_purpose(tenant string, page_id u64, gen u64, purpose string) ![]u8 {
+	info := 'esv-cold-aead-v2|p=${purpose.len}:${purpose}|t=${tenant.len}:${tenant}|ns=${ctx.namespace_hash:016x}|gen=${gen}|page=${page_id}'
+	return ctx.derive_subkey_with_info(gen, info)
+}
+
+// Legacy v1 KDF retained strictly for allow_legacy_v1=true migration reads; v2 paths reject v1 by default.
+fn (ctx &ColdTierAeadContext) derive_legacy_v1_subkey(tenant string, page_id u64, gen u64) ![]u8 {
+	info := 'esv-cold-aead-v1|tenant=${tenant}|ns=${ctx.namespace_hash:016x}|gen=${gen}|page=${page_id}'
+	return ctx.derive_subkey_with_info(gen, info)
+}
+
+fn (ctx &ColdTierAeadContext) derive_subkey_for_gen(tenant string, page_id u64, gen u64) ![]u8 {
+	return ctx.derive_subkey_for_purpose(tenant, page_id, gen, ctx.effective_purpose())
 }
 
 pub fn (ctx &ColdTierAeadContext) derive_subkey(tenant string, page_id u64) ![]u8 {
@@ -187,10 +228,12 @@ fn (mut ctx ColdTierAeadContext) next_nonce_and_epoch() !(u64, []u8) {
 	return epoch, nonce
 }
 
-fn cold_obj_aad_with_gen(obj_gen u64, aad []u8) []u8 {
-	mut out := []u8{cap: cold_obj_header_bytes + aad.len}
+fn cold_obj_aad_with_purpose(obj_gen u64, purpose string, aad []u8) []u8 {
+	mut out := []u8{cap: cold_obj_header_bytes + 4 + purpose.len + aad.len}
 	out << cold_obj_magic.bytes()
 	append_u64_le(mut out, obj_gen)
+	append_u32_le(mut out, u32(purpose.len))
+	out << purpose.bytes()
 	out << aad
 	return out
 }
@@ -198,6 +241,7 @@ fn cold_obj_aad_with_gen(obj_gen u64, aad []u8) []u8 {
 pub fn (mut ctx ColdTierAeadContext) seal_buffer(tenant string, page_id u64, aad []u8, plaintext []u8) !(u64, []u8, []u8) {
 	ctx.check_seal_ready()!
 	obj_gen := ctx.generation
+	purpose := ctx.effective_purpose()
 	mut subkey := ctx.derive_subkey(tenant, page_id)!
 	defer {
 		shred_bytes(mut subkey)
@@ -207,7 +251,7 @@ pub fn (mut ctx ColdTierAeadContext) seal_buffer(tenant string, page_id u64, aad
 	epoch, nonce := ctx.next_nonce_and_epoch()!
 	ctx.last_term = obj_gen
 	ctx.bump_metric(.encrypt_op)
-	bound_aad := cold_obj_aad_with_gen(obj_gen, aad)
+	bound_aad := cold_obj_aad_with_purpose(obj_gen, purpose, aad)
 	ct := gcm.encrypt(plaintext, nonce, bound_aad) or {
 		// Roll back write_epoch to avoid gaps while keeping nonce_seq burned (+1).
 		ctx.write_epoch = prev_epoch
@@ -273,9 +317,14 @@ pub fn (ctx &ColdTierAeadContext) open_buffer(tenant string, page_id u64, aad []
 	} else {
 		ctx.generation
 	}
+	purpose := ctx.effective_purpose()
 	ct := if is_v2 { ct_with_tag[cold_obj_header_bytes..] } else { ct_with_tag }
-	eff_aad := if is_v2 { cold_obj_aad_with_gen(gen, aad) } else { aad }
-	mut subkey := ctx.derive_subkey_for_gen(tenant, page_id, gen)!
+	eff_aad := if is_v2 { cold_obj_aad_with_purpose(gen, purpose, aad) } else { aad }
+	mut subkey := if is_v2 {
+		ctx.derive_subkey_for_purpose(tenant, page_id, gen, purpose)!
+	} else {
+		ctx.derive_legacy_v1_subkey(tenant, page_id, gen)!
+	}
 	defer {
 		shred_bytes(mut subkey)
 	}
@@ -287,7 +336,7 @@ pub fn (ctx &ColdTierAeadContext) open_buffer(tenant string, page_id u64, aad []
 }
 
 fn idx_page_aad_ver(ver u32, epoch u64, flags u32, tenant string, page_id u64, obj_gen u64) []u8 {
-	mut aad := []u8{cap: 40 + tenant.len}
+	mut aad := []u8{cap: 52 + cold_aead_purpose_idx_v2.len + tenant.len}
 	aad << idx_page_magic.bytes()
 	append_u32_le(mut aad, ver)
 	append_u32_le(mut aad, flags)
@@ -295,6 +344,9 @@ fn idx_page_aad_ver(ver u32, epoch u64, flags u32, tenant string, page_id u64, o
 	append_u64_le(mut aad, page_id)
 	if ver == idx_page_version {
 		append_u64_le(mut aad, obj_gen)
+		append_u32_le(mut aad, u32(cold_aead_purpose_idx_v2.len))
+		aad << cold_aead_purpose_idx_v2.bytes()
+		append_u32_le(mut aad, u32(tenant.len))
 	}
 	aad << tenant.bytes()
 	return aad
@@ -326,7 +378,16 @@ pub fn encode_idx_page(mut ctx ColdTierAeadContext, tenant string, page_id u64, 
 	if ctx.enabled {
 		flags |= idx_page_flag_encrypted
 		aad := idx_page_aad(epoch, flags, tenant, page_id, obj_gen)
-		se, sn, ct := ctx.seal_buffer(tenant, page_id, aad, payload)!
+		mut idx_ctx := ctx.with_purpose(cold_aead_purpose_idx_v2)
+		se, sn, ct := idx_ctx.seal_buffer(tenant, page_id, aad, payload) or {
+			ctx.write_epoch = idx_ctx.write_epoch
+			ctx.nonce_seq = idx_ctx.nonce_seq
+			ctx.last_term = idx_ctx.last_term
+			return err
+		}
+		ctx.write_epoch = idx_ctx.write_epoch
+		ctx.nonce_seq = idx_ctx.nonce_seq
+		ctx.last_term = idx_ctx.last_term
 		epoch = se
 		nonce = sn.clone()
 		body = ct.clone()
@@ -420,8 +481,12 @@ pub fn decode_idx_page(ctx &ColdTierAeadContext, tenant string, page_id u64, pag
 				return error('idx_page v2 generation mismatch: header=${obj_gen} envelope=${env_gen}')
 			}
 			aad := idx_page_aad(epoch, flags, tenant, page_id, obj_gen)
-			pt := ctx.open_buffer(tenant, page_id, aad, nonce, body)!
+			idx_ctx := ctx.with_purpose(cold_aead_purpose_idx_v2)
+			pt := idx_ctx.open_buffer(tenant, page_id, aad, nonce, body)!
 			return epoch, pt
+		}
+		if body.len >= cold_obj_envelope_overhead && body[0..8].bytestr() == cold_obj_magic {
+			return error('idx_page v1 cannot carry v2 sealed object envelope')
 		}
 		aad := idx_page_aad_v1(epoch, flags, tenant, page_id)
 		pt := ctx.open_buffer(tenant, page_id, aad, nonce, body)!
@@ -443,9 +508,7 @@ fn read_bytes_safe_nofollow(path string) ![]u8 {
 		return error('safe open failed for ${path} (errno=${sys.last_errno()})')
 	}
 	defer {
-		if sys.close(fd) != 0 {
-			eprintln('[disk_tier] WARN: close failed on ${path} (errno=${sys.last_errno()})')
-		}
+		close_fd_warn(fd, path)
 	}
 	st_rc, st := sys.fstat(fd)
 	if st_rc != 0 {
@@ -473,36 +536,42 @@ struct DiskTierGenSidecar {
 	committed_gen u64
 }
 
-fn write_sidecar_atomic(dir string, filename string, buf []u8, tmp_tag string) ! {
-	if dir.len == 0 {
-		return
+fn write_file_atomic(target string, data []u8, tmp_tag string, ensure_dir bool, advise bool) ! {
+	dir := os.dir(target)
+	if os.file_name(target).len > storage_name_max {
+		return error('target filename exceeds NAME_MAX=${storage_name_max}')
 	}
-	target := os.join_path(dir, filename)
 	tmp_path := unique_temp_path(target)
-	fd := sys.open_mode(tmp_path, sys.o_wronly | sys.o_creat | sys.o_excl | disk_open_safe_flags,
+	mut fd := sys.open_mode(tmp_path, sys.o_wronly | sys.o_creat | sys.o_excl | disk_open_safe_flags,
 		u32(0o600))
-	if fd < 0 {
-		return error('failed to open sidecar tmp ${tmp_path} (errno=${sys.last_errno()})')
+	if fd < 0 && ensure_dir {
+		os.mkdir_all(dir)!
+		fd = sys.open_mode(tmp_path, sys.o_wronly | sys.o_creat | sys.o_excl | disk_open_safe_flags,
+			u32(0o600))
 	}
-	wn := pwrite_all(fd, buf.data, buf.len, 0)
-	if wn != buf.len {
-		if sys.close(fd) != 0 {
-			eprintln('[disk_tier] WARN: close failed on ${tmp_path} (errno=${sys.last_errno()})')
-		}
+	if fd < 0 {
+		return error('failed to open tmp ${tmp_path} (errno=${sys.last_errno()})')
+	}
+	wn := pwrite_all(fd, data.data, data.len, 0)
+	if wn != data.len {
+		close_fd_warn(fd, tmp_path)
 		remove_tmp_checked(tmp_path, tmp_tag)
-		return error('short write on sidecar tmp ${tmp_path}: ${wn}/${buf.len}')
+		return error('short write on tmp ${tmp_path}: ${wn}/${data.len}')
+	}
+	if advise {
+		advise_dontneed(fd, 0, i64(data.len), tmp_tag)
 	}
 	fs_rc := sys.fsync(fd)
-	fs_err := if fs_rc != 0 { sys.last_errno() } else { 0 }
+	fs_err := sys.last_errno()
 	cl_rc := sys.close(fd)
 	if fs_rc != 0 || cl_rc != 0 {
 		err_no := if fs_rc != 0 { fs_err } else { sys.last_errno() }
 		remove_tmp_checked(tmp_path, tmp_tag)
-		return error('fsync/close failed on sidecar tmp ${tmp_path} (errno=${err_no})')
+		return error('fsync/close failed on tmp ${tmp_path} (errno=${err_no})')
 	}
 	os.mv(tmp_path, target) or {
 		remove_tmp_checked(tmp_path, tmp_tag)
-		return error('rename failed on sidecar ${tmp_path} -> ${target}: ${err}')
+		return error('rename failed ${tmp_path} -> ${target}: ${err}')
 	}
 	fsync_parent_dir(dir)!
 }
@@ -517,7 +586,7 @@ fn write_sidecar_u64s_crc32c(dir string, filename string, vals []u64, tmp_tag st
 		append_u64_le(mut buf, v)
 	}
 	append_u32_le(mut buf, crc32c(buf[..n]))
-	write_sidecar_atomic(dir, filename, buf, tmp_tag)!
+	write_file_atomic(os.join_path(dir, filename), buf, tmp_tag, false, false)!
 }
 
 fn write_index_epoch_sidecar(dir string, epoch u64) ! {
@@ -554,11 +623,9 @@ fn write_index_gen_sidecar(dir string, boot_gen u64, committed_gen u64) ! {
 
 fn read_index_gen_sidecar(dir string) !DiskTierGenSidecar {
 	raw := read_sidecar_crc32c(dir, disk_tier_gen_file, 20)!
-	if raw.len == 0 {
-		return DiskTierGenSidecar{}
-	}
-	return DiskTierGenSidecar{
-		boot_gen:      read_u64_le(raw, 0)
-		committed_gen: read_u64_le(raw, 8)
+	return if raw.len == 0 {
+		DiskTierGenSidecar{}
+	} else {
+		DiskTierGenSidecar{ boot_gen: read_u64_le(raw, 0), committed_gen: read_u64_le(raw, 8) }
 	}
 }

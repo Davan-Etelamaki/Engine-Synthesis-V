@@ -649,8 +649,8 @@ __global__ void quant_ue8m0x2_fp8_branchless_f16_kernel(
     }
 
     // Scale = amax / 448.0f (or 1.0f if zero block), packed via ue8m0x2.
-    const float raw_s0 = (amax0 > 0.0f) ? (amax0 * (1.0f / 448.0f)) : 1.0f;
-    const float raw_s1 = (amax1 > 0.0f) ? (amax1 * (1.0f / 448.0f)) : 1.0f;
+    const float raw_s0 = (amax0 > 0.0f) ? es_internal::es_fdiv448_rn_fast(amax0) : 1.0f;
+    const float raw_s1 = (amax1 > 0.0f) ? es_internal::es_fdiv448_rn_fast(amax1) : 1.0f;
     const uint16_t packed_ue = f32x2_to_ue8m0x2(raw_s0, raw_s1, round_mode, force_branchless);
     const uint8_t ue0 = static_cast<uint8_t>(packed_ue & 0xFFu);
     const uint8_t ue1 = static_cast<uint8_t>(packed_ue >> 8);

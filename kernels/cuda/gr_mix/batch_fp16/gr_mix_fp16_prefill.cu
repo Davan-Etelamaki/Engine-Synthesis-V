@@ -1,4 +1,5 @@
 #include "gr_mix_fp16_prefill_common.cuh"
+#include "common/es_nvfp4_4over6.cuh"
 
 using namespace gr_pre_internal;
 
@@ -643,7 +644,7 @@ __global__ __launch_bounds__(256) void gr_quant_f16_to_fp8_vec8_kernel(
     float* __restrict__ scale_out)
 {
     float amax = *amax_in;
-    float scale = fmaxf(amax * (1.0f / 448.0f), 1e-12f);
+    float scale = fmaxf(es_internal::es_fdiv448_rn_fast(amax), 1e-12f);
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         *scale_out = scale;
     }

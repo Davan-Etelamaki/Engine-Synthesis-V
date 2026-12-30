@@ -2,6 +2,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#include <math.h>
 #include <stdint.h>
 
 namespace es_internal {
@@ -74,6 +75,7 @@ __device__ __forceinline__ float2 es_nvfp4_dequant_e2m1x2(uint8_t q) {
 }
 
 // Zero-division bit-exact IEEE-754 RN(x / 6.0f) helper (including subnormals, +/-0, +/-Inf, NaN).
+// Requires -ftz=false for exact subnormal rounding.
 // Only subnormal-grid inputs |x| < 2^-125 with |u| % 12 == 9 hit an exact halfway tie where
 // |r| == 3 * 2^-149 and q is even; because kInv6 > 1/6, returning q preserves round-to-nearest-even.
 __device__ __forceinline__ float es_fdiv6_rn_fast(float x) {
@@ -84,6 +86,61 @@ __device__ __forceinline__ float es_fdiv6_rn_fast(float x) {
                         (((__float_as_uint(r) & 0x7FFFFFFFu) == 3u) &&
                          ((__float_as_uint(q) & 1u) == 0u));
     return keep_q ? q : __fmaf_rn(r, kInv6, q);
+}
+
+// Zero-division bit-exact IEEE-754 RN(x / 448.0f) helper (including subnormals, +/-0, +/-Inf, NaN).
+// Requires -ftz=false for exact subnormal rounding.
+// 448 = 7 * 64 and kInv448 > 1/448. Only subnormal-grid inputs with |u| % 448 == 224 hit an exact
+// halfway tie where |r| == 224 * 2^-149; returning q when q is even preserves round-to-nearest-even
+// (and when q is odd, kInv448 > 1/448 pushes fmaf(r, kInv448, q) strictly to the even neighbor).
+__device__ __forceinline__ float es_fdiv448_rn_fast(float x) {
+    constexpr float kInv448 = 1.0f / 448.0f;
+    const float q = __fmul_rn(x, kInv448);
+    const float r = __fmaf_rn(-448.0f, q, x);
+    const bool keep_q = (!isfinite(r)) || (x == 0.0f) ||
+                        (((__float_as_uint(r) & 0x7FFFFFFFu) == 224u) &&
+                         ((__float_as_uint(q) & 1u) == 0u));
+    return keep_q ? q : __fmaf_rn(r, kInv448, q);
+}
+
+// Zero-division bit-exact IEEE-754 RN(x / 448.0f) for finite |x| >= 448.0f * FLT_MIN
+// (normal result range: no zero, no Inf/NaN, no subnormal halfway tie).
+__device__ __forceinline__ float es_fdiv448_rn_normal(float x) {
+    constexpr float kInv448 = 1.0f / 448.0f;
+    const float q = __fmul_rn(x, kInv448);
+    return __fmaf_rn(__fmaf_rn(-448.0f, q, x), kInv448, q);
+}
+
+// Zero-division bit-exact IEEE-754 RN(x / 127.0f) helper (including subnormals, +/-0, +/-Inf, NaN).
+// Requires -ftz=false for exact subnormal rounding.
+// Because 127 is odd, no finite binary FP32 input hits an exact halfway tie.
+__device__ __forceinline__ float es_fdiv127_rn_fast(float x) {
+    constexpr float kInv127 = 1.0f / 127.0f;
+    const float q = __fmul_rn(x, kInv127);
+    const float r = __fmaf_rn(-127.0f, q, x);
+    const bool keep_q = (!isfinite(r)) || (x == 0.0f);
+    return keep_q ? q : __fmaf_rn(r, kInv127, q);
+}
+
+// Zero-division bit-exact IEEE-754 RN(x / 127.0f) for finite |x| >= 127.0f * FLT_MIN.
+__device__ __forceinline__ float es_fdiv127_rn_normal(float x) {
+    constexpr float kInv127 = 1.0f / 127.0f;
+    const float q = __fmul_rn(x, kInv127);
+    return __fmaf_rn(__fmaf_rn(-127.0f, q, x), kInv127, q);
+}
+
+// Zero-division bit-exact IEEE-754 RN(x / 2688.0f) helper (448 * 6 = 2688 = 21 * 128).
+// Requires -ftz=false for exact subnormal rounding.
+// kInv2688 > 1/2688. Only subnormal-grid inputs with |u| % 2688 == 1344 hit an exact halfway tie
+// where |r| == 1344 * 2^-149; returning q when q is even preserves round-to-nearest-even.
+__device__ __forceinline__ float es_fdiv2688_rn_fast(float x) {
+    constexpr float kInv2688 = 1.0f / 2688.0f;
+    const float q = __fmul_rn(x, kInv2688);
+    const float r = __fmaf_rn(-2688.0f, q, x);
+    const bool keep_q = (!isfinite(r)) || (x == 0.0f) ||
+                        (((__float_as_uint(r) & 0x7FFFFFFFu) == 1344u) &&
+                         ((__float_as_uint(q) & 1u) == 0u));
+    return keep_q ? q : __fmaf_rn(r, kInv2688, q);
 }
 
 __device__ __forceinline__ uint8_t es_nvfp4_f32_to_ue4m3(float v) {

@@ -214,14 +214,13 @@ pub fn new_vocab_bitmask(vocab_size int) contracts.VocabBitmask {
 
 // compile_json_mask builds a split-vocab bitmask for the current JsonGrammarFsm state:
 // context-independent string tokens take the fast path via the tokenizer's precomputed
-// freetext class cache (which excludes stray UTF-8 continuation bytes), while
-// structural/boundary tokens fall back to the zero-allocation PDA transition probe.
-// Note: `dfa.JsonGrammarFsm.feed_byte` does not yet track `utf8_rem`, so stray
-// continuation bytes routed to `fsm.allows_token_str` follow the DFA's byte rule until
-// the DFA is updated separately.
+// freetext class cache (which enforces strict RFC 3629 UTF-8), while
+// structural/boundary, escape, surrogate, and mid-UTF-8 states fall back to the
+// zero-allocation PDA transition probe.
 pub fn compile_json_mask(fsm dfa.JsonGrammarFsm, vocab []string) VocabBitmask {
 	mut mask := new_vocab_bitmask(vocab.len)
 	fast_str := fsm.in_string && !fsm.escaped && fsm.unicode_hex_rem == 0
+		&& fsm.await_low_surrogate == 0 && fsm.utf8_rem == 0
 	mut fast_mask := []u32{}
 	if fast_str {
 		fast_mask = cached_json_freetext_entry(vocab).unbounded_mask

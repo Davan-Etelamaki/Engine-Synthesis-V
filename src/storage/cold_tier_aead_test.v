@@ -335,7 +335,7 @@ fn test_b2_cross_gen_seal_open_crash_consistency_and_v1_compat() {
 	assert !ctx.allow_legacy_v1
 	mut v1_ctx := new_cold_tier_aead_context(key, 0x555, 1) or { panic(err) }
 	v1_aad := idx_page_aad_v1(1, idx_page_flag_encrypted, 'disk_tier', 0)
-	v1_subkey := v1_ctx.derive_subkey_for_gen('disk_tier', 0, 1) or { panic(err) }
+	v1_subkey := v1_ctx.derive_legacy_v1_subkey('disk_tier', 0, 1) or { panic(err) }
 	v1_epoch, v1_nonce := v1_ctx.next_nonce_and_epoch() or { panic(err) }
 	import_gcm := aes_encrypt_v1_helper(v1_subkey, v1_nonce, v1_aad, 'legacy-v1-index'.bytes())
 	mut unframed_reject_err := false
@@ -629,4 +629,113 @@ fn test_h98_op_ceiling_nonce_overflow_term_wrap_and_failure_counters() {
 		u64(0), []u8{}, []u8{}
 	}
 	assert ex_seal_err
+}
+
+fn test_w7c3_16_aead_length_prefixed_tenant_and_purpose_domain_separation() {
+	key := []u8{len: 32, init: 0x4e}
+	mut ctx_b := new_cold_tier_aead_context(key, 0x0b, 1) or { panic(err) }
+	defer {
+		ctx_b.close()
+	}
+	mut ctx_0 := new_cold_tier_aead_context(key, 0, 1) or { panic(err) }
+	defer {
+		ctx_0.close()
+	}
+
+	// (a) Delimiter-collision tenants must derive distinct keys and fail cross-decryption.
+	sk_coll := ctx_0.derive_subkey('a|ns=000000000000000b', 1) or { panic(err) }
+	sk_real := ctx_b.derive_subkey('a', 1) or { panic(err) }
+	assert sk_coll != sk_real, 'length-prefixed tenant must prevent ns delimiter collision'
+	sk_gen_coll := ctx_0.derive_subkey('a|ns=0000000000000000|gen=1|page=2', 1) or { panic(err) }
+	sk_gen_real := ctx_0.derive_subkey('a', 1) or { panic(err) }
+	assert sk_gen_coll != sk_gen_real
+	sk_raw := ctx_b.derive_subkey_for_purpose('disk_tier', 0, 1, cold_aead_purpose_raw) or {
+		panic(err)
+	}
+	sk_idx := ctx_b.derive_subkey_for_purpose('disk_tier', 0, 1, cold_aead_purpose_idx_v2) or {
+		panic(err)
+	}
+	assert sk_raw != sk_idx, 'raw_buf and idx_page_v2 must derive distinct subkeys'
+
+	pt := 'domain-separated-secret'.bytes()
+	aad := 'extra-aad'.bytes()
+	_, n_coll, ct_coll := ctx_0.seal_buffer('a|ns=000000000000000b', 1, aad, pt) or { panic(err) }
+	mut cross_tenant_err := false
+	_ := ctx_b.open_buffer('a', 1, aad, n_coll, ct_coll) or {
+		cross_tenant_err = true
+		[]u8{}
+	}
+	assert cross_tenant_err, 'delimiter-collision tenant ciphertext must fail decryption'
+	pg_coll := encode_idx_page(mut ctx_0, 'a|ns=000000000000000b', 1, pt) or { panic(err) }
+	mut cross_pg_err := false
+	_, _ = decode_idx_page(&ctx_b, 'a', 1, pg_coll) or {
+		cross_pg_err = true
+		u64(0), []u8{}
+	}
+	assert cross_pg_err, 'delimiter-collision idx_page must fail decode'
+
+	// (b) Cross-purpose sabotage: raw_buf ciphertext wrapped in idx_page_v2 frame must fail closed.
+	raw_ep := ctx_b.write_epoch + 1
+	raw_aad := idx_page_aad(raw_ep, idx_page_flag_encrypted, 'disk_tier', 0, ctx_b.generation)
+	se, sn, raw_ct := ctx_b.seal_buffer('disk_tier', 0, raw_aad, pt) or { panic(err) }
+	mut forged_hdr := []u8{cap: idx_page_header_bytes}
+	forged_hdr << idx_page_magic.bytes()
+	append_u32_le(mut forged_hdr, idx_page_version)
+	append_u32_le(mut forged_hdr, idx_page_flag_encrypted)
+	append_u64_le(mut forged_hdr, se)
+	forged_hdr << sn
+	append_u32_le(mut forged_hdr, u32(raw_ct.len))
+	append_u32_le(mut forged_hdr, crc32c(raw_ct))
+	append_u64_le(mut forged_hdr, ctx_b.generation)
+	mut forged_page := []u8{len: idx_page_bytes}
+	copy(mut forged_page[..forged_hdr.len], forged_hdr)
+	copy(mut forged_page[idx_page_header_bytes..], raw_ct)
+	mut raw_to_idx_err := false
+	_, _ = decode_idx_page(&ctx_b, 'disk_tier', 0, forged_page) or {
+		raw_to_idx_err = true
+		u64(0), []u8{}
+	}
+	assert raw_to_idx_err, 'raw_buf ciphertext must fail closed in decode_idx_page'
+
+	// Reverse cross-purpose: idx_page_v2 body passed to open_buffer must fail closed,
+	// and caller ctx.purpose remains strictly immutable (raw_buf).
+	assert ctx_b.purpose == cold_aead_purpose_raw
+	enc_pg := encode_idx_page(mut ctx_b, 'disk_tier', 0, pt) or { panic(err) }
+	assert ctx_b.purpose == cold_aead_purpose_raw
+	pg_ep := read_u64_le(enc_pg, 16)
+	pg_nonce := enc_pg[24..36].clone()
+	pg_len := int(read_u32_le(enc_pg, 36))
+	pg_gen := read_u64_le(enc_pg, 44)
+	pg_body := enc_pg[idx_page_header_bytes..idx_page_header_bytes + pg_len].clone()
+	pg_aad := idx_page_aad(pg_ep, idx_page_flag_encrypted, 'disk_tier', 0, pg_gen)
+	mut idx_to_raw_err := false
+	_ := ctx_b.open_buffer('disk_tier', 0, pg_aad, pg_nonce, pg_body) or {
+		idx_to_raw_err = true
+		[]u8{}
+	}
+	assert idx_to_raw_err, 'idx_page_v2 body must fail closed in open_buffer'
+
+	// Legacy v1 idx_page smuggling a v2 sealed envelope must fail closed even when allow_legacy_v1=true.
+	mut leg_ctx := new_cold_tier_aead_context(key, 0x0b, 1) or { panic(err) }
+	defer {
+		leg_ctx.close()
+	}
+	leg_ctx.allow_legacy_v1 = true
+	mut smuggled := []u8{len: idx_page_bytes}
+	mut s_hdr := []u8{cap: idx_page_header_bytes_v1}
+	s_hdr << idx_page_magic.bytes()
+	append_u32_le(mut s_hdr, idx_page_version_v1)
+	append_u32_le(mut s_hdr, idx_page_flag_encrypted)
+	append_u64_le(mut s_hdr, u64(1))
+	s_hdr << pg_nonce
+	append_u32_le(mut s_hdr, u32(pg_body.len))
+	append_u32_le(mut s_hdr, crc32c(pg_body))
+	copy(mut smuggled[..s_hdr.len], s_hdr)
+	copy(mut smuggled[idx_page_header_bytes_v1..], pg_body)
+	mut smuggle_err := false
+	_, _ = decode_idx_page(&leg_ctx, 'disk_tier', 0, smuggled) or {
+		smuggle_err = true
+		u64(0), []u8{}
+	}
+	assert smuggle_err, 'v1 idx_page carrying v2 envelope must fail closed'
 }

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "diffusion_common.cuh"
+#include "common/es_nvfp4_4over6.cuh"
 #include "es_kernels/types.h"
 
 #include <cuda_bf16.h>
@@ -27,7 +28,6 @@ constexpr float kFp8InvMax = 1.0f / 448.0f;
 constexpr float kLog2Fp8Max = 8.807354922057604f;  // log2(448.0f)
 constexpr float kFp8MinAmax = 448.0f * FLT_MIN;
 constexpr float kI8Max = 127.0f;
-constexpr float kI8InvMax = 1.0f / 127.0f;
 constexpr float kI8MinAmax = 127.0f * FLT_MIN;
 
 // Tile geometry: BM=128, BN=64 (8 consumer warps x 16 rows + 1 producer warp).
@@ -50,7 +50,7 @@ __device__ __forceinline__ void attn_i8_scale(float amax, float& sc, float& inv)
     if (isfinite(amax) && amax >= kI8MinAmax) {
         const float iv = kI8Max / amax;
         if (isfinite(iv)) {
-            sc = amax * kI8InvMax;
+            sc = es_internal::es_fdiv127_rn_normal(amax);
             inv = iv;
             return;
         }
@@ -61,7 +61,7 @@ __device__ __forceinline__ void attn_fp8_scale(float amax, float& sc, float& inv
     if (isfinite(amax) && amax >= kFp8MinAmax) {
         const float iv = kFp8Max / amax;
         if (isfinite(iv)) {
-            sc = amax * kFp8InvMax;
+            sc = es_internal::es_fdiv448_rn_normal(amax);
             inv = iv;
             return;
         }
@@ -394,15 +394,18 @@ __device__ __forceinline__ void attn_quant_transpose_v_fp8(
             }
         }
         // Compute scales into sh_vs; reuse am[] to hold inverse scales (saves 8 regs).
+        float my_vsc = 0.0f;
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             float vsc = 0.0f, vin = 0.0f;
             attn_fp8_scale(am[j], vsc, vin);
             am[j] = vin;
             if (sub_r == j) {
-                sh_vs[d0 + j] = vsc * kFp8InvMax;
+                my_vsc = vsc;
             }
         }
+        // Apply exact /448 once outside the unrolled loop to avoid redundant SMEM traffic and I-cache bloat.
+        sh_vs[d0 + sub_r] = es_internal::es_fdiv448_rn_fast(my_vsc);
         // Pass 2: 8x8 register transpose using packed qlo/qhi -> uint32_t FP8 stores (4 rows per word).
         const int base_lane = sub_c << 3;
         const int shift_b = (sub_r & 3) << 3;

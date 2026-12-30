@@ -265,7 +265,9 @@ pub fn (mut r MultiKeyQuotaRegistry) register_key(q TenantKeyQuota) {
 	if q.api_key.len == 0 {
 		return
 	}
-	key_hash := sha256.sum256(q.api_key.bytes()).hex()
+	mut key_bytes := q.api_key.bytes()
+	key_hash := sha256.sum256(key_bytes).hex()
+	shred_bytes(mut key_bytes)
 	sanitized := TenantKeyQuota{
 		api_key:         key_hash
 		tenant_id:       q.tenant_id
@@ -305,7 +307,9 @@ pub fn (mut r MultiKeyQuotaRegistry) authenticate_and_acquire_at(presented_key s
 	defer {
 		r.mu.unlock()
 	}
-	presented_hash := sha256.sum256(presented_key.bytes()).hex()
+	mut presented_bytes := presented_key.bytes()
+	presented_hash := sha256.sum256(presented_bytes).hex()
+	shred_bytes(mut presented_bytes)
 	mut matched_key := ''
 	for k, _ in r.tenants {
 		if constant_time_eq(k, presented_hash) {
@@ -381,7 +385,9 @@ pub fn (mut r MultiKeyQuotaRegistry) authenticate_and_acquire_at(presented_key s
 }
 
 pub fn (mut r MultiKeyQuotaRegistry) release_slot(presented_key string) {
-	key_hash := sha256.sum256(presented_key.bytes()).hex()
+	mut key_bytes := presented_key.bytes()
+	key_hash := sha256.sum256(key_bytes).hex()
+	shred_bytes(mut key_bytes)
 	r.mu.@lock()
 	defer {
 		r.mu.unlock()
@@ -808,8 +814,15 @@ pub fn (mut sec_st AuthSecurityState) handle_cache_run(req http.Request, run_id 
 			if secret_hdr.len > 0 {
 				tenant_salt := wire.header_get_custom_any(req.header, ['x-es-tenant-salt', 'X-Es-Tenant-Salt',
 					'x-es-cache-salt', 'X-Es-Cache-Salt'])
-				pt := eph.get_at(rid, secret_hdr.bytes(), tenant_salt, now_ns) or {
+				mut secret_bytes := secret_hdr.bytes()
+				defer {
+					shred_bytes(mut secret_bytes)
+				}
+				mut pt := eph.get_at(rid, secret_bytes, tenant_salt, now_ns) or {
 					return wire.err_resp(.not_found, err.msg(), 'ephemeral_get_failed')
+				}
+				defer {
+					shred_bytes(mut pt)
 				}
 				return wire.json_resp(.ok, '{"ok":true,"run_id":${wire.jstr(rid)},"payload":${wire.jstr(pt.bytestr())}}')
 			}
@@ -850,7 +863,15 @@ pub fn (mut sec_st AuthSecurityState) handle_cache_run(req http.Request, run_id 
 				|| !sec_st.caller_can_access_response_fn(req, cur_owner)) {
 				return wire.err_resp(.forbidden, 'Forbidden: run_id belongs to another tenant', 'forbidden')
 			}
-			stored := eph.put_at(rid, secret_str.bytes(), tenant_salt, payload_str.bytes(),
+			mut secret_bytes := secret_str.bytes()
+			defer {
+				shred_bytes(mut secret_bytes)
+			}
+			mut payload_bytes := payload_str.bytes()
+			defer {
+				shred_bytes(mut payload_bytes)
+			}
+			stored := eph.put_at(rid, secret_bytes, tenant_salt, payload_bytes,
 				ttl_sec, zdr_no_store, now_ns) or {
 				if claimed_owner {
 					owner_reg.delete_if_owner(rid, caller_owner)

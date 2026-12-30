@@ -7,6 +7,7 @@ import os
 import strings
 import sync
 import sync.stdatomic
+import sys
 import time
 
 const live_trace_max_symbols = 4096
@@ -33,6 +34,15 @@ struct TraceEncounter {
 pub struct LiveTraceSpanRecord {
 pub mut:
 	sym_id      int
+	tid         u64
+	start_ns    u64
+	duration_ns u64
+}
+
+struct SpanRingSlot {
+mut:
+	seq         u64
+	sym_id      i32
 	tid         u64
 	start_ns    u64
 	duration_ns u64
@@ -113,16 +123,13 @@ pub mut:
 mut:
 	next_sym_id    u64
 	dropped_events u64
-	active_chunk   u64
 	rewound_spans  u64
 	dropped_spans  u64
 	symbols        []LiveTraceSymbolEntry
 	shards         []TraceInternShard
 	chunks         []&TraceChunk
-	span_mu        sync.Mutex
-	spans          []LiveTraceSpanRecord
-	span_write_pos int
-	span_count     int
+	span_head      u64
+	span_slots     []SpanRingSlot
 }
 
 pub fn new_live_trace_collector() &LiveTraceCollector {
@@ -134,7 +141,7 @@ pub fn new_live_trace_collector_with_caps(max_symbols int, num_chunks int, chunk
 	eff_syms := if max_symbols > 0 { max_symbols } else { 1 }
 	eff_chunks := if num_chunks > 0 { num_chunks } else { 1 }
 	eff_cap := if chunk_cap > 0 { chunk_cap } else { 1 }
-	eff_span_cap := live_trace_default_span_cap
+	eff_span_cap := if live_trace_default_span_cap >= 2 { live_trace_default_span_cap } else { 2 }
 	mut chunks := []&TraceChunk{cap: eff_chunks}
 	for _ in 0 .. eff_chunks {
 		chunks << &TraceChunk{
@@ -151,8 +158,15 @@ pub fn new_live_trace_collector_with_caps(max_symbols int, num_chunks int, chunk
 		symbols:             []LiveTraceSymbolEntry{len: eff_syms}
 		shards:              []TraceInternShard{len: live_trace_shard_count}
 		chunks:              chunks
-		spans:               []LiveTraceSpanRecord{len: eff_span_cap}
+		span_slots:          []SpanRingSlot{len: eff_span_cap}
 	}
+}
+
+fn live_trace_mix_u64(x u64) u64 {
+	mut z := x + u64(0x9e3779b97f4a7c15)
+	z = (z ^ (z >> 30)) * u64(0xbf58476d1ce4e5b9)
+	z = (z ^ (z >> 27)) * u64(0x94d049bb133111eb)
+	return z ^ (z >> 31)
 }
 
 fn live_trace_fnv1a_pair(k string, n string) u64 {
@@ -234,7 +248,8 @@ pub fn (mut c LiveTraceCollector) intern_symbol(kind string, name string) int {
 
 fn (mut c LiveTraceCollector) try_enqueue_once(sym_id int, ts_ms i64) bool {
 	num_chunks := c.chunks.len
-	base := int(stdatomic.load_u64(&c.active_chunk) % u64(num_chunks))
+	// Hash pthread ID across chunks without thread-local storage or a shared active_chunk CAS cursor.
+	base := int(live_trace_mix_u64(sys.current_thread_id()) % u64(num_chunks))
 	for step := 0; step < num_chunks; step++ {
 		idx := (base + step) % num_chunks
 		mut ch := c.chunks[idx]
@@ -255,16 +270,18 @@ fn (mut c LiveTraceCollector) try_enqueue_once(sym_id int, ts_ms i64) bool {
 				sym_id: sym_id
 				ts_ms:  ts_ms
 			}
+			// Re-check empty in case a concurrent drain reset state between our check and reservation.
+			if stdatomic.load_u64(&ch.state) == live_trace_chunk_empty {
+				stdatomic.compare_and_swap_u64(&ch.state, live_trace_chunk_empty,
+					live_trace_chunk_partial)
+			}
 			done := stdatomic.fetch_add_u64(&ch.committed, 1) + 1
 			if done >= u64(ch.cap) {
 				stdatomic.compare_and_swap_u64(&ch.state, live_trace_chunk_partial,
 					live_trace_chunk_full)
-				stdatomic.compare_and_swap_u64(&c.active_chunk, u64(idx),
-					u64((idx + 1) % num_chunks))
 			}
 			return true
 		}
-		stdatomic.compare_and_swap_u64(&c.active_chunk, u64(idx), u64((idx + 1) % num_chunks))
 	}
 	return false
 }
@@ -307,8 +324,7 @@ pub fn (mut c LiveTraceCollector) record_hit(kind string, name string) {
 }
 
 fn (mut c LiveTraceCollector) drain_chunks_locked() {
-	num_chunks := c.chunks.len
-	for idx, mut ch in c.chunks {
+	for _, mut ch in c.chunks {
 		st := stdatomic.load_u64(&ch.state)
 		if st == live_trace_chunk_empty {
 			continue
@@ -330,10 +346,6 @@ fn (mut c LiveTraceCollector) drain_chunks_locked() {
 			stdatomic.store_u64(&ch.reserved, u64(reserved))
 		}
 		stdatomic.store_u64(&ch.state, live_trace_chunk_full)
-		if num_chunks > 1 {
-			stdatomic.compare_and_swap_u64(&c.active_chunk, u64(idx),
-				u64((idx + 1) % num_chunks))
-		}
 		mut spins := 0
 		for stdatomic.load_u64(&ch.committed) < u64(reserved) && spins < 50_000 {
 			spins++
@@ -361,6 +373,12 @@ fn (mut c LiveTraceCollector) drain_chunks_locked() {
 		stdatomic.store_u64(&ch.committed, 0)
 		stdatomic.store_u64(&ch.write_idx, 0)
 		stdatomic.store_u64(&ch.state, live_trace_chunk_empty)
+		// seq_cst re-check: if a writer reserved slot 0+ concurrently before state cleared,
+		// re-mark partial so the next drain cannot strand that encounter.
+		if stdatomic.load_u64(&ch.write_idx) > 0 {
+			stdatomic.compare_and_swap_u64(&ch.state, live_trace_chunk_empty,
+				live_trace_chunk_partial)
+		}
 	}
 }
 
@@ -554,7 +572,8 @@ pub fn (mut c LiveTraceCollector) span_enter(kind string, name string, _tid u64)
 }
 
 pub fn (mut c LiveTraceCollector) span_record_window(span_id int, tid u64, start_ns u64, end_ns u64) bool {
-	if span_id < 0 || span_id >= c.symbols.len || start_ns == 0 {
+	if span_id < 0 || span_id >= c.symbols.len || start_ns == 0 || c.span_cap < 2
+		|| c.span_slots.len < c.span_cap {
 		return false
 	}
 	dur_ns := if end_ns > start_ns { end_ns - start_ns } else { u64(0) }
@@ -563,24 +582,46 @@ pub fn (mut c LiveTraceCollector) span_record_window(span_id int, tid u64, start
 		stdatomic.fetch_add_u64(&c.rewound_spans, 1)
 		return false
 	}
-	c.span_mu.@lock()
-	if c.span_cap > 0 {
-		idx := c.span_write_pos % c.span_cap
-		c.spans[idx] = LiveTraceSpanRecord{
-			sym_id:      span_id
-			tid:         tid
-			start_ns:    start_ns
-			duration_ns: dur_ns
-		}
-		c.span_write_pos = (c.span_write_pos + 1) % c.span_cap
-		if c.span_count < c.span_cap {
-			c.span_count++
-		} else {
+	cap_u := u64(c.span_cap)
+	ticket := stdatomic.fetch_add_u64(&c.span_head, 1)
+	idx := int(ticket % cap_u)
+	lap := (ticket / cap_u) + 1
+	w_odd := lap * 2 - 1
+	w_even := lap * 2
+	mut slot := &c.span_slots[idx]
+	mut spins := 0
+	for {
+		cur := stdatomic.load_u64(&slot.seq)
+		// With span_cap >= 2 and u64 ticket, w_even = 2*lap stays strictly non-wrapping past 2^53 spans.
+		if cur >= w_odd {
+			// A newer lap already claimed or published this slot; drop without clobbering it.
 			stdatomic.fetch_add_u64(&c.dropped_spans, 1)
+			return false
+		}
+		if (cur & 1) != 0 {
+			spins++
+			if spins > 1_000_000 {
+				stdatomic.fetch_add_u64(&c.dropped_spans, 1)
+				return false
+			}
+			if (spins & 0x3f) == 0x3f {
+				_ = sys.sched_yield()
+			}
+			continue
+		}
+		if stdatomic.compare_and_swap_u64(&slot.seq, cur, w_odd) {
+			if cur > 0 {
+				stdatomic.fetch_add_u64(&c.dropped_spans, 1)
+			}
+			stdatomic.store_i32(&slot.sym_id, i32(span_id))
+			stdatomic.store_u64(&slot.tid, tid)
+			stdatomic.store_u64(&slot.start_ns, start_ns)
+			stdatomic.store_u64(&slot.duration_ns, dur_ns)
+			stdatomic.store_u64(&slot.seq, w_even)
+			return true
 		}
 	}
-	c.span_mu.unlock()
-	return true
+	return false
 }
 
 fn (mut c LiveTraceCollector) span_exit(span_id int, tid u64, start_ns u64) {
@@ -603,18 +644,46 @@ pub fn live_trace_span_exit(mut infra_st ServerInfraState, span_id int, tid u64,
 	c.span_exit(span_id, tid, start_ns)
 }
 
+// snapshot_spans returns committed spans in ticket order (exact FIFO when quiescent;
+// best-effort FIFO with torn-free atomic field reads and rare skips under live rollover).
 pub fn (mut c LiveTraceCollector) snapshot_spans() []LiveTraceSpanRecord {
-	c.span_mu.@lock()
-	defer {
-		c.span_mu.unlock()
-	}
-	if c.span_count == 0 || c.span_cap <= 0 {
+	if c.span_cap < 2 || c.span_slots.len < c.span_cap {
 		return []LiveTraceSpanRecord{}
 	}
-	mut out := []LiveTraceSpanRecord{cap: c.span_count}
-	start_idx := if c.span_count < c.span_cap { 0 } else { c.span_write_pos }
-	for i := 0; i < c.span_count; i++ {
-		out << c.spans[(start_idx + i) % c.span_cap]
+	head := stdatomic.load_u64(&c.span_head)
+	if head == 0 {
+		return []LiveTraceSpanRecord{}
+	}
+	cap_u := u64(c.span_cap)
+	count := if head < cap_u { head } else { cap_u }
+	start_t := head - count
+	mut out := []LiveTraceSpanRecord{cap: int(count)}
+	for off := u64(0); off < count; off++ {
+		idx := int((start_t + off) % cap_u)
+		mut slot := &c.span_slots[idx]
+		for attempt := 0; attempt < 1024; attempt++ {
+			seq1 := stdatomic.load_u64(&slot.seq)
+			if seq1 == 0 {
+				break
+			}
+			if (seq1 & 1) != 0 {
+				if (attempt & 0x3f) == 0x3f {
+					_ = sys.sched_yield()
+				}
+				continue
+			}
+			rec := LiveTraceSpanRecord{
+				sym_id:      int(stdatomic.load_i32(&slot.sym_id))
+				tid:         stdatomic.load_u64(&slot.tid)
+				start_ns:    stdatomic.load_u64(&slot.start_ns)
+				duration_ns: stdatomic.load_u64(&slot.duration_ns)
+			}
+			seq2 := stdatomic.load_u64(&slot.seq)
+			if seq1 == seq2 {
+				out << rec
+				break
+			}
+		}
 	}
 	return out
 }
@@ -679,7 +748,13 @@ fn (mut c LiveTraceCollector) compute_account_rows(sort_by string, top int) ([]L
 		if va < vb {
 			return 1
 		}
-		return if a.id < b.id { -1 } else if a.id > b.id { 1 } else { 0 }
+		return if a.id < b.id {
+			-1
+		} else if a.id > b.id {
+			1
+		} else {
+			0
+		}
 	})
 	eff_top := if top < 1 {
 		30
@@ -707,8 +782,9 @@ pub fn (mut c LiveTraceCollector) build_account_json(sort_by string, top int) st
 	enabled := stdatomic.load_u64(&c.spans_enabled) != 0
 	thresh := stdatomic.load_u64(&c.rewind_threshold_ns)
 	rewound := stdatomic.load_u64(&c.rewound_spans)
+	dropped_spans := stdatomic.load_u64(&c.dropped_spans)
 	mut sb := strings.new_builder(256 + rows.len * 128)
-	sb.write_string('{"enabled":${enabled},"rewind_threshold_ns":${thresh},"rewound_spans":${rewound},"total_spans":${total_spans},"sort":${jstr(norm_sort)},"top":${eff_top},"rows":[')
+	sb.write_string('{"enabled":${enabled},"rewind_threshold_ns":${thresh},"rewound_spans":${rewound},"dropped_spans":${dropped_spans},"total_spans":${total_spans},"sort":${jstr(norm_sort)},"top":${eff_top},"rows":[')
 	for i, r in rows {
 		if i > 0 {
 			sb.write_u8(`,`)
@@ -792,8 +868,9 @@ pub fn (mut c LiveTraceCollector) toggle_state_json() string {
 	enabled := stdatomic.load_u64(&c.spans_enabled) != 0
 	thresh := stdatomic.load_u64(&c.rewind_threshold_ns)
 	rewound := stdatomic.load_u64(&c.rewound_spans)
+	dropped_spans := stdatomic.load_u64(&c.dropped_spans)
 	dropped := stdatomic.load_u64(&c.dropped_events)
-	return '{"enabled":${enabled},"rewind_threshold_ns":${thresh},"rewound_spans":${rewound},"dropped_events":${dropped}}'
+	return '{"enabled":${enabled},"rewind_threshold_ns":${thresh},"rewound_spans":${rewound},"dropped_spans":${dropped_spans},"dropped_events":${dropped}}'
 }
 
 pub fn (mut infra_st ServerInfraState) handle_admin_trace_account(req http.Request, query map[string]string) http.Response {

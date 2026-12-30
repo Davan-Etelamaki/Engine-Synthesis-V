@@ -2,6 +2,7 @@
 // waitpid, kill, signal, thread-id, and sched_yield boundary.
 module sys
 
+#include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -10,6 +11,8 @@ module sys
 #include <sched.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -35,9 +38,11 @@ struct C.posix_spawn_file_actions_t {}
 struct C.posix_spawnattr_t {}
 
 fn C.poll(fds &C.pollfd, nfds u64, timeout int) int
+
 @[nonnull: 'iov']
 @[noescape: 'iov']
 fn C.writev(fd int, iov &C.iovec, iovcnt int) i64
+
 fn C.posix_spawn_file_actions_init(file_actions &C.posix_spawn_file_actions_t) i32
 fn C.posix_spawn_file_actions_destroy(file_actions &C.posix_spawn_file_actions_t) i32
 fn C.posix_spawn_file_actions_addopen(file_actions &C.posix_spawn_file_actions_t, fd i32, path &char, oflag i32, mode u32) i32
@@ -47,6 +52,16 @@ fn C.posix_spawnattr_init(attr &C.posix_spawnattr_t) i32
 fn C.posix_spawnattr_destroy(attr &C.posix_spawnattr_t) i32
 fn C.posix_spawnattr_setflags(attr &C.posix_spawnattr_t, flags i16) i32
 fn C.posix_spawnattr_setpgroup(attr &C.posix_spawnattr_t, pgroup i32) i32
+
+struct C.rlimit {
+mut:
+	rlim_cur u64
+	rlim_max u64
+}
+
+fn C.getrlimit(resource int, rlim &C.rlimit) int
+fn C.setrlimit(resource int, rlim &C.rlimit) int
+fn C.prctl(option int, arg2 u64, arg3 u64, arg4 u64, arg5 u64) int
 fn C.sched_yield() int
 
 fn os_pollrdhup() i16 {
@@ -300,4 +315,32 @@ pub fn current_thread_id() u64 {
 
 pub fn sched_yield() int {
 	return C.sched_yield()
+}
+
+// harden_process_memory disables core dumps (RLIMIT_CORE={0,0}) by default so
+// transient secrets never hit core files while keeping same-UID /proc/<pid>/{exe,maps}
+// readable for atomic warm-swap rollback snapshots. PR_SET_DUMPABLE=0 is opt-in only
+// because on Linux it changes /proc/<pid>/{exe,maps,environ} ownership to root.
+pub fn harden_process_memory(allow_core_dumps bool, disable_dumpable bool) !(bool, bool) {
+	mut core_disabled := false
+	mut dumpable_disabled := false
+	$if linux {
+		if !allow_core_dumps {
+			lim := C.rlimit{
+				rlim_cur: 0
+				rlim_max: 0
+			}
+			if C.setrlimit(int(C.RLIMIT_CORE), &lim) != 0 {
+				return error('setrlimit(RLIMIT_CORE, {0,0}) failed (errno=${C.errno})')
+			}
+			core_disabled = true
+		}
+		if disable_dumpable {
+			if C.prctl(int(C.PR_SET_DUMPABLE), 0, 0, 0, 0) != 0 {
+				return error('prctl(PR_SET_DUMPABLE, 0) failed (errno=${C.errno})')
+			}
+			dumpable_disabled = true
+		}
+	}
+	return core_disabled, dumpable_disabled
 }

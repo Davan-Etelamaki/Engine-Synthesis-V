@@ -49,6 +49,8 @@ pub mut:
 	conversation_id string
 	tag             string
 	record_type     string
+	// key_prefix matches an exact tenant/namespace prefix delimited by '/' (appends '/' if omitted).
+	key_prefix string
 }
 
 struct RetiredWalFd {
@@ -514,11 +516,11 @@ pub fn (mut s NativeMemoryStore) compact() !int {
 			if delta[delta.len - 1] != `\n` {
 				return error('incomplete trailing record in memory store WAL delta')
 			}
+			apply_wal_delta_offsets(delta.bytestr(), cur_offset, mut new_offsets)!
 			wn := pwrite_all(fd, delta.data, delta.len, u64(cur_offset))
 			if wn != delta.len {
 				return error('short write on memory store compact delta ${tmp_path}: ${wn}/${delta.len}')
 			}
-			apply_wal_delta_offsets(delta.bytestr(), cur_offset, mut new_offsets)!
 			cur_offset += i64(delta.len)
 			delta_written = true
 			s.compact_delta_replays++
@@ -593,6 +595,9 @@ fn apply_wal_delta_offsets(delta_str string, base_offset i64, mut offsets map[st
 			return error('corrupt WAL delta record at offset ${base_offset + i64(line_start)}: ${err}')
 		}
 		if rec.storage_key != '' {
+			validate_storage_key(rec.storage_key) or {
+				return error('invalid storage_key in WAL delta record at offset ${base_offset + i64(line_start)}: ${err}')
+			}
 			if rec.deleted {
 				offsets.delete(rec.storage_key)
 			} else {
@@ -968,20 +973,50 @@ fn sanitize_conversation_id(conv_id string) string {
 	return res
 }
 
-fn validate_storage_key(key string) !string {
-	if key.len == 0 {
-		return error('storage_key cannot be empty')
+fn decode_utf8_scalar(bs []u8, pos int) !(u32, int) {
+	b0 := u32(bs[pos])
+	if b0 < 0x80 {
+		return b0, 1
 	}
-	if key.starts_with('/') {
-		return error('storage_key cannot start with /')
+	if b0 >= 0xc2 && b0 <= 0xdf && pos + 1 < bs.len && (bs[pos + 1] & 0xc0) == 0x80 {
+		return ((b0 & 0x1f) << 6) | u32(bs[pos + 1] & 0x3f), 2
 	}
-	if key.contains('..') {
-		return error('storage_key cannot contain ..')
-	}
-	for b in key.bytes() {
-		if b == 0 {
-			return error('storage_key cannot contain null byte')
+	if b0 >= 0xe0 && b0 <= 0xef && pos + 2 < bs.len && (bs[pos + 1] & 0xc0) == 0x80
+		&& (bs[pos + 2] & 0xc0) == 0x80 {
+		cp := ((b0 & 0x0f) << 12) | (u32(bs[pos + 1] & 0x3f) << 6) | u32(bs[pos + 2] & 0x3f)
+		if cp >= 0x800 && !(cp >= 0xd800 && cp <= 0xdfff) {
+			return cp, 3
 		}
+	}
+	if b0 >= 0xf0 && b0 <= 0xf4 && pos + 3 < bs.len && (bs[pos + 1] & 0xc0) == 0x80
+		&& (bs[pos + 2] & 0xc0) == 0x80 && (bs[pos + 3] & 0xc0) == 0x80 {
+		cp := ((b0 & 0x07) << 18) | (u32(bs[pos + 1] & 0x3f) << 12) | (u32(bs[pos + 2] & 0x3f) << 6) | u32(bs[pos + 3] & 0x3f)
+		if cp >= 0x10000 && cp <= 0x10ffff {
+			return cp, 4
+		}
+	}
+	return error('storage_key contains invalid UTF-8')
+}
+
+fn validate_storage_key(key string) !string {
+	if key.len == 0 || key.starts_with('/') || key.ends_with('/') || key.contains('..')
+		|| key.contains('\\') || key.contains('//') {
+		return error('storage_key is empty or contains forbidden path syntax')
+	}
+	for seg in key.split('/') {
+		if seg.len == 0 || seg == '.' || seg == '..' {
+			return error('storage_key contains empty or dot segment')
+		}
+	}
+	bs := key.bytes()
+	for i := 0; i < bs.len; {
+		cp, step := decode_utf8_scalar(bs, i)!
+		if cp < 0x20 || cp == 0x7f || (cp >= 0x80 && cp <= 0x9f) || cp == 0x061c
+			|| cp == 0x200e || cp == 0x200f || (cp >= 0x202a && cp <= 0x202e)
+			|| (cp >= 0x2066 && cp <= 0x2069) {
+			return error('storage_key contains forbidden control or bidi character')
+		}
+		i += step
 	}
 	return key
 }
@@ -1063,24 +1098,18 @@ fn (mut s NativeMemoryStore) lru_touch_locked(key string) {
 }
 
 fn (mut s NativeMemoryStore) remove_hot_locked(key string) {
-	if key in s.hot {
-		s.hot_bytes = if s.hot_bytes > estimate_record_bytes(s.hot[key]) {
-			s.hot_bytes - estimate_record_bytes(s.hot[key])
-		} else {
-			0
-		}
+	if old := s.hot[key] {
+		rb := estimate_record_bytes(old)
+		s.hot_bytes = if s.hot_bytes > rb { s.hot_bytes - rb } else { 0 }
 		s.hot.delete(key)
 	}
 	s.lru_remove_locked(key)
 }
 
 fn (mut s NativeMemoryStore) put_hot_locked(rec &MemoryRecord) {
-	if rec.storage_key in s.hot {
-		s.hot_bytes = if s.hot_bytes > estimate_record_bytes(s.hot[rec.storage_key]) {
-			s.hot_bytes - estimate_record_bytes(s.hot[rec.storage_key])
-		} else {
-			0
-		}
+	if old := s.hot[rec.storage_key] {
+		rb := estimate_record_bytes(old)
+		s.hot_bytes = if s.hot_bytes > rb { s.hot_bytes - rb } else { 0 }
 	}
 	s.hot[rec.storage_key] = *rec
 	s.hot_bytes += estimate_record_bytes(*rec)
@@ -1219,6 +1248,10 @@ fn (mut s NativeMemoryStore) replay_wal_locked() ! {
 		if rec.storage_key == '' {
 			continue
 		}
+		validate_storage_key(rec.storage_key) or {
+			eprintln('[memory_store] WARN: replay skipped invalid storage_key at offset=${line_start}: ${err}')
+			continue
+		}
 		if rec.deleted {
 			s.remove_hot_locked(rec.storage_key)
 			s.offset_map.delete(rec.storage_key)
@@ -1254,6 +1287,15 @@ fn (s &NativeMemoryStore) collect_all_records_locked() []MemoryRecord {
 }
 
 fn (s &NativeMemoryStore) collect_filtered_live_locked(filter MemoryFilter, now_unix i64) []MemoryRecord {
+	mut tenant_prefix := ''
+	if filter.key_prefix != '' {
+		p_check := filter.key_prefix.trim_right('/')
+		if p_check.len + 1 < filter.key_prefix.len {
+			return []MemoryRecord{}
+		}
+		validate_storage_key(p_check) or { return []MemoryRecord{} }
+		tenant_prefix = p_check + '/'
+	}
 	all := s.collect_all_records_locked()
 	mut out := []MemoryRecord{}
 	san_conv := if filter.conversation_id != '' {
@@ -1263,6 +1305,13 @@ fn (s &NativeMemoryStore) collect_filtered_live_locked(filter MemoryFilter, now_
 	}
 	for rec in all {
 		if rec.deleted || is_expired(rec, now_unix) {
+			continue
+		}
+		validate_storage_key(rec.storage_key) or {
+			eprintln('[memory_store] WARN: list/search skipped invalid storage_key: ${err}')
+			continue
+		}
+		if tenant_prefix != '' && !rec.storage_key.starts_with(tenant_prefix) {
 			continue
 		}
 		if filter.conversation_id != '' && rec.conversation_id != filter.conversation_id

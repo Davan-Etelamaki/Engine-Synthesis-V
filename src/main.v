@@ -20,6 +20,7 @@ import storage.csr_graph
 import strconv
 import strings
 import sync.stdatomic
+import sys
 import tokenizer
 import weight_reader
 
@@ -1460,6 +1461,12 @@ fn run_main_with_args(args []string) {
 				kld_ref_path)
 		}
 		else {
+			allow_core := os.getenv('ESV_ALLOW_CORE_DUMPS').trim_space() == '1'
+			non_dumpable := os.getenv('ESV_NON_DUMPABLE').trim_space() == '1'
+			sys.harden_process_memory(allow_core, non_dumpable) or {
+				eprintln('[engine-synthesis] ERROR: process memory hardening failed: ${err}')
+				exit(1)
+			}
 			populate_server_env_opts(&cfg, mut opts, log_format, log_level)
 			run_serve_mode(mut store, mut opts, build_serve_bootstrap_opts(log_format, log_level,
 				img_enabled, img_only, img_audio_ready, img_models_dir, img_te_dir, img_lora_dir,

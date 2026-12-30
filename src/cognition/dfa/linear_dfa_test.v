@@ -1,6 +1,6 @@
-// Scope: White-box unit and adversarial tests for cognition linear byte DFA and OnePass capture matcher.
-// Targets: compile_simple_byte_dfa, LinearByteDfa.matches_full, TableByteDfa, LinearDfaMemo, compile_onepass_dfa.
-// Invariants: zero exponential backtracking, table path engages at dfa_table_atom_threshold, dead-state memoization, exact OnePass captures and ambiguity rejection.
+// Scope: White-box unit and adversarial tests for cognition linear byte DFA, OnePass capture matcher, and JsonGrammarFsm RFC 3629 UTF-8.
+// Targets: compile_simple_byte_dfa, LinearByteDfa.matches_full, TableByteDfa, LinearDfaMemo, compile_onepass_dfa, JsonGrammarFsm.
+// Invariants: zero exponential backtracking, table path engages at dfa_table_atom_threshold, dead-state memoization, exact OnePass captures, strict UTF-8 bounds and pda_state_signature uniqueness.
 module dfa
 
 fn test_linear_byte_dfa_matches_and_no_backtrack_explosion() {
@@ -158,4 +158,201 @@ fn test_linear_dfa_memo_and_table_oob_boundaries() {
 	assert !t.is_dead_state(-3)
 	assert !t.is_dead_state(t.num_states)
 	assert t.is_dead_state(dfa_dead_state)
+}
+
+fn test_json_fsm_strict_utf8_rfc3629() {
+	valid_docs := [
+		'{"s":"caf\xC3\xA9"}', // 2-byte U+00E9
+		'{"\xC2\x80":"\xDF\xBF"}', // 2-byte min/max (U+0080, U+07FF)
+		'{"s":"\xE0\xA0\x80\xED\x9F\xBF\xE2\x82\xAC"}', // 3-byte boundaries + Euro sign
+		'{"s":"\xF0\x90\x80\x80\xF4\x8F\xBF\xBF\xF0\x9F\x98\x80"}', // 4-byte boundaries + emoji
+	]
+	for doc in valid_docs {
+		mut fsm := new_json_grammar_fsm()
+		assert fsm.feed_str(doc), 'expected valid UTF-8 JSON doc to pass: ${doc.bytes()}'
+		assert fsm.complete()
+	}
+
+	// Valid 2-, 3-, and 4-byte UTF-8 sequences split across separate feeds.
+	mut split_fsm := new_json_grammar_fsm()
+	split_chunks := ['{"s":"', '\xC3', '\xA9', '\xE2', '\x82', '\xAC', '\xF0', '\x9F', '\x98',
+		'\x80', '"}']
+	for i, ch in split_chunks {
+		assert split_fsm.feed_str(ch), 'split chunk ${i} rejected: ${ch.bytes()}'
+		if i < split_chunks.len - 1 {
+			assert !split_fsm.complete()
+		}
+	}
+	assert split_fsm.complete()
+
+	// Invalid UTF-8 sequences in string values and keys must reject cleanly.
+	invalid_payloads := [
+		[u8(0x80)], // stray continuation
+		[u8(0x9F)], // stray continuation
+		[u8(0xBF)], // stray continuation
+		[u8(0xC0), 0xAF], // overlong 2-byte
+		[u8(0xC1), 0xBF], // overlong 2-byte
+		[u8(0xE0), 0x80, 0xAF], // overlong 3-byte
+		[u8(0xE0), 0x9F, 0xBF], // overlong 3-byte upper edge
+		[u8(0xED), 0xA0, 0x80], // UTF-16 high surrogate U+D800
+		[u8(0xED), 0xBF, 0xBF], // UTF-16 low surrogate U+DFFF
+		[u8(0xF0), 0x80, 0x80, 0xAF], // overlong 4-byte
+		[u8(0xF0), 0x8F, 0xBF, 0xBF], // overlong 4-byte upper edge
+		[u8(0xF4), 0x90, 0x80, 0x80], // > U+10FFFF
+		[u8(0xF5), 0x80, 0x80, 0x80], // invalid lead 0xF5
+		[u8(0xF6), 0x80, 0x80, 0x80], // invalid lead 0xF6
+		[u8(0xF7), 0x80, 0x80, 0x80], // invalid lead 0xF7
+		[u8(0xF8), 0x80, 0x80, 0x80], // invalid lead 0xF8
+		[u8(0xF9), 0x80, 0x80, 0x80], // invalid lead 0xF9
+		[u8(0xFA), 0x80, 0x80, 0x80], // invalid lead 0xFA
+		[u8(0xFB), 0x80, 0x80, 0x80], // invalid lead 0xFB
+		[u8(0xFC), 0x80, 0x80, 0x80], // invalid lead 0xFC
+		[u8(0xFD), 0x80, 0x80, 0x80], // invalid lead 0xFD
+		[u8(0xFE), 0x80, 0x80, 0x80], // invalid lead 0xFE
+		[u8(0xFF)], // invalid lead 0xFF
+		[u8(0xC2), `"`], // truncated 2-byte before quote
+		[u8(0xE2), 0x82, `"`], // truncated 3-byte before quote
+		[u8(0xE2), 0x82, `\\`, `u`, `0`, `0`, `4`, `1`], // escape on 3rd byte
+		[u8(0xE2), 0x82, `\\`], // backslash on 3rd byte
+		[u8(0xF0), 0x9F, 0x98, `"`], // truncated 4-byte before quote
+		[u8(0xF0), 0x9F, 0x98, `\\`, `u`, `0`, `0`, `4`, `1`], // escape on 4th byte
+		[u8(0xF0), 0x9F, 0x98, `\\`], // backslash on 4th byte
+	]
+	for bad in invalid_payloads {
+		mut fsm_val := new_json_grammar_fsm()
+		assert fsm_val.feed_str('{"s":"')
+		sig_before := fsm_val.pda_state_signature()
+		assert !fsm_val.feed_str(bad.bytestr() + '"}'), 'expected invalid UTF-8 value rejection: ${bad}'
+		assert fsm_val.pda_state_signature() == sig_before
+
+		mut fsm_key := new_json_grammar_fsm()
+		assert fsm_key.feed_str('{"')
+		assert !fsm_key.feed_str(bad.bytestr() + '":1}'), 'expected invalid UTF-8 key rejection: ${bad}'
+	}
+
+	// Exhaustive second-byte continuation bounds for restricted lead bytes.
+	restricted := [
+		[u8(0xE0), 0xA0, 0xBF],
+		[u8(0xED), 0x80, 0x9F],
+		[u8(0xE1), 0x80, 0xBF],
+		[u8(0xF0), 0x90, 0xBF],
+		[u8(0xF4), 0x80, 0x8F],
+		[u8(0xF1), 0x80, 0xBF],
+		[u8(0xC2), 0x80, 0xBF],
+	]
+	for spec in restricted {
+		lead, min_b, max_b := spec[0], spec[1], spec[2]
+		mut base := new_json_grammar_fsm()
+		assert base.feed_str('{"s":"')
+		assert base.feed_byte(lead)
+		assert base.utf8_rem > 0 && base.utf8_min_b == min_b && base.utf8_max_b == max_b
+		assert !base.complete()
+		for b := 0; b < 256; b++ {
+			mut probe := base
+			want := b >= int(min_b) && b <= int(max_b)
+			assert probe.feed_byte(u8(b)) == want, 'lead=0x${lead:02x} second=0x${b:02x}: expected ${want}'
+		}
+	}
+
+	// Exhaustive 3rd/4th continuation-byte checks (0x80..0xBF only) after restricted 2nd bytes.
+	tail_prefixes := [
+		[u8(0xE0), 0xA0], // 3rd (final) byte of 3-byte sequence
+		[u8(0xF0), 0x90], // 3rd byte of 4-byte sequence
+		[u8(0xF0), 0x90, 0x80], // 4th (final) byte of 4-byte sequence
+	]
+	for tp in tail_prefixes {
+		mut tail_base := new_json_grammar_fsm()
+		assert tail_base.feed_str('{"s":"' + tp.bytestr())
+		assert tail_base.utf8_rem > 0 && tail_base.utf8_min_b == 0x80
+			&& tail_base.utf8_max_b == 0xBF
+		assert !tail_base.complete()
+		for b := 0; b < 256; b++ {
+			mut probe := tail_base
+			want := b >= 0x80 && b <= 0xBF
+			assert probe.feed_byte(u8(b)) == want, 'prefix=${tp} byte=0x${b:02x}: expected ${want}'
+		}
+	}
+
+	// pda_state_signature must distinguish utf8_rem, utf8_min_b, and utf8_max_b
+	// (including f_c2, f_e1, f_f1 which share 0x80..0xBF and differ only in utf8_rem).
+	mut f_base := new_json_grammar_fsm()
+	assert f_base.feed_str('{"s":"')
+	mut f_c2 := f_base
+	mut f_e0 := f_base
+	mut f_e1 := f_base
+	mut f_ed := f_base
+	mut f_f0 := f_base
+	mut f_f1 := f_base
+	mut f_f4 := f_base
+	assert f_c2.feed_byte(0xC2)
+	assert f_e0.feed_byte(0xE0)
+	assert f_e1.feed_byte(0xE1)
+	assert f_ed.feed_byte(0xED)
+	assert f_f0.feed_byte(0xF0)
+	assert f_f1.feed_byte(0xF1)
+	assert f_f4.feed_byte(0xF4)
+	sigs := [f_base.pda_state_signature(), f_c2.pda_state_signature(), f_e0.pda_state_signature(),
+		f_e1.pda_state_signature(), f_ed.pda_state_signature(), f_f0.pda_state_signature(),
+		f_f1.pda_state_signature(), f_f4.pda_state_signature()]
+	for i := 0; i < sigs.len; i++ {
+		for j := i + 1; j < sigs.len; j++ {
+			assert sigs[i] != sigs[j], 'pda_state_signature collision between ${i} and ${j}'
+		}
+	}
+	// Completing a multibyte sequence resets utf8_rem/min/max back to canonical state.
+	assert f_e0.feed_str('\xA0\x80')
+	assert f_e0.utf8_rem == 0 && f_e0.utf8_min_b == 0x80 && f_e0.utf8_max_b == 0xBF
+	assert f_e0.pda_state_signature() == f_base.pda_state_signature()
+}
+
+fn test_json_fsm_surrogate_pair_and_bmp_escapes() {
+	// Kills json_fsm.v:330/331 [rel_eq] == -> != for both BMP escapes and low-surrogate hex validation.
+	for valid in [
+		r'{"s":"\u0041"}',
+		r'{"s":"\u00e9"}',
+		r'{"s":"\uD7FF"}',
+		r'{"s":"\uE000"}',
+		r'{"s":"\uD83D\uDE00"}',
+		r'{"s":"\ud800\udc00"}',
+		r'{"s":"\uDBFF\uDFFF"}',
+	] {
+		mut fsm := new_json_grammar_fsm()
+		assert fsm.feed_str(valid), 'expected valid escape doc to pass: `${valid}`'
+		assert fsm.complete(), 'expected valid escape doc to complete: `${valid}`'
+	}
+
+	// Fail-fast step-level check: first low-surrogate hex digit must be 'd'/'D',
+	// second hex digit must be 'c'..'f'/'C'..'F', and 3rd/4th accept any hex digit.
+	mut fs := new_json_grammar_fsm()
+	assert fs.feed_str(r'{"s":"\uD83D\u')
+	assert fs.await_low_surrogate == 3 && fs.unicode_hex_rem == 4
+	assert !fs.complete()
+	mut bad_d1 := fs
+	assert !bad_d1.feed_byte(`0`)
+	mut bad_d1_e := fs
+	assert !bad_d1_e.feed_byte(`E`)
+	assert fs.feed_byte(`D`)
+	assert fs.unicode_hex_rem == 3
+	mut bad_d2 := fs
+	assert !bad_d2.feed_byte(`B`)
+	assert fs.feed_byte(`E`)
+	assert fs.unicode_hex_rem == 2
+	assert fs.feed_byte(`0`)
+	assert fs.feed_byte(`0`)
+	assert fs.await_low_surrogate == 0 && fs.unicode_hex_rem == 0
+	assert fs.feed_str('"}')
+	assert fs.complete()
+
+	for bad_doc in [
+		r'{"s":"\uD800"}',
+		r'{"s":"\uDC00"}',
+		r'{"s":"\uDFFF"}',
+		r'{"s":"\uD83D\u0041"}',
+		r'{"s":"\uD83D\uDBFF"}',
+		r'{"s":"\uD83D\uE000"}',
+		r'{"s":"\uD83Dx"}',
+	] {
+		mut fb := new_json_grammar_fsm()
+		assert !fb.feed_str(bad_doc), 'expected invalid surrogate doc rejection: `${bad_doc}`'
+	}
 }

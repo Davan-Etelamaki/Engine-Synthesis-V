@@ -811,3 +811,31 @@ fn test_mmap_hugetlb_alignment_fallback_and_munmap_error() {
 	assert munmap(unsafe { voidptr(u64(1)) }, 4096) < 0
 	assert last_errno() == einval
 }
+
+fn test_w7c3_17_harden_process_memory() {
+	core_dis, dump_dis := harden_process_memory(false, false) or { panic(err) }
+	$if linux {
+		assert core_dis && !dump_dis
+		mut lim := C.rlimit{}
+		assert C.getrlimit(int(C.RLIMIT_CORE), &lim) == 0
+		assert lim.rlim_cur == 0 && lim.rlim_max == 0
+		// Default mode must preserve same-UID /proc/self/{exe,maps} readability for promote_prod.sh.
+		maps := os.read_file('/proc/self/maps') or { panic('/proc/self/maps unreadable: ${err}') }
+		assert maps.len > 0
+		mut exe_f := os.open('/proc/self/exe') or { panic('/proc/self/exe unreadable: ${err}') }
+		mut magic := []u8{len: 4}
+		n_read := exe_f.read(mut magic) or { panic('/proc/self/exe read failed: ${err}') }
+		exe_f.close()
+		assert n_read == 4 && magic == [u8(0x7f), `E`, `L`, `F`]
+		orig_dumpable := C.prctl(int(C.PR_GET_DUMPABLE), 0, 0, 0, 0)
+		assert orig_dumpable == 1
+		defer {
+			assert C.prctl(int(C.PR_SET_DUMPABLE), u64(orig_dumpable), 0, 0, 0) == 0
+		}
+
+		// Explicit opt-in disable_dumpable=true sets PR_SET_DUMPABLE=0; defer restores orig_dumpable.
+		_, opt_dump_dis := harden_process_memory(true, true) or { panic(err) }
+		assert opt_dump_dis
+		assert C.prctl(int(C.PR_GET_DUMPABLE), 0, 0, 0, 0) == 0
+	}
+}

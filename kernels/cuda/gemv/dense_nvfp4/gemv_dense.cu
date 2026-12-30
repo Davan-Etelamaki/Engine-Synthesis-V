@@ -1,5 +1,6 @@
 #include "gemv_dense_common.cuh"
 #include "common/es_stream_scratch.cuh"
+#include "common/es_nvfp4_4over6.cuh"
 #include <mutex>
 
 using namespace gemv_dense_internal;
@@ -548,7 +549,7 @@ void quant_bf16_to_fp8_e4m3_rowwise_kernel(
             v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
         }
         if (lane == 0) {
-            s_scale = fmaxf(v / (kInt8 ? 127.0f : 448.0f), 1e-12f);
+            s_scale = fmaxf(kInt8 ? es_internal::es_fdiv127_rn_fast(v) : es_internal::es_fdiv448_rn_fast(v), 1e-12f);
         }
     }
     __syncthreads();

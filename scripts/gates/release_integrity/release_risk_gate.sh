@@ -10,6 +10,7 @@ trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]}:${LINENO}: command failed (rc=${rc})
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 ACTION="check"
+PHASE="post-swap"
 ALLOW_DIRTY=0
 MAX_AGE_SEC=7200
 RR_GATE_OVERRIDE=""
@@ -29,7 +30,7 @@ trap cleanup_exit EXIT
 usage() {
     printf '%s\n' \
         "Usage:" \
-        "  release_risk_gate.sh [--repo <path>]" \
+        "  release_risk_gate.sh [--repo <path>] [--phase <pre-swap|post-swap>]" \
         "  release_risk_gate.sh --self-test"
 }
 
@@ -38,6 +39,11 @@ while [[ $# -gt 0 ]]; do
         --repo)
             [[ $# -ge 2 && -n "${2}" ]] || { echo "FATAL: --repo requires a path" >&2; exit 2; }
             REPO_ROOT="$2"
+            shift 2
+            ;;
+        --phase)
+            [[ $# -ge 2 && ( "${2}" == "pre-swap" || "${2}" == "post-swap" ) ]] || { echo "FATAL: --phase requires pre-swap or post-swap" >&2; exit 2; }
+            PHASE="$2"
             shift 2
             ;;
         --allow-dirty)
@@ -157,8 +163,12 @@ detect_heredoc_delim() {
 }
 
 cmd_check() {
-    local repo="$1" allow_dirty="$2"
+    local repo="$1" allow_dirty="$2" phase="${3:-post-swap}"
     local repo_real=""
+    if [[ "${phase}" != "pre-swap" && "${phase}" != "post-swap" ]]; then
+        echo "FATAL: --phase requires pre-swap or post-swap" >&2
+        return 2
+    fi
     if [[ ! -d "${repo}" ]]; then
         echo "FATAL: repository directory not found: ${repo}" >&2
         echo "VERDICT: RED (risk_blockers=1 — DEPLOY BLOCKED)"
@@ -357,6 +367,22 @@ cmd_check() {
         if ! jq -e '.tests_ok == true' >/dev/null 2>&1 < "${verify_receipt}"; then
             record_blocker "verify receipt tests_ok must be true"
         fi
+        local vr_mode=""
+        vr_mode="$(jq -r 'if (.mode | type == "string") then .mode else "" end' "${verify_receipt}")"
+        if [[ "${vr_mode}" != "required" ]]; then
+            record_blocker "verify receipt mode is '${vr_mode}' (expected required)"
+        fi
+        if ! jq -e '.cuda_proofs == true' >/dev/null 2>&1 < "${verify_receipt}"; then
+            record_blocker "verify receipt cuda_proofs must be true"
+        fi
+        if ! jq -e '(.build_rc | type == "number") and (.build_rc | floor == .) and (.build_rc == 0)' >/dev/null 2>&1 < "${verify_receipt}"; then
+            record_blocker "verify receipt build_rc must be integer 0"
+        else
+            local vr_compact=""
+            if ! vr_compact="$(tr -d '\r\n\t ' < "${verify_receipt}")" || [[ "${vr_compact}" =~ \"build_rc\":(-0|0([.eE])) ]]; then
+                record_blocker "verify receipt build_rc must be integer 0"
+            fi
+        fi
         local vr_ts="" now_epoch="" vr_age=0
         vr_ts="$(jq -r 'if (.timestamp_epoch | type == "number" and floor == .) then (.timestamp_epoch | tostring) else "" end' "${verify_receipt}")"
         if [[ ! "${vr_ts}" =~ ^[0-9]+$ ]]; then
@@ -382,11 +408,11 @@ cmd_check() {
     elif [[ -n "${rr_gate}" ]]; then
         local rr_out="" rr_rc=0
         set +e
-        rr_out="$(bash "${rr_gate}" --verify --repo "${repo_real}" 2>&1)"
+        rr_out="$(bash "${rr_gate}" --verify --phase "${phase}" --repo "${repo_real}" 2>&1)"
         rr_rc=$?
         set -e
         if [[ "${rr_rc}" -ne 0 ]]; then
-            record_blocker "review_receipt_gate.sh --verify failed (rc=${rr_rc}): ${rr_out}"
+            record_blocker "review_receipt_gate.sh --verify failed (phase=${phase}, rc=${rr_rc}): ${rr_out}"
         fi
     fi
 
@@ -455,7 +481,7 @@ write_valid_verify_receipt() {
         --arg sym_sha "${sym_sha}" \
         --arg full_sha "${full_sha}" \
         --arg spill_sha "${spill_sha}" \
-        '{source_tree_sha256:$h,verdict:$v,mode:"required",include_cuda:true,cuda_proofs:true,full_coverage_ok:true,kernel_spills_ok:true,kernel_spills_report_sha256:$spill_sha,test_count:1,gpu_test_count:1,compliance_ok:true,tests_ok:true,cpu_line_coverage_ok:true,v_cuda_symbol_coverage_ok:true,full_coverage_gate_ok:true,cpu_line_coverage_report_sha256:$cpu_sha,v_cuda_symbol_coverage_report_sha256:$sym_sha,full_coverage_gate_report_sha256:$full_sha,timestamp_epoch:$ts,timestamp_utc:$utc}' \
+        '{source_tree_sha256:$h,verdict:$v,mode:"required",include_cuda:true,cuda_proofs:true,build_rc:0,full_coverage_ok:true,kernel_spills_ok:true,kernel_spills_report_sha256:$spill_sha,test_count:1,gpu_test_count:1,compliance_ok:true,tests_ok:true,cpu_line_coverage_ok:true,v_cuda_symbol_coverage_ok:true,full_coverage_gate_ok:true,cpu_line_coverage_report_sha256:$cpu_sha,v_cuda_symbol_coverage_report_sha256:$sym_sha,full_coverage_gate_report_sha256:$full_sha,timestamp_epoch:$ts,timestamp_utc:$utc}' \
         > "${repo}/.reviews/latest_verify_receipt.json"
 }
 
@@ -513,7 +539,8 @@ run_self_test() {
 
     mkdir -p "${repo}/src" "${repo}/web" "${repo}/.agents/rules" \
         "${repo}/scripts/gates/release_integrity" "${repo}/scripts/gates/safety" \
-        "${repo}/scripts/gates/parity_runtime" "${repo}/scripts/lib/verify_cov"
+        "${repo}/scripts/gates/parity_runtime" "${repo}/scripts/gates/data" \
+        "${repo}/scripts/lib/verify_cov" "${repo}/scripts/lib/gate_helpers"
     cp -f "${rr_gate}" "${repo}/scripts/gates/release_integrity/review_receipt_gate.sh"
     cp -f "${SCRIPT_DIR}/../safety/anti_facade_gate.sh" "${repo}/scripts/gates/safety/anti_facade_gate.sh"
     chmod +x "${repo}/scripts/gates/release_integrity/review_receipt_gate.sh" "${repo}/scripts/gates/safety/anti_facade_gate.sh"
@@ -523,6 +550,9 @@ run_self_test() {
         scripts/gates/parity_runtime/fitq_exlr8_format_gate.sh \
         scripts/gates/release_integrity/release_risk_gate.sh \
         scripts/gates/release_integrity/mutation_gate.sh \
+        scripts/gates/safety/anti_facade_ratchet.sh \
+        scripts/lib/gate_helpers/gate_cache.sh \
+        scripts/lib/gate_helpers/anti_facade_selftest.sh \
         scripts/lib/verify_cov/fast_verify_helpers.sh \
         scripts/fast_verify.sh \
         scripts/check_compliance.sh \
@@ -535,6 +565,8 @@ run_self_test() {
         scripts/gates/safety/anti_facade_scan_lex.v \
         scripts/gates/safety/anti_facade_scan_cuda.v \
         scripts/gates/safety/anti_facade_scan_checks.v \
+        scripts/gates/safety/anti_facade_scan_extra_checks.v \
+        scripts/gates/safety/anti_facade_scan_c15.v \
         scripts/gates/release_integrity/escape_rca_scan.v \
         scripts/gates/parity_runtime/test_integrity_scan.v \
         scripts/gates/parity_runtime/test_integrity_scan_checks.v \
@@ -625,7 +657,7 @@ run_self_test() {
     assert_check_fails "sabotage-2b-stale-verify-receipt" "${repo}" "verify receipt source_tree_sha256 mismatch"
     write_valid_verify_receipt "${repo}" "${tree_hash}" "GREEN"
 
-    # Sabotage 2c: missing executed live e2e receipt must fail closed via review receipt verify.
+    # Sabotage 2c-2f: missing/stale/wrong-hash/skip-count-1 executed live e2e receipt must fail closed in post-swap.
     write_valid_verify_receipt "${repo}" "${tree_hash}" "GREEN"
     write_valid_e2e_receipt "${repo}" "${tree_hash}" "GREEN"
     bash "${repo}/scripts/gates/release_integrity/review_receipt_gate.sh" --stamp \
@@ -633,6 +665,14 @@ run_self_test() {
         --cuda-pass 1 --live-behavioral-pass 1 --all-domains >/dev/null
     rm -f "${repo}/.reviews/latest_e2e_receipt.json"
     assert_check_fails "sabotage-2c-missing-e2e-receipt" "${repo}" "missing bound e2e receipt"
+    write_valid_e2e_receipt "${repo}" "${tree_hash}" "GREEN" "$(( $(date +%s) - MAX_AGE_SEC - 10 ))"
+    assert_check_fails "sabotage-2d-stale-e2e-receipt" "${repo}" "e2e receipt expired"
+    write_valid_e2e_receipt "${repo}" "0000000000000000000000000000000000000000000000000000000000000000" "GREEN"
+    assert_check_fails "sabotage-2e-wrong-hash-e2e-receipt" "${repo}" "e2e receipt source_tree_sha256 mismatch"
+    write_valid_e2e_receipt "${repo}" "${tree_hash}" "GREEN"
+    jq '.skip_count = 1' "${repo}/.reviews/latest_e2e_receipt.json" > "${repo}/.reviews/e2e.tmp"
+    mv -f "${repo}/.reviews/e2e.tmp" "${repo}/.reviews/latest_e2e_receipt.json"
+    assert_check_fails "sabotage-2f-skip-e2e-receipt" "${repo}" "e2e receipt skip_count must be 0"
     write_valid_e2e_receipt "${repo}" "${tree_hash}" "GREEN"
 
     # Sabotage 3: missing/non-zero-findings review receipt.
@@ -719,11 +759,69 @@ run_self_test() {
     fi
     echo "SELF-TEST PASS [sabotage-9-allow-dirty-outside-selftest]: rejected RED"
 
-    echo "SELF-TEST VERDICT: GREEN (1 positive + 11 sabotage categories / 21 RED proofs passed)"
+    # Sabotage 10 + positive pre-swap: pre-swap passes without latest_e2e_receipt.json,
+    # while post-swap (default) strictly rejects it, and pre-swap rejects build_rc!=0 / mode!=required / cuda_proofs=false.
+    rm -f "${repo}/.reviews/latest_e2e_receipt.json"
+    write_valid_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    bash "${repo}/scripts/gates/release_integrity/review_receipt_gate.sh" --stamp \
+        --repo "${repo}" --reviewer "selftest" --findings 0 \
+        --cuda-pass 1 --live-behavioral-pass 0 --phase pre-swap --all-domains >/dev/null
+    out="$(bash "${self_bin}" --repo "${repo}" --phase pre-swap 2>&1)" \
+        || { echo "SELF-TEST FAIL [positive-pre-swap-no-e2e]: expected GREEN, got: ${out}" >&2; return 1; }
+    [[ "${out}" == *"VERDICT: GREEN (risk_blockers=0)"* ]] \
+        || { echo "SELF-TEST FAIL [positive-pre-swap-no-e2e]: missing GREEN verdict: ${out}" >&2; return 1; }
+    echo "SELF-TEST PASS [positive-pre-swap-no-e2e]: VERDICT: GREEN (risk_blockers=0)"
+    assert_check_fails "sabotage-10a-post-swap-rejects-pre-swap" "${repo}" "receipt phase is 'pre-swap'"
+    jq '.build_rc = 1' "${repo}/.reviews/latest_verify_receipt.json" > "${repo}/.reviews/vr.tmp"
+    mv -f "${repo}/.reviews/vr.tmp" "${repo}/.reviews/latest_verify_receipt.json"
+    set +e
+    ad_out="$(bash "${self_bin}" --repo "${repo}" --phase pre-swap 2>&1)"
+    ad_rc=$?
+    set -e
+    if [[ "${ad_rc}" -eq 0 ]] || [[ "${ad_out}" != *"verify receipt build_rc must be integer 0"* ]]; then
+        echo "SELF-TEST FAIL [sabotage-10b-pre-swap-build-rc-1]: expected RED (rc=${ad_rc}): ${ad_out}" >&2
+        return 1
+    fi
+    echo "SELF-TEST PASS [sabotage-10b-pre-swap-build-rc-1]: rejected RED"
+    write_valid_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    jq '.mode = "changed" | .cuda_proofs = false' "${repo}/.reviews/latest_verify_receipt.json" > "${repo}/.reviews/vr.tmp"
+    mv -f "${repo}/.reviews/vr.tmp" "${repo}/.reviews/latest_verify_receipt.json"
+    set +e
+    ad_out="$(bash "${self_bin}" --repo "${repo}" --phase pre-swap 2>&1)"
+    ad_rc=$?
+    set -e
+    if [[ "${ad_rc}" -eq 0 ]] || [[ "${ad_out}" != *"expected required"* ]] || [[ "${ad_out}" != *"cuda_proofs must be true"* ]]; then
+        echo "SELF-TEST FAIL [sabotage-10c-pre-swap-mode-cuda-proofs]: expected RED (rc=${ad_rc}): ${ad_out}" >&2
+        return 1
+    fi
+    echo "SELF-TEST PASS [sabotage-10c-pre-swap-mode-cuda-proofs]: rejected RED"
+    write_valid_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    jq '.findings_count = 1' "${repo}/.reviews/latest_review_receipt.json" > "${repo}/.reviews/rr.tmp"
+    mv -f "${repo}/.reviews/rr.tmp" "${repo}/.reviews/latest_review_receipt.json"
+    set +e
+    ad_out="$(bash "${self_bin}" --repo "${repo}" --phase pre-swap 2>&1)"
+    ad_rc=$?
+    set -e
+    if [[ "${ad_rc}" -eq 0 ]] || [[ "${ad_out}" != *"findings_count must be integer 0"* ]]; then
+        echo "SELF-TEST FAIL [sabotage-10e-pre-swap-findings-nonzero]: expected RED (rc=${ad_rc}): ${ad_out}" >&2
+        return 1
+    fi
+    echo "SELF-TEST PASS [sabotage-10e-pre-swap-findings-nonzero]: rejected RED"
+    set +e
+    ad_out="$(bash "${self_bin}" --repo "${repo}" --phase bogus 2>&1)"
+    ad_rc=$?
+    set -e
+    if [[ "${ad_rc}" -ne 2 ]] || [[ "${ad_out}" != *"--phase requires pre-swap or post-swap"* ]]; then
+        echo "SELF-TEST FAIL [sabotage-10d-invalid-phase]: expected rc=2 (rc=${ad_rc}): ${ad_out}" >&2
+        return 1
+    fi
+    echo "SELF-TEST PASS [sabotage-10d-invalid-phase]: rejected RED"
+
+    echo "SELF-TEST VERDICT: GREEN (3 positives + 29 sabotage RED proofs passed)"
 }
 
 case "${ACTION}" in
-    check) cmd_check "${REPO_ROOT}" "${ALLOW_DIRTY}" ;;
+    check) cmd_check "${REPO_ROOT}" "${ALLOW_DIRTY}" "${PHASE}" ;;
     self_test) run_self_test ;;
     *)
         echo "FATAL: invalid action: ${ACTION}" >&2

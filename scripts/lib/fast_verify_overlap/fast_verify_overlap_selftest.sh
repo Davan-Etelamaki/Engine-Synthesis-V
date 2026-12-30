@@ -120,4 +120,57 @@ EOF
         return 1
     fi
     echo "SELF-TEST PASS [overlap-cuda-cpu]: split 6->(4,2), ESV_MAX_MAKE_JOBS=4 (JOBS unset), early CPU fail killed PGID+grandchild & cleared lane_slots, race kept cpu_tests.rc=0, live CPU handoff kept slot 2"
+
+    # Verify _fv_run_gpu_chain_lane captures lane PID before $(...) (single lane_slots row,
+    # fair_cap==max_tot when solo), passes base --jobs to runner, and wraps runner via esv_run_lowprio.
+    local gc_tmp="${base_tmp}/gpu_chain_pid_test" gc_repo="${base_tmp}/gpu_chain_repo" gc_pid="" gc_rows=0 gc_got="" gc_lp="" gc_rlog="" gc_go=""
+    mkdir -p "${gc_tmp}" "${gc_repo}/scripts" "${gc_repo}/tests/cuda" "${gc_repo}/build/lib/sm_120"
+    gc_go="${gc_tmp}/go.fifo"
+    mkfifo "${gc_go}"
+    printf 'all: tests/cuda/test_a.cu\n' > "${gc_repo}/Makefile"
+    printf 'tests/cuda/test_a.cu\n' > "${gc_repo}/scripts/cuda_proof_manifest.txt"
+    printf 'int main(void){return 0;}\n' > "${gc_repo}/tests/cuda/test_a.cu"
+    printf 'so\n' > "${gc_repo}/build/lib/sm_120/libes_kernels.so"
+    cat > "${gc_tmp}/mock_runner" <<'EOF'
+#!/usr/bin/env bash
+printf 'ENV:%s|%s|%s|ARGS:%s\n' "${ESV_FV_WORK_TMP:-}" "${ESV_FV_LANE_PID:-}" "${ESV_FV_MAX_TOTAL:-}" "$*" > "${GC_RUNNER_LOG}"
+printf '[test_runner] mode=cuda_proofs total=1 pass_cache_hits=0\n'
+EOF
+    chmod +x "${gc_tmp}/mock_runner"
+    : > "${gc_tmp}/lane_pids"
+    : > "${gc_tmp}/lane_slots"
+    _fv_setsid_cmd bash -euo pipefail -c '
+        source "$1"
+        source "$2"
+        wt="$3"; repo="$4"; mock_r="$5"; go_f="$6"
+        read -r _ < "${go_f}"
+        export GC_RUNNER_LOG="${wt}/runner.log"
+        resolve_local_cuda_arch() { printf "sm_120\n"; }
+        _fv_ensure_test_runner() { printf "%s\n" "${mock_r}"; }
+        esv_run_lowprio() { printf "LOWPRIO:%s\n" "$*" > "${wt}/lowprio.log"; "$@"; }
+        _fv_run_gpu_chain_lane "${repo}" "v" "${wt}" "${wt}" 2 "${repo}/build/lib/sm_120" "${wt}/empty" 0 1 "required" 0 "0000000000000000000000000000000000000000000000000000000000000000" 6
+    ' _ "${script_dir}/lib/verify_cov/cpu_budget.sh" "${script_dir}/lib/verify_cov/fast_verify_helpers.sh" "${gc_tmp}" "${gc_repo}" "${gc_tmp}/mock_runner" "${gc_go}" </dev/null &
+    gc_pid=$!
+    _fv_record_lane "${gc_tmp}" "${gc_pid}" 2
+    : > "${gc_tmp}/lanes_recorded"
+    if ! timeout -k 1 2 sh -c 'printf "go\n" > "$1"' _ "${gc_go}" 2>/dev/null; then
+        echo "SELF-TEST FAIL [gpu-chain-slot-reclaim]: timed out writing go.fifo" >&2
+        kill -TERM "${gc_pid}" 2>/dev/null || :
+        wait "${gc_pid}" >/dev/null 2>&1 || :
+        return 1
+    fi
+    wait "${gc_pid}" || { echo "SELF-TEST FAIL [gpu-chain-slot-reclaim]: lane exited non-zero" >&2; return 1; }
+    gc_rows="$(wc -l < "${gc_tmp}/lane_slots" 2>/dev/null || printf '0')"
+    gc_got="$(cat "${gc_tmp}/lane_slots" 2>/dev/null || printf '')"
+    gc_lp="$(cat "${gc_tmp}/lowprio.log" 2>/dev/null || printf '')"
+    gc_rlog="$(cat "${gc_tmp}/runner.log" 2>/dev/null || printf '')"
+    if [[ "${gc_rows}" -ne 1 || "${gc_got}" != "${gc_pid} 6" ]]; then
+        echo "SELF-TEST FAIL [gpu-chain-slot-reclaim]: expected single row '${gc_pid} 6', got rows=${gc_rows} '${gc_got}'" >&2
+        return 1
+    fi
+    if [[ "${gc_rlog}" != "ENV:${gc_tmp}|${gc_pid}|6|ARGS:"*"--jobs 2 "* ]] || [[ "${gc_lp}" != "LOWPRIO:${gc_tmp}/mock_runner "* ]]; then
+        echo "SELF-TEST FAIL [gpu-chain-slot-reclaim]: bad runner invocation (rlog='${gc_rlog}', lp='${gc_lp}')" >&2
+        return 1
+    fi
+    echo "SELF-TEST PASS [gpu-chain-slot-reclaim]: single row '${gc_got}', base --jobs 2, wrapped in esv_run_lowprio"
 }

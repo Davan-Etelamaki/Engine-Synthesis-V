@@ -2,12 +2,15 @@
 //        strict Content-Length parsing, request ID sanitization, and SSE framing.
 // Targets: sanitize_f32, sanitize_f64, sanitize_utf8, jstr, parse_content_length_strict,
 //          sanitize_request_id, format_sse_frame, parse_strict_sse_seq, write_http_response_pooled_ex,
+//          strip_connection_hop_by_hop_headers, is_websocket_upgrade, LiveTraceCollector,
 //          ServerInfraState.api_monitor_json, ServerInfraState.live_cidr_rules.
 // Invariants: NaN/Inf normalize to 0, invalid UTF-8 becomes U+FFFD, strict parsers reject
-//             non-digits and overflow, and SSE/request-ID helpers block CRLF injection.
+//             non-digits and overflow, RFC 9110 multi-line Connection preserves protected headers,
+//             and lock-free LiveTraceCollector chunks/span ring keep exact accounting under concurrency.
 module infra
 
 import contracts
+import encoding.base64
 import io
 import json2
 import math
@@ -16,6 +19,8 @@ import net.http
 import os
 import server.wire
 import strings
+import sync
+import sync.stdatomic
 import sys.telemetry
 import tokenizer
 
@@ -756,4 +761,333 @@ fn test_6r_pooled_response_render_and_api_monitor_cache() {
 	]
 	j5 := st.api_monitor_json()
 	assert j5.contains('"id":"r0"') && !j5.contains('"id":"a3"')
+}
+
+fn test_rfc9110_multiline_connection_and_multi_upgrade_loopback() {
+	// 1. Unit checks for multi-line Connection and conflicting/multi Upgrade lines.
+	valid_key := base64.encode([]u8{len: 16, init: u8(0x42)})
+	mut ws_ok := http.Request{
+		method: .get
+		url:    '/v1/responses'
+		header: http.new_header()
+	}
+	ws_ok.header.add(.upgrade, 'websocket')
+	ws_ok.header.add(.connection, 'X-Benign')
+	ws_ok.header.add(.connection, 'keep-alive, Upgrade')
+	ws_ok.header.add_custom('Sec-WebSocket-Version', '13') or { panic(err) }
+	ws_ok.header.add_custom('Sec-WebSocket-Key', valid_key) or { panic(err) }
+	assert is_websocket_upgrade(ws_ok, '/v1/responses')
+
+	mut ws_close := ws_ok
+	ws_close.header = ws_ok.header
+	ws_close.header.add(.connection, 'close')
+	assert !is_websocket_upgrade(ws_close, '/v1/responses')
+
+	mut ws_multi_up := ws_ok
+	ws_multi_up.header = ws_ok.header
+	ws_multi_up.header.add(.upgrade, 'h2c')
+	assert !is_websocket_upgrade(ws_multi_up, '/v1/responses')
+
+	mut ws_dup_up := ws_ok
+	ws_dup_up.header = ws_ok.header
+	ws_dup_up.header.add(.upgrade, 'websocket')
+	assert !is_websocket_upgrade(ws_dup_up, '/v1/responses')
+
+	mut ws_conflict_single := http.Request{
+		method: .get
+		url:    '/v1/responses'
+		header: http.new_header()
+	}
+	ws_conflict_single.header.add(.upgrade, 'websocket, h2c')
+	ws_conflict_single.header.add(.connection, 'Upgrade')
+	ws_conflict_single.header.add_custom('Sec-WebSocket-Version', '13') or { panic(err) }
+	ws_conflict_single.header.add_custom('Sec-WebSocket-Key', valid_key) or { panic(err) }
+	assert !is_websocket_upgrade(ws_conflict_single, '/v1/responses')
+
+	// 1b. Direct assertions for header_values_have_token and strip_connection_hop_by_hop_headers.
+	mut tok_hdr := http.new_header()
+	assert !header_values_have_token(tok_hdr, .connection, 'close')
+	tok_hdr.add(.connection, '  , X-Custom-Hop , Keep-Alive ')
+	tok_hdr.add(.connection, 'CLOSE, Mcp-Session-Id, Connection, X-Other-Hop')
+	tok_hdr.add_custom('X-Custom-Hop', 'drop-a') or { panic(err) }
+	tok_hdr.add_custom('x-other-hop', 'drop-b') or { panic(err) }
+	tok_hdr.add_custom('X-End-To-End', 'keep-e2e') or { panic(err) }
+	tok_hdr.add_custom('Mcp-Session-Id', 's1') or { panic(err) }
+	tok_hdr.add_custom('Mcp-Session-Id', 's2') or { panic(err) }
+	assert header_values_have_token(tok_hdr, .connection, 'keep-alive')
+	assert header_values_have_token(tok_hdr, .connection, 'close')
+	assert header_values_have_token(tok_hdr, .connection, 'mcp-session-id')
+	assert !header_values_have_token(tok_hdr, .connection, 'upgrade')
+	assert !header_values_have_token(tok_hdr, .connection, '')
+	stripped_names := strip_connection_hop_by_hop_headers(mut tok_hdr)
+	assert stripped_names == ['x-custom-hop', 'x-other-hop']
+	assert tok_hdr.custom_values('X-Custom-Hop').len == 0
+	assert tok_hdr.custom_values('X-Other-Hop').len == 0
+	assert tok_hdr.custom_values('X-End-To-End') == ['keep-e2e']
+	assert tok_hdr.custom_values('Mcp-Session-Id') == ['s1', 's2']
+	assert tok_hdr.values(.connection).len == 2
+
+	// 2. Raw loopback TCP test: 2-line Connection strips both nominated hop-by-hop headers,
+	//    preserves Authorization & X-Keep, honors close on line 2, and rejects multi-Upgrade.
+	mut st := new_server_infra_state(LogConfig{}, TransportConfig{
+		read_deadline_sec: 2
+		write_timeout_sec: 2
+	}, ServerToolConfig{}, unsafe { nil })
+	defer {
+		st.close_all()
+	}
+	st.check_loopback_fn = fn (_req http.Request, _path string) bool {
+		return true
+	}
+	st.check_scoped_auth_fn = fn (_req http.Request, _path string) (bool, http.Status, string) {
+		return true, .ok, ''
+	}
+	st.handle_request_fn = fn (req http.Request, _peer_ip string, _admitted bool) http.Response {
+		has_benign := req.header.custom_values('X-Benign').len > 0
+		has_secret := req.header.custom_values('X-Hop-Secret').len > 0
+		has_keep := req.header.custom_values('X-Keep').len == 1
+		has_auth := req.header.values(.authorization).len == 1
+		has_pauth := req.header.custom_values('Proxy-Authorization').len == 1
+		has_api_key := req.header.custom_values('X-Api-Key').len == 1
+		has_cookie := req.header.values(.cookie).len == 1
+		has_ct := req.header.values(.content_type).len == 1
+		has_origin := req.header.values(.origin).len == 1
+		has_xff := req.header.custom_values('X-Forwarded-For').len == 1
+		has_mcp_sid := req.header.custom_values('Mcp-Session-Id').len == 2
+		has_conn_hdr := req.header.values(.connection).len > 0
+		mut resp := json_resp(.ok, '{"benign":${has_benign},"secret":${has_secret},"keep":${has_keep},"auth":${has_auth},"pauth":${has_pauth},"apikey":${has_api_key},"cookie":${has_cookie},"ct":${has_ct},"origin":${has_origin},"xff":${has_xff},"mcpsid":${has_mcp_sid},"conn":${has_conn_hdr},"path":${jstr(req.url)}}')
+		if req.url == '/resp-conflict' {
+			resp.header.add(.connection, 'keep-alive')
+			resp.header.add(.connection, 'close')
+		}
+		return resp
+	}
+
+	mut listener := net.listen_tcp(.ip, '127.0.0.1:0')!
+	defer {
+		listener.close() or {}
+	}
+	addr := '127.0.0.1:${listener.addr()!.port()!}'
+
+	// 2a. 2-line Connection: X-Benign + Connection: close, connection, X-Hop-Secret, and protected headers.
+	mut cli1 := net.dial_tcp(addr)!
+	defer {
+		cli1.close() or {}
+	}
+	mut srv1 := listener.accept()!
+	raw1 := 'GET /hop HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: X-Benign, connection, x-api-key, cookie, content-type, Mcp-Session-Id\r\nConnection: close, X-Hop-Secret, Authorization, Proxy-Authorization, Origin, X-Forwarded-For\r\nX-Benign: drop1\r\nX-Hop-Secret: drop2\r\nX-Keep: keep-val\r\nAuthorization: Bearer ok\r\nProxy-Authorization: Basic ok\r\nX-Api-Key: k1\r\nCookie: sid=1\r\nContent-Type: application/json\r\nOrigin: http://127.0.0.1\r\nX-Forwarded-For: 127.0.0.1\r\nMcp-Session-Id: s1\r\nMcp-Session-Id: s2\r\n\r\n'
+	cli1.write_string(raw1)!
+	st1 := serve_tcp_conn_status(mut st, mut srv1)
+	assert st1 == 200
+	mut buf1 := []u8{len: 2048}
+	mut out1 := strings.new_builder(512)
+	for {
+		n := cli1.read(mut buf1) or { break }
+		if n <= 0 {
+			break
+		}
+		out1.write_string(buf1[..n].bytestr())
+	}
+	resp1 := out1.str()
+	assert resp1.contains('200 OK'), 'expected 200 OK, got ${resp1}'
+	assert resp1.contains('Connection: close'), '2nd Connection line close must force Connection: close, got ${resp1}'
+	assert resp1.contains('"benign":false')
+	assert resp1.contains('"secret":false')
+	assert resp1.contains('"keep":true')
+	assert resp1.contains('"auth":true')
+	assert resp1.contains('"pauth":true')
+	assert resp1.contains('"apikey":true')
+	assert resp1.contains('"cookie":true')
+	assert resp1.contains('"ct":true')
+	assert resp1.contains('"origin":true')
+	assert resp1.contains('"xff":true')
+	assert resp1.contains('"mcpsid":true')
+	assert resp1.contains('"conn":true')
+
+	// 2a2. Conflicting resp.header Connection lines collapse to a single Connection: close.
+	mut cli1b := net.dial_tcp(addr)!
+	defer {
+		cli1b.close() or {}
+	}
+	mut srv1b := listener.accept()!
+	cli1b.write_string('GET /resp-conflict HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n')!
+	st1b := serve_tcp_conn_status(mut st, mut srv1b)
+	assert st1b == 200
+	mut buf1b := []u8{len: 2048}
+	mut out1b := strings.new_builder(256)
+	for {
+		n := cli1b.read(mut buf1b) or { break }
+		if n <= 0 {
+			break
+		}
+		out1b.write_string(buf1b[..n].bytestr())
+	}
+	resp1b := out1b.str()
+	assert resp1b.count('Connection:') == 1, 'expected single Connection header line, got ${resp1b}'
+	assert resp1b.contains('Connection: close\r\n')
+	assert !resp1b.contains('Connection: keep-alive')
+
+	// 2b. Multi-Upgrade fixture on /v1/responses must NOT upgrade to 101.
+	mut cli2 := net.dial_tcp(addr)!
+	defer {
+		cli2.close() or {}
+	}
+	mut srv2 := listener.accept()!
+	raw2 := 'GET /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nUpgrade: h2c\r\nConnection: X-Benign\r\nConnection: Upgrade, close\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${valid_key}\r\n\r\n'
+	cli2.write_string(raw2)!
+	st2 := serve_tcp_conn_status(mut st, mut srv2)
+	assert st2 == 200, 'multi-Upgrade must fall through instead of 101, got ${st2}'
+	mut buf2 := []u8{len: 2048}
+	mut out2 := strings.new_builder(256)
+	for {
+		n := cli2.read(mut buf2) or { break }
+		if n <= 0 {
+			break
+		}
+		out2.write_string(buf2[..n].bytestr())
+	}
+	resp2 := out2.str()
+	assert !resp2.contains('101 Switching') && resp2.contains('Connection: close')
+}
+
+fn test_live_trace_lockfree_chunks_and_span_ring_stress() {
+	// 1. Non-rollover multi-thread span ring stress + concurrent snapshot reader.
+	mut c := new_live_trace_collector_with_caps(64, 16, 16)
+	c.rewind_threshold_ns = 0
+	n_threads := 8
+	per_thread := 400
+	mut sym_ids := []int{cap: n_threads}
+	for t in 0 .. n_threads {
+		sid := c.intern_symbol('route', '/stress/${t}')
+		assert sid >= 0
+		sym_ids << sid
+	}
+	mut reader_done := stdatomic.new_atomic[bool](false)
+	mut reader_wg := sync.new_waitgroup()
+	reader_wg.add(1)
+	spawn fn [mut c, mut reader_wg, mut reader_done, n_threads, per_thread] () {
+		defer {
+			reader_wg.done()
+		}
+		mut reads := 0
+		for !reader_done.load() || reads < 10 {
+			snaps := c.snapshot_spans()
+			for sp in snaps {
+				assert sp.tid < u64(n_threads)
+				seq := sp.start_ns - (u64(1_000_000) + sp.tid * u64(10_000))
+				assert seq < u64(per_thread)
+				want_dur := u64(5_000) + sp.tid * u64(100) + seq
+				assert sp.duration_ns == want_dur, 'torn/corrupt span detected: ${sp}'
+			}
+			reads++
+		}
+	}()
+	mut writer_wg := sync.new_waitgroup()
+	writer_wg.add(n_threads)
+	for t in 0 .. n_threads {
+		sid := sym_ids[t]
+		spawn fn [mut c, mut writer_wg, t, sid, per_thread] () {
+			defer {
+				writer_wg.done()
+			}
+			tid := u64(t)
+			for i in 0 .. per_thread {
+				start := u64(1_000_000) + tid * u64(10_000) + u64(i)
+				dur := u64(5_000) + tid * u64(100) + u64(i)
+				assert c.span_record_window(sid, tid, start, start + dur)
+			}
+		}()
+	}
+	writer_wg.wait()
+	reader_done.store(true)
+	reader_wg.wait()
+
+	all_spans := c.snapshot_spans()
+	want_total := n_threads * per_thread
+	assert all_spans.len == want_total, 'expected ${want_total} spans, got ${all_spans.len}'
+	assert stdatomic.load_u64(&c.dropped_spans) == 0
+	mut seen := map[u64]bool{}
+	for sp in all_spans {
+		seq := sp.start_ns - (u64(1_000_000) + sp.tid * u64(10_000))
+		key := sp.tid * u64(per_thread) + seq
+		assert key !in seen, 'duplicate span key ${key}'
+		seen[key] = true
+		assert sp.sym_id == sym_ids[int(sp.tid)]
+		assert sp.duration_ns == u64(5_000) + sp.tid * u64(100) + seq
+	}
+	assert seen.len == want_total
+
+	// 2. Rollover stress (> span_cap = 4096): exact retained + dropped_spans == total, zero corrupt.
+	mut c_roll := new_live_trace_collector_with_caps(32, 16, 16)
+	c_roll.rewind_threshold_ns = 0
+	roll_sid := c_roll.intern_symbol('route', '/rollover')
+	assert roll_sid >= 0
+	roll_per := 800
+	mut rwg := sync.new_waitgroup()
+	rwg.add(n_threads)
+	for t in 0 .. n_threads {
+		spawn fn [mut c_roll, mut rwg, t, roll_sid, roll_per] () {
+			defer {
+				rwg.done()
+			}
+			tid := u64(t)
+			for i in 0 .. roll_per {
+				start := u64(2_000_000) + tid * u64(10_000) + u64(i)
+				dur := u64(7_000) + tid * u64(100) + u64(i)
+				_ = c_roll.span_record_window(roll_sid, tid, start, start + dur)
+			}
+		}()
+	}
+	rwg.wait()
+	roll_spans := c_roll.snapshot_spans()
+	roll_total := u64(n_threads * roll_per)
+	roll_dropped := stdatomic.load_u64(&c_roll.dropped_spans)
+	assert roll_spans.len == c_roll.span_cap
+	assert u64(roll_spans.len) + roll_dropped == roll_total, 'retained ${roll_spans.len} + dropped ${roll_dropped} != ${roll_total}'
+	for sp in roll_spans {
+		assert sp.sym_id == roll_sid && sp.tid < u64(n_threads)
+		seq := sp.start_ns - (u64(2_000_000) + sp.tid * u64(10_000))
+		assert seq < u64(roll_per)
+		assert sp.duration_ns == u64(7_000) + sp.tid * u64(100) + seq
+	}
+
+	// 3. Multi-thread chunk pool stress (no global active_chunk cursor) + concurrent snapshot reader.
+	mut c_hits := new_live_trace_collector_with_caps(32, 8, 8)
+	hit_per := 250
+	mut hit_reader_done := stdatomic.new_atomic[bool](false)
+	mut hrwg := sync.new_waitgroup()
+	hrwg.add(1)
+	spawn fn [mut c_hits, mut hrwg, mut hit_reader_done] () {
+		defer {
+			hrwg.done()
+		}
+		mut prev_total := i64(0)
+		mut reads := 0
+		for !hit_reader_done.load() || reads < 10 {
+			snap := c_hits.snapshot_activity_at('all', 60_000, 11_000)
+			assert snap.total_hits >= prev_total, 'total_hits regressed: ${snap.total_hits} < ${prev_total}'
+			prev_total = snap.total_hits
+			reads++
+		}
+	}()
+	mut hwg := sync.new_waitgroup()
+	hwg.add(n_threads)
+	for t in 0 .. n_threads {
+		spawn fn [mut c_hits, mut hwg, t, hit_per] () {
+			defer {
+				hwg.done()
+			}
+			for i in 0 .. hit_per {
+				_ = c_hits.record_hit_at('route', '/hit/${t}', i64(10_000 + i))
+			}
+		}()
+	}
+	hwg.wait()
+	hit_reader_done.store(true)
+	hrwg.wait()
+	hsnap := c_hits.snapshot_activity_at('all', 60_000, 11_000)
+	assert hsnap.total_hits + hsnap.dropped_events == i64(n_threads * hit_per)
+	assert hsnap.total_symbols == n_threads
+	assert c_roll.toggle_state_json().contains('"dropped_spans":${roll_dropped}')
+	assert c_roll.build_account_json('p99', 5).contains('"dropped_spans":${roll_dropped}')
 }

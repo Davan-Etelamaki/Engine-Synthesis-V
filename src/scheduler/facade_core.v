@@ -90,7 +90,18 @@ pub fn compute_chosen_token_nll(chosen_logit f32, cand_logits []f32, in_cand boo
 	return cog_policy.compute_chosen_token_nll(chosen_logit, cand_logits, in_cand)
 }
 
+// should_dispatch_dflash_tree_verify gates DFlash speculative tree verification.
+// Fail-closed while grammar masking is active or while thinking control is in a
+// `<think>` block: callers currently pass only `gbnf_engaged` (false prior to
+// `</think>` even when a deferred `after_think` grammar is attached) and do not
+// yet trim accepted tree tokens or activate post-`</think>` bitmasks intra-batch.
 pub fn should_dispatch_dflash_tree_verify(spec_tree_enabled bool, kv_codec string, is_dry bool, is_prefill bool, draft_len int, parents_len int, loop_passes int, want_logprobs bool, logit_bias_len int, has_grammar bool, temp f32, eff_temp f32, rep_pen f32, pres_pen f32, freq_pen f32, has_think_ctrl bool, in_thinking bool, think_budget int, think_used int, batch_len int) bool {
+	if has_grammar || (has_think_ctrl && in_thinking) {
+		return false
+	}
+	if has_think_ctrl && (think_used < 0 || think_budget < 0) {
+		return false
+	}
 	return dflash.should_dispatch_dflash_tree_verify(spec_tree_enabled, kv_codec, is_dry,
 		is_prefill, draft_len, parents_len, loop_passes, want_logprobs, logit_bias_len,
 		has_grammar, temp, eff_temp, rep_pen, pres_pen, freq_pen, has_think_ctrl,

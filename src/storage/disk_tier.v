@@ -21,9 +21,18 @@ const disk_tier_index_magic_v3 = 'ESDTIDX3'
 const disk_tier_index_trailer_bytes = 36 // crc32c(4) + sha256(32)
 const disk_tier_index_file = 'index.bin'
 const disk_tier_persist_interval = u64(512)
+const storage_name_max = 255
 
 fn unique_temp_path(target_path string) string {
-	return '${target_path}.${os.getpid()}.${random_hex_12()}.tmp'
+	trimmed := target_path.trim_right('/')
+	cleaned := if trimmed.len > 0 { trimmed } else if target_path.len > 0 { '/' } else { '' }
+	d := os.dir(cleaned)
+	dir := if d.len > 0 { d } else { '.' }
+	leaf := '.${os.getpid()}.${random_hex_12()}.tmp'
+	if leaf.len > storage_name_max {
+		panic('unique_temp_path: temp basename exceeds NAME_MAX=${storage_name_max}')
+	}
+	return os.join_path(dir, leaf)
 }
 
 fn remove_tmp_checked(path string, label string) {
@@ -55,25 +64,21 @@ fn fsync_parent_dir(dir string) ! {
 		return error('failed to open dir for fsync: ${target} (errno=${sys.last_errno()})')
 	}
 	rc := sys.fsync(dfd)
-	fs_err := if rc != 0 { sys.last_errno() } else { 0 }
+	fs_err := sys.last_errno()
 	crc := sys.close(dfd)
-	cl_err := if crc != 0 { sys.last_errno() } else { 0 }
-	if rc != 0 {
-		return error('fsync dir failed: ${target} (errno=${fs_err})')
-	}
-	if crc != 0 {
-		return error('close dir failed after fsync: ${target} (errno=${cl_err})')
+	cl_err := sys.last_errno()
+	if rc != 0 || crc != 0 {
+		op := if rc != 0 { 'fsync' } else { 'close' }
+		code := if rc != 0 { fs_err } else { cl_err }
+		return error('${op} dir failed: ${target} (errno=${code})')
 	}
 }
 
 fn sha256_bytes32(data []u8) [32]u8 {
 	mut out := [32]u8{}
-	if data.len == 0 {
-		return out
-	}
-	digest := sha256.sum(data)
-	for i := 0; i < 32 && i < digest.len; i++ {
-		out[i] = digest[i]
+	if data.len > 0 {
+		digest := sha256.sum(data)
+		copy(mut out[..], digest[..])
 	}
 	return out
 }
@@ -97,9 +102,7 @@ fn sha256_raw_ptr(ptr voidptr, length u64) ![32]u8 {
 	mut digest := []u8{len: 32}
 	h.checksum_into(mut digest)
 	mut out := [32]u8{}
-	for i := 0; i < 32; i++ {
-		out[i] = digest[i]
-	}
+	copy(mut out[..], digest[..])
 	return out
 }
 
@@ -141,19 +144,13 @@ fn verify_cold_readback_sha256(fd int, expected_len u64, expected_sha [32]u8, us
 	for off < expected_len {
 		rem := expected_len - off
 		chunk := if rem < alloc_sz { rem } else { alloc_sz }
+		dst := if use_o_direct { rbuf } else { voidptr(hbuf.data) }
+		nr := pread_all(fd, dst, int(chunk), off)
+		if nr != int(chunk) {
+			return error('verify_cold_readback_sha256(${label}): short readback at ${off} (${nr}/${chunk})')
+		}
 		if use_o_direct {
-			nr := pread_all(fd, rbuf, int(chunk), off)
-			if nr != int(chunk) {
-				return error('verify_cold_readback_sha256(${label}): short O_DIRECT readback at ${off} (${nr}/${chunk})')
-			}
-			unsafe {
-				sys.c_memcpy(hbuf.data, rbuf, chunk)
-			}
-		} else {
-			nr := pread_all(fd, hbuf.data, int(chunk), off)
-			if nr != int(chunk) {
-				return error('verify_cold_readback_sha256(${label}): short readback at ${off} (${nr}/${chunk})')
-			}
+			unsafe { sys.c_memcpy(hbuf.data, rbuf, chunk) }
 		}
 		h.write(hbuf[..int(chunk)]) or {
 			return error('verify_cold_readback_sha256(${label}): sha256 update failed at ${off}: ${err}')
@@ -163,9 +160,7 @@ fn verify_cold_readback_sha256(fd int, expected_len u64, expected_sha [32]u8, us
 	mut digest := []u8{len: 32}
 	h.checksum_into(mut digest)
 	mut got_sha := [32]u8{}
-	for i := 0; i < 32; i++ {
-		got_sha[i] = digest[i]
-	}
+	copy(mut got_sha[..], digest[..])
 	if !sha256_equal(got_sha, expected_sha) {
 		return error('verify_cold_readback_sha256(${label}): cold readback SHA-256 mismatch')
 	}
@@ -181,24 +176,11 @@ fn sha256_is_nonzero(s [32]u8) bool {
 }
 
 fn sha256_equal(a [32]u8, b [32]u8) bool {
-	for i := 0; i < 32; i++ {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
+	return a == b
 }
 
 fn tokens_equal_exact(a []u32, b []u32) bool {
-	if a.len != b.len {
-		return false
-	}
-	for i := 0; i < a.len; i++ {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
+	return a == b
 }
 
 // crc32c computes the Castagnoli CRC32C checksum (polynomial 0x82f63b78),
@@ -238,14 +220,8 @@ fn append_i32_le(mut buf []u8, v i32) {
 }
 
 fn append_u64_le(mut buf []u8, v u64) {
-	buf << u8(v & 0xff)
-	buf << u8((v >> 8) & 0xff)
-	buf << u8((v >> 16) & 0xff)
-	buf << u8((v >> 24) & 0xff)
-	buf << u8((v >> 32) & 0xff)
-	buf << u8((v >> 40) & 0xff)
-	buf << u8((v >> 48) & 0xff)
-	buf << u8((v >> 56) & 0xff)
+	append_u32_le(mut buf, u32(v & 0xffffffff))
+	append_u32_le(mut buf, u32(v >> 32))
 }
 
 fn read_u32_le(buf []u8, pos int) u32 {
@@ -257,7 +233,7 @@ fn read_i32_le(buf []u8, pos int) i32 {
 }
 
 fn read_u64_le(buf []u8, pos int) u64 {
-	return u64(buf[pos]) | (u64(buf[pos + 1]) << 8) | (u64(buf[pos + 2]) << 16) | (u64(buf[pos + 3]) << 24) | (u64(buf[pos + 4]) << 32) | (u64(buf[pos + 5]) << 40) | (u64(buf[pos + 6]) << 48) | (u64(buf[pos + 7]) << 56)
+	return u64(read_u32_le(buf, pos)) | (u64(read_u32_le(buf, pos + 4)) << 32)
 }
 
 pub struct DiskSegment {
@@ -331,7 +307,7 @@ pub mut:
 	seg_fds               map[int]int
 	fd_pool               BoundedSegFdPool = new_bounded_seg_fd_pool(default_seg_fd_pool_cap)
 	in_flight_reads       map[int]int
-	deferred_close_fds    map[int]int
+	deferred_close_fds    map[int][]int
 	deferred_unlink_paths map[int]string
 	cur_seg_id            int
 	cur_seg_off           u64
@@ -460,7 +436,7 @@ pub fn new_disk_tier_with_config(cfg DiskTierConfig) DiskTier {
 		seg_fds:               map[int]int{}
 		fd_pool:               new_bounded_seg_fd_pool(default_seg_fd_pool_cap)
 		in_flight_reads:       map[int]int{}
-		deferred_close_fds:    map[int]int{}
+		deferred_close_fds:    map[int][]int{}
 		deferred_unlink_paths: map[int]string{}
 		use_o_direct:          enable_o_direct
 		lock_fd:               -1
@@ -673,14 +649,22 @@ fn (mut dt DiskTier) clear_aligned_pool() {
 	dt.aligned_pool_mu.unlock()
 }
 
+fn (mut dt DiskTier) disable_o_direct_locked(is_fallback bool) {
+	dt.use_o_direct = false
+	dt.o_direct_fallback = is_fallback
+	dt.drain_seg_fds_locked()
+}
+
 pub fn (mut dt DiskTier) set_o_direct(enable bool) {
 	dt.mu.@lock()
-	dt.use_o_direct = enable
 	if enable {
+		dt.use_o_direct = true
 		dt.aligned_pool_mu.@lock()
 		dt.aligned_ring.ensure_init()
 		dt.aligned_pool_mu.unlock()
 		dt.o_direct_fallback = false
+	} else {
+		dt.disable_o_direct_locked(false)
 	}
 	dt.mu.unlock()
 }
@@ -754,9 +738,7 @@ pub fn (mut dt DiskTier) try_acquire_process_lock() !bool {
 	rc := sys.flock(fd, disk_lock_ex | disk_lock_nb)
 	if rc != 0 {
 		flock_err := sys.last_errno()
-		if sys.close(fd) != 0 {
-			eprintln('[disk_tier] WARN: close failed on lock fd ${lock_path} (errno=${sys.last_errno()})')
-		}
+		close_fd_warn(fd, lock_path)
 		if flock_err == sys.ewouldblock || flock_err == sys.eagain {
 			return false
 		}
@@ -788,21 +770,13 @@ fn (mut dt DiskTier) update_generation_pin_locked(gen_name string) {
 	mut old_pin := dt.gen_pin
 	dt.gen_pin = new_pin
 	if !old_pin.released && old_pin.pin_path.len > 0 {
-		old_pin.release() or {
-			eprintln('[disk_tier] WARN: failed to release previous session generation pin ${old_pin.gen_name}: ${err}')
-		}
+		old_pin.release() or { eprintln('[disk_tier] WARN: release prev pin: ${err}') }
 	}
 }
 
-pub fn (mut dt DiskTier) release_process_lock() {
-	dt.mu.@lock()
-	defer {
-		dt.mu.unlock()
-	}
+fn (mut dt DiskTier) release_resources_locked() {
 	if !dt.gen_pin.released && dt.gen_pin.pin_path.len > 0 {
-		dt.gen_pin.release() or {
-			eprintln('[disk_tier] WARN: failed to release session generation pin ${dt.gen_pin.gen_name}: ${err}')
-		}
+		dt.gen_pin.release() or { eprintln('[disk_tier] WARN: release pin: ${err}') }
 	}
 	if dt.lock_fd >= 0 {
 		sys.flock(dt.lock_fd, disk_lock_un)
@@ -820,6 +794,14 @@ pub fn (mut dt DiskTier) release_process_lock() {
 			max_staleness_displacement: dt.range_cache.max_staleness_displacement
 		})
 	}
+}
+
+pub fn (mut dt DiskTier) release_process_lock() {
+	dt.mu.@lock()
+	defer {
+		dt.mu.unlock()
+	}
+	dt.release_resources_locked()
 }
 
 pub fn (mut dt DiskTier) set_namespace_hash(h u64) {
@@ -888,9 +870,7 @@ fn (dt &DiskTier) snapshot_index_bytes_locked() []u8 {
 	trailer_crc := crc32c(buf)
 	trailer_sha := sha256_bytes32(buf)
 	append_u32_le(mut buf, trailer_crc)
-	for b in trailer_sha {
-		buf << b
-	}
+	buf << trailer_sha[..]
 	return buf
 }
 
@@ -898,44 +878,8 @@ fn write_index_bytes_unlocked(path string, data []u8) ! {
 	if path.len == 0 || data.len == 0 {
 		return
 	}
-	idx_path := os.join_path(path, disk_tier_index_file)
-	tmp_path := unique_temp_path(idx_path)
-	mut fd := sys.open_mode(tmp_path, sys.o_wronly | sys.o_creat | sys.o_excl | disk_open_safe_flags,
-		u32(0o600))
-	if fd < 0 {
-		os.mkdir_all(path)!
-		fd = sys.open_mode(tmp_path, sys.o_wronly | sys.o_creat | sys.o_excl | disk_open_safe_flags,
-			u32(0o600))
-		if fd < 0 {
-			return error('failed to open DiskTier index tmp ${tmp_path} (errno=${sys.last_errno()})')
-		}
-	}
-	written := pwrite_all(fd, data.data, data.len, 0)
-	if written != data.len {
-		if sys.close(fd) != 0 {
-			eprintln('[disk_tier] WARN: close failed on index tmp ${tmp_path} (errno=${sys.last_errno()})')
-		}
-		remove_tmp_checked(tmp_path, 'disk_tier_index_tmp')
-		return error('short write on DiskTier index tmp ${tmp_path}: ${written}/${data.len}')
-	}
-	advise_dontneed(fd, 0, i64(data.len), 'disk_tier_index_tmp')
-	fsync_rc := sys.fsync(fd)
-	fsync_err := if fsync_rc != 0 { sys.last_errno() } else { 0 }
-	close_rc := sys.close(fd)
-	close_err := if close_rc != 0 { sys.last_errno() } else { 0 }
-	if fsync_rc != 0 {
-		remove_tmp_checked(tmp_path, 'disk_tier_index_tmp')
-		return error('fsync failed on DiskTier index tmp ${tmp_path} (errno=${fsync_err})')
-	}
-	if close_rc != 0 {
-		remove_tmp_checked(tmp_path, 'disk_tier_index_tmp')
-		return error('close failed on DiskTier index tmp ${tmp_path} (errno=${close_err})')
-	}
-	os.mv(tmp_path, idx_path) or {
-		remove_tmp_checked(tmp_path, 'disk_tier_index_tmp')
-		return error('rename failed on DiskTier index ${tmp_path} -> ${idx_path}: ${err}')
-	}
-	fsync_parent_dir(path)!
+	write_file_atomic(os.join_path(path, disk_tier_index_file), data, 'disk_tier_index_tmp',
+		true, true)!
 }
 
 fn (mut dt DiskTier) persist_index_locked() ! {
@@ -1016,28 +960,11 @@ fn (mut dt DiskTier) load_index_locked() {
 	if buf.len < 36 {
 		return
 	}
-	magic_v6 := disk_tier_index_magic.bytes()
-	magic_v5 := disk_tier_index_magic_v5.bytes()
-	magic_v4 := disk_tier_index_magic_v4.bytes()
-	magic_v3 := disk_tier_index_magic_v3.bytes()
-	mut is_v6 := true
-	mut is_v5 := true
-	mut is_v4 := true
-	mut is_v3 := true
-	for i := 0; i < 8; i++ {
-		if buf[i] != magic_v6[i] {
-			is_v6 = false
-		}
-		if buf[i] != magic_v5[i] {
-			is_v5 = false
-		}
-		if buf[i] != magic_v4[i] {
-			is_v4 = false
-		}
-		if buf[i] != magic_v3[i] {
-			is_v3 = false
-		}
-	}
+	magic := buf[0..8].bytestr()
+	is_v6 := magic == disk_tier_index_magic
+	is_v5 := magic == disk_tier_index_magic_v5
+	is_v4 := magic == disk_tier_index_magic_v4
+	is_v3 := magic == disk_tier_index_magic_v3
 	if !is_v6 && !is_v5 && !is_v4 && !is_v3 {
 		return
 	}
@@ -1057,9 +984,7 @@ fn (mut dt DiskTier) load_index_locked() {
 			return
 		}
 		mut exp_sha := [32]u8{}
-		for bi := 0; bi < 32; bi++ {
-			exp_sha[bi] = buf[body_len + 4 + bi]
-		}
+		copy(mut exp_sha[..], buf[body_len + 4..body_len + 36])
 		if !sha256_equal(sha256_bytes32(body), exp_sha) {
 			eprintln('[disk_tier] index.bin SHA-256 mismatch in ${idx_path}; ignoring corrupt index')
 			return
@@ -1143,9 +1068,7 @@ fn (mut dt DiskTier) load_index_locked() {
 		mut sha_arr := [32]u8{}
 		mut tok_ids := []u32{}
 		if is_v6 || is_v5 {
-			for bi := 0; bi < 32; bi++ {
-				sha_arr[bi] = buf[pos + 36 + bi]
-			}
+			copy(mut sha_arr[..], buf[pos + 36..pos + 68])
 			ntoks_u64 := u64(read_u32_le(buf, pos + 68))
 			pos += 72
 			if ntoks_u64 > u64(body_len - pos) / 4 {
@@ -1165,17 +1088,11 @@ fn (mut dt DiskTier) load_index_locked() {
 		if sid < 0 || length < 0 {
 			continue
 		}
-		mut fsz := u64(0)
-		if cached_sz := file_sizes[sid] {
-			fsz = cached_sz
-		} else {
+		mut fsz := file_sizes[sid] or { u64(0) }
+		if sid !in file_sizes {
 			spath := dt.segment_path(sid)
-			if os.is_file(spath) {
-				raw_sz := os.file_size(spath)
-				fsz = if raw_sz > 0 { u64(raw_sz) } else { u64(0) }
-			} else {
-				fsz = u64(0)
-			}
+			raw_sz := if os.is_file(spath) { os.file_size(spath) } else { u64(0) }
+			fsz = if raw_sz > 0 { u64(raw_sz) } else { u64(0) }
 			file_sizes[sid] = fsz
 		}
 		if fsz == 0 && length > 0 {
@@ -1207,40 +1124,24 @@ fn (mut dt DiskTier) load_index_locked() {
 	mut restored_segs := []DiskSegment{cap: live_segs.len}
 	mut seen_segs := map[int]bool{}
 	mut max_sid := -1
-	for sid in seg_order {
-		if sid !in live_segs || sid in seen_segs {
-			continue
-		}
-		spath := dt.segment_path(sid)
-		fsz := file_sizes[sid] or { u64(0) }
-		psz := seg_meta[sid] or { fsz }
-		final_sz := if psz > 0 && psz <= fsz { psz } else { fsz }
-		restored_segs << DiskSegment{
-			seg_id:     sid
-			path:       spath
-			size_bytes: final_sz
-			dirty:      false
-		}
-		seen_segs[sid] = true
-		if sid > max_sid {
-			max_sid = sid
-		}
-	}
-	for sid, _ in live_segs {
-		if sid in seen_segs {
-			continue
-		}
-		spath := dt.segment_path(sid)
-		fsz := file_sizes[sid] or { u64(0) }
-		restored_segs << DiskSegment{
-			seg_id:     sid
-			path:       spath
-			size_bytes: fsz
-			dirty:      false
-		}
-		seen_segs[sid] = true
-		if sid > max_sid {
-			max_sid = sid
+	for pass_sids in [seg_order, live_segs.keys()] {
+		for sid in pass_sids {
+			if sid !in live_segs || sid in seen_segs {
+				continue
+			}
+			fsz := file_sizes[sid] or { u64(0) }
+			psz := seg_meta[sid] or { fsz }
+			final_sz := if psz > 0 && psz <= fsz { psz } else { fsz }
+			restored_segs << DiskSegment{
+				seg_id:     sid
+				path:       dt.segment_path(sid)
+				size_bytes: final_sz
+				dirty:      false
+			}
+			seen_segs[sid] = true
+			if sid > max_sid {
+				max_sid = sid
+			}
 		}
 	}
 	if (is_v6 || is_v5 || is_v4) && dt.namespace_hash == 0 {
@@ -1283,6 +1184,26 @@ fn (mut dt DiskTier) load_index_locked() {
 	}
 }
 
+fn (mut dt DiskTier) open_seg_fd_retry_locked(seg_path string, extra_flags int) (int, int) {
+	flags := sys.o_rdwr | sys.o_creat | disk_open_safe_flags | extra_flags
+	mut fd := sys.open_mode(seg_path, flags, u32(0o600))
+	mut open_err := if fd < 0 { sys.last_errno() } else { 0 }
+	if fd < 0 && (open_err == sys.emfile || open_err == sys.enfile) {
+		ev_sid := dt.fd_pool.evict_lru_one(dt.in_flight_reads)
+		if ev_sid >= 0 {
+			dt.seg_fds.delete(ev_sid)
+		}
+		fd = sys.open_mode(seg_path, flags, u32(0o600))
+		open_err = if fd < 0 { sys.last_errno() } else { 0 }
+	}
+	if fd < 0 && open_err == sys.enoent {
+		checked_mkdir_all(dt.dir, 'disk_tier_segment')
+		fd = sys.open_mode(seg_path, flags, u32(0o600))
+		open_err = if fd < 0 { sys.last_errno() } else { 0 }
+	}
+	return fd, open_err
+}
+
 fn (mut dt DiskTier) get_or_open_fd_locked(seg_id int) !int {
 	seg_path := dt.segment_path(seg_id)
 	if valid_fd := dt.fd_pool.get_validated(seg_id, seg_path) {
@@ -1293,60 +1214,22 @@ fn (mut dt DiskTier) get_or_open_fd_locked(seg_id int) !int {
 	mut fd := -1
 	mut open_err := 0
 	if dt.use_o_direct {
-		fd = sys.open_mode(seg_path, sys.o_rdwr | sys.o_creat | disk_open_safe_flags | disk_o_direct,
-			u32(0o600))
-		if fd < 0 {
-			open_err = sys.last_errno()
-		}
-		if fd < 0 && (open_err == sys.emfile || open_err == sys.enfile) {
-			ev_sid := dt.fd_pool.evict_lru_one(dt.in_flight_reads)
-			if ev_sid >= 0 {
-				dt.seg_fds.delete(ev_sid)
-			}
-			fd = sys.open_mode(seg_path,
-				sys.o_rdwr | sys.o_creat | disk_open_safe_flags | disk_o_direct, u32(0o600))
-			open_err = if fd < 0 { sys.last_errno() } else { 0 }
-		}
-		if fd < 0 && open_err == sys.enoent {
-			checked_mkdir_all(dt.dir, 'disk_tier_segment')
-			fd = sys.open_mode(seg_path,
-				sys.o_rdwr | sys.o_creat | disk_open_safe_flags | disk_o_direct, u32(0o600))
-			open_err = if fd < 0 { sys.last_errno() } else { 0 }
-		}
+		fd, open_err = dt.open_seg_fd_retry_locked(seg_path, disk_o_direct)
 		if fd < 0 && (open_err == sys.einval || open_err == sys.eopnotsupp) {
 			// Auto-fallback to buffered + POSIX_FADV_DONTNEED when filesystem rejects O_DIRECT.
-			dt.use_o_direct = false
-			dt.o_direct_fallback = true
+			dt.disable_o_direct_locked(true)
 		} else if fd < 0 {
 			return error('failed to open DiskTier segment ${seg_path} (errno=${open_err})')
 		}
 	}
 	if fd < 0 {
-		fd = sys.open_mode(seg_path, sys.o_rdwr | sys.o_creat | disk_open_safe_flags, u32(0o600))
-		open_err = if fd < 0 { sys.last_errno() } else { 0 }
-		if fd < 0 && (open_err == sys.emfile || open_err == sys.enfile) {
-			ev_sid := dt.fd_pool.evict_lru_one(dt.in_flight_reads)
-			if ev_sid >= 0 {
-				dt.seg_fds.delete(ev_sid)
-			}
-			fd = sys.open_mode(seg_path, sys.o_rdwr | sys.o_creat | disk_open_safe_flags,
-				u32(0o600))
-			open_err = if fd < 0 { sys.last_errno() } else { 0 }
-		}
-		if fd < 0 && open_err == sys.enoent {
-			checked_mkdir_all(dt.dir, 'disk_tier_segment')
-			fd = sys.open_mode(seg_path, sys.o_rdwr | sys.o_creat | disk_open_safe_flags,
-				u32(0o600))
-			open_err = if fd < 0 { sys.last_errno() } else { 0 }
-		}
+		fd, open_err = dt.open_seg_fd_retry_locked(seg_path, 0)
 		if fd < 0 {
 			return error('failed to open DiskTier segment ${seg_path} (errno=${open_err})')
 		}
 	}
 	dev, ino := stat_fd_identity(fd) or {
-		if sys.close(fd) != 0 {
-			eprintln('[disk_tier] WARN: close failed after stat_fd_identity error on ${seg_path} (errno=${sys.last_errno()})')
-		}
+		close_fd_warn(fd, seg_path)
 		return err
 	}
 	evicted := dt.fd_pool.insert(seg_id, fd, dev, ino, dt.in_flight_reads)
@@ -1361,6 +1244,21 @@ fn (mut dt DiskTier) acquire_seg_ref_locked(seg_id int) {
 	dt.in_flight_reads[seg_id] = (dt.in_flight_reads[seg_id] or { 0 }) + 1
 }
 
+fn (mut dt DiskTier) defer_or_close_fd_locked(seg_id int, fd int, in_flight bool, label string) {
+	if fd < 0 {
+		return
+	}
+	if !in_flight {
+		close_fd_warn(fd, label)
+		return
+	}
+	mut fds := dt.deferred_close_fds[seg_id] or { []int{} }
+	if fd !in fds {
+		fds << fd
+		dt.deferred_close_fds[seg_id] = fds
+	}
+}
+
 fn (mut dt DiskTier) release_seg_ref_locked(seg_id int) {
 	cur := dt.in_flight_reads[seg_id] or { 0 }
 	if cur > 1 {
@@ -1368,12 +1266,14 @@ fn (mut dt DiskTier) release_seg_ref_locked(seg_id int) {
 		return
 	}
 	dt.in_flight_reads.delete(seg_id)
-	if dfd := dt.deferred_close_fds[seg_id] {
-		dt.fd_pool.remove_without_close(seg_id)
-		if dfd >= 0 {
-			if sys.close(dfd) != 0 {
-				eprintln('[disk_tier] WARN: deferred close failed for seg ${seg_id} (errno=${sys.last_errno()})')
+	if dfds := dt.deferred_close_fds[seg_id] {
+		if pe := dt.fd_pool.entries[seg_id] {
+			if pe.fd in dfds {
+				dt.fd_pool.remove_without_close(seg_id)
 			}
+		}
+		for dfd in dfds {
+			close_fd_warn(dfd, 'deferred_seg_${seg_id}')
 		}
 		dt.deferred_close_fds.delete(seg_id)
 	}
@@ -1395,50 +1295,38 @@ pub fn (mut dt DiskTier) close_all() {
 		dt.mu.unlock()
 	}
 	if dt.dir.len > 0 && dt.page_index.len > 0 && os.is_dir(dt.dir) {
-		dt.persist_index_locked() or {
-			eprintln('[disk_tier] WARN: close_all persist_index_locked failed: ${err}')
-		}
+		dt.persist_index_locked() or { eprintln('[disk_tier] WARN: close_all persist: ${err}') }
 	}
-	for seg_id, fd in dt.seg_fds {
-		if fd < 0 {
-			continue
-		}
-		if (dt.in_flight_reads[seg_id] or { 0 }) > 0 {
-			dt.deferred_close_fds[seg_id] = fd
-		} else {
-			sys.close(fd)
-		}
-	}
-	dt.seg_fds = map[int]int{}
-	dt.fd_pool.clear_unlocked()
-	if !dt.gen_pin.released && dt.gen_pin.pin_path.len > 0 {
-		dt.gen_pin.release() or {
-			eprintln('[disk_tier] WARN: failed to release session generation pin ${dt.gen_pin.gen_name}: ${err}')
-		}
-	}
-	if dt.lock_fd >= 0 {
-		sys.flock(dt.lock_fd, disk_lock_un)
-		sys.close(dt.lock_fd)
-		dt.lock_fd = -1
-	}
-	dt.uring.close()
-	dt.prefetch_ring.close()
-	dt.clear_aligned_pool()
-	dt.aead.close()
-	if dt.range_cache_active {
-		dt.range_cache = new_range_read_cache(RangeCacheConfig{
-			max_total_bytes:            dt.range_cache.max_total_bytes
-			max_spans_per_key:          dt.range_cache.max_spans_per_key
-			max_staleness_displacement: dt.range_cache.max_staleness_displacement
-		})
+	dt.drain_seg_fds_locked()
+	dt.release_resources_locked()
+}
+
+fn (mut dt DiskTier) drain_seg_fd_pair_locked(sid int, in_flight bool, tag string) {
+	sfd := dt.seg_fds[sid] or { -1 }
+	pfd := if pe := dt.fd_pool.entries[sid] { pe.fd } else { -1 }
+	dt.fd_pool.remove_without_close(sid)
+	dt.seg_fds.delete(sid)
+	dt.defer_or_close_fd_locked(sid, sfd, in_flight, '${tag}_seg_${sid}')
+	if pfd != sfd {
+		dt.defer_or_close_fd_locked(sid, pfd, in_flight, '${tag}_pool_${sid}')
 	}
 }
 
-fn (dt &DiskTier) max_bytes_limit() u64 {
-	if dt.max_mb <= 0 {
-		return 0
+fn (mut dt DiskTier) drain_seg_fds_locked() {
+	mut sids := dt.seg_fds.keys()
+	for sid in dt.fd_pool.entries.keys() {
+		if sid !in dt.seg_fds {
+			sids << sid
+		}
 	}
-	return u64(dt.max_mb) * 1024 * 1024
+	for sid in sids {
+		dt.drain_seg_fd_pair_locked(sid, (dt.in_flight_reads[sid] or { 0 }) > 0, 'drain')
+	}
+	dt.fd_pool.clear_unlocked()
+}
+
+fn (dt &DiskTier) max_bytes_limit() u64 {
+	return if dt.max_mb <= 0 { u64(0) } else { u64(dt.max_mb) * 1024 * 1024 }
 }
 
 fn (dt &DiskTier) segment_path(seg_id int) string {
@@ -1475,14 +1363,7 @@ fn (mut dt DiskTier) evict_oldest_segment_locked() bool {
 	}
 	for h in drop_hashes {
 		if loc := dt.page_index[h] {
-			dt.page_index.delete(h)
-			dt.dec_live_page_locked(loc.seg_id)
-			dt.lru_remove_locked(h)
-			if dt.used_bytes >= u64(loc.length) {
-				dt.used_bytes -= u64(loc.length)
-			} else {
-				dt.used_bytes = 0
-			}
+			dt.drop_page_locked(h, loc, true)
 			dt.evictions++
 		}
 	}

@@ -164,12 +164,49 @@ fn test_l11a_unique_tmp_mode_0600_and_nofollow_symlink_reject() {
 		}
 	}
 
-	// Unique PID + nonce temp filenames must never collide across consecutive calls.
-	t1 := unique_temp_path(os.join_path(tmp_dir, 'file.bin'))
-	t2 := unique_temp_path(os.join_path(tmp_dir, 'file.bin'))
+	// Unique PID + nonce sibling temp filenames (.pid.hex12.tmp) stay well within NAME_MAX=255.
+	target_file := os.join_path(tmp_dir, 'file.bin')
+	t1 := unique_temp_path(target_file)
+	t2 := unique_temp_path(target_file)
 	assert t1 != t2
+	assert os.dir(t1) == os.dir(target_file)
+	assert os.file_name(t1).starts_with('.${os.getpid()}.')
 	assert t1.contains('.${os.getpid()}.')
 	assert t1.ends_with('.tmp')
+	assert os.file_name(t1).len <= 255
+	// Trailing '/' in target_path must still produce a sibling inside the parent directory.
+	t_slash := unique_temp_path(os.join_path(tmp_dir, 'nested_dir') + '/')
+	assert os.dir(t_slash) == tmp_dir
+	assert os.file_name(t_slash).starts_with('.${os.getpid()}.') && t_slash.ends_with('.tmp')
+	t_root := unique_temp_path('///')
+	assert os.dir(t_root) == '/'
+	assert os.file_name(t_root).starts_with('.${os.getpid()}.') && t_root.ends_with('.tmp')
+
+	// 250-byte target basename must succeed atomically with zero .tmp leftovers.
+	long_250_name := 'a'.repeat(242) + '.q4state'
+	assert long_250_name.len == 250
+	long_250_path := os.join_path(tmp_dir, long_250_name)
+	write_q4state_vault(long_250_path, 'fp_l', 'tool_l', 'v1', [u32(7)], [u8(1), 2, 3, 4]) or {
+		panic(err)
+	}
+	st_250 := os.stat(long_250_path) or { panic(err) }
+	assert (st_250.mode & 0o777) == 0o600
+	for name in os.ls(tmp_dir) or { panic(err) } {
+		assert !name.ends_with('.tmp'), 'leftover temp file after 250B target write: ${name}'
+	}
+
+	// >255-byte target basename must fail cleanly with zero .tmp leftovers.
+	long_256_name := 'b'.repeat(248) + '.q4state'
+	assert long_256_name.len == 256
+	long_256_path := os.join_path(tmp_dir, long_256_name)
+	mut too_long_err := false
+	write_q4state_vault(long_256_path, 'fp_l', 'tool_l', 'v1', [u32(7)], [u8(1), 2, 3, 4]) or {
+		too_long_err = true
+	}
+	assert too_long_err, 'expected >255-byte basename write to fail cleanly'
+	for name in os.ls(tmp_dir) or { panic(err) } {
+		assert !name.ends_with('.tmp'), 'leftover temp file after >255B target error: ${name}'
+	}
 
 	// Atomic q4state write must enforce 0600 permissions and leave zero .tmp files.
 	q4_path := os.join_path(tmp_dir, 'state.q4state')

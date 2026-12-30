@@ -1,4 +1,5 @@
 #include "gdn_ranked_scan_common.cuh"
+#include "common/es_nvfp4_4over6.cuh"
 
 using namespace gdn_scan_internal;
 
@@ -408,7 +409,7 @@ __global__ void nvfp4_qdq_audit_blocks_kernel(
     if (blk >= num_blocks16) return;
 
     const float amax_all = static_cast<float>(d_accum_in[2]);
-    const float ideal_gs = (amax_all > 0.0f) ? (amax_all / (6.0f * 448.0f)) : 1.0f;
+    const float ideal_gs = (amax_all > 0.0f) ? es_internal::es_fdiv2688_rn_fast(amax_all) : 1.0f;
 
     const float* ptr = act_orig + static_cast<size_t>(blk) * 16;
     float vals[16];

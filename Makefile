@@ -46,29 +46,43 @@ export TMPDIR := /dev/shm/es_nvcc_tmp_$(USER)
 export CCACHE_TEMPDIR := /dev/shm/es_ccache_tmp_$(USER)
 endif
 
-ifeq ($(origin CUDA_ARCH),undefined)
-CUDA_ARCH := $(shell \
+DETECTED_GPU_ARCH := $(shell \
+	arch=""; \
 	if [ -s .cuda_arch ]; then \
-		tr '\r\n' '  ' < .cuda_arch | xargs; \
+		arch=$$(tr '\r\n' '  ' < .cuda_arch | xargs); \
 	elif [ -r /proc/device-tree/compatible ] && tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null | grep -qi 'tegra234'; then \
-		echo sm_87; \
+		arch=sm_87; \
 	else \
 		info=$$(cat /proc/driver/nvidia/gpus/*/information 2>/dev/null); \
 		if printf '%s\n' "$$info" | grep -Eq 'Blackwell|RTX PRO [0-9]+|RTX 50[0-9]{2}|B[12]00'; then \
-			echo sm_120; \
-		elif printf '%s\n' "$$info" | grep -Eq 'RTX 40[0-9]{2}|L40|L4|Ada'; then \
-			echo sm_89; \
-		elif printf '%s\n' "$$info" | grep -Eq 'H100|H200'; then \
-			echo sm_90; \
-		elif printf '%s\n' "$$info" | grep -Eq 'A100'; then \
-			echo sm_80; \
-		elif printf '%s\n' "$$info" | grep -Eq 'RTX 30[0-9]{2}|A10|A40'; then \
-			echo sm_86; \
-		else \
-			echo sm_89; \
+			arch=sm_120; \
+		elif printf '%s\n' "$$info" | grep -Eq 'RTX 40[0-9]{2}|\bL40[A-Z0-9]*\b|\bL4\b|\bAda\b'; then \
+			arch=sm_89; \
+		elif printf '%s\n' "$$info" | grep -Eq '\bH100\b|\bH200\b'; then \
+			arch=sm_90; \
+		elif printf '%s\n' "$$info" | grep -Eq '\bA100\b'; then \
+			arch=sm_80; \
+		elif printf '%s\n' "$$info" | grep -Eq 'RTX 30[0-9]{2}|\bA10\b|\bA40\b'; then \
+			arch=sm_86; \
 		fi; \
-	fi)
+		if [ -z "$$arch" ] && command -v nvidia-smi >/dev/null 2>&1; then \
+			cc=$$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d '[:space:]'); \
+			if [ "$$cc" = "12.0" ]; then arch=sm_120; \
+			elif [ "$$cc" = "9.0" ]; then arch=sm_90; \
+			elif [ "$$cc" = "8.9" ]; then arch=sm_89; \
+			elif [ "$$cc" = "8.7" ]; then arch=sm_87; \
+			elif [ "$$cc" = "8.6" ]; then arch=sm_86; \
+			elif [ "$$cc" = "8.0" ]; then arch=sm_80; \
+			fi; \
+		fi; \
+	fi; \
+	printf '%s\n' "$$arch")
+ifeq ($(origin CUDA_ARCH),undefined)
+CUDA_ARCH := $(if $(DETECTED_GPU_ARCH),$(DETECTED_GPU_ARCH),sm_89)
 endif
+DETECTED_GPU_ARCH_NORM := $(sort $(patsubst sm_120a,sm_120,$(DETECTED_GPU_ARCH)))
+CUDA_ARCH_NORM := $(sort $(patsubst sm_120a,sm_120,$(CUDA_ARCH)))
+CROSS_ARCH_CLOBBER := $(if $(and $(DETECTED_GPU_ARCH_NORM),$(or $(filter-out $(DETECTED_GPU_ARCH_NORM),$(CUDA_ARCH_NORM)),$(filter-out $(CUDA_ARCH_NORM),$(DETECTED_GPU_ARCH_NORM)))),1,)
 CUDA_GENCODE := $(foreach arch,$(CUDA_ARCH),-gencode arch=compute_$(patsubst sm_%,%,$(if $(filter sm_120,$(arch)),sm_120a,$(arch))),code=$(if $(filter sm_120,$(arch)),sm_120a,$(arch)))
 
 ORIN_EMBED_ONLY ?= 0
@@ -148,7 +162,7 @@ HOST_HARDEN_CFLAGS := -fstack-protector-strong
 CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror=switch -Werror=return-type -Wframe-larger-than=32768 -fstack-protector-strong $(C_FORTIFY_FLAG) -Wsign-compare -Wshadow
 CPU_ORACLE_FLAGS ?= -fno-fast-math -ffp-contract=off
 CUDA_PARITY_FLAGS ?= -ftz=false
-CUDA_ARCH_DEFS := $(if $(filter sm_87,$(CUDA_ARCH)),-DES_HAS_SM87=1,) $(if $(filter sm_89,$(CUDA_ARCH)),-DES_HAS_SM89=1,) $(if $(filter sm_120,$(CUDA_ARCH)),-DES_HAS_SM120=1,)
+CUDA_ARCH_DEFS := $(if $(filter sm_87,$(CUDA_ARCH)),-DES_HAS_SM87=1,) $(if $(filter sm_89,$(CUDA_ARCH)),-DES_HAS_SM89=1,) $(if $(filter sm_120 sm_120a,$(CUDA_ARCH)),-DES_HAS_SM120=1,)
 CUDA_PTXAS_FLAGS ?= --ptxas-options=--verbose,--warn-on-local-memory-usage
 CUDA_EXTRA_FLAGS ?= -Xfatbin=-compress-all -Xfatbin=-compress-mode=size -Xcompiler -ffile-prefix-map=$(CURDIR)=.
 OUT_BIN = bin/engine-synthesis
@@ -259,7 +273,7 @@ build-dev:
 		cleanup() { \
 			for p in "$${pids[@]:-}"; do \
 				if [ -n "$$p" ] && kill -0 "$$p" 2>/dev/null; then \
-					kill -TERM "$$p" 2>/dev/null || true; \
+					kill -TERM "$$p" 2>/dev/null || :; \
 				fi; \
 			done; \
 			rm -rf "$$tmpd"; \
@@ -277,7 +291,7 @@ build-dev:
 			( \
 				set +e; \
 				child_pid=""; \
-				trap '\''if [ -n "$$child_pid" ]; then kill -TERM "$$child_pid" 2>/dev/null || true; fi'\'' TERM INT; \
+				trap '\''if [ -n "$$child_pid" ]; then kill -TERM "$$child_pid" 2>/dev/null || :; fi'\'' TERM INT; \
 				ESV_MAX_TOTAL_JOBS=1 V3CACHE="$(V_CACHE_DIR)/dev_job_$$idx" timeout -k 5 30 "$$@" >"$$tmpd/$$idx.out" 2>"$$tmpd/$$idx.err" & \
 				child_pid=$$!; \
 				wait "$$child_pid"; \
@@ -304,7 +318,7 @@ build-dev:
 				failed=1; \
 				for i in 0 1 2 3; do \
 					if [ -n "$${pids[$$i]:-}" ] && kill -0 "$${pids[$$i]}" 2>/dev/null; then \
-						kill -TERM "$${pids[$$i]}" 2>/dev/null || true; \
+						kill -TERM "$${pids[$$i]}" 2>/dev/null || :; \
 					fi; \
 				done; \
 			fi; \
@@ -342,7 +356,7 @@ build:
 		failed=0; \
 		signal_gate() { \
 			if [ "$${gate_signaled:-0}" -eq 0 ]; then \
-				printf "%s\n" "$$1" >&3 2>/dev/null || true; \
+				printf "%s\n" "$$1" >&3 2>/dev/null || :; \
 				gate_signaled=1; \
 			fi; \
 		}; \
@@ -354,7 +368,7 @@ build:
 					signal_gate "fail"; \
 					for i in 0 1 2; do \
 						if [ -n "$${pids[$$i]:-}" ] && kill -0 "$${pids[$$i]}" 2>/dev/null; then \
-							kill -TERM "$${pids[$$i]}" 2>/dev/null || true; \
+							kill -TERM "$${pids[$$i]}" 2>/dev/null || :; \
 						fi; \
 					done; \
 				fi; \
@@ -367,10 +381,10 @@ build:
 		}; \
 		cleanup() { \
 			signal_gate "fail"; \
-			exec 3>&- 2>/dev/null || true; \
+			exec 3>&- 2>/dev/null || :; \
 			for p in "$${pids[@]:-}"; do \
 				if [ -n "$$p" ] && kill -0 "$$p" 2>/dev/null; then \
-					kill -TERM "$$p" 2>/dev/null || true; \
+					kill -TERM "$$p" 2>/dev/null || :; \
 				fi; \
 			done; \
 			rm -rf "$$tmpd"; \
@@ -391,7 +405,7 @@ build:
 			( \
 				set +e; \
 				child_pid=""; \
-				trap '\''if [ -n "$$child_pid" ]; then kill -TERM "$$child_pid" 2>/dev/null || true; fi'\'' TERM INT; \
+				trap '\''if [ -n "$$child_pid" ]; then kill -TERM "$$child_pid" 2>/dev/null || :; fi'\'' TERM INT; \
 				V3CACHE="$(V_CACHE_DIR)/job_$$idx" ESV_MAX_TOTAL_JOBS="$$jcap" ESV_COV_JOBS="$$jcap" timeout -k 5 30 "$$@" 3>&- >"$$tmpd/$$idx.out" 2>"$$tmpd/$$idx.err" & \
 				child_pid=$$!; \
 				wait "$$child_pid"; \
@@ -415,7 +429,7 @@ build:
 			remaining=$$((remaining - 1)); \
 			handle_done "$${done_pid:-}" "$$wrc"; \
 		done; \
-		exec 3>&- 2>/dev/null || true; \
+		exec 3>&- 2>/dev/null || :; \
 		for i in 0 1 2; do \
 			jname=$$(cat "$$tmpd/$$i.name" 2>/dev/null || echo "job_$$i"); \
 			jrc=$$(cat "$$tmpd/$$i.rc" 2>/dev/null || echo 1); \
@@ -671,10 +685,10 @@ bin/libes_kernels_stub.so: $(ARCH_SO)
 	$(CC) -std=c11 -O0 -shared -fPIC $(CC_LLD_FLAG) $(HOST_HARDEN_LDFLAGS) -Wl,-soname,libes_kernels.so "$$tmp" -o "$$tmp_so" && mv -Tf "$$tmp_so" $@
 
 build-cuda-all:
-	$(MAKE) build-cuda CUDA_ARCH="sm_87 sm_89 sm_120"
+	$(MAKE) build/lib/sm_87_sm_89_sm_120/libes_kernels.so CUDA_ARCH="sm_87 sm_89 sm_120"
 
 build-orin-eg2:
-	$(MAKE) build ORIN_EMBED_ONLY=1 CUDA_ARCH=sm_87
+	$(MAKE) build/lib/sm_87_eg2/libes_kernels.so ORIN_EMBED_ONLY=1 CUDA_ARCH=sm_87
 
 CUDA_FLAGS_STAMP := $(OBJ_DIR)/.cudaflags
 C_FLAGS_STAMP := $(OBJ_DIR)/.cflags
@@ -756,8 +770,8 @@ build-cpu-isa: $(CPU_SCALAR_OBJS) $(if $(filter x86_64,$(HOST_ARCH)),$(CPU_AVX2_
 		echo "PASS [build-cpu-isa]: portable arch=$(HOST_ARCH) objs=$(words $(CPU_SCALAR_OBJS))"; \
 	fi
 
-$(CUDA_SM120A_LIB): $(if $(filter sm_120,$(CUDA_ARCH)),$(CUDA_SM120A_OBJS),)
-	@if [ -z "$(filter sm_120,$(CUDA_ARCH))" ]; then \
+$(CUDA_SM120A_LIB): $(if $(filter sm_120 sm_120a,$(CUDA_ARCH)),$(CUDA_SM120A_OBJS),)
+	@if [ -z "$(filter sm_120 sm_120a,$(CUDA_ARCH))" ]; then \
 		echo "FAIL [build-cuda-sm120a-only]: CUDA_ARCH='$(CUDA_ARCH)' does not include sm_120" >&2; exit 1; \
 	fi
 	@mkdir -p $(LIB_DIR)
@@ -789,7 +803,17 @@ $(ARCH_SO): $(CUDA_OBJS) $(C_EXTRA_OBJS) $(LD_FLAGS_STAMP)
 		fi; \
 	fi
 
+ifeq ($(CROSS_ARCH_CLOBBER),1)
+ifneq (,$(filter bin/libes_kernels.so build build-prod build-cuda build-dev all bin/engine-synthesis bin/engine-synthesis-dev test-cuda test-cuda-bundled test-cuda-build test-cuda-build-single test-model-gpu conformance verify-mtp check-scripts test-all bench-ws bench-parity,$(if $(MAKECMDGOALS),$(MAKECMDGOALS),all)))
+$(error Refusing to overwrite bin/libes_kernels.so with cross-arch CUDA_ARCH='$(CUDA_ARCH)' on native $(DETECTED_GPU_ARCH) host; build $(ARCH_SO) instead: make $(ARCH_SO) CUDA_ARCH='$(CUDA_ARCH)')
+endif
+endif
+
 bin/libes_kernels.so: $(ARCH_SO)
+	@if [ "$(CROSS_ARCH_CLOBBER)" = "1" ]; then \
+		echo "FAIL [cross-arch-guard]: refusing to overwrite bin/libes_kernels.so with CUDA_ARCH='$(CUDA_ARCH)' on native $(DETECTED_GPU_ARCH) host; build $(ARCH_SO) instead (make $(ARCH_SO) CUDA_ARCH='$(CUDA_ARCH)')" >&2; \
+		exit 1; \
+	fi
 	@mkdir -p bin
 	@tmp="$@.tmp.$$$$"; trap 'rm -f "$$tmp"' EXIT; (ln -f $< "$$tmp" 2>/dev/null || cp -f $< "$$tmp") && mv -f "$$tmp" $@
 	@if [ "$(ORIN_EMBED_ONLY)" != "1" ] && [ -d "$(OBJ_DIR)/nemochonk" ]; then \
@@ -805,7 +829,7 @@ bin/libes_kernels.so: $(ARCH_SO)
 		fi; \
 		tmpd=$$(mktemp -d "$${TMPDIR:-/tmp}/nc_spill_gate.XXXXXX"); \
 		trap 'rm -rf "$$tmpd"' EXIT; \
-		printf '%s\n' $$objs | xargs -P $(JOBS) -I{} sh -c 'out="$$1/$$(basename "$$2").out"; "$$3" --dump-resource-usage "$$2" > "$$out" || { echo "FAIL [nc-spill-gate]: cuobjdump failed on $$2" >&2; exit 255; }' _ "$$tmpd" {} "$$cuobjdump" || exit 1; \
+		printf '%s\n' $$objs | xargs -P $(JOBS) -I{} sh -c 'rel=$$(printf "%s\n" "$$2" | sed "s|^$$4/||; s|/|_|g"); out="$$1/$$rel.out"; "$$3" --dump-resource-usage "$$2" > "$$out" || { echo "FAIL [nc-spill-gate]: cuobjdump failed on $$2" >&2; exit 255; }' _ "$$tmpd" {} "$$cuobjdump" "$(OBJ_DIR)/nemochonk" || exit 1; \
 		res=$$(awk '\
 			FNR == 1 { fn = "" } \
 			/Function / { fn = $$2; sub(/:$$/, "", fn) } \

@@ -996,6 +996,9 @@ fn write_q4state_raw(path string, payload_kind u8, model_fp string, tool_fp stri
 	if path.len == 0 || model_fp.len == 0 || release_tag.len == 0 {
 		return error('write_q4state_vault requires non-empty path, model_fp, and release_tag')
 	}
+	if os.file_name(path).len > storage_name_max {
+		return error('q4state filename exceeds NAME_MAX=${storage_name_max}')
+	}
 	if payload_kind != q4state_v3_kind_single && payload_kind != q4state_v3_kind_blocks {
 		return error('write_q4state_vault: invalid payload_kind ${payload_kind}')
 	}

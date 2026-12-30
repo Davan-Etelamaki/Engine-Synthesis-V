@@ -754,3 +754,130 @@ fn test_h53_scrub_cursor_checkpoint_resume_and_corrupt_fail_closed() {
 		assert !entry.ends_with('.tmp'), 'leftover tmp file after symlink refusal: ${entry}'
 	}
 }
+
+fn test_o_direct_transient_vs_permanent_error_classification() {
+	aligned := unsafe { voidptr(u64(0x10000)) }
+	unaligned := unsafe { voidptr(u64(0x10001)) }
+	// Transient alignment/buffer/IO errors must never disable O_DIRECT permanently.
+	assert !is_permanent_o_direct_unsupported(sys.einval, unsafe { nil }, 0, 4096)
+	assert !is_permanent_o_direct_unsupported(sys.einval, unaligned, 0, 4096)
+	assert !is_permanent_o_direct_unsupported(sys.einval, aligned, 512, 4096)
+	assert !is_permanent_o_direct_unsupported(sys.einval, aligned, 0, 1024)
+	assert !is_permanent_o_direct_unsupported(sys.einval, aligned, u64(1) << 63, 4096)
+	assert !is_permanent_o_direct_unsupported(0, aligned, 0, 4096)
+	assert !is_permanent_o_direct_unsupported(sys.eagain, aligned, 0, 4096)
+	assert !is_permanent_o_direct_unsupported(sys.emfile, aligned, 0, 4096)
+	// True FS non-support (EOPNOTSUPP, or EINVAL with page-aligned non-negative args) flips fallback.
+	assert o_direct_align_bytes() >= u64(4096)
+	page_al := int(o_direct_align_bytes())
+	assert is_permanent_o_direct_unsupported(sys.eopnotsupp, aligned, 0, page_al)
+	assert is_permanent_o_direct_unsupported(sys.einval, aligned, 0, page_al)
+	assert !is_permanent_o_direct_unsupported(sys.einval, unsafe { voidptr(u64(aligned) + 512) },
+		512, page_al - 512)
+
+	// Real DiskTier integration: transient EBADF on a valid regular-file O_RDONLY fd must
+	// fall back for that write only and preserve dt.use_o_direct == true.
+	dir := os.join_path(os.temp_dir(), 'es_odirect_transient_${os.getpid()}')
+	os.rmdir_all(dir) or {}
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	mut dt := new_disk_tier_with_o_direct(dir, 16, true)
+	defer {
+		dt.close_all()
+		dt.release_process_lock()
+	}
+	seg0 := dt.segment_path(0)
+	os.write_file(seg0, '') or { panic(err) }
+	ro_fd := sys.open(seg0, sys.o_rdonly | disk_open_safe_flags)
+	assert ro_fd >= 0
+	dev, ino := stat_fd_identity(ro_fd) or { panic(err) }
+	dt.seg_fds[0] = ro_fd
+	dt.fd_pool.insert(0, ro_fd, dev, ino, dt.in_flight_reads)
+	payload := []u8{len: 4096, init: u8(0x55)}
+	dt.put_page(0xdeadbeef, payload) or { panic('buffered fallback write must succeed: ${err}') }
+	assert dt.has_page(0xdeadbeef)
+	assert dt.use_o_direct, 'transient write failure must preserve dt.use_o_direct == true'
+	assert !dt.o_direct_fallback, 'transient write failure must not set o_direct_fallback'
+
+	// Verify pwrite_all_errno returns (written, errno, permanent=false) on live read-only fd.
+	pw_n, pw_err, pw_perm := pwrite_all_errno(ro_fd, payload.data, payload.len, 0)
+	assert pw_n == 0 && pw_err == sys.ebadf && !pw_perm
+
+	// Permanent fallback / disable_o_direct_locked must drain idle FDs and defer in-flight FDs.
+	seg1 := dt.segment_path(1)
+	os.write_file(seg1, '') or { panic(err) }
+	fd1 := sys.open(seg1, sys.o_rdwr | disk_open_safe_flags)
+	assert fd1 >= 0
+	d1, i1 := stat_fd_identity(fd1) or { panic(err) }
+	dt.seg_fds[1] = fd1
+	dt.fd_pool.insert(1, fd1, d1, i1, dt.in_flight_reads)
+	dt.acquire_seg_ref_locked(1)
+	dt.disable_o_direct_locked(true)
+	assert !dt.use_o_direct && dt.o_direct_fallback
+	assert 0 !in dt.seg_fds && 0 !in dt.fd_pool.entries
+	assert 1 !in dt.seg_fds && 1 !in dt.fd_pool.entries
+	assert fd1 in (dt.deferred_close_fds[1] or { []int{} })
+	dt.release_seg_ref_locked(1)
+	assert 1 !in dt.deferred_close_fds
+	// Reopen during deferred_close_fds[1] + second drain must keep both old FDs deferred
+	// (no overwrite leak) and preserve a newly reopened FD on release.
+	fd1_a := sys.open(seg1, sys.o_rdwr | disk_open_safe_flags)
+	fd1_b := sys.open(seg1, sys.o_rdwr | disk_open_safe_flags)
+	assert fd1_a >= 0 && fd1_b >= 0 && fd1_a != fd1_b
+	dt.acquire_seg_ref_locked(1)
+	dt.seg_fds[1] = fd1_a
+	dt.fd_pool.insert(1, fd1_b, d1, i1, dt.in_flight_reads)
+	dt.drain_seg_fds_locked()
+	def1 := dt.deferred_close_fds[1] or { []int{} }
+	assert fd1_a in def1 && fd1_b in def1 && def1.len == 2
+	// Duplicate defer of fd1_a must not double-append or double-close.
+	dt.defer_or_close_fd_locked(1, fd1_a, true, 'dup_check')
+	assert (dt.deferred_close_fds[1] or { []int{} }).len == 2
+	// Reopen fd1_new while fd1_a/fd1_b are deferred; release must close only old FDs and keep fd1_new live.
+	fd1_new := sys.open(seg1, sys.o_rdwr | disk_open_safe_flags)
+	assert fd1_new >= 0 && fd1_new !in def1
+	dt.seg_fds[1] = fd1_new
+	dt.fd_pool.insert(1, fd1_new, d1, i1, dt.in_flight_reads)
+	dt.release_seg_ref_locked(1)
+	assert 1 !in dt.deferred_close_fds
+	assert (dt.seg_fds[1] or { -1 }) == fd1_new
+	assert (dt.fd_pool.entries[1] or { FdPoolEntry{} }).fd == fd1_new
+	// Confirm fd1_new is still a valid open descriptor while old fd1_a/fd1_b are closed.
+	_, _ = stat_fd_identity(fd1_new) or { panic('newly reopened fd1_new must remain open: ${err}') }
+	assert sys.fcntl_getfl(fd1_a) < 0 && sys.fcntl_getfl(fd1_b) < 0
+	// Subsequent unaligned buffered write must succeed after draining O_DIRECT FDs.
+	dt.put_page(0xbeef1234, [u8(1), 2, 3, 4, 5]) or {
+		panic('unaligned buffered write after fallback must succeed: ${err}')
+	}
+	assert dt.has_page(0xbeef1234)
+	dt.set_o_direct(true)
+	dt.set_o_direct(false)
+	assert !dt.use_o_direct && !dt.o_direct_fallback
+	// Verify permanent fallback on open(O_DIRECT) when filesystem lacks O_DIRECT (e.g. /dev/shm).
+	if os.is_dir('/dev/shm') {
+		shm_dir := os.join_path('/dev/shm', 'es_odirect_fs_${os.getpid()}')
+		os.rmdir_all(shm_dir) or {}
+		os.mkdir_all(shm_dir) or { panic(err) }
+		defer {
+			os.rmdir_all(shm_dir) or {}
+		}
+		probe_fd := sys.open_mode(os.join_path(shm_dir, 'probe.seg'),
+			sys.o_rdwr | sys.o_creat | disk_open_safe_flags | disk_o_direct, u32(0o600))
+		if probe_fd < 0 {
+			perr := sys.last_errno()
+			if perr == sys.einval || perr == sys.eopnotsupp {
+				mut dt_shm := new_disk_tier_with_o_direct(shm_dir, 16, true)
+				defer {
+					dt_shm.close_all()
+					dt_shm.release_process_lock()
+				}
+				dt_shm.put_page(0xcafe, payload) or { panic(err) }
+				assert !dt_shm.use_o_direct && dt_shm.o_direct_fallback
+			}
+		} else {
+			sys.close(probe_fd)
+		}
+	}
+}

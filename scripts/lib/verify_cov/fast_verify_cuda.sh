@@ -87,6 +87,12 @@ check_cuda_proof_manifest() {
     return 0
 }
 
+_fv_run_cuda_proofs_slots() {
+    local root="$1" jobs="$2" work_tmp="$3" local_cuda_dir="$4" local_cuda_sha="${5:-}" max_tot="${6:-$2}" lane_pid="${7:-${BASHPID:-$$}}" fb_jobs="${8:-}"
+    ESV_FV_WORK_TMP="${work_tmp}" ESV_FV_LANE_PID="${lane_pid}" ESV_FV_MAX_TOTAL="${max_tot}" ESV_FV_FALLBACK_JOBS="${fb_jobs}" \
+        run_cuda_proofs "${root}" "${jobs}" "${work_tmp}" "${local_cuda_dir}" "${local_cuda_sha}"
+}
+
 run_cuda_proofs() {
     local root="$1" jobs="$2" work_tmp="${3:-}" local_cuda_dir="${4:-}" local_cuda_sha="${5:-}"
     check_cuda_proof_manifest "${root}" || return 1
@@ -138,8 +144,12 @@ run_cuda_proofs() {
             local cp_rc=0
             local cp_manifest="${root}/scripts/cuda_proof_manifest.txt"
             echo "[cuda-proofs] Running content-hashed CUDA proofs (arch=${cuda_arch}, compile@-P${jobs}, run@-P${cp_run_jobs})"
+            local -a cp_cmd=("${runner_bin}")
+            if declare -F esv_run_lowprio >/dev/null 2>&1; then
+                cp_cmd=(esv_run_lowprio "${runner_bin}")
+            fi
             set +e
-            "${runner_bin}" \
+            "${cp_cmd[@]}" \
                 --repo "${root}" \
                 --mode cuda_proofs \
                 --list "${cp_manifest}" \
@@ -183,7 +193,16 @@ run_cuda_proofs() {
     if [[ -z "${FAST_VERIFY_SELFTEST_CONTEXT:-}" ]]; then
         echo "WARN [cuda-proofs] _fv_ensure_test_runner unavailable (rc=${runner_rc}, bin='${runner_bin}'); falling back to make test-cuda" >&2
     fi
-    echo "[cuda-proofs] Running make -j${jobs} test-cuda (arch=${cuda_arch})"
-    make -C "${root}" -j"${jobs}" test-cuda
+    local make_jobs="${ESV_FV_FALLBACK_JOBS:-${jobs}}"
+    if [[ ! "${make_jobs}" =~ ^[1-9][0-9]*$ ]]; then make_jobs="${jobs}"; fi
+    if [[ "${ESV_FV_MAX_TOTAL:-}" =~ ^[1-9][0-9]*$ ]] && (( make_jobs > ESV_FV_MAX_TOTAL )); then
+        make_jobs="${ESV_FV_MAX_TOTAL}"
+    fi
+    echo "[cuda-proofs] Running make -j${make_jobs} test-cuda (arch=${cuda_arch})"
+    local -a mk_cmd=(make)
+    if declare -F esv_run_lowprio >/dev/null 2>&1; then
+        mk_cmd=(esv_run_lowprio make)
+    fi
+    "${mk_cmd[@]}" -C "${root}" -j"${make_jobs}" test-cuda
 }
 

@@ -152,6 +152,9 @@ pub mut:
 	unicode_hex_rem     u8
 	unicode_val         u16
 	await_low_surrogate u8 // 0=none, 1=expect '\', 2=expect 'u', 3=reading 4 low-surrogate hex digits
+	utf8_rem            u8
+	utf8_min_b          u8 = 0x80
+	utf8_max_b          u8 = 0xBF
 	num                 JsonNumberState
 	lit_kind            u8 // 1=true, 2=false, 3=null
 	lit_pos             u8
@@ -163,7 +166,7 @@ pub fn new_json_grammar_fsm() JsonGrammarFsm {
 
 pub fn (f &JsonGrammarFsm) complete() bool {
 	if !f.started || f.in_string || f.escaped || f.unicode_hex_rem > 0
-		|| f.await_low_surrogate != 0 || f.depth != 0 {
+		|| f.await_low_surrogate != 0 || f.utf8_rem != 0 || f.depth != 0 {
 		return false
 	}
 	if f.expect == .done {
@@ -308,6 +311,15 @@ fn (mut f JsonGrammarFsm) start_value_byte(ch u8) bool {
 // feed_byte advances the PDA by a single UTF-8 byte without any heap allocations.
 pub fn (mut f JsonGrammarFsm) feed_byte(ch u8) bool {
 	if f.in_string {
+		if f.utf8_rem > 0 {
+			if ch < f.utf8_min_b || ch > f.utf8_max_b {
+				return false
+			}
+			f.utf8_min_b = 0x80
+			f.utf8_max_b = 0xBF
+			f.utf8_rem--
+			return true
+		}
 		if f.unicode_hex_rem > 0 {
 			nib := json_hex_nibble(ch)
 			if nib < 0 {
@@ -384,6 +396,26 @@ pub fn (mut f JsonGrammarFsm) feed_byte(ch u8) bool {
 		}
 		if ch < 0x20 {
 			return false
+		}
+		if ch >= 0x80 {
+			if (ch & 0xC0) == 0x80 {
+				return false
+			}
+			if ch >= 0xC2 && ch <= 0xDF {
+				f.utf8_rem = 1
+				f.utf8_min_b = 0x80
+				f.utf8_max_b = 0xBF
+			} else if ch >= 0xE0 && ch <= 0xEF {
+				f.utf8_rem = 2
+				f.utf8_min_b = if ch == 0xE0 { u8(0xA0) } else { u8(0x80) }
+				f.utf8_max_b = if ch == 0xED { u8(0x9F) } else { u8(0xBF) }
+			} else if ch >= 0xF0 && ch <= 0xF4 {
+				f.utf8_rem = 3
+				f.utf8_min_b = if ch == 0xF0 { u8(0x90) } else { u8(0x80) }
+				f.utf8_max_b = if ch == 0xF4 { u8(0x8F) } else { u8(0xBF) }
+			} else {
+				return false
+			}
 		}
 		return true
 	}
@@ -541,6 +573,11 @@ pub fn (f &JsonGrammarFsm) pda_state_signature() u64 {
 	flags |= u64(f.num.bitmask()) << 16
 	flags |= u64(f.await_low_surrogate) << 24
 	flags |= u64(f.unicode_val) << 28
+	if f.utf8_rem > 0 {
+		flags |= u64(f.utf8_rem) << 44
+		flags |= u64(f.utf8_min_b) << 48
+		flags |= u64(f.utf8_max_b) << 56
+	}
 	h ^= flags
 	h *= prime
 	return h

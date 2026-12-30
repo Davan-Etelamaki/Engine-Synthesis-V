@@ -289,21 +289,26 @@ struct AhoCorasickNode {
 mut:
 	next     [256]int
 	fail     int
-	depth    int
 	out_pat  int = -1
 	dict_out int = -1
 }
 
-// AhoCorasickMatcher performs single-pass leftmost-longest added-token matching.
+// AhoCorasickMatcher performs linear-time O(N) leftmost-longest added-token
+// matching using a reversed byte-level Aho-Corasick DFA: a single right-to-left
+// pass finds the longest pattern starting at every byte offset with zero rewind,
+// followed by a single left-to-right greedy emission pass.
 pub struct AhoCorasickMatcher {
 pub:
 	patterns []AddedTokenPattern
 mut:
-	nodes []AhoCorasickNode
+	rev_nodes []AhoCorasickNode
 }
 
-// new_aho_corasick_matcher compiles patterns into a byte-level Aho-Corasick DFA
-// with failure and dictionary-suffix links.
+const aho_corasick_max_nodes = 65536
+
+// new_aho_corasick_matcher compiles reversed patterns into a byte-level
+// Aho-Corasick DFA with failure and dictionary-suffix links so dict_out at each
+// reversed position yields the longest pattern starting at that offset.
 pub fn new_aho_corasick_matcher(patterns []AddedTokenPattern) !AhoCorasickMatcher {
 	if patterns.len == 0 {
 		return error('patterns must be non-empty')
@@ -314,13 +319,14 @@ pub fn new_aho_corasick_matcher(patterns []AddedTokenPattern) !AhoCorasickMatche
 			return error('pattern ${idx} must be non-empty')
 		}
 		mut cur := 0
-		for i in 0 .. pat.text.len {
+		for i := pat.text.len - 1; i >= 0; i-- {
 			b := int(pat.text[i])
 			if nodes[cur].next[b] == 0 {
-				next_id := nodes.len
-				nodes << AhoCorasickNode{
-					depth: nodes[cur].depth + 1
+				if nodes.len >= aho_corasick_max_nodes {
+					return error('AhoCorasickMatcher node cap reached (${aho_corasick_max_nodes})')
 				}
+				next_id := nodes.len
+				nodes << AhoCorasickNode{}
 				nodes[cur].next[b] = next_id
 			}
 			cur = nodes[cur].next[b]
@@ -359,73 +365,56 @@ pub fn new_aho_corasick_matcher(patterns []AddedTokenPattern) !AhoCorasickMatche
 		}
 	}
 	return AhoCorasickMatcher{
-		patterns: patterns.clone()
-		nodes:    nodes
+		patterns:  patterns.clone()
+		rev_nodes: nodes
 	}
 }
 
-// find_all_leftmost_longest scans text and emits non-overlapping matches under
-// exact leftmost-longest tie-breaking semantics.
+// find_all_leftmost_longest scans text in strict O(N) time and emits
+// non-overlapping matches under exact leftmost-longest tie-breaking semantics.
 pub fn (m &AhoCorasickMatcher) find_all_leftmost_longest(text string) []AddedTokenMatch {
-	mut matches := []AddedTokenMatch{}
-	mut i := 0
+	if text.len == 0 || m.patterns.len == 0 || m.rev_nodes.len == 0 {
+		return []AddedTokenMatch{}
+	}
+	// Pass 1 (right-to-left, strictly 1 DFA transition per byte): dict_out gives
+	// the longest pattern in m.patterns starting at offset i. Store hits sparsely
+	// in descending offset order so match-free scans perform zero heap allocations
+	// and a single trailing hit takes O(1) memory instead of O(text.len).
+	mut hit_pos := []int{}
+	mut hit_pat := []int{}
 	mut state := 0
-	mut pending_found := false
-	mut pending_start := 0
-	mut pending_end := 0
-	mut pending_pat := -1
-
-	for i < text.len {
-		b := int(text[i])
-		state = m.nodes[state].next[b]
-
-		// If we already have a pending match and the current automaton prefix
-		// can no longer start at or before pending_start, finalize it now.
-		if pending_found && (i + 1 - m.nodes[state].depth) > pending_start {
-			matches << AddedTokenMatch{
-				start:      pending_start
-				end:        pending_end
-				pattern_id: pending_pat
-				token_id:   m.patterns[pending_pat].token_id
-			}
-			resume := pending_end
-			pending_found = false
-			pending_pat = -1
-			state = 0
-			i = resume
+	for i := text.len - 1; i >= 0; i-- {
+		state = m.rev_nodes[state].next[int(text[i])]
+		pat_id := m.rev_nodes[state].dict_out
+		if pat_id != -1 {
+			hit_pos << i
+			hit_pat << pat_id
+		}
+	}
+	if hit_pos.len == 0 {
+		return []AddedTokenMatch{}
+	}
+	// Pass 2 (left-to-right over descending hits, <= #hits steps): greedily emit
+	// non-overlapping matches with zero backtracking or rewind.
+	mut matches := []AddedTokenMatch{}
+	mut next_free := 0
+	for h := hit_pos.len - 1; h >= 0; h-- {
+		pos := hit_pos[h]
+		if pos < next_free {
 			continue
 		}
-
-		// Inspect any match ending at i (preferring the longest pattern ending at i).
-		pat_id := m.nodes[state].dict_out
-		if pat_id != -1 {
-			m_len := m.patterns[pat_id].text.len
-			m_start := i + 1 - m_len
-			m_end := i + 1
-			if !pending_found || m_start < pending_start
-				|| (m_start == pending_start && m_end > pending_end) {
-				pending_found = true
-				pending_start = m_start
-				pending_end = m_end
-				pending_pat = pat_id
+		pid := hit_pat[h]
+		if pid >= 0 && pid < m.patterns.len {
+			pat_len := m.patterns[pid].text.len
+			if pat_len > 0 && pat_len <= text.len - pos {
+				matches << AddedTokenMatch{
+					start:      pos
+					end:        pos + pat_len
+					pattern_id: pid
+					token_id:   m.patterns[pid].token_id
+				}
+				next_free = pos + pat_len
 			}
-		}
-		i++
-
-		// At end-of-input, flush any pending match and resume scanning if
-		// trailing bytes remain after pending_end.
-		if i == text.len && pending_found {
-			matches << AddedTokenMatch{
-				start:      pending_start
-				end:        pending_end
-				pattern_id: pending_pat
-				token_id:   m.patterns[pending_pat].token_id
-			}
-			resume := pending_end
-			pending_found = false
-			pending_pat = -1
-			state = 0
-			i = resume
 		}
 	}
 	return matches

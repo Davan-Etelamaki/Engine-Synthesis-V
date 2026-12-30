@@ -1,5 +1,6 @@
 #include "es_kernels/kv_cache.h"
 #include "common/es_pdl.cuh"
+#include "common/es_nvfp4_4over6.cuh"
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -229,7 +230,7 @@ __global__ __launch_bounds__(QSA_THREADS) void qsa_fused_prepare_ring_f16_kernel
 
     // Compute per-token-head absmax for FP8 E4M3 quantization of K.
     const float k_amax = qsa_block_max(fabsf(k_rot), sh_red, d, head_dim);
-    const float k_scale = fmaxf(k_amax * (1.0f / 448.0f), 1e-6f);
+    const float k_scale = fmaxf(es_internal::es_fdiv448_rn_fast(k_amax), 1e-6f);
     if (d == 0) {
         k_out_scales[(int64_t)t * n_heads + h] = k_scale;
     }
@@ -252,7 +253,7 @@ __global__ __launch_bounds__(QSA_THREADS) void qsa_fused_prepare_ring_f16_kernel
         avg *= (1.0f / (float)QSA_COMPRESS_RATIO);
 
         const float b_amax = qsa_block_max(fabsf(avg), sh_red, d, head_dim);
-        const float b_scale = fmaxf(b_amax * (1.0f / 448.0f), 1e-6f);
+        const float b_scale = fmaxf(es_internal::es_fdiv448_rn_fast(b_amax), 1e-6f);
         if (d == 0) {
             k_block_scales[(int64_t)blk_id * n_heads + h] = b_scale;
         }
@@ -299,7 +300,7 @@ __global__ __launch_bounds__(QSA_THREADS) void qsa_compress_ring_blocks_kernel(
     avg *= (1.0f / (float)QSA_COMPRESS_RATIO);
 
     const float b_amax = qsa_block_max(fabsf(avg), sh_red, d, head_dim);
-    const float b_scale = fmaxf(b_amax * (1.0f / 448.0f), 1e-6f);
+    const float b_scale = fmaxf(es_internal::es_fdiv448_rn_fast(b_amax), 1e-6f);
     if (d == 0) {
         k_block_scales[(int64_t)blk_id * n_heads + h] = b_scale;
     }

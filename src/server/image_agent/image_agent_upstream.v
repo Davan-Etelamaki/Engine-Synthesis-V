@@ -24,6 +24,7 @@ const upstream_max_chunk_raw_bytes = i64(4) * 1024 * 1024
 pub const upstream_max_tool_calls_per_turn = 64
 const upstream_breaker_failure_threshold = 3
 const upstream_breaker_timeout_threshold = 2
+pub const upstream_breaker_timeout_min_duration_ns = i64(10) * 1_000_000_000
 pub const upstream_breaker_open_duration_ns = i64(15) * 1_000_000_000
 const upstream_sse_idle_timeout_ns = i64(30) * 1_000_000_000
 const upstream_max_stream_retries = 2
@@ -397,67 +398,92 @@ enum UpstreamBreakerState {
 
 pub struct UpstreamAvailabilityTracker {
 mut:
-	mu              sync.Mutex
-	open_until_ns   i64
-	probe_in_flight bool
-	probe_gen       u64
+	mu               sync.Mutex
+	open_until_ns    i64
+	probe_in_flight  bool
+	probe_gen        u64
+	breaker_gen      u64
+	timeout_fails    int
+	timeout_first_ns i64
 pub mut:
 	state             UpstreamBreakerState = .closed
 	consecutive_fails int
 }
 
-pub fn (mut t UpstreamAvailabilityTracker) allow_request_with_token(now_mono_ns i64) (bool, bool, u64) {
-	t.mu.@lock()
-	defer {
-		t.mu.unlock()
+fn next_breaker_gen(cur u64) u64 {
+	g := cur + 1
+	return if g == 0 { u64(1) } else { g }
+}
+
+fn (mut t UpstreamAvailabilityTracker) reset_closed_locked() {
+	if t.state != .closed {
+		t.breaker_gen = next_breaker_gen(t.breaker_gen)
 	}
+	t.state = .closed
+	t.consecutive_fails = 0
+	t.timeout_fails = 0
+	t.timeout_first_ns = 0
+	t.open_until_ns = 0
+	t.probe_in_flight = false
+}
+
+fn sat_add_i64(a i64, b i64) i64 {
+	max_v := i64(0x7fff_ffff_ffff_ffff)
+	if b > 0 && a > max_v - b {
+		return max_v
+	}
+	return a + b
+}
+
+pub fn (mut t UpstreamAvailabilityTracker) allow_request_with_gen(now_mono_ns i64) (bool, bool, u64, u64) {
+	t.mu.@lock()
+	defer { t.mu.unlock() }
 	if t.state == .closed {
-		return true, false, u64(0)
+		return true, false, u64(0), t.breaker_gen
 	}
 	if t.state == .open && now_mono_ns < t.open_until_ns {
-		return false, false, u64(0)
+		return false, false, u64(0), u64(0)
 	}
 	if t.state == .half_open && t.probe_in_flight {
-		return false, false, u64(0)
+		return false, false, u64(0), u64(0)
 	}
 	t.state = .half_open
 	t.probe_in_flight = true
-	t.probe_gen++
-	if t.probe_gen == 0 {
-		t.probe_gen = 1
-	}
-	return true, true, t.probe_gen
+	t.probe_gen = next_breaker_gen(t.probe_gen)
+	t.breaker_gen = next_breaker_gen(t.breaker_gen)
+	return true, true, t.probe_gen, t.breaker_gen
 }
 
 pub fn (mut t UpstreamAvailabilityTracker) release_probe_token(token u64) {
 	t.mu.@lock()
 	if t.state == .half_open && t.probe_in_flight && token != 0 && token == t.probe_gen {
 		t.probe_in_flight = false
+		t.breaker_gen = next_breaker_gen(t.breaker_gen)
 	}
 	t.mu.unlock()
 }
 
-pub fn (mut t UpstreamAvailabilityTracker) record_success() {
+pub fn (mut t UpstreamAvailabilityTracker) record_success_with_gen(admit_gen u64) {
 	t.mu.@lock()
-	t.state = .closed
-	t.consecutive_fails = 0
-	t.open_until_ns = 0
-	t.probe_in_flight = false
-	t.mu.unlock()
+	defer { t.mu.unlock() }
+	if admit_gen != t.breaker_gen {
+		return
+	}
+	if t.state == .half_open {
+		if !t.probe_in_flight {
+			return
+		}
+	} else if t.state != .closed {
+		return
+	}
+	t.reset_closed_locked()
 }
 
-pub fn (mut t UpstreamAvailabilityTracker) record_failure(now_mono_ns i64, retry_after_ms i64) {
-	t.record_failure_kind(now_mono_ns, retry_after_ms, .transient_5xx)
-}
-
-pub fn (mut t UpstreamAvailabilityTracker) record_failure_kind(now_mono_ns i64, retry_after_ms i64, kind UpstreamFailureKind) {
-	t.record_failure_kind_with_token(now_mono_ns, retry_after_ms, kind, u64(0))
-}
-
-pub fn (mut t UpstreamAvailabilityTracker) record_failure_kind_with_token(now_mono_ns i64, retry_after_ms i64, kind UpstreamFailureKind, token u64) {
+pub fn (mut t UpstreamAvailabilityTracker) record_failure_kind_with_token_and_gen(now_mono_ns i64, retry_after_ms i64, kind UpstreamFailureKind, token u64, admit_gen u64) {
 	t.mu.@lock()
-	defer {
-		t.mu.unlock()
+	defer { t.mu.unlock() }
+	if admit_gen != t.breaker_gen {
+		return
 	}
 	if t.state == .half_open {
 		if token == 0 || !t.probe_in_flight || token != t.probe_gen {
@@ -465,12 +491,28 @@ pub fn (mut t UpstreamAvailabilityTracker) record_failure_kind_with_token(now_mo
 		}
 		t.probe_in_flight = false
 		if kind == .caller_cancel || kind == .validation {
+			t.breaker_gen = next_breaker_gen(t.breaker_gen)
 			return
 		}
 	} else if kind == .caller_cancel || kind == .validation {
 		return
 	}
-	t.consecutive_fails++
+	if kind == .timeout {
+		// timeout_fails/timeout_first_ns intentionally do not decay between timeouts;
+		// only a valid same-epoch success (or clock rollback) resets the window.
+		// Ignore negative timestamps for streak accounting so a negative first timeout
+		// never arms timeout_first_ns == 0 with timeout_fails == 1.
+		if now_mono_ns >= 0 {
+			if t.timeout_fails == 0 || now_mono_ns < t.timeout_first_ns {
+				t.timeout_first_ns = now_mono_ns
+				t.timeout_fails = 1
+			} else {
+				t.timeout_fails++
+			}
+		}
+	} else {
+		t.consecutive_fails++
+	}
 	ra_ns := if retry_after_ms > 0 {
 		ra_clamped := if retry_after_ms > upstream_retry_after_max_ms {
 			upstream_retry_after_max_ms
@@ -481,19 +523,30 @@ pub fn (mut t UpstreamAvailabilityTracker) record_failure_kind_with_token(now_mo
 	} else {
 		i64(0)
 	}
-	threshold := match kind {
-		.persistent_auth_cfg { 1 }
-		.timeout { upstream_breaker_timeout_threshold }
-		else { upstream_breaker_failure_threshold }
+	timeout_span_ok := now_mono_ns >= 0 && now_mono_ns >= t.timeout_first_ns
+		&& u64(now_mono_ns - t.timeout_first_ns) >= u64(upstream_breaker_timeout_min_duration_ns)
+	should_open := t.state == .half_open || ra_ns > 0 || match kind {
+		.persistent_auth_cfg { true }
+		.timeout { t.timeout_fails >= upstream_breaker_timeout_threshold && timeout_span_ok }
+		else { t.consecutive_fails >= upstream_breaker_failure_threshold }
 	}
-	if t.state == .half_open || t.consecutive_fails >= threshold || ra_ns > 0 {
+	if should_open {
 		dur := if ra_ns > upstream_breaker_open_duration_ns {
 			ra_ns
 		} else {
 			upstream_breaker_open_duration_ns
 		}
-		t.state = .open
-		t.open_until_ns = now_mono_ns + dur
+		eff_now := if now_mono_ns < 0 { i64(0) } else { now_mono_ns }
+		cand := sat_add_i64(eff_now, dur)
+		if t.state == .open {
+			if cand > t.open_until_ns {
+				t.open_until_ns = cand
+			}
+		} else {
+			t.state = .open
+			t.open_until_ns = cand
+			t.breaker_gen = next_breaker_gen(t.breaker_gen)
+		}
 	}
 }
 
@@ -527,6 +580,13 @@ struct UpstreamAttemptOutcome {
 	retry_after_ms i64
 	http_status    int
 	last_event_seq u64
+}
+
+fn attempt_err(emitted bool, last_seq u64, code string) (UpstreamAttemptOutcome, string) {
+	return UpstreamAttemptOutcome{
+		emitted_output: emitted
+		last_event_seq: last_seq
+	}, code
 }
 
 fn allowlisted_upstream_error_code(raw string) string {
@@ -1013,22 +1073,13 @@ fn stream_agent_turn_http_once(target prompt_assist.PromptAssistUrl, api_key str
 	for {
 		now_ns := time.sys_mono_now()
 		if now_ns >= deadline_ns {
-			return UpstreamAttemptOutcome{
-				emitted_output: emitted_flag[0]
-				last_event_seq: cursor.last_seq
-			}, 'turn_deadline_exceeded'
+			return attempt_err(emitted_flag[0], cursor.last_seq, 'turn_deadline_exceeded')
 		}
 		if now_ns - last_data_ns >= upstream_sse_idle_timeout_ns {
-			return UpstreamAttemptOutcome{
-				emitted_output: emitted_flag[0]
-				last_event_seq: cursor.last_seq
-			}, err_invalid_stream_idle_timeout
+			return attempt_err(emitted_flag[0], cursor.last_seq, err_invalid_stream_idle_timeout)
 		}
 		if infra.is_tcp_peer_closed(client_conn) || (epoch_fn != unsafe { nil } && epoch_fn() != entry_epoch) {
-			return UpstreamAttemptOutcome{
-				emitted_output: emitted_flag[0]
-				last_event_seq: cursor.last_seq
-			}, 'client_disconnected'
+			return attempt_err(emitted_flag[0], cursor.last_seq, 'client_disconnected')
 		}
 		n := if use_ssl {
 			ssl_conn.read(mut buf) or {
@@ -1039,10 +1090,7 @@ fn stream_agent_turn_http_once(target prompt_assist.PromptAssistUrl, api_key str
 				if err is io.Eof || msg.contains('eof') || msg == 'none' {
 					break
 				}
-				return UpstreamAttemptOutcome{
-					emitted_output: emitted_flag[0]
-					last_event_seq: cursor.last_seq
-				}, 'upstream_stream_error'
+				return attempt_err(emitted_flag[0], cursor.last_seq, 'upstream_stream_error')
 			}
 		} else {
 			up_conn.read(mut buf) or {
@@ -1053,10 +1101,7 @@ fn stream_agent_turn_http_once(target prompt_assist.PromptAssistUrl, api_key str
 				if err is io.Eof || msg.contains('eof') || msg == 'none' {
 					break
 				}
-				return UpstreamAttemptOutcome{
-					emitted_output: emitted_flag[0]
-					last_event_seq: cursor.last_seq
-				}, 'upstream_stream_error'
+				return attempt_err(emitted_flag[0], cursor.last_seq, 'upstream_stream_error')
 			}
 		}
 		if n <= 0 {
@@ -1065,10 +1110,7 @@ fn stream_agent_turn_http_once(target prompt_assist.PromptAssistUrl, api_key str
 		last_data_ns = time.sys_mono_now()
 		total_read += i64(n)
 		if total_read > upstream_max_content_length_bytes {
-			return UpstreamAttemptOutcome{
-				emitted_output: emitted_flag[0]
-				last_event_seq: cursor.last_seq
-			}, 'upstream_stream_too_large'
+			return attempt_err(emitted_flag[0], cursor.last_seq, 'upstream_stream_too_large')
 		}
 		pending_buf << buf[..n]
 		if !hdr_done {
@@ -1121,10 +1163,7 @@ fn stream_agent_turn_http_once(target prompt_assist.PromptAssistUrl, api_key str
 			chunk_buf << pending_buf
 			pending_buf.clear()
 			if i64(chunk_buf.len - chunk_off) > upstream_max_chunk_raw_bytes {
-				return UpstreamAttemptOutcome{
-					emitted_output: emitted_flag[0]
-					last_event_seq: cursor.last_seq
-				}, err_invalid_stream_bad_framing
+				return attempt_err(emitted_flag[0], cursor.last_seq, err_invalid_stream_bad_framing)
 			}
 			for {
 				avail := chunk_buf.len - chunk_off
@@ -1134,10 +1173,7 @@ fn stream_agent_turn_http_once(target prompt_assist.PromptAssistUrl, api_key str
 					}
 					if chunk_buf[chunk_off + chunk_rem] != `\r`
 						|| chunk_buf[chunk_off + chunk_rem + 1] != `\n` {
-						return UpstreamAttemptOutcome{
-							emitted_output: emitted_flag[0]
-							last_event_seq: cursor.last_seq
-						}, err_invalid_stream_bad_framing
+						return attempt_err(emitted_flag[0], cursor.last_seq, err_invalid_stream_bad_framing)
 					}
 					line_buf << chunk_buf[chunk_off..chunk_off + chunk_rem]
 					chunk_off += chunk_rem + 2
@@ -1162,18 +1198,12 @@ fn stream_agent_turn_http_once(target prompt_assist.PromptAssistUrl, api_key str
 					}
 					sz_str := chunk_buf[chunk_off..nl].bytestr().all_before(';').trim_space()
 					if sz_str.len == 0 {
-						return UpstreamAttemptOutcome{
-							emitted_output: emitted_flag[0]
-							last_event_seq: cursor.last_seq
-						}, err_invalid_stream_bad_framing
+						return attempt_err(emitted_flag[0], cursor.last_seq, err_invalid_stream_bad_framing)
 					}
 					mut sz := 0
 					for ch in sz_str.to_lower().bytes() {
 						if sz > (0x7fffffff >> 4) {
-							return UpstreamAttemptOutcome{
-								emitted_output: emitted_flag[0]
-								last_event_seq: cursor.last_seq
-							}, err_invalid_stream_bad_framing
+							return attempt_err(emitted_flag[0], cursor.last_seq, err_invalid_stream_bad_framing)
 						}
 						sz <<= 4
 						if ch >= `0` && ch <= `9` {
@@ -1181,10 +1211,7 @@ fn stream_agent_turn_http_once(target prompt_assist.PromptAssistUrl, api_key str
 						} else if ch >= `a` && ch <= `f` {
 							sz |= int(ch - `a`) + 10
 						} else {
-							return UpstreamAttemptOutcome{
-								emitted_output: emitted_flag[0]
-								last_event_seq: cursor.last_seq
-							}, err_invalid_stream_bad_framing
+							return attempt_err(emitted_flag[0], cursor.last_seq, err_invalid_stream_bad_framing)
 						}
 					}
 					chunk_off = nl + 2
@@ -1236,16 +1263,10 @@ fn stream_agent_turn_http_once(target prompt_assist.PromptAssistUrl, api_key str
 						ok := process_upstream_sse_event_data_ex(data_val, turn, mut reasoning_sb, mut
 							content_sb, mut tc_builders, mut slot_redirects, mut finish_reason_out, mut
 							emitted_flag, mut client_conn) or {
-							return UpstreamAttemptOutcome{
-								emitted_output: emitted_flag[0]
-								last_event_seq: cursor.last_seq
-							}, err.msg()
+							return attempt_err(emitted_flag[0], cursor.last_seq, err.msg())
 						}
 						if !ok {
-							return UpstreamAttemptOutcome{
-								emitted_output: emitted_flag[0]
-								last_event_seq: cursor.last_seq
-							}, 'client_disconnected'
+							return attempt_err(emitted_flag[0], cursor.last_seq, 'client_disconnected')
 						}
 					}
 				} else {
@@ -1271,16 +1292,10 @@ fn stream_agent_turn_http_once(target prompt_assist.PromptAssistUrl, api_key str
 		}
 	}
 	if !hdr_done {
-		return UpstreamAttemptOutcome{
-			emitted_output: emitted_flag[0]
-			last_event_seq: cursor.last_seq
-		}, err_invalid_stream_unexpected_eof
+		return attempt_err(emitted_flag[0], cursor.last_seq, err_invalid_stream_unexpected_eof)
 	}
 	if (is_chunked && !chunk_eof) || (has_content_len && !is_chunked && body_bytes_read < expected_content_len) {
-		return UpstreamAttemptOutcome{
-			emitted_output: emitted_flag[0]
-			last_event_seq: cursor.last_seq
-		}, err_invalid_stream_unexpected_eof
+		return attempt_err(emitted_flag[0], cursor.last_seq, err_invalid_stream_unexpected_eof)
 	}
 	tail_line := if line_off < line_buf.len {
 		line_buf[line_off..].bytestr().trim_space()
@@ -1298,16 +1313,10 @@ fn stream_agent_turn_http_once(target prompt_assist.PromptAssistUrl, api_key str
 			ok := process_upstream_sse_event_data_ex(data_val, turn, mut reasoning_sb, mut
 				content_sb, mut tc_builders, mut slot_redirects, mut finish_reason_out, mut
 				emitted_flag, mut client_conn) or {
-				return UpstreamAttemptOutcome{
-					emitted_output: emitted_flag[0]
-					last_event_seq: cursor.last_seq
-				}, err.msg()
+				return attempt_err(emitted_flag[0], cursor.last_seq, err.msg())
 			}
 			if !ok {
-				return UpstreamAttemptOutcome{
-					emitted_output: emitted_flag[0]
-					last_event_seq: cursor.last_seq
-				}, 'client_disconnected'
+				return attempt_err(emitted_flag[0], cursor.last_seq, 'client_disconnected')
 			}
 		}
 	}
@@ -1375,7 +1384,7 @@ pub fn stream_agent_turn_http_with_retry_cb(target prompt_assist.PromptAssistUrl
 		if now_ns >= deadline_ns {
 			return error('turn_deadline_exceeded')
 		}
-		allowed, is_probe, tok := breaker.allow_request_with_token(now_ns)
+		allowed, is_probe, tok, admit_gen := breaker.allow_request_with_gen(now_ns)
 		if !allowed {
 			return error('upstream_circuit_open')
 		}
@@ -1387,19 +1396,15 @@ pub fn stream_agent_turn_http_with_retry_cb(target prompt_assist.PromptAssistUrl
 			last_seq = outcome.last_event_seq
 		}
 		if err_code.len == 0 {
-			breaker.record_success()
+			breaker.record_success_with_gen(admit_gen)
 			probe_held = false
 			probe_tok = 0
 			return outcome.res
 		}
 		info := classify_upstream_error(outcome.http_status, err_code, outcome.retry_after_ms)
 		fkind := classify_upstream_failure_kind(info)
-		if fkind == .transient_5xx && !probe_held {
-			breaker.record_failure(time.sys_mono_now(), info.retry_after_ms)
-		} else {
-			breaker.record_failure_kind_with_token(time.sys_mono_now(), info.retry_after_ms,
-				fkind, probe_tok)
-		}
+		breaker.record_failure_kind_with_token_and_gen(time.sys_mono_now(), info.retry_after_ms,
+			fkind, probe_tok, admit_gen)
 		probe_held = false
 		probe_tok = 0
 		max_retries := upstream_retry_cap_for_kind(fkind)

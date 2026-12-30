@@ -18,6 +18,7 @@ LOCK_FILE=""
 WK_SOCK=""
 SYSTEMD_UNIT=""
 SYSTEMD_UNIT_SET=0
+VERIFIER_MODE="all"
 DEFAULT_SYSTEMD_UNIT="engine-synthesis-prod.service"
 ACTIVE_SYSTEMD_UNIT=""
 URL="http://127.0.0.1:8888"
@@ -46,35 +47,33 @@ Usage: promote_prod.sh (--stamp-receipt|--swap|--check|--diff|--self-test) [OPTI
   --systemd-unit NAME  Managed systemd --user unit (auto-detected if engine-synthesis-prod.service is active)
   --url URL            Target server base URL (default: http://127.0.0.1:8888)
   --extra-args "ARGS"  Space-delimited extra flags (repeatable)
+  --verifier-mode MODE Post-swap e2e_verify mode: all (default) or prod-matrix
   -h, --help           Show this help
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
 	case "$1" in
-		--repo) REPO_ROOT="$2"; shift 2 ;;
 		--stamp-receipt) MODE="stamp"; shift ;;
 		--swap) MODE="swap"; shift ;;
 		--check) CHECK_ONLY=1; shift ;;
 		--diff) DIFF_ONLY=1; shift ;;
 		--self-test) MODE="self_test"; shift ;;
-		--model-dir) MODEL_DIR="$2"; shift 2 ;;
-		--log) LOG_FILE="$2"; shift 2 ;;
-		--pid-file) PID_FILE="$2"; shift 2 ;;
-		--lock-file) LOCK_FILE="$2"; shift 2 ;;
-		--wk-sock) WK_SOCK="$2"; shift 2 ;;
-		--systemd-unit)
-			[[ $# -ge 2 ]] || { echo "ERROR: --systemd-unit requires a value" >&2; exit 2; }
-			SYSTEMD_UNIT="$2"
-			SYSTEMD_UNIT_SET=1
-			shift 2
-			;;
-		--url) URL="$2"; shift 2 ;;
-		--extra-args)
-			read -r -a _parts <<< "$2"
-			(( ${#_parts[@]} > 0 )) && EXTRA_ARGS+=("${_parts[@]}")
-			shift 2
-			;;
+		--repo|--model-dir|--log|--pid-file|--lock-file|--wk-sock|--systemd-unit|--url|--extra-args|--verifier-mode)
+			[[ $# -ge 2 ]] || { echo "ERROR: $1 requires a value" >&2; exit 2; }
+			case "$1" in
+				--repo) REPO_ROOT="$2" ;;
+				--model-dir) MODEL_DIR="$2" ;;
+				--log) LOG_FILE="$2" ;;
+				--pid-file) PID_FILE="$2" ;;
+				--lock-file) LOCK_FILE="$2" ;;
+				--wk-sock) WK_SOCK="$2" ;;
+				--systemd-unit) SYSTEMD_UNIT="$2"; SYSTEMD_UNIT_SET=1 ;;
+				--url) URL="$2" ;;
+				--extra-args) read -r -a _parts <<< "$2"; (( ${#_parts[@]} > 0 )) && EXTRA_ARGS+=("${_parts[@]}") ;;
+				--verifier-mode) [[ "$2" == "all" || "$2" == "prod-matrix" ]] || { echo "ERROR: --verifier-mode must be all or prod-matrix" >&2; exit 2; }; VERIFIER_MODE="$2" ;;
+			esac
+			shift 2 ;;
 		-h|--help) usage; exit 0 ;;
 		*) echo "Unknown option: $1" >&2; exit 2 ;;
 	esac
@@ -717,7 +716,7 @@ do_check_diff() {
 		printf '[FAIL] missing release_risk_gate.sh (%s)\n' "$risk_gate" >&2
 		rc=1
 	else
-		gate_out="$(bash "$risk_gate" --repo "$repo" 2>&1)" || gate_rc=$?
+		gate_out="$(bash "$risk_gate" --phase pre-swap --repo "$repo" 2>&1)" || gate_rc=$?
 		if (( gate_rc != 0 )); then
 			printf '[FAIL] release_risk_gate.sh would block promotion (rc=%d): %s\n' "$gate_rc" "$gate_out" >&2
 			rc=1
@@ -737,7 +736,7 @@ do_swap() {
 	risk_gate="${repo}/scripts/gates/release_integrity/release_risk_gate.sh"
 	[[ -f "$risk_gate" ]] || risk_gate="${SCRIPT_DIR}/gates/release_integrity/release_risk_gate.sh"
 	[[ -f "$risk_gate" ]] || { echo "ERROR: missing release_risk_gate.sh (${risk_gate})" >&2; return 1; }
-	bash "$risk_gate" --repo "$repo" || { echo "ERROR: release_risk_gate.sh blocked promotion" >&2; return 1; }
+	bash "$risk_gate" --phase pre-swap --repo "$repo" || { echo "ERROR: release_risk_gate.sh blocked promotion" >&2; return 1; }
 	[[ -n "$WK_SOCK" && -S "$WK_SOCK" ]] || { echo "ERROR: --wk-sock must point to an existing UNIX socket (got '${WK_SOCK}')" >&2; return 1; }
 	ACTIVE_SYSTEMD_UNIT="$(detect_systemd_unit)" || det_rc=$?
 	if (( det_rc == 2 )); then
@@ -785,13 +784,22 @@ do_swap() {
 	printf '[SWAP] launched new engine-synthesis pid=%s\n' "$new_pid"
 	wait_for_health "$new_pid" || { rollback_and_restart "$repo" "$new_pid" "$new_boot" "$new_ticks"; return 1; }
 	verifier="${repo}/scripts/e2e_verify.sh"
-	[[ -f "$verifier" ]] || verifier="${SCRIPT_DIR}/e2e_verify.sh"
-	bash "$verifier" --url "$URL" --prod-matrix || { rollback_and_restart "$repo" "$new_pid" "$new_boot" "$new_ticks"; return 1; }
+	if [[ ! -f "$verifier" ]]; then
+		echo "ERROR: missing ${verifier} (refusing fallback to mismatched repo)" >&2
+		rollback_and_restart "$repo" "$new_pid" "$new_boot" "$new_ticks"
+		return 1
+	fi
+	API_KEY="${API_KEY:-${ESV_API_KEY:-${EXL3_API_KEY:-}}}" bash "$verifier" --url "$URL" "--${VERIFIER_MODE}" || { rollback_and_restart "$repo" "$new_pid" "$new_boot" "$new_ticks"; return 1; }
 	xid_after="$(snapshot_dmesg_xids)"
 	if [[ "$xid_before" != "unavailable" && "$xid_after" != "unavailable" ]]; then
 		new_xids=$((xid_after - xid_before))
 		if (( new_xids > 0 )); then
 			echo "ERROR: detected ${new_xids} new NVIDIA Xid events during promotion" >&2
+			if [[ "$VERIFIER_MODE" == "all" ]]; then
+				rm -f "${repo}/.reviews/latest_e2e_receipt.json"
+			else
+				rm -f "${repo}/.reviews/latest_e2e_prod_matrix_receipt.json"
+			fi
 			rollback_and_restart "$repo" "$new_pid" "$new_boot" "$new_ticks"
 			return 1
 		fi

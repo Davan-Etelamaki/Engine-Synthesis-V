@@ -6,9 +6,17 @@ module security
 import config
 import contracts
 import crypto.sha256
+import crypto.subtle
 import encoding.base64
 import net.http
 import sync
+
+fn shred_bytes(mut buf []u8) {
+	if buf.len == 0 {
+		return
+	}
+	subtle.secure_zero(mut buf)
+}
 
 // ServerAuthConfig carries pre-resolved authentication and signing inputs from main.
 pub struct ServerAuthConfig {

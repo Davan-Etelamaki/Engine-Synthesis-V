@@ -194,10 +194,65 @@ pub fn parse_dflash_config_json(txt string, host_pinned_codebooks bool) !DFlashC
 		seen_lids[lid] = true
 		target_ids << lid
 	}
+	has_explicit_num_layers := 'num_hidden_layers' in sub || 'num_hidden_layers' in root
+	num_layers := if 'num_hidden_layers' in sub {
+		json_strict_int(sub['num_hidden_layers'] or {
+			return error('dflash config field "num_hidden_layers" is missing value')
+		}, 'num_hidden_layers', 1)!
+	} else if 'num_hidden_layers' in root {
+		json_strict_int(root['num_hidden_layers'] or {
+			return error('dflash config field "num_hidden_layers" is missing value')
+		}, 'num_hidden_layers', 1)!
+	} else {
+		5
+	}
+	// Follow the same sub -> root precedence as target_layer_ids and json_*_fallback:
+	// when dflash_config defines layer_types it overrides root; otherwise fall back to root.
+	if 'layer_types' in sub || 'layer_types' in root {
+		raw_lt := if 'layer_types' in sub {
+			sub['layer_types'] or {
+				return error('dflash config field "layer_types" is missing value')
+			}
+		} else {
+			root['layer_types'] or {
+				return error('dflash config field "layer_types" is missing value')
+			}
+		}
+		if raw_lt !is []json2.Any {
+			return error('dflash config field "layer_types" must be an array of strings')
+		}
+		lt_arr := raw_lt.as_array()
+		if has_explicit_num_layers && lt_arr.len != num_layers {
+			return error('dflash config layer_types length (${lt_arr.len}) must match num_hidden_layers (${num_layers})')
+		}
+		mut has_full := false
+		mut has_swa := false
+		for idx, item in lt_arr {
+			lt := match item {
+				string { item.trim_space().to_lower() }
+				else { return error('dflash config field "layer_types[${idx}]" must be a string') }
+			}
+			match lt {
+				'full_attention' {
+					has_full = true
+				}
+				'sliding_attention', 'sliding_window', 'sliding_window_attention', 'local_attention',
+				'swa' {
+					has_swa = true
+				}
+				else {
+					return error('dflash config unsupported layer_types[${idx}]: "${lt}"')
+				}
+			}
+		}
+		if has_swa && has_full {
+			return error('dflash config mixed sliding_window and full_attention layer_types are not supported until multi-group draft KV and per-layer is_causal are wired')
+		}
+	}
 	return DFlashConfig{
 		active:                true
 		kind:                  kind
-		num_hidden_layers:     json_int_fallback(sub, root, 'num_hidden_layers', 5)!
+		num_hidden_layers:     num_layers
 		hidden_size:           hidden_size
 		intermediate_size:     inter_size
 		num_attention_heads:   num_heads

@@ -820,12 +820,12 @@ _fv_run_gpu_tests_fast() {
 _fv_run_gpu_chain_lane() {
     local root="$1" v_bin="$2" vcache="$3" work_tmp="$4" jobs="$5" local_cuda_dir="$6" gpu_list_file="$7" gpu_count="$8" do_cuda_proofs="$9" mode="${10}" selftest_fixture="${11}" local_cuda_sha="${12:-}" max_tot="${13:-$5}"
     local fail_fast_file="${work_tmp}/fail_fast"
-    local grc=0 cprc=0
+    local grc=0 cprc=0 my_lane_pid="${BASHPID:-$$}"
     if [[ "${gpu_count}" -gt 0 ]]; then
         local tg0 tg1
         tg0="$(now_ms)"
         set +e
-        ESV_FV_WORK_TMP="${work_tmp}" ESV_FV_LANE_PID="${BASHPID:-$$}" ESV_FV_MAX_TOTAL="${max_tot}" \
+        ESV_FV_WORK_TMP="${work_tmp}" ESV_FV_LANE_PID="${my_lane_pid}" ESV_FV_MAX_TOTAL="${max_tot}" \
             _fv_run_gpu_tests_fast "${root}" "${v_bin}" "${vcache}" "${work_tmp}" "${jobs}" "${local_cuda_dir}" "${gpu_list_file}" "${local_cuda_sha}"
         grc=$?
         set -e
@@ -843,9 +843,9 @@ _fv_run_gpu_chain_lane() {
             set +e
             local cp_eff="${jobs}"
             if declare -F _fv_dynamic_spills_jobs >/dev/null 2>&1; then
-                cp_eff="$(_fv_dynamic_spills_jobs "${work_tmp}" "${BASHPID:-$$}" "${jobs}" "${max_tot}" "${max_tot}")"
+                cp_eff="$(_fv_dynamic_spills_jobs "${work_tmp}" "${my_lane_pid}" "${jobs}" "${max_tot}" "${max_tot}")"
             fi
-            run_cuda_proofs "${root}" "${cp_eff}" "${work_tmp}" "${local_cuda_dir}" "${local_cuda_sha}"
+            _fv_run_cuda_proofs_slots "${root}" "${jobs}" "${work_tmp}" "${local_cuda_dir}" "${local_cuda_sha}" "${max_tot}" "${my_lane_pid}" "${cp_eff}"
             cprc=$?
             set -e
             tcp1="$(now_ms)"
@@ -869,12 +869,12 @@ _fv_run_gpu_chain_lane() {
 }
 
 _fv_run_cuda_proofs_lane() {
-    local root="$1" work_tmp="$2" jobs="$3" local_cuda_dir="$4" local_cuda_sha="${5:-}"
+    local root="$1" work_tmp="$2" jobs="$3" local_cuda_dir="$4" local_cuda_sha="${5:-}" max_tot="${6:-$3}"
     local fail_fast_file="${work_tmp}/fail_fast"
-    local cprc=0 tcp0 tcp1
+    local cprc=0 tcp0 tcp1 my_lane_pid="${BASHPID:-$$}"
     tcp0="$(now_ms)"
     set +e
-    run_cuda_proofs "${root}" "${jobs}" "${work_tmp}" "${local_cuda_dir}" "${local_cuda_sha}"
+    _fv_run_cuda_proofs_slots "${root}" "${jobs}" "${work_tmp}" "${local_cuda_dir}" "${local_cuda_sha}" "${max_tot}" "${my_lane_pid}"
     cprc=$?
     set -e
     tcp1="$(now_ms)"

@@ -741,6 +741,12 @@ fn add_post_value_delim_bits(mut m [4]u64, fsm &dfa.JsonGrammarFsm) {
 pub fn json_fsm_allowed_bytes(fsm dfa.JsonGrammarFsm) [4]u64 {
 	mut m := [4]u64{}
 	if fsm.in_string {
+		if fsm.utf8_rem > 0 {
+			for b := int(fsm.utf8_min_b); b <= int(fsm.utf8_max_b); b++ {
+				set_byte_bit(mut m, u8(b))
+			}
+			return m
+		}
 		if fsm.unicode_hex_rem > 0 {
 			if fsm.await_low_surrogate == 3 {
 				if fsm.unicode_hex_rem == 4 {
@@ -792,11 +798,13 @@ pub fn json_fsm_allowed_bytes(fsm dfa.JsonGrammarFsm) [4]u64 {
 			set_byte_bit(mut m, `u`)
 			return m
 		}
-		// All bytes >= 0x20 are valid inside a JSON string (including `"` and `\`).
+		// Inside a JSON string (at a UTF-8 boundary), allow 0x20..0x7F (including `"` and `\`)
+		// plus valid RFC 3629 lead bytes 0xC2..0xF4 (excluding stray 0x80..0xBF, overlong
+		// 0xC0..0xC1, and invalid 0xF5..0xFF).
 		m[0] = u64(0xffffffff00000000)
 		m[1] = u64(0xffffffffffffffff)
-		m[2] = u64(0xffffffffffffffff)
-		m[3] = u64(0xffffffffffffffff)
+		m[2] = u64(0)
+		m[3] = u64(0x001ffffffffffffc)
 		return m
 	}
 

@@ -5,7 +5,6 @@ import crypto.hmac
 import crypto.pbkdf2
 import crypto.rand as crand
 import crypto.sha256
-import crypto.subtle
 import os
 import sync
 
@@ -20,8 +19,14 @@ import sync
 
 pub fn constant_time_eq(a string, b string) bool {
 	// Compare fixed-size SHA-256 digests so comparison avoids early length-mismatch return.
-	ha := sha256.sum256(a.bytes())
-	hb := sha256.sum256(b.bytes())
+	mut ab := a.bytes()
+	mut bb := b.bytes()
+	defer {
+		shred_bytes(mut ab)
+		shred_bytes(mut bb)
+	}
+	ha := sha256.sum256(ab)
+	hb := sha256.sum256(bb)
 	mut diff := u8(0)
 	for i := 0; i < 32; i++ {
 		diff |= ha[i] ^ hb[i]
@@ -30,7 +35,11 @@ pub fn constant_time_eq(a string, b string) bool {
 }
 
 pub fn sha256_hex_str(s string) string {
-	return sha256.hexhash(s)
+	mut sb := s.bytes()
+	defer {
+		shred_bytes(mut sb)
+	}
+	return sha256.sum256(sb).hex()
 }
 
 pub const min_named_admin_key_len = 32
@@ -493,7 +502,14 @@ pub fn (s &HmacCookieSigner) sign_session(user string, expires_unix i64) !string
 	if payload.len > hmac_cookie_max_payload_bytes {
 		return error('session cookie payload exceeds ${hmac_cookie_max_payload_bytes} bytes')
 	}
-	mac := hmac.new(s.secret.bytes(), payload.bytes(), sha256.sum, sha256.block_size)
+	mut key_bytes := s.secret.bytes()
+	defer {
+		shred_bytes(mut key_bytes)
+	}
+	mut mac := hmac.new(key_bytes, payload.bytes(), sha256.sum, sha256.block_size)
+	defer {
+		shred_bytes(mut mac)
+	}
 	return '${payload}.${mac.hex()}'
 }
 
@@ -508,13 +524,21 @@ pub fn (s &HmacCookieSigner) verify_session(cookie string, now_unix i64) bool {
 		return false
 	}
 	mut matched := false
-	expected := hmac.new(s.secret.bytes(), payload.bytes(), sha256.sum, sha256.block_size).hex()
+	mut key_bytes := s.secret.bytes()
+	mut exp_mac := hmac.new(key_bytes, payload.bytes(), sha256.sum, sha256.block_size)
+	shred_bytes(mut key_bytes)
+	expected := exp_mac.hex()
+	shred_bytes(mut exp_mac)
 	if constant_time_eq(sig, expected) {
 		matched = true
 	}
 	for prev in s.prev_secrets {
 		if prev.len >= 16 {
-			prev_exp := hmac.new(prev.bytes(), payload.bytes(), sha256.sum, sha256.block_size).hex()
+			mut prev_bytes := prev.bytes()
+			mut prev_mac := hmac.new(prev_bytes, payload.bytes(), sha256.sum, sha256.block_size)
+			shred_bytes(mut prev_bytes)
+			prev_exp := prev_mac.hex()
+			shred_bytes(mut prev_mac)
 			if constant_time_eq(sig, prev_exp) {
 				matched = true
 			}
@@ -701,13 +725,21 @@ fn (p &Spake2PairingSession) transcript_commitment_for_role(role PairingRole) !s
 	}
 	salt_in := 'esv-pairing-v2-salt|${p.client_nonce.len}:${p.client_nonce}|${p.server_nonce.len}:${p.server_nonce}|${p.service_name.len}:${p.service_name}|${p.port}|${tls_bind}'
 	salt := sha256.sum256(salt_in.bytes())
-	mut derived := pbkdf2.key(p.pin_code.bytes(), salt, pairing_kdf_iterations, 32, sha256.new())!
+	mut pin_bytes := p.pin_code.bytes()
 	defer {
-		subtle.secure_zero(mut derived)
+		shred_bytes(mut pin_bytes)
+	}
+	mut derived := pbkdf2.key(pin_bytes, salt, pairing_kdf_iterations, 32, sha256.new())!
+	defer {
+		shred_bytes(mut derived)
 	}
 	role_tag := if role == .server { 'server->client' } else { 'client->server' }
 	msg := 'esv-pairing-v2|${role_tag}|${p.client_nonce.len}:${p.client_nonce}|${p.server_nonce.len}:${p.server_nonce}|${p.service_name.len}:${p.service_name}|${p.port}|${tls_bind}'
-	return hmac.new(derived, msg.bytes(), sha256.sum, sha256.block_size).hex()
+	mut mac := hmac.new(derived, msg.bytes(), sha256.sum, sha256.block_size)
+	defer {
+		shred_bytes(mut mac)
+	}
+	return mac.hex()
 }
 
 pub fn (p &Spake2PairingSession) transcript_commitment() !string {
@@ -1031,7 +1063,11 @@ fn cuckoo_fingerprint(key []u8, nonce string, tag u8) u64 {
 	pre << tag
 	pre << u8(0)
 	pre << nonce.bytes()
-	d := hmac.new(key, pre, sha256.sum, sha256.block_size)
+	mut d := hmac.new(key, pre, sha256.sum, sha256.block_size)
+	defer {
+		shred_bytes(mut pre)
+		shred_bytes(mut d)
+	}
 	mut h0 := u64(0)
 	for i in 0 .. 8 {
 		h0 = (h0 << 8) | u64(d[i])

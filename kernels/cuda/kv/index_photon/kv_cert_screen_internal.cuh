@@ -79,7 +79,7 @@ __device__ __forceinline__ void cert_int8_encode_128(
             if (av > amax) amax = av;
         }
     }
-    const uint16_t scale_bits = (amax > 0.0f) ? fp16_ceil_nonneg_bits(amax / 127.0f) : 0u;
+    const uint16_t scale_bits = (amax > 0.0f) ? fp16_ceil_nonneg_bits(es_internal::es_fdiv127_rn_fast(amax)) : 0u;
     const float scale = __half2float(__ushort_as_half(scale_bits));
     const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
 
@@ -193,7 +193,7 @@ __device__ __forceinline__ void nvfp4_scaled_encode_128(
             if (av > row_amax) row_amax = av;
         }
     }
-    const float row_scale = (row_amax > 0.0f) ? (row_amax / (448.0f * 6.0f)) : 0.0f;
+    const float row_scale = (row_amax > 0.0f) ? es_internal::es_fdiv2688_rn_fast(row_amax) : 0.0f;
     const float inv_row = (row_scale > 0.0f) ? (1.0f / row_scale) : 0.0f;
     dst->row_scale = row_scale;
 

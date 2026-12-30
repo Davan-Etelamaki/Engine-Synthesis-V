@@ -131,6 +131,114 @@ fn test_wal_persistence_eviction_backfill_and_compact() {
 	assert s2.retrieve('k3') != none
 }
 
+fn test_validate_storage_key_hardening_and_tenant_prefix_boundary() {
+	tmp_dir := os.join_path(os.temp_dir(), 'v_mem_key_harden_${time.utc().unix_nano()}')
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	mut s := new_native_memory_store(tmp_dir) or { panic(err) }
+	defer {
+		s.close()
+	}
+	// Backslash, ASCII CTL/DEL, C1 CTL, bidi controls, and invalid UTF-8 must all fail closed.
+	mut bad_keys := [
+		'',
+		'/abs',
+		'../esc',
+		'a/../b',
+		'a//b',
+		'a/',
+		'.',
+		'./a',
+		'a/./b',
+		'a/.',
+		'a\\b',
+		'a\x00b',
+		'a\x07b',
+		'a\tb',
+		'a\nb',
+		'a\rb',
+		'a\x1fb',
+		'a\x7fb',
+		[u8(`a`), 0xc2, 0x80, `b`].bytestr(), // C1 U+0080
+		[u8(`a`), 0xc2, 0x9f, `b`].bytestr(), // C1 U+009F
+		[u8(`a`), 0xd8, 0x9c, `b`].bytestr(), // U+061C ALM
+		[u8(`a`), 0xe2, 0x80, 0x8e, `b`].bytestr(), // U+200E LRM
+		[u8(`a`), 0xe2, 0x80, 0x8f, `b`].bytestr(), // U+200F RLM
+		[u8(`a`), 0xe2, 0x80, 0xaa, `b`].bytestr(), // U+202A LRE
+		[u8(`a`), 0xe2, 0x80, 0xae, `b`].bytestr(), // U+202E RLO
+		[u8(`a`), 0xe2, 0x81, 0xa6, `b`].bytestr(), // U+2066 LRI
+		[u8(`a`), 0xe2, 0x81, 0xa9, `b`].bytestr(), // U+2069 PDI
+		[u8(0xc0), 0x80].bytestr(), // overlong 2-byte
+		[u8(0xe0), 0x80, 0xaf].bytestr(), // overlong 3-byte
+		[u8(0xf0), 0x80, 0x80, 0xaf].bytestr(), // overlong 4-byte
+		[u8(0xed), 0xa0, 0x80].bytestr(), // UTF-16 surrogate
+		[u8(0xf4), 0x90, 0x80, 0x80].bytestr(), // > U+10FFFF
+		[u8(0xe2), 0x80].bytestr(), // truncated sequence
+		[u8(0x80)].bytestr(), // stray continuation
+		[u8(0xff)].bytestr(), // invalid lead byte
+	]
+	for bad in bad_keys {
+		mut store_err := false
+		_ := s.store(MemoryRecord{
+			storage_key: bad
+			content:     'x'
+		}) or {
+			store_err = true
+			''
+		}
+		assert store_err, 'store must reject invalid key bytes=${bad.bytes().hex()}'
+		assert s.retrieve(bad) == none, 'retrieve must reject invalid key bytes=${bad.bytes().hex()}'
+		assert !s.delete(bad), 'delete must reject invalid key bytes=${bad.bytes().hex()}'
+		assert s.list(MemoryFilter{ key_prefix: bad }, 10).len == 0
+		assert s.search('hello', MemoryFilter{ key_prefix: bad }, 10).len == 0
+	}
+
+	// Valid UTF-8 positive control passes write/read/list/search.
+	utf8_key := 'tenant_a/café-日本語-🚀'
+	_ := s.store(MemoryRecord{
+		storage_key: utf8_key
+		content:     'unicode token alpha'
+	}) or { panic(err) }
+	_ := s.store(MemoryRecord{
+		storage_key: 'tenant_ab/other'
+		content:     'unicode token alpha'
+	}) or { panic(err) }
+	got := s.retrieve(utf8_key) or { panic('expected valid UTF-8 record') }
+	assert got.storage_key == utf8_key
+
+	// Trailing-'/' delimiter boundary prevents tenant_a from matching tenant_ab.
+	la := s.list(MemoryFilter{ key_prefix: 'tenant_a' }, 10)
+	assert la.len == 1 && la[0].storage_key == utf8_key
+	la_slash := s.list(MemoryFilter{ key_prefix: 'tenant_a/' }, 10)
+	assert la_slash.len == 1 && la_slash[0].storage_key == utf8_key
+	sa := s.search('unicode', MemoryFilter{ key_prefix: 'tenant_a' }, 10)
+	assert sa.len == 1 && sa[0].storage_key == utf8_key
+
+	// Corrupt WAL record with invalid storage_key must be skipped on replay (read/list/write parity).
+	s.close()
+	wal_path := os.join_path(tmp_dir, 'memories.jsonl')
+	existing := os.read_file(wal_path) or { panic(err) }
+	os.write_file(wal_path, existing + '{"storage_key":"bad\\\\key","content":"unicode token alpha"}\n') or {
+		panic(err)
+	}
+	mut s_re := new_native_memory_store(tmp_dir) or { panic(err) }
+	defer {
+		s_re.close()
+	}
+	assert s_re.list(MemoryFilter{}, 20).len == 2
+	assert s_re.retrieve('bad\\key') == none
+	assert s_re.list(MemoryFilter{ key_prefix: 'tenant_a//' }, 10).len == 0
+	assert s_re.list(MemoryFilter{ key_prefix: './tenant_a' }, 10).len == 0
+	// apply_wal_delta_offsets must fail closed on invalid storage_key so compact never writes it.
+	mut d_offs := map[string]i64{}
+	mut delta_bad := false
+	apply_wal_delta_offsets('{"storage_key":"a//b","content":"x"}\n', 0, mut d_offs) or {
+		delta_bad = true
+	}
+	assert delta_bad, 'apply_wal_delta_offsets must reject invalid storage_key'
+}
+
 fn test_cleanup_expired() {
 	mut s := new_native_memory_store('') or { panic(err) }
 	now := time.utc().unix()

@@ -88,7 +88,8 @@ run_self_test() {
 	promote_bin="$(promote_selftest_bin)"
 	SELFTEST_TMP="$(mktemp -d /tmp/esv_promote_selftest_XXXXXX)"
 	local tmp="$SELFTEST_TMP"
-	trap '[[ -n "${SELFTEST_TMP:-}" ]] && rm -rf "$SELFTEST_TMP"; cleanup_fds' EXIT
+	SW_SOCK_PID=""
+	trap 'if [[ -n "${SW_SOCK_PID:-}" ]]; then kill -TERM "$SW_SOCK_PID" 2>/dev/null || :; wait "$SW_SOCK_PID" 2>/dev/null || :; fi; [[ -n "${SELFTEST_TMP:-}" ]] && rm -rf "$SELFTEST_TMP"; cleanup_fds' EXIT
 	mkdir -p "${tmp}/bin" "${tmp}/src" "${tmp}/kernels" "${tmp}/mock_bin"
 	write_hermetic_systemctl_show "${tmp}/mock_bin/systemctl"
 	export PATH="${tmp}/mock_bin:${orig_path}"
@@ -232,7 +233,7 @@ run_self_test() {
 	fi
 	stamp_receipt "$tmp" >/dev/null
 	mkdir -p "${tmp}/scripts/gates/release_integrity"
-	printf '#!/usr/bin/env bash\nexit 0\n' > "${tmp}/scripts/gates/release_integrity/release_risk_gate.sh"
+	printf '#!/usr/bin/env bash\n[[ "$*" == *"--phase pre-swap"* ]] || { echo "missing --phase pre-swap: $*" >&2; exit 3; }\nexit 0\n' > "${tmp}/scripts/gates/release_integrity/release_risk_gate.sh"
 	chmod +x "${tmp}/scripts/gates/release_integrity/release_risk_gate.sh"
 	dry_rc=0
 	dry_out="$(bash "$promote_bin" --repo "$tmp" --check --diff 2>&1)" || dry_rc=$?
@@ -466,6 +467,144 @@ run_self_test() {
 		printf '[FAIL] self-test swap_rollback_dir_atomic failed\n' >&2
 		fail_cnt=$((fail_cnt + 1))
 	fi
+
+	# Hermetic do_swap execution tests: pre-swap gate, --url <URL> --all, ESV_API_KEY->API_KEY env,
+	# rollback on e2e exit 1, latest_e2e_receipt.json removal + rollback on Xid increase, missing verifier.
+	local pre_swap_log="${tmp}/pre_swap_calls.log" swap_log="${tmp}/swap_calls.log" wk_sock="${tmp}/wk_test.sock"
+	local sw_rc=0 miss_arg_rc=0
+	cat > "${tmp}/scripts/gates/release_integrity/release_risk_gate.sh" <<EOF
+#!/usr/bin/env bash
+printf 'RISK:%s\n' "\$*" >> "${pre_swap_log}"
+[[ "\$*" == *"--phase pre-swap"* ]] || exit 3
+exit 0
+EOF
+	chmod +x "${tmp}/scripts/gates/release_integrity/release_risk_gate.sh"
+	if bash "$promote_bin" --repo "$tmp" --check >/dev/null 2>&1 && grep -qF -- '--phase pre-swap' "$pre_swap_log"; then
+		printf '[PASS] self-test --check passed --phase pre-swap to release_risk_gate.sh\n'
+		pass_cnt=$((pass_cnt + 1))
+	else
+		printf '[FAIL] self-test --check did not pass --phase pre-swap to release_risk_gate.sh\n' >&2
+		fail_cnt=$((fail_cnt + 1))
+	fi
+	bash "$promote_bin" --repo >/dev/null 2>&1 || miss_arg_rc=$?
+	if (( miss_arg_rc == 2 )); then
+		printf '[PASS] self-test missing value for --repo exited rc=2\n'
+		pass_cnt=$((pass_cnt + 1))
+	else
+		printf '[FAIL] self-test missing value for --repo returned rc=%d (expected 2)\n' "$miss_arg_rc" >&2
+		fail_cnt=$((fail_cnt + 1))
+	fi
+	miss_arg_rc=0
+	bash "$promote_bin" --verifier-mode bogus --check --repo "$tmp" >/dev/null 2>&1 || miss_arg_rc=$?
+	if (( miss_arg_rc == 2 )); then
+		printf '[PASS] self-test invalid --verifier-mode exited rc=2\n'
+		pass_cnt=$((pass_cnt + 1))
+	else
+		printf '[FAIL] self-test invalid --verifier-mode returned rc=%d (expected 2)\n' "$miss_arg_rc" >&2
+		fail_cnt=$((fail_cnt + 1))
+	fi
+	cat > "${tmp}/scripts/e2e_verify.sh" <<EOF
+#!/usr/bin/env bash
+printf 'E2E:%s|API_KEY=%s\n' "\$*" "\${API_KEY:-}" >> "${swap_log}"
+exit "\${MOCK_E2E_RC:-0}"
+EOF
+	chmod +x "${tmp}/scripts/e2e_verify.sh"
+	mkdir -p "${tmp}/.reviews"
+	if ! command -v socat >/dev/null 2>&1; then
+		printf '[FAIL] self-test requires socat to create a hermetic UNIX socket for do_swap tests\n' >&2
+		fail_cnt=$((fail_cnt + 1))
+		export PATH="$orig_path"
+		printf '=== promote_prod.sh self-test summary: PASS=%d FAIL=%d ===\n' "$pass_cnt" "$fail_cnt"
+		return 1
+	fi
+	socat -t 10 UNIX-LISTEN:"${wk_sock}",fork EXEC:/bin/cat >/dev/null 2>&1 &
+	SW_SOCK_PID=$!
+	local sw_w=0
+	for (( sw_w = 0; sw_w < 20; sw_w++ )); do
+		[[ -S "$wk_sock" ]] && break
+		wait_tick 0.05
+	done
+	run_mock_swap() {
+		local e2e_rc="$1" xid_b="$2" xid_a="$3" vmode="${4:-all}"
+		(
+			export MOCK_E2E_RC="$e2e_rc" ESV_API_KEY="test-secret-key" API_KEY=""
+			URL="http://127.0.0.1:18888"
+			WK_SOCK="$wk_sock"
+			VERIFIER_MODE="$vmode"
+			LOCK_FILE="${tmp}/bin/.promote_swap.lock"
+			ACTIVE_SYSTEMD_UNIT=""
+			local xid_state="${tmp}/.xid_call"
+			: > "$xid_state"
+			find_live_engine_pid() { printf '%s\n' "$$"; }
+			snapshot_live_for_rollback() { printf 'SNAP\n' >> "$swap_log"; }
+			stop_engine_pid() { printf 'STOP\n' >> "$swap_log"; }
+			launch_engine() { printf 'LAUNCH\n' >> "$swap_log"; printf '%s\n' "$$"; }
+			wait_for_health() { return 0; }
+			rollback_and_restart() { printf 'ROLLBACK\n' >> "$swap_log"; }
+			snapshot_dmesg_xids() {
+				if [[ ! -s "$xid_state" ]]; then printf '1\n' > "$xid_state"; printf '%s\n' "$xid_b"; else printf '%s\n' "$xid_a"; fi
+			}
+			do_swap "$tmp" >/dev/null 2>&1
+		)
+	}
+	: > "$swap_log"
+	if run_mock_swap 0 0 0 \
+		&& grep -qF "E2E:--url http://127.0.0.1:18888 --all|API_KEY=test-secret-key" "$swap_log" \
+		&& ! grep -qF "ROLLBACK" "$swap_log"; then
+		printf '[PASS] self-test do_swap happy path ran --url <URL> --all with ESV_API_KEY->API_KEY env\n'
+		pass_cnt=$((pass_cnt + 1))
+	else
+		printf '[FAIL] self-test do_swap happy path failed: %s\n' "$(cat "$swap_log")" >&2
+		fail_cnt=$((fail_cnt + 1))
+	fi
+	: > "$swap_log"
+	sw_rc=0
+	run_mock_swap 1 0 0 || sw_rc=$?
+	if (( sw_rc != 0 )) && grep -qF "ROLLBACK" "$swap_log"; then
+		printf '[PASS] self-test do_swap rolled back on e2e_verify.sh exit 1\n'
+		pass_cnt=$((pass_cnt + 1))
+	else
+		printf '[FAIL] self-test do_swap e2e failure did not roll back (rc=%d): %s\n' "$sw_rc" "$(cat "$swap_log")" >&2
+		fail_cnt=$((fail_cnt + 1))
+	fi
+	: > "$swap_log"
+	printf '{"verdict":"GREEN"}\n' > "${tmp}/.reviews/latest_e2e_receipt.json"
+	sw_rc=0
+	run_mock_swap 0 2 5 || sw_rc=$?
+	if (( sw_rc != 0 )) && [[ ! -e "${tmp}/.reviews/latest_e2e_receipt.json" ]] && grep -qF "ROLLBACK" "$swap_log"; then
+		printf '[PASS] self-test do_swap removed latest_e2e_receipt.json and rolled back on new Xids\n'
+		pass_cnt=$((pass_cnt + 1))
+	else
+		printf '[FAIL] self-test do_swap Xid path failed (rc=%d, receipt=%d): %s\n' "$sw_rc" "$([[ -e "${tmp}/.reviews/latest_e2e_receipt.json" ]] && echo 1 || echo 0)" "$(cat "$swap_log")" >&2
+		fail_cnt=$((fail_cnt + 1))
+	fi
+	: > "$swap_log"
+	printf '{"verdict":"GREEN"}\n' > "${tmp}/.reviews/latest_e2e_receipt.json"
+	printf '{"verdict":"GREEN"}\n' > "${tmp}/.reviews/latest_e2e_prod_matrix_receipt.json"
+	sw_rc=0
+	run_mock_swap 0 2 5 "prod-matrix" || sw_rc=$?
+	if (( sw_rc != 0 )) && [[ ! -e "${tmp}/.reviews/latest_e2e_prod_matrix_receipt.json" && -f "${tmp}/.reviews/latest_e2e_receipt.json" ]] && grep -qF "ROLLBACK" "$swap_log"; then
+		printf '[PASS] self-test do_swap prod-matrix removed only prod-matrix receipt and rolled back on new Xids\n'
+		pass_cnt=$((pass_cnt + 1))
+	else
+		printf '[FAIL] self-test do_swap prod-matrix Xid path failed (rc=%d): %s\n' "$sw_rc" "$(cat "$swap_log")" >&2
+		fail_cnt=$((fail_cnt + 1))
+	fi
+	rm -f "${tmp}/.reviews/latest_e2e_receipt.json"
+	: > "$swap_log"
+	rm -f "${tmp}/scripts/e2e_verify.sh"
+	sw_rc=0
+	run_mock_swap 0 0 0 || sw_rc=$?
+	if (( sw_rc != 0 )) && grep -qF "ROLLBACK" "$swap_log"; then
+		printf '[PASS] self-test do_swap failed closed and rolled back on missing repo e2e_verify.sh\n'
+		pass_cnt=$((pass_cnt + 1))
+	else
+		printf '[FAIL] self-test do_swap missing verifier did not roll back (rc=%d): %s\n' "$sw_rc" "$(cat "$swap_log")" >&2
+		fail_cnt=$((fail_cnt + 1))
+	fi
+	kill -TERM "$SW_SOCK_PID" 2>/dev/null || :
+	wait "$SW_SOCK_PID" 2>/dev/null || :
+	SW_SOCK_PID=""
 
 	export PATH="$orig_path"
 	printf '=== promote_prod.sh self-test summary: PASS=%d FAIL=%d ===\n' "$pass_cnt" "$fail_cnt"

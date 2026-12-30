@@ -1110,3 +1110,9 @@ fn test_recursive_secret_pem_bearer_pan_and_json_redaction_rule43() {
 	assert framed.starts_with('<<<page-content ${nonce} site=audit:test>>>\n')
 	assert framed.ends_with('\n<<<end-page-content ${nonce}>>>')
 }
+
+fn test_w7c3_17_shred_bytes() {
+	mut secret := [u8(0xaa), 0xbb, 0xcc, 0xdd, 0xee]
+	shred_bytes(mut secret)
+	assert secret == [u8(0), 0, 0, 0, 0]
+}

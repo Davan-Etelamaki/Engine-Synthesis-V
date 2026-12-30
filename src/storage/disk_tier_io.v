@@ -15,22 +15,70 @@ pub fn (mut dt DiskTier) write_page(phash u64, data []u8) ! {
 	dt.put_page_impl(phash, data, []u32{})!
 }
 
+fn o_direct_align_bytes() u64 {
+	ps := sys.page_size()
+	if ps > 4096 && (ps & (ps - 1)) == 0 {
+		return u64(ps)
+	}
+	return u64(4096)
+}
+
+fn pwrite_all_errno(fd int, src voidptr, length int, offset u64) (int, int, bool) {
+	mut written := 0
+	for written < length {
+		cur_ptr := unsafe { voidptr(u64(src) + u64(written)) }
+		cur_len := length - written
+		cur_off := offset + u64(written)
+		n := sys.pwrite(fd, cur_ptr, u64(cur_len), i64(cur_off))
+		if n < 0 {
+			err_no := sys.last_errno()
+			if err_no == sys.eintr {
+				continue
+			}
+			return written, err_no, is_permanent_o_direct_unsupported(err_no, cur_ptr, cur_off,
+				cur_len)
+		}
+		if n == 0 {
+			return written, 0, false
+		}
+		written += int(n)
+	}
+	return written, 0, false
+}
+
+fn is_permanent_o_direct_unsupported(err_no int, ptr voidptr, off u64, length int) bool {
+	if err_no == sys.eopnotsupp {
+		return true
+	}
+	if err_no != sys.einval {
+		return false
+	}
+	// EINVAL means FS O_DIRECT non-support only when failing buffer, offset, and length are page-aligned and non-negative.
+	mask := o_direct_align_bytes() - 1
+	return ptr != unsafe { nil } && (u64(ptr) & mask) == 0 && (off & mask) == 0
+		&& (off >> 63) == 0 && length > 0 && (u64(length) & mask) == 0
+}
+
+fn (mut dt DiskTier) touch_page_loc_locked(phash u64, loc PageLoc, token_ids []u32) {
+	toks := if token_ids.len > 0 { token_ids.clone() } else { loc.token_ids }
+	dt.page_index[phash] = PageLoc{
+		seg_id:      loc.seg_id
+		offset:      loc.offset
+		length:      loc.length
+		last_access: dt.access_tick
+		crc32:       loc.crc32
+		has_crc:     loc.has_crc
+		sha256_sum:  loc.sha256_sum
+		token_ids:   toks
+	}
+	dt.lru_touch_locked(phash)
+}
+
 fn (mut dt DiskTier) put_page_impl(phash u64, data []u8, token_ids []u32) ! {
 	dt.mu.@lock()
 	dt.access_tick++
 	if loc := dt.page_index[phash] {
-		toks := if token_ids.len > 0 { token_ids.clone() } else { loc.token_ids }
-		dt.page_index[phash] = PageLoc{
-			seg_id:      loc.seg_id
-			offset:      loc.offset
-			length:      loc.length
-			last_access: dt.access_tick
-			crc32:       loc.crc32
-			has_crc:     loc.has_crc
-			sha256_sum:  loc.sha256_sum
-			token_ids:   toks
-		}
-		dt.lru_touch_locked(phash)
+		dt.touch_page_loc_locked(phash, loc, token_ids)
 		dt.mu.unlock()
 		return
 	}
@@ -90,24 +138,31 @@ fn (mut dt DiskTier) put_page_impl(phash u64, data []u8, token_ids []u32) ! {
 	page_sha := if verify_sha { sha256_bytes32(data) } else { [32]u8{} }
 	mut written := 0
 	mut fell_back_direct := false
+	mut permanent_no_direct := false
 	if data.len > 0 {
 		if use_direct {
-			aligned_len := int(align4k(u64(data.len)))
-			abuf, acap := dt.acquire_aligned_buf(aligned_len)
-			if abuf != unsafe { nil } {
+			aligned_len_u64 := align4k(u64(data.len))
+			aligned_len := if aligned_len_u64 <= u64(0x7fffffff) { int(aligned_len_u64) } else { 0 }
+			mut abuf := voidptr(unsafe { nil })
+			mut acap := 0
+			if aligned_len > 0 {
+				abuf, acap = dt.acquire_aligned_buf(aligned_len)
+			}
+			if abuf != unsafe { nil } && aligned_len > 0 {
 				unsafe {
 					sys.c_memcpy(abuf, data.data, u64(data.len))
 					if aligned_len > data.len {
 						sys.c_memset(voidptr(u64(abuf) + u64(data.len)), 0, u64(aligned_len - data.len))
 					}
 				}
-				aw := pwrite_all(fd, abuf, aligned_len, off)
-				dt.release_aligned_buf(abuf, acap)
+				aw, _, aw_perm := pwrite_all_errno(fd, abuf, aligned_len, off)
 				if aw == aligned_len {
 					written = data.len
 				} else {
 					fell_back_direct = true
+					permanent_no_direct = aw_perm
 				}
+				dt.release_aligned_buf(abuf, acap)
 			} else {
 				fell_back_direct = true
 			}
@@ -119,9 +174,7 @@ fn (mut dt DiskTier) put_page_impl(phash u64, data []u8, token_ids []u32) ! {
 					if written == data.len {
 						advise_dontneed(bfd, i64(off), i64(data.len), 'disk_tier_seg_fallback')
 					}
-					if sys.close(bfd) != 0 {
-						eprintln('[disk_tier] WARN: close failed on buffered segment fallback ${seg_path} (errno=${sys.last_errno()})')
-					}
+					close_fd_warn(bfd, seg_path)
 				}
 			}
 		} else {
@@ -133,9 +186,8 @@ fn (mut dt DiskTier) put_page_impl(phash u64, data []u8, token_ids []u32) ! {
 	}
 
 	dt.mu.@lock()
-	if fell_back_direct {
-		dt.use_o_direct = false
-		dt.o_direct_fallback = true
+	if permanent_no_direct {
+		dt.disable_o_direct_locked(true)
 	}
 	dt.release_seg_ref_locked(seg_id)
 	if written < data.len {
@@ -212,22 +264,21 @@ fn (mut dt DiskTier) persist_index_serialized() ! {
 	}
 	mut raw := dt.snapshot_index_bytes_locked()
 	if dt.aead.enabled {
-		if dt.aead_load_blocked || dt.aead.aead_load_blocked {
+		defer {
 			shred_bytes(mut raw)
+		}
+		if dt.aead_load_blocked || dt.aead.aead_load_blocked {
 			dt.mu.unlock()
 			return error('DiskTier AEAD persist refused: aead_load_blocked is set')
 		}
 		if raw.len + cold_obj_envelope_overhead > idx_page_max_payload {
-			shred_bytes(mut raw)
 			dt.mu.unlock()
 			return error('DiskTier AEAD index snapshot ${raw.len} B exceeds single idx_page limit ${idx_page_max_payload - cold_obj_envelope_overhead} B; refusing plaintext fallback')
 		}
 		page := encode_idx_page(mut dt.aead, 'disk_tier', 0, raw) or {
-			shred_bytes(mut raw)
 			dt.mu.unlock()
 			return err
 		}
-		shred_bytes(mut raw)
 		write_epoch := dt.aead.write_epoch
 		write_gen := dt.aead.generation
 		dt.mu.unlock()
@@ -262,23 +313,32 @@ fn (mut dt DiskTier) dec_live_page_locked(seg_id int) {
 }
 
 fn (mut dt DiskTier) upsert_segment_locked(seg_id int, seg_path string, size_bytes u64, dirty bool) {
-	if idx := dt.seg_idx[seg_id] {
-		if idx >= 0 && idx < dt.segments.len && dt.segments[idx].seg_id == seg_id {
-			dt.segments[idx] = DiskSegment{
-				seg_id:     seg_id
-				path:       seg_path
-				size_bytes: size_bytes
-				dirty:      dirty
-			}
-			return
-		}
-	}
-	dt.seg_idx[seg_id] = dt.segments.len
-	dt.segments << DiskSegment{
+	seg := DiskSegment{
 		seg_id:     seg_id
 		path:       seg_path
 		size_bytes: size_bytes
 		dirty:      dirty
+	}
+	if idx := dt.seg_idx[seg_id] {
+		if idx >= 0 && idx < dt.segments.len && dt.segments[idx].seg_id == seg_id {
+			dt.segments[idx] = seg
+			return
+		}
+	}
+	dt.seg_idx[seg_id] = dt.segments.len
+	dt.segments << seg
+}
+
+fn (mut dt DiskTier) drop_page_locked(phash u64, loc PageLoc, remove_lru bool) {
+	dt.page_index.delete(phash)
+	dt.dec_live_page_locked(loc.seg_id)
+	if remove_lru {
+		dt.lru_remove_locked(phash)
+	}
+	dt.used_bytes = if dt.used_bytes >= u64(loc.length) {
+		dt.used_bytes - u64(loc.length)
+	} else {
+		0
 	}
 }
 
@@ -291,14 +351,7 @@ fn (mut dt DiskTier) purge_corrupt_segment_locked(bad_seg_id int) {
 	}
 	for h in drop_hashes {
 		if loc := dt.page_index[h] {
-			dt.page_index.delete(h)
-			dt.dec_live_page_locked(loc.seg_id)
-			dt.lru_remove_locked(h)
-			if dt.used_bytes >= u64(loc.length) {
-				dt.used_bytes -= u64(loc.length)
-			} else {
-				dt.used_bytes = 0
-			}
+			dt.drop_page_locked(h, loc, true)
 		}
 	}
 	dt.corrupt_purges++
@@ -363,17 +416,7 @@ pub fn (mut dt DiskTier) get_page_verified(phash u64, expected_tokens []u32) ![]
 	dt.release_seg_ref_locked(loc.seg_id)
 	if cur := dt.page_index[phash] {
 		dt.access_tick++
-		dt.page_index[phash] = PageLoc{
-			seg_id:      cur.seg_id
-			offset:      cur.offset
-			length:      cur.length
-			last_access: dt.access_tick
-			crc32:       cur.crc32
-			has_crc:     cur.has_crc
-			sha256_sum:  cur.sha256_sum
-			token_ids:   cur.token_ids
-		}
-		dt.lru_touch_locked(phash)
+		dt.touch_page_loc_locked(phash, cur, []u32{})
 	}
 	dt.hits++
 	dt.mu.unlock()
@@ -548,14 +591,7 @@ pub fn (mut dt DiskTier) delete_page(phash u64) bool {
 		dt.mu.unlock()
 	}
 	loc := dt.page_index[phash] or { return false }
-	dt.page_index.delete(phash)
-	dt.dec_live_page_locked(loc.seg_id)
-	dt.lru_remove_locked(phash)
-	if dt.used_bytes >= u64(loc.length) {
-		dt.used_bytes -= u64(loc.length)
-	} else {
-		dt.used_bytes = 0
-	}
+	dt.drop_page_locked(phash, loc, true)
 	if dt.range_cache_active && loc.length > 0 {
 		dt.range_cache_invalidations += u64(dt.range_cache.invalidate_overlapping(dt.segment_path(loc.seg_id),
 			loc.offset, loc.offset + u64(loc.length)))
@@ -581,13 +617,7 @@ fn (mut dt DiskTier) evict_lru_locked(target_bytes u64) int {
 	for freed < target_bytes && dt.lru_len > 0 {
 		oldest_hash := dt.lru_pop_head_locked()
 		if loc := dt.page_index[oldest_hash] {
-			dt.page_index.delete(oldest_hash)
-			dt.dec_live_page_locked(loc.seg_id)
-			if dt.used_bytes >= u64(loc.length) {
-				dt.used_bytes -= u64(loc.length)
-			} else {
-				dt.used_bytes = 0
-			}
+			dt.drop_page_locked(oldest_hash, loc, false)
 			freed += u64(loc.length)
 			evicted++
 			dt.evictions++
@@ -608,17 +638,7 @@ fn (mut dt DiskTier) cleanup_dead_segments_locked() {
 			kept << s
 		} else {
 			in_flight := dt.in_flight_reads[s.seg_id] or { 0 }
-			dt.fd_pool.remove_without_close(s.seg_id)
-			if fd := dt.seg_fds[s.seg_id] {
-				if fd >= 0 {
-					if in_flight > 0 {
-						dt.deferred_close_fds[s.seg_id] = fd
-					} else {
-						sys.close(fd)
-					}
-				}
-				dt.seg_fds.delete(s.seg_id)
-			}
+			dt.drain_seg_fd_pair_locked(s.seg_id, in_flight > 0, 'dead')
 			if in_flight > 0 {
 				dt.deferred_unlink_paths[s.seg_id] = s.path
 			} else if os.is_file(s.path) {
@@ -676,15 +696,13 @@ pub fn (mut dt DiskTier) flush_all() !int {
 				break
 			}
 			fs_rc := sys.fsync(fd)
-			fs_err := if fs_rc != 0 { sys.last_errno() } else { 0 }
+			fs_err := sys.last_errno()
 			cl_rc := sys.close(fd)
-			cl_err := if cl_rc != 0 { sys.last_errno() } else { 0 }
-			if fs_rc != 0 {
-				fsync_err = 'fsync failed on DiskTier segment ${ds.path} (errno=${fs_err})'
-				break
-			}
-			if cl_rc != 0 {
-				fsync_err = 'close failed on DiskTier segment ${ds.path} (errno=${cl_err})'
+			cl_err := sys.last_errno()
+			if fs_rc != 0 || cl_rc != 0 {
+				op := if fs_rc != 0 { 'fsync' } else { 'close' }
+				code := if fs_rc != 0 { fs_err } else { cl_err }
+				fsync_err = '${op} failed on DiskTier segment ${ds.path} (errno=${code})'
 				break
 			}
 		}
@@ -874,17 +892,7 @@ pub fn (mut dt DiskTier) prefetch_sparse_pages(hashes []u64) int {
 		dt.echo_stats.requested++
 		if loc := dt.page_index[h] {
 			dt.access_tick++
-			dt.page_index[h] = PageLoc{
-				seg_id:      loc.seg_id
-				offset:      loc.offset
-				length:      loc.length
-				last_access: dt.access_tick
-				crc32:       loc.crc32
-				has_crc:     loc.has_crc
-				sha256_sum:  loc.sha256_sum
-				token_ids:   loc.token_ids
-			}
-			dt.lru_touch_locked(h)
+			dt.touch_page_loc_locked(h, loc, []u32{})
 			if i < pages.len && pages[i].len == loc.length {
 				dt.echo_stats.resident++
 				warmed++
@@ -908,11 +916,7 @@ pub fn (mut dt DiskTier) set_admit_after(threshold int) {
 
 const max_admission_map_entries = 65536
 
-pub fn (mut dt DiskTier) record_prefix_access(phash u64) u32 {
-	if phash == 0 {
-		return 0
-	}
-	dt.mu.@lock()
+fn (mut dt DiskTier) bump_admission_hit_locked(phash u64) u32 {
 	if phash !in dt.admission_hits && dt.admission_hits.len >= max_admission_map_entries {
 		for k, _ in dt.admission_hits {
 			dt.admission_hits.delete(k)
@@ -923,6 +927,15 @@ pub fn (mut dt DiskTier) record_prefix_access(phash u64) u32 {
 	}
 	hits := (dt.admission_hits[phash] or { u32(0) }) + 1
 	dt.admission_hits[phash] = hits
+	return hits
+}
+
+pub fn (mut dt DiskTier) record_prefix_access(phash u64) u32 {
+	if phash == 0 {
+		return 0
+	}
+	dt.mu.@lock()
+	hits := dt.bump_admission_hit_locked(phash)
 	dt.mu.unlock()
 	return hits
 }
@@ -940,16 +953,7 @@ pub fn (mut dt DiskTier) should_admit_page(phash u64, is_branch_anchor bool) boo
 	if phash in dt.page_index {
 		return true
 	}
-	if phash !in dt.admission_hits && dt.admission_hits.len >= max_admission_map_entries {
-		for k, _ in dt.admission_hits {
-			dt.admission_hits.delete(k)
-			if dt.admission_hits.len < max_admission_map_entries {
-				break
-			}
-		}
-	}
-	hits := (dt.admission_hits[phash] or { u32(0) }) + 1
-	dt.admission_hits[phash] = hits
+	hits := dt.bump_admission_hit_locked(phash)
 	if is_branch_anchor {
 		if phash !in dt.branch_anchors && dt.branch_anchors.len >= max_admission_map_entries {
 			for k, _ in dt.branch_anchors {

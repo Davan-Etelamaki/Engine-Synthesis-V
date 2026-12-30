@@ -521,3 +521,143 @@ fn test_dflash_h88_target_layer_bounds_and_fc_input_validation() {
 		}
 	}
 }
+
+fn test_dflash_layer_types_mixed_swa_full_fail_closed() {
+	// Uniform full attention, uniform sliding-window attention, whitespace/case variants,
+	// and dflash_config (sub) overriding root must be accepted.
+	ok_cfgs := [
+		'{"model_type":"dflash2","num_hidden_layers":2,"layer_types":["full_attention","full_attention"]}',
+		'{"model_type":"dflash2","num_hidden_layers":2,"layer_types":["sliding_attention","sliding_attention"]}',
+		'{"model_type":"dflash2","num_hidden_layers":2,"layer_types":["sliding_window","sliding_window_attention"]}',
+		'{"model_type":"dflash2","dflash_config":{"num_hidden_layers":2,"layer_types":["swa","local_attention"]}}',
+		'{"model_type":"dflash2","num_hidden_layers":2,"layer_types":[" FULL_ATTENTION ","full_attention"]}',
+		'{"model_type":"dflash2","num_hidden_layers":2,"layer_types":[" Sliding_Window ","SWA"]}',
+		'{"model_type":"dflash2","layer_types":["sliding_attention","full_attention"],"dflash_config":{"num_hidden_layers":2,"layer_types":["full_attention","full_attention"]}}',
+		'{"model_type":"dflash2","layer_types":["sliding_attention","sliding_attention"],"dflash_config":{"num_hidden_layers":2}}',
+		'{"model_type":"dflash2","layer_types":["full_attention","full_attention"]}',
+		'{"model_type":"dflash2","layer_types":[]}',
+		'{"model_type":"dflash2","num_hidden_layers":2}',
+	]
+	for ok in ok_cfgs {
+		cfg := parse_dflash_config_json(ok, false) or {
+			assert false, 'uniform/absent layer_types must succeed for ${ok}: ${err}'
+			return
+		}
+		assert cfg.active
+	}
+
+	// Mixed SWA + full attention, invalid types, length mismatch, null, empty w/ explicit
+	// num_hidden_layers, sub-over-root precedence, and strict num_hidden_layers must fail closed
+	// with the expected error diagnostic.
+	bad_cases := [
+		[
+			'{"model_type":"dflash2","num_hidden_layers":2,"layer_types":["sliding_attention","full_attention"]}',
+			'mixed sliding_window and full_attention',
+		],
+		[
+			'{"model_type":"dflash2","num_hidden_layers":4,"layer_types":["full_attention","sliding_window","full_attention","full_attention"]}',
+			'mixed sliding_window and full_attention',
+		],
+		[
+			'{"model_type":"dflash2","dflash_config":{"num_hidden_layers":2,"layer_types":["swa","full_attention"]}}',
+			'mixed sliding_window and full_attention',
+		],
+		[
+			'{"model_type":"dflash2","layer_types":["full_attention","full_attention"],"dflash_config":{"num_hidden_layers":2,"layer_types":["swa","full_attention"]}}',
+			'mixed sliding_window and full_attention',
+		],
+		[
+			'{"model_type":"dflash2","layer_types":["sliding_attention","full_attention"],"dflash_config":{"num_hidden_layers":2}}',
+			'mixed sliding_window and full_attention',
+		],
+		[
+			'{"model_type":"dflash2","layer_types":["local_attention","full_attention"]}',
+			'mixed sliding_window and full_attention',
+		],
+		[
+			'{"model_type":"dflash2","num_hidden_layers":2,"layer_types":["full_attention"]}',
+			'layer_types length (1) must match num_hidden_layers (2)',
+		],
+		[
+			'{"model_type":"dflash2","num_hidden_layers":2,"layer_types":["full_attention","full_attention","full_attention"]}',
+			'layer_types length (3) must match num_hidden_layers (2)',
+		],
+		[
+			'{"model_type":"dflash2","num_hidden_layers":2,"layer_types":[]}',
+			'layer_types length (0) must match num_hidden_layers (2)',
+		],
+		[
+			'{"model_type":"dflash2","num_hidden_layers":2,"layer_types":"full_attention"}',
+			'must be an array of strings',
+		],
+		[
+			'{"model_type":"dflash2","num_hidden_layers":2,"layer_types":null}',
+			'must be an array of strings',
+		],
+		[
+			'{"model_type":"dflash2","num_hidden_layers":2,"layer_types":[123, "full_attention"]}',
+			'layer_types[0]" must be a string',
+		],
+		[
+			'{"model_type":"dflash2","num_hidden_layers":2,"layer_types":["linear_attention","linear_attention"]}',
+			'unsupported layer_types[0]: "linear_attention"',
+		],
+		[
+			'{"model_type":"dflash2","num_hidden_layers":2.5}',
+			'strict integer',
+		],
+		[
+			'{"model_type":"dflash2","num_hidden_layers":"2"}',
+			'strict integer',
+		],
+		[
+			'{"model_type":"dflash2","num_hidden_layers":true}',
+			'strict integer',
+		],
+		[
+			'{"model_type":"dflash2","num_hidden_layers":0}',
+			'out of range (1..2147483647)',
+		],
+	]
+	for bc in bad_cases {
+		if _ := parse_dflash_config_json(bc[0], false) {
+			assert false, 'invalid or mixed config must fail closed: ${bc[0]}'
+		} else {
+			assert err.msg().contains(bc[1]), 'unexpected error for ${bc[0]}: got "${err.msg()}", want substring "${bc[1]}"'
+		}
+	}
+
+	// Verify load_dflash_drafter also rejects mixed SWA+full and accepts uniform full/SWA.
+	tmp := os.join_path(os.temp_dir(), 'es_dflash_lt_${os.getpid()}')
+	if os.exists(tmp) {
+		os.rmdir_all(tmp) or { panic(err) }
+	}
+	os.mkdir_all(tmp) or { panic(err) }
+	defer {
+		if os.exists(tmp) {
+			os.rmdir_all(tmp) or { eprintln('[test] WARN: failed to remove ${tmp}: ${err}') }
+		}
+	}
+	write_test_safetensors_fc(os.join_path(tmp, 'model.safetensors'), [i64(8), 40]) or {
+		panic(err)
+	}
+	os.write_file(os.join_path(tmp, 'config.json'), '{"model_type":"dflash2","num_hidden_layers":2,"hidden_size":8,"block_size":4,"layer_types":["sliding_attention","full_attention"]}') or {
+		panic(err)
+	}
+	if _ := load_dflash_drafter(tmp, false) {
+		assert false, 'load_dflash_drafter must reject mixed sliding_attention + full_attention'
+	} else {
+		assert err.msg().contains('mixed sliding_window and full_attention'), 'unexpected load_dflash_drafter error: ${err.msg()}'
+	}
+	for uniform_lt in ['["full_attention","full_attention"]',
+		'["sliding_attention","sliding_attention"]'] {
+		os.write_file(os.join_path(tmp, 'config.json'), '{"model_type":"dflash2","num_hidden_layers":2,"hidden_size":8,"block_size":4,"layer_types":${uniform_lt}}') or {
+			panic(err)
+		}
+		d_ok := load_dflash_drafter(tmp, false) or {
+			assert false, 'load_dflash_drafter must accept uniform layer_types ${uniform_lt}: ${err}'
+			return
+		}
+		assert d_ok.active
+	}
+}
