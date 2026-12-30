@@ -12,12 +12,71 @@
 #endif
 
 #define ES_CPU_MAX_THREADS 16
+#define ES_MXCSR_FTZ_DAZ 0x00008040u /* DAZ (bit 6) | FTZ (bit 15) */
 
 #if defined(__TINYC__)
 #define ES_CACHELINE_ALIGN __attribute__((aligned(64)))
 #else
 #define ES_CACHELINE_ALIGN _Alignas(64)
 #endif
+
+#if defined(__x86_64__) && !defined(__TINYC__)
+static uint32_t g_es_mxcsr_mask = 0x0000FFBFu;
+static pthread_once_t g_es_mxcsr_mask_once = PTHREAD_ONCE_INIT;
+
+static void es_cpu_init_mxcsr_mask(void) {
+    _Alignas(16) unsigned char fx[512];
+    memset(fx, 0, sizeof(fx));
+    __asm__ __volatile__("fxsave %0" : "+m"(fx));
+    uint32_t mask = 0;
+    memcpy(&mask, fx + 28, sizeof(mask));
+    /* Intel SDM Vol. 1 §11.6.6: zero mask means 0xFFBF (DAZ bit 6 unsupported). */
+    g_es_mxcsr_mask = (mask != 0u) ? mask : 0x0000FFBFu;
+}
+#endif
+
+static inline uint64_t es_cpu_ftz_daz_enter(void) {
+#if defined(__x86_64__) && !defined(__TINYC__)
+    pthread_once(&g_es_mxcsr_mask_once, es_cpu_init_mxcsr_mask);
+    uint32_t bits = ES_MXCSR_FTZ_DAZ & g_es_mxcsr_mask;
+    uint32_t saved = 0;
+    __asm__ __volatile__("stmxcsr %0" : "=m"(saved));
+    uint32_t next = saved | bits;
+    if (next != saved) {
+        __asm__ __volatile__("ldmxcsr %0" : : "m"(next) : "memory");
+    }
+    return (uint64_t)saved;
+#elif defined(__aarch64__) && !defined(__TINYC__)
+    uint64_t saved = 0;
+    __asm__ __volatile__("mrs %0, fpcr" : "=r"(saved));
+    uint64_t next = saved | (1ULL << 24); /* FPCR.FZ */
+    if (next != saved) {
+        __asm__ __volatile__("msr fpcr, %0" : : "r"(next) : "memory");
+    }
+    return saved;
+#else
+    return 0;
+#endif
+}
+
+static inline void es_cpu_ftz_daz_leave(uint64_t saved) {
+#if defined(__x86_64__) && !defined(__TINYC__)
+    uint32_t prev = (uint32_t)saved;
+    uint32_t cur = 0;
+    __asm__ __volatile__("stmxcsr %0" : "=m"(cur));
+    if (cur != prev) {
+        __asm__ __volatile__("ldmxcsr %0" : : "m"(prev) : "memory");
+    }
+#elif defined(__aarch64__) && !defined(__TINYC__)
+    uint64_t cur = 0;
+    __asm__ __volatile__("mrs %0, fpcr" : "=r"(cur));
+    if (cur != saved) {
+        __asm__ __volatile__("msr fpcr, %0" : : "r"(saved) : "memory");
+    }
+#else
+    (void)saved;
+#endif
+}
 
 typedef struct {
     ES_CACHELINE_ALIGN int32_t best_idx;
@@ -364,12 +423,14 @@ static void es_run_slice(int tid) {
     if (r0 < j->out_d) {
         int32_t r1 = r0 + chunk;
         if (r1 > j->out_d) r1 = j->out_d;
+        uint64_t fp_saved = es_cpu_ftz_daz_enter();
         if (j->op == 0) {
             es_bf16_gemv_range(j->w, j->x, j->x_bf16, j->out, r0, r1, j->in_d);
         } else {
             es_bf16_argmax_range(j->w, j->x, j->x_bf16, r0, r1, j->in_d,
                                  &j->argmax_slots[tid].best_idx, &j->argmax_slots[tid].best_val);
         }
+        es_cpu_ftz_daz_leave(fp_saved);
     } else if (j->op == 1) {
         j->argmax_slots[tid].best_idx = 0;
         j->argmax_slots[tid].best_val = -INFINITY;
@@ -466,7 +527,9 @@ void es_cpu_bf16_gemv(const uint16_t* w, const float* x, float* out, int32_t out
     (void)x_bf16_buf;
 #endif
     if (out_d < 256) {
+        uint64_t fp_saved = es_cpu_ftz_daz_enter();
         es_bf16_gemv_range(w, x, x_bf16, out, 0, out_d, in_d);
+        es_cpu_ftz_daz_leave(fp_saved);
         return;
     }
     es_pool_ensure();

@@ -1,6 +1,6 @@
 // Hierarchical push-pull spot healing, frequency-separated healing, premultiplied
 // alpha-weighted bilinear resampling, non-degrading liquify fields, and 4x4 bicubic
-// Bezier mesh warping with +0.6px anti-seam triangle overlap.
+// Bezier mesh warping with watertight half-open top-left triangle rasterization.
 module ops
 
 import math
@@ -481,7 +481,7 @@ pub fn (f &LiquifyField) render_rgba(orig []u8, w int, h int) ![]u8 {
 	return out
 }
 
-// 5. 4x4 Bicubic Bezier patch mesh warp with +0.6px centroid-grown anti-seam overlap
+// 5. 4x4 Bicubic Bezier patch mesh warp with watertight half-open top-left rasterization
 
 pub struct Vec2F {
 pub:
@@ -614,62 +614,132 @@ pub fn bezier_preset_grid(preset string, w f64, h f64, bend_pct f64) ![]Vec2F {
 	return g
 }
 
-fn grow_tri_vertex(p Vec2F, mx f64, my f64, grow_px f64) Vec2F {
-	dx := p.x - mx
-	dy := p.y - my
-	len := math.sqrt(dx * dx + dy * dy)
-	if len <= 1e-9 {
-		return p
-	}
+@[inline]
+fn vec2_dist(a Vec2F, b Vec2F) f64 {
+	dx := b.x - a.x
+	dy := b.y - a.y
+	return math.sqrt(dx * dx + dy * dy)
+}
+
+@[inline]
+fn vec2_mid(a Vec2F, b Vec2F) Vec2F {
 	return Vec2F{
-		x: p.x + (dx / len) * grow_px
-		y: p.y + (dy / len) * grow_px
+		x: 0.5 * (a.x + b.x)
+		y: 0.5 * (a.y + b.y)
 	}
 }
 
+// bezier_curve_len_gravesen estimates cubic Bezier arc length using recursive de Casteljau
+// subdivision with Gravesen chord/polygon bounds and O(h^4) Richardson extrapolation.
+fn bezier_curve_len_gravesen(p0 Vec2F, p1 Vec2F, p2 Vec2F, p3 Vec2F, tol f64, depth int) f64 {
+	chord := vec2_dist(p0, p3)
+	poly := vec2_dist(p0, p1) + vec2_dist(p1, p2) + vec2_dist(p2, p3)
+	if poly - chord <= tol || depth >= 10 {
+		// Gravesen (n=3) equals (chord + poly) / 2; Richardson on coarse vs half gives O(h^4).
+		m01 := vec2_mid(p0, p1)
+		m12 := vec2_mid(p1, p2)
+		m23 := vec2_mid(p2, p3)
+		q0 := vec2_mid(m01, m12)
+		q1 := vec2_mid(m12, m23)
+		mid := vec2_mid(q0, q1)
+		l_coarse := 0.5 * (chord + poly)
+		l_left := 0.5 * (vec2_dist(p0, mid) + vec2_dist(p0, m01) + vec2_dist(m01, q0) + vec2_dist(q0, mid))
+		l_right := 0.5 * (vec2_dist(mid, p3) + vec2_dist(mid, q1) + vec2_dist(q1, m23) + vec2_dist(m23, p3))
+		return (4.0 * (l_left + l_right) - l_coarse) / 3.0
+	}
+	m01 := vec2_mid(p0, p1)
+	m12 := vec2_mid(p1, p2)
+	m23 := vec2_mid(p2, p3)
+	q0 := vec2_mid(m01, m12)
+	q1 := vec2_mid(m12, m23)
+	mid := vec2_mid(q0, q1)
+	return bezier_curve_len_gravesen(p0, m01, q0, mid, tol * 0.5, depth + 1) +
+		bezier_curve_len_gravesen(mid, q1, m23, p3, tol * 0.5, depth + 1)
+}
+
+@[inline]
+fn edge_canonical_eval_and_tl(a Vec2F, b Vec2F, px f64, py f64) (f64, bool) {
+	// Screen space (+X right, +Y down) with positive-area winding (d0->d1->d2):
+	// top edge (dy == 0 && dx > 0) and left edge (dy < 0) are owned; bottom/right excluded.
+	dx := b.x - a.x
+	dy := b.y - a.y
+	is_tl := (dy < 0.0) || (dy == 0.0 && dx > 0.0)
+	// Canonicalize edge endpoint order so shared edges evaluate bit-identically in both tris.
+	if (a.y > b.y) || (a.y == b.y && a.x > b.x) {
+		e := (a.x - b.x) * (py - b.y) - (a.y - b.y) * (px - b.x)
+		return -e, is_tl
+	}
+	e := dx * (py - a.y) - dy * (px - a.x)
+	return e, is_tl
+}
+
+@[inline]
+fn is_finite_vec2(p Vec2F) bool {
+	return !math.is_nan(p.x) && !math.is_nan(p.y) && !math.is_inf(p.x, 0) && !math.is_inf(p.y, 0)
+}
+
 fn raster_mesh_tri(src []u8, mut dst []u8, w int, h int, s0 Vec2F, s1 Vec2F, s2 Vec2F, d0 Vec2F, d1 Vec2F, d2 Vec2F) {
-	// Inverse affine mapping from destination triangle (d0,d1,d2) to source (s0,s1,s2).
-	den := (d1.x - d0.x) * (d2.y - d0.y) - (d2.x - d0.x) * (d1.y - d0.y)
-	if math.abs(den) < 1e-9 {
+	if !is_finite_vec2(d0) || !is_finite_vec2(d1) || !is_finite_vec2(d2)
+		|| !is_finite_vec2(s0) || !is_finite_vec2(s1) || !is_finite_vec2(s2) {
 		return
+	}
+	// Inverse affine mapping from destination triangle (d0,d1,d2) to source (s0,s1,s2).
+	raw_den := (d1.x - d0.x) * (d2.y - d0.y) - (d2.x - d0.x) * (d1.y - d0.y)
+	if math.is_nan(raw_den) || math.is_inf(raw_den, 0) || math.abs(raw_den) < 1e-9 {
+		return
+	}
+	// Normalize to positive-area winding so top-left ownership is exact for mirrored meshes.
+	mut v0 := d0
+	mut v1 := d1
+	mut v2 := d2
+	mut u0 := s0
+	mut u1 := s1
+	mut u2 := s2
+	mut den := raw_den
+	if den < 0.0 {
+		v1, v2 = d2, d1
+		u1, u2 = s2, s1
+		den = -raw_den
 	}
 	inv_den := 1.0 / den
-	// Grow clip triangle by +0.6px radially from centroid to eliminate subpixel hairline seams.
-	mx := (d0.x + d1.x + d2.x) / 3.0
-	my := (d0.y + d1.y + d2.y) / 3.0
-	g0 := grow_tri_vertex(d0, mx, my, 0.6)
-	g1 := grow_tri_vertex(d1, mx, my, 0.6)
-	g2 := grow_tri_vertex(d2, mx, my, 0.6)
-
-	min_x := imaging.mask_clamp_int(int(math.floor(math.min(g0.x, math.min(g1.x, g2.x)))), 0, w - 1)
-	max_x := imaging.mask_clamp_int(int(math.ceil(math.max(g0.x, math.max(g1.x, g2.x)))), 0, w - 1)
-	min_y := imaging.mask_clamp_int(int(math.floor(math.min(g0.y, math.min(g1.y, g2.y)))), 0, h - 1)
-	max_y := imaging.mask_clamp_int(int(math.ceil(math.max(g0.y, math.max(g1.y, g2.y)))), 0, h - 1)
-	g_den := (g1.x - g0.x) * (g2.y - g0.y) - (g2.x - g0.x) * (g1.y - g0.y)
-	if math.abs(g_den) < 1e-9 {
+	fw := f64(w)
+	fh := f64(h)
+	fx_min := math.max(-1.0, math.min(fw, math.floor(math.min(v0.x, math.min(v1.x, v2.x)) - 0.5)))
+	fx_max := math.max(-1.0, math.min(fw, math.ceil(math.max(v0.x, math.max(v1.x, v2.x)) - 0.5)))
+	fy_min := math.max(-1.0, math.min(fh, math.floor(math.min(v0.y, math.min(v1.y, v2.y)) - 0.5)))
+	fy_max := math.max(-1.0, math.min(fh, math.ceil(math.max(v0.y, math.max(v1.y, v2.y)) - 0.5)))
+	if fx_max < 0.0 || fy_max < 0.0 || fx_min >= fw || fy_min >= fh {
 		return
 	}
-	inv_gden := 1.0 / g_den
+	min_x := imaging.mask_clamp_int(int(fx_min), 0, w - 1)
+	max_x := imaging.mask_clamp_int(int(fx_max), 0, w - 1)
+	min_y := imaging.mask_clamp_int(int(fy_min), 0, h - 1)
+	max_y := imaging.mask_clamp_int(int(fy_max), 0, h - 1)
 
 	for y := min_y; y <= max_y; y++ {
 		py := f64(y) + 0.5
 		for x := min_x; x <= max_x; x++ {
 			px := f64(x) + 0.5
-			// Point-in-grown-triangle test via barycentric coordinates.
-			gw1 := ((g1.y - g2.y) * (px - g2.x) + (g2.x - g1.x) * (py - g2.y)) * inv_gden
-			gw2 := ((g2.y - g0.y) * (px - g2.x) + (g0.x - g2.x) * (py - g2.y)) * inv_gden
-			gw0 := 1.0 - gw1 - gw2
-			// Barycentrics are already normalized by g_den, so [0, 1] holds for both orientations.
-			inside := gw0 >= -1e-6 && gw1 >= -1e-6 && gw2 >= -1e-6
-			if !inside {
+			e0, tl0 := edge_canonical_eval_and_tl(v1, v2, px, py)
+			if e0 < 0.0 || (e0 == 0.0 && !tl0) {
 				continue
 			}
-			// Exact un-grown barycentrics for distortion-free UV mapping.
-			b1 := ((px - d0.x) * (d2.y - d0.y) - (d2.x - d0.x) * (py - d0.y)) * inv_den
-			b2 := ((d1.x - d0.x) * (py - d0.y) - (px - d0.x) * (d1.y - d0.y)) * inv_den
-			b0 := 1.0 - b1 - b2
-			su := b0 * s0.x + b1 * s1.x + b2 * s2.x
-			sv := b0 * s0.y + b1 * s1.y + b2 * s2.y
+			e1, tl1 := edge_canonical_eval_and_tl(v2, v0, px, py)
+			if e1 < 0.0 || (e1 == 0.0 && !tl1) {
+				continue
+			}
+			e2, tl2 := edge_canonical_eval_and_tl(v0, v1, px, py)
+			if e2 < 0.0 || (e2 == 0.0 && !tl2) {
+				continue
+			}
+			b0 := e0 * inv_den
+			b1 := e1 * inv_den
+			b2 := 1.0 - b0 - b1
+			su := b0 * u0.x + b1 * u1.x + b2 * u2.x
+			sv := b0 * u0.y + b1 * u1.y + b2 * u2.y
+			if math.is_nan(su) || math.is_nan(sv) || math.is_inf(su, 0) || math.is_inf(sv, 0) {
+				continue
+			}
 			c := imaging.sample_rgba_premul_bilinear(src, w, h, su - 0.5, sv - 0.5)
 			o := (y * w + x) * 4
 			dst[o] = c[0]
@@ -680,9 +750,30 @@ fn raster_mesh_tri(src []u8, mut dst []u8, w int, h int, s0 Vec2F, s1 Vec2F, s2 
 	}
 }
 
+fn auto_bezier_subdiv(grid []Vec2F) int {
+	mut max_len := 0.0
+	for r in [0, 3] {
+		l := bezier_curve_len_gravesen(grid[r * 4], grid[r * 4 + 1], grid[r * 4 + 2], grid[r * 4 + 3], 0.25, 0)
+		if !math.is_nan(l) && !math.is_inf(l, 0) && l > max_len {
+			max_len = l
+		}
+	}
+	for c in [0, 3] {
+		l := bezier_curve_len_gravesen(grid[c], grid[4 + c], grid[8 + c], grid[12 + c], 0.25, 0)
+		if !math.is_nan(l) && !math.is_inf(l, 0) && l > max_len {
+			max_len = l
+		}
+	}
+	if math.is_nan(max_len) || math.is_inf(max_len, 0) {
+		return 4
+	}
+	clamped := math.max(4.0, math.min(48.0, math.ceil(max_len / 12.0)))
+	return int(clamped)
+}
+
 // mesh_warp_bezier_rgba warps src through a 16-point (4x4 row-major) bicubic Bezier
-// control grid subdivided into subdiv x subdiv quads (2 triangles each) with +0.6px
-// anti-seam overlap and premultiplied alpha-weighted bilinear sampling.
+// control grid subdivided into subdiv x subdiv quads (2 triangles each; subdiv <= 0 picks
+// adaptive subdivision via Gravesen arc length) with watertight top-left rasterization.
 pub fn mesh_warp_bezier_rgba(src []u8, w int, h int, grid []Vec2F, subdiv int) ![]u8 {
 	if w <= 0 || h <= 0 || src.len != w * h * 4 {
 		return error('mesh_warp_bezier_rgba: invalid dims or buffer length')
@@ -690,7 +781,11 @@ pub fn mesh_warp_bezier_rgba(src []u8, w int, h int, grid []Vec2F, subdiv int) !
 	if grid.len != 16 {
 		return error('mesh_warp_bezier_rgba: expected 16 control points, got ${grid.len}')
 	}
-	n := imaging.mask_clamp_int(subdiv, 2, 48)
+	n := if subdiv <= 0 {
+		auto_bezier_subdiv(grid)
+	} else {
+		imaging.mask_clamp_int(subdiv, 2, 48)
+	}
 	mut dst_pts := []Vec2F{cap: (n + 1) * (n + 1)}
 	for j := 0; j <= n; j++ {
 		v := f64(j) / f64(n)

@@ -870,6 +870,46 @@ fn test_slots_list_save_restore_erase_and_sleep_wake() {
 fn test_logprobs_bytes_top_logprobs_echo_and_cache_accounting() {
 	_, mut h := mws_cov_new_handler(mws_cov_p0_mock_infer)
 
+	// 0. Empty backend logprobs must return null (Rule 29: zero fabricated logprobs).
+	r_chat_empty := h.handle(mws_cov_post('/v1/chat/completions', '{"model":"test-model","enable_thinking":false,"messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":2}'))
+	assert r_chat_empty.status_code == 200
+	assert r_chat_empty.body.contains('"logprobs":null'), 'empty backend lps must emit null: ${r_chat_empty.body}'
+	assert !r_chat_empty.body.contains('0.000000')
+
+	// 4. /v1/responses emits prompt_tokens_details & input_tokens_details via real mock runner.
+	r_resp := h.handle(mws_cov_post('/v1/responses', '{"model":"test-model","input":"hello"}'))
+	assert r_resp.status_code == 200
+	assert r_resp.body.contains('"prompt_tokens_details":{"cached_tokens":')
+	assert r_resp.body.contains('"input_tokens_details":{"cached_tokens":')
+
+	// Inject genuine TokenLogprob entries (with top_tokens) for logprob serialization assertions.
+	real_lps := [
+		infra.TokenLogprob{
+			token_id:   u32(105)
+			logprob:    f32(-0.125)
+			rank:       1
+			top_tokens: [
+				infra.TopLogprobEntry{ token_id: u32(105), logprob: f32(-0.125) },
+				infra.TopLogprobEntry{ token_id: u32(120), logprob: f32(-1.5) },
+			]
+		},
+		infra.TokenLogprob{
+			token_id:   u32(120)
+			logprob:    f32(-0.25)
+			rank:       1
+			top_tokens: [
+				infra.TopLogprobEntry{ token_id: u32(120), logprob: f32(-0.25) },
+				infra.TopLogprobEntry{ token_id: u32(105), logprob: f32(-1.75) },
+			]
+		},
+	]
+	h.openai_st.run_scheduled_request_with_cache_fn = fn [real_lps] (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, []infra.TokenLogprob, string, int) {
+		return [contracts.StreamDelta{ content: 'hello ' }, contracts.StreamDelta{ content: 'world' }], 4, 2, 0, 0, 'stop', -1, real_lps, '', 0
+	}
+	h.openai_st.run_scheduled_request_with_meta_fn = fn [real_lps] (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, []infra.TokenLogprob, string) {
+		return [contracts.StreamDelta{ content: 'hello ' }, contracts.StreamDelta{ content: 'world' }], 4, 2, 0, 0, 'stop', -1, real_lps, ''
+	}
+
 	// 1. /v1/chat/completions non-streaming with logprobs + top_logprobs
 	r_chat := h.handle(mws_cov_post('/v1/chat/completions', '{"model":"test-model","enable_thinking":false,"messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":2}'))
 	assert r_chat.status_code == 200
@@ -893,12 +933,6 @@ fn test_logprobs_bytes_top_logprobs_echo_and_cache_accounting() {
 	assert r_cmpl_s.status_code == 200
 	assert r_cmpl_s.body.contains('"text":"PREFIX:"')
 	assert r_cmpl_s.body.contains('"logprobs":{"tokens":[')
-
-	// 4. /v1/responses emits prompt_tokens_details & input_tokens_details
-	r_resp := h.handle(mws_cov_post('/v1/responses', '{"model":"test-model","input":"hello"}'))
-	assert r_resp.status_code == 200
-	assert r_resp.body.contains('"prompt_tokens_details":{"cached_tokens":')
-	assert r_resp.body.contains('"input_tokens_details":{"cached_tokens":')
 }
 
 fn test_anthropic_fidelity_tool_choice_parallel_and_banned_strings() {

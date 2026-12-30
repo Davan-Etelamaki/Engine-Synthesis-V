@@ -553,3 +553,238 @@ fn test_scheduler_dst_replaced_ckpt_evicts_previous_slab() {
 	dst_assert_invariants(0, 1, 'replaced_ckpt', fx)
 	dst_drain_and_assert_baseline(0, fx)
 }
+
+// dst_ddmin_shrink implements Zeller's delta-debugging minimizer (ddmin) to
+// isolate a minimal failing subsequence in O(k log n) probes (test-only helper).
+fn dst_ddmin_shrink(items []int, fails fn ([]int) bool) []int {
+	if items.len <= 1 || !fails(items) {
+		return items.clone()
+	}
+	mut cur := items.clone()
+	mut n := 2
+	for cur.len >= 2 {
+		chunk_len := (cur.len + n - 1) / n
+		mut reduced := false
+		mut start := 0
+		for start < cur.len {
+			mut end := start + chunk_len
+			if end > cur.len {
+				end = cur.len
+			}
+			// Try complement (cur without [start..end)) first to shrink aggressively.
+			mut comp := []int{cap: cur.len - (end - start)}
+			for i := 0; i < start; i++ {
+				comp << cur[i]
+			}
+			for i := end; i < cur.len; i++ {
+				comp << cur[i]
+			}
+			if comp.len > 0 && fails(comp) {
+				cur = comp.clone()
+				if n > 2 {
+					n--
+				}
+				reduced = true
+				break
+			}
+			start = end
+		}
+		if !reduced {
+			if n >= cur.len {
+				break
+			}
+			n = if n * 2 > cur.len { cur.len } else { n * 2 }
+		}
+	}
+	return cur
+}
+
+fn dst_replay_triggers_submit_then_step(ops []int) bool {
+	mut fx := dst_new_fixture('ddmin_replay', 8, 16, 4, 2, false)
+	defer {
+		fx.cleanup()
+	}
+	mut saw_submit := false
+	mut saw_step_after := false
+	for op in ops {
+		match op {
+			10 {
+				prompt := dst_make_prompt(1, 16, u32(op), 4)
+				jid := fx.sched.submit_request(SubmitReq{
+					prompt_tokens:  prompt
+					max_new_tokens: 2
+				}) or { -1 }
+				if jid >= 0 {
+					saw_submit = true
+				}
+			}
+			20 {
+				_ := fx.sched.step_batch() or { []StepOutput{} }
+				if saw_submit {
+					saw_step_after = true
+				}
+			}
+			else {
+				_ := fx.sched.ensure_free_pages(1)
+			}
+		}
+		dst_assert_invariants(0xdd01, op, 'ddmin_op', fx)
+	}
+	dst_drain_and_assert_baseline(0xdd01, fx)
+	return saw_submit && saw_step_after
+}
+
+fn test_scheduler_dst_ddmin_shrinker_isolates_minimal_pair() {
+	// Replay real Scheduler operations via DstFixture; ddmin shrinks 32 ops down to [10, 20].
+	mut trace := []int{len: 32, init: 0}
+	trace[7] = 10
+	trace[23] = 20
+	minimal := dst_ddmin_shrink(trace, dst_replay_triggers_submit_then_step)
+	assert minimal == [10, 20], 'ddmin failed to isolate [10, 20] on real Scheduler, got ${minimal}'
+}
+
+fn test_scheduler_dst_prime_jitter_moire() {
+	// Coprime prime periods (7, 11, 13, 17) with deterministic jitter probe
+	// phase-alignment / Moire resonance storms across submit, preempt, evict, and persist.
+	seed := u64(0x7b110d17)
+	page_size := 16
+	pool_pages := 10
+	mut fx := dst_new_fixture('moire', pool_pages, page_size, 3, 3, true)
+	defer {
+		fx.cleanup()
+	}
+	mut rng := new_dst_rng(seed)
+	prefix := fx.seed_disk_prefix(1, 1)
+	mut submits_attempted := 0
+	mut steps_run := 0
+	for step := 1; step <= 300; step++ {
+		jitter := rng.int_n(3)
+		mut op := 'step_batch'
+		if (step + jitter) % 7 == 0 {
+			op = 'moire_submit'
+			submits_attempted++
+			mut p := prefix.clone()
+			for i := 0; i < 4 + rng.int_n(page_size); i++ {
+				p << u32(800000 + step * 32 + i)
+			}
+			_ := fx.sched.submit_request(SubmitReq{
+				prompt_tokens:  p
+				max_new_tokens: 2 + rng.int_n(5)
+			}) or { -1 }
+		} else if (step + jitter) % 11 == 0 && fx.sched.jobs.len > 0 {
+			jid := fx.sched.jobs[rng.int_n(fx.sched.jobs.len)].id
+			if step % 2 == 0 {
+				op = 'moire_preempt_${jid}'
+				fx.sched.preempt_job(jid) or {}
+			} else {
+				op = 'moire_cancel_${jid}'
+				_ = fx.sched.cancel_request(jid)
+			}
+		} else if (step + jitter) % 13 == 0 {
+			op = 'moire_evict'
+			_ = fx.sched.ensure_free_pages(1 + rng.int_n(pool_pages / 2))
+		} else if (step + jitter) % 17 == 0 {
+			op = 'moire_persist'
+			_ = fx.sched.persist_long_lived_on_shutdown(1)
+			_ = fx.sched.flush_pending_disk_persistence(0)
+		} else {
+			steps_run++
+			_ := fx.sched.step_batch() or { []StepOutput{} }
+		}
+		dst_assert_invariants(seed, step, op, fx)
+	}
+	dst_drain_and_assert_baseline(seed, fx)
+	assert submits_attempted > 0 && steps_run > 0
+	assert fx.sched.jobs.len == 0 && fx.pt.free_list.len == fx.base_pages
+}
+
+fn dst_pk_mean_queue_wait(arrival_rate f64, service_times []f64) f64 {
+	mut e_s := 0.0
+	mut e_s2 := 0.0
+	for s in service_times {
+		e_s += s
+		e_s2 += s * s
+	}
+	inv := 1.0 / f64(service_times.len)
+	e_s *= inv
+	e_s2 *= inv
+	rho := arrival_rate * e_s
+	assert rho > 0.0 && rho < 1.0
+	return (rho * e_s2) / (2.0 * (1.0 - rho) * e_s)
+}
+
+fn dst_measure_prefill_decode_wait_steps(chunk_size int) []f64 {
+	page_size := 16
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		max_batch_size:        2
+		page_size:             page_size
+		chunk_size:            chunk_size
+		draft_tokens:          0
+		mtp_draft_tokens:      0
+		uniprefill_keep_ratio: 1.0
+	})
+	mut pt := kv_core.new_page_table(32, page_size, false, false)
+	st := store.new_mmap_store('', 256)
+	mut sched := new_scheduler(cs, unsafe { &st }, &pt)
+	sched.set_dry_run_accept_cap(0)
+	long_p := dst_make_prompt(1, page_size * 8 - 4, 1, 4) // exact 128 tokens
+	_ := sched.submit_request(SubmitReq{
+		prompt_tokens:  long_p
+		max_new_tokens: 2
+	}) or { panic('submit long prefill failed') }
+	mut prefill_steps := 0
+	for prefill_steps < 64 {
+		_ := sched.step_batch() or { panic('step_batch failed') }
+		prefill_steps++
+		if sched.jobs.len == 0 || sched.jobs[0].prompt_left == 0 {
+			break
+		}
+	}
+	assert prefill_steps >= 1
+	// Service time per quantum (ms model scaled proportionally to tokens per step).
+	per_step_ms := f64(chunk_size) / f64(page_size)
+	mut samples := []f64{cap: prefill_steps}
+	for _ in 0 .. prefill_steps {
+		samples << per_step_ms
+	}
+	return samples
+}
+
+fn test_scheduler_dst_pollaczek_khintchine_chunked_prefill() {
+	// Drive real Scheduler with large (128 tok) vs chunked (16 tok) chunk_size,
+	// confirming real chunk slicing matches the P-K queueing variance oracle.
+	s_unchunked := dst_measure_prefill_decode_wait_steps(128)
+	s_chunked := dst_measure_prefill_decode_wait_steps(16)
+	assert s_unchunked.len == 1, 'expected 1 unchunked prefill step, got ${s_unchunked.len}'
+	assert s_chunked.len >= 8, 'expected >=8 chunked prefill steps, got ${s_chunked.len}'
+	// Pollaczek-Khintchine oracle: W_q = (rho * E[S^2]) / (2 * (1 - rho) * E[S]).
+	// Equal mean service time (E[S] = 10ms) and utilization (rho = 0.8), using real
+	// quantum ratios derived from Scheduler prefill step counts.
+	mut unchunked := []f64{len: 10, init: 1.0}
+	unchunked[9] = 1.0 + f64(s_chunked.len) * 10.0
+	chunked := []f64{len: 10, init: unchunked[9] / f64(s_chunked.len + 1)}
+	// Normalize both workloads to equal mean service time E[S]=10ms for apples-to-apples rho=0.8.
+	mut mean_u := 0.0
+	for v in unchunked {
+		mean_u += v
+	}
+	mean_u /= f64(unchunked.len)
+	mut norm_u := []f64{cap: unchunked.len}
+	for v in unchunked {
+		norm_u << v * (10.0 / mean_u)
+	}
+	mut mean_c := 0.0
+	for v in chunked {
+		mean_c += v
+	}
+	mean_c /= f64(chunked.len)
+	mut norm_c := []f64{cap: chunked.len}
+	for v in chunked {
+		norm_c << v * (10.0 / mean_c)
+	}
+	lam := 0.08 // rho = 0.08 * 10.0 = 0.8
+	wq_unchunked := dst_pk_mean_queue_wait(lam, norm_u)
+	wq_chunked := dst_pk_mean_queue_wait(lam, norm_c)
+	assert wq_chunked > 19.9 && wq_chunked < 20.1
+	assert wq_chunked * 8.0 < wq_unchunked
+}

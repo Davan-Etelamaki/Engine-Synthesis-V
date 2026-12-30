@@ -149,6 +149,42 @@ __global__ __launch_bounds__(128) void moe_topk_select_warp_f32_kernel(
     es_internal::es_pdl_trigger();
 }
 
+template <bool PRELOAD_STREAM>
+__device__ __forceinline__ float dot_f16_vec8_warp_prefetched(
+    const half* __restrict__ cached_row,
+    const half* __restrict__ stream_row,
+    int32_t hidden_dim,
+    int lane,
+    uint4 pre_v)
+{
+    const int n8 = hidden_dim >> 3;
+    const uint4* c4 = reinterpret_cast<const uint4*>(cached_row);
+    const uint4* s4 = reinterpret_cast<const uint4*>(stream_row);
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (int c = lane; c < n8; c += 32) {
+        const uint4 cv = (!PRELOAD_STREAM && c == lane) ? pre_v : c4[c];
+        const uint4 sv = (PRELOAD_STREAM && c == lane) ? pre_v : __ldcs(s4 + c);
+        const float2 h0 = __half22float2(*reinterpret_cast<const half2*>(&cv.x));
+        const float2 w0 = __half22float2(*reinterpret_cast<const half2*>(&sv.x));
+        const float2 h1 = __half22float2(*reinterpret_cast<const half2*>(&cv.y));
+        const float2 w1 = __half22float2(*reinterpret_cast<const half2*>(&sv.y));
+        const float2 h2 = __half22float2(*reinterpret_cast<const half2*>(&cv.z));
+        const float2 w2 = __half22float2(*reinterpret_cast<const half2*>(&sv.z));
+        const float2 h3 = __half22float2(*reinterpret_cast<const half2*>(&cv.w));
+        const float2 w3 = __half22float2(*reinterpret_cast<const half2*>(&sv.w));
+        acc0 = fmaf(h0.x, w0.x, fmaf(h0.y, w0.y, acc0));
+        acc1 = fmaf(h1.x, w1.x, fmaf(h1.y, w1.y, acc1));
+        acc2 = fmaf(h2.x, w2.x, fmaf(h2.y, w2.y, acc2));
+        acc3 = fmaf(h3.x, w3.x, fmaf(h3.y, w3.y, acc3));
+    }
+    float dot = (acc0 + acc1) + (acc2 + acc3);
+    #pragma unroll
+    for (int m = 16; m > 0; m >>= 1) {
+        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, m);
+    }
+    return dot;
+}
+
 // Multi-CTA vectorized GEMV for small rows (e.g. rows=9..15):
 // 4 warps/CTA (128 threads), 1 warp per expert (+1 extra warp for optional shared_gate).
 __global__ void moe_router_gemv_f16_kernel(
@@ -166,15 +202,30 @@ __global__ void moe_router_gemv_f16_kernel(
     int e = (int)blockIdx.x * 4 + warp;
     const half* h_row = hidden_f16 + (int64_t)row * hidden_dim;
     const half* w_row = (e < num_experts) ? (gate_w_f16 + (int64_t)e * hidden_dim) : nullptr;
+    const half* sg_row = (w_row == nullptr && e == num_experts && out_shared_gate && shared_gate_w_f16)
+        ? shared_gate_w_f16 : nullptr;
+    const half* pre_w = w_row ? w_row : sg_row;
+    const bool vec8_ok = (pre_w != nullptr) &&
+                         ((hidden_dim & 7) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(h_row) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(pre_w) & 15u) == 0u);
+    uint4 pre_wv = make_uint4(0u, 0u, 0u, 0u);
+    if (vec8_ok && lane < (hidden_dim >> 3)) {
+        pre_wv = __ldcs(reinterpret_cast<const uint4*>(pre_w) + lane);
+    }
     es_internal::es_pdl_wait();
 
     if (w_row != nullptr) {
-        float dot = dot_f16_vec8_warp(h_row, w_row, hidden_dim, lane);
+        float dot = vec8_ok
+            ? dot_f16_vec8_warp_prefetched<true>(h_row, w_row, hidden_dim, lane, pre_wv)
+            : dot_f16_vec8_warp(h_row, w_row, hidden_dim, lane);
         if (lane == 0) {
             out_logits[(int64_t)row * num_experts + e] = dot;
         }
-    } else if (e == num_experts && out_shared_gate && shared_gate_w_f16) {
-        float dot = dot_f16_vec8_warp(h_row, shared_gate_w_f16, hidden_dim, lane);
+    } else if (sg_row != nullptr) {
+        float dot = vec8_ok
+            ? dot_f16_vec8_warp_prefetched<true>(h_row, sg_row, hidden_dim, lane, pre_wv)
+            : dot_f16_vec8_warp(h_row, sg_row, hidden_dim, lane);
         if (lane == 0) {
             out_shared_gate[row] = __fdividef(1.0f, 1.0f + moe_ex2_approx((-dot) * MOE_LOG2E));
         }
@@ -194,10 +245,20 @@ __global__ void moe_shared_gate_f16_kernel(
     int lane = threadIdx.x & 31;
     int row = (int)blockIdx.x * 4 + warp;
     const half* h_row = hidden_f16 + (int64_t)row * hidden_dim;
+    const bool vec8_ok = (row < rows) &&
+                         ((hidden_dim & 7) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(h_row) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(shared_gate_w_f16) & 15u) == 0u);
+    uint4 pre_wv = make_uint4(0u, 0u, 0u, 0u);
+    if (vec8_ok && lane < (hidden_dim >> 3)) {
+        pre_wv = reinterpret_cast<const uint4*>(shared_gate_w_f16)[lane];
+    }
     es_internal::es_pdl_wait();
     if (row < rows) {
-        // Pass shared_gate_w_f16 as cached arg0 and h_row as streaming (__ldcs) arg1.
-        float dot = dot_f16_vec8_warp(shared_gate_w_f16, h_row, hidden_dim, lane);
+        // Keep shared_gate_w_f16 cached across rows and stream h_row via __ldcs.
+        float dot = vec8_ok
+            ? dot_f16_vec8_warp_prefetched<false>(shared_gate_w_f16, h_row, hidden_dim, lane, pre_wv)
+            : dot_f16_vec8_warp(shared_gate_w_f16, h_row, hidden_dim, lane);
         if (lane == 0) {
             out_shared_gate[row] = __fdividef(1.0f, 1.0f + moe_ex2_approx((-dot) * MOE_LOG2E));
         }

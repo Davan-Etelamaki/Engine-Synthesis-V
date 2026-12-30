@@ -328,6 +328,116 @@ fn test_color_match_mkl_cas_sharpen_and_film_grain() {
 	}
 }
 
+fn test_linear_light_checkerboard_energy_flat_exactness_and_lossless_rot() {
+	// 1. 16x16 black/white checkerboard downscaled to 4x4 must preserve linear light energy ~0.5
+	// (naive sRGB downscale collapses to ~0.215, a -57% light loss).
+	w := 16
+	h := 16
+	mut chk := []u8{len: w * h * 3}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			v := if ((x + y) & 1) == 0 { u8(255) } else { u8(0) }
+			b := (y * w + x) * 3
+			chk[b] = v
+			chk[b + 1] = v
+			chk[b + 2] = v
+		}
+	}
+	chk_img := core.DecodedPixels{ pixels: chk, width: w, height: h, channels: 3, mime: 'image/png' }
+	for is_l in [true, false] {
+		ds := if is_l {
+			resize_lanczos3(&chk_img, 4, 4) or { panic(err) }
+		} else {
+			resize_bicubic(&chk_img, 4, 4) or { panic(err) }
+		}
+		mut lin_sum := 0.0
+		for i := 0; i < 16; i++ {
+			lin_sum += f64(srgb_to_linear_f32(f32(ds.pixels[i * 3]) / 255.0))
+		}
+		mean_e := lin_sum / 16.0
+		assert mean_e > 0.42 && mean_e < 0.58, 'linear-light energy loss (is_l=${is_l}): got ${mean_e}'
+	}
+
+	// 2. Premultiplied linear RGBA resize preserves pure red RGB across transparent edge (zero dark halo).
+	mut rgba := []u8{len: 8 * 8 * 4}
+	for y := 0; y < 8; y++ {
+		for x := 0; x < 8; x++ {
+			b := (y * 8 + x) * 4
+			if x < 4 {
+				rgba[b], rgba[b + 1], rgba[b + 2], rgba[b + 3] = 255, 0, 0, 255
+			}
+		}
+	}
+	rgba_img := core.DecodedPixels{ pixels: rgba, width: 8, height: 8, channels: 4, mime: 'image/png' }
+	rgba_ds := resize_lanczos3(&rgba_img, 4, 4) or { panic(err) }
+	for i := 0; i < 16; i++ {
+		if rgba_ds.pixels[i * 4 + 3] > 0 {
+			assert rgba_ds.pixels[i * 4] >= 253, 'RGBA linear resize dark halo R=${rgba_ds.pixels[i * 4]} A=${rgba_ds.pixels[i * 4 + 3]}'
+		}
+	}
+
+	// 3. Flat-color exactness on semi-transparent RGBA.
+	mut flat4 := []u8{len: 6 * 6 * 4}
+	for i := 0; i < 36; i++ {
+		flat4[i * 4], flat4[i * 4 + 1], flat4[i * 4 + 2], flat4[i * 4 + 3] = 73, 149, 211, 128
+	}
+	flat4_img := core.DecodedPixels{ pixels: flat4, width: 6, height: 6, channels: 4, mime: 'image/png' }
+	flat4_up := resize_lanczos3(&flat4_img, 10, 10) or { panic(err) }
+	for i := 0; i < 100; i++ {
+		assert flat4_up.pixels[i * 4..i * 4 + 4] == [u8(73), 149, 211, 128]
+	}
+
+	// 4. Lossless +/-90 and 180 permutation round-trip on square image + NaN guards.
+	mut sq := []u8{len: 8 * 8 * 3}
+	for i := 0; i < sq.len; i++ {
+		sq[i] = u8((i * 37 + 13) & 0xff)
+	}
+	sq_img := core.DecodedPixels{ pixels: sq, width: 8, height: 8, channels: 3, mime: 'image/png' }
+	r90 := rotate_and_zoom_lanczos3(&sq_img, 1.0, 90.0) or { panic(err) }
+	rm90 := rotate_and_zoom_lanczos3(&r90, 1.0, -90.0) or { panic(err) }
+	assert rm90.pixels == sq_img.pixels, '+90/-90 must be bit-exact lossless on square image'
+	r180 := rotate_and_zoom_lanczos3(&sq_img, 1.0, 180.0) or { panic(err) }
+	r180_back := rotate_and_zoom_lanczos3(&r180, 1.0, -180.0) or { panic(err) }
+	assert r180_back.pixels == sq_img.pixels, '180/-180 must be bit-exact lossless'
+	assert sample_rgba_premul_bilinear(rgba, 8, 8, math.nan(), 1.0) == [4]u8{}
+	assert mask_clamp_u8_f32(f32(math.nan())) == 0
+	cr, cg, cb := clamp_linear_bt709_gamut(1.8, 0.2, -0.3)
+	assert cr >= 0.0 && cr <= 1.0 && cg >= 0.0 && cg <= 1.0 && cb >= 0.0 && cb <= 1.0
+	luma_in := 0.2126 * 1.8 + 0.7152 * 0.2 + 0.0722 * (-0.3)
+	luma_out := 0.2126 * cr + 0.7152 * cg + 0.0722 * cb
+	assert math.abs(luma_out - luma_in) < 1e-6, 'BT.709 gamut clamp drifted luminance: ${luma_in} vs ${luma_out}'
+
+	// 5. Inf gamut guard, NaN Lanczos LUT guard, odd-square and non-square +/-90 checks.
+	ir, ig, ib := clamp_linear_bt709_gamut(math.inf(1), 0.0, 0.0)
+	assert ir == 0.0 && ig == 0.0 && ib == 0.0
+	nr, ng, nb := clamp_linear_bt709_gamut(math.inf(-1), 0.0, 0.0)
+	assert nr == 0.0 && ng == 0.0 && nb == 0.0
+	assert lanczos3_lut_sample(math.nan()) == 0.0
+	assert lanczos3_lut_sample(math.inf(1)) == 0.0
+
+	mut odd_sq := []u8{len: 5 * 5 * 3}
+	for i := 0; i < odd_sq.len; i++ {
+		odd_sq[i] = u8((i * 29 + 7) & 0xff)
+	}
+	odd_img := core.DecodedPixels{ pixels: odd_sq, width: 5, height: 5, channels: 3, mime: 'image/png' }
+	o90 := rotate_and_zoom_lanczos3(&odd_img, 1.0, 90.0) or { panic(err) }
+	om90 := rotate_and_zoom_lanczos3(&o90, 1.0, -90.0) or { panic(err) }
+	assert om90.pixels == odd_img.pixels, 'odd-square +90/-90 must be bit-exact lossless'
+
+	mut rect := []u8{len: 10 * 6 * 3}
+	for y := 0; y < 6; y++ {
+		for x := 0; x < 10; x++ {
+			b := (y * 10 + x) * 3
+			rect[b], rect[b + 1], rect[b + 2] = u8(x * 20), u8(y * 35), 90
+		}
+	}
+	rect_img := core.DecodedPixels{ pixels: rect, width: 10, height: 6, channels: 3, mime: 'image/png' }
+	rect90 := rotate_and_zoom_lanczos3(&rect_img, 1.0, 90.0) or { panic(err) }
+	assert rect90.width == 10 && rect90.height == 6
+	// Edge-clamped integer rotation: (dx=0, dy=0) maps to sx=0+(10-6)/2=2, sy=clamp(7,0,5)=5 -> (40, 175, 90).
+	assert rect90.pixels[0..3] == [u8(40), 175, 90]
+}
+
 fn test_cas_sharpen_fidelityfx_reference_nonuniform() {
 	// 5x5 non-uniform RGB image with distinct center cross and diagonal corners.
 	w := 5
@@ -377,6 +487,40 @@ fn test_cas_sharpen_fidelityfx_reference_nonuniform() {
 				wt := math.sqrt(amp) * peak
 				want := core.clamp_u8_f64((((b + d + f + hh) * wt + e) / (1.0 + 4.0 * wt)) * 255.0)
 				assert got.pixels[(y * w + x) * 3 + c] == want, 'CAS mismatch at (${x},${y},c=${c})'
+			}
+		}
+	}
+}
+
+fn test_resize_pixels_for_edit_mode_rgba_pad_fill() {
+	// Wide 8x4 RGBA image padded to 8x8 -> top rows [0..1] and bottom rows [6..7] receive pad_rgba.
+	mut src_px := []u8{len: 8 * 4 * 4}
+	for i := 0; i < 8 * 4; i++ {
+		src_px[i * 4] = 220
+		src_px[i * 4 + 1] = 140
+		src_px[i * 4 + 2] = 40
+		src_px[i * 4 + 3] = 255
+	}
+	src := core.DecodedPixels{
+		pixels:   src_px
+		width:    8
+		height:   4
+		channels: 4
+		mime:     'image/png'
+	}
+	pad_rgba := [u8(17), 63, 197, 229]!
+	out := resize_pixels_for_edit_mode(&src, 8, 8, .pad, pad_rgba, false) or { panic(err) }
+	assert out.width == 8 && out.height == 8 && out.channels == 4
+	for y := 0; y < 8; y++ {
+		for x := 0; x < 8; x++ {
+			off := (y * 8 + x) * 4
+			if y < 2 || y >= 6 {
+				assert out.pixels[off] == pad_rgba[0]
+				assert out.pixels[off + 1] == pad_rgba[1]
+				assert out.pixels[off + 2] == pad_rgba[2]
+				assert out.pixels[off + 3] == pad_rgba[3]
+			} else {
+				assert out.pixels[off..off + 4] == [u8(220), 140, 40, 255]
 			}
 		}
 	}

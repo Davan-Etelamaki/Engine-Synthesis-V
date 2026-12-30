@@ -452,6 +452,8 @@
 
 			<div class="settings-toolbar">
 				<input id="knob_search" type="search" placeholder="Filter knobs by name or unit…" aria-label="Filter knobs by name or unit" style="min-width:240px; flex:1;">
+				<span id="knob_search_status" class="filter-match-count meta mono" role="status" aria-live="polite"></span>
+				<button id="knob_search_reset" type="button" class="sm filter-reset-btn" hidden>Reset filter</button>
 				<button id="reload_knobs" type="button">Reload</button>
 				<button id="apply" type="button" class="primary" disabled>Apply changes</button>
 				<button id="reset_boot_defaults" type="button" class="danger sm" title="Revert controls to initial boot defaults">Reset to Boot Defaults</button>
@@ -496,6 +498,10 @@
 				</div>
 				<div style="margin-bottom:10px;">
 					<input id="metrics_search" type="search" placeholder="Filter Prometheus series…" aria-label="Filter Prometheus metrics" style="width:100%;">
+					<div class="filter-status-row">
+						<span id="metrics_search_status" class="filter-match-count meta mono" role="status" aria-live="polite"></span>
+						<button id="metrics_search_reset" type="button" class="sm filter-reset-btn" hidden>Reset filter</button>
+					</div>
 				</div>
 				<div class="table-scroll">
 					<table aria-label="metrics">
@@ -566,6 +572,8 @@
 						</select>
 					</label>
 					<input id="trace_tm_filter" type="search" placeholder="Filter module or symbol…" aria-label="Filter execution map by module or symbol" style="min-width:190px;">
+					<span id="trace_tm_filter_status" class="filter-match-count meta mono" role="status" aria-live="polite"></span>
+					<button id="trace_tm_filter_reset" type="button" class="sm filter-reset-btn" hidden>Reset filter</button>
 					<button id="trace_tm_refresh" type="button" class="sm primary">Refresh</button>
 					<label class="ctrl-group"><input id="trace_tm_show_all" type="checkbox"> Show All</label>
 					<label class="ctrl-group"><input id="trace_tm_autopoll" type="checkbox"> Live Poll</label>
@@ -722,5 +730,67 @@
 <div id="esv_overlay_root" aria-live="polite"></div>
 
 <script type="module" src="/admin/assets/js/core/boot.js"></script>
+<script>(function(){
+	function bindFilterA11y(inputId, statusId, resetId, observeId, countFn, readyFn) {
+		var inp = document.getElementById(inputId);
+		var status = document.getElementById(statusId);
+		var reset = document.getElementById(resetId);
+		var obs = document.getElementById(observeId);
+		if (!inp || !status || !reset || !obs) return;
+		var queued = false;
+		function update() {
+			queued = false;
+			var q = (inp.value || '').trim();
+			if (!q) {
+				status.textContent = '';
+				reset.hidden = true;
+				return;
+			}
+			reset.hidden = false;
+			var n = countFn(obs);
+			if (n === 0 && readyFn && !readyFn(obs)) {
+				status.textContent = '';
+				return;
+			}
+			status.textContent = n === 0 ? '0 matches — clear filter' : (n === 1 ? '1 match' : n + ' matches');
+		}
+		function schedule() {
+			if (queued) return;
+			queued = true;
+			if (typeof requestAnimationFrame === 'function') requestAnimationFrame(update);
+			else update();
+		}
+		inp.addEventListener('input', schedule);
+		reset.addEventListener('click', function() {
+			inp.value = '';
+			inp.dispatchEvent(new Event('input', { bubbles: true }));
+			inp.focus();
+		});
+		if (typeof MutationObserver === 'function') {
+			var mo = new MutationObserver(schedule);
+			mo.observe(obs, {
+				childList: true,
+				subtree: true,
+				attributes: true,
+				attributeFilter: ['class', 'data-filtered-count', 'data-has-data'],
+			});
+		}
+		update();
+	}
+	bindFilterA11y('knob_search', 'knob_search_status', 'knob_search_reset', 'knobs',
+		function(b) { return b.querySelectorAll('.krow:not(.hidden)').length; },
+		function(b) { return b.querySelectorAll('.krow').length > 0; });
+	var statsLoaded = false;
+	bindFilterA11y('metrics_search', 'metrics_search_status', 'metrics_search_reset', 'stats',
+		function(b) {
+			var c = b.querySelectorAll('tr').length;
+			if (c > 0) statsLoaded = true;
+			return c;
+		},
+		function() { return statsLoaded; });
+	bindFilterA11y('trace_tm_filter', 'trace_tm_filter_status', 'trace_tm_filter_reset', 'trace_tm_meta',
+		function(m) { return Number(m.dataset.filteredCount || '0'); },
+		function(m) { return m.dataset.hasData === '1'; });
+})();</script>
 </body>
 </html>

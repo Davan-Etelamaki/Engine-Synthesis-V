@@ -464,6 +464,139 @@ fn test_gpu_wave247_moe_route_hidden2048_fastpaths() {
 	}
 }
 
+fn test_gpu_moe_route_needle_position_batch_invariance() {
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
+	stream := stream_create_non_blocking()
+	assert stream != unsafe { nil }
+	defer {
+		stream_destroy(stream)
+	}
+
+	hidden_dim := 2048
+	num_experts := 512
+	top_k := 10
+	out_stride := top_k + 1
+	max_rows := 8
+	canary_n := 32
+	canary_i32 := i32(0x13572468)
+	canary_f32_bits := u32(0x3f123456)
+	qnan_f32 := math.f32_from_bits(u32(0x7fc00000))
+	canary_f32 := math.f32_from_bits(canary_f32_bits)
+
+	mut needle_hidden := []u16{len: hidden_dim}
+	for j in 0 .. hidden_dim {
+		v := f32(((j * 43 + 17) % 251) - 125) * f32(0.015)
+		needle_hidden[j] = wave220b_f32_to_f16(v)
+	}
+	mut h_gate_w := []u16{len: num_experts * hidden_dim}
+	for e in 0 .. num_experts {
+		bias := f32(((e * 73 + 19) % 512) - 256) * f32(0.0004)
+		base := e * hidden_dim
+		for j in 0 .. hidden_dim {
+			v := f32((((e * 17 + j * 29 + 7) % 199) - 99)) * f32(0.002) + bias
+			h_gate_w[base + j] = wave220b_f32_to_f16(v)
+		}
+	}
+	mut h_sg_w := []u16{len: hidden_dim}
+	for j in 0 .. hidden_dim {
+		v := f32(((j * 53 + 11) % 197) - 98) * f32(0.003)
+		h_sg_w[j] = wave220b_f32_to_f16(v)
+	}
+
+	d_hidden := malloc_device(u64(max_rows * hidden_dim) * 2) or { panic(err) }
+	d_gate_w := malloc_device(u64(h_gate_w.len) * 2) or { panic(err) }
+	d_sg_w := malloc_device(u64(h_sg_w.len) * 2) or { panic(err) }
+	d_ids := malloc_device(u64(max_rows * out_stride + canary_n) * 4) or { panic(err) }
+	d_wts := malloc_device(u64(max_rows * out_stride + canary_n) * 4) or { panic(err) }
+	d_sg := malloc_device(u64(max_rows + canary_n) * 4) or { panic(err) }
+	defer {
+		free_device(d_hidden)
+		free_device(d_gate_w)
+		free_device(d_sg_w)
+		free_device(d_ids)
+		free_device(d_wts)
+		free_device(d_sg)
+	}
+
+	assert memcpy_async(d_gate_w, h_gate_w.data, u64(h_gate_w.len) * 2, cuda_memcpy_host_to_device, stream) == 0
+	assert memcpy_async(d_sg_w, h_sg_w.data, u64(h_sg_w.len) * 2, cuda_memcpy_host_to_device, stream) == 0
+	for norm_flag in [1, 0] {
+		assert memcpy_async(d_hidden, needle_hidden.data, u64(hidden_dim) * 2, cuda_memcpy_host_to_device, stream) == 0
+		wave220b_poison_outputs(d_ids, d_wts, d_sg, out_stride, canary_n, canary_i32, canary_f32_bits, stream)
+		assert moe_topk_with_shared_f32(d_hidden, d_gate_w, d_sg_w, unsafe { &i32(d_ids) },
+			unsafe { &f32(d_wts) }, unsafe { &f32(d_sg) }, 1, i32(hidden_dim), i32(num_experts),
+			i32(top_k), i32(norm_flag), stream) == 0
+		assert stream_synchronize(stream) == 0
+		mut ref_ids := []i32{len: out_stride + canary_n}
+		mut ref_wts := []f32{len: out_stride + canary_n}
+		mut ref_sg := []f32{len: 1 + canary_n}
+		assert memcpy_async(ref_ids.data, d_ids, u64(ref_ids.len) * 4, cuda_memcpy_device_to_host, stream) == 0
+		assert memcpy_async(ref_wts.data, d_wts, u64(ref_wts.len) * 4, cuda_memcpy_device_to_host, stream) == 0
+		assert memcpy_async(ref_sg.data, d_sg, u64(ref_sg.len) * 4, cuda_memcpy_device_to_host, stream) == 0
+		assert stream_synchronize(stream) == 0
+		wave220b_check_canaries(ref_ids, ref_wts, ref_sg, out_stride, canary_n, canary_i32, canary_f32_bits, 'needle_solo_norm=${norm_flag}')
+		for k in 0 .. top_k {
+			assert ref_ids[k] >= 0 && ref_ids[k] < num_experts, 'invalid solo expert id k=${k}: ${ref_ids[k]}'
+			assert !math.is_nan(f64(ref_wts[k])) && !math.is_inf(f64(ref_wts[k]), 0), 'non-finite solo weight k=${k}'
+		}
+		assert ref_ids[top_k] == i32(num_experts), 'unexpected shared expert sentinel: ${ref_ids[top_k]}'
+		assert !math.is_nan(f64(ref_sg[0])) && !math.is_inf(f64(ref_sg[0]), 0), 'non-finite solo sg'
+
+		for bsz in [2, 4, 8] {
+			out_elems := bsz * out_stride
+			mut h_batch := []u16{len: bsz * hidden_dim}
+			mut p_ids := []i32{len: out_elems + canary_n, init: i32(-999)}
+			mut p_wts := []f32{len: out_elems + canary_n, init: qnan_f32}
+			mut p_sg := []f32{len: bsz + canary_n, init: qnan_f32}
+			for i in 0 .. canary_n {
+				p_ids[out_elems + i] = canary_i32
+				p_wts[out_elems + i] = canary_f32
+				p_sg[bsz + i] = canary_f32
+			}
+			mut got_ids := []i32{len: out_elems + canary_n}
+			mut got_wts := []f32{len: out_elems + canary_n}
+			mut got_sg := []f32{len: bsz + canary_n}
+			for needle_pos in 0 .. bsz {
+				for r in 0 .. bsz {
+					rbase := r * hidden_dim
+					if r == needle_pos {
+						for j in 0 .. hidden_dim {
+							h_batch[rbase + j] = needle_hidden[j]
+						}
+					} else {
+						for j in 0 .. hidden_dim {
+							v := f32((((r * 59 + j * 31 + bsz * 7) % 241) - 120)) * f32(0.014)
+							h_batch[rbase + j] = wave220b_f32_to_f16(v)
+						}
+					}
+				}
+				assert memcpy_async(d_hidden, h_batch.data, u64(h_batch.len) * 2, cuda_memcpy_host_to_device, stream) == 0
+				assert memcpy_async(d_ids, p_ids.data, u64(p_ids.len) * 4, cuda_memcpy_host_to_device, stream) == 0
+				assert memcpy_async(d_wts, p_wts.data, u64(p_wts.len) * 4, cuda_memcpy_host_to_device, stream) == 0
+				assert memcpy_async(d_sg, p_sg.data, u64(p_sg.len) * 4, cuda_memcpy_host_to_device, stream) == 0
+				assert moe_topk_with_shared_f32(d_hidden, d_gate_w, d_sg_w, unsafe { &i32(d_ids) },
+					unsafe { &f32(d_wts) }, unsafe { &f32(d_sg) }, i32(bsz), i32(hidden_dim),
+					i32(num_experts), i32(top_k), i32(norm_flag), stream) == 0
+				assert memcpy_async(got_ids.data, d_ids, u64(got_ids.len) * 4, cuda_memcpy_device_to_host, stream) == 0
+				assert memcpy_async(got_wts.data, d_wts, u64(got_wts.len) * 4, cuda_memcpy_device_to_host, stream) == 0
+				assert memcpy_async(got_sg.data, d_sg, u64(got_sg.len) * 4, cuda_memcpy_device_to_host, stream) == 0
+				assert stream_synchronize(stream) == 0
+				for i in 0 .. canary_n {
+					assert got_ids[out_elems + i] == canary_i32
+					assert math.f32_bits(got_wts[out_elems + i]) == canary_f32_bits
+					assert math.f32_bits(got_sg[bsz + i]) == canary_f32_bits
+				}
+				for k in 0 .. out_stride {
+					assert got_ids[needle_pos * out_stride + k] == ref_ids[k], 'norm=${norm_flag} bsz=${bsz} needle_pos=${needle_pos} k=${k} id mismatch'
+					diff := math.abs(f64(got_wts[needle_pos * out_stride + k]) - f64(ref_wts[k]))
+					assert diff < 1e-4, 'norm=${norm_flag} bsz=${bsz} needle_pos=${needle_pos} k=${k} wt drift=${diff}'
+				}
+				assert math.abs(f64(got_sg[needle_pos]) - f64(ref_sg[0])) < 1e-4, 'norm=${norm_flag} bsz=${bsz} needle_pos=${needle_pos} sg drift'
+			}
+		}
+	}
+}
+
 // =============================================================================
 // Source section: ffi_wave223c_gpu_test.v
 // =============================================================================

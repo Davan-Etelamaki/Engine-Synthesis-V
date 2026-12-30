@@ -159,22 +159,45 @@ fn test_compute_poll_cache_key_sensitivity() {
 	}
 	assert compute_poll_cache_key(poll_slot_metrics_json, 1, full_opts, refs_tel) != k_metrics
 
-	// p3 histogram and model_mtp_desync_skips sensitivity.
+	// p3 histogram, SLO counters, and model_mtp_desync_skips sensitivity.
 	mut p3 := p3_compat_state(mut ah)
 	p3.ttft_hist_count = 3
 	k_p3 := compute_poll_cache_key(poll_slot_metrics_json, 1, full_opts, base_refs)
 	assert k_p3 != k_metrics
+	p3.observe_latency_histograms(0.05, 0.01, 0.002)
+	k_itl_q := compute_poll_cache_key(poll_slot_metrics_json, 1, full_opts, base_refs)
+	assert k_itl_q != k_p3
+	p3.record_slo_outcome(1000, false)
+	k_slo_ok := compute_poll_cache_key(poll_slot_metrics_json, 1, full_opts, base_refs)
+	assert k_slo_ok != k_itl_q
+	p3.record_slo_outcome(1000, true)
+	k_slo_err := compute_poll_cache_key(poll_slot_metrics_json, 1, full_opts, base_refs)
+	assert k_slo_err != k_slo_ok
+	// Advancing last_heartbeat_s inside handle_metrics must NOT churn the poll cache key.
+	p3.record_slo_heartbeat(1000, 1)
+	k_slo_hb := compute_poll_cache_key(poll_slot_metrics_json, 1, full_opts, base_refs)
+	assert k_slo_hb == k_slo_err
 	ah.model_mtp_desync_skips = 5
 	k_desync := compute_poll_cache_key(poll_slot_metrics_json, 1, full_opts, base_refs)
-	assert k_desync != k_p3
+	assert k_desync != k_slo_hb
 
-	// expert_heat / expert_heat_map sensitivity.
+	// expert_heat / expert_heat_map / branch_memo sensitivity.
 	ht.record_route(1, [2])
 	k_eh := compute_poll_cache_key(poll_slot_metrics_json, 1, full_opts, base_refs)
 	assert k_eh != k_desync
 	assert hm.record_route(2, 1, 3)
 	k_ehm := compute_poll_cache_key(poll_slot_metrics_json, 1, full_opts, base_refs)
 	assert k_ehm != k_eh
+	mut bm := infra.new_branch_readout_memo(4)
+	ah.branch_memo = bm
+	bm.put(infra.Digest128{
+		hi: 9
+		lo: 1
+	}, infra.BranchReadoutValue{
+		payload: 'p'
+	})
+	k_bm := compute_poll_cache_key(poll_slot_metrics_json, 1, full_opts, base_refs)
+	assert k_bm != k_ehm
 
 	// image_st nil vs non-nil with nil image_state vs populated image_state + version bump.
 	refs_img_nil_state := PollKeyRefs{
@@ -190,7 +213,7 @@ fn test_compute_poll_cache_key_sensitivity() {
 			seq: 1
 		}
 	}
-	assert compute_poll_cache_key(poll_slot_metrics_json, 1, full_opts, refs_img_nil_state) == k_ehm
+	assert compute_poll_cache_key(poll_slot_metrics_json, 1, full_opts, refs_img_nil_state) == k_bm
 
 	refs_img_live := PollKeyRefs{
 		poll_cache: cache
@@ -206,7 +229,7 @@ fn test_compute_poll_cache_key_sensitivity() {
 		}
 	}
 	k_img0 := compute_poll_cache_key(poll_slot_metrics_json, 1, full_opts, refs_img_live)
-	assert k_img0 != k_ehm
+	assert k_img0 != k_bm
 	image_routes.update_image_health_snapshot_locked(img_st.image_state)
 	k_img1 := compute_poll_cache_key(poll_slot_metrics_json, 1, full_opts, refs_img_live)
 	assert k_img1 != k_img0
@@ -708,4 +731,115 @@ fn test_run_host_rss_watchdog_eviction() {
 	assert sched.spec_ctrl.session_patterns.sessions.len == 0
 	assert sched.scratch_pool.free_count(scratch_bucket) == 0
 	assert sched.scratch_pool.retained_bytes == 0
+}
+
+fn test_slo_burn_rates_histograms_and_poll_cache_burst_under_10_mib() {
+	// 1. Multi-window burn-rate SLOs (SRE Workbook Table 5-8) + cold-boot grace + backward clock + 5m rollover smoothing.
+	mut st := new_p3_compat_state()
+	t0 := i64(1_700_000_000)
+	s_cold := st.evaluate_slo_burn_rates(t0)
+	assert !s_cold.heartbeat_missing && !s_cold.heartbeat_stale
+	assert !s_cold.rules[0].firing && !s_cold.rules[1].firing && !s_cold.rules[2].firing
+	s_missing := st.evaluate_slo_burn_rates(t0 + slo_heartbeat_stale_sec)
+	assert s_missing.heartbeat_missing && !s_missing.heartbeat_stale
+
+	// Advancing telemetry seq refreshes heartbeat even after a backward wall-clock jump;
+	// repeated same seq goes stale after >300s.
+	st.record_slo_heartbeat(t0 + 100, 1)
+	assert !st.evaluate_slo_burn_rates(t0 + 160).heartbeat_stale
+	st.record_slo_heartbeat(t0 + 500, 1)
+	s_stale := st.evaluate_slo_burn_rates(t0 + 500)
+	assert s_stale.heartbeat_stale && !s_stale.heartbeat_missing && s_stale.heartbeat_age_s == 400
+	st.record_slo_heartbeat(t0 + 450, 2)
+	s_back := st.evaluate_slo_burn_rates(t0 + 451)
+	assert !s_back.heartbeat_stale && s_back.heartbeat_age_s == 1
+	// Direct SloBurnState.record_heartbeat call covers telemetry_snapshot.v entrypoint.
+	mut raw_slo := SloBurnState{}
+	raw_slo.record_heartbeat(t0, 0)
+	assert raw_slo.last_heartbeat_s == 0 && raw_slo.last_tel_seq == 0
+	raw_slo.record_heartbeat(t0 + 50, 3)
+	assert raw_slo.last_heartbeat_s == t0 + 50 && raw_slo.last_tel_seq == 3
+	raw_slo.record_heartbeat(t0 + 20, 4)
+	assert raw_slo.last_heartbeat_s == t0 + 20 && raw_slo.last_tel_seq == 4
+
+	// Record 2% errors (burn = 20x > 14.4x, 6x, 1x) in current 5m bucket.
+	// Breach starts at t1, does NOT fire before for_sec, and stays breaching at :00 rollover.
+	t1 := (t0 / slo_bucket_sec + 10) * slo_bucket_sec
+	for i := 0; i < 100; i++ {
+		st.record_slo_outcome(t1, i < 2)
+	}
+	s_edge := st.evaluate_slo_burn_rates(t1)
+	assert math.abs(s_edge.rules[0].long_burn - 20.0) < 1e-6
+	assert math.abs(s_edge.rules[0].short_burn - 20.0) < 1e-6
+	assert !s_edge.rules[0].firing && s_edge.rules[0].breach_since_s == t1
+	assert !st.evaluate_slo_burn_rates(t1 + 119).rules[0].firing
+	s_120 := st.evaluate_slo_burn_rates(t1 + 120)
+	assert s_120.rules[0].firing && !s_120.rules[1].firing && !s_120.rules[2].firing
+	// Exact 5m boundary rollover with 0 new requests must NOT cliff-drop short_burn to 0.0.
+	s_roll := st.evaluate_slo_burn_rates(t1 + slo_bucket_sec)
+	assert math.abs(s_roll.rules[0].short_burn - 20.0) < 1e-6
+	assert s_roll.rules[0].firing && s_roll.rules[1].firing && !s_roll.rules[2].firing
+	// Absurd future clock skew (>30d) is ignored cleanly without poisoning max_seen_s.
+	st.record_slo_outcome(t1 + 40 * 86400, true)
+	assert st.slo_state.total_requests == 100
+	prom_slo := render_slo_prometheus(&s_roll)
+	assert prom_slo.contains('es_slo_burn_alert{window="1h_5m",severity="page"} 1\n')
+	assert prom_slo.contains('es_slo_burn_alert{window="6h_30m",severity="page"} 1\n')
+	assert prom_slo.contains('es_slo_heartbeat_stale ')
+
+	// 2. Fixed-bucket ITL and queue-wait histograms reject NaN/Inf/negative/overflow sums.
+	st.observe_latency_histograms(math.nan(), math.inf(1), -0.5)
+	assert st.ttft_hist_count == 0 && st.itl_hist_count == 0 && st.queue_hist_count == 0
+	st.observe_latency_histograms(0.08, 0.02, 0.004)
+	assert st.ttft_hist_count == 1 && st.itl_hist_count == 1 && st.queue_hist_count == 1
+	st.observe_latency_histograms(1e308, 1e308, 1e308)
+	st.observe_latency_histograms(1e308, 1e308, 1e308)
+	assert st.ttft_hist_count == 2 && math.is_finite(st.ttft_hist_sum)
+	prom_h := st.render_vllm_prometheus_histograms()
+	assert prom_h.contains('es_itl_seconds_bucket{le="0.025"} 1\n')
+	assert prom_h.contains('es_queue_wait_seconds_bucket{le="0.005"} 1\n')
+
+	// 3. 2,000 cache-hit serve_cached_poll_resp calls stay strictly under 5 MiB (< 10 MiB target).
+	cache := new_admin_poll_cache()
+	key_fn := fn () u64 {
+		return u64(0x55aa)
+	}
+	build_fn := fn () nhttp.Response {
+		return infra.json_resp(.ok, '{"status":"ok","requests_total":123}')
+	}
+	warm := serve_cached_poll_resp(cache, poll_slot_metrics_json, true, key_fn, build_fn)
+	assert warm.status_code == 200
+	want_len_str := warm.body.len.str()
+	gc_before := sys.read_host_gc_usage()
+	for _ in 0 .. 2000 {
+		r := serve_cached_poll_resp(cache, poll_slot_metrics_json, true, key_fn, build_fn)
+		assert r.status_code == 200 && r.status_msg == 'OK' && r.http_version == '1.1'
+		assert r.body.len == warm.body.len
+	}
+	gc_mid := sys.read_host_gc_usage()
+	for _ in 0 .. 2000 {
+		r := serve_cached_poll_resp(cache, poll_slot_metrics_json, true, key_fn, build_fn)
+		assert (r.header.get(.content_type) or { '' }) == 'application/json'
+		assert (r.header.get(.content_length) or { '' }) == want_len_str
+	}
+	gc_after := sys.read_host_gc_usage()
+	delta_pure := if gc_mid.total_bytes >= gc_before.total_bytes {
+		gc_mid.total_bytes - gc_before.total_bytes
+	} else {
+		u64(0)
+	}
+	delta_hdr := if gc_after.total_bytes >= gc_mid.total_bytes {
+		gc_after.total_bytes - gc_mid.total_bytes
+	} else {
+		u64(0)
+	}
+	limit := u64(5) * 1024 * 1024
+	eprintln('[poll_cache_unit] 2000 hits: pure=${delta_pure} B (${f64(delta_pure) / (1024.0 * 1024.0):.3f} MiB) with_hdr_get=${delta_hdr} B (${f64(delta_hdr) / (1024.0 * 1024.0):.3f} MiB)')
+	$if gcboehm ? {
+		assert delta_pure < limit, '2000 pure cached poll hits allocated ${delta_pure} bytes (limit ${limit})'
+		assert delta_hdr < limit, '2000 cached poll hits with header.get allocated ${delta_hdr} bytes (limit ${limit})'
+	} $else {
+		assert warm.body.len > 0 && delta_pure == 0 && delta_hdr == 0
+		eprintln('[poll_cache_unit] non-Boehm build: functional burst assertions passed (GC_get_heap_usage_safe unavailable)')
+	}
 }

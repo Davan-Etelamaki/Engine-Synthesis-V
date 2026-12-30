@@ -10,6 +10,8 @@ import sys
 const outbound_pool_max_per_host = 8
 const outbound_pool_max_total = 64
 const outbound_pool_idle_ttl_ns = i64(60) * 1_000_000_000
+const outbound_cooldown_max_hosts = 256
+const outbound_max_i64 = i64(9223372036854775807)
 pub const outbound_async_close_deadline_ns = i64(2) * 1_000_000_000
 const outbound_async_close_max_pending = 128
 const dns_policy_max_ttl_sec = i64(86400)
@@ -120,9 +122,101 @@ pub mut:
 	max_total         int              = outbound_pool_max_total
 	idle_ttl_ns       i64              = outbound_pool_idle_ttl_ns
 	entries           map[string][]OutboundPoolEntry
+	cooldown_until    map[string]i64
 	total             int
 mut:
 	mu sync.Mutex
+}
+
+fn backend_cooldown_key(key OutboundPoolKey) string {
+	host_part := if key.host.contains(':') && !key.host.starts_with('[') {
+		'[${key.host}]'
+	} else {
+		key.host
+	}
+	return '${key.scheme}://${host_part}:${key.port}'
+}
+
+fn (p &OutboundConnPool) distinct_backend_count_locked() int {
+	mut seen := map[string]bool{}
+	for _, list in p.entries {
+		for e in list {
+			if e.host_key.len > 0 {
+				seen[e.host_key] = true
+			}
+		}
+	}
+	return seen.len
+}
+
+// should_trip_backend_cooldown excludes client-input 4XX (e.g. 400/422) from
+// tripping backend cooldowns while keeping auth/missing/timeout/rate-limit
+// (401/404/408/429) and 5XX. Single-deployment pools never self-eject.
+pub fn should_trip_backend_cooldown(status_code int, pool_size int) bool {
+	if pool_size <= 1 {
+		return false
+	}
+	if status_code >= 500 && status_code <= 599 {
+		return true
+	}
+	return status_code in [401, 404, 408, 429]
+}
+
+// record_backend_status updates per-backend cooldown deadlines while protecting
+// single-deployment pools from self-ejection and ignoring non-cooldown 4XX.
+// Passing pool_size <= 0 derives the distinct backend count from live entries.
+pub fn (mut p OutboundConnPool) record_backend_status(key OutboundPoolKey, status_code int, pool_size int, now_ns i64, cooldown_ns i64) bool {
+	if cooldown_ns <= 0 {
+		return false
+	}
+	hk := backend_cooldown_key(key)
+	deadline := if now_ns >= 0 && cooldown_ns > outbound_max_i64 - now_ns {
+		outbound_max_i64
+	} else if now_ns < 0 && cooldown_ns > outbound_max_i64 {
+		outbound_max_i64
+	} else {
+		now_ns + cooldown_ns
+	}
+	p.mu.@lock()
+	defer {
+		p.mu.unlock()
+	}
+	eff_pool_size := if pool_size > 0 { pool_size } else { p.distinct_backend_count_locked() }
+	if !should_trip_backend_cooldown(status_code, eff_pool_size) {
+		return false
+	}
+	if p.cooldown_until.len >= outbound_cooldown_max_hosts && hk !in p.cooldown_until {
+		mut dead := []string{}
+		for ck, until_ns in p.cooldown_until {
+			if now_ns >= until_ns {
+				dead << ck
+			}
+		}
+		for dk in dead {
+			p.cooldown_until.delete(dk)
+		}
+		if p.cooldown_until.len >= outbound_cooldown_max_hosts {
+			mut evict_k := ''
+			mut evict_ns := outbound_max_i64
+			for ck, until_ns in p.cooldown_until {
+				if evict_k.len == 0 || until_ns < evict_ns
+					|| (until_ns == evict_ns && ck < evict_k) {
+					evict_k = ck
+					evict_ns = until_ns
+				}
+			}
+			if evict_k.len > 0 {
+				p.cooldown_until.delete(evict_k)
+			}
+		}
+	}
+	if prev := p.cooldown_until[hk] {
+		if prev > deadline {
+			return true
+		}
+	}
+	p.cooldown_until[hk] = deadline
+	return true
 }
 
 fn close_pooled_conn_logged(mut c net.TcpConn) {
@@ -159,6 +253,20 @@ fn (mut p OutboundConnPool) prune_locked(now_ns i64) []&net.TcpConn {
 	if p.entries.len == 0 {
 		p.entries = map[string][]OutboundPoolEntry{}
 	}
+	if p.cooldown_until.len > 0 {
+		mut expired_cd := []string{}
+		for ck, until_ns in p.cooldown_until {
+			if now_ns >= until_ns {
+				expired_cd << ck
+			}
+		}
+		for dk in expired_cd {
+			p.cooldown_until.delete(dk)
+		}
+		if p.cooldown_until.len == 0 {
+			p.cooldown_until = map[string]i64{}
+		}
+	}
 	return evicted_conns
 }
 
@@ -189,6 +297,7 @@ pub fn (mut p OutboundConnPool) close_all() {
 		}
 	}
 	p.entries = map[string][]OutboundPoolEntry{}
+	p.cooldown_until = map[string]i64{}
 	p.total = 0
 	mut cq := p.async_close_queue
 	p.mu.unlock()
@@ -204,28 +313,39 @@ pub fn (mut p OutboundConnPool) take_idle_conn(key OutboundPoolKey, now_ns i64) 
 	sk := key.str_key()
 	p.mu.@lock()
 	evicted := p.prune_locked(now_ns)
+	mut skip_cooldown := false
+	if p.cooldown_until.len > 0 && p.distinct_backend_count_locked() > 1 {
+		hk := backend_cooldown_key(key)
+		if until_ns := p.cooldown_until[hk] {
+			if now_ns < until_ns {
+				skip_cooldown = true
+			}
+		}
+	}
 	mut dead_conns := []&net.TcpConn{}
 	mut found := &net.TcpConn(unsafe { nil })
-	if mut list := p.entries[sk] {
-		for list.len > 0 {
-			e := list.pop()
-			if p.total > 0 {
-				p.total--
-			}
-			if list.len == 0 {
-				p.entries.delete(sk)
-			} else {
-				p.entries[sk] = list
-			}
-			if p.entries.len == 0 {
-				p.entries = map[string][]OutboundPoolEntry{}
-			}
-			if e.healthy && e.conn != unsafe { nil } {
-				found = e.conn
-				break
-			}
-			if e.conn != unsafe { nil } {
-				dead_conns << e.conn
+	if !skip_cooldown {
+		if mut list := p.entries[sk] {
+			for list.len > 0 {
+				e := list.pop()
+				if p.total > 0 {
+					p.total--
+				}
+				if list.len == 0 {
+					p.entries.delete(sk)
+				} else {
+					p.entries[sk] = list
+				}
+				if p.entries.len == 0 {
+					p.entries = map[string][]OutboundPoolEntry{}
+				}
+				if e.healthy && e.conn != unsafe { nil } {
+					found = e.conn
+					break
+				}
+				if e.conn != unsafe { nil } {
+					dead_conns << e.conn
+				}
 			}
 		}
 	}
@@ -263,7 +383,7 @@ pub fn (mut p OutboundConnPool) return_idle_conn(mut infra_st ServerInfraState, 
 		return
 	}
 	sk := key.str_key()
-	hk := '${key.host}:${key.port}'
+	hk := backend_cooldown_key(key)
 	p.mu.@lock()
 	mut evicted_all := p.prune_locked(now_ns)
 	if p.total >= p.max_total {

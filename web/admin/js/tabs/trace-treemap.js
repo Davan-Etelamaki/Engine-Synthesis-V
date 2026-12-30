@@ -423,6 +423,8 @@ export function renderTraceTreemap() {
         const hits = act ? act.total_hits : (tm ? tm.total_hits : 0);
         const dropped = act ? act.dropped_events : (tm ? tm.dropped_events : 0);
         const srcLabel = (tm && tm.available) ? 'solution_graph_treemap.json + live trace' : 'live execution trace (static treemap not yet generated)';
+        metaEl.dataset.filteredCount = String(filtered.length);
+        metaEl.dataset.hasData = '1';
         metaEl.textContent = 'source: ' + srcLabel + ' | symbols: ' + String(syms ?? 0)
             + ' | hits: ' + String(hits ?? 0) + ' | dropped: ' + String(dropped ?? 0)
             + ' | showing: ' + String(filtered.length) + ' nodes';

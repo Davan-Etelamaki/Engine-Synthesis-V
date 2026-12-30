@@ -2,6 +2,8 @@
 #include "common/es_nvfp4_4over6.cuh"
 #include "common/es_stream_scratch.cuh"
 #include "moe/routing/moe_common.cuh"
+#include <atomic>
+#include <cstring>
 #include <cuda_fp8.h>
 #include <mutex>
 
@@ -725,8 +727,9 @@ void moe_nvfp4_rescale_rows_f16_kernel(
     const int32_t slot = (int32_t)blockIdx.x;
     if (slot >= total_slots) return;
     const float ts = row_token_scales[slot];
+    if (!isfinite(ts) || ts <= 0.0f) return;
     const float mult = ts * MOE_NVFP4_GLOBAL_SCALE_X;
-    if (mult == 1.0f) return;
+    if (!isfinite(mult) || mult == 1.0f) return;
     half* row_ptr = y_f16 + (size_t)slot * (size_t)dim;
     for (int32_t i = (int32_t)threadIdx.x; i < dim; i += (int32_t)blockDim.x) {
         row_ptr[i] = __float2half(__half2float(row_ptr[i]) * mult);
@@ -819,8 +822,12 @@ void moe_nvfp4_dynamic_quant_f16_kernel(
         const float s_eff = es_internal::es_nvfp4_ue4m3_to_f32(sf_u8) * token_scale;
         const float inv_s = (s_eff > 0.0f) ? (1.0f / s_eff) : 0.0f;
 
-        const uint8_t q01 = es_internal::es_nvfp4_quant_e2m1x2(x0 * inv_s, x1 * inv_s);
-        const uint8_t q23 = es_internal::es_nvfp4_quant_e2m1x2(x2 * inv_s, x3 * inv_s);
+        const uint8_t q01 = es_internal::es_nvfp4_quant_e2m1x2(
+            (x0 == 0.0f) ? 0.0f : (x0 * inv_s),
+            (x1 == 0.0f) ? 0.0f : (x1 * inv_s));
+        const uint8_t q23 = es_internal::es_nvfp4_quant_e2m1x2(
+            (x2 == 0.0f) ? 0.0f : (x2 * inv_s),
+            (x3 == 0.0f) ? 0.0f : (x3 * inv_s));
         row_fp4[g * 8 + kl * 2 + 0] = q01;
         row_fp4[g * 8 + kl * 2 + 1] = q23;
         if (kl == 0) {
@@ -836,57 +843,104 @@ struct MoeNvfp4PinnedHost {
     int32_t batch_counts[MOE_MAX_EXPERTS];
 };
 
-constexpr int MOE_NVFP4_AUX_STREAMS = 4;
-
 struct MoeNvfp4HostState {
     std::mutex mu;
+    bool valid = false;
+    cudaStream_t stream = nullptr;
     MoeNvfp4PinnedHost* pinned = nullptr;
     cudaEvent_t counts_ev = nullptr;
     cudaEvent_t h2d_ev = nullptr;
     bool h2d_recorded = false;
-    cudaStream_t aux_streams[MOE_NVFP4_AUX_STREAMS] = {};
-    cudaEvent_t fanout_start_ev = nullptr;
-    cudaEvent_t fanout_done_ev[MOE_NVFP4_AUX_STREAMS] = {};
-    bool aux_ready = false;
-    ~MoeNvfp4HostState() {
-        if (pinned) { (void)cudaFreeHost(pinned); pinned = nullptr; }
-    }
 
     bool ensure_init() {
-        std::lock_guard<std::mutex> lock(mu);
-        if (!pinned && cudaHostAlloc((void**)&pinned, sizeof(MoeNvfp4PinnedHost), cudaHostAllocDefault) != cudaSuccess) {
-            pinned = nullptr;
-            return false;
-        }
-        if (!counts_ev && cudaEventCreateWithFlags(&counts_ev, cudaEventDisableTiming) != cudaSuccess) {
-            counts_ev = nullptr;
-            return false;
-        }
-        if (!h2d_ev && cudaEventCreateWithFlags(&h2d_ev, cudaEventDisableTiming) != cudaSuccess) {
-            h2d_ev = nullptr;
-            return false;
-        }
-        if (!aux_ready) {
-            bool ok = (cudaEventCreateWithFlags(&fanout_start_ev, cudaEventDisableTiming) == cudaSuccess);
-            for (int i = 0; i < MOE_NVFP4_AUX_STREAMS && ok; ++i) {
-                ok = (cudaStreamCreateWithFlags(&aux_streams[i], cudaStreamNonBlocking) == cudaSuccess) &&
-                     (cudaEventCreateWithFlags(&fanout_done_ev[i], cudaEventDisableTiming) == cudaSuccess);
+        bool alloc_pinned = false;
+        bool alloc_counts = false;
+        if (!pinned) {
+            if (cudaHostAlloc((void**)&pinned, sizeof(MoeNvfp4PinnedHost), cudaHostAllocDefault) != cudaSuccess) {
+                pinned = nullptr;
+                (void)cudaGetLastError();
+                return false;
             }
-            if (!ok) {
-                if (fanout_start_ev) { (void)cudaEventDestroy(fanout_start_ev); fanout_start_ev = nullptr; }
-                for (int i = 0; i < MOE_NVFP4_AUX_STREAMS; ++i) {
-                    if (fanout_done_ev[i]) { (void)cudaEventDestroy(fanout_done_ev[i]); fanout_done_ev[i] = nullptr; }
-                    if (aux_streams[i]) { (void)cudaStreamDestroy(aux_streams[i]); aux_streams[i] = nullptr; }
+            alloc_pinned = true;
+        }
+        if (!counts_ev) {
+            if (cudaEventCreateWithFlags(&counts_ev, cudaEventDisableTiming) != cudaSuccess) {
+                counts_ev = nullptr;
+                if (alloc_pinned) {
+                    (void)cudaFreeHost(pinned);
+                    pinned = nullptr;
                 }
                 (void)cudaGetLastError();
+                return false;
             }
-            aux_ready = ok;
+            alloc_counts = true;
+        }
+        if (!h2d_ev) {
+            if (cudaEventCreateWithFlags(&h2d_ev, cudaEventDisableTiming) != cudaSuccess) {
+                h2d_ev = nullptr;
+                if (alloc_counts) {
+                    (void)cudaEventDestroy(counts_ev);
+                    counts_ev = nullptr;
+                }
+                if (alloc_pinned) {
+                    (void)cudaFreeHost(pinned);
+                    pinned = nullptr;
+                }
+                (void)cudaGetLastError();
+                return false;
+            }
         }
         return true;
     }
 };
 
-static MoeNvfp4HostState g_moe_nvfp4_host[16];
+// Intentionally leak-on-exit (no static destructor CUDA runtime calls) to avoid
+// static-destruction-order crashes at process exit (matching moe_prefill_fp8_cublas.cu).
+static std::mutex g_moe_nvfp4_tbl_mu;
+static MoeNvfp4HostState g_moe_nvfp4_host[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+
+static void moe_nvfp4_on_release(int cur_dev, cudaStream_t s) {
+    if (!s) return;
+    for (int dev = 0; dev < es_internal::kEsMaxDevices; ++dev) {
+        if (cur_dev >= 0 && dev != cur_dev) continue;
+        std::lock_guard<std::mutex> lock(g_moe_nvfp4_tbl_mu);
+        MoeNvfp4HostState* slots = g_moe_nvfp4_host[dev];
+        for (int i = 0; i < es_internal::kEsMaxStreams; ++i) {
+            if (slots[i].valid && slots[i].stream == s) {
+                std::lock_guard<std::mutex> slock(slots[i].mu);
+                if (slots[i].h2d_recorded && slots[i].h2d_ev && cur_dev == dev) {
+                    if (cudaEventSynchronize(slots[i].h2d_ev) == cudaSuccess) {
+                        slots[i].h2d_recorded = false;
+                    } else {
+                        (void)cudaGetLastError();
+                    }
+                }
+                slots[i].valid = false;
+                slots[i].stream = nullptr;
+            }
+        }
+    }
+}
+
+static MoeNvfp4HostState* get_moe_nvfp4_host_state(int dev, cudaStream_t stream) {
+    if (dev < 0 || dev >= es_internal::kEsMaxDevices) return nullptr;
+    es_internal::es_register_stream_release_cb(&moe_nvfp4_on_release);
+    std::lock_guard<std::mutex> lock(g_moe_nvfp4_tbl_mu);
+    MoeNvfp4HostState* slots = g_moe_nvfp4_host[dev];
+    int free_idx = -1;
+    for (int i = 0; i < es_internal::kEsMaxStreams; ++i) {
+        if (slots[i].valid && slots[i].stream == stream) {
+            return &slots[i];
+        }
+        if (!slots[i].valid && free_idx < 0) {
+            free_idx = i;
+        }
+    }
+    if (free_idx < 0) return nullptr;
+    slots[free_idx].valid = true;
+    slots[free_idx].stream = stream;
+    return &slots[free_idx];
+}
 
 static uint8_t* get_moe_nvfp4_scratch(int slot, size_t need_bytes, cudaStream_t s) {
     if (need_bytes == 0 || slot < 0 || slot >= 6) return nullptr;
@@ -913,7 +967,9 @@ static bool run_moe_nvfp4_gemm(
     cudaStream_t stream)
 {
     (void)hs;
-    static int8_t batched_support[16] = {};  // 0=unknown, 1=supported, -1=unsupported
+    static std::atomic<int8_t> batched_support[16] = {};  // 0=unknown, 1=supported, -1=unsupported
+    if (B < 0 || N < 0 || M <= 0 || K <= 0) return false;
+    if (B == 0 || N == 0) return true;
     if (B == 1) {
         int32_t n0 = h_bcounts_b ? ((h_bcounts_b[0] + 15) & ~15) : N;
         if (n0 <= 0) return true;
@@ -922,13 +978,13 @@ static bool run_moe_nvfp4_gemm(
             w_fp4, w_sf, x_fp4, x_sf, y_f16, 1, M, n0, K, M, stream);
     }
 
-    if (batched_support[dev] >= 0) {
+    if (batched_support[dev].load(std::memory_order_relaxed) >= 0) {
         if (es_internal::run_cublaslt_nvfp4_matmul(
                 w_fp4, w_sf, x_fp4, x_sf, y_f16, B, M, N, K, M, stream)) {
-            batched_support[dev] = 1;
+            batched_support[dev].store(1, std::memory_order_relaxed);
             return true;
         }
-        batched_support[dev] = -1;
+        batched_support[dev].store(-1, std::memory_order_relaxed);
     }
 
     // Per-expert B=1 loop with individual (c_b + 15) & ~15 padding on `stream`
@@ -995,16 +1051,22 @@ static bool try_moe_exl3_nvfp4_prefill_impl(
     if (max_B < 1) max_B = 1;
 
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
-    MoeNvfp4HostState& hs = g_moe_nvfp4_host[dev];
-    if (!hs.ensure_init()) return false;
-    MoeNvfp4PinnedHost* ph = hs.pinned;
-
-    if (cudaMemcpyAsync(ph->counts, ws.counts, MOE_MAX_EXPERTS * sizeof(int32_t),
-                        cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
-        cudaEventRecord(hs.counts_ev, stream) != cudaSuccess ||
-        cudaEventSynchronize(hs.counts_ev) != cudaSuccess) {
-        return false;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= es_internal::kEsMaxDevices) return false;
+    MoeNvfp4HostState* hs_p = get_moe_nvfp4_host_state(dev, stream);
+    if (!hs_p) return false;
+    MoeNvfp4HostState& hs = *hs_p;
+    int32_t local_bcounts[MOE_MAX_EXPERTS];
+    int32_t local_counts[MOE_MAX_EXPERTS];
+    {
+        std::lock_guard<std::mutex> hs_lock(hs.mu);
+        if (!hs.ensure_init()) return false;
+        if (cudaMemcpyAsync(hs.pinned->counts, ws.counts, MOE_MAX_EXPERTS * sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaEventRecord(hs.counts_ev, stream) != cudaSuccess ||
+            cudaEventSynchronize(hs.counts_ev) != cudaSuccess) {
+            return false;
+        }
+        std::memcpy(local_counts, hs.pinned->counts, MOE_MAX_EXPERTS * sizeof(int32_t));
     }
 
     const size_t out_elems = (size_t)rows * (size_t)hidden_dim;
@@ -1015,7 +1077,7 @@ static bool try_moe_exl3_nvfp4_prefill_impl(
     int32_t max_c_all = 0;
     for (int32_t e = 0; e < MOE_MAX_EXPERTS; ++e) {
         h_offsets[e] = off_acc;
-        int32_t c = ph->counts[e];
+        int32_t c = local_counts[e];
         if (c > 0) {
             active_eids[num_active++] = e;
             off_acc += c;
@@ -1034,19 +1096,13 @@ static bool try_moe_exl3_nvfp4_prefill_impl(
 
     for (int32_t i = 1; i < num_active; ++i) {
         int32_t key_e = active_eids[i];
-        int32_t key_c = ph->counts[key_e];
+        int32_t key_c = local_counts[key_e];
         int32_t j = i - 1;
-        while (j >= 0 && ph->counts[active_eids[j]] < key_c) {
+        while (j >= 0 && local_counts[active_eids[j]] < key_c) {
             active_eids[j + 1] = active_eids[j];
             --j;
         }
         active_eids[j + 1] = key_e;
-    }
-
-    if (hs.h2d_recorded) {
-        if (cudaEventSynchronize(hs.h2d_ev) != cudaSuccess) {
-            return false;
-        }
     }
 
     struct Nvfp4BatchInfo {
@@ -1056,34 +1112,32 @@ static bool try_moe_exl3_nvfp4_prefill_impl(
         int32_t n_pad;
     };
     Nvfp4BatchInfo batches[MOE_MAX_EXPERTS];
+    int32_t local_eids[MOE_MAX_EXPERTS];
+    int32_t local_pair_off[MOE_MAX_EXPERTS];
     int32_t num_batches = 0;
     int32_t peak_B = 0;
     size_t peak_padded_rows = 0;
     size_t peak_sf_row_tiles = 0;
 
-    int32_t* h_eids = ph->eids;
-    int32_t* h_pair_off = ph->pair_off;
-    int32_t* h_bcounts = ph->batch_counts;
-
     const size_t max_padded_rows_target = (recon_max_bytes >= (256ULL << 20)) ? 32768ULL : 8192ULL;
     int32_t idx = 0;
     while (idx < num_active) {
         int32_t b_start = idx;
-        int32_t max_c = ph->counts[active_eids[idx]];
+        int32_t max_c = local_counts[active_eids[idx]];
         int32_t n_pad = (max_c + 15) & ~15;
         int32_t b_cnt = 0;
         while (idx < num_active && b_cnt < max_B) {
             int32_t e = active_eids[idx];
-            int32_t c = ph->counts[e];
+            int32_t c = local_counts[e];
             if (b_cnt > 0 && (size_t)(b_cnt + 1) * (size_t)n_pad > max_padded_rows_target) {
                 break;
             }
             if (b_cnt > 0 && max_c > 64 && c * 4 < max_c * 3) {
                 break;
             }
-            h_eids[idx] = e;
-            h_pair_off[idx] = h_offsets[e];
-            h_bcounts[idx] = c;
+            local_eids[idx] = e;
+            local_pair_off[idx] = h_offsets[e];
+            local_bcounts[idx] = c;
             ++b_cnt;
             ++idx;
         }
@@ -1128,17 +1182,37 @@ static bool try_moe_exl3_nvfp4_prefill_impl(
         return false;
     }
 
-    if (cudaMemcpyAsync(ws.d_batch_eids, h_eids, (size_t)num_active * sizeof(int32_t),
-                        cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-        cudaMemcpyAsync(ws.d_batch_pair_off, h_pair_off, (size_t)num_active * sizeof(int32_t),
-                        cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-        cudaMemcpyAsync(ws.d_batch_counts, h_bcounts, (size_t)num_active * sizeof(int32_t),
-                        cudaMemcpyHostToDevice, stream) != cudaSuccess) {
-        return false;
-    }
-    if (cudaEventRecord(hs.h2d_ev, stream) == cudaSuccess) {
+    // Hold per-(dev, stream) slot lock strictly around pinned H2D staging and event record
+    // (never across GEMMs or other streams).
+    {
+        std::lock_guard<std::mutex> hs_lock(hs.mu);
+        if (hs.h2d_recorded) {
+            if (cudaEventSynchronize(hs.h2d_ev) != cudaSuccess) {
+                return false;
+            }
+            hs.h2d_recorded = false;
+        }
+        std::memcpy(hs.pinned->eids, local_eids, (size_t)num_active * sizeof(int32_t));
+        std::memcpy(hs.pinned->pair_off, local_pair_off, (size_t)num_active * sizeof(int32_t));
+        std::memcpy(hs.pinned->batch_counts, local_bcounts, (size_t)num_active * sizeof(int32_t));
+        const bool ok1 = (cudaMemcpyAsync(ws.d_batch_eids, hs.pinned->eids, (size_t)num_active * sizeof(int32_t),
+                                          cudaMemcpyHostToDevice, stream) == cudaSuccess);
+        const bool ok2 = ok1 && (cudaMemcpyAsync(ws.d_batch_pair_off, hs.pinned->pair_off, (size_t)num_active * sizeof(int32_t),
+                                                 cudaMemcpyHostToDevice, stream) == cudaSuccess);
+        const bool ok3 = ok2 && (cudaMemcpyAsync(ws.d_batch_counts, hs.pinned->batch_counts, (size_t)num_active * sizeof(int32_t),
+                                                 cudaMemcpyHostToDevice, stream) == cudaSuccess);
+        const bool ok_ev = ok3 && (cudaEventRecord(hs.h2d_ev, stream) == cudaSuccess);
+        if (!ok_ev) {
+            // Drain any already-queued async reads from hs.pinned before returning.
+            if (ok1) {
+                (void)cudaStreamSynchronize(stream);
+            }
+            (void)cudaGetLastError();
+            return false;
+        }
         hs.h2d_recorded = true;
     }
+    const int32_t* h_bcounts = local_bcounts;
 
     half* down_out_f16 = ws.cublas_x_buf;
     half* gate_out = ws.cublas_inter_buf;

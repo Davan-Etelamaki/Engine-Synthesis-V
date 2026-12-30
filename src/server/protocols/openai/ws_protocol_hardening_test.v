@@ -776,3 +776,227 @@ fn test_quorum_winner_finish_reason_and_responses_key_limit_failed_envelope() {
 	})
 	assert r_s_unwired_pre.status_code == 503 && r_s_unwired_pre.body.contains('output_guard_unwired'), 'expected 503 before SSE start on unwired guard, got ${r_s_unwired_pre.status_code}: ${r_s_unwired_pre.body}'
 }
+
+fn read_all_tcp(mut cli net.TcpConn) string {
+	cli.set_read_timeout(500 * time.millisecond)
+	mut out := []u8{}
+	mut chunk := []u8{len: 4096}
+	for {
+		n := cli.read(mut chunk) or { break }
+		if n <= 0 {
+			break
+		}
+		out << chunk[..n]
+	}
+	return out.bytestr()
+}
+
+fn test_no_synthesized_logprobs_and_stream_delta_error_code_sanitized() {
+	// Sanitizer strips raw tool markup/newlines and enforces max 64-byte allowlisted error code.
+	raw_bad := 'tool_call_truncated:<tool_call>secret prompt\n123'
+	safe := sanitize_stream_error_code(raw_bad)
+	assert safe == 'tool_call_truncated:tool_callsecretprompt123'
+	assert !safe.contains('<') && !safe.contains('>') && !safe.contains(' ') && !safe.contains('\n')
+	assert sanitize_stream_error_code('<script>').len > 0
+	assert sanitize_stream_error_code('x'.repeat(120)).len == 64
+
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		served_name: 'test-m'
+		max_seq_len: 1024
+	})
+	mut ctx := OpenAiProtocolState{
+		cfg_store: &cs
+	}
+	ctx.parse_request_budget_extras_fn = fn (_ map[string]json2.Any, _ map[int]f32, want_lp bool, top_lp int) !infra.RequestForwardExtras {
+		return infra.RequestForwardExtras{
+			want_logprobs: want_lp
+			top_logprobs:  top_lp
+		}
+	}
+	ctx.canonicalize_chat_history_fn = fn (msgs []tokenizer.ChatMessage, s string) ([]tokenizer.ChatMessage, string) {
+		return msgs, s
+	}
+	ctx.canonicalize_tools_fn = fn (tools []tokenizer.ChatTool) []tokenizer.ChatTool {
+		return tools
+	}
+	ctx.apply_auto_truncation_if_needed_fn = fn (_ map[string]json2.Any, _ int, mut _ []tokenizer.ChatMessage, _ []tokenizer.ChatTool, _ bool, _ bool, _ string, prompt string) !string {
+		return prompt
+	}
+	ctx.resolve_loop_decision_fn = fn (_ int, _ bool, _ bool, _ int, _ ?bool) contracts.LoopDecision {
+		return contracts.LoopDecision{ passes: 1 }
+	}
+	ctx.apply_output_security_guards_fn = fn (_ map[string]json2.Any, _ string, _ string, text string, _ []contracts.ParsedToolCall, _ string) (string, infra.ServerGuardResult) {
+		return text, infra.ServerGuardResult{ audit_passed: true }
+	}
+	ctx.cognition_ops = contracts.CognitionProtocolHooks{
+		parse_wire_dialect: fn (_ string) contracts.WireDialect {
+			return .auto_detect
+		}
+		detect_wire_dialect: fn (_ string) contracts.WireDialect {
+			return .qwen
+		}
+		parse_with_wire_dialect: fn (txt string, _ contracts.WireDialect, _ bool) ([]contracts.StreamDelta, contracts.WireTranslationResult) {
+			return [contracts.StreamDelta{ content: txt }], contracts.WireTranslationResult{}
+		}
+		audit_before_submit: fn (_ string, _ []contracts.ParsedToolCall, _ bool) contracts.PreSubmitAuditResult {
+			return contracts.PreSubmitAuditResult{ passed: true }
+		}
+	}
+	// Non-stream chat completions with logprobs=true and empty backend lps must NOT fabricate 0.0 logprobs.
+	ctx.run_scheduled_request_with_cache_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, []infra.TokenLogprob, string, int) {
+		return [contracts.StreamDelta{ content: 'hello world' }], 3, 2, 0, 0, 'stop', -1, []infra.TokenLogprob{}, '', 0
+	}
+	r_chat_lp := handle_chat_completions(mut ctx, http.Request{
+		method: .post
+		data:   '{"model":"test-m","logprobs":true,"messages":[{"role":"user","content":"hi"}]}'
+	})
+	assert r_chat_lp.status_code == 200
+	assert r_chat_lp.body.contains('"logprobs":null'), 'empty backend lps must emit null, not fabricated 0.0: ${r_chat_lp.body}'
+	assert !r_chat_lp.body.contains('0.000000')
+
+	// Stream chat completions with logprobs=true and empty backend lps must omit fake logprobs.
+	r_chat_slp := handle_chat_completions(mut ctx, http.Request{
+		method: .post
+		data:   '{"model":"test-m","stream":true,"logprobs":true,"messages":[{"role":"user","content":"hi"}]}'
+	})
+	assert r_chat_slp.status_code == 200
+	assert !r_chat_slp.body.contains('0.000000') && !r_chat_slp.body.contains('"content":[{')
+
+	// StreamDelta.error_code fails closed with HTTP 502 and sanitized code (no raw markup leak).
+	ctx.run_scheduled_request_with_cache_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, []infra.TokenLogprob, string, int) {
+		return [contracts.StreamDelta{ error_code: 'tool_call_truncated:<tool_call>bad\n' }], 3, 1, 0, 0, 'stop', -1, []infra.TokenLogprob{}, '', 0
+	}
+	r_chat_err := handle_chat_completions(mut ctx, http.Request{
+		method: .post
+		data:   '{"model":"test-m","messages":[{"role":"user","content":"hi"}]}'
+	})
+	assert r_chat_err.status_code == 502, 'expected 502 on StreamDelta.error_code, got ${r_chat_err.status_code}: ${r_chat_err.body}'
+	assert !r_chat_err.body.contains('<tool_call>') && r_chat_err.body.contains('tool_call_truncated')
+
+	r_chat_serr := handle_chat_completions(mut ctx, http.Request{
+		method: .post
+		data:   '{"model":"test-m","stream":true,"messages":[{"role":"user","content":"hi"}]}'
+	})
+	assert r_chat_serr.status_code == 502
+	assert !r_chat_serr.body.contains('<tool_call>') && r_chat_serr.body.contains('tool_call_truncated')
+
+	// /v1/responses streaming propagates StreamDelta.error_code via response.failed with zero raw markup.
+	mut resp_failed_ev := ['']
+	ctx.stream_scheduled_request_with_cache_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras, on_start fn (int) bool, on_delta fn (contracts.StreamDelta) bool) (int, int, int, int, string, int, string, int) {
+		_ = on_start(2)
+		_ = on_delta(contracts.StreamDelta{ error_code: 'tool_call_truncated:<secret>' })
+		return 2, 1, 0, 0, 'stop', -1, '', 0
+	}
+	prep_e := PreparedResponsesRequest{ model_name: 'test-m' }
+	_, _, _, _, _, ok_e := run_responses_stream(mut ctx, &prep_e, 'resp_delta_err', 1234, fn [mut resp_failed_ev] (ev string, payload string) bool {
+		if ev == 'response.failed' {
+			resp_failed_ev[0] = payload
+		}
+		return true
+	})
+	assert !ok_e
+	assert resp_failed_ev[0].contains('tool_call_truncated') && !resp_failed_ev[0].contains('<secret>')
+
+	// Non-streaming /v1/responses fails closed with HTTP 502 on StreamDelta.error_code (Finding #2).
+	ctx.run_scheduled_request_with_cache_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, []infra.TokenLogprob, string, int) {
+		return [contracts.StreamDelta{ error_code: 'tool_call_truncated:<secret>' }], 2, 1, 0, 0, 'stop', -1, []infra.TokenLogprob{}, '', 0
+	}
+	r_resp_ns_err := handle_responses(mut ctx, http.Request{
+		method: .post
+		data:   '{"model":"test-m","input":"hi"}'
+	})
+	assert r_resp_ns_err.status_code == 502, 'expected 502 on non-stream /v1/responses error_code, got ${r_resp_ns_err.status_code}: ${r_resp_ns_err.body}'
+	assert r_resp_ns_err.body.contains('tool_call_truncated') && !r_resp_ns_err.body.contains('<secret>')
+
+	// /v1/completions non-stream & buffered stream omit fabricated logprobs and fail closed with 502.
+	ctx.run_scheduled_request_with_meta_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, []infra.TokenLogprob, string) {
+		return [contracts.StreamDelta{ content: 'hello' }], 2, 1, 0, 0, 'stop', -1, []infra.TokenLogprob{}, ''
+	}
+	r_cmp_lp := handle_completions(mut ctx, http.Request{
+		method: .post
+		data:   '{"model":"test-m","prompt":"hi","logprobs":1}'
+	})
+	assert r_cmp_lp.status_code == 200 && r_cmp_lp.body.contains('"logprobs":null') && !r_cmp_lp.body.contains('0.000000')
+	r_cmp_slp := handle_completions(mut ctx, http.Request{
+		method: .post
+		data:   '{"model":"test-m","prompt":"hi","stream":true,"logprobs":1}'
+	})
+	assert r_cmp_slp.status_code == 200 && !r_cmp_slp.body.contains('0.000000')
+	ctx.run_scheduled_request_with_meta_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, []infra.TokenLogprob, string) {
+		return [contracts.StreamDelta{ error_code: 'tool_call_truncated:<secret>' }], 2, 1, 0, 0, 'stop', -1, []infra.TokenLogprob{}, ''
+	}
+	r_cmp_err := handle_completions(mut ctx, http.Request{
+		method: .post
+		data:   '{"model":"test-m","prompt":"hi"}'
+	})
+	assert r_cmp_err.status_code == 502 && r_cmp_err.body.contains('tool_call_truncated') && !r_cmp_err.body.contains('<secret>')
+	r_cmp_serr := handle_completions(mut ctx, http.Request{
+		method: .post
+		data:   '{"model":"test-m","prompt":"hi","stream":true}'
+	})
+	assert r_cmp_serr.status_code == 502 && r_cmp_serr.body.contains('tool_call_truncated') && !r_cmp_serr.body.contains('<secret>')
+
+	// Live stream_chat_completions_map mid-stream error_code + overloaded return must emit event: error once (Finding #9 & #12).
+	mut listener := net.listen_tcp(.ip, '127.0.0.1:0') or { panic(err) }
+	addr := listener.addr() or { panic(err) }
+	defer {
+		listener.close() or {}
+	}
+	ctx.stream_scheduled_request_with_cache_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras, on_start fn (int) bool, on_delta fn (contracts.StreamDelta) bool) (int, int, int, int, string, int, string, int) {
+		_ = on_start(2)
+		assert !on_delta(contracts.StreamDelta{ error_code: 'tool_call_truncated:<secret>' })
+		return 2, 1, 0, 0, 'overloaded', -1, '', 0
+	}
+	mut cli1 := net.dial_tcp(addr.str()) or { panic(err) }
+	mut srv1 := listener.accept() or { panic(err) }
+	chat_map := (json2.decode[json2.Any]('{"model":"test-m","stream":true,"messages":[{"role":"user","content":"hi"}]}') or {
+		panic(err)
+	}).as_map()
+	stream_chat_completions_map(mut ctx, chat_map, mut srv1)
+	srv1.close() or {}
+	s1 := read_all_tcp(mut cli1)
+	cli1.close() or {}
+	assert s1.contains('event: error') && s1.contains('tool_call_truncated'), 'expected chat SSE error: ${s1}'
+	assert !s1.contains('<secret>') && !s1.contains('overloaded') && !s1.contains('"finish_reason":"stop"')
+
+	// Live stream_completions_map mid-stream error_code + overloaded return must emit event: error once.
+	ctx.stream_scheduled_request_opts_fn = fn (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras, on_start fn (int) bool, on_delta fn (contracts.StreamDelta) bool) (int, int, int, int, string, int) {
+		_ = on_start(2)
+		assert !on_delta(contracts.StreamDelta{ error_code: 'tool_call_truncated:<secret>' })
+		return 2, 1, 0, 0, 'overloaded', -1
+	}
+	mut cli2 := net.dial_tcp(addr.str()) or { panic(err) }
+	mut srv2 := listener.accept() or { panic(err) }
+	cmp_map := (json2.decode[json2.Any]('{"model":"test-m","stream":true,"prompt":"hi"}') or {
+		panic(err)
+	}).as_map()
+	stream_completions_map(mut ctx, cmp_map, mut srv2)
+	srv2.close() or {}
+	s2 := read_all_tcp(mut cli2)
+	cli2.close() or {}
+	assert s2.contains('event: error') && s2.contains('tool_call_truncated'), 'expected completions SSE error: ${s2}'
+	assert !s2.contains('<secret>') && !s2.contains('overloaded') && !s2.contains('"finish_reason":"stop"')
+
+	// Live serve_prefill_websocket commit error_code sends 502 sanitized error and skips commit.done.
+	ctx.has_model_or_hooks = true
+	ctx.guest_guard_active_fn = fn () bool {
+		return false
+	}
+	payload := '{"type":"commit","prompt":"hello"}'.bytes()
+	mask := [u8(0x12), 0x34, 0x56, 0x78]
+	mut frame := []u8{cap: 6 + payload.len}
+	frame << u8(0x81) // FIN + text
+	frame << u8(0x80 | u8(payload.len)) // masked + len < 126
+	frame << mask
+	for i, b in payload {
+		frame << b ^ mask[i & 3]
+	}
+	mut cli3 := net.dial_tcp(addr.str()) or { panic(err) }
+	mut srv3 := listener.accept() or { panic(err) }
+	mut ws_r3 := io.new_buffered_reader(reader: &WsTestReader{ data: frame })
+	serve_prefill_websocket(mut ctx, make_ws_upgrade_req('dGhlIHNhbXBsZSBub25jZQ=='), mut ws_r3, mut srv3)
+	srv3.close() or {}
+	s3 := read_all_tcp(mut cli3)
+	cli3.close() or {}
+	assert s3.contains('502') && s3.contains('tool_call_truncated') && !s3.contains('<secret>') && !s3.contains('commit.done'), 'expected WS 502 without commit.done: ${s3}'
+}

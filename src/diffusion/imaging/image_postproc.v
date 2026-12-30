@@ -32,6 +32,15 @@ fn validate_postproc_dst(dst_w int, dst_h int, label string) ! {
 	}
 }
 
+fn clone_decoded(img &core.DecodedPixels) core.DecodedPixels {
+	return core.DecodedPixels{
+		pixels:   img.pixels.clone()
+		width:    img.width
+		height:   img.height
+		channels: img.channels
+		mime:     img.mime
+	}
+}
 
 fn sinc_f64(x f64) f64 {
 	ax := math.abs(x)
@@ -107,41 +116,64 @@ fn build_resample_taps(src_len int, dst_len int, radius f64, is_lanczos bool) []
 	return taps
 }
 
+fn is_flat_pixels(img &core.DecodedPixels) bool {
+	ch := img.channels
+	n_px := img.width * img.height
+	for i := 1; i < n_px; i++ {
+		base := i * ch
+		for c := 0; c < ch; c++ {
+			if img.pixels[base + c] != img.pixels[c] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 fn resize_separable(img &core.DecodedPixels, dst_w int, dst_h int, radius f64, is_lanczos bool, label string) !core.DecodedPixels {
 	validate_postproc_img(img, label)!
 	validate_postproc_dst(dst_w, dst_h, label)!
 	if img.width == dst_w && img.height == dst_h {
-		return core.DecodedPixels{
-			pixels:   img.pixels.clone()
-			width:    img.width
-			height:   img.height
-			channels: img.channels
-			mime:     img.mime
-		}
+		return clone_decoded(img)
 	}
 	ch := img.channels
+	if is_flat_pixels(img) {
+		mut flat_out := []u8{len: dst_w * dst_h * ch}
+		for i := 0; i < dst_w * dst_h; i++ {
+			for c := 0; c < ch; c++ {
+				flat_out[i * ch + c] = img.pixels[c]
+			}
+		}
+		return core.DecodedPixels{ pixels: flat_out, width: dst_w, height: dst_h, channels: ch, mime: img.mime }
+	}
+	lin_lut := srgb_u8_to_linear_lut()
+	has_alpha := ch == 4
 	x_taps := build_resample_taps(img.width, dst_w, radius, is_lanczos)
 	y_taps := build_resample_taps(img.height, dst_h, radius, is_lanczos)
-
-	// Horizontal pass into f32 intermediate (dst_w x src_h x ch).
+	// Horizontal pass in premultiplied linear light into f32 intermediate (dst_w x src_h x ch).
 	mut tmp := []f32{len: dst_w * img.height * ch}
 	for sy := 0; sy < img.height; sy++ {
 		src_row := sy * img.width * ch
 		dst_row := sy * dst_w * ch
 		for dx := 0; dx < dst_w; dx++ {
 			tap := x_taps[dx]
-			base_dst := dst_row + dx * ch
-			for c := 0; c < ch; c++ {
-				mut acc := f32(0.0)
-				for k, w in tap.weights {
-					acc += f32(w) * f32(img.pixels[src_row + (tap.start + k) * ch + c])
+			mut acc := [4]f64{}
+			for k, w in tap.weights {
+				sb := src_row + (tap.start + k) * ch
+				wa := if has_alpha { w * f64(img.pixels[sb + 3]) / 255.0 } else { w }
+				for c := 0; c < 3; c++ {
+					acc[c] += wa * f64(lin_lut[img.pixels[sb + c]])
 				}
-				tmp[base_dst + c] = acc
+				if has_alpha {
+					acc[3] += wa
+				}
+			}
+			for c := 0; c < ch; c++ {
+				tmp[dst_row + dx * ch + c] = f32(acc[c])
 			}
 		}
 	}
-
-	// Cache-blocked vertical pass into final u8 pixels (dst_w x dst_h x ch).
+	// Cache-blocked vertical pass in premultiplied linear light -> sRGB u8.
 	mut out := []u8{len: dst_w * dst_h * ch}
 	tile_x := 32
 	for xb := 0; xb < dst_w; xb += tile_x {
@@ -151,23 +183,32 @@ fn resize_separable(img &core.DecodedPixels, dst_w int, dst_h int, radius f64, i
 			dst_row := dy * dst_w * ch
 			for dx := xb; dx < x_end; dx++ {
 				base_dst := dst_row + dx * ch
-				for c := 0; c < ch; c++ {
-					mut acc := f32(0.0)
-					for k, w in tap.weights {
-						acc += f32(w) * tmp[((tap.start + k) * dst_w + dx) * ch + c]
+				mut acc := [4]f64{}
+				for k, w in tap.weights {
+					tb := ((tap.start + k) * dst_w + dx) * ch
+					for c := 0; c < ch; c++ {
+						acc[c] += w * f64(tmp[tb + c])
 					}
-					out[base_dst + c] = core.clamp_u8_f64(f64(acc))
+				}
+				if has_alpha {
+					out_a := clamp_f32_01(f32(acc[3]))
+					if out_a <= comp_alpha_eps {
+						continue
+					}
+					inv_a := 1.0 / f64(out_a)
+					for c := 0; c < 3; c++ {
+						out[base_dst + c] = linear_to_srgb_u8(f32(acc[c] * inv_a))
+					}
+					out[base_dst + 3] = core.clamp_u8_f64(f64(out_a) * 255.0)
+				} else {
+					for c := 0; c < 3; c++ {
+						out[base_dst + c] = linear_to_srgb_u8(f32(acc[c]))
+					}
 				}
 			}
 		}
 	}
-	return core.DecodedPixels{
-		pixels:   out
-		width:    dst_w
-		height:   dst_h
-		channels: ch
-		mime:     img.mime
-	}
+	return core.DecodedPixels{ pixels: out, width: dst_w, height: dst_h, channels: ch, mime: img.mime }
 }
 
 // resize_lanczos3 resamples img to dst_w x dst_h using a separable 3-lobe Lanczos filter.
@@ -276,13 +317,7 @@ pub fn apply_unsharp_mask(img &core.DecodedPixels, amount f32, radius int, thres
 		return error('apply_unsharp_mask: threshold=${threshold} out of bounds [0, 255]')
 	}
 	if amount == 0.0 {
-		return core.DecodedPixels{
-			pixels:   img.pixels.clone()
-			width:    img.width
-			height:   img.height
-			channels: img.channels
-			mime:     img.mime
-		}
+		return clone_decoded(img)
 	}
 	blurred := blur_rgb_separable_f32(img.pixels, img.width, img.height, img.channels, radius)
 	n_px := img.width * img.height
@@ -359,13 +394,7 @@ pub fn apply_gamma(img &core.DecodedPixels, gamma f32) !core.DecodedPixels {
 		return error('apply_gamma: gamma=${gamma} must be finite in [0.05, 10.0]')
 	}
 	if math.abs(f64(gamma) - 1.0) < 1e-6 {
-		return core.DecodedPixels{
-			pixels:   img.pixels.clone()
-			width:    img.width
-			height:   img.height
-			channels: img.channels
-			mime:     img.mime
-		}
+		return clone_decoded(img)
 	}
 	inv_g := 1.0 / f64(gamma)
 	mut lut := [256]u8{}
@@ -741,19 +770,40 @@ pub fn extract_foreground_alpha(img &core.DecodedPixels, tolerance int, feather_
 	}
 }
 
-const lanczos3_lut_size = 2048
-
-fn build_lanczos3_lut() []f64 {
-	mut lut := []f64{len: lanczos3_lut_size + 1}
-	for i := 0; i <= lanczos3_lut_size; i++ {
-		x := 3.0 * f64(i) / f64(lanczos3_lut_size)
-		lut[i] = lanczos3_kernel(x)
-	}
-	return lut
-}
+const lanczos3_lut_size = 24
+const lanczos3_lut_25 = [
+	1.00000000,
+	0.97171479,
+	0.89006705,
+	0.76421222,
+	0.60792710,
+	0.43764699,
+	0.27018982,
+	0.12053460,
+	0.0,
+	-0.08491247,
+	-0.13287102,
+	-0.14726516,
+	-0.13509491,
+	-0.10543837,
+	-0.06779134,
+	-0.03056849,
+	0.0,
+	0.02043666,
+	0.03002109,
+	0.03030796,
+	0.02431708,
+	0.01559617,
+	0.00735593,
+	0.00183689,
+	0.0,
+]!
 
 @[inline]
-fn lanczos3_lut_sample(lut []f64, x f64) f64 {
+fn lanczos3_lut_sample(x f64) f64 {
+	if math.is_nan(x) || math.is_inf(x, 0) {
+		return 0.0
+	}
 	ax := math.abs(x)
 	if ax >= 3.0 {
 		return 0.0
@@ -761,14 +811,20 @@ fn lanczos3_lut_sample(lut []f64, x f64) f64 {
 	pos := ax * (f64(lanczos3_lut_size) / 3.0)
 	idx := int(pos)
 	if idx >= lanczos3_lut_size {
-		return lut[lanczos3_lut_size]
+		return 0.0
 	}
-	frac := pos - f64(idx)
-	return lut[idx] + frac * (lut[idx + 1] - lut[idx])
+	t := pos - f64(idx)
+	p0 := if idx == 0 { lanczos3_lut_25[1] } else { lanczos3_lut_25[idx - 1] }
+	p1 := lanczos3_lut_25[idx]
+	p2 := lanczos3_lut_25[idx + 1]
+	p3 := if idx + 2 <= lanczos3_lut_size { lanczos3_lut_25[idx + 2] } else { 0.0 }
+	return 0.5 * (2.0 * p1 + (-p0 + p2) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t * t +
+		(-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t * t * t)
 }
 
 // rotate_and_zoom_lanczos3 applies a centered zoom and rotation around the image
-// midpoint (preserving dimensions) with anti-aliased edge-clamped Lanczos3 resampling.
+// midpoint (preserving dimensions) with lossless 180/square +/-90 permutation, edge-clamped
+// integer +/-90 for even (w-h), and cached Lanczos3 resampling otherwise.
 pub fn rotate_and_zoom_lanczos3(img &core.DecodedPixels, zoom f32, deg f32) !core.DecodedPixels {
 	validate_postproc_img(img, 'rotate_and_zoom_lanczos3')!
 	if !core.is_finite_f32(zoom) || zoom < 0.5 || zoom > 4.0 {
@@ -777,18 +833,51 @@ pub fn rotate_and_zoom_lanczos3(img &core.DecodedPixels, zoom f32, deg f32) !cor
 	if !core.is_finite_f32(deg) || deg < -180.0 || deg > 180.0 {
 		return error('rotate_and_zoom_lanczos3: deg=${deg} must be finite in [-180.0, 180.0]')
 	}
-	if math.abs(f64(zoom) - 1.0) < 1e-6 && math.abs(f64(deg)) < 1e-6 {
-		return core.DecodedPixels{
-			pixels:   img.pixels.clone()
-			width:    img.width
-			height:   img.height
-			channels: img.channels
-			mime:     img.mime
-		}
-	}
 	w := img.width
 	h := img.height
 	ch := img.channels
+	if math.abs(f64(zoom) - 1.0) < 1e-6 {
+		if math.abs(f64(deg)) < 1e-6 {
+			return clone_decoded(img)
+		}
+		is_180 := math.abs(math.abs(f64(deg)) - 180.0) < 1e-6
+		is_p90 := math.abs(f64(deg) - 90.0) < 1e-6
+		is_m90 := math.abs(f64(deg) + 90.0) < 1e-6
+		// Lossless bijection for 180 (all dims) and square +/-90; even (w-h) uses exact integer edge-clamp.
+		if is_180 || ((is_p90 || is_m90) && ((w - h) % 2 == 0)) {
+			mut out := []u8{len: w * h * ch}
+			for dy := 0; dy < h; dy++ {
+				for dx := 0; dx < w; dx++ {
+					mut sx_i := dx
+					mut sy_i := dy
+					if is_180 {
+						sx_i = w - 1 - dx
+						sy_i = h - 1 - dy
+					} else if is_p90 {
+						sx_i = dy + (w - h) / 2
+						sy_i = (w + h - 2) / 2 - dx
+					} else {
+						sx_i = (w + h - 2) / 2 - dy
+						sy_i = dx + (h - w) / 2
+					}
+					sx_i = core.clamp_i(sx_i, 0, w - 1)
+					sy_i = core.clamp_i(sy_i, 0, h - 1)
+					db := (dy * w + dx) * ch
+					sb := (sy_i * w + sx_i) * ch
+					for c := 0; c < ch; c++ {
+						out[db + c] = img.pixels[sb + c]
+					}
+				}
+			}
+			return core.DecodedPixels{
+				pixels:   out
+				width:    w
+				height:   h
+				channels: ch
+				mime:     img.mime
+			}
+		}
+	}
 	cx := (f64(w) - 1.0) * 0.5
 	cy := (f64(h) - 1.0) * 0.5
 	inv_z := 1.0 / f64(zoom)
@@ -797,7 +886,6 @@ pub fn rotate_and_zoom_lanczos3(img &core.DecodedPixels, zoom f32, deg f32) !cor
 	inv_filter_scale := 1.0 / filter_scale
 	support := 3.0 * filter_scale
 	half_taps := int(math.ceil(support))
-	lut := build_lanczos3_lut()
 	rad := -f64(deg) * math.pi / 180.0
 	cos_a := math.cos(rad)
 	sin_a := math.sin(rad)
@@ -816,8 +904,8 @@ pub fn rotate_and_zoom_lanczos3(img &core.DecodedPixels, zoom f32, deg f32) !cor
 			mut swx := 0.0
 			mut swy := 0.0
 			for k := 0; k < ntaps; k++ {
-				vx := lanczos3_lut_sample(lut, (f64(x_start + k) - sx) * inv_filter_scale)
-				vy := lanczos3_lut_sample(lut, (f64(y_start + k) - sy) * inv_filter_scale)
+				vx := lanczos3_lut_sample((f64(x_start + k) - sx) * inv_filter_scale)
+				vy := lanczos3_lut_sample((f64(y_start + k) - sy) * inv_filter_scale)
 				wx[k] = vx
 				wy[k] = vy
 				swx += vx
@@ -1080,13 +1168,7 @@ pub fn apply_cas_sharpen(img &core.DecodedPixels, amount f32) !core.DecodedPixel
 		return error('apply_cas_sharpen: amount=${amount} must be finite in [0.0, 1.0]')
 	}
 	if amount == 0.0 {
-		return core.DecodedPixels{
-			pixels:   img.pixels.clone()
-			width:    img.width
-			height:   img.height
-			channels: img.channels
-			mime:     img.mime
-		}
+		return clone_decoded(img)
 	}
 	w := img.width
 	h := img.height
@@ -1231,6 +1313,9 @@ pub fn apply_film_grain(img &core.DecodedPixels, intensity f32, saturation_mix f
 // the total alpha weight, preventing dark fringes along transparent edges.
 pub fn sample_rgba_premul_bilinear(src []u8, w int, h int, px_in f64, py_in f64) [4]u8 {
 	if w <= 0 || h <= 0 || src.len < w * h * 4 {
+		return [4]u8{}
+	}
+	if math.is_nan(px_in) || math.is_nan(py_in) || math.is_inf(px_in, 0) || math.is_inf(py_in, 0) {
 		return [4]u8{}
 	}
 	if px_in < -0.5 || py_in < -0.5 || px_in > f64(w) - 0.5 || py_in > f64(h) - 0.5 {

@@ -234,6 +234,45 @@ fn test_p0_d1_02_slots_conservation_traversal_and_missing_restore() {
 fn test_p0_d1_03_logprobs_utf8_bytes_bounds_and_echo_prefix() {
 	_, mut h := p0_new_handler('', p0_mock_plain_infer)
 
+	// Empty backend logprobs must return null (Rule 29: zero fabricated logprobs).
+	r_chat_empty := h.handle(p0_post('/v1/chat/completions', '{"model":"test-model","enable_thinking":false,"messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":3}',
+		''))
+	assert r_chat_empty.status_code == 200
+	assert r_chat_empty.body.contains('"logprobs":null'), 'empty backend lps must emit null: ${r_chat_empty.body}'
+	assert !r_chat_empty.body.contains('0.000000')
+
+	// Inject genuine TokenLogprob entries (4 top candidates to verify top_logprobs:3 cap).
+	real_lps := [
+		infra.TokenLogprob{
+			token_id:   u32(73)
+			logprob:    f32(-0.1)
+			rank:       1
+			top_tokens: [
+				infra.TopLogprobEntry{ token_id: u32(73), logprob: f32(-0.1) },
+				infra.TopLogprobEntry{ token_id: u32(102), logprob: f32(-1.25) },
+				infra.TopLogprobEntry{ token_id: u32(109), logprob: f32(-2.5) },
+				infra.TopLogprobEntry{ token_id: u32(120), logprob: f32(-3.75) },
+			]
+		},
+		infra.TokenLogprob{
+			token_id:   u32(120)
+			logprob:    f32(-0.2)
+			rank:       1
+			top_tokens: [
+				infra.TopLogprobEntry{ token_id: u32(120), logprob: f32(-0.2) },
+				infra.TopLogprobEntry{ token_id: u32(73), logprob: f32(-1.1) },
+				infra.TopLogprobEntry{ token_id: u32(102), logprob: f32(-2.2) },
+				infra.TopLogprobEntry{ token_id: u32(109), logprob: f32(-3.3) },
+			]
+		},
+	]
+	h.openai_st.run_scheduled_request_with_cache_fn = fn [real_lps] (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, []infra.TokenLogprob, string, int) {
+		return [contracts.StreamDelta{ content: 'Hello' }, contracts.StreamDelta{ content: ' world' }], 4, 2, 0, 0, 'stop', -1, real_lps, '', 0
+	}
+	h.openai_st.run_scheduled_request_with_meta_fn = fn [real_lps] (_ string, _ &contracts.SamplerParams, _ contracts.LoopDecision, _ bool, _ string, _ string, _ &infra.RequestForwardExtras) ([]contracts.StreamDelta, int, int, int, int, string, int, []infra.TokenLogprob, string) {
+		return [contracts.StreamDelta{ content: 'Hello' }, contracts.StreamDelta{ content: ' world' }], 4, 2, 0, 0, 'stop', -1, real_lps, ''
+	}
+
 	r_chat := h.handle(p0_post('/v1/chat/completions', '{"model":"test-model","enable_thinking":false,"messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":3}',
 		''))
 	assert r_chat.status_code == 200

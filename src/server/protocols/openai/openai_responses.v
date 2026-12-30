@@ -218,6 +218,15 @@ fn run_responses_stream(mut ctx OpenAiProtocolState, prep &PreparedResponsesRequ
 
 	mut srv_buf := &infra.StreamServerToolBuf{}
 	on_delta := fn [mut st, mut ctx_ptr, mut srv_buf, send_event, custom_names, prep, resp_id, created] (d contracts.StreamDelta) bool {
+		if d.error_code.len > 0 {
+			safe_code := sanitize_stream_error_code(d.error_code)
+			eprintln('[openai] err=stream_delta_error path=/v1/responses code=${safe_code} resp_id=${resp_id}')
+			fail_resp := resp_object_json_with_meta_code(resp_id, created, prep.model_name, 'failed', '',
+				'Stream parser failed', safe_code, '', '', '', prep.previous_response_id, false, prep.metadata_json)
+			st.emit_checked(send_event, 'response.failed', '"error":{"type":"error","message":"Stream parser failed","code":${wire.jstr(safe_code)}},"response":${fail_resp}', resp_id)
+			st.aborted_code = safe_code
+			return false
+		}
 		if d.reasoning.len > 0 {
 			if st.active_type != 'reasoning' {
 				if st.active_type.len > 0 || st.tc_streaming {
@@ -913,6 +922,11 @@ pub fn handle_responses(mut ctx OpenAiProtocolState, req http.Request) http.Resp
 	mut text_sb := strings.new_builder(256)
 	mut parsed_tcs := []contracts.ParsedToolCall{}
 	for d in deltas {
+		if d.error_code.len > 0 {
+			safe_code := sanitize_stream_error_code(d.error_code)
+			eprintln('[openai] err=stream_delta_error path=/v1/responses code=${safe_code} resp_id=${resp_id}')
+			return responses_err(.bad_gateway, 'Stream parser failed', 'server_error', '', safe_code)
+		}
 		if d.reasoning.len > 0 {
 			reason_sb.write_string(d.reasoning)
 		}
@@ -1048,13 +1062,8 @@ pub fn handle_responses(mut ctx OpenAiProtocolState, req http.Request) http.Resp
 			return wire.err_resp(.internal_server_error, 'ID generation failed', 'server_error')
 		}
 		lp_json := if prep.fwd_extras.want_logprobs {
-			eff_rlps := if resp_lps.len == 0 && text.len > 0 && ctx.has_infer() {
-				synthesize_logprobs_for_text(mut ctx, text)
-			} else {
-				resp_lps
-			}
-			if eff_rlps.len > 0 {
-				format_responses_logprobs_array_json(mut ctx, eff_rlps, prep.fwd_extras.top_logprobs)
+			if resp_lps.len > 0 {
+				format_responses_logprobs_array_json(mut ctx, resp_lps, prep.fwd_extras.top_logprobs)
 			} else {
 				'[]'
 			}

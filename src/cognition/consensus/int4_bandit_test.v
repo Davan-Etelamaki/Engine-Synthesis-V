@@ -158,3 +158,136 @@ fn test_int4_bandit_live_wired_into_lexical_consensus() {
 	assert bandit.total_updates == 1
 	assert bandit.arm_counts[res2.bandit_arm] == 1
 }
+
+fn test_int4_bandit_exploration_cvar_ddqn_and_per_replay() {
+	mut b := new_int4_contextual_bandit()
+	assert int4_bandit_byte_size() <= bandit_max_struct_bytes
+	assert b.per_beta_q8 == bandit_per_beta_start_q8
+	feats := encode_consensus_bandit_features(4, 2, 3, 250, 400, 750, true)
+
+	// 1. UCB exploration favors unpulled arms over heavily pulled arm 0.
+	for i := 0; i < bandit_w3_bytes; i++ {
+		b.w3[i] = u8(0x88)
+	}
+	for a := 0; a < bandit_num_arms; a++ {
+		b.b3[a] = 0
+	}
+	b.arm_counts[0] = 50
+	b.total_updates = 50
+	b.explore_cfg = bandit_explore_ucb_bit | u8(0x20)
+	ucb_dec := b.select_arm(feats)
+	assert ucb_dec.arm != 0, 'expected UCB exploration to prefer unpulled arm over arm 0'
+	assert ucb_dec.scores[ucb_dec.arm] > ucb_dec.scores[0]
+
+	// 2. Deterministic epsilon-greedy exploration diverges from greedy argmax arm 0 reproducibly.
+	for i := 0; i < bandit_w3_bytes; i++ {
+		b.w3[i] = u8(0x88)
+	}
+	for a := 0; a < bandit_num_arms; a++ {
+		b.b3[a] = 0
+	}
+	b.b3[0] = 500
+	b.explore_cfg = 0
+	assert b.select_arm(feats).arm == 0, 'greedy argmax must pick arm 0'
+	b.explore_cfg = bandit_explore_eps_bit | u8(0xf0) // eps_q8 = 240
+	mut found_div := false
+	for s := u32(1); s < u32(64); s++ {
+		roll := xorshift32_pure(s ^ b.total_updates) & u32(0xff)
+		pick := int(xorshift32_pure(s + b.total_updates + 1) % u32(bandit_num_arms))
+		if roll < u32(240) && pick != 0 {
+			b.rng_state = s
+			found_div = true
+			break
+		}
+	}
+	assert found_div, 'failed to find epsilon-greedy seed diverging from arm 0'
+	eps_a := b.select_arm(feats).arm
+	eps_b := b.select_arm(feats).arm
+	assert eps_a == eps_b && eps_a != 0 && eps_a < bandit_num_arms, 'expected deterministic explore != 0, got ${eps_a}/${eps_b}'
+
+	// 3. Optional CVaR_alpha tail-risk selection penalizes arm with severe downside tail.
+	b.explore_cfg = 0
+	b.b3[0] = 40
+	b.b3[1] = 35
+	b.arm_tail_q7[0] = i8(-120)
+	b.arm_tail_q7[1] = i8(0)
+	b.cvar_alpha_q8 = 0
+	assert b.select_arm(feats).arm == 0, 'risk-neutral mode must pick higher raw score arm 0'
+	b.cvar_alpha_q8 = u8(128)
+	assert b.select_arm(feats).arm == 1, 'CVaR tail-risk mode must avoid catastrophic-tail arm 0'
+	b.update_reward(feats, 2, -127) or { panic(err) }
+	assert b.arm_tail_q7[2] < 0, 'downside reward must lower arm tail tracker'
+
+	// 4. Overflow-safe int_isqrt_u64 + PER IS weight monotonicity (0.4 -> 1.0) and exact endpoints.
+	assert int_isqrt_u64(u64(0xffffffffffffffff)) == u64(4294967295)
+	assert compute_per_is_weight_q8(100, 100, 102) == u16(256)
+	assert compute_per_is_weight_q8(100, 10, 0) == u16(256)
+	w_low_beta := compute_per_is_weight_q8(100, 10, bandit_per_beta_start_q8)
+	w_high_beta := compute_per_is_weight_q8(100, 10, bandit_per_beta_end_q8)
+	assert w_low_beta > w_high_beta && w_high_beta >= 1 && w_low_beta <= 256
+	assert w_high_beta == u16((10 * 256) / 100)
+
+	// 5. Analytical Double-DQN decoupling oracle (gamma_q8=0 vs gamma_q8=128).
+	next_f := encode_consensus_bandit_features(4, 1, 4, 0, 0, 1000, false)
+	mut b_d := new_int4_contextual_bandit()
+	for i := 0; i < bandit_w3_bytes; i++ {
+		b_d.w3[i] = u8(0x88)
+	}
+	for a := 0; a < bandit_num_arms; a++ {
+		b_d.b3[a] = 0
+	}
+	b_d.b3[3] = 960 // online argmax picks arm 3 (Q=60)
+	mut rep_d := &Int4BanditReplayState{
+		next_features:      next_f
+		has_next_features:  true
+		target_initialized: true
+		gamma_q8:           u8(0)
+		replay_batch:       u8(0)
+	}
+	for i := 0; i < bandit_w3_bytes; i++ {
+		rep_d.target_w3[i] = u8(0x88)
+	}
+	rep_d.target_b3[3] = 640 // target evaluates online arm 3 -> q_next_q7 = 40
+	rep_d.target_b3[5] = 1600 // decoy arm 5 proves decoupled online selection
+	b_d.replay = rep_d
+	t_gamma0 := b_d.compute_ddqn_target_q7(20, next_f, rep_d)
+	assert t_gamma0 == 20, 'gamma=0 must yield exact reward 20, got ${t_gamma0}'
+	b_d.update_reward(feats, 0, 20) or { panic(err) }
+	// Reset online head so call 1's arm-0 learning cannot overtake online arm-3 selection.
+	for i := 0; i < bandit_w3_bytes; i++ {
+		b_d.w3[i] = u8(0x88)
+	}
+	for a := 0; a < bandit_num_arms; a++ {
+		b_d.b3[a] = 0
+	}
+	b_d.b3[3] = 960
+	rep_d.gamma_q8 = u8(128) // 0.5 -> boot = (128 * 40) >> 8 = 20
+	t_gamma128 := b_d.compute_ddqn_target_q7(20, next_f, rep_d)
+	assert t_gamma128 == 40, 'DDQN oracle mismatch: want 40 (20 + 0.5*40), got ${t_gamma128}'
+	b_d.update_reward(feats, 0, 20) or { panic(err) }
+	assert b_d.b3[0] == 10, 'expected online bias update from DDQN target 40 (err=40>>2=10), got ${b_d.b3[0]}'
+
+	// 6. Bounded PER replay ring buffer wrap/overwrite + beta annealing.
+	mut b2 := new_int4_contextual_bandit()
+	mut rep := &Int4BanditReplayState{
+		gamma_q8:     u8(128)
+		replay_batch: u8(4)
+	}
+	rep.next_features = next_f
+	rep.has_next_features = true
+	b2.replay = rep
+	b2.ddqn_sync_mod = u8(4)
+	for step := 0; step < bandit_per_capacity + 1; step++ {
+		b2.update_reward(feats, step % bandit_num_arms, i32(step + 1)) or { panic(err) }
+	}
+	assert int(b2.per_len) == bandit_per_capacity, 'PER ring buffer must stay bounded at capacity'
+	assert rep.entries[0].reward_q7 == i8(bandit_per_capacity + 1), 'expected slot 0 overwrite on wrap, got ${rep.entries[0].reward_q7}'
+	assert rep.target_initialized && rep.sync_count > 0, 'DDQN target head must sync periodically'
+	assert rep.replay_updates > 0
+	assert compute_per_is_weight_q8(100, 10, b2.per_beta_q8) < w_low_beta
+	assert b2.per_beta_q8 > bandit_per_beta_start_q8, 'PER beta must anneal upward from 0.4'
+	for _ in 0 .. 300 {
+		b2.update_reward(feats, 0, 50) or { panic(err) }
+	}
+	assert b2.per_beta_q8 == bandit_per_beta_end_q8, 'PER beta must reach 1.0 after anneal steps'
+}

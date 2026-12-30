@@ -420,9 +420,24 @@ pub fn (mut a AdminHandler) handle_metrics(req http.Request, query map[string]st
 	if accept_val := req.header.get(.accept) {
 		accept_hdr = accept_val
 	}
+	mut p3_st := p3_compat_state(mut a)
+	now_s := time.now().unix()
+	// TelemetrySnapshot carries monotonic seq without a publisher wall-clock timestamp;
+	// record_slo_heartbeat advances only when tel.seq increments (never on scrape alone).
+	// On idle servers (active_j == 0), unchanged tel.seq is expected and does not imply stall.
+	p3_st.record_slo_heartbeat(now_s, tel.seq)
+	raw_slo_snap := p3_st.evaluate_slo_burn_rates(now_s)
+	slo_snap := if active_j == 0 && raw_slo_snap.heartbeat_stale {
+		SloBurnSnapshot{
+			...raw_slo_snap
+			heartbeat_stale: false
+		}
+	} else {
+		raw_slo_snap
+	}
 	want_json := (query['format'] or { '' }).to_lower() == 'json' || accept_hdr.contains('application/json')
 	if want_json {
-		return infra.json_resp(.ok, '{"epoch":${cfg.epoch},"requests_total":${req_tot},"tok_per_sec":${tok_per_sec:.3f},"prefill_tok_per_sec":${prefill_tok_per_sec:.3f},"ttft_ms":${ttft_ms:.3f},"draft_acc_rate":${acc_rate:.4f},"gs_hit_rate":${gs_rate:.4f},"active_jobs":${active_j},"xpool_pages":${used_pages},"kv_pages_total":${total_pages},"kv_cache_utilization_ratio":${kv_util_ratio:.4f},"kv_vram_bytes":${tel.kv_vram_bytes},"radix_index_bytes":${tel.radix_index_bytes},"evicted_pages":${tel.evicted_pages},"dropped_tokens":${tel.dropped_tokens},"es_kv_evictions_total":${tel.evicted_pages},"es_xpool_evictions_total":${tel.xpool_evictions},"disk_encrypted":${tel.disk_encrypted},"page_size":${tel.page_size},"sm_count":${tel.sm_count},"disk_tier_bytes":${disk_bytes},"gdn_staged_discards":${gdn_discards},"radix_prefix_hits":${radix_hits},"radix_prefix_tokens":${radix_toks},"radix_cached_pages":${radix_pages},"prefix_ram_pages":${sched_m.prefix_ram_pages},"prefix_disk_pages":${sched_m.prefix_disk_pages},"prefix_ram_hits":${sched_m.prefix_ram_hits},"prefix_disk_hits":${sched_m.prefix_disk_hits},"sysmem_kv_mb":${cfg.sysmem_kv_mb},"sysmem_recurrent_mb":${cfg.sysmem_recurrent_mb},"disk_cache_mb":${cfg.disk_cache_mb},"tpl_ff_chunks":${tpl_ff_chunks},"tpl_ff_tokens":${tpl_ff_toks},"dflash_drafts_total":${dflash_drafts},"dflash_trimmed_tokens_total":${dflash_trimmed},"dflash_ctx_kv_appends_total":${dflash_ctx_appends},"dflash_avg_draft_us":${dflash_avg_us:.2f},"dflash_lm32k_active":${dflash_lm32k},"dflash_block2_chains_total":${dflash_b2},"eager_fallback":${eager_fb},"mtp_desync_skips_total":${mtp_desync_skips},"wiring_alarms_total":${alarms.len},"wiring_alarms":${alarms_json}}')
+		return infra.json_resp(.ok, '{"epoch":${cfg.epoch},"requests_total":${req_tot},"tok_per_sec":${tok_per_sec:.3f},"prefill_tok_per_sec":${prefill_tok_per_sec:.3f},"ttft_ms":${ttft_ms:.3f},"draft_acc_rate":${acc_rate:.4f},"gs_hit_rate":${gs_rate:.4f},"active_jobs":${active_j},"xpool_pages":${used_pages},"kv_pages_total":${total_pages},"kv_cache_utilization_ratio":${kv_util_ratio:.4f},"kv_vram_bytes":${tel.kv_vram_bytes},"radix_index_bytes":${tel.radix_index_bytes},"evicted_pages":${tel.evicted_pages},"dropped_tokens":${tel.dropped_tokens},"es_kv_evictions_total":${tel.evicted_pages},"es_xpool_evictions_total":${tel.xpool_evictions},"disk_encrypted":${tel.disk_encrypted},"page_size":${tel.page_size},"sm_count":${tel.sm_count},"disk_tier_bytes":${disk_bytes},"gdn_staged_discards":${gdn_discards},"radix_prefix_hits":${radix_hits},"radix_prefix_tokens":${radix_toks},"radix_cached_pages":${radix_pages},"prefix_ram_pages":${sched_m.prefix_ram_pages},"prefix_disk_pages":${sched_m.prefix_disk_pages},"prefix_ram_hits":${sched_m.prefix_ram_hits},"prefix_disk_hits":${sched_m.prefix_disk_hits},"sysmem_kv_mb":${cfg.sysmem_kv_mb},"sysmem_recurrent_mb":${cfg.sysmem_recurrent_mb},"disk_cache_mb":${cfg.disk_cache_mb},"tpl_ff_chunks":${tpl_ff_chunks},"tpl_ff_tokens":${tpl_ff_toks},"dflash_drafts_total":${dflash_drafts},"dflash_trimmed_tokens_total":${dflash_trimmed},"dflash_ctx_kv_appends_total":${dflash_ctx_appends},"dflash_avg_draft_us":${dflash_avg_us:.2f},"dflash_lm32k_active":${dflash_lm32k},"dflash_block2_chains_total":${dflash_b2},"eager_fallback":${eager_fb},"mtp_desync_skips_total":${mtp_desync_skips},"slo":{"heartbeat_stale":${slo_snap.heartbeat_stale},"heartbeat_missing":${slo_snap.heartbeat_missing},"heartbeat_age_s":${slo_snap.heartbeat_age_s},"burn_1h_5m":${slo_snap.rules[0].long_burn:.4f},"alert_1h_5m":${slo_snap.rules[0].firing},"burn_6h_30m":${slo_snap.rules[1].long_burn:.4f},"alert_6h_30m":${slo_snap.rules[1].firing},"burn_3d_6h":${slo_snap.rules[2].long_burn:.4f},"alert_3d_6h":${slo_snap.rules[2].firing}},"wiring_alarms_total":${alarms.len},"wiring_alarms":${alarms_json}}')
 	}
 	mut sb := strings.new_builder(512)
 	sb.write_string('# HELP es_tok_per_sec Decode throughput in tokens per second\n')
@@ -551,8 +566,8 @@ pub fn (mut a AdminHandler) handle_metrics(req http.Request, query map[string]st
 	sb.write_string('# BEGIN scheduler-global totals (export_prometheus)\n')
 	sb.write_string(rider_txt)
 	sb.write_string('# END scheduler-global totals\n')
-	mut p3_st := p3_compat_state(mut a)
 	sb.write_string(p3_st.render_vllm_prometheus_histograms())
+	sb.write_string(render_slo_prometheus(&slo_snap))
 	return infra.text_resp(.ok, 'text/plain; version=0.0.4; charset=utf-8', sb.str())
 }
 

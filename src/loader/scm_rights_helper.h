@@ -14,6 +14,7 @@ static inline int es_scm_recv_fd(int sock_fd, uint8_t* out_payload, int max_payl
 
 #if !defined(V3CACHE_NATIVE_INTERFACE) || defined(V3CACHE_NATIVE_OWNER)
 #include <errno.h>
+#include <fcntl.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -52,8 +53,18 @@ static inline int es_is_fuse_fs(const char* path) {
 
 static inline int es_unix_listen(const char* path) {
     if (!path || !path[0]) return -1;
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int sock_type = SOCK_STREAM;
+#ifdef SOCK_CLOEXEC
+    sock_type |= SOCK_CLOEXEC;
+#endif
+    int fd = socket(AF_UNIX, sock_type, 0);
     if (fd < 0) return -1;
+#ifndef SOCK_CLOEXEC
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) {
+        close(fd);
+        return -1;
+    }
+#endif
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
@@ -85,8 +96,18 @@ static inline int es_unix_listen(const char* path) {
 
 static inline int es_unix_connect(const char* path) {
     if (!path || !path[0]) return -1;
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int sock_type = SOCK_STREAM;
+#ifdef SOCK_CLOEXEC
+    sock_type |= SOCK_CLOEXEC;
+#endif
+    int fd = socket(AF_UNIX, sock_type, 0);
     if (fd < 0) return -1;
+#ifndef SOCK_CLOEXEC
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) {
+        close(fd);
+        return -1;
+    }
+#endif
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
@@ -104,8 +125,19 @@ static inline int es_unix_connect(const char* path) {
 
 static inline int es_unix_accept(int listen_fd) {
     for (;;) {
-        int cfd = accept(listen_fd, NULL, NULL);
+#if defined(__linux__) && defined(SOCK_CLOEXEC) && defined(_GNU_SOURCE)
+        int cfd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
         if (cfd >= 0) return cfd;
+#else
+        int cfd = accept(listen_fd, NULL, NULL);
+        if (cfd >= 0) {
+            if (fcntl(cfd, F_SETFD, FD_CLOEXEC) != 0) {
+                close(cfd);
+                return -1;
+            }
+            return cfd;
+        }
+#endif
         if (errno == EINTR) continue;
         return -1;
     }
@@ -138,14 +170,17 @@ static inline int es_scm_send_fd(int sock_fd, const uint8_t* payload, int payloa
 
     ssize_t sent;
     do {
+        errno = 0;
         sent = sendmsg(sock_fd, &msg, MSG_NOSIGNAL);
     } while (sent < 0 && errno == EINTR);
-    return (sent == (ssize_t)payload_len) ? 0 : -(errno ? errno : 2);
+    if (sent == (ssize_t)payload_len) return 0;
+    if (sent >= 0) return -EIO;
+    return -(errno ? errno : 2);
 }
 
 static inline int es_scm_recv_fd(int sock_fd, uint8_t* out_payload, int max_payload, int* out_fd) {
+    if (out_fd) *out_fd = -1;
     if (sock_fd < 0 || !out_payload || max_payload <= 0 || !out_fd) return -1;
-    *out_fd = -1;
     struct iovec iov;
     iov.iov_base = (void*)out_payload;
     iov.iov_len = (size_t)max_payload;
@@ -169,12 +204,9 @@ static inline int es_scm_recv_fd(int sock_fd, uint8_t* out_payload, int max_payl
     recv_flags |= MSG_CMSG_CLOEXEC;
 #endif
     do {
+        errno = 0;
         n = recvmsg(sock_fd, &msg, recv_flags);
     } while (n < 0 && errno == EINTR);
-    if (n == 0) {
-        *out_fd = -1;
-        return 0;
-    }
     if (n < 0) return -(errno ? errno : 2);
 
     int first_fd = -1;
@@ -190,7 +222,13 @@ static inline int es_scm_recv_fd(int sock_fd, uint8_t* out_payload, int max_payl
                 int fd = -1;
                 memcpy(&fd, data + i * sizeof(int), sizeof(int));
                 if (fd < 0) continue;
-                if (first_fd < 0 && !(msg.msg_flags & MSG_CTRUNC)) {
+                if (n > 0 && first_fd < 0 && !(msg.msg_flags & MSG_CTRUNC)) {
+#ifndef MSG_CMSG_CLOEXEC
+                    if (fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) {
+                        close(fd);
+                        continue;
+                    }
+#endif
                     first_fd = fd;
                 } else {
                     close(fd);
@@ -202,6 +240,10 @@ static inline int es_scm_recv_fd(int sock_fd, uint8_t* out_payload, int max_payl
         if (first_fd >= 0) close(first_fd);
         *out_fd = -1;
         return -EMSGSIZE;
+    }
+    if (n == 0) {
+        *out_fd = -1;
+        return 0;
     }
     *out_fd = first_fd;
     return (int)n;

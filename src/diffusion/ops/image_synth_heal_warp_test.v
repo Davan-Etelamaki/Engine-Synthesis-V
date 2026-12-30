@@ -410,3 +410,73 @@ fn test_clean_fill_and_spot_heal_fail_closed_and_spot_heal_radius_hardness() {
 	assert res_soft.rgba != res_rad.rgba
 	assert res_soft.rgba[(13 * w + 13) * 4] < res_rad.rgba[(13 * w + 13) * 4]
 }
+
+fn test_watertight_raster_gravesen_bezlen_and_fritsch_carlson_monotone() {
+	// 1. Watertight half-open top-left rasterization must NOT overdraw +0.6px past silhouette.
+	w := 32
+	h := 32
+	mut src := []u8{len: w * h * 4, init: 255}
+	mut sub_grid := bezier_identity_grid(10.0, 10.0)
+	for i := 0; i < sub_grid.len; i++ {
+		sub_grid[i] = Vec2F{ x: sub_grid[i].x + 10.0, y: sub_grid[i].y + 10.0 }
+	}
+	warped := mesh_warp_bezier_rgba(src, w, h, sub_grid, 4) or { panic(err) }
+	// Interior [10..19, 10..19] covered exactly (alpha=255), border pixels outside stay 0.
+	mut count := 0
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			a := warped[(y * w + x) * 4 + 3]
+			if x >= 10 && x < 20 && y >= 10 && y < 20 {
+				assert a == 255, 'missing interior pixel at (${x},${y})'
+				count++
+			} else {
+				assert a == 0, 'overdraw bleed detected at (${x},${y}): alpha=${a}'
+			}
+		}
+	}
+	assert count == 100
+
+	// 2. Gravesen O(h^4) Richardson cubic Bezier arc length matches quarter unit circle pi/2.
+	k := 4.0 * (math.sqrt(2.0) - 1.0) / 3.0
+	len_q := bezier_curve_len_gravesen(Vec2F{ x: 1.0, y: 0.0 }, Vec2F{ x: 1.0, y: k },
+		Vec2F{ x: k, y: 1.0 }, Vec2F{ x: 0.0, y: 1.0 }, 1e-4, 0)
+	assert math.abs(len_q - math.pi * 0.5) < 5e-4, 'quarter circle bezlen error: got ${len_q}'
+	// Adaptive subdiv <= 0 executes cleanly on curved preset.
+	arc_g := bezier_preset_grid('arc', f64(w), f64(h), 45.0) or { panic(err) }
+	arc_auto := mesh_warp_bezier_rgba(src, w, h, arc_g, 0) or { panic(err) }
+	assert arc_auto.len == src.len && arc_auto != src
+
+	// 3. Fritsch-Carlson monotone cubic on (0,0,1,10) shape has zero undershoot and is monotonic.
+	lut := build_curve_lut_256([f32(0.0), 0.0, f32(1.0 / 3.0), 0.0, f32(2.0 / 3.0), 0.1, f32(1.0), 1.0])
+	assert lut[0] == 0 && lut[255] == 255
+	for i := 1; i < 256; i++ {
+		assert lut[i] >= lut[i - 1], 'Fritsch-Carlson overshoot/undershoot at i=${i}: ${lut[i - 1]} -> ${lut[i]}'
+	}
+
+	// 4. Mirrored watertight sub-grid, huge OOB vertices, and NaN vertices must stay exact and safe.
+	mut mir_grid := []Vec2F{cap: 16}
+	for p in sub_grid {
+		mir_grid << Vec2F{ x: 30.0 - p.x, y: p.y }
+	}
+	mir_out := mesh_warp_bezier_rgba(src, w, h, mir_grid, 4) or { panic(err) }
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			a := mir_out[(y * w + x) * 4 + 3]
+			if x >= 10 && x < 20 && y >= 10 && y < 20 {
+				assert a == 255, 'mirrored missing pixel at (${x},${y})'
+			} else {
+				assert a == 0, 'mirrored overdraw bleed at (${x},${y}): alpha=${a}'
+			}
+		}
+	}
+	mut bad_dst := []u8{len: 16 * 16 * 4}
+	s_tri := [Vec2F{ x: 0.0, y: 0.0 }, Vec2F{ x: 8.0, y: 0.0 }, Vec2F{ x: 0.0, y: 8.0 }]
+	raster_mesh_tri(src, mut bad_dst, 16, 16, s_tri[0], s_tri[1], s_tri[2],
+		Vec2F{ x: math.nan(), y: 0.0 }, Vec2F{ x: 10.0, y: 0.0 }, Vec2F{ x: 0.0, y: 10.0 })
+	raster_mesh_tri(src, mut bad_dst, 16, 16, s_tri[0], s_tri[1], s_tri[2],
+		Vec2F{ x: 1e12, y: 1e12 }, Vec2F{ x: 1e12 + 10.0, y: 1e12 }, Vec2F{ x: 1e12, y: 1e12 + 10.0 })
+	for v in bad_dst {
+		assert v == 0
+	}
+	assert auto_bezier_subdiv([Vec2F{ x: math.nan(), y: 0.0 }].repeat(16)) == 4
+}

@@ -532,3 +532,144 @@ fn test_batch_forward_nemochonk_prefix_hit_both_initial_restore() {
 	assert got_err.contains('dsa_kv_lens'), 'expected dsa_kv_lens in mismatch error, got: "${got_err}"'
 	assert fb.calls.len == 0, 'mismatch must fail closed without invoking fallback fwd'
 }
+
+// Verifies dry-run batch routing, zero fallback, per-lane metadata progression, and
+// decision-only candidate slice isolation across needle_pos in 0..bsz-1 for bsz=2,4,8
+// vs solo bsz=1 (empty Qwen4ExpModel{} does not execute real weights; numerical logit
+// parity is verified by the -d cuda GPU suites).
+fn test_batch_forward_needle_position_routing_and_state_invariance() {
+	mut mdl := &qwen4.Qwen4ExpModel{}
+	mdl.cfg.max_batch_size = 8
+	mdl.cfg.draft_mode = 'off'
+
+	mut pt := core.new_page_table(64, 256, false, true)
+	mut cs := config.new_config_store(config.RuntimeConfig{})
+	mut mmap_store := &store.MmapStore{}
+	mut sched := sched_core.new_scheduler(cs, mmap_store, pt)
+	mut fwd_state := &srv_http.LiveForwardState{
+		jobs: map[int]srv_http.JobForwardState{}
+	}
+	mut cancel_pipe := infra.new_cancel_pipe()
+	defer {
+		cancel_pipe.close()
+	}
+
+	mut fb := &FallbackCounter{}
+	mut watchdog := &sys.KernelCoverageWatchdog{}
+	mut heat := &sys.ExpertHeatTracker{}
+	mut heat_map_val := telemetry.new_expert_heatmap(1, 1)
+	heat_map := &heat_map_val
+	mut metrics := &infra.ServerMetrics{}
+	mut tel_bus := &infra.TelemetrySnapshotBus{}
+	disk_ref := &storage.DiskTier(unsafe { nil })
+	// Empty Qwen4ExpModel{} emits token 0 and 3 zero candidate logits; stub_fwd mirrors solo state progression.
+	stub_fwd := fn [mut fb, mut fwd_state] (inp sched_core.ForwardVerifyInput) !sched_core.ForwardVerifyOutput {
+		fb.calls << inp.job_id
+		mut st := fwd_state.jobs[inp.job_id] or { srv_http.JobForwardState{} }
+		st.kv_synced_len = inp.prefix.len
+		st.decoded_tokens++
+		st.rng_step++
+		if st.candidate_token_ids.len > 0 {
+			st.candidate_logits = []f32{len: st.candidate_token_ids.len, init: f32(0.0)}
+			if st.capture != unsafe { nil } {
+				st.capture.candidate_logits = st.candidate_logits.clone()
+			}
+		}
+		fwd_state.jobs[inp.job_id] = st
+		return sched_core.ForwardVerifyOutput{
+			next_token: u32(0)
+		}
+	}
+	batch_fn := srv_http.build_batch_forward_fn(mdl, mut pt, &sched, fwd_state, watchdog, heat, heat_map,
+		metrics, tel_bus, disk_ref, cancel_pipe, cs, true, []u32{}, ?&tokenizer.BpeTokenizer(none),
+		stub_fwd)
+
+	needle_prompt := [u32(42), 77, 13, 99, 251]
+	needle_id := 900
+	fwd_state.jobs[needle_id] = srv_http.JobForwardState{
+		kv_synced_len:       needle_prompt.len - 1
+		rng_step:            3
+		want_logprobs:       true
+		is_decision_only:    true
+		candidate_token_ids: [u32(10), u32(25), u32(42)]
+		capture:             &srv_http.JobCapture{}
+	}
+	ref_out := batch_fn([
+		sched_core.ForwardVerifyInput{
+			job_id:      needle_id
+			gdn_slot:    0
+			prefix:      needle_prompt
+			loop_passes: 1
+		},
+	]) or { panic('solo needle batch_fn failed: ${err.msg()}') }
+	assert ref_out.len == 1
+	ref_st := fwd_state.jobs[needle_id] or { panic('missing solo needle state') }
+
+	for bsz in [2, 4, 8] {
+		for needle_pos in 0 .. bsz {
+			fb.calls.clear()
+			fwd_state.jobs.clear()
+			mut inps := []sched_core.ForwardVerifyInput{cap: bsz}
+			mut cap_needle := &srv_http.JobCapture{}
+			for i in 0 .. bsz {
+				if i == needle_pos {
+					fwd_state.jobs[needle_id] = srv_http.JobForwardState{
+						kv_synced_len:       needle_prompt.len - 1
+						rng_step:            3
+						want_logprobs:       true
+						is_decision_only:    true
+						candidate_token_ids: [u32(10), u32(25), u32(42)]
+						capture:             cap_needle
+					}
+					inps << sched_core.ForwardVerifyInput{
+						job_id:      needle_id
+						gdn_slot:    i
+						prefix:      needle_prompt
+						loop_passes: 1
+					}
+				} else {
+					fid := 1000 + bsz * 10 + i
+					filler_len := 2 + (i % 5)
+					mut filler := []u32{len: filler_len}
+					for k in 0 .. filler_len {
+						filler[k] = u32(500 + i * 17 + k)
+					}
+					fwd_state.jobs[fid] = srv_http.JobForwardState{
+						kv_synced_len: filler_len - 1
+						rng_step:      i
+						capture:       &srv_http.JobCapture{}
+					}
+					inps << sched_core.ForwardVerifyInput{
+						job_id:      fid
+						gdn_slot:    i
+						prefix:      filler
+						loop_passes: 1
+					}
+				}
+			}
+			outs := batch_fn(inps) or {
+				panic('bsz=${bsz} needle_pos=${needle_pos} failed: ${err.msg()}')
+			}
+			assert outs.len == bsz
+			assert fb.calls.len == 0, 'bsz=${bsz} needle_pos=${needle_pos} unexpectedly fell back: ${fb.calls}'
+			got_out := outs[needle_pos]
+			assert got_out.next_token == ref_out[0].next_token, 'bsz=${bsz} needle_pos=${needle_pos} token mismatch: got=${got_out.next_token} want=${ref_out[0].next_token}'
+			assert got_out.finished == ref_out[0].finished
+			got_st := fwd_state.jobs[needle_id] or { panic('missing needle state') }
+			assert got_st.kv_synced_len == ref_st.kv_synced_len
+			assert got_st.decoded_tokens == ref_st.decoded_tokens
+			assert got_st.rng_step == ref_st.rng_step
+			assert ref_st.candidate_logits.len == 3, 'expected 3 candidate logits, got ${ref_st.candidate_logits.len}'
+			assert got_st.candidate_logits.len == 3
+			assert cap_needle.candidate_logits.len == 3
+			for i in 0 .. bsz {
+				if i == needle_pos {
+					continue
+				}
+				fid := 1000 + bsz * 10 + i
+				fst := fwd_state.jobs[fid] or { panic('missing filler state ${fid}') }
+				assert fst.candidate_logits.len == 0, 'bsz=${bsz} needle_pos=${needle_pos} filler ${fid} leaked candidate_logits'
+			}
+		}
+	}
+}

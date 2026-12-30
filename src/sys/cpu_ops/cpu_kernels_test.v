@@ -89,3 +89,60 @@ fn test_preproc_linear_and_conv2d_match_oracle() {
 	want_conv := f32(1.0 * 2.0 + 2.0 * -1.0 + 3.0 * 0.5 + 4.0 * 3.0 + 1.0)
 	assert math.abs(f64(cout[0] - want_conv)) < 1e-5
 }
+
+@[noinline]
+fn eval_subnormal_mul_bits(a &f32, b &f32) u32 {
+	mut out := [f32(0.0)]
+	rc := preproc_linear_f32(a, 1, 1, b, unsafe { nil }, 1, out.data)
+	assert rc == 0
+	return math.f32_bits(out[0])
+}
+
+fn test_cpu_ftz_daz_restores_caller_subnormals() {
+	// Route probe multiply through a separate C TU so GCC/Clang cannot CSE across MXCSR changes.
+	mut probe_a := [math.f32_from_bits(u32(0x00800000))] // smallest positive normal (2^-126)
+	mut probe_b := [f32(0.5)]
+	sub_before := eval_subnormal_mul_bits(probe_a.data, probe_b.data)
+	assert sub_before == u32(0x00400000), 'caller IEEE subnormal pre-check failed: 0x${sub_before:08x}'
+
+	// Exercise both single-threaded (out_d < 256) and thread-pool (out_d >= 256) paths
+	// with BF16*F32 subnormal products (1e-20 * 1e-20 = 1e-40) mixed with a normal term.
+	in_d := 8
+	mut x := [f32(1e-20), 1e-20, 1e-20, 1e-20, 1.0, 0.0, 0.0, 0.0]
+	bf_tiny := f32_to_bf16_u16(f32(1e-20))
+	bf_one := f32_to_bf16_u16(f32(1.0))
+
+	for out_d in [4, 260] {
+		mut w := []u16{len: out_d * in_d}
+		for r := 0; r < out_d; r++ {
+			for c := 0; c < 4; c++ {
+				w[r * in_d + c] = bf_tiny
+			}
+			w[r * in_d + 4] = if r == out_d - 1 { bf_one } else { u16(0) }
+		}
+		mut out := []f32{len: out_d}
+		cpu_bf16_gemv(w.data, x.data, out.data, i32(out_d), i32(in_d))
+		sub_after_gemv := eval_subnormal_mul_bits(probe_a.data, probe_b.data)
+		assert sub_after_gemv == sub_before, 'cpu_bf16_gemv(out_d=${out_d}) leaked FTZ/DAZ: 0x${sub_after_gemv:08x}'
+		$if amd64 || arm64 {
+			$if !tinyc {
+				assert out[0] == f32(0.0), 'expected FTZ flush to exact 0.0 for out_d=${out_d}, got ${out[0]} (bits=0x${math.f32_bits(out[0]):08x})'
+			}
+		}
+		assert math.is_finite(f64(out[0])) && math.abs(f64(out[0])) < 1e-30
+		assert math.abs(f64(out[out_d - 1] - 1.0)) < 1e-5
+
+		if out_d >= 256 {
+			arg := cpu_bf16_argmax(w.data, x.data, i32(out_d), i32(in_d))
+			sub_after_arg := eval_subnormal_mul_bits(probe_a.data, probe_b.data)
+			assert sub_after_arg == sub_before, 'cpu_bf16_argmax leaked FTZ/DAZ: 0x${sub_after_arg:08x}'
+			assert arg == i32(out_d - 1), 'expected argmax=${out_d - 1}, got ${arg}'
+		}
+	}
+
+	// Strict IEEE subnormal accuracy in cpu_fast_invsqrt_f32 must remain intact post-GEMV.
+	sub_x := math.f32_from_bits(1)
+	got := f64(cpu_fast_invsqrt_f32(sub_x))
+	want := 1.0 / math.sqrt(f64(sub_x))
+	assert math.abs(got - want) / want < 1e-6
+}

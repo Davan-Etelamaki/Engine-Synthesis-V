@@ -12,6 +12,7 @@
 #   J. ai_edit_compositional_refs_contract: named refs, save/composite ops, base_image, mask/CN wiring
 #   K. prompt_assist_robust_json_extract_and_retry: balanced JSON extract, sanitizer, parse_error, retry on parse failure
 #   L. ref_schema_ui_exl3_and_qwen_forwarding: plan/ref schema, UI payload.strength, EXL3 mul24, Qwen ...req.base, mask_feather=0
+#   M. no_f64_hash_truncation_and_no_stale_exempts: zero f64(*hash*) precision truncation in non-test src/ + zero EXEMPT_STALE markers in scripts/gates/
 set -euo pipefail
 
 trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]}:${LINENO}: command failed (rc=${rc}): ${BASH_COMMAND}" >&2; exit ${rc}' ERR
@@ -38,7 +39,7 @@ usage() {
     printf '%s\n' \
         "Usage: escape_rca_gates.sh [--repo <path>] [--self-test]" \
         "  --repo <path>  Repository root to scan (default: parent of scripts/gates/)" \
-        "  --self-test    Run 1 clean positive fixture + 31 sabotage RED fixtures" \
+        "  --self-test    Run 1 positive + 31 sabotage RED fixtures + Check M (1 positive + 5 sabotage RED)" \
         "  -h, --help     Show this help"
 }
 
@@ -68,6 +69,171 @@ ensure_escape_rca_scanner() {
     source "${DEFAULT_REPO_ROOT}/scripts/lib/gate_helpers/ensure_gate_scan.sh"
 }
 
+check_m_hash_truncation_and_stale_exempts() {
+    local repo="$1" hits="" rc=0
+    if [[ -d "${repo}/src" ]]; then
+        local -a v_files=()
+        while IFS= read -r -d '' vf; do
+            v_files+=("${vf}")
+        done < <(find "${repo}/src" -type f -name '*.v' ! -name '*_test.v' -print0)
+        if (( ${#v_files[@]} > 0 )); then
+            hits="$(awk '
+                FNR == 1 { in_block = 0; depth = 0; start_line = 0; buf = ""; start_raw = "" }
+                {
+                    raw = $0
+                    code = ""
+                    n = length(raw)
+                    in_s = 0; in_d = 0
+                    for (i = 1; i <= n; i++) {
+                        ch = substr(raw, i, 1)
+                        nx = (i < n) ? substr(raw, i + 1, 1) : ""
+                        if (in_block) {
+                            if (ch == "*" && nx == "/") { in_block = 0; i++ }
+                            continue
+                        }
+                        if (in_s) {
+                            if (ch == "\\" && i < n) { i++; continue }
+                            if (ch == "\x27") { in_s = 0; code = code "\x27" }
+                            continue
+                        }
+                        if (in_d) {
+                            if (ch == "\\" && i < n) { i++; continue }
+                            if (ch == "\"") { in_d = 0; code = code "\"" }
+                            continue
+                        }
+                        if (ch == "/" && nx == "/") break
+                        if (ch == "/" && nx == "*") { in_block = 1; i++; continue }
+                        if (ch == "\x27") in_s = 1
+                        if (ch == "\"") in_d = 1
+                        code = code ch
+                    }
+                    lcode = tolower(code)
+                    cn = length(code)
+                    for (i = 1; i <= cn; i++) {
+                        ch = substr(code, i, 1)
+                        if (depth == 0) {
+                            if (substr(lcode, i, 4) == "f64(") {
+                                prev = (i > 1) ? substr(lcode, i - 1, 1) : ""
+                                if (prev == "" || prev !~ /[a-z0-9_]/) {
+                                    depth = 1
+                                    start_line = FNR
+                                    start_raw = raw
+                                    buf = ""
+                                    i += 3
+                                }
+                            }
+                        } else {
+                            if (ch == "(") {
+                                depth++
+                                buf = buf ch
+                            } else if (ch == ")") {
+                                depth--
+                                if (depth == 0) {
+                                    if (tolower(buf) ~ /hash/) {
+                                        printf "%s:%d: %s\n", FILENAME, start_line, start_raw
+                                    }
+                                    buf = ""
+                                } else {
+                                    buf = buf ch
+                                }
+                            } else {
+                                buf = buf ch
+                            }
+                        }
+                    }
+                }
+            ' "${v_files[@]}")" || {
+                echo "FATAL [no_f64_hash_truncation_and_no_stale_exempts]: awk error scanning ${repo}/src" >&2
+                return 2
+            }
+            if [[ -n "${hits}" ]]; then
+                echo "FAIL [no_f64_hash_truncation_and_no_stale_exempts]: IEEE-754 f64(*hash*) truncation detected:" >&2
+                printf '%s\n' "${hits}" >&2
+                return 1
+            fi
+        fi
+    fi
+    local -a exempt_targets=()
+    [[ -d "${repo}/scripts/gates" ]] && exempt_targets+=("${repo}/scripts/gates")
+    [[ -d "${repo}/scripts/lib" ]] && exempt_targets+=("${repo}/scripts/lib")
+    local ck=""
+    for ck in "${repo}"/scripts/check_*.sh; do
+        [[ -f "${ck}" ]] && exempt_targets+=("${ck}")
+    done
+    if (( ${#exempt_targets[@]} > 0 )); then
+        rc=0
+        hits="$(grep -rnF 'EXEMPT_STALE' "${exempt_targets[@]}")" || rc=$?
+        if (( rc >= 2 )); then
+            echo "FATAL [no_f64_hash_truncation_and_no_stale_exempts]: grep error rc=${rc} scanning EXEMPT_STALE" >&2
+            return 2
+        fi
+        if (( rc == 0 )) && [[ -n "${hits}" ]]; then
+            local self_path="${repo}/scripts/gates/release_integrity/escape_rca_gates.sh"
+            local filtered_ex=""
+            filtered_ex="$(awk -v sp="${self_path}:" 'index($0, sp) != 1 { print }' <<< "${hits}")" || {
+                echo "FATAL [no_f64_hash_truncation_and_no_stale_exempts]: awk error filtering EXEMPT_STALE" >&2
+                return 2
+            }
+            if [[ -n "${filtered_ex}" ]]; then
+                echo "FAIL [no_f64_hash_truncation_and_no_stale_exempts]: EXEMPT_STALE marker detected:" >&2
+                printf '%s\n' "${filtered_ex}" >&2
+                return 1
+            fi
+        fi
+    fi
+    return 0
+}
+
+self_test_check_m() {
+    local tmp=""
+    tmp="$(mktemp -d /tmp/esv_check_m_XXXXXX)"
+    GATE_TMP_DIRS+=("${tmp}")
+    mkdir -p "${tmp}/src" "${tmp}/scripts/gates" "${tmp}/scripts/lib"
+    cat > "${tmp}/src/clean.v" <<'EOF'
+fn ok_hash(h u64) u64 { return h }
+// f64(tok_hash)
+const x = 1.0 // f64(u64(tok_hash))
+const s1 = 'f64(tok_hash) \'still literal\' f64(u64(tok_hash))'
+const s2 = "f64(tok_hash) \"still literal\" f64(u64(tok_hash))"
+/* multiline block comment
+   f64(u64(tok_hash))
+*/
+EOF
+    printf '// clean gate\n' > "${tmp}/scripts/gates/clean.sh"
+    check_m_hash_truncation_and_stale_exempts "${tmp}" || {
+        echo "SELF-TEST FAIL: Check M clean fixture unexpectedly failed" >&2
+        return 1
+    }
+    printf 'fn bad(tok_hash u64) f64 { return f64(tok_hash) }\n' > "${tmp}/src/bad.v"
+    if check_m_hash_truncation_and_stale_exempts "${tmp}" >/dev/null 2>&1; then
+        echo "SELF-TEST FAIL: Check M missed f64(tok_hash) sabotage" >&2
+        return 1
+    fi
+    printf 'fn bad2(tok_hash u64) f64 { return f64(u64(tok_hash)) }\n' > "${tmp}/src/bad.v"
+    if check_m_hash_truncation_and_stale_exempts "${tmp}" >/dev/null 2>&1; then
+        echo "SELF-TEST FAIL: Check M missed nested f64(u64(tok_hash)) sabotage" >&2
+        return 1
+    fi
+    printf 'fn bad3(TokHash u64) f64 {\n\treturn f64(\n\t\tu64(TokHash)\n\t)\n}\n' > "${tmp}/src/bad.v"
+    if check_m_hash_truncation_and_stale_exempts "${tmp}" >/dev/null 2>&1; then
+        echo "SELF-TEST FAIL: Check M missed multiline case-insensitive f64(TokHash) sabotage" >&2
+        return 1
+    fi
+    rm -f "${tmp}/src/bad.v"
+    printf '# EXEMPT_STALE legacy bypass\n' > "${tmp}/scripts/gates/bad.sh"
+    if check_m_hash_truncation_and_stale_exempts "${tmp}" >/dev/null 2>&1; then
+        echo "SELF-TEST FAIL: Check M missed EXEMPT_STALE in scripts/gates/" >&2
+        return 1
+    fi
+    rm -f "${tmp}/scripts/gates/bad.sh"
+    printf '# EXEMPT_STALE lib bypass\n' > "${tmp}/scripts/lib/bad_lib.sh"
+    if check_m_hash_truncation_and_stale_exempts "${tmp}" >/dev/null 2>&1; then
+        echo "SELF-TEST FAIL: Check M missed EXEMPT_STALE in scripts/lib/" >&2
+        return 1
+    fi
+    echo "SELF-TEST VERDICT: Check M GREEN (1 positive + 5 sabotage RED proofs passed)"
+}
+
 run_all_checks() {
     local repo="$1"
     [[ -d "${repo}" ]] || { echo "FATAL: repo directory not found: ${repo}" >&2; return 2; }
@@ -77,12 +243,14 @@ run_all_checks() {
     else
         "${ES_GATE_SCAN}" escape-rca "${repo}"
     fi
+    check_m_hash_truncation_and_stale_exempts "${repo}"
 }
 
 if [[ "${SELF_TEST}" -eq 1 ]]; then
     ensure_escape_rca_scanner
     source "${SCRIPT_DIR}/escape_rca_gates_part2.sh"
     run_self_test
+    self_test_check_m
     exit $?
 fi
 run_all_checks "${REPO_ROOT}" || exit $?

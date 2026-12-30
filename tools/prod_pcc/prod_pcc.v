@@ -22,6 +22,17 @@ import v.modulecache
 #include <unistd.h>
 
 const pcc_stat_guard_ns = i64(2_000_000_000)
+const pcc_tmpfs_magic = u64(0x01021994)
+
+$if linux {
+	#include <sys/statfs.h>
+
+	struct C.statfs {
+		f_type i64
+	}
+
+	fn C.fstatfs(fd i32, buf &C.statfs) i32
+}
 
 struct C.timespec {
 	tv_sec  i64
@@ -452,13 +463,26 @@ fn pcc_settled_stat_sig_2s(path string, now_ns i64) string {
 	return '${st.st_dev}:${st.st_ino}:${st.st_size}:${mt_ns}:${ct_ns}'
 }
 
+fn pcc_fd_is_tmpfs(fd i32) bool {
+	if fd < 0 {
+		return false
+	}
+	$if linux {
+		mut st := C.statfs{}
+		if C.fstatfs(fd, &st) == 0 {
+			return u64(st.f_type) == pcc_tmpfs_magic
+		}
+	}
+	return false
+}
+
 fn fsync_dir_pcc(dir string) ! {
 	target := if dir.len > 0 { dir } else { '.' }
 	fd := C.open(&char(target.str), C.O_RDONLY | C.O_CLOEXEC)
 	if fd < 0 {
 		return error('open dir for fsync failed: ${target}')
 	}
-	rc := C.fsync(fd)
+	rc := if pcc_fd_is_tmpfs(fd) { 0 } else { C.fsync(fd) }
 	C.close(fd)
 	if rc != 0 {
 		return error('fsync dir failed: ${target}')
@@ -470,7 +494,7 @@ fn fsync_file_pcc(path string) ! {
 	if fd < 0 {
 		return error('open file for fsync failed: ${path}')
 	}
-	rc := C.fsync(fd)
+	rc := if pcc_fd_is_tmpfs(fd) { 0 } else { C.fsync(fd) }
 	C.close(fd)
 	if rc != 0 {
 		return error('fsync file failed: ${path}')
@@ -507,7 +531,7 @@ fn atomic_write_file(path string, content string) ! {
 		}
 		off += int(n)
 	}
-	if C.fsync(fd) != 0 {
+	if !pcc_fd_is_tmpfs(fd) && C.fsync(fd) != 0 {
 		C.close(fd)
 		os.rm(tmp) or { eprintln('WARN [prod-pcc] rm ${tmp}: ${err}') }
 		return error('fsync failed for ${tmp}')

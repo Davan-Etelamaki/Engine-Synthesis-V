@@ -229,15 +229,17 @@ pub fn handle_completions(mut ctx OpenAiProtocolState, req http.Request) http.Re
 				}
 				mut lp_cursor := 0
 				for di, d in deltas {
+					if d.error_code.len > 0 {
+						safe_code := sanitize_stream_error_code(d.error_code)
+						eprintln('[openai] err=stream_delta_error path=/v1/completions code=${safe_code} req_id=${req_id}')
+						return wire.err_resp(.bad_gateway, 'Stream parser error: ${safe_code}', safe_code)
+					}
 					chunk_txt := d.reasoning + d.content
 					if chunk_txt.len > 0 {
 						mut lp_part := ''
 						if want_logprobs {
-							mut step_lps, next_cur := slice_real_logprobs_for_chunk(mut ctx, lps, lp_cursor, chunk_txt, di == last_txt_idx)
+							step_lps, next_cur := slice_real_logprobs_for_chunk(mut ctx, lps, lp_cursor, chunk_txt, di == last_txt_idx)
 							lp_cursor = next_cur
-							if step_lps.len == 0 && lps.len == 0 && ctx.has_infer() {
-								step_lps = synthesize_logprobs_for_text(mut ctx, chunk_txt)
-							}
 							if step_lps.len > 0 {
 								lp_part = ',"logprobs":${format_completion_logprobs_json(mut ctx, step_lps, top_logprobs)}'
 							}
@@ -313,6 +315,11 @@ pub fn handle_completions(mut ctx OpenAiProtocolState, req http.Request) http.Re
 				txt_sb.write_string(prompt)
 			}
 			for d in deltas {
+				if d.error_code.len > 0 {
+					safe_code := sanitize_stream_error_code(d.error_code)
+					eprintln('[openai] err=stream_delta_error path=/v1/completions code=${safe_code} req_id=${req_id}')
+					return wire.err_resp(.bad_gateway, 'Stream parser error: ${safe_code}', safe_code)
+				}
 				txt_sb.write_string(d.reasoning)
 				txt_sb.write_string(d.content)
 			}
@@ -345,13 +352,8 @@ pub fn handle_completions(mut ctx OpenAiProtocolState, req http.Request) http.Re
 			txt_str := cand_texts[pick]
 			lps := cand_lps[pick]
 			fin := cand_fins[pick]
-			eff_lps := if want_logprobs && lps.len == 0 && txt_str.len > 0 && ctx.has_infer() {
-				synthesize_logprobs_for_text(mut ctx, txt_str)
-			} else {
-				lps
-			}
 			lp_field := if want_logprobs {
-				',"logprobs":${format_completion_logprobs_json(mut ctx, eff_lps, top_logprobs)}'
+				',"logprobs":${format_completion_logprobs_json(mut ctx, lps, top_logprobs)}'
 			} else {
 				''
 			}
@@ -686,6 +688,22 @@ pub fn stream_chat_completions_map(mut ctx OpenAiProtocolState, raw_map map[stri
 		mut srv_buf := &infra.StreamServerToolBuf{}
 		srv_tools_on := cfg.server_tools_enabled
 		on_delta := fn [req_id_state, mut emit, mut conn_ptr, mut ctx_ptr, lp_cap, mut lp_cur_ptr, mut tc_st, mut stream_content, mut srv_buf, srv_tools_on, req_id, ci, choice_pfx, want_logprobs, top_logprobs, parallel_tool_calls, tool_choice_none, tools, capture_stream_content] (d contracts.StreamDelta) bool {
+			if d.error_code.len > 0 {
+				safe_code := sanitize_stream_error_code(d.error_code)
+				eprintln('[openai] err=stream_delta_error path=/v1/chat/completions code=${safe_code} req_id=${req_id}')
+				if !emit.headers_sent {
+					infra.write_http_response_logged(mut conn_ptr, wire.err_resp(.bad_gateway, 'Stream parser error: ${safe_code}', safe_code), false, '/v1/chat/completions')
+					emit.headers_sent = true
+				} else {
+					err_evt := 'event: error\ndata: {"type":"error","error":{"message":"Stream parser failed","type":"server_error","code":${wire.jstr(safe_code)}}}\n\n'
+					if !infra.write_sse_chunk_logged(mut conn_ptr, err_evt, '/v1/chat/completions') {
+						emit.write_ok = false
+					}
+					infra.finalize_sse_stream(mut conn_ptr, mut emit)
+				}
+				emit.write_ok = false
+				return false
+			}
 			if d.reasoning.len > 0 {
 				emit.out_sb.go_back_to(0)
 				emit.out_sb.write_string(choice_pfx)
@@ -715,10 +733,9 @@ pub fn stream_chat_completions_map(mut ctx OpenAiProtocolState, raw_map map[stri
 						}
 					}
 					ctx_ptr.fwd_unlock()
-					if step_lps.len == 0 {
-						step_lps = synthesize_logprobs_for_text(mut ctx_ptr, d.content)
+					if step_lps.len > 0 {
+						lp_part = ',"logprobs":${format_chat_logprobs_json(mut ctx_ptr, step_lps, top_logprobs)}'
 					}
-					lp_part = ',"logprobs":${format_chat_logprobs_json(mut ctx_ptr, step_lps, top_logprobs)}'
 				}
 				emit.out_sb.go_back_to(0)
 				emit.out_sb.write_string(choice_pfx)
@@ -770,6 +787,9 @@ pub fn stream_chat_completions_map(mut ctx OpenAiProtocolState, raw_map map[stri
 			finish_reason, prompt_toks, comp_toks, acc_pred, rej_pred = ctx.stream_chat_server_tool_followup(mut conn, mut emit, choice_pfx, msgs, tools, enable_think, preserve_think, custom_tpl, &c_params, loop_dec, ban_eos, tools_json, response_format_json, &c_extras, req_id, srv_buf.tcs, prompt_toks, comp_toks, acc_pred, rej_pred)
 		}
 		srv_buf.tcs.clear()
+		if !emit.write_ok {
+			return
+		}
 		if finish_reason == 'overloaded' {
 			if !emit.headers_sent {
 				infra.write_http_response_logged(mut conn, wire.err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded'), false, '/v1/chat/completions')
@@ -779,9 +799,6 @@ pub fn stream_chat_completions_map(mut ctx OpenAiProtocolState, raw_map map[stri
 				}
 				infra.finalize_sse_stream(mut conn, mut emit)
 			}
-			return
-		}
-		if !emit.write_ok {
 			return
 		}
 		if !emit.headers_sent {
@@ -1225,7 +1242,23 @@ pub fn stream_completions_map(mut ctx OpenAiProtocolState, raw_map map[string]js
 				return true
 			}
 			mut ctx_ptr2 := &ctx
-			on_delta := fn [req_id_state, mut emit, mut conn_ptr, mut ctx_ptr2, lp_cap, mut lp_cur_ptr, choice_pfx, want_logprobs, top_logprobs] (d contracts.StreamDelta) bool {
+			on_delta := fn [req_id_state, mut emit, mut conn_ptr, mut ctx_ptr2, lp_cap, mut lp_cur_ptr, choice_pfx, want_logprobs, top_logprobs, req_id] (d contracts.StreamDelta) bool {
+				if d.error_code.len > 0 {
+					safe_code := sanitize_stream_error_code(d.error_code)
+					eprintln('[openai] err=stream_delta_error path=/v1/completions code=${safe_code} req_id=${req_id}')
+					if !emit.headers_sent {
+						infra.write_http_response_logged(mut conn_ptr, wire.err_resp(.bad_gateway, 'Stream parser error: ${safe_code}', safe_code), false, '/v1/completions')
+						emit.headers_sent = true
+					} else {
+						err_evt := 'event: error\ndata: {"type":"error","error":{"message":"Stream parser failed","type":"server_error","code":${wire.jstr(safe_code)}}}\n\n'
+						if !infra.write_sse_chunk_logged(mut conn_ptr, err_evt, '/v1/completions') {
+							emit.write_ok = false
+						}
+						infra.finalize_sse_stream(mut conn_ptr, mut emit)
+					}
+					emit.write_ok = false
+					return false
+				}
 				chunk_txt := d.reasoning + d.content
 				if chunk_txt.len > 0 {
 					emit.out_sb.go_back_to(0)
@@ -1243,9 +1276,6 @@ pub fn stream_completions_map(mut ctx OpenAiProtocolState, raw_map map[string]js
 							}
 						}
 						ctx_ptr2.fwd_unlock()
-						if step_lps.len == 0 && ctx_ptr2.has_infer() {
-							step_lps = synthesize_logprobs_for_text(mut ctx_ptr2, chunk_txt)
-						}
 						if step_lps.len > 0 {
 							emit.out_sb.write_string(',"logprobs":')
 							emit.out_sb.write_string(format_completion_logprobs_json(mut ctx_ptr2, step_lps, top_logprobs))
@@ -1262,6 +1292,9 @@ pub fn stream_completions_map(mut ctx OpenAiProtocolState, raw_map map[string]js
 
 			prompt_toks, comp_toks, acc_pred, rej_pred, finish_reason, _ := ctx.stream_scheduled_request_opts(prompt,
 				&c_params, loop_dec, ban_eos, tools_json, response_format_json, &c_extras, on_start, on_delta)
+			if !emit.write_ok {
+				return
+			}
 			if finish_reason == 'overloaded' {
 				if !emit.headers_sent {
 					infra.write_http_response(req_id_state, mut conn, wire.err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded'), false) or {
@@ -1274,9 +1307,6 @@ pub fn stream_completions_map(mut ctx OpenAiProtocolState, raw_map map[string]js
 					}
 					infra.finalize_sse_stream(mut conn, mut emit)
 				}
-				return
-			}
-			if !emit.write_ok {
 				return
 			}
 			if !emit.headers_sent {

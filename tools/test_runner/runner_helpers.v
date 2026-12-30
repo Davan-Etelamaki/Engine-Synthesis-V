@@ -230,3 +230,43 @@ fn resolve_v_version(v_bin string, repo string, base_env map[string]string) stri
 	h, _, _ := hash_file_fast(v_bin) or { return 'unknown' }
 	return 'bin:${h}'
 }
+
+fn line_has_shared_c_decl(trimmed string) bool {
+	mut s := trimmed
+	if s.starts_with('template') && s.len > 8 && (s[8] == `<` || s[8] == ` ` || s[8] == `\t`) {
+		mut p := 8
+		for p < s.len && (s[p] == ` ` || s[p] == `\t`) {
+			p++
+		}
+		if p < s.len && s[p] == `<` {
+			mut depth := 1
+			p++
+			for p < s.len && depth > 0 {
+				if s[p] == `<` {
+					depth++
+				} else if s[p] == `>` {
+					depth--
+				}
+				p++
+			}
+			if depth == 0 {
+				s = s[p..].trim_space()
+			}
+		}
+	}
+	for {
+		if s.starts_with('static') && s.len > 6 && (s[6] == ` ` || s[6] == `\t`) {
+			s = s[6..].trim_space()
+		} else if s.starts_with('inline') && s.len > 6 && (s[6] == ` ` || s[6] == `\t`) {
+			s = s[6..].trim_space()
+		} else {
+			break
+		}
+	}
+	for kw in ['typedef', 'struct', 'enum', 'union', 'constexpr', 'using'] {
+		if s.starts_with(kw) && s.len > kw.len && (s[kw.len] == ` ` || s[kw.len] == `\t`) {
+			return true
+		}
+	}
+	return false
+}

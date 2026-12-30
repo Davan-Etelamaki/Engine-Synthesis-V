@@ -104,6 +104,9 @@ es_status_t es_nc_moe_mxfp4_w1_act_f16(
         return ES_ERR_INVALID_ARG;
     }
     if (rows == 0) return ES_OK;
+    if (static_cast<size_t>(top_k) > es_nc_mxfp4::kMaxDetPartialsFloats / static_cast<size_t>(latent_dim)) {
+        return ES_ERR_INVALID_ARG;
+    }
 
     cudaStream_t cu_stream = (cudaStream_t)stream;
 
@@ -156,7 +159,9 @@ es_status_t es_nc_moe_mxfp4_w1_act_f16(
         const int32_t max_tiles = (total_rk < max_tiles_bound) ? total_rk : max_tiles_bound;
         const int32_t grid_y = (moe_inter + 63) / 64;
         const int32_t swap_grid = (max_tiles <= 65535) ? 1 : 0;
-        const bool sorted_act = (rows >= kSortedActMinRows);
+        const bool can_det_w2 =
+            static_cast<size_t>(total_rk) <= es_nc_mxfp4::kMaxDetPartialsFloats / static_cast<size_t>(latent_dim);
+        const bool sorted_act = (rows >= kSortedActMinRows) && can_det_w2;
         dim3 grid = swap_grid
             ? dim3((uint32_t)grid_y, (uint32_t)max_tiles)
             : dim3((uint32_t)max_tiles, (uint32_t)grid_y);
@@ -245,6 +250,9 @@ es_status_t es_nc_moe_mxfp4_w2_accum_f16(
         return ES_ERR_INVALID_ARG;
     }
     if (rows == 0) return ES_OK;
+    if (static_cast<size_t>(top_k) > es_nc_mxfp4::kMaxDetPartialsFloats / static_cast<size_t>(latent_dim)) {
+        return ES_ERR_INVALID_ARG;
+    }
 
     cudaStream_t cu_stream = (cudaStream_t)stream;
 
@@ -331,14 +339,34 @@ es_status_t es_nc_moe_mxfp4_w2_accum_f16(
         }
     }
 
+    const bool sorted_act_flag = (rows >= kSortedActMinRows) &&
+        consume_sorted_act(act_in_f16, moe_ids, total_rk, num_experts, moe_inter, cu_stream);
+    if (!det_partials) {
+        if (sorted_act_flag || rows <= 1) {
+            return ES_ERR_INVALID_ARG;
+        }
+        const size_t rk_per_row = static_cast<size_t>(top_k) * static_cast<size_t>(latent_dim);
+        const int32_t chunk_rows = static_cast<int32_t>(es_nc_mxfp4::kMaxDetPartialsFloats / rk_per_row);
+        if (chunk_rows <= 0 || chunk_rows >= rows) {
+            return ES_ERR_INVALID_ARG;
+        }
+        for (int32_t r_off = 0; r_off < rows; r_off += chunk_rows) {
+            const int32_t cur_rows = (rows - r_off < chunk_rows) ? (rows - r_off) : chunk_rows;
+            const es_status_t st = es_nc_moe_mxfp4_w2_accum_f16(
+                static_cast<const half*>(act_in_f16) + (size_t)r_off * (size_t)top_k * (size_t)moe_inter,
+                moe_ids + (size_t)r_off * (size_t)top_k,
+                moe_weights + (size_t)r_off * (size_t)top_k,
+                w2_w_ptrs, w2_sc_ptrs,
+                static_cast<half*>(out_sum_f16) + (size_t)r_off * (size_t)latent_dim,
+                cur_rows, top_k, num_experts, moe_inter, latent_dim, stream);
+            if (st != ES_OK) return st;
+        }
+        return ES_OK;
+    }
+
     float* scratch = es_nc_mxfp4::get_f32_scratch(det_need, eager_pool, cu_stream);
     if (!scratch) {
         return ES_ERR_CUDA;
-    }
-    if (!det_partials) {
-        if (cudaMemsetAsync(scratch, 0, (size_t)out_numel * sizeof(float), cu_stream) != cudaSuccess) {
-            return ES_ERR_CUDA;
-        }
     }
 
     es_nc_mxfp4::NcMoeGroupView grp{};
@@ -350,8 +378,7 @@ es_status_t es_nc_moe_mxfp4_w2_accum_f16(
     if (rows >= 16) {
         const int32_t n_tile = use_n128 ? 128 : 64;
         const int32_t swap_grid = (max_tiles <= 65535) ? 1 : 0;
-        const bool sorted_act = (rows >= kSortedActMinRows) &&
-            consume_sorted_act(act_in_f16, moe_ids, total_rk, num_experts, moe_inter, cu_stream);
+        const bool sorted_act = sorted_act_flag;
         dim3 grid = swap_grid
             ? dim3((uint32_t)grid_y, (uint32_t)max_tiles, (uint32_t)split_k)
             : dim3((uint32_t)max_tiles, (uint32_t)grid_y, (uint32_t)split_k);

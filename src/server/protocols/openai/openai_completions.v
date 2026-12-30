@@ -50,19 +50,18 @@ fn decode_logprob_token(mut ctx OpenAiProtocolState, tid u32) string {
 	return ''
 }
 
-fn synthesize_logprobs_for_text(mut ctx OpenAiProtocolState, text string) []infra.TokenLogprob {
-	if text.len == 0 {
-		return []infra.TokenLogprob{}
-	}
-	ids := ctx.encode_prompt(text)
-	mut out := []infra.TokenLogprob{cap: ids.len}
-	for id in ids {
-		out << infra.TokenLogprob{
-			token_id: id
-			logprob:  f32(0.0)
+fn sanitize_stream_error_code(code string) string {
+	limit := if code.len < 64 { code.len } else { 64 }
+	mut sb := strings.new_builder(limit)
+	for i := 0; i < code.len && sb.len < 64; i++ {
+		ch := code[i]
+		if (ch >= `a` && ch <= `z`) || (ch >= `A` && ch <= `Z`) || (ch >= `0` && ch <= `9`)
+			|| ch == `_` || ch == `:` || ch == `-` {
+			sb.write_u8(ch)
 		}
 	}
-	return out
+	s := sb.str()
+	return if s.len > 0 { s } else { 'stream_parser_error' }
 }
 
 pub fn format_chat_logprobs_json(mut ctx OpenAiProtocolState, lps []infra.TokenLogprob, top_n int) string {
@@ -418,6 +417,11 @@ pub fn process_nonstream_chat_choice(hooks infra.ToolParserHooks, cognition_ops 
 	mut parsed_tcs := []contracts.ParsedToolCall{}
 	call_pfx := if ci == 0 { 'call_${req_id}_' } else { 'call_${req_id}_${ci}_' }
 	for d in deltas {
+		if d.error_code.len > 0 {
+			safe_code := sanitize_stream_error_code(d.error_code)
+			eprintln('[openai] err=stream_delta_error code=${safe_code} req_id=${req_id}')
+			return error('stream_delta_error:${safe_code}')
+		}
 		if d.content.len > 0 {
 			content_sb.write_string(d.content)
 		}
@@ -723,6 +727,11 @@ pub fn handle_chat_completions(mut ctx OpenAiProtocolState, req http.Request) ht
 			mut stream_parsed_tcs := []contracts.ParsedToolCall{}
 			mut last_content_delta_idx := -1
 			for di, d in c_deltas {
+				if d.error_code.len > 0 {
+					safe_code := sanitize_stream_error_code(d.error_code)
+					eprintln('[openai] err=stream_delta_error path=/v1/chat/completions code=${safe_code} req_id=${req_id}')
+					return wire.err_resp(.bad_gateway, 'Stream parser error: ${safe_code}', safe_code)
+				}
 				if d.content.len > 0 {
 					stream_content_sb.write_string(d.content)
 					last_content_delta_idx = di
@@ -769,11 +778,8 @@ pub fn handle_chat_completions(mut ctx OpenAiProtocolState, req http.Request) ht
 				if !any_rep && d.content.len > 0 {
 					mut lp_part := ''
 					if want_logprobs {
-						mut step_lps, next_cur := slice_real_logprobs_for_chunk(mut ctx, c_lps, lp_cursor, d.content, di == last_content_delta_idx)
+						step_lps, next_cur := slice_real_logprobs_for_chunk(mut ctx, c_lps, lp_cursor, d.content, di == last_content_delta_idx)
 						lp_cursor = next_cur
-						if step_lps.len == 0 && c_lps.len == 0 && ctx.has_infer() {
-							step_lps = synthesize_logprobs_for_text(mut ctx, d.content)
-						}
 						if step_lps.len > 0 {
 							lp_part = ',"logprobs":${format_chat_logprobs_json(mut ctx, step_lps, top_logprobs)}'
 						}
@@ -784,11 +790,8 @@ pub fn handle_chat_completions(mut ctx OpenAiProtocolState, req http.Request) ht
 			if any_rep && stream_content_repaired.len > 0 {
 				mut lp_part := ''
 				if want_logprobs {
-					mut step_lps, next_cur := slice_real_logprobs_for_chunk(mut ctx, c_lps, lp_cursor, stream_content_repaired, true)
+					step_lps, next_cur := slice_real_logprobs_for_chunk(mut ctx, c_lps, lp_cursor, stream_content_repaired, true)
 					lp_cursor = next_cur
-					if step_lps.len == 0 && c_lps.len == 0 && ctx.has_infer() {
-						step_lps = synthesize_logprobs_for_text(mut ctx, stream_content_repaired)
-					}
 					if step_lps.len > 0 {
 						lp_part = ',"logprobs":${format_chat_logprobs_json(mut ctx, step_lps, top_logprobs)}'
 					}
@@ -850,6 +853,10 @@ pub fn handle_chat_completions(mut ctx OpenAiProtocolState, req http.Request) ht
 	})
 	c0 := process_nonstream_chat_choice(ctx.tool_parser_hooks, ctx.cognition_ops, req_map, msgs, tools, deltas, finish_reason, req_id, 0,
 		tool_choice_none, parallel_tool_calls) or {
+		if err.msg().starts_with('stream_delta_error:') {
+			safe_code := sanitize_stream_error_code(err.msg().all_after('stream_delta_error:'))
+			return wire.err_resp(.bad_gateway, 'Stream parser error: ${safe_code}', safe_code)
+		}
 		return wire.err_resp(.service_unavailable, err.msg(), 'callback_unwired')
 	}
 	mut content_str := c0.content_str
@@ -917,13 +924,25 @@ pub fn handle_chat_completions(mut ctx OpenAiProtocolState, req http.Request) ht
 			}
 			mut qcsb := strings.new_builder(128)
 			mut qtcs := []contracts.ParsedToolCall{}
+			mut q_delta_err := false
 			for d in qd {
+				if d.error_code.len > 0 {
+					safe_code := sanitize_stream_error_code(d.error_code)
+					eprintln('[openai] err=stream_delta_error path=/v1/chat/completions code=${safe_code} req_id=${req_id}')
+					q_delta_err = true
+					break
+				}
 				if d.content.len > 0 {
 					qcsb.write_string(d.content)
 				}
 				if tc := d.tool_call {
 					qtcs << tc
 				}
+			}
+			// Match qfin error handling so valid earlier quorum samples still win (H8).
+			if q_delta_err {
+				saw_gen_error = true
+				break
 			}
 			mut q_text := qcsb.str()
 			if qtcs.len == 0 && q_text.len > 0 {
@@ -1029,13 +1048,8 @@ pub fn handle_chat_completions(mut ctx OpenAiProtocolState, req http.Request) ht
 	mut total_comp_toks := comp_toks
 	mut total_acc_pred := acc_pred
 	mut total_rej_pred := rej_pred
-	eff_lps0 := if want_logprobs && lps.len == 0 && content_str.len > 0 {
-		synthesize_logprobs_for_text(mut ctx, content_str)
-	} else {
-		lps
-	}
 	lp0_field := if want_logprobs {
-		',"logprobs":${format_chat_logprobs_json(mut ctx, eff_lps0, top_logprobs)}'
+		',"logprobs":${format_chat_logprobs_json(mut ctx, lps, top_logprobs)}'
 	} else {
 		''
 	}
@@ -1055,6 +1069,10 @@ pub fn handle_chat_completions(mut ctx OpenAiProtocolState, req http.Request) ht
 		total_rej_pred += c_rej
 		cp := process_nonstream_chat_choice(ctx.tool_parser_hooks, ctx.cognition_ops, req_map, msgs, tools, c_deltas, c_fin, req_id, ci,
 			tool_choice_none, parallel_tool_calls) or {
+			if err.msg().starts_with('stream_delta_error:') {
+				safe_code := sanitize_stream_error_code(err.msg().all_after('stream_delta_error:'))
+				return wire.err_resp(.bad_gateway, 'Stream parser error: ${safe_code}', safe_code)
+			}
 			return wire.err_resp(.service_unavailable, err.msg(), 'callback_unwired')
 		}
 		c_content_str, c_content_guard := ctx.apply_output_security_guards(req_map, '/v1/chat/completions', prompt,
@@ -1080,13 +1098,8 @@ pub fn handle_chat_completions(mut ctx OpenAiProtocolState, req http.Request) ht
 			c_msg.write_string(',"tool_calls":[${c_tcs.join(',')}]')
 		}
 		c_msg.write_string('}')
-		eff_lpsc := if want_logprobs && c_lps.len == 0 && c_content_str.len > 0 {
-			synthesize_logprobs_for_text(mut ctx, c_content_str)
-		} else {
-			c_lps
-		}
 		lpc_field := if want_logprobs {
-			',"logprobs":${format_chat_logprobs_json(mut ctx, eff_lpsc, top_logprobs)}'
+			',"logprobs":${format_chat_logprobs_json(mut ctx, c_lps, top_logprobs)}'
 		} else {
 			''
 		}

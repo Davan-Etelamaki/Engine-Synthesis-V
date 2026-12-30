@@ -1,6 +1,6 @@
 module http
-import contracts
 
+import contracts
 import math
 import scheduler
 import server.admin
@@ -53,9 +53,7 @@ fn ensure_finite_candidate_logits(vals []f32, requested_ids []u32) ![]f32 {
 	return out
 }
 
-// Extract logits for requested_ids from either full-vocab logits (is_full_vocab=true)
-// or packed candidate logits (is_full_vocab=false), failing closed on empty, missing, OOB IDs,
-// or non-finite values.
+// Extract logits for requested_ids (full-vocab or packed), failing closed on OOB/non-finite.
 pub fn extract_candidate_logits_for_ids(raw_logits []f32, requested_ids []u32, packed_idx_map map[u32]int, packed_len int, is_full_vocab bool) ![]f32 {
 	if requested_ids.len == 0 {
 		return error('candidate_token_ids must not be empty')
@@ -107,9 +105,7 @@ pub fn extract_candidate_logits_for_ids(raw_logits []f32, requested_ids []u32, p
 	return error('candidate logits unavailable (got ${raw_logits.len}, want ${requested_ids.len})')
 }
 
-// Resolve single-lane candidate logits from ForwardResult. When batch_candidate_logits
-// is populated it is authoritative (never falling through to candidate_logits on mismatch).
-// NemoChonk candidate_logits are always treated as full-vocab rows matching vocab_size.
+// Resolve single-lane candidate logits; batch row is authoritative, NemoChonk requires full-vocab len.
 pub fn resolve_single_candidate_logits(res_cand []f32, res_batch [][]f32, req_ids []u32, is_nemochonk bool, vocab_size int) ![]f32 {
 	if req_ids.len == 0 {
 		return error('candidate_token_ids must not be empty')
@@ -454,10 +450,7 @@ pub fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &co
 	mut cached_prefix := 0
 	if !via_owner {
 		h.mu.@lock()
-		// Owner-loop teardown clears the scheduler's forward closure so a stopped
-		// loop never retains live model state. Handler-driven fallback still owns
-		// its explicitly configured forward hook; re-arm it while holding h.mu so
-		// a request routed off the owner thread stays fail-closed and functional.
+		// Re-arm fallback forward hook under h.mu if owner-loop teardown cleared it.
 		if h.sched.forward_fn == none {
 			if f := h.opts.forward_fn {
 				h.sched.set_forward_fn(f)
@@ -509,7 +502,11 @@ pub fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &co
 			h.answer_now.unregister(an_req_id)
 		}
 	}
-	mut cap := if extras.capture != unsafe { nil } { unsafe { &JobCapture(extras.capture) } } else { &JobCapture{} }
+	mut cap := if extras.capture != unsafe { nil } {
+		unsafe { &JobCapture(extras.capture) }
+	} else {
+		&JobCapture{}
+	}
 	seed_state := JobForwardState{
 		kv_synced_len:          0
 		params:                 *params
@@ -585,9 +582,9 @@ pub fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &co
 		}
 	}
 	mut job_id := -1
+	t_submit_start := time.sys_mono_now()
 	if h.opts.infer_fn == none && via_owner {
-		// Never hold h.mu across owner.submit_ack(req); on_seed seeds fwd_state
-		// on the owner thread BEFORE admission, and on_retire deletes it on retirement.
+		// Never hold h.mu across submit_ack; on_seed/on_retire manage fwd_state on owner thread.
 		if ack := h.owner.submit_ack(req) {
 			owner_ch = ack.ch
 			job_id = ack.job_id
@@ -602,6 +599,12 @@ pub fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &co
 			h.fwd_state.mu.unlock()
 		}
 		h.mu.unlock()
+	}
+	// queue_wait_s = enqueue/submit wait; tpot_nonstream_s = mean ITL for multi-token outputs.
+	queue_wait_s := if job_id >= 0 && h.opts.infer_fn == none {
+		f64(time.sys_mono_now() - t_submit_start) / 1e9
+	} else {
+		-1.0
 	}
 
 	mut cancel_epoch := extras.cancel_epoch
@@ -640,6 +643,8 @@ pub fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &co
 	}
 
 	if job_id < 0 && h.opts.infer_fn == none {
+		mut p3_ov := admin.p3_compat_state(mut h.admin_st)
+		p3_ov.record_slo_outcome(time.now().unix(), true)
 		return []contracts.StreamDelta{}, prompt_ids.len, 0, 0, 0, 'overloaded', esv_step, []f32{}, budget.max_context_tokens, budget.reserved_pages, []infra.TokenLogprob{}, '', cached_prefix
 	}
 	mut mm_req_id := u64(0)
@@ -664,6 +669,8 @@ pub fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &co
 			h.fwd_state.mu.@lock()
 			h.fwd_state.jobs.delete(job_id)
 			h.fwd_state.mu.unlock()
+			mut p3_mm := admin.p3_compat_state(mut h.admin_st)
+			p3_mm.record_slo_outcome(time.now().unix(), true)
 			return []contracts.StreamDelta{}, prompt_ids.len, 0, 0, 0, 'error', esv_step, []f32{}, budget.max_context_tokens, budget.reserved_pages, []infra.TokenLogprob{}, '', cached_prefix
 		}
 	}
@@ -673,9 +680,7 @@ pub fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &co
 		}
 	}
 
-	// Prefill steps through Scheduler.step_batch() — handler-driven path
-	// only; with the owner loop armed, prefill happens on the owner thread
-	// and surfaces as frames on the out-channel.
+	// Handler-driven prefill via step_batch(); owner loop prefills on its own thread.
 	mut prefill_err := ''
 	mut prefill_outs := []scheduler.StepOutput{}
 	if job_id >= 0 && !via_owner {
@@ -715,16 +720,11 @@ pub fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &co
 		}
 	}
 
-	// Measurement points are set by the branch that produces tokens: the
-	// owner path records TTFT at the first token-bearing frame (prefill has
-	// already happened on the owner thread by then); the handler-driven path
-	// keeps today's post-prefill point so its numbers stay comparable.
+	// Owner path records TTFT at first token frame; handler path uses post-prefill point.
 	mut ttft_ms := f64(time.sys_mono_now() - t_start) / 1e6
 	mut t_dec_start := time.sys_mono_now()
 
-	// Which ledger owns the speculative counters on `res`: the injection seam
-	// produced them (nowhere else they can be counted), or the scheduler did
-	// (already counted engine-wide, so they must NOT be added again here).
+	// Speculative counters belong to either the injection seam or the scheduler, never both.
 	mut res_from_hook := false
 	mut matched_stop := ''
 	mut res := InferenceResult{
@@ -736,16 +736,8 @@ pub fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &co
 		res = hook(prompt_ids, *params, loop_dec)
 		res_from_hook = true
 	} else if via_owner && job_id >= 0 {
-		// R-3 §3/I6: truthful incremental consumption. The loop publishes one
-		// frame per step boundary; every frame goes through this job's own
-		// StreamDecoder (stop-clip + UTF-8 partial holdback in
-		// scheduler/stream.v) and its clipped text is appended per boundary,
-		// so deltas stay per-step instead of one blob at the end.
-		//
-		// The loop uses a 100ms select timeout to check client disconnect while draining.
-		// Once past max_new_tokens we keep draining until channel close so the owner
-		// thread never blocks delivering remaining frames; client-disconnect cancellation
-		// is signaled engine-side via cancel_job().
+		// Per-step StreamDecoder consumption with 100ms disconnect check; drain until channel
+		// close so the owner thread never blocks after max_new_tokens or cancel_job().
 		mut emitted_cnt := 0
 		mut acc_sum := 0
 		mut prop_sum := 0
@@ -1077,11 +1069,7 @@ pub fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &co
 					break
 				}
 				if !found {
-					// Toggle-off race this seam fixes: with the shared scheduler
-					// another request thread's step_batch can carry this job's
-					// frame, so a missing frame is NOT an end of stream. Keep
-					// stepping (each spin advances the shared batch, so it is not
-					// an idle wait) and end only when the job really disappeared.
+					// Another thread's step_batch may deliver this job's frame; stop only once gone.
 					h.mu.@lock()
 					mut alive := false
 					for j in h.sched.jobs {
@@ -1206,10 +1194,7 @@ pub fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &co
 		0
 	}
 
-	// Completion/latency series are request-level truth. The speculative series
-	// are folded in ONLY for injection-seam results, where the scheduler ledger
-	// is empty by construction; on the real paths they would double-count the
-	// scheduler's own engine-wide totals (see ServerMetrics).
+	// Fold speculative series only for injection-seam results (avoids double-counting scheduler).
 	h.metrics.mu.@lock()
 	h.metrics.completion_tokens_total += u64(comp_toks)
 	h.metrics.ttft_ms_sum += ttft_ms
@@ -1245,7 +1230,7 @@ pub fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &co
 		-1.0
 	}
 	mut p3_ns := admin.p3_compat_state(mut h.admin_st)
-	p3_ns.observe_vllm_latency(ttft_ms / 1000.0, tpot_nonstream_s)
+	p3_ns.observe_latency_histograms(ttft_ms / 1000.0, tpot_nonstream_s, queue_wait_s)
 
 	mut has_tools := false
 	for d in deltas {
@@ -1301,6 +1286,28 @@ pub fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &co
 	if job_id >= 0 {
 		h.register_pinned_sys_pages(job_id, prompt_ids, extras)
 		h.capture_draft_window_for_job(job_id, prompt_ids, ps)
+	}
+	p3_ns.record_slo_outcome(time.now().unix(), finish_reason == 'error' || finish_reason == 'fault')
+	if h.infra_st != unsafe { nil }
+		&& infra.structured_log_enabled_in(h.infra_st.req_id_state, 'info') {
+		tmpl_sha := infra.prompt_template_sha('${tools_json}|${response_format_json}|${loop_dec.enable_thinking}')
+		itl_ms := if tpot_nonstream_s > 0.0 { tpot_nonstream_s * 1000.0 } else { 0.0 }
+		pf_tps_rec := if ttft_ms > 0.0 { f64(prompt_ids.len) / (ttft_ms / 1000.0) } else { 0.0 }
+		infra.log_structured_event_with_box(h.infra_st.req_id_state, &infra.StructuredLogEvent{
+			level:               'info'
+			event:               'gen'
+			request_id:          an_req_id
+			prompt_tokens:       prompt_ids.len
+			completion_tokens:   comp_toks
+			ttft_ms:             ttft_ms
+			itl_ms:              itl_ms
+			prefill_tps:         pf_tps_rec
+			decode_tps:          dec_tps_rec
+			latency_ms:          total_ms
+			prefix_hit_tokens:   cached_prefix
+			finish_reason:       finish_reason
+			prompt_template_sha: tmpl_sha
+		})
 	}
 	return deltas, prompt_ids.len, comp_toks, res.accepted_draft, rejected, finish_reason, esv_step, captured_cand_logits, budget.max_context_tokens, budget.reserved_pages, captured_logprobs, matched_stop, cached_prefix
 }

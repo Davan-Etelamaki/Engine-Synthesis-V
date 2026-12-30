@@ -754,3 +754,110 @@ fn test_stat_hash_follows_symlink_target_edits() {
 	sig2 := compute_deps_sig_cached(dep_f, mut shc, '') or { '' }
 	assert sig2 != sig1, 'editing symlink target MUST invalidate cached SHA-256 (C.stat vs C.lstat)'
 }
+
+fn test_pcc_fd_is_tmpfs_and_dep_sig_order_invariant() {
+	assert !pcc_fd_is_tmpfs(-1), 'invalid fd must fail closed to non-tmpfs'
+	dir := os.join_path(os.temp_dir(), 'es_pcc_ord_${os.getpid()}')
+	if os.exists(dir) {
+		os.rmdir_all(dir) or { panic(err) }
+	}
+	os.mkdir_all(dir) or { assert false }
+	defer {
+		if os.exists(dir) {
+			os.rmdir_all(dir) or { panic(err) }
+		}
+	}
+	h1 := os.join_path(dir, 'one.h')
+	h2 := os.join_path(dir, 'two.h')
+	d1 := os.join_path(dir, 'a.d')
+	d2 := os.join_path(dir, 'b.d')
+	os.write_file(h1, '#define ONE 1\n') or { assert false }
+	os.write_file(h2, '#define TWO 2\n') or { assert false }
+	os.write_file(d1, 'out.o: ${h1} ${h2} ${h1}\n') or { assert false }
+	os.write_file(d2, 'out.o: ${h2} ${h1}\n') or { assert false }
+	mut shc := load_stat_hash_cache(dir)
+	s1 := compute_deps_sig_cached(d1, mut shc, '') or { '' }
+	s2 := compute_deps_sig_cached(d2, mut shc, '') or { '' }
+	assert s1.len == 64 && s1 == s2, 'dep sig must be order-invariant and deduplicated'
+	shc.save()
+	assert shc.dirty_gen == 0
+
+	// Concurrent overwrite with unchanged entries.len during save() must keep dirty_gen > 0.
+	shc.mu.lock()
+	shc.entries[h1] = StatHashEntry{
+		stat_sig:   '11:11:11:11:11'
+		sha256_hex: 'a'.repeat(64)
+	}
+	shc.dirty_gen++
+	shc.mu.unlock()
+	assert shc.dirty_gen == 1
+	snap_done := chan bool{cap: 1}
+	proceed := chan bool{cap: 1}
+	shc_ptr := voidptr(shc)
+	saver := spawn fn [shc_ptr, snap_done, proceed] () {
+		mut s := unsafe { &StatHashCache(shc_ptr) }
+		s.save_with_after_snap(fn [snap_done, proceed] () {
+			snap_done <- true
+			_ := <-proceed
+		})
+	}()
+	_ := <-snap_done
+	shc.mu.lock()
+	prev_len := shc.entries.len
+	updated_hex := 'f'.repeat(64)
+	shc.entries[h1] = StatHashEntry{
+		stat_sig:   '99:99:99:99:99'
+		sha256_hex: updated_hex
+	}
+	shc.dirty_gen++
+	assert shc.entries.len == prev_len
+	shc.mu.unlock()
+	proceed <- true
+	saver.wait()
+	assert shc.dirty_gen > 0, 'dirty_gen must remain > 0 when an entry was overwritten during save()'
+	shc.save()
+	assert shc.dirty_gen == 0
+	saved_tsv := os.read_file(shc.path) or { '' }
+	assert saved_tsv.contains('${updated_hex}\t99:99:99:99:99\t${h1}')
+
+	// Cross-check pcc_fd_is_tmpfs on non-tmpfs temp dir (e.g. ext4 /tmp) against stat -f -c %t.
+	tmp_fd := C.open(&char(h1.str), C.O_RDONLY | C.O_CLOEXEC)
+	assert tmp_fd >= 0
+	tmp_is_t := pcc_fd_is_tmpfs(tmp_fd)
+	C.close(tmp_fd)
+	if stat_bin := os.find_abs_path_of_executable('stat') {
+		rc_t, out_t := run_exec(stat_bin, ['-f', '-c', '%t', h1])
+		if rc_t == 0 {
+			want_t := out_t.trim_space().to_lower() == '1021994'
+			assert tmp_is_t == want_t, 'non-tmpfs pcc_fd_is_tmpfs=${tmp_is_t} disagreed with stat -f %t=${out_t.trim_space()}'
+		}
+	}
+
+	// Probe tmpfs detection on /dev/shm when writable and atomic_write_file succeeds.
+	if os.is_dir('/dev/shm') && os.is_writable('/dev/shm') {
+		shm_dir := os.join_path('/dev/shm', 'es_pcc_tmpfs_${os.getpid()}')
+		os.mkdir_all(shm_dir) or { assert false }
+		defer {
+			if os.exists(shm_dir) {
+				os.rmdir_all(shm_dir) or { panic(err) }
+			}
+		}
+		shm_f := os.join_path(shm_dir, 'ok.txt')
+		atomic_write_file(shm_f, 'tmpfs_ok\n') or {
+			assert false, 'atomic_write_file on /dev/shm failed: ${err}'
+			return
+		}
+		assert (os.read_file(shm_f) or { '' }) == 'tmpfs_ok\n'
+		fd := C.open(&char(shm_f.str), C.O_RDONLY | C.O_CLOEXEC)
+		assert fd >= 0
+		is_t := pcc_fd_is_tmpfs(fd)
+		C.close(fd)
+		if stat_bin := os.find_abs_path_of_executable('stat') {
+			rc_st, out_st := run_exec(stat_bin, ['-f', '-c', '%t', shm_f])
+			if rc_st == 0 {
+				want_t := out_st.trim_space().to_lower() == '1021994'
+				assert is_t == want_t, 'pcc_fd_is_tmpfs=${is_t} disagreed with stat -f %t=${out_st.trim_space()}'
+			}
+		}
+	}
+}

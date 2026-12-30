@@ -404,3 +404,81 @@ fn test_verify_dflash_tree_step_with_tie_guard_rejects_disabled_or_short_draft()
 	assert acc_short.len == 0 && bonus_short == 0 && path_short.len == 0
 	assert sc.tie_fallbacks == 0 && sc.tie_nonfinite_fallbacks == 0
 }
+
+fn test_needle_position_sampler_packing_and_seed_invariance() {
+	needle_prompt := [u32(42), 77, 13, 99, 251]
+	needle_gen := [u32(251), 88]
+	needle_greedy := infra.RowSamplerSpec{
+		temperature:        0.0
+		top_k:              0
+		top_p:              1.0
+		rep_penalty:        1.0
+		history_tokens:     needle_prompt
+		gen_history_tokens: needle_gen
+		rng_seed:           777
+	}
+	needle_stoch := infra.RowSamplerSpec{
+		...needle_greedy
+		temperature: 0.7
+	}
+	mut h_solo := []i32{}
+	mut l_solo := []i32{}
+	solo_stride := qwen4.pack_row_sampler_histories([needle_greedy], false, mut h_solo, mut l_solo)
+	assert solo_stride == needle_prompt.len
+
+	for bsz in [2, 4, 8] {
+		for needle_pos in 0 .. bsz {
+			mut greedy_rows := []infra.RowSamplerSpec{cap: bsz}
+			mut stoch_rows := []infra.RowSamplerSpec{cap: bsz}
+			for i in 0 .. bsz {
+				if i == needle_pos {
+					greedy_rows << needle_greedy
+					stoch_rows << needle_stoch
+				} else {
+					flen := 1 + ((i * 3 + bsz) % 9)
+					mut fhist := []u32{len: flen}
+					for k in 0 .. flen {
+						fhist[k] = u32(1000 + i * 31 + k)
+					}
+					greedy_rows << infra.RowSamplerSpec{
+						temperature:        0.0
+						top_k:              0
+						top_p:              1.0
+						rep_penalty:        1.0
+						history_tokens:     fhist
+						gen_history_tokens: [u32(2000 + i)]
+						rng_seed:           777
+					}
+					stoch_rows << infra.RowSamplerSpec{
+						temperature:        0.7
+						top_k:              0
+						top_p:              1.0
+						rep_penalty:        1.0
+						history_tokens:     fhist
+						gen_history_tokens: [u32(2000 + i)]
+						rng_seed:           777
+					}
+				}
+			}
+			// Stochastic batches MUST bypass single-launch row-index-XOR seed fast path at every needle_pos.
+			assert !qwen4.can_use_batch_homog_sampler(stoch_rows), 'bsz=${bsz} needle_pos=${needle_pos} stochastic batch must stay per-row'
+			// Identical greedy batches remain eligible regardless of needle_pos.
+			assert qwen4.can_use_batch_homog_sampler(greedy_rows), 'bsz=${bsz} needle_pos=${needle_pos} greedy batch should stay eligible'
+
+			mut h_batch := []i32{}
+			mut l_batch := []i32{}
+			stride := qwen4.pack_row_sampler_histories(greedy_rows, false, mut h_batch, mut l_batch)
+			assert l_batch[needle_pos] == l_solo[0]
+			for k in 0 .. int(l_solo[0]) {
+				assert h_batch[needle_pos * stride + k] == h_solo[k], 'bsz=${bsz} needle_pos=${needle_pos} k=${k} history drift'
+			}
+			mut hg_batch := []i32{}
+			mut lg_batch := []i32{}
+			gstride := qwen4.pack_row_sampler_histories(greedy_rows, true, mut hg_batch, mut lg_batch)
+			assert lg_batch[needle_pos] == i32(needle_gen.len)
+			for k in 0 .. needle_gen.len {
+				assert hg_batch[needle_pos * gstride + k] == i32(needle_gen[k])
+			}
+		}
+	}
+}

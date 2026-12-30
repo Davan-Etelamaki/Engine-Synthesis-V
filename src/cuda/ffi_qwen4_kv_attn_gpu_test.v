@@ -1095,3 +1095,155 @@ fn test_wave228_ple_ngram_gather_f16_gpu() {
 		free_device(d_out)
 	}
 }
+
+fn test_gpu_ple_ngram_gather_needle_position_batch_invariance() {
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
+	stream := stream_create_non_blocking()
+	assert stream != unsafe { nil }
+	defer {
+		stream_destroy(stream)
+	}
+
+	ngram_size := 3
+	ctx := ngram_size - 1
+	heads_per_ngram := 8
+	num_heads := 16
+	head_dim := 160
+	eos_token_id := i64(248044)
+	rows_per_head := i64(64)
+	total_rows := rows_per_head * i64(num_heads)
+	max_slots := 16
+	row_elems := num_heads * head_dim
+	canary_len := 64
+
+	mut head_vocab_sizes := []i64{len: num_heads, init: rows_per_head}
+	mut head_offsets := []i64{len: num_heads}
+	for h in 0 .. num_heads {
+		head_offsets[h] = i64(h) * rows_per_head
+	}
+	layer_multipliers := [i64(1000003), i64(1000033), i64(1000037)]
+	mut h_table := []u16{len: int(total_rows) * head_dim}
+	for row := 0; row < int(total_rows); row++ {
+		for d := 0; d < head_dim; d++ {
+			val := f32(((row * 31 + d * 7) % 1024) - 512) * 0.015625
+			h_table[row * head_dim + d] = w228_f32_to_bf16(val)
+		}
+	}
+
+	d_table := malloc_device(u64(h_table.len) * 2) or { panic(err) }
+	d_ho := malloc_device(u64(head_offsets.len) * 8) or { panic(err) }
+	d_hv := malloc_device(u64(head_vocab_sizes.len) * 8) or { panic(err) }
+	d_lm := malloc_device(u64(layer_multipliers.len) * 8) or { panic(err) }
+	d_hist := malloc_device(u64(max_slots * ctx) * 4) or { panic(err) }
+	d_toks := malloc_device(u64(8) * 4) or { panic(err) }
+	d_slots := malloc_device(u64(8) * 4) or { panic(err) }
+	d_out := malloc_device(u64(8 * row_elems + canary_len) * 2) or { panic(err) }
+	defer {
+		free_device(d_table)
+		free_device(d_ho)
+		free_device(d_hv)
+		free_device(d_lm)
+		free_device(d_hist)
+		free_device(d_toks)
+		free_device(d_slots)
+		free_device(d_out)
+	}
+
+	assert memcpy_async(d_table, h_table.data, u64(h_table.len) * 2, cuda_memcpy_host_to_device, stream) == 0
+	assert memcpy_async(d_ho, head_offsets.data, u64(head_offsets.len) * 8, cuda_memcpy_host_to_device, stream) == 0
+	assert memcpy_async(d_hv, head_vocab_sizes.data, u64(head_vocab_sizes.len) * 8, cuda_memcpy_host_to_device, stream) == 0
+	assert memcpy_async(d_lm, layer_multipliers.data, u64(layer_multipliers.len) * 8, cuda_memcpy_host_to_device, stream) == 0
+
+	needle_tok := i32(777)
+	needle_hist0 := i32(42)
+	needle_hist1 := i32(99)
+	needle_slot := i32(15)
+
+	mut solo_hist := []i32{len: max_slots * ctx, init: i32(eos_token_id)}
+	solo_hist[int(needle_slot) * ctx + 0] = needle_hist0
+	solo_hist[int(needle_slot) * ctx + 1] = needle_hist1
+	mut solo_tok := [needle_tok]
+	mut solo_slot := [needle_slot]
+	mut solo_poison := []u16{len: row_elems + canary_len, init: u16(0x7E00)}
+	for c in 0 .. canary_len {
+		solo_poison[row_elems + c] = u16(0xCAFE)
+	}
+	assert memcpy_async(d_hist, solo_hist.data, u64(solo_hist.len) * 4, cuda_memcpy_host_to_device, stream) == 0
+	assert memcpy_async(d_toks, solo_tok.data, 4, cuda_memcpy_host_to_device, stream) == 0
+	assert memcpy_async(d_slots, solo_slot.data, 4, cuda_memcpy_host_to_device, stream) == 0
+	assert memcpy_async(d_out, solo_poison.data, u64(solo_poison.len) * 2, cuda_memcpy_host_to_device, stream) == 0
+	assert ple_ngram_gather_f16(unsafe { &i32(d_toks) }, unsafe { &i32(d_slots) },
+		unsafe { &i32(d_hist) }, d_table, unsafe { &i64(d_ho) }, unsafe { &i64(d_hv) },
+		unsafe { &i64(d_lm) }, d_out, 1, i32(ngram_size), i32(heads_per_ngram),
+		i32(num_heads), i32(head_dim), total_rows, eos_token_id, 1, stream) == 0
+	mut ref_out := []u16{len: row_elems + canary_len}
+	assert memcpy_async(ref_out.data, d_out, u64(ref_out.len) * 2, cuda_memcpy_device_to_host, stream) == 0
+	assert stream_synchronize(stream) == 0
+	for c in 0 .. canary_len {
+		assert ref_out[row_elems + c] == u16(0xCAFE)
+	}
+	mut solo_th := [i64(needle_hist0), i64(needle_hist1), i64(needle_tok)]
+	solo_rids := w228_compute_ngram_row_ids(solo_th, ngram_size, heads_per_ngram, num_heads,
+		eos_token_id, head_vocab_sizes, head_offsets, layer_multipliers)
+	mut nonzero_cnt := 0
+	for h in 0 .. num_heads {
+		rid := int(solo_rids[h])
+		for d in 0 .. head_dim {
+			j := h * head_dim + d
+			assert ref_out[j] != u16(0x7E00), 'poison qNaN not overwritten at j=${j}'
+			got := w228_f16_to_f32(ref_out[j])
+			exp := w228_bf16_to_f32(h_table[rid * head_dim + d])
+			assert !math.is_nan(f64(got)) && !math.is_inf(f64(got), 0), 'non-finite solo PLE at j=${j}'
+			assert math.abs(f64(got - exp)) < 1e-4, 'solo PLE CPU oracle mismatch j=${j}: got=${got} exp=${exp}'
+			if math.abs(f64(got)) > 1e-6 {
+				nonzero_cnt++
+			}
+		}
+	}
+	assert nonzero_cnt > row_elems / 2, 'unexpectedly sparse solo PLE output: ${nonzero_cnt}'
+
+	for bsz in [2, 4, 8] {
+		out_elems := bsz * row_elems
+		mut poison := []u16{len: out_elems + canary_len, init: u16(0x7E00)}
+		for c in 0 .. canary_len {
+			poison[out_elems + c] = u16(0xCAFE)
+		}
+		mut got_out := []u16{len: out_elems + canary_len}
+		for needle_pos in 0 .. bsz {
+			mut b_hist := []i32{len: max_slots * ctx, init: i32(eos_token_id)}
+			mut b_toks := []i32{len: bsz}
+			mut b_slots := []i32{len: bsz}
+			mut filler_slot := 0
+			for r in 0 .. bsz {
+				if r == needle_pos {
+					b_toks[r] = needle_tok
+					b_slots[r] = needle_slot
+					b_hist[int(needle_slot) * ctx + 0] = needle_hist0
+					b_hist[int(needle_slot) * ctx + 1] = needle_hist1
+				} else {
+					b_toks[r] = i32(1200 + bsz * 29 + r * 17)
+					b_slots[r] = i32(filler_slot)
+					b_hist[filler_slot * ctx + 0] = i32(200 + r)
+					b_hist[filler_slot * ctx + 1] = i32(300 + r)
+					filler_slot++
+				}
+			}
+			assert memcpy_async(d_hist, b_hist.data, u64(b_hist.len) * 4, cuda_memcpy_host_to_device, stream) == 0
+			assert memcpy_async(d_toks, b_toks.data, u64(bsz) * 4, cuda_memcpy_host_to_device, stream) == 0
+			assert memcpy_async(d_slots, b_slots.data, u64(bsz) * 4, cuda_memcpy_host_to_device, stream) == 0
+			assert memcpy_async(d_out, poison.data, u64(poison.len) * 2, cuda_memcpy_host_to_device, stream) == 0
+			assert ple_ngram_gather_f16(unsafe { &i32(d_toks) }, unsafe { &i32(d_slots) },
+				unsafe { &i32(d_hist) }, d_table, unsafe { &i64(d_ho) }, unsafe { &i64(d_hv) },
+				unsafe { &i64(d_lm) }, d_out, i32(bsz), i32(ngram_size), i32(heads_per_ngram),
+				i32(num_heads), i32(head_dim), total_rows, eos_token_id, 1, stream) == 0
+			assert memcpy_async(got_out.data, d_out, u64(got_out.len) * 2, cuda_memcpy_device_to_host, stream) == 0
+			assert stream_synchronize(stream) == 0
+			for c in 0 .. canary_len {
+				assert got_out[out_elems + c] == u16(0xCAFE)
+			}
+			for j in 0 .. row_elems {
+				assert got_out[needle_pos * row_elems + j] == ref_out[j], 'bsz=${bsz} needle_pos=${needle_pos} j=${j} PLE mismatch'
+			}
+		}
+	}
+}

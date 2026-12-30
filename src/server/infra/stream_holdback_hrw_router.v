@@ -38,10 +38,14 @@ pub mut:
 	stopped      bool
 	matched_stop string
 mut:
-	parse_sb      strings.Builder = strings.new_builder(128)
-	hold_sb       strings.Builder = strings.new_builder(128)
-	stop_sb       strings.Builder = strings.new_builder(128)
-	stop_scan_off int
+	parse_sb            strings.Builder = strings.new_builder(128)
+	hold_sb             strings.Builder = strings.new_builder(128)
+	stop_sb             strings.Builder = strings.new_builder(128)
+	stop_scan_off       int
+	cached_think_starts []string
+	cached_think_ends   []string
+	cached_reason_marks []string
+	cached_max_stop_len int
 }
 
 fn (mut p BoundedStreamHoldbackParser) sync_parse_buf_from_sb() {
@@ -49,7 +53,7 @@ fn (mut p BoundedStreamHoldbackParser) sync_parse_buf_from_sb() {
 }
 
 fn (mut p BoundedStreamHoldbackParser) set_parse_buf(val string) {
-	p.parse_sb = strings.new_builder(if val.len > 64 { val.len } else { 64 })
+	p.parse_sb.go_back_to(0)
 	if val.len > 0 {
 		p.parse_sb.write_string(val)
 	}
@@ -57,7 +61,7 @@ fn (mut p BoundedStreamHoldbackParser) set_parse_buf(val string) {
 }
 
 fn (mut p BoundedStreamHoldbackParser) set_hold_buf(val string) {
-	p.hold_sb = strings.new_builder(if val.len > 64 { val.len } else { 64 })
+	p.hold_sb.go_back_to(0)
 	if val.len > 0 {
 		p.hold_sb.write_string(val)
 	}
@@ -65,7 +69,7 @@ fn (mut p BoundedStreamHoldbackParser) set_hold_buf(val string) {
 }
 
 fn (mut p BoundedStreamHoldbackParser) set_stop_buf(val string) {
-	p.stop_sb = strings.new_builder(if val.len > 64 { val.len } else { 64 })
+	p.stop_sb.go_back_to(0)
 	if val.len > 0 {
 		p.stop_sb.write_string(val)
 	}
@@ -76,7 +80,7 @@ fn (mut p BoundedStreamHoldbackParser) set_stop_buf(val string) {
 // new_bounded_stream_holdback_parser creates a streaming reasoning/tool/stop holdback state machine.
 pub fn new_bounded_stream_holdback_parser(cfg StreamHoldbackConfig) BoundedStreamHoldbackParser {
 	eff_max := if cfg.tool_hold_max > 0 { cfg.tool_hold_max } else { stream_tool_hold_max }
-	return BoundedStreamHoldbackParser{
+	mut p := BoundedStreamHoldbackParser{
 		cfg: StreamHoldbackConfig{
 			think_start:   cfg.think_start
 			think_end:     cfg.think_end
@@ -85,6 +89,24 @@ pub fn new_bounded_stream_holdback_parser(cfg StreamHoldbackConfig) BoundedStrea
 			stop_strs:     cfg.stop_strs.clone()
 		}
 	}
+	p.cached_think_starts = p.think_start_markers()
+	p.cached_think_ends = p.think_end_markers()
+	mut rm := []string{cap: p.cached_think_ends.len + 1}
+	for m in p.cached_think_ends {
+		rm << m
+	}
+	if p.cfg.tool_start.len > 0 {
+		rm << p.cfg.tool_start
+	}
+	p.cached_reason_marks = rm
+	mut max_sl := 0
+	for s in p.cfg.stop_strs {
+		if s.len > max_sl {
+			max_sl = s.len
+		}
+	}
+	p.cached_max_stop_len = max_sl
+	return p
 }
 
 // compute_trailing_prefix_holdback returns the maximum k in [1, min(|m|-1, |s|)] across all
@@ -156,8 +178,16 @@ fn (mut p BoundedStreamHoldbackParser) consume_ready(ready string) (string, stri
 	p.sync_parse_buf_from_sb()
 	mut reason_sb := strings.new_builder(ready.len)
 	mut content_sb := strings.new_builder(ready.len)
-	think_starts := p.think_start_markers()
-	think_ends := p.think_end_markers()
+	think_starts := if p.cached_think_starts.len > 0 || p.cfg.think_start.len == 0 {
+		p.cached_think_starts
+	} else {
+		p.think_start_markers()
+	}
+	think_ends := if p.cached_think_ends.len > 0 || p.cfg.think_end.len == 0 {
+		p.cached_think_ends
+	} else {
+		p.think_end_markers()
+	}
 
 	for p.parse_buf.len > 0 {
 		if !p.in_reasoning {
@@ -210,14 +240,20 @@ fn (mut p BoundedStreamHoldbackParser) consume_ready(ready string) (string, stri
 				continue
 			}
 
-			mut markers := []string{cap: 3}
-			for m in think_ends {
-				markers << m
+			hold := if p.cached_reason_marks.len > 0 {
+				compute_trailing_prefix_holdback(p.parse_buf, p.cached_reason_marks)
+			} else if think_ends.len > 0 || p.cfg.tool_start.len > 0 {
+				mut fallback_marks := []string{cap: think_ends.len + 1}
+				for m in think_ends {
+					fallback_marks << m
+				}
+				if p.cfg.tool_start.len > 0 {
+					fallback_marks << p.cfg.tool_start
+				}
+				compute_trailing_prefix_holdback(p.parse_buf, fallback_marks)
+			} else {
+				0
 			}
-			if p.cfg.tool_start.len > 0 {
-				markers << p.cfg.tool_start
-			}
-			hold := compute_trailing_prefix_holdback(p.parse_buf, markers)
 			emit_len := p.parse_buf.len - hold
 			if emit_len > 0 {
 				reason_sb.write_string(p.parse_buf[..emit_len])
@@ -306,10 +342,12 @@ pub fn (mut p BoundedStreamHoldbackParser) feed(chunk string) StreamHoldbackDelt
 
 	p.stop_sb.write_string(chunk)
 	p.stop_buf = p.stop_sb.after(0)
-	mut max_stop_len := 0
-	for s in p.cfg.stop_strs {
-		if s.len > max_stop_len {
-			max_stop_len = s.len
+	mut max_stop_len := p.cached_max_stop_len
+	if max_stop_len == 0 {
+		for s in p.cfg.stop_strs {
+			if s.len > max_stop_len {
+				max_stop_len = s.len
+			}
 		}
 	}
 	scan_from := if p.stop_scan_off > max_stop_len - 1 {
@@ -828,5 +866,4 @@ pub fn (mut c LaneAdmissionController) lane_snapshot(lane_key string) !LaneAdmis
 		c.mu.unlock()
 	}
 	return c.lanes[lane_key] or { return error('unknown lane: ${lane_key}') }
-
 }

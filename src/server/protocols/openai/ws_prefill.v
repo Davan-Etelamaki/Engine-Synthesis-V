@@ -264,7 +264,15 @@ pub fn serve_prefill_websocket(mut ctx OpenAiProtocolState, req http.Request, mu
 			on_start := fn [mut sess, mut conn_ptr, ws_req_id] (prompt_toks int) bool {
 				return sess.write_text_frame(mut conn_ptr, '{"type":"commit.started","request_id":${wire.jstr(ws_req_id)},"session_state":"ready","prompt_tokens":${prompt_toks}}')
 			}
-			on_delta := fn [mut sess, mut conn_ptr] (d contracts.StreamDelta) bool {
+			mut delta_err := ['']
+			on_delta := fn [mut sess, mut conn_ptr, mut delta_err, ws_req_id] (d contracts.StreamDelta) bool {
+				if d.error_code.len > 0 {
+					safe_code := sanitize_stream_error_code(d.error_code)
+					eprintln('[openai] err=stream_delta_error path=/v1/responses/prefill code=${safe_code} req_id=${ws_req_id}')
+					delta_err[0] = safe_code
+					sess.send_error_checked(mut conn_ptr, 502, safe_code, 'Stream parser failed', '')
+					return false
+				}
 				if d.content.len == 0 && d.reasoning.len == 0 {
 					return true
 				}
@@ -272,6 +280,9 @@ pub fn serve_prefill_websocket(mut ctx OpenAiProtocolState, req http.Request, mu
 			}
 			p_toks, c_toks, _, _, fin, _ := ctx.stream_scheduled_request_opts(commit_prompt, &params,
 				loop_dec, false, tools_json, response_format_json, &fwd_extras, on_start, on_delta)
+			if delta_err[0].len > 0 {
+				continue
+			}
 			if fin == 'overloaded' {
 				sess.send_error_checked(mut conn, 503, 'overloaded', 'Scheduler queue/batch capacity exceeded', '')
 				continue

@@ -439,6 +439,73 @@ fn preproc_tile_cpu(rgb []u8, h int, w int, blur_radius int) []u8 {
 	return out
 }
 
+fn otsu_canny_thresholds(mag []f32) (f32, f32) {
+	mut max_mag := f32(0.0)
+	for v in mag {
+		if math.is_nan(f64(v)) || math.is_inf(f64(v), 0) || v <= 0.0 {
+			continue
+		}
+		if v > max_mag {
+			max_mag = v
+		}
+	}
+	if max_mag <= 1e-6 {
+		return f32(0.0), f32(0.0)
+	}
+	// Exclude zero-dominant NMS background so Otsu separates weak noise edges from strong ridges.
+	mut hist := [256]f64{}
+	scale := 255.0 / f64(max_mag)
+	for v in mag {
+		if math.is_nan(f64(v)) || math.is_inf(f64(v), 0) || v <= 0.0 {
+			continue
+		}
+		mut bin := int(math.max(0.0, math.min(255.0, math.floor(f64(v) * scale + 0.5))))
+		if bin > 255 {
+			bin = 255
+		}
+		hist[bin] += 1.0
+	}
+	mut total := 0.0
+	mut sum_all := 0.0
+	for i := 0; i < 256; i++ {
+		total += hist[i]
+		sum_all += f64(i) * hist[i]
+	}
+	if total <= 0.0 {
+		return f32(0.0), f32(0.0)
+	}
+	mut w_bg := 0.0
+	mut sum_bg := 0.0
+	mut best_var := -1.0
+	mut best_bin := 0
+	for i := 0; i < 256; i++ {
+		w_bg += hist[i]
+		if w_bg <= 0.0 {
+			continue
+		}
+		w_fg := total - w_bg
+		if w_fg <= 0.0 {
+			break
+		}
+		sum_bg += f64(i) * hist[i]
+		mu_bg := sum_bg / w_bg
+		mu_fg := (sum_all - sum_bg) / w_fg
+		diff := mu_bg - mu_fg
+		between := w_bg * w_fg * diff * diff
+		if between > best_var {
+			best_var = between
+			best_bin = i
+		}
+	}
+	// Unimodal positive ridge (e.g., crisp binary step edge): pick half-max so edges are kept.
+	high := if best_var <= 0.0 {
+		f32(0.5) * max_mag
+	} else {
+		f32(math.min(f64(max_mag), (f64(best_bin) + 1.0) / 255.0 * f64(max_mag)))
+	}
+	return f32(0.5) * high, high
+}
+
 fn preproc_canny_cpu(rgb []u8, h int, w int, low_thresh f32, high_thresh f32) []u8 {
 	raw := build_gray_plane(rgb, h, w)
 	mut blur := []f32{len: h * w}
@@ -509,13 +576,21 @@ fn preproc_canny_cpu(rgb []u8, h int, w int, low_thresh f32, high_thresh f32) []
 			}
 		}
 	}
+	mut eff_low := low_thresh
+	mut eff_high := high_thresh
+	if eff_low == 0.0 && eff_high == 0.0 {
+		eff_low, eff_high = otsu_canny_thresholds(nms)
+		if eff_high <= 0.0 {
+			return gray_to_rgb([]u8{len: h * w})
+		}
+	}
 	mut edges := []u8{len: h * w}
 	mut queue := []int{}
 	for i in 0 .. h * w {
-		if nms[i] >= high_thresh {
+		if nms[i] >= eff_high {
 			edges[i] = 255
 			queue << i
-		} else if nms[i] >= low_thresh {
+		} else if nms[i] >= eff_low {
 			edges[i] = 128
 		}
 	}
@@ -753,94 +828,186 @@ pub fn preprocess_rgb_cpu_with_neural(kind core.PreprocessorKind, rgb []u8, h in
 	}
 }
 
-struct PaletteBucket {
+const wu_side = 33
+const wu_grid = 32
+
+struct WuBox {
 mut:
-	pixels [][3]u8
-	min_r  u8
-	max_r  u8
-	min_g  u8
-	max_g  u8
-	min_b  u8
-	max_b  u8
-	axis   int
-	span   int
+	r0  int
+	r1  int
+	g0  int
+	g1  int
+	b0  int
+	b1  int
+	vol int
 }
 
-fn build_palette_bucket(pixels [][3]u8) PaletteBucket {
-	mut min_r := u8(255)
-	mut max_r := u8(0)
-	mut min_g := u8(255)
-	mut max_g := u8(0)
-	mut min_b := u8(255)
-	mut max_b := u8(0)
-	for p in pixels {
-		if p[0] < min_r {
-			min_r = p[0]
+struct WuMoments {
+mut:
+	wt []i64
+	mr []i64
+	mg []i64
+	mb []i64
+	m2 []f64
+}
+
+@[inline]
+fn wu_idx(r int, g int, b int) int {
+	return (r * wu_side + g) * wu_side + b
+}
+
+fn wu_box_sum_i64(tbl []i64, c WuBox) i64 {
+	return tbl[wu_idx(c.r1, c.g1, c.b1)] - tbl[wu_idx(c.r1, c.g1, c.b0)]
+		- tbl[wu_idx(c.r1, c.g0, c.b1)] + tbl[wu_idx(c.r1, c.g0, c.b0)]
+		- tbl[wu_idx(c.r0, c.g1, c.b1)] + tbl[wu_idx(c.r0, c.g1, c.b0)]
+		+ tbl[wu_idx(c.r0, c.g0, c.b1)] - tbl[wu_idx(c.r0, c.g0, c.b0)]
+}
+
+fn wu_box_sum_f64(tbl []f64, c WuBox) f64 {
+	return tbl[wu_idx(c.r1, c.g1, c.b1)] - tbl[wu_idx(c.r1, c.g1, c.b0)]
+		- tbl[wu_idx(c.r1, c.g0, c.b1)] + tbl[wu_idx(c.r1, c.g0, c.b0)]
+		- tbl[wu_idx(c.r0, c.g1, c.b1)] + tbl[wu_idx(c.r0, c.g1, c.b0)]
+		+ tbl[wu_idx(c.r0, c.g0, c.b1)] - tbl[wu_idx(c.r0, c.g0, c.b0)]
+}
+
+fn wu_face_sum_i64(tbl []i64, c WuBox, axis int, pos int) i64 {
+	return match axis {
+		0 {
+			tbl[wu_idx(pos, c.g1, c.b1)] - tbl[wu_idx(pos, c.g1, c.b0)]
+				- tbl[wu_idx(pos, c.g0, c.b1)] + tbl[wu_idx(pos, c.g0, c.b0)]
 		}
-		if p[0] > max_r {
-			max_r = p[0]
+		1 {
+			tbl[wu_idx(c.r1, pos, c.b1)] - tbl[wu_idx(c.r1, pos, c.b0)]
+				- tbl[wu_idx(c.r0, pos, c.b1)] + tbl[wu_idx(c.r0, pos, c.b0)]
 		}
-		if p[1] < min_g {
-			min_g = p[1]
-		}
-		if p[1] > max_g {
-			max_g = p[1]
-		}
-		if p[2] < min_b {
-			min_b = p[2]
-		}
-		if p[2] > max_b {
-			max_b = p[2]
+		else {
+			tbl[wu_idx(c.r1, c.g1, pos)] - tbl[wu_idx(c.r1, c.g0, pos)]
+				- tbl[wu_idx(c.r0, c.g1, pos)] + tbl[wu_idx(c.r0, c.g0, pos)]
 		}
 	}
-	rr := int(max_r) - int(min_r)
-	rg := int(max_g) - int(min_g)
-	rb := int(max_b) - int(min_b)
+}
+
+fn wu_box_variance(m &WuMoments, c WuBox) f64 {
+	wt := f64(wu_box_sum_i64(m.wt, c))
+	if wt <= 0.0 {
+		return 0.0
+	}
+	sr := f64(wu_box_sum_i64(m.mr, c))
+	sg := f64(wu_box_sum_i64(m.mg, c))
+	sb := f64(wu_box_sum_i64(m.mb, c))
+	s2 := wu_box_sum_f64(m.m2, c)
+	v := s2 - (sr * sr + sg * sg + sb * sb) / wt
+	return if v > 0.0 { v } else { 0.0 }
+}
+
+fn wu_maximize_cut(m &WuMoments, c WuBox, axis int, whole_r f64, whole_g f64, whole_b f64, whole_w f64) (f64, int) {
+	lo, hi := match axis {
+		0 { c.r0, c.r1 }
+		1 { c.g0, c.g1 }
+		else { c.b0, c.b1 }
+	}
+	base_w := f64(wu_face_sum_i64(m.wt, c, axis, lo))
+	base_r := f64(wu_face_sum_i64(m.mr, c, axis, lo))
+	base_g := f64(wu_face_sum_i64(m.mg, c, axis, lo))
+	base_b := f64(wu_face_sum_i64(m.mb, c, axis, lo))
+	mut best := 0.0
+	mut cut := -1
+	for p := lo + 1; p < hi; p++ {
+		hw := f64(wu_face_sum_i64(m.wt, c, axis, p)) - base_w
+		if hw <= 0.0 {
+			continue
+		}
+		rw := whole_w - hw
+		if rw <= 0.0 {
+			continue
+		}
+		hr := f64(wu_face_sum_i64(m.mr, c, axis, p)) - base_r
+		hg := f64(wu_face_sum_i64(m.mg, c, axis, p)) - base_g
+		hb := f64(wu_face_sum_i64(m.mb, c, axis, p)) - base_b
+		rr := whole_r - hr
+		rg := whole_g - hg
+		rb := whole_b - hb
+		score := (hr * hr + hg * hg + hb * hb) / hw + (rr * rr + rg * rg + rb * rb) / rw
+		if score > best {
+			best = score
+			cut = p
+		}
+	}
+	return best, cut
+}
+
+fn wu_split_box(m &WuMoments, box WuBox) (WuBox, WuBox, bool) {
+	whole_w := f64(wu_box_sum_i64(m.wt, box))
+	whole_r := f64(wu_box_sum_i64(m.mr, box))
+	whole_g := f64(wu_box_sum_i64(m.mg, box))
+	whole_b := f64(wu_box_sum_i64(m.mb, box))
+	sr, cr := wu_maximize_cut(m, box, 0, whole_r, whole_g, whole_b, whole_w)
+	sg, cg := wu_maximize_cut(m, box, 1, whole_r, whole_g, whole_b, whole_w)
+	sb, cb := wu_maximize_cut(m, box, 2, whole_r, whole_g, whole_b, whole_w)
 	mut axis := 0
-	mut span := rr
-	if rg > span {
+	mut best := sr
+	mut cut := cr
+	if sg > best {
 		axis = 1
-		span = rg
+		best = sg
+		cut = cg
 	}
-	if rb > span {
+	if sb > best {
 		axis = 2
-		span = rb
+		cut = cb
 	}
-	return PaletteBucket{
-		pixels: pixels
-		min_r:  min_r
-		max_r:  max_r
-		min_g:  min_g
-		max_g:  max_g
-		min_b:  min_b
-		max_b:  max_b
-		axis:   axis
-		span:   span
+	if cut < 0 {
+		return WuBox{ ...box, vol: 0 }, WuBox{}, false
 	}
+	mut a := box
+	mut b := box
+	if axis == 0 {
+		a.r1 = cut
+		b.r0 = cut
+	} else if axis == 1 {
+		a.g1 = cut
+		b.g0 = cut
+	} else {
+		a.b1 = cut
+		b.b0 = cut
+	}
+	a.vol = (a.r1 - a.r0) * (a.g1 - a.g0) * (a.b1 - a.b0)
+	b.vol = (b.r1 - b.r0) * (b.g1 - b.g0) * (b.b1 - b.b0)
+	return a, b, true
 }
 
-fn bucket_mean_rgb(b &PaletteBucket) [3]u8 {
-	if b.pixels.len == 0 {
-		return [u8(0), 0, 0]!
+// build_inv_cmap_32 constructs an exact 32x32x32 Voronoi inverse colormap LUT for O(1) lookup.
+fn build_inv_cmap_32(palette [][3]u8) []u8 {
+	mut lut := []u8{len: wu_grid * wu_grid * wu_grid}
+	for ri := 0; ri < wu_grid; ri++ {
+		rc := ri * 8 + 4
+		r_off := ri * wu_grid * wu_grid
+		for gi := 0; gi < wu_grid; gi++ {
+			gc := gi * 8 + 4
+			g_off := r_off + gi * wu_grid
+			for bi := 0; bi < wu_grid; bi++ {
+				bc := bi * 8 + 4
+				mut best_idx := 0
+				mut best_d := 2_000_000_000
+				for pi, col in palette {
+					dr := rc - int(col[0])
+					dg := gc - int(col[1])
+					db := bc - int(col[2])
+					d := dr * dr + dg * dg + db * db
+					if d < best_d {
+						best_d = d
+						best_idx = pi
+					}
+				}
+				lut[g_off + bi] = u8(best_idx)
+			}
+		}
 	}
-	mut sr := i64(0)
-	mut sg := i64(0)
-	mut sb := i64(0)
-	for p in b.pixels {
-		sr += i64(p[0])
-		sg += i64(p[1])
-		sb += i64(p[2])
-	}
-	n := f64(b.pixels.len)
-	return [
-		clamp_u8_f32(f32(f64(sr) / n)),
-		clamp_u8_f32(f32(f64(sg) / n)),
-		clamp_u8_f32(f32(f64(sb) / n)),
-	]!
+	return lut
 }
 
-// preprocess_palette_grid runs deterministic pure-V median-cut RGB quantization
-// yielding at most k_colors unique RGB colors (alpha preserved if RGBA).
+// preprocess_palette_grid runs clean-room Xiaolin Wu 3D variance-minimizing RGB quantization
+// with a 32x32x32 Voronoi inv_cmap LUT, yielding at most k_colors unique RGB colors (alpha preserved).
 pub fn preprocess_palette_grid(px &core.DecodedPixels, k_colors int) !core.DecodedPixels {
 	imaging.validate_postproc_img(px, 'preprocess_palette_grid')!
 	if k_colors < 1 || k_colors > 256 {
@@ -848,97 +1015,113 @@ pub fn preprocess_palette_grid(px &core.DecodedPixels, k_colors int) !core.Decod
 	}
 	n_px := px.width * px.height
 	ch := px.channels
-	// Deterministic uniform stride keeps palette construction fast on large frames.
+	total_cells := wu_side * wu_side * wu_side
+	mut m := WuMoments{
+		wt: []i64{len: total_cells}
+		mr: []i64{len: total_cells}
+		mg: []i64{len: total_cells}
+		mb: []i64{len: total_cells}
+		m2: []f64{len: total_cells}
+	}
 	max_samples := 65536
 	stride := if n_px > max_samples { (n_px + max_samples - 1) / max_samples } else { 1 }
-	mut samples := [][3]u8{cap: (n_px + stride - 1) / stride}
 	for i := 0; i < n_px; i += stride {
 		base := i * ch
-		samples << [px.pixels[base], px.pixels[base + 1], px.pixels[base + 2]]!
+		r := int(px.pixels[base])
+		g := int(px.pixels[base + 1])
+		b := int(px.pixels[base + 2])
+		idx := wu_idx((r >> 3) + 1, (g >> 3) + 1, (b >> 3) + 1)
+		m.wt[idx]++
+		m.mr[idx] += i64(r)
+		m.mg[idx] += i64(g)
+		m.mb[idx] += i64(b)
+		m.m2[idx] += f64(r * r + g * g + b * b)
 	}
-
-	mut buckets := []PaletteBucket{cap: k_colors}
-	buckets << build_palette_bucket(samples)
-	for buckets.len < k_colors {
-		mut best_idx := -1
-		mut best_score := i64(0)
-		for idx, b in buckets {
-			if b.pixels.len < 2 || b.span <= 0 {
-				continue
+	// 3D cumulative prefix moments along r, g, and b.
+	for r := 1; r < wu_side; r++ {
+		for g := 1; g < wu_side; g++ {
+			mut aw := i64(0)
+			mut ar := i64(0)
+			mut ag := i64(0)
+			mut ab := i64(0)
+			mut a2 := 0.0
+			for b := 1; b < wu_side; b++ {
+				cur := wu_idx(r, g, b)
+				prev_r := wu_idx(r - 1, g, b)
+				prev_g := wu_idx(r, g - 1, b)
+				prev_rg := wu_idx(r - 1, g - 1, b)
+				aw += m.wt[cur]
+				ar += m.mr[cur]
+				ag += m.mg[cur]
+				ab += m.mb[cur]
+				a2 += m.m2[cur]
+				m.wt[cur] = m.wt[prev_r] + m.wt[prev_g] - m.wt[prev_rg] + aw
+				m.mr[cur] = m.mr[prev_r] + m.mr[prev_g] - m.mr[prev_rg] + ar
+				m.mg[cur] = m.mg[prev_r] + m.mg[prev_g] - m.mg[prev_rg] + ag
+				m.mb[cur] = m.mb[prev_r] + m.mb[prev_g] - m.mb[prev_rg] + ab
+				m.m2[cur] = m.m2[prev_r] + m.m2[prev_g] - m.m2[prev_rg] + a2
 			}
-			score := i64(b.span) * i64(b.pixels.len)
-			if score > best_score {
-				best_score = score
-				best_idx = idx
+		}
+	}
+	mut boxes := []WuBox{cap: k_colors}
+	mut vars := []f64{cap: k_colors}
+	root := WuBox{
+		r0:  0
+		r1:  wu_grid
+		g0:  0
+		g1:  wu_grid
+		b0:  0
+		b1:  wu_grid
+		vol: wu_grid * wu_grid * wu_grid
+	}
+	boxes << root
+	vars << wu_box_variance(&m, root)
+	for boxes.len < k_colors {
+		mut best_idx := -1
+		mut best_var := 0.0
+		for i := 0; i < boxes.len; i++ {
+			if boxes[i].vol > 1 && vars[i] > best_var {
+				best_var = vars[i]
+				best_idx = i
 			}
 		}
 		if best_idx < 0 {
 			break
 		}
-		target := buckets[best_idx]
-		axis := target.axis
-		mut hist := [256]int{}
-		for p in target.pixels {
-			hist[p[axis]]++
+		left, right, ok := wu_split_box(&m, boxes[best_idx])
+		if ok {
+			boxes[best_idx] = left
+			vars[best_idx] = if left.vol > 1 { wu_box_variance(&m, left) } else { 0.0 }
+			c_var := if right.vol > 1 { wu_box_variance(&m, right) } else { 0.0 }
+			boxes << right
+			vars << c_var
+		} else {
+			boxes[best_idx] = left
+			vars[best_idx] = 0.0
 		}
-		half := target.pixels.len / 2
-		mut acc := 0
-		mut split_val := 0
-		for v := 0; v < 256; v++ {
-			acc += hist[v]
-			if acc >= half {
-				split_val = v
-				break
-			}
-		}
-		mut left := [][3]u8{cap: target.pixels.len / 2 + 1}
-		mut right := [][3]u8{cap: target.pixels.len / 2 + 1}
-		for p in target.pixels {
-			if int(p[axis]) <= split_val {
-				left << p
-			} else {
-				right << p
-			}
-		}
-		if left.len == 0 || right.len == 0 {
-			left.clear()
-			right.clear()
-			mid := target.pixels.len / 2
-			for i, p in target.pixels {
-				if i < mid {
-					left << p
-				} else {
-					right << p
-				}
-			}
-		}
-		buckets[best_idx] = build_palette_bucket(left)
-		buckets << build_palette_bucket(right)
 	}
-
-	mut palette := [][3]u8{cap: buckets.len}
-	for b in buckets {
-		palette << bucket_mean_rgb(&b)
+	mut palette := [][3]u8{cap: boxes.len}
+	for c in boxes {
+		wt := wu_box_sum_i64(m.wt, c)
+		if wt <= 0 {
+			continue
+		}
+		inv_w := 1.0 / f64(wt)
+		palette << [
+			clamp_u8_f32(f32(f64(wu_box_sum_i64(m.mr, c)) * inv_w)),
+			clamp_u8_f32(f32(f64(wu_box_sum_i64(m.mg, c)) * inv_w)),
+			clamp_u8_f32(f32(f64(wu_box_sum_i64(m.mb, c)) * inv_w)),
+		]!
 	}
+	if palette.len == 0 {
+		palette << [px.pixels[0], px.pixels[1], px.pixels[2]]!
+	}
+	inv_cmap := build_inv_cmap_32(palette)
 	mut out := px.pixels.clone()
 	for i := 0; i < n_px; i++ {
 		base := i * ch
-		r := int(px.pixels[base])
-		g := int(px.pixels[base + 1])
-		b := int(px.pixels[base + 2])
-		mut best_p := 0
-		mut best_d := 2_000_000_000
-		for pi, c in palette {
-			dr := r - int(c[0])
-			dg := g - int(c[1])
-			db := b - int(c[2])
-			d := dr * dr + dg * dg + db * db
-			if d < best_d {
-				best_d = d
-				best_p = pi
-			}
-		}
-		chosen := palette[best_p]
+		cell := ((int(px.pixels[base]) >> 3) << 10) | ((int(px.pixels[base + 1]) >> 3) << 5) | (int(px.pixels[base + 2]) >> 3)
+		chosen := palette[int(inv_cmap[cell])]
 		out[base] = chosen[0]
 		out[base + 1] = chosen[1]
 		out[base + 2] = chosen[2]

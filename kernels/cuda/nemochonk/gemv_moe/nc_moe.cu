@@ -1,4 +1,5 @@
 #include "es_kernels/nemochonk.h"
+#include "common/es_stream_scratch.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -112,6 +113,7 @@ struct NcMoeRetiredPtr {
 
 constexpr int kNcMoeMaxDevs = 16;
 constexpr int kNcMoeMaxStreams = 32;
+constexpr size_t kNcMoeMaxDetPartialsFloats = (128ull << 20);  // 512 MiB cap for deterministic W2 partials
 
 struct NcMoeF32Slot {
     bool valid = false;
@@ -212,22 +214,60 @@ struct NcMoeGroupScratch {
     int32_t* sorted_rk;
     int pool;
     int dev;
+    int slot_idx;
     bool reused;
 };
 
 struct NcMoeGroupSlot {
+    bool valid = false;
+    cudaStream_t stream = nullptr;
     int32_t* ptr = nullptr;
     size_t cap = 0;
     const int32_t* last_ids = nullptr;
     int32_t last_rk = 0;
     int32_t last_ne = 0;
-    cudaStream_t last_stream = nullptr;
     bool pinned_by_graph = false;
     NcMoeRetiredPtr* retired = nullptr;
 };
 
 static std::mutex g_nc_moe_group_mu;
-static NcMoeGroupSlot g_nc_moe_group_slots[2][16];
+static NcMoeGroupSlot g_nc_moe_group_slots[2][kNcMoeMaxDevs][kNcMoeMaxStreams];
+
+static void nc_moe_group_on_unpin(int dev, cudaStream_t s) {
+    if (dev < 0 || dev >= kNcMoeMaxDevs) return;
+    std::lock_guard<std::mutex> lock(g_nc_moe_group_mu);
+    for (int pool = 0; pool < 2; ++pool) {
+        for (int i = 0; i < kNcMoeMaxStreams; ++i) {
+            NcMoeGroupSlot& sl = g_nc_moe_group_slots[pool][dev][i];
+            if (sl.valid && sl.stream == s) {
+                sl.pinned_by_graph = false;
+            }
+        }
+    }
+}
+
+static void nc_moe_group_on_release(int cur_dev, cudaStream_t s) {
+    int32_t act[kNcMoeMaxDevs] = {};
+    for (int dev = 0; dev < kNcMoeMaxDevs; ++dev) {
+        if (s != nullptr && cur_dev >= 0 && dev != cur_dev) continue;
+        act[dev] = es_internal::es_dev_active_captured_graphs(dev);
+    }
+    std::lock_guard<std::mutex> lock(g_nc_moe_group_mu);
+    for (int dev = 0; dev < kNcMoeMaxDevs; ++dev) {
+        if (s != nullptr && cur_dev >= 0 && dev != cur_dev) continue;
+        if (act[dev] > 0) continue;
+        for (int pool = 0; pool < 2; ++pool) {
+            for (int i = 0; i < kNcMoeMaxStreams; ++i) {
+                NcMoeGroupSlot& sl = g_nc_moe_group_slots[pool][dev][i];
+                if (sl.valid && sl.stream == s && !sl.pinned_by_graph) {
+                    sl.valid = false;
+                    sl.stream = nullptr;
+                    sl.last_ids = nullptr;
+                }
+            }
+        }
+    }
+}
 
 static bool get_nc_moe_group_scratch(
     const int32_t* moe_ids,
@@ -239,7 +279,7 @@ static bool get_nc_moe_group_scratch(
     NcMoeGroupScratch* out)
 {
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kNcMoeMaxDevs) return false;
     const int pool = eager_pool ? 1 : 0;
 
     const size_t ne = (size_t)num_experts;
@@ -248,9 +288,27 @@ static bool get_nc_moe_group_scratch(
     const bool capturing =
         (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
          cap_status != cudaStreamCaptureStatusNone);
+    es_internal::es_register_stream_graph_unpin_cb(&nc_moe_group_on_unpin);
+    es_internal::es_register_stream_release_cb(&nc_moe_group_on_release);
 
     std::lock_guard<std::mutex> lock(g_nc_moe_group_mu);
-    NcMoeGroupSlot& s = g_nc_moe_group_slots[pool][dev];
+    int match = -1;
+    int free_idx = -1;
+    for (int i = 0; i < kNcMoeMaxStreams; ++i) {
+        if (g_nc_moe_group_slots[pool][dev][i].valid) {
+            if (g_nc_moe_group_slots[pool][dev][i].stream == stream) {
+                match = i;
+                break;
+            }
+        } else if (free_idx < 0) {
+            free_idx = i;
+        }
+    }
+    const int slot_idx = (match >= 0) ? match : free_idx;
+    if (slot_idx < 0) {
+        return false;
+    }
+    NcMoeGroupSlot& s = g_nc_moe_group_slots[pool][dev][slot_idx];
     if (s.cap < need_ints || s.ptr == nullptr) {
         if (capturing) {
             return false;
@@ -265,7 +323,7 @@ static bool get_nc_moe_group_scratch(
             return false;
         }
         if (s.ptr != nullptr) {
-            if (cudaDeviceSynchronize() != cudaSuccess) {
+            if (cudaStreamSynchronize(stream) != cudaSuccess) {
                 (void)cudaGetLastError();
                 (void)cudaFree(p);
                 return false;
@@ -282,6 +340,8 @@ static bool get_nc_moe_group_scratch(
         s.ptr = p;
         s.cap = alloc_ints;
     }
+    s.valid = true;
+    s.stream = stream;
     if (capturing) {
         s.pinned_by_graph = true;
     }
@@ -293,12 +353,13 @@ static bool get_nc_moe_group_scratch(
     out->sorted_rk = base + 3u * ne + 1u;
     out->pool = pool;
     out->dev = dev;
+    out->slot_idx = slot_idx;
 
     if (allow_reuse &&
         s.last_ids == moe_ids &&
         s.last_rk == total_rk &&
         s.last_ne == num_experts &&
-        s.last_stream == stream) {
+        s.stream == stream) {
         out->reused = true;
         s.last_ids = nullptr;
         return true;
@@ -308,7 +369,6 @@ static bool get_nc_moe_group_scratch(
     s.last_ids = nullptr;
     s.last_rk = total_rk;
     s.last_ne = num_experts;
-    s.last_stream = stream;
     return true;
 }
 
@@ -320,14 +380,20 @@ static void commit_nc_moe_group_scratch(
     cudaStream_t stream,
     bool valid)
 {
-    if (gs.pool < 0 || gs.pool >= 2 || gs.dev < 0 || gs.dev >= 16) return;
+    if (gs.pool < 0 || gs.pool >= 2 ||
+        gs.dev < 0 || gs.dev >= kNcMoeMaxDevs ||
+        gs.slot_idx < 0 || gs.slot_idx >= kNcMoeMaxStreams) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(g_nc_moe_group_mu);
-    NcMoeGroupSlot& s = g_nc_moe_group_slots[gs.pool][gs.dev];
+    NcMoeGroupSlot& s = g_nc_moe_group_slots[gs.pool][gs.dev][gs.slot_idx];
+    if (!s.valid || s.stream != stream) {
+        return;
+    }
     if (valid) {
         s.last_ids = moe_ids;
         s.last_rk = total_rk;
         s.last_ne = num_experts;
-        s.last_stream = stream;
     } else {
         s.last_ids = nullptr;
     }
@@ -601,7 +667,7 @@ void nc_moe_mul24_w1_wmma_f16_kernel(
 }
 
 __global__ __launch_bounds__(128, 4)
-void nc_moe_mul24_w2_wmma_f32_kernel(
+void nc_moe_mul24_w2_wmma_det_f32_kernel(
     const half* __restrict__ act_in,
     const int32_t* __restrict__ offsets,
     const int32_t* __restrict__ sorted_rk,
@@ -609,8 +675,7 @@ void nc_moe_mul24_w2_wmma_f32_kernel(
     void* const* __restrict__ w2_trellis_ptrs,
     void* const* __restrict__ w2_suh_ptrs,
     void* const* __restrict__ w2_svh_ptrs,
-    float* __restrict__ out_sum_f32,
-    int32_t top_k,
+    float* __restrict__ partials_f32,
     int32_t moe_inter,
     int32_t latent_dim)
 {
@@ -624,8 +689,19 @@ void nc_moe_mul24_w2_wmma_f32_kernel(
     const int32_t count = offsets[eid + 1] - offset;
     if (count <= 0) return;
 
+    const int k_blocks = moe_inter >> 7;
+    const int kb_per_split = (k_blocks + (int)gridDim.z - 1) / (int)gridDim.z;
+    const int kb_start = (int)blockIdx.z * kb_per_split;
+    const int kb_end = (kb_start + kb_per_split < k_blocks) ? (kb_start + kb_per_split) : k_blocks;
     const uint32_t* trellis = (const uint32_t*)w2_trellis_ptrs[eid];
-    if (!trellis) return;
+    if (!trellis || kb_start >= kb_end) {
+        const int n_col = n_block * 128 + tid;
+        for (int32_t t = 0; t < count; ++t) {
+            const int32_t rk = sorted_rk[offset + t];
+            partials_f32[((size_t)rk * (size_t)gridDim.z + (size_t)blockIdx.z) * (size_t)latent_dim + (size_t)n_col] = 0.0f;
+        }
+        return;
+    }
     const half* suh = w2_suh_ptrs ? (const half*)w2_suh_ptrs[eid] : nullptr;
     const half* svh = w2_svh_ptrs ? (const half*)w2_svh_ptrs[eid] : nullptr;
 
@@ -637,17 +713,6 @@ void nc_moe_mul24_w2_wmma_f32_kernel(
     alignas(16) __shared__ half sh_w[4][16][16];
 
     const int ntiles = latent_dim >> 4;
-    const int n_base = n_block * 128;
-    const int nt_base = n_block * 8 + warp_id * 2;
-    const int k_blocks = moe_inter >> 7;
-    const int split_k = (int)gridDim.z;
-    const int sk = (int)blockIdx.z;
-    const int kb_per_split = (k_blocks + split_k - 1) / split_k;
-    const int kb_start = sk * kb_per_split;
-    const int kb_end = (kb_start + kb_per_split < k_blocks) ? (kb_start + kb_per_split) : k_blocks;
-    if (kb_start >= kb_end) return;
-    const int n_loc = lane & 15;
-    const int k_loc_base = (lane >> 4) << 3;
 
     for (int32_t t_base = 0; t_base < count; t_base += 16) {
         const int valid_t = (count - t_base < 16) ? (int)(count - t_base) : 16;
@@ -691,6 +756,9 @@ void nc_moe_mul24_w2_wmma_f32_kernel(
             }
             __syncthreads();
 
+            const int nt_base = (int)blockIdx.x * 8 + warp_id * 2;
+            const int n_loc = lane & 15;
+            const int k_loc_base = (lane >> 4) << 3;
             #pragma unroll
             for (int kt_loc = 0; kt_loc < 8; ++kt_loc) {
                 const int kt = kb * 8 + kt_loc;
@@ -732,17 +800,8 @@ void nc_moe_mul24_w2_wmma_f32_kernel(
         wmma::store_matrix_sync(&smem.sh_out[0][warp_id * 32 + 16], c_frag[1], 128, wmma::mem_row_major);
         __syncthreads();
 
-        const int n_off = n_base + lane * 4;
-        float svh0 = 1.0f, svh1 = 1.0f, svh2 = 1.0f, svh3 = 1.0f;
-        if (svh) {
-            const half2 s01 = *reinterpret_cast<const half2*>(&svh[n_off + 0]);
-            const half2 s23 = *reinterpret_cast<const half2*>(&svh[n_off + 2]);
-            svh0 = __low2float(s01);
-            svh1 = __high2float(s01);
-            svh2 = __low2float(s23);
-            svh3 = __high2float(s23);
-        }
-        #pragma unroll
+        const int n_off = (int)blockIdx.x * 128 + lane * 4;
+        #pragma unroll 1
         for (int it = 0; it < 4; ++it) {
             const int t = warp_id + it * 4;
             if (t < valid_t) {
@@ -752,13 +811,21 @@ void nc_moe_mul24_w2_wmma_f32_kernel(
                 float v3 = smem.sh_out[t][lane * 4 + 3];
                 nc_warp_fwht128(v0, v1, v2, v3, lane);
                 const int32_t rk = sorted_rk[offset + t_base + t];
-                const int32_t r = rk / top_k;
                 const float mw = moe_weights[rk];
-                float* dst = &out_sum_f32[(size_t)r * latent_dim + n_off];
-                atomicAdd(dst + 0, v0 * svh0 * mw);
-                atomicAdd(dst + 1, v1 * svh1 * mw);
-                atomicAdd(dst + 2, v2 * svh2 * mw);
-                atomicAdd(dst + 3, v3 * svh3 * mw);
+                float* dst = &partials_f32[((size_t)rk * (size_t)gridDim.z + (size_t)blockIdx.z) * (size_t)latent_dim + (size_t)n_off];
+                if (svh) {
+                    const half2 s01 = *reinterpret_cast<const half2*>(&svh[n_off + 0]);
+                    const half2 s23 = *reinterpret_cast<const half2*>(&svh[n_off + 2]);
+                    dst[0] = v0 * __low2float(s01) * mw;
+                    dst[1] = v1 * __high2float(s01) * mw;
+                    dst[2] = v2 * __low2float(s23) * mw;
+                    dst[3] = v3 * __high2float(s23) * mw;
+                } else {
+                    dst[0] = v0 * mw;
+                    dst[1] = v1 * mw;
+                    dst[2] = v2 * mw;
+                    dst[3] = v3 * mw;
+                }
             }
         }
         __syncthreads();
@@ -925,30 +992,38 @@ void nc_moe_mul24_w1_act_f16_kernel(
 }
 
 __global__ __launch_bounds__(128, 8)
-void nc_moe_mul24_w2_accum_f32_kernel(
+void nc_moe_mul24_w2_accum_det_f32_kernel(
     const half* __restrict__ act_in,
     const int32_t* __restrict__ moe_ids,
     const float* __restrict__ moe_weights,
     void* const* __restrict__ w2_trellis_ptrs,
     void* const* __restrict__ w2_suh_ptrs,
     void* const* __restrict__ w2_svh_ptrs,
-    float* __restrict__ out_sum_f32,
-    int32_t top_k,
+    float* __restrict__ partials_f32,
     int32_t num_experts,
     int32_t moe_inter,
     int32_t latent_dim)
 {
     const int rk = (int)blockIdx.x;
     const int n_block = (int)blockIdx.y;
-    const int r = rk / top_k;
     const int tid = (int)threadIdx.x;
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
+    const int n_base = n_block * 128;
+    const int split_k = (int)gridDim.z;
+    const int sk = (int)blockIdx.z;
 
     const int32_t eid = moe_ids[rk];
     if (eid < 0 || eid >= num_experts) return;
+    const int k_blocks = moe_inter >> 7;
+    const int kb_per_split = (k_blocks + split_k - 1) / split_k;
+    const int kb_start = sk * kb_per_split;
+    const int kb_end = (kb_start + kb_per_split < k_blocks) ? (kb_start + kb_per_split) : k_blocks;
     const uint32_t* trellis = (const uint32_t*)w2_trellis_ptrs[eid];
-    if (!trellis) return;
+    if (!trellis || kb_start >= kb_end) {
+        partials_f32[((size_t)rk * (size_t)split_k + (size_t)sk) * (size_t)latent_dim + (size_t)(n_base + tid)] = 0.0f;
+        return;
+    }
     const half* suh = w2_suh_ptrs ? (const half*)w2_suh_ptrs[eid] : nullptr;
     const half* svh = w2_svh_ptrs ? (const half*)w2_svh_ptrs[eid] : nullptr;
 
@@ -956,16 +1031,8 @@ void nc_moe_mul24_w2_accum_f32_kernel(
     alignas(16) __shared__ uint32_t sh_tile[4][28];
 
     const int ntiles = latent_dim >> 4;
-    const int n_base = n_block * 128;
     const int nt_base = n_block * 8 + warp_id * 2;
     const int r_base = 8 * (lane >> 4);
-    const int k_blocks = moe_inter >> 7;
-    const int split_k = (int)gridDim.z;
-    const int sk = (int)blockIdx.z;
-    const int kb_per_split = (k_blocks + split_k - 1) / split_k;
-    const int kb_start = sk * kb_per_split;
-    const int kb_end = (kb_start + kb_per_split < k_blocks) ? (kb_start + kb_per_split) : k_blocks;
-    if (kb_start >= kb_end) return;
     const half* x_row = act_in + (size_t)rk * moe_inter;
 
     float acc0 = 0.0f;
@@ -1058,24 +1125,110 @@ void nc_moe_mul24_w2_accum_f32_kernel(
             v3 *= __high2float(s23);
         }
         const float mw = moe_weights[rk];
-        float* dst = &out_sum_f32[(size_t)r * latent_dim + n_off];
-        atomicAdd(dst + 0, v0 * mw);
-        atomicAdd(dst + 1, v1 * mw);
-        atomicAdd(dst + 2, v2 * mw);
-        atomicAdd(dst + 3, v3 * mw);
+        float* dst = &partials_f32[((size_t)rk * (size_t)split_k + (size_t)sk) * (size_t)latent_dim + (size_t)n_off];
+        dst[0] = v0 * mw;
+        dst[1] = v1 * mw;
+        dst[2] = v2 * mw;
+        dst[3] = v3 * mw;
     }
 }
 
 __global__ __launch_bounds__(256)
-void nc_moe_f32_to_f16_kernel(
-    const float* __restrict__ in_f32,
+void nc_moe_det_reduce_f32_to_f16_kernel(
+    const float* __restrict__ partials,
+    const int32_t* __restrict__ moe_ids,
     half* __restrict__ out_f16,
-    int64_t numel)
+    int32_t rows,
+    int32_t top_k,
+    int32_t split_k,
+    int32_t num_experts,
+    int32_t latent_dim)
 {
-    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < numel) {
-        out_f16[idx] = __float2half_rn(in_f32[idx]);
+    const int32_t n = (int32_t)blockIdx.x * blockDim.x + (int32_t)threadIdx.x;
+    if (n >= latent_dim) return;
+    const size_t row_stride = (size_t)top_k * (size_t)split_k * (size_t)latent_dim;
+    const size_t split_stride = (size_t)split_k * (size_t)latent_dim;
+    for (int32_t r = (int32_t)blockIdx.y; r < rows; r += (int32_t)gridDim.y) {
+        const float* p_row = partials + (size_t)r * row_stride + (size_t)n;
+        const int32_t* ids_row = moe_ids + (size_t)r * (size_t)top_k;
+        float acc = 0.0f;
+        for (int32_t k = 0; k < top_k; ++k) {
+            const int32_t eid = ids_row[k];
+            if (eid < 0 || eid >= num_experts) continue;
+            const float* pk = p_row + (size_t)k * split_stride;
+            for (int32_t s = 0; s < split_k; ++s) {
+                acc += pk[(size_t)s * (size_t)latent_dim];
+            }
+        }
+        out_f16[(size_t)r * (size_t)latent_dim + (size_t)n] = __float2half_rn(acc);
     }
+}
+
+static es_status_t launch_nc_moe_mul24_w2_det_chunk(
+    const half* act_in,
+    const int32_t* moe_ids,
+    const float* moe_weights,
+    void* const* w2_trellis_ptrs,
+    void* const* w2_suh_ptrs,
+    void* const* w2_svh_ptrs,
+    half* out_sum_f16,
+    int32_t rows,
+    int32_t top_k,
+    int32_t num_experts,
+    int32_t moe_inter,
+    int32_t latent_dim,
+    unsigned split_k,
+    bool allow_reuse,
+    cudaStream_t cu_stream)
+{
+    const int32_t total_rk = rows * top_k;
+    const bool eager_pool = (rows >= 16);
+    const size_t rk_lat = (size_t)total_rk * (size_t)latent_dim;
+    if (split_k == 0 || rk_lat > kNcMoeMaxDetPartialsFloats / (size_t)split_k) {
+        return ES_ERR_INVALID_ARG;
+    }
+    const size_t det_need = rk_lat * (size_t)split_k;
+
+    float* partials_f32 = get_nc_moe_f32_scratch(det_need, eager_pool, cu_stream);
+    if (!partials_f32) return ES_ERR_CUDA;
+
+    // Both wmma_det (rows>=16) and accum_det (rows<16) share identical split_k
+    // boundaries and fixed ascending (k, s) reduction order in det_reduce.
+    bool launched_wmma = false;
+    if (rows >= 16) {
+        NcMoeGroupScratch gs{};
+        if (get_nc_moe_group_scratch(moe_ids, total_rk, num_experts, eager_pool, cu_stream, allow_reuse, &gs)) {
+            if (!launch_nc_moe_group_sort(moe_ids, total_rk, num_experts, gs, cu_stream, false)) {
+                return ES_ERR_CUDA;
+            }
+            dim3 grid((unsigned)(latent_dim >> 7), (unsigned)num_experts, split_k);
+            dim3 block(128u, 1u, 1u);
+            nc_moe_mul24_w2_wmma_det_f32_kernel<<<grid, block, 0, cu_stream>>>(
+                act_in, gs.offsets, gs.sorted_rk, moe_weights,
+                w2_trellis_ptrs, w2_suh_ptrs, w2_svh_ptrs,
+                partials_f32, moe_inter, latent_dim);
+            if (cudaGetLastError() != cudaSuccess) return ES_ERR_CUDA;
+            launched_wmma = true;
+        }
+    }
+    if (!launched_wmma) {
+        if ((latent_dim >> 7) > 65535) {
+            return ES_ERR_INVALID_ARG;
+        }
+        dim3 grid((unsigned)total_rk, (unsigned)(latent_dim >> 7), split_k);
+        dim3 block(128u, 1u, 1u);
+        nc_moe_mul24_w2_accum_det_f32_kernel<<<grid, block, 0, cu_stream>>>(
+            act_in, moe_ids, moe_weights, w2_trellis_ptrs, w2_suh_ptrs, w2_svh_ptrs,
+            partials_f32, num_experts, moe_inter, latent_dim);
+        if (cudaGetLastError() != cudaSuccess) return ES_ERR_CUDA;
+    }
+
+    const uint32_t red_block = 256u;
+    const uint32_t red_gx = (uint32_t)((latent_dim + (int32_t)red_block - 1) / (int32_t)red_block);
+    const uint32_t red_gy = (uint32_t)(rows < 65535 ? rows : 65535);
+    nc_moe_det_reduce_f32_to_f16_kernel<<<dim3(red_gx, red_gy), red_block, 0, cu_stream>>>(
+        partials_f32, moe_ids, out_sum_f16, rows, top_k, (int32_t)split_k, num_experts, latent_dim);
+    return (cudaGetLastError() == cudaSuccess) ? ES_OK : ES_ERR_CUDA;
 }
 
 }  // namespace
@@ -1155,55 +1308,33 @@ es_status_t es_nc_moe_mul24_w2_accum_f16(
         return ES_ERR_INVALID_ARG;
     }
     if (rows == 0) return ES_OK;
-    cudaStream_t cu_stream = (cudaStream_t)stream;
-    const size_t total_elems = (size_t)rows * (size_t)latent_dim;
-    const bool eager_pool = (rows >= 16);
-    float* sum_f32 = get_nc_moe_f32_scratch(total_elems, eager_pool, cu_stream);
-    if (!sum_f32) return ES_ERR_CUDA;
-
-    if (cudaMemsetAsync(sum_f32, 0, total_elems * sizeof(float), cu_stream) != cudaSuccess) {
-        return ES_ERR_CUDA;
-    }
-
-    const int32_t total_rk = rows * top_k;
-    if (rows >= 16) {
-        NcMoeGroupScratch gs{};
-        if (get_nc_moe_group_scratch(moe_ids, total_rk, num_experts, eager_pool, cu_stream, true, &gs)) {
-            if (!launch_nc_moe_group_sort(moe_ids, total_rk, num_experts, gs, cu_stream, false)) {
-                return ES_ERR_CUDA;
-            }
-            const unsigned wmma_split_k = ((moe_inter >> 7) >= 4) ? 4u : 1u;
-            dim3 grid((unsigned)(latent_dim >> 7), (unsigned)num_experts, wmma_split_k);
-            dim3 block(128u, 1u, 1u);
-            nc_moe_mul24_w2_wmma_f32_kernel<<<grid, block, 0, cu_stream>>>(
-                (const half*)act_in_f16, gs.offsets, gs.sorted_rk, moe_weights,
-                w2_trellis_ptrs, w2_suh_ptrs, w2_svh_ptrs,
-                sum_f32, top_k, moe_inter, latent_dim);
-            if (cudaGetLastError() != cudaSuccess) return ES_ERR_CUDA;
-
-            dim3 cast_grid((unsigned)((total_elems + 255u) / 256u), 1u, 1u);
-            dim3 cast_block(256u, 1u, 1u);
-            nc_moe_f32_to_f16_kernel<<<cast_grid, cast_block, 0, cu_stream>>>(
-                sum_f32, (half*)out_sum_f16, (int64_t)total_elems);
-            return (cudaGetLastError() == cudaSuccess) ? ES_OK : ES_ERR_CUDA;
-        }
-    }
-    if ((latent_dim >> 7) > 65535) {
+    if ((int64_t)rows * (int64_t)top_k > 0x7fffffffLL ||
+        (size_t)top_k > kNcMoeMaxDetPartialsFloats / (size_t)latent_dim) {
         return ES_ERR_INVALID_ARG;
     }
-    const unsigned split_k = (rows <= 4 && (moe_inter >> 7) >= 4) ? 4u : 1u;
-    dim3 grid((unsigned)total_rk, (unsigned)(latent_dim >> 7), split_k);
-    dim3 block(128u, 1u, 1u);
-    nc_moe_mul24_w2_accum_f32_kernel<<<grid, block, 0, cu_stream>>>(
-        (const half*)act_in_f16, moe_ids, moe_weights, w2_trellis_ptrs, w2_suh_ptrs, w2_svh_ptrs,
-        sum_f32, top_k, num_experts, moe_inter, latent_dim);
-    if (cudaGetLastError() != cudaSuccess) return ES_ERR_CUDA;
+    cudaStream_t cu_stream = (cudaStream_t)stream;
+    const size_t rk_per_row = (size_t)top_k * (size_t)latent_dim;
+    const unsigned want_split_k = ((moe_inter >> 7) >= 4) ? 4u : 1u;
+    const unsigned eff_split_k = ((size_t)want_split_k <= kNcMoeMaxDetPartialsFloats / rk_per_row)
+        ? want_split_k : 1u;
+    const size_t max_rows_cap = kNcMoeMaxDetPartialsFloats / (rk_per_row * (size_t)eff_split_k);
+    const int32_t chunk_rows = (max_rows_cap < (size_t)rows) ? (int32_t)max_rows_cap : rows;
+    if (chunk_rows <= 0) return ES_ERR_INVALID_ARG;
 
-    dim3 cast_grid((unsigned)((total_elems + 255u) / 256u), 1u, 1u);
-    dim3 cast_block(256u, 1u, 1u);
-    nc_moe_f32_to_f16_kernel<<<cast_grid, cast_block, 0, cu_stream>>>(
-        sum_f32, (half*)out_sum_f16, (int64_t)total_elems);
-    return (cudaGetLastError() == cudaSuccess) ? ES_OK : ES_ERR_CUDA;
+    for (int32_t r_off = 0; r_off < rows; r_off += chunk_rows) {
+        const int32_t cur_rows = (rows - r_off < chunk_rows) ? (rows - r_off) : chunk_rows;
+        const bool allow_reuse = (r_off == 0 && cur_rows == rows && rows >= 16);
+        const es_status_t st = launch_nc_moe_mul24_w2_det_chunk(
+            (const half*)act_in_f16 + (size_t)r_off * (size_t)top_k * (size_t)moe_inter,
+            moe_ids + (size_t)r_off * (size_t)top_k,
+            moe_weights + (size_t)r_off * (size_t)top_k,
+            w2_trellis_ptrs, w2_suh_ptrs, w2_svh_ptrs,
+            (half*)out_sum_f16 + (size_t)r_off * (size_t)latent_dim,
+            cur_rows, top_k, num_experts, moe_inter, latent_dim,
+            eff_split_k, allow_reuse, cu_stream);
+        if (st != ES_OK) return st;
+    }
+    return ES_OK;
 }
 
 }  // extern "C"

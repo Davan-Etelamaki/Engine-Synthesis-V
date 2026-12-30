@@ -1,8 +1,8 @@
 module admin
+
 import server.infra
 import scheduler
 import contracts
-
 import config
 import encoding.base64
 import json2
@@ -135,14 +135,21 @@ pub mut:
 	request_history_head  int
 	request_history_count int
 	settings              map[string]string
-	ttft_hist_buckets [8]u64
-	ttft_hist_sum     f64
-	ttft_hist_count   u64
-	tpot_hist_buckets [8]u64
-	tpot_hist_sum     f64
-	tpot_hist_count   u64
-	control_modes     ControlPlaneModeState
-	kernel_cov_resets u64
+	ttft_hist_buckets     [8]u64
+	ttft_hist_sum         f64
+	ttft_hist_count       u64
+	tpot_hist_buckets     [8]u64
+	tpot_hist_sum         f64
+	tpot_hist_count       u64
+	itl_hist_buckets      [8]u64
+	itl_hist_sum          f64
+	itl_hist_count        u64
+	queue_hist_buckets    [8]u64
+	queue_hist_sum        f64
+	queue_hist_count      u64
+	slo_state             SloBurnState
+	control_modes         ControlPlaneModeState
+	kernel_cov_resets     u64
 	// D1-26: supervisor watchdog
 	supervisor EngineSupervisorState
 }
@@ -361,24 +368,45 @@ pub fn (mut s P3CompatState) observe_vllm_latency(ttft_sec f64, tpot_sec f64) {
 	defer {
 		s.mu.unlock()
 	}
-	if ttft_sec >= 0.0 {
-		s.ttft_hist_sum += ttft_sec
-		s.ttft_hist_count++
-		for i, b in vllm_ttft_bounds {
-			if ttft_sec <= b {
-				s.ttft_hist_buckets[i]++
-			}
-		}
+	s.ttft_hist_sum, s.ttft_hist_count = observe_fixed_hist(mut s.ttft_hist_buckets,
+		s.ttft_hist_sum, s.ttft_hist_count, vllm_ttft_bounds, ttft_sec)
+	s.tpot_hist_sum, s.tpot_hist_count = observe_fixed_hist(mut s.tpot_hist_buckets,
+		s.tpot_hist_sum, s.tpot_hist_count, vllm_tpot_bounds, tpot_sec)
+}
+
+pub fn (mut s P3CompatState) observe_latency_histograms(ttft_sec f64, itl_sec f64, queue_sec f64) {
+	s.mu.@lock()
+	defer {
+		s.mu.unlock()
 	}
-	if tpot_sec >= 0.0 {
-		s.tpot_hist_sum += tpot_sec
-		s.tpot_hist_count++
-		for i, b in vllm_tpot_bounds {
-			if tpot_sec <= b {
-				s.tpot_hist_buckets[i]++
-			}
-		}
+	s.ttft_hist_sum, s.ttft_hist_count = observe_fixed_hist(mut s.ttft_hist_buckets,
+		s.ttft_hist_sum, s.ttft_hist_count, vllm_ttft_bounds, ttft_sec)
+	s.tpot_hist_sum, s.tpot_hist_count = observe_fixed_hist(mut s.tpot_hist_buckets,
+		s.tpot_hist_sum, s.tpot_hist_count, vllm_tpot_bounds, itl_sec)
+	s.itl_hist_sum, s.itl_hist_count = observe_fixed_hist(mut s.itl_hist_buckets,
+		s.itl_hist_sum, s.itl_hist_count, slo_itl_bounds, itl_sec)
+	s.queue_hist_sum, s.queue_hist_count = observe_fixed_hist(mut s.queue_hist_buckets,
+		s.queue_hist_sum, s.queue_hist_count, slo_queue_bounds, queue_sec)
+}
+
+pub fn (mut s P3CompatState) record_slo_outcome(now_s i64, is_error bool) {
+	s.mu.@lock()
+	s.slo_state.record_outcome(now_s, is_error)
+	s.mu.unlock()
+}
+
+pub fn (mut s P3CompatState) record_slo_heartbeat(now_s i64, tel_seq u64) {
+	s.mu.@lock()
+	s.slo_state.record_heartbeat(now_s, tel_seq)
+	s.mu.unlock()
+}
+
+pub fn (mut s P3CompatState) evaluate_slo_burn_rates(now_s i64) SloBurnSnapshot {
+	s.mu.@lock()
+	defer {
+		s.mu.unlock()
 	}
+	return s.slo_state.evaluate(now_s)
 }
 
 pub fn (mut s P3CompatState) render_vllm_prometheus_histograms() string {
@@ -386,23 +414,15 @@ pub fn (mut s P3CompatState) render_vllm_prometheus_histograms() string {
 	defer {
 		s.mu.unlock()
 	}
-	mut sb := strings.new_builder(1024)
-	sb.write_string('# HELP vllm:time_to_first_token_seconds Histogram of time to first token in seconds.\n')
-	sb.write_string('# TYPE vllm:time_to_first_token_seconds histogram\n')
-	for i, b in vllm_ttft_bounds {
-		sb.write_string('vllm:time_to_first_token_seconds_bucket{le="${b:.3f}"} ${s.ttft_hist_buckets[i]}\n')
-	}
-	sb.write_string('vllm:time_to_first_token_seconds_bucket{le="+Inf"} ${s.ttft_hist_count}\n')
-	sb.write_string('vllm:time_to_first_token_seconds_sum ${s.ttft_hist_sum:.6f}\n')
-	sb.write_string('vllm:time_to_first_token_seconds_count ${s.ttft_hist_count}\n')
-	sb.write_string('# HELP vllm:time_per_output_token_seconds Histogram of time per output token in seconds.\n')
-	sb.write_string('# TYPE vllm:time_per_output_token_seconds histogram\n')
-	for i, b in vllm_tpot_bounds {
-		sb.write_string('vllm:time_per_output_token_seconds_bucket{le="${b:.3f}"} ${s.tpot_hist_buckets[i]}\n')
-	}
-	sb.write_string('vllm:time_per_output_token_seconds_bucket{le="+Inf"} ${s.tpot_hist_count}\n')
-	sb.write_string('vllm:time_per_output_token_seconds_sum ${s.tpot_hist_sum:.6f}\n')
-	sb.write_string('vllm:time_per_output_token_seconds_count ${s.tpot_hist_count}\n')
+	mut sb := strings.new_builder(2048)
+	write_fixed_hist_prometheus(mut sb, 'vllm:time_to_first_token_seconds', 'Histogram of time to first token in seconds.',
+		vllm_ttft_bounds, s.ttft_hist_buckets, s.ttft_hist_sum, s.ttft_hist_count)
+	write_fixed_hist_prometheus(mut sb, 'vllm:time_per_output_token_seconds', 'Histogram of time per output token in seconds.',
+		vllm_tpot_bounds, s.tpot_hist_buckets, s.tpot_hist_sum, s.tpot_hist_count)
+	write_fixed_hist_prometheus(mut sb, 'es_itl_seconds', 'Fixed-bucket histogram of inter-token latency in seconds.',
+		slo_itl_bounds, s.itl_hist_buckets, s.itl_hist_sum, s.itl_hist_count)
+	write_fixed_hist_prometheus(mut sb, 'es_queue_wait_seconds', 'Fixed-bucket histogram of request queue/admission wait time in seconds.',
+		slo_queue_bounds, s.queue_hist_buckets, s.queue_hist_sum, s.queue_hist_count)
 	return sb.str()
 }
 
@@ -655,7 +675,9 @@ pub fn (mut a AdminHandler) handle_p3_vram(req http.Request) http.Response {
 					int { f64(v) }
 					i64 { f64(v) }
 					u64 { f64(v) }
-					else { return infra.err_resp(.bad_request, 'Invalid vram_reserve_gib: must be a number', 'invalid_vram_reserve_gib') }
+					else {
+						return infra.err_resp(.bad_request, 'Invalid vram_reserve_gib: must be a number', 'invalid_vram_reserve_gib')
+					}
 				}
 				next_cfg := a.cfg_store.set_vram_reserve_gib(req_res) or {
 					return infra.err_resp(.bad_request, 'Invalid vram_reserve_gib: ${err.msg()}', 'invalid_vram_reserve_gib')

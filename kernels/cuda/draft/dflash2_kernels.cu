@@ -637,7 +637,8 @@ extern "C" int es_dflash2_dynamic_conv_bf16(
     const void* x_in, const void* base_kernel, const void* dyn_proj_out, void* x_out,
     int bsz, int block_size, int hidden_dim, int group_size, int kernel_size, int side, es_stream_t stream)
 {
-    if (x_in == nullptr || x_out == nullptr || bsz <= 0 || block_size <= 0 ||
+    if (x_in == nullptr || x_out == nullptr || bsz <= 0 || bsz > 65535 ||
+        block_size <= 0 || block_size > 65535 ||
         hidden_dim <= 0 || group_size <= 0 || kernel_size <= 0 ||
         (hidden_dim % group_size) != 0 || (side != 0 && side != 1)) return (int)cudaErrorInvalidValue;
     const bool can_vec8 =
@@ -669,8 +670,10 @@ extern "C" int es_dflash2_dynamic_conv_res_rmsnorm_bf16(
     float rms_eps, es_stream_t stream)
 {
     if (x_in == nullptr || residual_io == nullptr || norm_out == nullptr ||
-        bsz <= 0 || block_size <= 0 || hidden_dim <= 0 || group_size <= 0 || kernel_size <= 0 ||
-        (hidden_dim % group_size) != 0 || (side != 0 && side != 1)) return (int)cudaErrorInvalidValue;
+        bsz <= 0 || bsz > 65535 || block_size <= 0 || block_size > 65535 ||
+        hidden_dim <= 0 || group_size <= 0 || kernel_size <= 0 ||
+        (hidden_dim % group_size) != 0 || (side != 0 && side != 1) ||
+        !isfinite(rms_eps) || rms_eps < 0.0f) return (int)cudaErrorInvalidValue;
     const bool can_vec8 =
         ((((uintptr_t)x_in | (uintptr_t)residual_io | (uintptr_t)norm_out) & 15u) == 0u) &&
         (base_kernel == nullptr || (((uintptr_t)base_kernel & 15u) == 0u)) &&
@@ -721,7 +724,7 @@ extern "C" int es_dflash2_kv_ring_append_multi_bf16(
         ring_cap <= 0 || n_new > 65535 || bsz > 65535 || num_kv_heads > 65535) {
         return (int)cudaErrorInvalidValue;
     }
-    if (n_layers <= kDFlash2MaxRingAppendLayers && bsz * n_layers <= 65535) {
+    if (n_layers <= kDFlash2MaxRingAppendLayers && (int64_t)bsz * (int64_t)n_layers <= 65535) {
         DFlash2KvRingAppendMultiArgs args{};
         for (int li = 0; li < n_layers; ++li) {
             if (k_news[li] == nullptr || v_news[li] == nullptr ||

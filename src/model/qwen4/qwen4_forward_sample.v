@@ -34,6 +34,38 @@ pub fn can_use_raw_f16_sample_fastpath(is_prefill bool, rows int, bsz int, sampl
 		&& has_f16_bufs
 }
 
+fn should_copy_sample_logprob(full_graph_executed bool, used_fast_sample bool, has_d_out_logprob bool) bool {
+	return !full_graph_executed && !used_fast_sample && has_d_out_logprob
+}
+
+fn unpack_sample_outputs(tok_ptr &i32, lp_ptr &f32, sample_rows int, copy_logprob bool, leviathan_used bool, leviathan_accepted int, verify_draft_tokens []i32, mut out_toks []i32, mut out_lps []f32) i32 {
+	if leviathan_used {
+		// Snapshot slot 0 before mutating out_toks/out_lps in case caller passed aliased buffers.
+		bonus_tok := unsafe { tok_ptr[0] }
+		bonus_lp := if copy_logprob { unsafe { lp_ptr[0] } } else { f32(0.0) }
+		for si := 0; si < out_lps.len; si++ {
+			out_lps[si] = f32(0.0)
+		}
+		for si := 0; si < leviathan_accepted && si < verify_draft_tokens.len && si < out_toks.len; si++ {
+			out_toks[si] = verify_draft_tokens[si]
+		}
+		if leviathan_accepted < out_toks.len {
+			out_toks[leviathan_accepted] = bonus_tok
+		}
+		if copy_logprob && leviathan_accepted < out_lps.len {
+			out_lps[leviathan_accepted] = bonus_lp
+		}
+		return bonus_tok
+	}
+	for si := 0; si < sample_rows && si < out_toks.len; si++ {
+		out_toks[si] = unsafe { tok_ptr[si] }
+		if si < out_lps.len {
+			out_lps[si] = if copy_logprob { unsafe { lp_ptr[si] } } else { f32(0.0) }
+		}
+	}
+	return i32(0)
+}
+
 fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &infra.ForwardBatch, bsz int, rows int, eff_rows int, sample_rows int, sample_start int, chunk_cap int, f16_chunk_cap int, hidden_dim int, vocab_size int, hc_mult int, hc_lowrank int, slot0 int, is_dense_arch bool, has_penalties bool, skip_lm_head bool, full_graph_executed bool, mut trace []string) !SampleStepOut {
 	mut out_toks := []i32{len: sample_rows, init: i32(0)}
 	mut out_lps := []f32{len: sample_rows, init: f32(0.0)}
@@ -219,6 +251,7 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &infra.ForwardBatch, bsz i
 				can_chunked_lev := m.cfg.spec_leviathan_enabled && !batch.is_prefill && bsz == 1 && batch.temperature > 0.0
 					&& batch.verify_draft_tokens.len > 0
 					&& sample_rows == batch.verify_draft_tokens.len + 1
+					&& !batch.want_logprobs
 					&& !has_penalties && batch.row_samplers.len == 0
 					&& batch.candidate_token_ids.len == 0 && cuda.is_cuda_enabled()
 					&& m.act.lm_head_w != unsafe { nil } && m.act.logits_f16 != unsafe { nil }
@@ -632,6 +665,7 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &infra.ForwardBatch, bsz i
 					can_leviathan_shape := m.cfg.spec_leviathan_enabled && !batch.is_prefill && bsz == 1 && batch.temperature > 0.0
 						&& batch.verify_draft_tokens.len > 0
 						&& sample_rows == batch.verify_draft_tokens.len + 1
+						&& !batch.want_logprobs
 						&& batch.token_bitmask.len == 0 && batch.logit_bias.len == 0
 						&& cuda.is_cuda_enabled()
 					if can_leviathan_shape {
@@ -804,7 +838,11 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &infra.ForwardBatch, bsz i
 			m.probe_logits(m.act.logits, i32(vocab_size))
 		}
 		d2h_bytes := u64(sample_rows) * 8
-		copy_logprob := !full_graph_executed && !used_fast_sample && m.act.d_out_logprob != unsafe { nil }
+		d2h_rows := if leviathan_used { 1 } else { sample_rows }
+		copy_logprob := should_copy_sample_logprob(full_graph_executed, used_fast_sample, m.act.d_out_logprob != unsafe { nil })
+		if batch.want_logprobs && !copy_logprob {
+			return error('run_lm_head_and_sample: logprobs requested but unavailable (full_graph=${full_graph_executed}, fast_sample=${used_fast_sample}, d_out_logprob_nil=${m.act.d_out_logprob == unsafe { nil }})')
+		}
 		if d2h_bytes > 0 && cuda.is_cuda_enabled() {
 			if m.arenas.pinned.sample_out_pinned == unsafe { nil } || m.arenas.pinned.sample_out_cap < d2h_bytes {
 				if m.arenas.pinned.sample_out_pinned != unsafe { nil } {
@@ -820,9 +858,9 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &infra.ForwardBatch, bsz i
 			}
 			tok_dst := m.arenas.pinned.sample_out_pinned
 			lp_dst := unsafe { voidptr(u64(m.arenas.pinned.sample_out_pinned) + u64(sample_rows) * 4) }
-			cuda.memcpy_async(tok_dst, m.act.d_out_tokens, u64(sample_rows) * 4, cuda.cuda_memcpy_device_to_host, m.streams.compute)
+			cuda.memcpy_async(tok_dst, m.act.d_out_tokens, u64(d2h_rows) * 4, cuda.cuda_memcpy_device_to_host, m.streams.compute)
 			if copy_logprob {
-				cuda.memcpy_async(lp_dst, m.act.d_out_logprob, u64(sample_rows) * 4, cuda.cuda_memcpy_device_to_host, m.streams.compute)
+				cuda.memcpy_async(lp_dst, m.act.d_out_logprob, u64(d2h_rows) * 4, cuda.cuda_memcpy_device_to_host, m.streams.compute)
 			}
 			want_cands := batch.candidate_token_ids.len > 0 && m.act.logits_f16 != unsafe { nil } && vocab_size > 0
 			is_multi_cand := rows == bsz && bsz > 1
@@ -846,25 +884,9 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &infra.ForwardBatch, bsz i
 			m.ple_state.ple_dma_in_flight = false
 			pinned_toks := unsafe { &i32(tok_dst) }
 			pinned_lps := unsafe { &f32(lp_dst) }
-			if leviathan_used {
-				leviathan_bonus = unsafe { pinned_toks[0] }
-				for si := 0; si < leviathan_accepted && si < batch.verify_draft_tokens.len && si < out_toks.len; si++ {
-					out_toks[si] = batch.verify_draft_tokens[si]
-				}
-				if leviathan_accepted < out_toks.len {
-					out_toks[leviathan_accepted] = leviathan_bonus
-				}
-				if copy_logprob && leviathan_accepted < out_lps.len {
-					out_lps[leviathan_accepted] = unsafe { pinned_lps[0] }
-				}
-			} else {
-				for si := 0; si < sample_rows; si++ {
-					out_toks[si] = unsafe { pinned_toks[si] }
-					if copy_logprob {
-						out_lps[si] = unsafe { pinned_lps[si] }
-					}
-				}
-			}
+			leviathan_bonus = unpack_sample_outputs(pinned_toks, pinned_lps, sample_rows,
+				copy_logprob, leviathan_used, leviathan_accepted, batch.verify_draft_tokens,
+				mut out_toks, mut out_lps)
 			if want_cands {
 				out_batch_cand_logits = [][]f32{len: n_cand_rows, init: []f32{len: batch.candidate_token_ids.len}}
 				for r := 0; r < n_cand_rows; r++ {
@@ -888,10 +910,13 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &infra.ForwardBatch, bsz i
 				}
 			}
 		} else {
-			m.streams.dma_d2h_sync(out_toks.data, m.act.d_out_tokens, u64(sample_rows) * 4)
+			m.streams.dma_d2h_sync(out_toks.data, m.act.d_out_tokens, u64(d2h_rows) * 4)
 			if copy_logprob {
-				m.streams.dma_d2h_sync(out_lps.data, m.act.d_out_logprob, u64(sample_rows) * 4)
+				m.streams.dma_d2h_sync(out_lps.data, m.act.d_out_logprob, u64(d2h_rows) * 4)
 			}
+			leviathan_bonus = unpack_sample_outputs(unsafe { &i32(out_toks.data) },
+				unsafe { &f32(out_lps.data) }, sample_rows, copy_logprob, leviathan_used,
+				leviathan_accepted, batch.verify_draft_tokens, mut out_toks, mut out_lps)
 			if batch.candidate_token_ids.len > 0 && m.act.logits_f16 != unsafe { nil } && vocab_size > 0 {
 				is_multi_cand := rows == bsz && bsz > 1
 				n_cand_rows := if is_multi_cand { sample_rows } else { 1 }

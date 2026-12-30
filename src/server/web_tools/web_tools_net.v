@@ -796,11 +796,15 @@ fn fetch_url_pinned_ex(raw_url string, allowed_nets string, user_agent string, m
 		resp_hdrs[hk.to_lower()] = hv
 	}
 	mut resp := http.Response{
-		body:        body_bytes.bytestr()
-		header:      resp_hdr
-		status_code: hdr_meta.status_code
-		status_msg:  hdr_meta.status_msg
+		body:         body_bytes.bytestr()
+		header:       resp_hdr
+		status_code:  hdr_meta.status_code
+		status_msg:   hdr_meta.status_msg
 		http_version: hdr_meta.http_ver.str()
+	}
+	if target.scheme == 'http' {
+		conn_pool.record_backend_status(pool_key, resp.status_code, 0, i64(time.sys_mono_now()),
+			i64(30) * 1_000_000_000)
 	}
 	if resp.status_code == 304 {
 		if reval := http_cache.revalidate_304(cache_key, resp_hdrs) {

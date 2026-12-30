@@ -20,9 +20,9 @@ struct StatHashEntry {
 struct StatHashCache {
 	path string
 mut:
-	mu      &sync.Mutex
-	entries map[string]StatHashEntry
-	dirty   bool
+	mu        &sync.Mutex
+	entries   map[string]StatHashEntry
+	dirty_gen u64
 }
 
 const stat_hash_max_entries = 24000
@@ -50,10 +50,10 @@ fn load_stat_hash_cache(cache_dir string) &StatHashCache {
 		}
 	}
 	return &StatHashCache{
-		path:    path
-		mu:      sync.new_mutex()
-		entries: entries
-		dirty:   false
+		path:      path
+		mu:        sync.new_mutex()
+		entries:   entries
+		dirty_gen: 0
 	}
 }
 
@@ -81,7 +81,7 @@ fn (mut c StatHashCache) hash_file(path string) !string {
 				stat_sig:   stat_after
 				sha256_hex: hex
 			}
-			c.dirty = true
+			c.dirty_gen++
 			c.mu.unlock()
 		}
 	}
@@ -89,16 +89,22 @@ fn (mut c StatHashCache) hash_file(path string) !string {
 }
 
 fn (mut c StatHashCache) save() {
+	c.save_with_after_snap(fn () {})
+}
+
+fn (mut c StatHashCache) save_with_after_snap(after_snap fn ()) {
 	if c.path == '' {
 		return
 	}
 	c.mu.lock()
-	if !c.dirty {
+	if c.dirty_gen == 0 {
 		c.mu.unlock()
 		return
 	}
+	save_gen := c.dirty_gen
 	snap := c.entries.clone()
 	c.mu.unlock()
+	after_snap()
 
 	lock_path := '${c.path}.lock'
 	mut saved_ok := false
@@ -156,8 +162,8 @@ fn (mut c StatHashCache) save() {
 	saved_ok = true
 	if saved_ok {
 		c.mu.lock()
-		if c.entries.len == snap.len {
-			c.dirty = false
+		if c.dirty_gen == save_gen {
+			c.dirty_gen = 0
 		}
 		c.mu.unlock()
 	}
@@ -165,10 +171,19 @@ fn (mut c StatHashCache) save() {
 
 fn compute_deps_sig_cached(dep_path string, mut shc StatHashCache, skip_path string) !string {
 	dep_text := os.read_file(dep_path) or { return error('missing depfile ${dep_path}') }
-	paths := parse_depfile_paths(dep_text)
-	if paths.len == 0 {
+	raw_paths := parse_depfile_paths(dep_text)
+	if raw_paths.len == 0 {
 		return error('empty depfile ${dep_path}')
 	}
+	mut seen := map[string]bool{}
+	mut paths := []string{cap: raw_paths.len}
+	for p in raw_paths {
+		if p !in seen {
+			seen[p] = true
+			paths << p
+		}
+	}
+	paths.sort()
 	skip_real := if skip_path != '' { os.real_path(skip_path) } else { '' }
 	mut sb := strings.new_builder(paths.len * 96)
 	for p in paths {

@@ -95,7 +95,10 @@ fn (mut r InfraSliceReader) read(mut buf []u8) !int {
 fn test_infra_codec_pool_log_and_route_helpers() {
 	assert json_any_is_num(json2.Any(42))
 	assert !json_any_is_num(json2.Any('42'))
-	assert canonical_json_any(json2.Any({ 'b': json2.Any(2), 'a': json2.Any(1) })) == '{"a":1,"b":2}'
+	assert canonical_json_any(json2.Any({
+		'b': json2.Any(2)
+		'a': json2.Any(1)
+	})) == '{"a":1,"b":2}'
 	assert is_strict_float_str('3.14') && !is_strict_float_str('nan')
 	assert (parse_strict_i64_any(json2.Any(17)) or { -1 }) == 17
 	assert parse_strict_i64_any(json2.Any('nope')) == none
@@ -138,11 +141,23 @@ fn test_infra_codec_pool_log_and_route_helpers() {
 
 	assert is_audio_content_part_type('input_audio')
 	assert is_media_content_part_type('image_url')
-	att := extract_media_attachment({ 'type': json2.Any('image_url'), 'image_url': json2.Any({ 'url': json2.Any('data:image/png;base64,AA==') }) })
+	att := extract_media_attachment({
+		'type':      json2.Any('image_url')
+		'image_url': json2.Any({
+			'url': json2.Any('data:image/png;base64,AA==')
+		})
+	})
 	assert att != none
-	att2 := extract_media_attachment_with_fps({ 'type': json2.Any('image_url'), 'image_url': json2.Any({ 'url': json2.Any('data:image/png;base64,AA==') }) }, f32(2.0))
+	att2 := extract_media_attachment_with_fps({
+		'type':      json2.Any('image_url')
+		'image_url': json2.Any({
+			'url': json2.Any('data:image/png;base64,AA==')
+		})
+	}, f32(2.0))
 	assert att2 != none
-	assert parse_reasoning_effort_opt({ 'reasoning_effort': json2.Any('low') }) == 'low'
+	assert parse_reasoning_effort_opt({
+		'reasoning_effort': json2.Any('low')
+	}) == 'low'
 
 	assert sanitize_log_f64(math.nan()) == 0.0
 	assert sanitize_log_f64(2.5) == 2.5
@@ -360,13 +375,13 @@ fn test_lane_b_pool_trace_store_log_and_tool_delta_fixes() {
 		arg_delta: '\\'
 	}, ''))
 	out_sb.write_string(advance_streamed_tool_arg_with_hooks(hooks, mut sas, &contracts.ToolCallDelta{
-		arg_key:   'raw'
-		arg_delta: '   '
+		arg_key:     'raw'
+		arg_delta:   '   '
 		is_raw_json: true
 	}, ''))
 	out_sb.write_string(advance_streamed_tool_arg_with_hooks(hooks, mut sas, &contracts.ToolCallDelta{
-		arg_key:   'raw'
-		arg_delta: ' '
+		arg_key:     'raw'
+		arg_delta:   ' '
 		is_raw_json: true
 	}, ''))
 	out_sb.write_string(advance_streamed_tool_arg_with_hooks(hooks, mut sas, &contracts.ToolCallDelta{
@@ -500,4 +515,117 @@ fn test_serve_tcp_conn_status() {
 	n2 := cli2.read(mut buf2) or { 0 }
 	resp2 := buf2[..n2].bytestr()
 	assert resp2.contains('400 Bad Request')
+}
+
+fn test_smart_cooldown_prompt_template_sha_and_holdback_reuse() {
+	// 1. Smart cooldown excludes 400/422, keeps 401/404/408/429/5XX, and protects single-deployment pools.
+	assert !should_trip_backend_cooldown(400, 3)
+	assert !should_trip_backend_cooldown(422, 3)
+	assert !should_trip_backend_cooldown(403, 3)
+	assert !should_trip_backend_cooldown(503, 1)
+	assert !should_trip_backend_cooldown(429, 0)
+	assert should_trip_backend_cooldown(401, 2)
+	assert should_trip_backend_cooldown(404, 2)
+	assert should_trip_backend_cooldown(408, 2)
+	assert should_trip_backend_cooldown(429, 2)
+	assert should_trip_backend_cooldown(502, 2)
+
+	mut pool := OutboundConnPool{}
+	k1 := OutboundPoolKey{
+		scheme: 'http'
+		host:   '127.0.0.1'
+		port:   9001
+	}
+	k1_pol2 := OutboundPoolKey{
+		scheme:     'http'
+		host:       '127.0.0.1'
+		port:       9001
+		policy_key: 'alt'
+	}
+	k2 := OutboundPoolKey{
+		scheme: 'http'
+		host:   '127.0.0.1'
+		port:   9002
+	}
+	k_v6 := OutboundPoolKey{
+		scheme: 'http'
+		host:   '::1'
+		port:   9003
+	}
+	assert backend_cooldown_key(k_v6) == 'http://[::1]:9003'
+	mut c1 := &net.TcpConn{}
+	mut c1b := &net.TcpConn{}
+	mut c2 := &net.TcpConn{}
+	mut infra_st := new_server_infra_state(LogConfig{}, TransportConfig{}, ServerToolConfig{},
+		unsafe { nil })
+	pool.return_idle_conn(mut infra_st, k1, mut c1, 100, true)
+	pool.return_idle_conn(mut infra_st, k1_pol2, mut c1b, 100, true)
+	// Two policy variants of the SAME backend must still count as 1 distinct backend (no self-eject).
+	assert !pool.record_backend_status(k1, 429, 0, 100, 1000)
+	assert !pool.record_backend_status(k1, 422, 2, 100, 1000)
+	assert !pool.record_backend_status(k1, 429, 1, 100, 1000)
+	assert pool.record_backend_status(k1, 429, 2, 100, 1000)
+	// Single distinct backend is protected from self-ejection in take_idle_conn.
+	assert pool.take_idle_conn(k1, 200) != none
+	pool.return_idle_conn(mut infra_st, k1, mut c1, 200, true)
+	pool.return_idle_conn(mut infra_st, k2, mut c2, 200, true)
+	assert pool.take_idle_conn(k1, 250) == none, 'cooled-down host must be skipped when peer exists'
+	assert pool.take_idle_conn(k1, 1200) != none, 'cooldown expiry restores host'
+	// i64 deadline saturation and earliest-expiring eviction at outbound_cooldown_max_hosts.
+	assert pool.record_backend_status(k_v6, 503, 2, outbound_max_i64 - 10, 500)
+	assert pool.cooldown_until['http://[::1]:9003'] == outbound_max_i64
+	for i in 0 .. outbound_cooldown_max_hosts + 2 {
+		ki := OutboundPoolKey{
+			scheme: 'http'
+			host:   '10.0.${i / 200}.${i % 200}'
+			port:   8000
+		}
+		assert pool.record_backend_status(ki, 502, 2, 1000, 100 + i64(i))
+	}
+	assert pool.cooldown_until.len == outbound_cooldown_max_hosts
+	assert 'http://10.0.0.0:8000' !in pool.cooldown_until, 'earliest-expiring deadline must be evicted first'
+	assert 'http://[::1]:9003' in pool.cooldown_until, 'saturated max deadline must remain retained'
+
+	// 2. prompt_template_sha returns 8 lowercase hex chars with zero raw template text,
+	//    and text format strips CRLF from method/path.
+	assert prompt_template_sha('') == ''
+	tsha := prompt_template_sha('secret_tool_schema|json_object|true')
+	assert tsha.len == 8
+	for ch in tsha.bytes() {
+		assert (ch >= `0` && ch <= `9`) || (ch >= `a` && ch <= `f`)
+	}
+	mut box := new_request_id_state_box()
+	configure_structured_log_with_cfg(mut box, 'json', 'info', 'json', false)
+	ev_line := log_structured_event_with_box(box, &StructuredLogEvent{
+		event:               'gen'
+		request_id:          'r-sha'
+		prompt_tokens:       10
+		completion_tokens:   4
+		prompt_template_sha: tsha
+	})
+	assert ev_line.contains('"prompt_template_sha":"${tsha}"')
+	assert !ev_line.contains('secret_tool_schema')
+	mut txt_box := new_request_id_state_box()
+	configure_structured_log_with_cfg(mut txt_box, 'text', 'info', 'text', false)
+	txt_line := log_structured_event_with_box(txt_box, &StructuredLogEvent{
+		event:      'http_request'
+		request_id: 'r-crlf'
+		method:     'GET\r\nINJ'
+		path:       '/health\nEVIL'
+		status:     200
+	})
+	assert !txt_line.contains('\r') && !txt_line.contains('\n')
+
+	// 3. BoundedStreamHoldbackParser reuses builders accurately across split markers & stop strings.
+	mut hp := new_bounded_stream_holdback_parser(StreamHoldbackConfig{
+		stop_strs: ['<END>']
+	})
+	d1 := hp.feed('hi <th')
+	d2 := hp.feed('ink>reason</thi')
+	d3 := hp.feed('nk>ans<E')
+	d4 := hp.feed('ND>ignored')
+	df := hp.flush()
+	assert '${d1.content}${d2.content}${d3.content}${d4.content}${df.content}' == 'hi ans'
+	assert '${d1.reasoning}${d2.reasoning}${d3.reasoning}${d4.reasoning}${df.reasoning}' == 'reason'
+	assert d4.stopped && d4.matched_stop == '<END>'
 }

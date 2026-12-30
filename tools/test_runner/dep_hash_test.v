@@ -558,6 +558,23 @@ fn test_cuda_proof_header_hash_filters_split_domain_headers() {
 	gemv_h4, _ := g4.cuda_proof_header_hash('tests/cuda/gemv/test_gemv.cu')
 	assert gdn_h4 != gdn_h1 && gemv_h4 != gemv_h1, 'editing struct-defining split header MUST invalidate ALL proofs'
 
+	// Sabotage: union/constexpr/using (including tab, qualifier, and template prefixes) MUST invalidate proofs.
+	shared_cases := [
+		['union\tes_u { int i; float f; };', 'union\tes_u { int i; double d; };'],
+		['static constexpr int k_lim = 4;', 'static constexpr int k_lim = 8;'],
+		['inline constexpr int k_in = 1;', 'inline constexpr int k_in = 2;'],
+		['template<typename T> using es_alias = T*;', 'template<typename T> using es_alias = const T*;'],
+	]
+	for pair in shared_cases {
+		sv1 := '#ifndef ES_CUSTOM_STRUCT_H\n#define ES_CUSTOM_STRUCT_H\n${pair[0]}\nint es_custom_fn(void);\n#endif\n'
+		sv2 := '#ifndef ES_CUSTOM_STRUCT_H\n#define ES_CUSTOM_STRUCT_H\n${pair[1]}\nint es_custom_fn(void);\n#endif\n'
+		gs1 := build_g(types_v1, gdn_v1, sv1, cu_gdn, cu_gemv, gemv_v1)
+		gs2 := build_g(types_v1, gdn_v1, sv2, cu_gdn, cu_gemv, gemv_v1)
+		sh1, _ := gs1.cuda_proof_header_hash('tests/cuda/gdn/test_gdn.cu')
+		sh2, _ := gs2.cuda_proof_header_hash('tests/cuda/gdn/test_gdn.cu')
+		assert sh2 != sh1, 'editing shared decl split header MUST invalidate proofs: ${pair[0]}'
+	}
+
 	// Legacy unfiltered header hash promotes cleanly via promote_file_atomic.
 	leg_h := g1.cuda_proof_legacy_header_hash('tests/cuda/gdn/test_gdn.cu')
 	assert leg_h.len == 64 && leg_h != gdn_h1

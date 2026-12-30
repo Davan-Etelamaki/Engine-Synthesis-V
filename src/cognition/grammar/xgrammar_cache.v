@@ -70,55 +70,17 @@ pub fn (mut c CrossGrammarMaskCache) clear() {
 	c.collisions = 0
 }
 
-pub fn (mut c CrossGrammarMaskCache) get_verified(key string, source_eq string) ?[]u32 {
-	c.mu.@lock()
-	defer {
-		c.mu.unlock()
-	}
-	if words := c.entries[key] {
-		if source_eq.len > 0 {
-			stored := c.entry_sources[key] or { '' }
-			if stored != source_eq {
-				c.collisions++
-				c.misses++
-				return none
-			}
+fn (mut c CrossGrammarMaskCache) touch_lru_locked(key string) {
+	for i, k in c.order {
+		if k == key {
+			c.order.delete(i)
+			break
 		}
-		c.hits++
-		for i, k in c.order {
-			if k == key {
-				c.order.delete(i)
-				break
-			}
-		}
-		c.order << key
-		return words.clone()
-	}
-	c.misses++
-	return none
-}
-
-pub fn (mut c CrossGrammarMaskCache) put_verified(key string, source_eq string, words []u32) {
-	if key.len == 0 || c.max_entries <= 0 {
-		return
-	}
-	c.mu.@lock()
-	defer {
-		c.mu.unlock()
-	}
-	if key in c.entries {
-		for i, k in c.order {
-			if k == key {
-				c.order.delete(i)
-				break
-			}
-		}
-	}
-	c.entries[key] = words.clone()
-	if source_eq.len > 0 {
-		c.entry_sources[key] = source_eq
 	}
 	c.order << key
+}
+
+fn (mut c CrossGrammarMaskCache) evict_lru_locked() {
 	for c.order.len > c.max_entries {
 		evict := c.order[0]
 		c.order.delete(0)
@@ -128,11 +90,80 @@ pub fn (mut c CrossGrammarMaskCache) put_verified(key string, source_eq string, 
 }
 
 pub fn (mut c CrossGrammarMaskCache) get(key string) ?[]u32 {
-	return c.get_verified(key, '')
+	c.mu.@lock()
+	defer {
+		c.mu.unlock()
+	}
+	if words := c.entries[key] {
+		c.hits++
+		c.touch_lru_locked(key)
+		return words.clone()
+	}
+	c.misses++
+	return none
+}
+
+pub fn (mut c CrossGrammarMaskCache) get_verified(key string, source_eq string) ?[]u32 {
+	if source_eq.len == 0 {
+		return c.get(key)
+	}
+	c.mu.@lock()
+	defer {
+		c.mu.unlock()
+	}
+	if words := c.entries[key] {
+		stored := c.entry_sources[key] or { '' }
+		if stored != source_eq {
+			c.collisions++
+			c.misses++
+			return none
+		}
+		c.hits++
+		c.touch_lru_locked(key)
+		return words.clone()
+	}
+	c.misses++
+	return none
 }
 
 pub fn (mut c CrossGrammarMaskCache) put(key string, words []u32) {
-	c.put_verified(key, '', words)
+	if key.len == 0 || c.max_entries <= 0 {
+		return
+	}
+	c.mu.@lock()
+	defer {
+		c.mu.unlock()
+	}
+	if key in c.entries {
+		c.touch_lru_locked(key)
+	} else {
+		c.order << key
+	}
+	c.entries[key] = words.clone()
+	c.entry_sources.delete(key)
+	c.evict_lru_locked()
+}
+
+pub fn (mut c CrossGrammarMaskCache) put_verified(key string, source_eq string, words []u32) {
+	if source_eq.len == 0 {
+		c.put(key, words)
+		return
+	}
+	if key.len == 0 || c.max_entries <= 0 {
+		return
+	}
+	c.mu.@lock()
+	defer {
+		c.mu.unlock()
+	}
+	if key in c.entries {
+		c.touch_lru_locked(key)
+	} else {
+		c.order << key
+	}
+	c.entries[key] = words.clone()
+	c.entry_sources[key] = source_eq
+	c.evict_lru_locked()
 }
 
 // compute_vocab_signature computes a deterministic 64-bit FNV-1a signature over the
@@ -244,6 +275,24 @@ pub fn compile_active_mask_words_cached_sig(ctrl &DynamicTemplateController, voc
 	return cache.compile_active_mask_words_cached_sig(ctrl, vocab_strs, vocab_sig)
 }
 
+fn has_any_allowed_bit(words []u32) bool {
+	for w in words {
+		if w != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+fn active_mask_exact_source(ctrl &DynamicTemplateController, key string) string {
+	f := ctrl.current_field() or { return key }
+	mut enum_enc := []string{cap: f.enum_values.len}
+	for ev in f.enum_values {
+		enum_enc << '${ev.len}:${ev}'
+	}
+	return '${key}|enums=${f.enum_values.len}:${enum_enc.join('|')}|pat=${f.pattern.len}:${f.pattern}'
+}
+
 pub fn (mut c CrossGrammarMaskCache) compile_active_mask_words_cached_sig(ctrl &DynamicTemplateController, vocab_strs []string, vocab_sig u64) []u32 {
 	if !ctrl.active || ctrl.complete || ctrl.active_syntax == .qwen_xml {
 		return []u32{}
@@ -252,11 +301,17 @@ pub fn (mut c CrossGrammarMaskCache) compile_active_mask_words_cached_sig(ctrl &
 	if key.len == 0 {
 		return compile_active_mask_words(ctrl, vocab_strs)
 	}
-	if cached := c.get(key) {
+	exact_src := active_mask_exact_source(ctrl, key)
+	if cached := c.get_verified(key, exact_src) {
 		return cached
 	}
 	words := compile_active_mask_words(ctrl, vocab_strs)
-	c.put(key, words)
+	if !has_any_allowed_bit(words) {
+		eprintln('[xgrammar_cache] warn=empty_allowed_mask active_field=${ctrl.field_idx} vocab=${vocab_strs.len}')
+	}
+	// Cache verified empty masks too under exact_src so unsatisfiable schemas cannot
+	// trigger repeated full-vocab recompile DoS on every decode step.
+	c.put_verified(key, exact_src, words)
 	return words
 }
 
@@ -328,18 +383,22 @@ pub fn single_token_bitmask_words(vocab_size int, token_id int) []u32 {
 
 // compile_gbnf_mask_words_cached computes or retrieves the vocabulary bitmask for
 // `(g, st)` using forced-token fast path, CrossGrammarMaskCache, and TokenizerPrefixTree DFS.
+fn append_u32_le(mut dst []u8, v int) {
+	u := u32(v)
+	dst << u8(u & 0xff)
+	dst << u8((u >> 8) & 0xff)
+	dst << u8((u >> 16) & 0xff)
+	dst << u8((u >> 24) & 0xff)
+}
+
 fn gbnf_state_exact_key(st GbnfState) string {
-	mut sb := []u8{cap: st.stacks.len * 16 + 8}
+	mut sb := []u8{cap: st.stacks.len * 32 + 8}
 	for stack in st.stacks {
-		sb << u8(stack.len & 0xff)
-		sb << u8((stack.len >> 8) & 0xff)
+		append_u32_le(mut sb, stack.len)
 		for frame in stack {
-			sb << u8(frame.rule_id & 0xff)
-			sb << u8((frame.rule_id >> 8) & 0xff)
-			sb << u8(frame.alt_idx & 0xff)
-			sb << u8((frame.alt_idx >> 8) & 0xff)
-			sb << u8(frame.elem_idx & 0xff)
-			sb << u8((frame.elem_idx >> 8) & 0xff)
+			append_u32_le(mut sb, frame.rule_id)
+			append_u32_le(mut sb, frame.alt_idx)
+			append_u32_le(mut sb, frame.elem_idx)
 		}
 		sb << u8(0xff)
 	}
@@ -391,6 +450,8 @@ pub fn compile_gbnf_mask_words_cached(g &GbnfGrammar, st GbnfState, trie &Tokeni
 	if mask_guard.observe_mask_words(words) {
 		eprintln('[xgrammar_cache] warn=${mask_guard.reason} root=${g.root_id} vocab=${vocab_strs.len}')
 	}
+	// Cache verified empty masks under exact_src to prevent repeated full-vocab recompile
+	// DoS on dead-end GBNF states; callers still observe the all-zero mask fail-closed.
 	cache.put_verified(key, exact_src, words)
 	return words
 }

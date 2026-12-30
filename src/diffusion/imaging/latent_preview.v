@@ -65,6 +65,35 @@ pub:
 	nonfinite_count int
 }
 
+// clamp_linear_bt709_gamut projects out-of-gamut linear RGB toward Rec. 709 neutral gray
+// along the constant-luminance ray so saturated latents avoid per-channel hue shift.
+fn clamp_linear_bt709_gamut(r f64, g f64, b f64) (f64, f64, f64) {
+	if math.is_nan(r) || math.is_nan(g) || math.is_nan(b) || math.is_inf(r, 0) || math.is_inf(g, 0) || math.is_inf(b, 0) {
+		return 0.0, 0.0, 0.0
+	}
+	if r >= 0.0 && r <= 1.0 && g >= 0.0 && g <= 1.0 && b >= 0.0 && b <= 1.0 {
+		return r, g, b
+	}
+	luma := clamp_f64_01(0.2126 * r + 0.7152 * g + 0.0722 * b)
+	mut t := 1.0
+	for c in [r, g, b] {
+		d := c - luma
+		if d > 1e-12 && c > 1.0 {
+			cand := (1.0 - luma) / d
+			if cand < t {
+				t = cand
+			}
+		} else if d < -1e-12 && c < 0.0 {
+			cand := -luma / d
+			if cand < t {
+				t = cand
+			}
+		}
+	}
+	t = clamp_f64_01(t)
+	return clamp_f64_01(luma + t * (r - luma)), clamp_f64_01(luma + t * (g - luma)), clamp_f64_01(luma + t * (b - luma))
+}
+
 // render_latent_preview_ex projects an NCHW latent tensor [ch, h, w] to an
 // RGB preview PNG (base64) using box-area downsampling and records any non-finite elements.
 pub fn render_latent_preview_ex(latent []f32, ch int, h int, w int, max_side int) !LatentPreviewResult {
@@ -134,10 +163,11 @@ pub fn render_latent_preview_ex(latent []f32, ch int, h int, w int, max_side int
 				}
 			}
 			inv_area := 1.0 / area
+			cr, cg, cb := clamp_linear_bt709_gamut(r * inv_area * 0.5 + 0.5, g * inv_area * 0.5 + 0.5, b * inv_area * 0.5 + 0.5)
 			db := dst_row + ox * 3
-			rgb[db] = core.clamp_u8_f64((r * inv_area * 0.5 + 0.5) * 255.0)
-			rgb[db + 1] = core.clamp_u8_f64((g * inv_area * 0.5 + 0.5) * 255.0)
-			rgb[db + 2] = core.clamp_u8_f64((b * inv_area * 0.5 + 0.5) * 255.0)
+			rgb[db] = core.clamp_u8_f64(cr * 255.0)
+			rgb[db + 1] = core.clamp_u8_f64(cg * 255.0)
+			rgb[db + 2] = core.clamp_u8_f64(cb * 255.0)
 		}
 	}
 	png_bytes := encode_png(rgb, out_w, out_h, 3)!

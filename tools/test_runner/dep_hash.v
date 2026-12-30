@@ -350,8 +350,7 @@ fn extract_c_dep_meta(data []u8, collect_es bool) DepFileMeta {
 		if bc == 0 && !has_shared_decls {
 			if guard_name.len == 0 && trimmed.starts_with('#ifndef ') {
 				guard_name = trimmed[8..].trim_space().split(' ')[0].clone()
-			} else if trimmed.starts_with('typedef ') || trimmed.starts_with('struct ')
-				|| trimmed.starts_with('enum ') {
+			} else if line_has_shared_c_decl(trimmed) {
 				has_shared_decls = true
 			} else if trimmed.starts_with('#define ') {
 				def_name := trimmed[8..].trim_space().split(' ')[0].split('\t')[0].split('(')[0]

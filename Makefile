@@ -1,23 +1,44 @@
-V ?= $(shell command -v v 2>/dev/null || echo $(HOME)/.local/bin/v)
+ifeq ($(origin V),undefined)
+V := $(shell command -v v 2>/dev/null || echo $(HOME)/.local/bin/v)
+endif
 CC ?= gcc
-CCACHE ?= $(shell command -v ccache 2>/dev/null)
-LLD_FLAG := $(shell command -v ld.lld >/dev/null 2>&1 && echo -Xcompiler -fuse-ld=lld -Xlinker --icf=safe)
-CC_LLD_FLAG := $(shell command -v ld.lld >/dev/null 2>&1 && echo -fuse-ld=lld -Wl,--icf=safe)
+ifeq ($(origin CCACHE),undefined)
+CCACHE := $(shell command -v ccache 2>/dev/null)
+endif
+HOST_LD := $(shell if command -v mold >/dev/null 2>&1; then echo mold; elif command -v ld.lld >/dev/null 2>&1; then echo lld; fi)
+HOST_HARDEN_LDFLAGS := -Wl,-z,relro,-z,now
+NVCC_HARDEN_LDFLAGS := -Xlinker -z -Xlinker relro -Xlinker -z -Xlinker now
+ifeq ($(HOST_LD),mold)
+LLD_FLAG := -Xcompiler -fuse-ld=mold
+CC_LLD_FLAG := -fuse-ld=mold
+else ifeq ($(HOST_LD),lld)
+LLD_FLAG := -Xcompiler -fuse-ld=lld -Xlinker --icf=safe
+CC_LLD_FLAG := -fuse-ld=lld -Wl,--icf=safe
+else
+LLD_FLAG :=
+CC_LLD_FLAG :=
+endif
 ifneq (,$(filter sccache,$(notdir $(CCACHE))))
 $(error sccache is rejected for NVCC builds; unset CCACHE or set CCACHE=ccache)
 endif
 V_PROD_CC := $(shell if command -v clang-23 >/dev/null 2>&1; then echo clang-23; elif command -v clang >/dev/null 2>&1; then echo clang; elif command -v gcc-15 >/dev/null 2>&1; then echo gcc-15; elif command -v gcc-14 >/dev/null 2>&1; then echo gcc-14; else echo gcc; fi)
 export V_C_ERROR_BUG_REPORT_DISABLED := 1
 NVCC_THREADS ?= 1
-JOBS ?= $(shell bash -c 'source scripts/lib/verify_cov/cpu_budget.sh && esv_make_jobs' 2>/dev/null || echo 4)
+ifeq ($(origin JOBS),undefined)
+JOBS := $(shell bash -c 'source scripts/lib/verify_cov/cpu_budget.sh && esv_make_jobs' 2>/dev/null || echo 4)
+endif
 ifeq ($(MAKELEVEL),0)
 MAKEFLAGS += -j$(JOBS)
 endif
-NVCC ?= $(shell if [ -x /usr/local/cuda-13.5/bin/nvcc ]; then echo /usr/local/cuda-13.5/bin/nvcc; elif [ -x /usr/local/cuda-13.4/bin/nvcc ]; then echo /usr/local/cuda-13.4/bin/nvcc; elif [ -x /usr/local/cuda/bin/nvcc ]; then echo /usr/local/cuda/bin/nvcc; else command -v nvcc; fi)
+ifeq ($(origin NVCC),undefined)
+NVCC := $(shell if [ -x /usr/local/cuda-13.5/bin/nvcc ]; then echo /usr/local/cuda-13.5/bin/nvcc; elif [ -x /usr/local/cuda-13.4/bin/nvcc ]; then echo /usr/local/cuda-13.4/bin/nvcc; elif [ -x /usr/local/cuda/bin/nvcc ]; then echo /usr/local/cuda/bin/nvcc; else command -v nvcc; fi)
+endif
 ifneq (,$(filter sccache,$(notdir $(firstword $(NVCC)))))
 $(error sccache wrapper is rejected in NVCC='$(NVCC)'; set NVCC directly to nvcc)
 endif
-CUOBJDUMP ?= $(shell nvcc_dir=$$(dirname "$$(command -v $(NVCC) 2>/dev/null || echo $(NVCC))"); if [ -x "$$nvcc_dir/cuobjdump" ]; then echo "$$nvcc_dir/cuobjdump"; else command -v cuobjdump; fi)
+ifeq ($(origin CUOBJDUMP),undefined)
+CUOBJDUMP := $(shell nvcc_dir=$$(dirname "$$(command -v $(NVCC) 2>/dev/null || echo $(NVCC))"); if [ -x "$$nvcc_dir/cuobjdump" ]; then echo "$$nvcc_dir/cuobjdump"; else command -v cuobjdump; fi)
+endif
 
 SHM_WRITABLE := $(shell [ -w /dev/shm ] && echo 1)
 ifeq ($(SHM_WRITABLE),1)
@@ -25,7 +46,8 @@ export TMPDIR := /dev/shm/es_nvcc_tmp_$(USER)
 export CCACHE_TEMPDIR := /dev/shm/es_ccache_tmp_$(USER)
 endif
 
-CUDA_ARCH ?= $(shell \
+ifeq ($(origin CUDA_ARCH),undefined)
+CUDA_ARCH := $(shell \
 	if [ -s .cuda_arch ]; then \
 		tr '\r\n' '  ' < .cuda_arch | xargs; \
 	elif [ -r /proc/device-tree/compatible ] && tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null | grep -qi 'tegra234'; then \
@@ -46,6 +68,7 @@ CUDA_ARCH ?= $(shell \
 			echo sm_89; \
 		fi; \
 	fi)
+endif
 CUDA_GENCODE := $(foreach arch,$(CUDA_ARCH),-gencode arch=compute_$(patsubst sm_%,%,$(if $(filter sm_120,$(arch)),sm_120a,$(arch))),code=$(if $(filter sm_120,$(arch)),sm_120a,$(arch)))
 
 ORIN_EMBED_ONLY ?= 0
@@ -117,7 +140,12 @@ CUDA_TEST_DEPS := $(CUDA_TEST_OBJS:.o=.d)
 .SECONDARY: $(CUDA_TEST_OBJS)
 CUDA_DEPS := $(CUDA_OBJS:.o=.d) $(C_EXTRA_OBJS:.o=.d) $(CPU_ISA_DEPS)
 ES_KERNEL_HDRS := $(wildcard kernels/include/es_kernels/*.h) $(wildcard kernels/include/es_kernels/detail/*.h)
-CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror=switch -Werror=return-type -Wframe-larger-than=32768
+V_PROD_OPT ?= -O1
+_FORTIFY_CHECK := $(shell $(CC) -O2 -dM -E - </dev/null 2>/dev/null | grep -q '_FORTIFY_SOURCE' && echo C_HAS || echo C_ADD)
+C_FORTIFY_FLAG := $(if $(filter C_ADD,$(_FORTIFY_CHECK)),-D_FORTIFY_SOURCE=2,)
+# V 0.5.3 emits fprintf/printf prototypes that break under glibc <bits/stdio2.h> _FORTIFY_SOURCE macros.
+HOST_HARDEN_CFLAGS := -fstack-protector-strong
+CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror=switch -Werror=return-type -Wframe-larger-than=32768 -fstack-protector-strong $(C_FORTIFY_FLAG) -Wsign-compare -Wshadow
 CPU_ORACLE_FLAGS ?= -fno-fast-math -ffp-contract=off
 CUDA_PARITY_FLAGS ?= -ftz=false
 CUDA_ARCH_DEFS := $(if $(filter sm_87,$(CUDA_ARCH)),-DES_HAS_SM87=1,) $(if $(filter sm_89,$(CUDA_ARCH)),-DES_HAS_SM89=1,) $(if $(filter sm_120,$(CUDA_ARCH)),-DES_HAS_SM120=1,)
@@ -137,18 +165,17 @@ src/server/admin/admin_assets.v: web/admin.html web/admin.js $(shell find web/ad
 V_CACHE_BASE := $(if $(filter 1,$(SHM_WRITABLE)),/dev/shm,$(if $(TMPDIR),$(TMPDIR),/tmp))
 V_CACHE_DIR ?= $(V_CACHE_BASE)/es_vcache_$(USER)
 ENABLE_LTO ?= 0
-V_PROD_OPT ?= -O1
 V_PROD_INLINE_FLAG := $(if $(filter clang clang-23 aoc,$(notdir $(V_PROD_CC))),-mllvm -inline-threshold=75,)
 V_PROD_WARN_FLAG := $(if $(filter clang clang-23 aoc,$(notdir $(V_PROD_CC))),-Wno-incompatible-pointer-types,)
-V_PROD_ARCH_FLAG ?= $(if $(filter x86_64,$(shell uname -m)),-march=x86-64-v3 -mno-avx512f,)
+V_PROD_ARCH_FLAG ?= $(if $(filter x86_64,$(HOST_ARCH)),-march=x86-64-v3 -mno-avx512f,)
 LTO_FLAG := $(if $(filter 1,$(ENABLE_LTO)),-flto=auto,)
 V_PROD_CHUNKS ?= 64
-V_PROD_FLAGS ?= -cc $(V_PROD_CC) -no-prod-options -cflags "$(strip $(V_PROD_OPT) $(V_PROD_INLINE_FLAG) $(V_PROD_WARN_FLAG) $(V_PROD_ARCH_FLAG) $(LTO_FLAG) $(CC_LLD_FLAG))"
+V_PROD_FLAGS ?= -cc $(V_PROD_CC) -no-prod-options -cflags "$(strip $(V_PROD_OPT) $(V_PROD_INLINE_FLAG) $(V_PROD_WARN_FLAG) $(V_PROD_ARCH_FLAG) $(HOST_HARDEN_CFLAGS) $(LTO_FLAG) $(CC_LLD_FLAG) $(HOST_HARDEN_LDFLAGS))"
 V_DEV_FLAGS ?= -cc tcc
 
 V_FLAGS_STAMP := build/.vflags
 V_SRCS_LIST_SHA := build/.v_srcs.sha256
-V_STAMP_VAL := $(shell printf '%s\n' '$(V_PROD_OPT)' '$(V_PROD_ARCH_FLAG)' '$(V_PROD_CC)' '$(ENABLE_LTO)' '$(V_PROD_CHUNKS)' '$(sort $(V_SRCS))' | sha256sum | awk '{print $$1}')
+V_STAMP_VAL := $(shell printf '%s\n' '$(V_PROD_OPT)' '$(V_PROD_ARCH_FLAG)' '$(V_PROD_CC)' '$(HOST_HARDEN_CFLAGS)' '$(HOST_HARDEN_LDFLAGS)' '$(HOST_LD)' '$(ENABLE_LTO)' '$(V_PROD_CHUNKS)' '$(sort $(V_SRCS))' | sha256sum | awk '{print $$1}')
 V_SRCS_SHA_VAL := $(shell printf '%s\n' $(sort $(V_SRCS)) | sha256sum | awk '{print $$1}')
 _es_v_stamp_init := $(shell mkdir -p build; \
 	upd() { f="$$1"; v="$$2"; printf '%s\n' "$$v" > "$$f.cand"; \
@@ -158,9 +185,9 @@ _es_v_stamp_init := $(shell mkdir -p build; \
 	upd "$(V_FLAGS_STAMP)" "$(V_STAMP_VAL)"; \
 	upd "$(V_SRCS_LIST_SHA)" "$(V_SRCS_SHA_VAL)")
 
-bin/prod-pcc: tools/prod_pcc/*.v
+bin/prod-pcc: tools/prod_pcc/*.v $(V_FLAGS_STAMP)
 	@mkdir -p bin "$(V_CACHE_DIR)"
-	@tmp="$@.tmp.$$$$"; trap 'rm -f "$$tmp"' EXIT INT TERM; V3CACHE="$(V_CACHE_DIR)" $(V) -prod -cc $(V_PROD_CC) -no-prod-options -cflags "$(strip $(V_PROD_OPT) $(V_PROD_WARN_FLAG) $(V_PROD_ARCH_FLAG) $(CC_LLD_FLAG))" -o "$$tmp" tools/prod_pcc && mv -Tf "$$tmp" $@
+	@tmp="$@.tmp.$$$$"; trap 'rm -f "$$tmp"' EXIT INT TERM; V3CACHE="$(V_CACHE_DIR)" $(V) -prod -cc $(V_PROD_CC) -no-prod-options -cflags "$(strip $(V_PROD_OPT) $(V_PROD_WARN_FLAG) $(V_PROD_ARCH_FLAG) $(HOST_HARDEN_CFLAGS) $(CC_LLD_FLAG) $(HOST_HARDEN_LDFLAGS))" -o "$$tmp" tools/prod_pcc && mv -Tf "$$tmp" $@
 
 $(OUT_BIN): $(V_SRCS) $(ES_KERNEL_HDRS) $(CPU_KERNEL_SRCS) $(CPU_KERNEL_HDRS) v.mod $(SRC_C_HDRS) $(REF_CUDA_HDRS) $(V_FLAGS_STAMP) src/server/admin/admin_assets.v bin/prod-pcc | bin/libes_kernels.so
 	@mkdir -p bin "$(V_CACHE_DIR)" "$(V_CACHE_DIR)/cproj_cache"
@@ -641,7 +668,7 @@ bin/libes_kernels_stub.so: $(ARCH_SO)
 	@tmp="build/stub/es_stub.c"; tmp_so="$@.tmp.$$$$"; trap 'rm -f "$$tmp" "$$tmp_so"' EXIT; \
 	printf '/* auto-generated ABI stub */\n' > "$$tmp"; \
 	nm -D --defined-only --without-symbol-versions $< | awk '$$2=="T" && $$3 ~ /^es_/{printf "void %s(void) {}\n", $$3}' | sort -u >> "$$tmp"; \
-	$(CC) -std=c11 -O0 -shared -fPIC $(CC_LLD_FLAG) -Wl,-soname,libes_kernels.so "$$tmp" -o "$$tmp_so" && mv -Tf "$$tmp_so" $@
+	$(CC) -std=c11 -O0 -shared -fPIC $(CC_LLD_FLAG) $(HOST_HARDEN_LDFLAGS) -Wl,-soname,libes_kernels.so "$$tmp" -o "$$tmp_so" && mv -Tf "$$tmp_so" $@
 
 build-cuda-all:
 	$(MAKE) build-cuda CUDA_ARCH="sm_87 sm_89 sm_120"
@@ -656,7 +683,7 @@ CPU_AVX2_FLAGS_STAMP := $(CPU_AVX2_DIR)/.cflags
 CPU_SCALAR_FLAGS_STAMP := $(CPU_SCALAR_DIR)/.cflags
 CUDA_STAMP_VAL := $(NVCC) -O3 -std=c++20 -Xcompiler -fPIC,-pipe $(CUDA_ARCH_DEFS) $(CUDA_DEBUG_STRIP_FLAG) $(CUDA_EXTRA_FLAGS) $(CUDA_PTXAS_FLAGS) $(CUDA_GENCODE) -I kernels/include -I kernels/cuda
 C_STAMP_VAL := $(CC) $(CFLAGS) -fPIC -I kernels/include -I kernels/cuda
-LD_STAMP_VAL := $(NVCC) --shared -Xcompiler -fPIC $(LLD_FLAG) $(CUDA_GENCODE) -lcublas
+LD_STAMP_VAL := $(NVCC) --shared -Xcompiler -fPIC $(LLD_FLAG) $(NVCC_HARDEN_LDFLAGS) $(CUDA_GENCODE) -lcublas
 CPU_AVX2_STAMP_VAL := $(CC) $(CFLAGS) -fPIC $(CPU_AVX2_ISA_FLAGS) -I kernels/include -I kernels/cpu
 CPU_SCALAR_STAMP_VAL := $(CC) $(CFLAGS) -fPIC $(CPU_SCALAR_ISA_FLAGS) -I kernels/include -I kernels/cpu
 _es_stamp_init := $(shell mkdir -p "$(OBJ_DIR)" "$(CPU_AVX2_DIR)" "$(CPU_SCALAR_DIR)"; \
@@ -746,9 +773,9 @@ $(ARCH_SO): $(CUDA_OBJS) $(C_EXTRA_OBJS) $(LD_FLAGS_STAMP)
 	@mkdir -p build $(LIB_DIR) $(TMPDIR) $(CCACHE_TEMPDIR)
 	@tmp="$@.tmp.$$$$"; trap 'rm -f "$$tmp"' EXIT; \
 	if command -v flock >/dev/null 2>&1; then \
-		flock -w 30 build/.link_slot.lock $(NVCC) --shared -Xcompiler -fPIC $(LLD_FLAG) $(CUDA_GENCODE) $(CUDA_OBJS) $(C_EXTRA_OBJS) -lcublas -o "$$tmp"; \
+		flock -w 30 build/.link_slot.lock $(NVCC) --shared -Xcompiler -fPIC $(LLD_FLAG) $(NVCC_HARDEN_LDFLAGS) $(CUDA_GENCODE) $(CUDA_OBJS) $(C_EXTRA_OBJS) -lcublas -o "$$tmp"; \
 	else \
-		$(NVCC) --shared -Xcompiler -fPIC $(LLD_FLAG) $(CUDA_GENCODE) $(CUDA_OBJS) $(C_EXTRA_OBJS) -lcublas -o "$$tmp"; \
+		$(NVCC) --shared -Xcompiler -fPIC $(LLD_FLAG) $(NVCC_HARDEN_LDFLAGS) $(CUDA_GENCODE) $(CUDA_OBJS) $(C_EXTRA_OBJS) -lcublas -o "$$tmp"; \
 	fi && mv -Tf "$$tmp" $@
 	@bash scripts/lib/verify_cov/process_bench.sh --merge-compile-weights "$(COMPILE_WEIGHTS_JSON)" "$(OBJ_DIR)"
 	@if command -v objdump >/dev/null 2>&1; then \
@@ -861,7 +888,7 @@ $(CUDA_TEST_DIR)/%.o: tests/cuda/%.cu
 
 $(CUDA_TEST_DIR)/%: $(CUDA_TEST_DIR)/%.o | bin/libes_kernels.so
 	@mkdir -p $(dir $@) $(TMPDIR) $(CCACHE_TEMPDIR)
-	@tmp="$@.tmp.$$$$"; trap 'rm -f "$$tmp"' EXIT; $(NVCC) $(LLD_FLAG) $(CUDA_GENCODE) $< -L bin -les_kernels -Xlinker -rpath,$(CURDIR)/bin -lcublas -lcublasLt -o "$$tmp" && mv -f "$$tmp" $@
+	@tmp="$@.tmp.$$$$"; trap 'rm -f "$$tmp"' EXIT; $(NVCC) $(LLD_FLAG) $(NVCC_HARDEN_LDFLAGS) $(CUDA_GENCODE) $< -L bin -les_kernels -Xlinker -rpath,$(CURDIR)/bin -lcublas -lcublasLt -o "$$tmp" && mv -f "$$tmp" $@
 
 test-cuda-build-single: $(CUDA_TEST_BINS)
 
@@ -1109,7 +1136,7 @@ _verify-fast-run:
 			printf \"%s\n\" $$v_gpu_tests | xargs -P 1 -I{} env V3CACHE=\"$$vcache\" \"$$vbin\" -path \"src:tools:@vlib:@vmodules\" -d cuda -check {} \
 		"; \
 		wait "$${vf_pids[@]}"; \
-	' _ "$$logd" "$(CURDIR)" "$(JOBS)" "$(CUDA_ARCH)" "$(ARCH_SO)" "$(NVCC)" "$(NVCC_THREADS)" "$(CCACHE)" "$(CUDA_GENCODE)" "$(LLD_FLAG)" "$(V)" "$(CUDA_TEST_DIR)" "$(V_GPU_TEST_SRCS)" "$$vbase/es_vcache_$(USER)"; \
+	' _ "$$logd" "$(CURDIR)" "$(JOBS)" "$(CUDA_ARCH)" "$(ARCH_SO)" "$(NVCC)" "$(NVCC_THREADS)" "$(CCACHE)" "$(CUDA_GENCODE)" "$(LLD_FLAG) $(NVCC_HARDEN_LDFLAGS)" "$(V)" "$(CUDA_TEST_DIR)" "$(V_GPU_TEST_SRCS)" "$$vbase/es_vcache_$(USER)"; \
 	outer_rc=$$?; \
 	set -e; \
 	t1=$$(date +%s); \

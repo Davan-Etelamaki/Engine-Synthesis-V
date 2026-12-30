@@ -4,10 +4,12 @@ module admin
 
 import config
 import contracts
+import math
 import os
 import scheduler
 import server.infra
 import strconv
+import strings
 import sys
 
 // sched_metrics_to_infra projects scheduler.SchedulerMetrics onto the narrow
@@ -405,4 +407,260 @@ pub fn invalidate_evicted_dsa_pages(mut pt_ref scheduler.PageTable, mut sched_re
 		}
 	}
 	return invalidated_nodes
+}
+
+// ============================================================================
+// Multi-Window Burn-Rate SLOs (SRE Workbook Table 5-8) & Fixed-Bucket Histograms
+// ============================================================================
+
+pub const slo_bucket_sec = i64(300)
+pub const slo_bucket_count = 864 // 3d = 72h = 864 * 5m buckets (flat fixed buffer)
+pub const slo_error_budget_rate = 0.001 // 99.9% SLO availability target
+pub const slo_heartbeat_stale_sec = i64(300)
+
+const slo_itl_bounds = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0]!
+const slo_queue_bounds = [0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0]!
+
+struct SloBucket {
+mut:
+	bucket_idx i64
+	total      u64
+	errors     u64
+}
+
+pub struct SloRuleStatus {
+pub:
+	name           string
+	severity       string
+	long_window    string
+	short_window   string
+	threshold      f64
+	for_sec        i64
+	long_burn      f64
+	short_burn     f64
+	breach_since_s i64
+	firing         bool
+}
+
+pub struct SloBurnSnapshot {
+pub:
+	rules             [3]SloRuleStatus
+	heartbeat_stale   bool
+	heartbeat_missing bool
+	heartbeat_age_s   i64
+	total_requests    u64
+	total_errors      u64
+}
+
+// SloBurnState tracks fixed-memory 5m ring buckets for 1h/5m @ 14.4x,
+// 6h/30m @ 6x, and 3d/6h @ 1x burn-rate alerting with for: hysteresis
+// and monotonic telemetry-sequence missing-heartbeat detection.
+pub struct SloBurnState {
+pub mut:
+	buckets          [slo_bucket_count]SloBucket
+	breach_since_s   [3]i64
+	started_at_s     i64
+	max_seen_s       i64
+	last_heartbeat_s i64
+	last_tel_seq     u64
+	total_requests   u64
+	total_errors     u64
+}
+
+fn is_finite_nonneg(v f64) bool {
+	return v >= 0.0 && !math.is_nan(v) && !math.is_inf(v, 0)
+}
+
+fn observe_fixed_hist(mut buckets [8]u64, sum f64, count u64, bounds [8]f64, val f64) (f64, u64) {
+	if !is_finite_nonneg(val) {
+		return sum, count
+	}
+	next_sum := sum + val
+	if !is_finite_nonneg(next_sum) {
+		return sum, count
+	}
+	for i, b in bounds {
+		if val <= b {
+			buckets[i]++
+		}
+	}
+	return next_sum, count + 1
+}
+
+fn write_fixed_hist_prometheus(mut sb strings.Builder, metric string, help string, bounds [8]f64, buckets [8]u64, sum f64, count u64) {
+	sb.write_string('# HELP ${metric} ${help}\n')
+	sb.write_string('# TYPE ${metric} histogram\n')
+	for i, b in bounds {
+		sb.write_string('${metric}_bucket{le="${b:.3f}"} ${buckets[i]}\n')
+	}
+	sb.write_string('${metric}_bucket{le="+Inf"} ${count}\n')
+	sb.write_string('${metric}_sum ${sum:.6f}\n')
+	sb.write_string('${metric}_count ${count}\n')
+}
+
+const slo_max_forward_skew_sec = i64(30) * 86400
+
+pub fn (mut st SloBurnState) record_outcome(now_s i64, is_error bool) {
+	if now_s <= 0 {
+		return
+	}
+	if st.started_at_s == 0 {
+		st.started_at_s = now_s
+	}
+	if st.max_seen_s > 0 && now_s > st.max_seen_s + slo_max_forward_skew_sec {
+		return
+	}
+	if now_s > st.max_seen_s {
+		st.max_seen_s = now_s
+	}
+	bidx := now_s / slo_bucket_sec
+	slot := int(bidx % i64(slo_bucket_count))
+	if st.buckets[slot].bucket_idx != bidx {
+		st.buckets[slot] = SloBucket{
+			bucket_idx: bidx
+		}
+	}
+	st.buckets[slot].total++
+	st.total_requests++
+	if is_error {
+		st.buckets[slot].errors++
+		st.total_errors++
+	}
+}
+
+pub fn (mut st SloBurnState) record_heartbeat(now_s i64, tel_seq u64) {
+	if now_s <= 0 || tel_seq == 0 {
+		return
+	}
+	if st.started_at_s == 0 {
+		st.started_at_s = now_s
+	}
+	// Monotonic telemetry seq always refreshes last_heartbeat_s (even after a backward clock step).
+	if st.last_heartbeat_s == 0 || tel_seq > st.last_tel_seq {
+		st.last_tel_seq = tel_seq
+		st.last_heartbeat_s = now_s
+	}
+}
+
+fn (st &SloBurnState) window_burn_rate(now_s i64, cur_bidx i64, window_buckets int) f64 {
+	if window_buckets <= 0 || slo_error_budget_rate <= 0.0 {
+		return 0.0
+	}
+	// Sliding partial-bucket overlap prevents a burn-rate cliff to 0.0 right at :00
+	// boundaries before new samples arrive in the brand-new 5m bucket.
+	elapsed_in_cur := if now_s >= 0 { now_s % slo_bucket_sec } else { i64(0) }
+	tail_weight := f64(slo_bucket_sec - elapsed_in_cur) / f64(slo_bucket_sec)
+	mut tot_w := 0.0
+	mut errs_w := 0.0
+	for off := 0; off <= window_buckets && off < slo_bucket_count; off++ {
+		bidx := cur_bidx - i64(off)
+		if bidx < 0 {
+			break
+		}
+		w := if off == window_buckets { tail_weight } else { 1.0 }
+		if w <= 0.0 {
+			continue
+		}
+		slot := int(bidx % i64(slo_bucket_count))
+		b := st.buckets[slot]
+		if b.bucket_idx == bidx {
+			tot_w += f64(b.total) * w
+			errs_w += f64(b.errors) * w
+		}
+	}
+	if tot_w <= 0.0 {
+		return 0.0
+	}
+	burn := (errs_w / tot_w) / slo_error_budget_rate
+	return if math.is_nan(burn) || math.is_inf(burn, 0) { 0.0 } else { burn }
+}
+
+fn (mut st SloBurnState) eval_rule(idx int, now_s i64, cur_bidx i64, name string, severity string, long_label string, short_label string, long_buckets int, short_buckets int, threshold f64, for_sec i64) SloRuleStatus {
+	long_burn := st.window_burn_rate(now_s, cur_bidx, long_buckets)
+	short_burn := st.window_burn_rate(now_s, cur_bidx, short_buckets)
+	breached := long_burn > threshold && short_burn > threshold
+	if breached {
+		if st.breach_since_s[idx] == 0 || now_s < st.breach_since_s[idx] {
+			st.breach_since_s[idx] = now_s
+		}
+	} else {
+		st.breach_since_s[idx] = 0
+	}
+	since := st.breach_since_s[idx]
+	firing := since > 0 && now_s >= since && (now_s - since) >= for_sec
+	return SloRuleStatus{
+		name:           name
+		severity:       severity
+		long_window:    long_label
+		short_window:   short_label
+		threshold:      threshold
+		for_sec:        for_sec
+		long_burn:      long_burn
+		short_burn:     short_burn
+		breach_since_s: since
+		firing:         firing
+	}
+}
+
+pub fn (mut st SloBurnState) evaluate(now_s i64) SloBurnSnapshot {
+	eff_now := if now_s > 0 { now_s } else { i64(0) }
+	if eff_now > 0 && st.started_at_s == 0 {
+		st.started_at_s = eff_now
+	}
+	if st.max_seen_s > 0 && eff_now > st.max_seen_s + slo_max_forward_skew_sec {
+		return SloBurnSnapshot{
+			heartbeat_stale:   false
+			heartbeat_missing: false
+			heartbeat_age_s:   0
+			total_requests:    st.total_requests
+			total_errors:      st.total_errors
+		}
+	}
+	cur_bidx := eff_now / slo_bucket_sec
+	r0 := st.eval_rule(0, eff_now, cur_bidx, '1h_5m', 'page', '1h', '5m', 12, 1, 14.4, 120)
+	r1 := st.eval_rule(1, eff_now, cur_bidx, '6h_30m', 'page', '6h', '30m', 72, 6, 6.0, 300)
+	r2 := st.eval_rule(2, eff_now, cur_bidx, '3d_6h', 'ticket', '3d', '6h', 864, 72, 1.0, 900)
+	// Do not false-fire heartbeat_missing during cold-boot grace window (first 300s).
+	hb_missing := st.last_heartbeat_s == 0 && st.started_at_s > 0 && eff_now >= st.started_at_s
+		&& (eff_now - st.started_at_s) >= slo_heartbeat_stale_sec
+	hb_age := if st.last_heartbeat_s > 0 && eff_now >= st.last_heartbeat_s {
+		eff_now - st.last_heartbeat_s
+	} else {
+		i64(0)
+	}
+	hb_stale := st.last_heartbeat_s > 0 && hb_age > slo_heartbeat_stale_sec
+	return SloBurnSnapshot{
+		rules:             [r0, r1, r2]!
+		heartbeat_stale:   hb_stale
+		heartbeat_missing: hb_missing
+		heartbeat_age_s:   hb_age
+		total_requests:    st.total_requests
+		total_errors:      st.total_errors
+	}
+}
+
+pub fn render_slo_prometheus(snap &SloBurnSnapshot) string {
+	mut sb := strings.new_builder(512)
+	sb.write_string('# HELP es_slo_burn_rate Multi-window error-budget burn rate (SRE Workbook Table 5-8)\n')
+	sb.write_string('# TYPE es_slo_burn_rate gauge\n')
+	sb.write_string('# HELP es_slo_burn_alert Multi-window burn-rate alert firing state after for: hysteresis\n')
+	sb.write_string('# TYPE es_slo_burn_alert gauge\n')
+	for r in snap.rules {
+		sb.write_string('es_slo_burn_rate{window="${r.name}",severity="${r.severity}",span="long"} ${r.long_burn:.4f}\n')
+		sb.write_string('es_slo_burn_rate{window="${r.name}",severity="${r.severity}",span="short"} ${r.short_burn:.4f}\n')
+		alert_i := if r.firing { 1 } else { 0 }
+		sb.write_string('es_slo_burn_alert{window="${r.name}",severity="${r.severity}"} ${alert_i}\n')
+	}
+	stale_i := if snap.heartbeat_stale { 1 } else { 0 }
+	missing_i := if snap.heartbeat_missing { 1 } else { 0 }
+	sb.write_string('# HELP es_slo_heartbeat_stale Whether telemetry heartbeat exceeded staleness threshold (1 or 0)\n')
+	sb.write_string('# TYPE es_slo_heartbeat_stale gauge\n')
+	sb.write_string('es_slo_heartbeat_stale ${stale_i}\n')
+	sb.write_string('# HELP es_slo_heartbeat_missing Whether no telemetry heartbeat has been observed yet (1 or 0)\n')
+	sb.write_string('# TYPE es_slo_heartbeat_missing gauge\n')
+	sb.write_string('es_slo_heartbeat_missing ${missing_i}\n')
+	sb.write_string('# HELP es_slo_heartbeat_age_seconds Seconds since last advancing telemetry heartbeat\n')
+	sb.write_string('# TYPE es_slo_heartbeat_age_seconds gauge\n')
+	sb.write_string('es_slo_heartbeat_age_seconds ${snap.heartbeat_age_s}\n')
+	return sb.str()
 }

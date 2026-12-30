@@ -31,8 +31,10 @@ const poll_fnv_prime = u64(1099511628211)
 struct AdminPollCacheEntry {
 mut:
 	valid      bool
+	is_json    bool
 	key        u64
 	updated_ns u64
+	base_hdr   nhttp.Header
 	body       string
 }
 
@@ -43,7 +45,7 @@ mut:
 @[heap]
 pub struct AdminPollCache {
 mut:
-	mu        sync.Mutex
+	mu        sync.RwMutex
 	tel_epoch u64
 	entries   [poll_slot_count]AdminPollCacheEntry
 }
@@ -56,28 +58,40 @@ pub fn (mut c AdminPollCache) bump_telemetry_epoch() {
 	stdatomic.add_u64(&c.tel_epoch, 1)
 }
 
+fn build_poll_cache_header(want_json bool, body_len int) nhttp.Header {
+	mut hdr := nhttp.Header{}
+	hdr.set(.content_type, if want_json {
+		'application/json'
+	} else {
+		'text/plain; version=0.0.4; charset=utf-8'
+	})
+	if body_len > 0 {
+		hdr.set(.content_length, body_len.str())
+	}
+	return hdr
+}
+
 pub fn (mut c AdminPollCache) get(slot int, key u64, now_ns u64, ttl_ns u64) ?string {
 	if slot < 0 || slot >= poll_slot_count || ttl_ns == 0 {
 		return none
 	}
-	c.mu.@lock()
-	defer {
-		c.mu.unlock()
-	}
-	entry := c.entries[slot]
-	if !entry.valid || entry.key != key || now_ns < entry.updated_ns {
+	c.mu.rlock()
+	valid := c.entries[slot].valid
+	ekey := c.entries[slot].key
+	upd := c.entries[slot].updated_ns
+	body := c.entries[slot].body
+	c.mu.runlock()
+	if !valid || ekey != key || now_ns < upd || (now_ns - upd) >= ttl_ns {
 		return none
 	}
-	if (now_ns - entry.updated_ns) >= ttl_ns {
-		return none
-	}
-	return entry.body
+	return body
 }
 
-pub fn (mut c AdminPollCache) put(slot int, key u64, now_ns u64, body string) {
+fn (mut c AdminPollCache) put_typed(slot int, key u64, now_ns u64, want_json bool, body string) {
 	if slot < 0 || slot >= poll_slot_count {
 		return
 	}
+	hdr := build_poll_cache_header(want_json, body.len)
 	c.mu.@lock()
 	defer {
 		c.mu.unlock()
@@ -88,10 +102,16 @@ pub fn (mut c AdminPollCache) put(slot int, key u64, now_ns u64, body string) {
 	}
 	c.entries[slot] = AdminPollCacheEntry{
 		valid:      true
+		is_json:    want_json
 		key:        key
 		updated_ns: now_ns
+		base_hdr:   hdr
 		body:       body
 	}
+}
+
+pub fn (mut c AdminPollCache) put(slot int, key u64, now_ns u64, body string) {
+	c.put_typed(slot, key, now_ns, true, body)
 }
 
 fn poll_mix_u64(acc u64, v u64) u64 {
@@ -247,6 +267,10 @@ pub fn compute_poll_cache_key(slot int, cfg_epoch u64, kopts PollKeyOptions, ref
 		p3.mu.@lock()
 		acc = poll_mix_u64(acc, p3.ttft_hist_count)
 		acc = poll_mix_u64(acc, p3.tpot_hist_count)
+		acc = poll_mix_u64(acc, p3.itl_hist_count)
+		acc = poll_mix_u64(acc, p3.queue_hist_count)
+		acc = poll_mix_u64(acc, p3.slo_state.total_requests)
+		acc = poll_mix_u64(acc, p3.slo_state.total_errors)
 		p3.mu.unlock()
 		live_mtp_desync := if refs.sched != unsafe { nil } {
 			refs.sched.mtp_desync_skips()
@@ -266,6 +290,14 @@ pub fn compute_poll_cache_key(slot int, cfg_epoch u64, kopts PollKeyOptions, ref
 			acc = poll_mix_u64(acc, u64(refs.admin_st.expert_heat_map.num_layers))
 			acc = poll_mix_u64(acc, u64(refs.admin_st.expert_heat_map.num_experts))
 			acc = poll_mix_u64(acc, refs.admin_st.expert_heat_map.version())
+		}
+		if refs.admin_st.branch_memo != unsafe { nil } {
+			mut bm_ref := unsafe { refs.admin_st.branch_memo }
+			bm_st := bm_ref.stats()
+			acc = poll_mix_u64(acc, bm_st.hits)
+			acc = poll_mix_u64(acc, bm_st.misses)
+			acc = poll_mix_u64(acc, bm_st.evictions)
+			acc = poll_mix_u64(acc, u64(bm_st.size))
 		}
 	}
 	if kopts.include_image {
@@ -337,13 +369,23 @@ pub fn expert_heatmap_metrics_json(m &telemetry.ExpertHeatmap) string {
 	if m == unsafe { nil } {
 		return '"layer_imbalance":[],"layer_entropy_norm":[]'
 	}
-	mut imb := []string{cap: m.num_layers}
-	mut ent := []string{cap: m.num_layers}
+	mut sb := strings.new_builder(64 + m.num_layers * 20)
+	sb.write_string('"layer_imbalance":[')
 	for layer := 0; layer < m.num_layers; layer++ {
-		imb << '${m.layer_imbalance_ratio(layer):.4f}'
-		ent << '${m.layer_entropy_norm(layer):.4f}'
+		if layer > 0 {
+			sb.write_u8(`,`)
+		}
+		sb.write_string('${m.layer_imbalance_ratio(layer):.4f}')
 	}
-	return '"layer_imbalance":[${imb.join(',')}],"layer_entropy_norm":[${ent.join(',')}]'
+	sb.write_string('],"layer_entropy_norm":[')
+	for layer := 0; layer < m.num_layers; layer++ {
+		if layer > 0 {
+			sb.write_u8(`,`)
+		}
+		sb.write_string('${m.layer_entropy_norm(layer):.4f}')
+	}
+	sb.write_u8(`]`)
+	return sb.str()
 }
 
 pub fn build_expert_heat_json_body(admin_st &AdminHandler) string {
@@ -355,41 +397,37 @@ pub fn build_expert_heat_json_body(admin_st &AdminHandler) string {
 	} else {
 		'{"num_layers":0,"num_experts":0,"total_routes":0,"top_experts":[],"layer_entropy":[]}'
 	}
-	mut map_metrics := '"layer_imbalance":[],"layer_entropy_norm":[]'
-	if admin_st.expert_heat_map != unsafe { nil } {
-		map_metrics = expert_heatmap_metrics_json(admin_st.expert_heat_map)
+	map_metrics := if admin_st.expert_heat_map != unsafe { nil } {
+		expert_heatmap_metrics_json(admin_st.expert_heat_map)
+	} else {
+		'"layer_imbalance":[],"layer_entropy_norm":[]'
 	}
 	if body.ends_with('}') {
-		body = '${body[..body.len - 1]},${map_metrics}}'
+		mut sb := strings.new_builder(body.len + map_metrics.len + 2)
+		sb.write_string(body[..body.len - 1])
+		sb.write_u8(`,`)
+		sb.write_string(map_metrics)
+		sb.write_u8(`}`)
+		return sb.str()
 	}
 	return body
 }
 
 pub fn build_health_full_body_json(cfg &config.RuntimeConfig, active int, owner_mode scheduler.SchedMode, owner &scheduler.OwnerLoop, h_tel &infra.TelemetrySnapshot, h_alarms []WiringAlarm, image_st &image_routes.ImageRoutesHandler, has_llm bool, has_vision bool) string {
 	has_img := image_st != unsafe { nil } && image_st.image_state != unsafe { nil }
-	mut caps := []string{}
+	mut caps_sb := strings.new_builder(256)
 	if has_llm {
-		caps << '"chat_completions"'
-		caps << '"completions"'
-		caps << '"responses"'
-		caps << '"anthropic_messages"'
+		caps_sb.write_string('"chat_completions","completions","responses","anthropic_messages",')
 	}
-	caps << '"streaming_sse"'
-	caps << '"prompt_progress"'
-	caps << '"prompt_logprobs"'
-	caps << '"timings"'
-	caps << '"tool_calling"'
-	caps << '"structured_outputs"'
-	caps << '"ollama_discovery"'
-	caps << '"loopcd_override"'
+	caps_sb.write_string('"streaming_sse","prompt_progress","prompt_logprobs","timings","tool_calling","structured_outputs","ollama_discovery","loopcd_override"')
 	if has_vision {
-		caps << '"vision"'
+		caps_sb.write_string(',"vision"')
 	}
 	mut img_health_json := '{"enabled":false}'
 	if has_img {
 		mut img_ref := unsafe { image_st }
 		if image_routes.image_engine_is_active(mut img_ref) {
-			caps << '"image_gen"'
+			caps_sb.write_string(',"image_gen"')
 		}
 		img_health_json = image_routes.image_engine_health_json(mut img_ref)
 	}
@@ -400,12 +438,25 @@ pub fn build_health_full_body_json(cfg &config.RuntimeConfig, active int, owner_
 		ol_valid = pid.valid
 		ol_start_ticks = pid.start_ticks
 	}
-	return '{"status":"ok","served_name":${infra.jstr(cfg.served_name)},"epoch":${cfg.epoch},"active_jobs":${active},"sched_owner":"${owner_mode.mode_str()}","owner_loop_proc_identity_valid":${ol_valid},"owner_loop_proc_start_ticks":${ol_start_ticks},"eager_fallback":${h_tel.eager_fallback},"wiring_alarms_total":${h_alarms.len},"wiring_alarms":${wiring_alarms_json(h_alarms)},"image_engine":${img_health_json},"hardware":${health_hardware_json(h_tel.cuda_vram_used_bytes, h_tel.cuda_vram_total_bytes)},"capabilities":[${caps.join(',')}]}'
+	hw_json := health_hardware_json(h_tel.cuda_vram_used_bytes, h_tel.cuda_vram_total_bytes)
+	alarms_json := wiring_alarms_json(h_alarms)
+	mut sb := strings.new_builder(512 + hw_json.len + alarms_json.len + img_health_json.len)
+	sb.write_string('{"status":"ok","served_name":${infra.jstr(cfg.served_name)},"epoch":${cfg.epoch},"active_jobs":${active},"sched_owner":"${owner_mode.mode_str()}","owner_loop_proc_identity_valid":${ol_valid},"owner_loop_proc_start_ticks":${ol_start_ticks},"eager_fallback":${h_tel.eager_fallback},"wiring_alarms_total":${h_alarms.len},"wiring_alarms":')
+	sb.write_string(alarms_json)
+	sb.write_string(',"image_engine":')
+	sb.write_string(img_health_json)
+	sb.write_string(',"hardware":')
+	sb.write_string(hw_json)
+	sb.write_string(',"capabilities":[')
+	sb.write_string(caps_sb.str())
+	sb.write_string(']}')
+	return sb.str()
 }
 
 // serve_cached_poll_resp memoizes 200 OK read-only JSON or Prometheus polling
 // responses with pre/post key validation so concurrent counter/config updates
-// never populate stale entries under a mismatched key.
+// never populate stale entries under a mismatched key. Cache hits reuse the
+// pre-built fixed-array nhttp.Header value copy with zero heap allocations.
 pub fn serve_cached_poll_resp(cache &AdminPollCache, slot int, want_json bool, key_fn fn () u64, build_fn fn () nhttp.Response) nhttp.Response {
 	if build_fn == unsafe { nil } {
 		return infra.err_resp(.internal_server_error, 'poll cache missing builder', 'internal_error')
@@ -415,19 +466,41 @@ pub fn serve_cached_poll_resp(cache &AdminPollCache, slot int, want_json bool, k
 	}
 	key := key_fn()
 	now_ns := time.sys_mono_now()
-	if cache != unsafe { nil } {
+	if cache != unsafe { nil } && slot >= 0 && slot < poll_slot_count {
 		mut cache_ref := unsafe { cache }
-		if cached := cache_ref.get(slot, key, now_ns, admin_poll_cache_ttl_ns) {
-			if want_json {
-				return infra.json_resp(.ok, cached)
+		cache_ref.mu.rlock()
+		valid := cache_ref.entries[slot].valid
+		ekey := cache_ref.entries[slot].key
+		upd := cache_ref.entries[slot].updated_ns
+		is_json := cache_ref.entries[slot].is_json
+		mut hdr := cache_ref.entries[slot].base_hdr
+		body := cache_ref.entries[slot].body
+		cache_ref.mu.runlock()
+		if valid && ekey == key && now_ns >= upd && (now_ns - upd) < admin_poll_cache_ttl_ns {
+			if is_json != want_json {
+				hdr.set(.content_type, if want_json {
+					'application/json'
+				} else {
+					'text/plain; version=0.0.4; charset=utf-8'
+				})
 			}
-			return infra.text_resp(.ok, 'text/plain; version=0.0.4; charset=utf-8', cached)
+			return nhttp.Response{
+				status_code:  200
+				status_msg:   'OK'
+				http_version: '1.1'
+				header:       hdr
+				body:         body
+			}
 		}
 	}
 	resp := build_fn()
 	if resp.status_code == 200 && cache != unsafe { nil } && key_fn() == key {
 		mut cache_ref := unsafe { cache }
-		cache_ref.put(slot, key, now_ns, resp.body)
+		if want_json {
+			cache_ref.put(slot, key, now_ns, resp.body)
+		} else {
+			cache_ref.put_typed(slot, key, now_ns, false, resp.body)
+		}
 	}
 	return resp
 }

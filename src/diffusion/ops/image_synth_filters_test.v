@@ -426,3 +426,18 @@ fn test_lindeberg_rejects_invalid_sigma_and_guards_subnormal() {
 	b_sub := lindeberg_gaussian_blur_f32(data, 4, 4, 1, 1.0e-200) or { panic(err) }
 	assert b_sub == data
 }
+
+fn test_filters_arena_overflow_guards() {
+	assert (filters_align_256_u64(0) or { panic(err) }) == 0
+	assert (filters_align_256_u64(1) or { panic(err) }) == 256
+	assert (filters_align_256_u64(255) or { panic(err) }) == 256
+	assert (filters_align_256_u64(256) or { panic(err) }) == 256
+	assert (filters_align_256_u64(max_u64 - 255) or { panic(err) }) == max_u64 - 255
+	if _ := filters_align_256_u64(max_u64 - 254) {
+		assert false, 'filters_align_256_u64 must fail on overflow'
+	}
+	assert (filters_add_u64(max_u64 - 1, 1) or { panic(err) }) == max_u64
+	if _ := filters_add_u64(max_u64 - 1, 2) {
+		assert false, 'filters_add_u64 must fail on overflow'
+	}
+}

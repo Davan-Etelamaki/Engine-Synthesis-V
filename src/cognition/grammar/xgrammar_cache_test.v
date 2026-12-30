@@ -164,3 +164,149 @@ fn test_gbnf_exponential_alternation_dos_bounded_by_gr_max_work() {
 	// Must terminate cleanly bounded by gr_max_work without hang/OOM.
 	assert st2.stacks.len <= gbnf_max_stacks
 }
+
+fn test_xgrammar_cache_verified_collision_empty_mask_and_u32_state_key() {
+	// 1. put_verified / get_verified rejects mismatched source_eq on identical key hash,
+	//    and unverified put() clears any stale entry_sources metadata.
+	mut c := new_cross_grammar_mask_cache(8)
+	c.put_verified('same_key', 'enum=a', [u32(0b01)])
+	assert c.get_verified('same_key', 'enum=a') or { []u32{} } == [u32(0b01)]
+	assert c.get_verified('same_key', 'enum=b') == none
+	assert c.collisions == 1
+	c.put('same_key', [u32(0b10)])
+	assert 'same_key' !in c.entry_sources
+	assert c.get_verified('same_key', 'enum=a') == none
+	assert c.collisions == 2
+
+	// 2. Verified empty all-zero grammar masks are cached under exact_src (preventing
+	//    repeated full-vocab recompile DoS) and return an all-zero mask consistently.
+	tpl := ResponseTemplate{
+		name:           'unsat_enum'
+		prefix_literal: '{'
+		suffix_literal: '}'
+		fields:         [
+			TemplateField{
+				name:        'code'
+				field_type:  'string'
+				required:    true
+				enum_values: ['"never_matches"']
+			},
+		]
+	}
+	mut ctrl := new_dynamic_template_controller({
+		'unsat_enum': tpl
+	})
+	assert ctrl.activate('unsat_enum')
+	_ = ctrl.next_fast_forward_chunk()
+	disjoint_vocab := ['"x"', '"y"']
+	vsig := compute_vocab_signature(disjoint_vocab)
+	mut c2 := new_cross_grammar_mask_cache(8)
+	empty_key := canonical_mask_cache_key(&ctrl, vsig)
+	assert empty_key.len > 0
+	empty_words := c2.compile_active_mask_words_cached_sig(&ctrl, disjoint_vocab, vsig)
+	assert !has_any_allowed_bit(empty_words)
+	assert empty_key in c2.entries
+	h0, m0 := c2.stats()
+	assert h0 == 0 && m0 == 1
+	empty_words_hit := c2.compile_active_mask_words_cached_sig(&ctrl, disjoint_vocab, vsig)
+	assert !has_any_allowed_bit(empty_words_hit)
+	h1, m1 := c2.stats()
+	assert h1 == 1 && m1 == 1
+
+	// 3. active_mask_exact_source length-prefixes enum values (no \x1f delimiter collision).
+	mut ctrl_e1 := new_dynamic_template_controller({
+		'e1': ResponseTemplate{
+			name:           'e1'
+			prefix_literal: '{'
+			suffix_literal: '}'
+			fields:         [
+				TemplateField{
+					name:        'code'
+					field_type:  'string'
+					required:    true
+					enum_values: ['a\x1fb', 'c']
+				},
+			]
+		}
+	})
+	mut ctrl_e2 := new_dynamic_template_controller({
+		'e2': ResponseTemplate{
+			name:           'e2'
+			prefix_literal: '{'
+			suffix_literal: '}'
+			fields:         [
+				TemplateField{
+					name:        'code'
+					field_type:  'string'
+					required:    true
+					enum_values: ['a', 'b\x1fc']
+				},
+			]
+		}
+	})
+	assert ctrl_e1.activate('e1')
+	_ = ctrl_e1.next_fast_forward_chunk()
+	assert ctrl_e2.activate('e2')
+	_ = ctrl_e2.next_fast_forward_chunk()
+	assert active_mask_exact_source(&ctrl_e1, 'k') != active_mask_exact_source(&ctrl_e2, 'k')
+
+	// 4. gbnf_state_exact_key preserves full 32-bit rule_id (no 16-bit truncation aliasing).
+	st_lo := GbnfState{
+		stacks: [[GbnfPos{
+			rule_id:  1
+			alt_idx:  0
+			elem_idx: 0
+		}]]
+	}
+	st_hi := GbnfState{
+		stacks: [[GbnfPos{
+			rule_id:  65537
+			alt_idx:  0
+			elem_idx: 0
+		}]]
+	}
+	assert gbnf_state_exact_key(st_lo) != gbnf_state_exact_key(st_hi)
+}
+
+fn test_tag_dispatcher_fallback_matcher_and_offset_zero_tool_call() {
+	tpl := ResponseTemplate{
+		name:           'lookup'
+		prefix_literal: '{'
+		suffix_literal: '}'
+		fields:         [
+			TemplateField{
+				name:       'id'
+				field_type: 'integer'
+				required:   true
+			},
+		]
+	}
+	tpls := {
+		'lookup': tpl
+	}
+
+	// Kills line 641 mutant (!= -> ==) in the !has_open_matcher fallback path.
+	mut fb_disp := new_default_tag_dispatcher()
+	fb_disp.has_open_matcher = false
+	ev_tpl := fb_disp.feed('<template:lookup>ok', tpls)
+	assert ev_tpl.matched
+	assert ev_tpl.action == .activate_template
+	assert ev_tpl.target_name == 'lookup'
+	assert ev_tpl.tail == 'ok'
+	assert !fb_disp.in_suppressed
+
+	fb_disp.reset_buffer()
+	ev_sup := fb_disp.feed('<think>hidden <template:lookup>', tpls)
+	assert !ev_sup.matched
+	assert fb_disp.in_suppressed
+	assert fb_disp.suppress_close_tag == '</think>'
+
+	// Kills line 693 mutant (>= -> >) when <tool_call> starts at byte offset 0.
+	mut fresh := new_default_tag_dispatcher()
+	ev_zero := fresh.feed('<tool_call><function=lookup>arg', tpls)
+	assert ev_zero.matched
+	assert ev_zero.action == .activate_xml_tool
+	assert ev_zero.target_name == 'lookup'
+	assert ev_zero.in_tool_call
+	assert ev_zero.tail == 'arg'
+}

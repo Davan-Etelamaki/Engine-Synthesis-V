@@ -80,8 +80,7 @@ fn test_storage_fault_inject_bf16_q4state_odir_ckpt_cdc_overwrites() {
 		C.es_fi_disarm()
 		os.rmdir_all(dir) or {}
 	}
-	all_kinds := [sfi_posix_memalign, sfi_open, sfi_pwrite, sfi_pwrite_short, sfi_fsync,
-		sfi_renameat2]
+	all_kinds := [sfi_posix_memalign, sfi_open, sfi_pwrite, sfi_pwrite_short, sfi_fsync, sfi_renameat2]
 	mut total_cases := 0
 
 	// 1. BF16 KV spill overwrite sweep.
@@ -295,4 +294,36 @@ struct FiRangeCounter {
 mut:
 	calls   int
 	fail_at int
+}
+
+fn test_storage_fault_inject_consecutive_fault_recovery() {
+	dir := os.join_path(os.temp_dir(), 'es_storage_fi_consec_${os.getpid()}')
+	os.rmdir_all(dir) or {}
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		C.es_fi_disarm()
+		os.rmdir_all(dir) or {}
+	}
+	base_fds := int(C.es_fi_open_fd_count())
+	path := os.join_path(dir, 'consec.bf16kv')
+	v1 := [f32(1.0), 2.0, -3.0, 4.0]
+	v2 := [f32(5.0), -6.0, 7.0, -8.0]
+	_ = write_bf16_kv_spill_atomic(path, 'm-c', 'c-c', 2, 2, v1) or { panic(err) }
+	for kind in [sfi_open, sfi_pwrite, sfi_fsync, sfi_renameat2] {
+		C.es_fi_arm(kind, 1, sfi_err_for_kind(kind))
+		mut failed := false
+		_ = write_bf16_kv_spill_atomic(path, 'm-c', 'c-c', 2, 2, v2) or {
+			failed = true
+			Bf16KvSpillMeta{}
+		}
+		C.es_fi_disarm()
+		assert failed
+		got := read_bf16_kv_spill_verified(path, 'm-c', 'c-c') or { panic(err) }
+		assert got.fp32_values == v1
+		sfi_assert_clean_dir(dir, 'consec_${kind}')
+		assert int(C.es_fi_open_fd_count()) == base_fds
+	}
+	_ = write_bf16_kv_spill_atomic(path, 'm-c', 'c-c', 2, 2, v2) or { panic(err) }
+	final_got := read_bf16_kv_spill_verified(path, 'm-c', 'c-c') or { panic(err) }
+	assert final_got.fp32_values == v2
 }

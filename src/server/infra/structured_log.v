@@ -1,6 +1,7 @@
 module infra
 
 import contracts
+import crypto.sha256
 import json2
 import math
 import net
@@ -17,24 +18,25 @@ import tokenizer
 
 pub struct StructuredLogEvent {
 pub:
-	level             string = 'info'
-	event             string
-	request_id        string
-	method            string
-	path              string
-	status            int
-	latency_ms        f64
-	stream            bool
-	detail            string
-	prompt_tokens     int
-	completion_tokens int
-	ttft_ms           f64
-	itl_ms            f64
-	prefill_tps       f64
-	decode_tps        f64
-	spec_accept_ratio f64
-	prefix_hit_tokens int
-	finish_reason     string
+	level               string = 'info'
+	event               string
+	request_id          string
+	method              string
+	path                string
+	status              int
+	latency_ms          f64
+	stream              bool
+	detail              string
+	prompt_tokens       int
+	completion_tokens   int
+	ttft_ms             f64
+	itl_ms              f64
+	prefill_tps         f64
+	decode_tps          f64
+	spec_accept_ratio   f64
+	prefix_hit_tokens   int
+	finish_reason       string
+	prompt_template_sha string
 }
 
 pub struct RequestIdState {
@@ -81,12 +83,11 @@ pub fn sanitize_request_id(raw string) string {
 
 // Reads X-Request-Id from the HTTP request (case-insensitive) or generates a fresh unique ID.
 pub fn resolve_request_id(box &RequestIdStateBox, req http.Request) string {
-	for k in ['X-Request-Id', 'x-request-id', 'X-Request-ID'] {
-		if v := req.header.get_custom(k) {
-			clean := sanitize_request_id(v)
-			if clean.len > 0 {
-				return clean
-			}
+	// V's Header.get_custom matches ASCII header names case-insensitively without allocating an array literal.
+	if v := req.header.get_custom('X-Request-Id') {
+		clean := sanitize_request_id(v)
+		if clean.len > 0 {
+			return clean
 		}
 	}
 	mut seq := u64(0)
@@ -301,17 +302,36 @@ pub fn configure_structured_log(format string, level string) {
 	_ = level
 }
 
+// prompt_template_sha returns an irreversible 8-lowercase-hex SHA-256 prefix
+// identifying a structural prompt/tool/schema template without logging raw text.
+pub fn prompt_template_sha(tmpl string) string {
+	if tmpl.len == 0 {
+		return ''
+	}
+	return sha256.hexhash(tmpl)[..8]
+}
+
+fn sanitize_log_text_field(s string) string {
+	if !s.contains('\r') && !s.contains('\n') {
+		return s
+	}
+	return s.replace('\r', ' ').replace('\n', ' ')
+}
+
 fn format_structured_log_text(ev &StructuredLogEvent, lvl string, lat f64) string {
 	ttft := sanitize_log_f64(ev.ttft_ms)
 	itl := sanitize_log_f64(ev.itl_ms)
 	pf_tps := sanitize_log_f64(ev.prefill_tps)
 	dec_tps := sanitize_log_f64(ev.decode_tps)
 	spec := sanitize_log_f64(ev.spec_accept_ratio)
+	clean_req_id := sanitize_log_text_field(ev.request_id)
+	clean_method := sanitize_log_text_field(ev.method)
+	clean_path := sanitize_log_text_field(ev.path)
 	is_gen := ev.event == 'gen' || ev.prompt_tokens > 0 || ev.completion_tokens > 0 || ttft > 0.0
 		|| dec_tps > 0.0
 	mut sb := strings.new_builder(192)
 	if is_gen {
-		sb.write_string('[gen] ${ev.request_id} ${ev.method} ${ev.path} status=${ev.status} in=${ev.prompt_tokens} out=${ev.completion_tokens} ttft=${ttft:.1f}ms itl=${itl:.1f}ms prefill=${pf_tps:.1f}t/s decode=${dec_tps:.1f}t/s lat=${lat:.1f}ms')
+		sb.write_string('[gen] ${clean_req_id} ${clean_method} ${clean_path} status=${ev.status} in=${ev.prompt_tokens} out=${ev.completion_tokens} ttft=${ttft:.1f}ms itl=${itl:.1f}ms prefill=${pf_tps:.1f}t/s decode=${dec_tps:.1f}t/s lat=${lat:.1f}ms')
 		if spec > 0.0 {
 			sb.write_string(' spec=${spec:.2f}')
 		}
@@ -319,12 +339,15 @@ fn format_structured_log_text(ev &StructuredLogEvent, lvl string, lat f64) strin
 			sb.write_string(' prefix_hit=${ev.prefix_hit_tokens}')
 		}
 		if ev.finish_reason.len > 0 {
-			sb.write_string(' finish=${ev.finish_reason}')
+			sb.write_string(' finish=${sanitize_log_text_field(ev.finish_reason)}')
+		}
+		if ev.prompt_template_sha.len > 0 {
+			sb.write_string(' tmpl_sha=${sanitize_log_text_field(ev.prompt_template_sha)}')
 		}
 	} else {
-		sb.write_string('[${lvl}] ${ev.event} ${ev.request_id} ${ev.method} ${ev.path} status=${ev.status} lat=${lat:.1f}ms stream=${ev.stream}')
+		sb.write_string('[${lvl}] ${ev.event} ${clean_req_id} ${clean_method} ${clean_path} status=${ev.status} lat=${lat:.1f}ms stream=${ev.stream}')
 		if ev.detail.len > 0 {
-			clean_detail := ev.detail.replace('\r', ' ').replace('\n', ' ')
+			clean_detail := sanitize_log_text_field(ev.detail)
 			sb.write_string(' detail=${clean_detail}')
 		}
 	}
@@ -346,6 +369,65 @@ pub fn structured_log_enabled_in(box &RequestIdStateBox, lvl string) bool {
 	return parse_log_level(lvl) >= cfg_lvl
 }
 
+fn format_structured_log_json(ev &StructuredLogEvent, lvl string, lat f64) string {
+	ts_ms := time.now().unix_milli()
+	ttft := sanitize_log_f64(ev.ttft_ms)
+	itl := sanitize_log_f64(ev.itl_ms)
+	pf_tps := sanitize_log_f64(ev.prefill_tps)
+	dec_tps := sanitize_log_f64(ev.decode_tps)
+	spec := sanitize_log_f64(ev.spec_accept_ratio)
+	mut sb := strings.new_builder(256)
+	sb.write_string('{"ts_ms":${ts_ms},"level":')
+	write_json_escaped(mut sb, lvl)
+	sb.write_string(',"event":')
+	write_json_escaped(mut sb, ev.event)
+	sb.write_string(',"request_id":')
+	write_json_escaped(mut sb, ev.request_id)
+	sb.write_string(',"method":')
+	write_json_escaped(mut sb, ev.method)
+	sb.write_string(',"path":')
+	write_json_escaped(mut sb, ev.path)
+	sb.write_string(',"status":${ev.status},"latency_ms":${lat:.3f},"stream":${ev.stream}')
+	if ev.prompt_tokens > 0 {
+		sb.write_string(',"prompt_tokens":${ev.prompt_tokens}')
+	}
+	if ev.completion_tokens > 0 {
+		sb.write_string(',"completion_tokens":${ev.completion_tokens}')
+	}
+	if ttft > 0.0 {
+		sb.write_string(',"ttft_ms":${ttft:.3f}')
+	}
+	if itl > 0.0 {
+		sb.write_string(',"itl_ms":${itl:.3f}')
+	}
+	if pf_tps > 0.0 {
+		sb.write_string(',"prefill_tps":${pf_tps:.2f}')
+	}
+	if dec_tps > 0.0 {
+		sb.write_string(',"decode_tps":${dec_tps:.2f}')
+	}
+	if spec > 0.0 {
+		sb.write_string(',"spec_accept_ratio":${spec:.4f}')
+	}
+	if ev.prefix_hit_tokens > 0 {
+		sb.write_string(',"prefix_hit_tokens":${ev.prefix_hit_tokens}')
+	}
+	if ev.finish_reason.len > 0 {
+		sb.write_string(',"finish_reason":')
+		write_json_escaped(mut sb, ev.finish_reason)
+	}
+	if ev.prompt_template_sha.len > 0 {
+		sb.write_string(',"prompt_template_sha":')
+		write_json_escaped(mut sb, ev.prompt_template_sha)
+	}
+	if ev.detail.len > 0 {
+		sb.write_string(',"detail":')
+		write_json_escaped(mut sb, ev.detail)
+	}
+	sb.write_u8(`}`)
+	return sb.str()
+}
+
 // Formats a compact single-line structured event (JSONL or human-readable text).
 pub fn log_structured_event_with_box(box &RequestIdStateBox, ev &StructuredLogEvent) string {
 	lvl := if ev.level.len > 0 { ev.level } else { 'info' }
@@ -362,50 +444,10 @@ pub fn log_structured_event_with_box(box &RequestIdStateBox, ev &StructuredLogEv
 		b.st.mu.unlock()
 	}
 	eff_fmt := if cfg_set { cfg_fmt } else { 'json' }
-
 	line := if eff_fmt == 'text' {
 		format_structured_log_text(ev, lvl, lat)
 	} else {
-		ts_ms := time.now().unix_milli()
-		ttft := sanitize_log_f64(ev.ttft_ms)
-		itl := sanitize_log_f64(ev.itl_ms)
-		pf_tps := sanitize_log_f64(ev.prefill_tps)
-		dec_tps := sanitize_log_f64(ev.decode_tps)
-		spec := sanitize_log_f64(ev.spec_accept_ratio)
-		mut sb := strings.new_builder(256)
-		sb.write_string('{"ts_ms":${ts_ms},"level":${jstr(lvl)},"event":${jstr(ev.event)},"request_id":${jstr(ev.request_id)},"method":${jstr(ev.method)},"path":${jstr(ev.path)},"status":${ev.status},"latency_ms":${lat:.3f},"stream":${ev.stream}')
-		if ev.prompt_tokens > 0 {
-			sb.write_string(',"prompt_tokens":${ev.prompt_tokens}')
-		}
-		if ev.completion_tokens > 0 {
-			sb.write_string(',"completion_tokens":${ev.completion_tokens}')
-		}
-		if ttft > 0.0 {
-			sb.write_string(',"ttft_ms":${ttft:.3f}')
-		}
-		if itl > 0.0 {
-			sb.write_string(',"itl_ms":${itl:.3f}')
-		}
-		if pf_tps > 0.0 {
-			sb.write_string(',"prefill_tps":${pf_tps:.2f}')
-		}
-		if dec_tps > 0.0 {
-			sb.write_string(',"decode_tps":${dec_tps:.2f}')
-		}
-		if spec > 0.0 {
-			sb.write_string(',"spec_accept_ratio":${spec:.4f}')
-		}
-		if ev.prefix_hit_tokens > 0 {
-			sb.write_string(',"prefix_hit_tokens":${ev.prefix_hit_tokens}')
-		}
-		if ev.finish_reason.len > 0 {
-			sb.write_string(',"finish_reason":${jstr(ev.finish_reason)}')
-		}
-		if ev.detail.len > 0 {
-			sb.write_string(',"detail":${jstr(ev.detail)}')
-		}
-		sb.write_u8(`}`)
-		sb.str()
+		format_structured_log_json(ev, lvl, lat)
 	}
 	should_emit := cfg_set && parse_log_level(lvl) >= cfg_lvl
 	if should_emit {
@@ -415,12 +457,21 @@ pub fn log_structured_event_with_box(box &RequestIdStateBox, ev &StructuredLogEv
 }
 
 pub fn log_http_completion(box &RequestIdStateBox, req http.Request, path string, req_id string, resp http.Response, t0 u64) http.Response {
+	if box == unsafe { nil } {
+		return resp
+	}
 	lvl := if resp.status_code >= 500 { 'error' } else { 'info' }
-	if box == unsafe { nil } || !structured_log_enabled_in(box, lvl) {
+	mut b := unsafe { box }
+	b.st.mu.@lock()
+	cfg_fmt := b.st.log_format
+	cfg_lvl := b.st.log_level
+	cfg_set := b.st.log_configured
+	b.st.mu.unlock()
+	if !cfg_set || parse_log_level(lvl) < cfg_lvl {
 		return resp
 	}
 	elapsed_ms := f64(time.sys_mono_now() - t0) / 1_000_000.0
-	log_structured_event_with_box(box, &StructuredLogEvent{
+	ev := StructuredLogEvent{
 		level:      lvl
 		event:      'http_request'
 		request_id: req_id
@@ -429,7 +480,13 @@ pub fn log_http_completion(box &RequestIdStateBox, req http.Request, path string
 		status:     resp.status_code
 		latency_ms: elapsed_ms
 		stream:     false
-	})
+	}
+	line := if cfg_fmt == 'text' {
+		format_structured_log_text(&ev, lvl, sanitize_log_f64(elapsed_ms))
+	} else {
+		format_structured_log_json(&ev, lvl, sanitize_log_f64(elapsed_ms))
+	}
+	eprintln(line)
 	return resp
 }
 

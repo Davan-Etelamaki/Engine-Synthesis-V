@@ -422,50 +422,67 @@ pub fn lindeberg_discrete_gaussian_kernel(sigma f64, max_radius int) ![]f64 {
 	return kernel
 }
 
+@[inline]
+fn filters_align_256_u64(n u64) !u64 {
+	if n > max_u64 - u64(255) {
+		return error('filters GPU arena size overflow for ${n} bytes')
+	}
+	return (n + u64(255)) & ~u64(255)
+}
+
+@[inline]
+fn filters_add_u64(a u64, b u64) !u64 {
+	if a > max_u64 - b {
+		return error('filters GPU arena offset overflow (${a} + ${b})')
+	}
+	return a + b
+}
+
 // try_lindeberg_gaussian_blur_gpu dispatches separable discrete scale-space Gaussian blur
 // to CUDA when enabled and image size >= 4096 pixels with 1..4 channels.
-fn try_lindeberg_gaussian_blur_gpu(data []f32, width int, height int, channels int, sigma f64, radius int) ?[]f32 {
+// Uses a single 256-byte-aligned device arena allocation and propagates all CUDA failures loudly.
+fn try_lindeberg_gaussian_blur_gpu(data []f32, width int, height int, channels int, sigma f64, radius int) !(bool, []f32) {
 	$if cuda ? {
-		if i64(width) * i64(height) < 4096 || channels < 1 || channels > 4 || radius < 0
+		n_px := i64(width) * i64(height)
+		if n_px < 4096 || channels < 1 || channels > 4 || radius < 0
 			|| radius > 64 || cuda.device_count() <= 0 {
-			return none
+			return false, []f32{}
 		}
-		bytes := u64(data.len) * 4
-		stream := ops_create_stream() or {
-			eprintln('[diffusion] lindeberg_blur stream create failed: ${err}')
-			return none
-		}
-		mut d_ptrs := []voidptr{cap: 3}
+		bytes := u64(n_px) * u64(channels) * 4
+		stride := filters_align_256_u64(bytes)!
+		tmp_off := stride
+		dst_off := filters_add_u64(stride, stride)!
+		arena_bytes := filters_add_u64(dst_off, stride)!
+		stream := ops_create_stream()!
+		mut d_ptrs := []voidptr{cap: 1}
 		defer { ops_cleanup_gpu(stream, d_ptrs) }
-		d_src := ops_upload_tracked(data.data, bytes, stream, mut d_ptrs) or {
-			eprintln('[diffusion] lindeberg_blur upload d_src (${bytes}) failed: ${err}')
-			return none
-		}
-		d_tmp := ops_alloc_tracked(bytes, mut d_ptrs) or {
-			eprintln('[diffusion] lindeberg_blur malloc d_tmp (${bytes}) failed: ${err}')
-			return none
-		}
-		d_dst := ops_alloc_tracked(bytes, mut d_ptrs) or {
-			eprintln('[diffusion] lindeberg_blur malloc d_dst (${bytes}) failed: ${err}')
-			return none
+		d_arena := ops_alloc_tracked(arena_bytes, mut d_ptrs)!
+		d_src := d_arena
+		d_tmp := unsafe { voidptr(u64(d_arena) + tmp_off) }
+		d_dst := unsafe { voidptr(u64(d_arena) + dst_off) }
+		h2d_rc := cuda.memcpy_async(d_src, data.data, bytes, cuda.cuda_memcpy_host_to_device, stream)
+		if h2d_rc != 0 {
+			return error('lindeberg_blur cuda H2D copy failed (${bytes} bytes): rc=${h2d_rc}')
 		}
 		rc := unsafe {
 			cuda.lindeberg_gauss_sep_f32(&f32(d_src), &f32(d_tmp), &f32(d_dst), width,
 				height, channels, f32(sigma), radius, stream)
 		}
 		if rc != 0 {
-			return none
+			return error('lindeberg_blur cuda kernel launch failed: rc=${rc}')
 		}
 		mut out := []f32{len: data.len}
-		if cuda.memcpy_async(out.data, d_dst, bytes, cuda.cuda_memcpy_device_to_host, stream) != 0 {
-			return none
+		d2h_rc := cuda.memcpy_async(out.data, d_dst, bytes, cuda.cuda_memcpy_device_to_host, stream)
+		if d2h_rc != 0 {
+			return error('lindeberg_blur cuda D2H copy failed (${bytes} bytes): rc=${d2h_rc}')
 		}
-		if cuda.stream_synchronize(stream) != 0 {
-			return none
+		sync_rc := cuda.stream_synchronize(stream)
+		if sync_rc != 0 {
+			return error('lindeberg_blur cuda stream_synchronize failed: rc=${sync_rc}')
 		}
-		return out
+		return true, out
 	}
-	return none
+	return false, []f32{}
 }
 
 // lindeberg_gaussian_blur_f32 applies a separable 2D convolution using Lindeberg's
@@ -484,7 +501,8 @@ pub fn lindeberg_gaussian_blur_f32(data []f32, width int, height int, channels i
 		return data.clone()
 	}
 	max_r := int(math.ceil(4.0 * sigma + 2.0))
-	if gpu_out := try_lindeberg_gaussian_blur_gpu(data, width, height, channels, sigma, max_r) {
+	ran_gpu, gpu_out := try_lindeberg_gaussian_blur_gpu(data, width, height, channels, sigma, max_r)!
+	if ran_gpu {
 		return gpu_out
 	}
 	kernel := lindeberg_discrete_gaussian_kernel(sigma, max_r)!
@@ -622,44 +640,45 @@ pub fn box_blur_3pass_f32(data []f32, width int, height int, channels int, sigma
 
 // try_downscale_area_premul_rgba_gpu dispatches premultiplied-alpha exact integer area
 // downscaling to CUDA when enabled and src_w * src_h >= 4096.
-fn try_downscale_area_premul_rgba_gpu(pixels []u8, src_w int, src_h int, dst_w int, dst_h int) ?[]u8 {
+// Uses a single 256-byte-aligned device arena allocation and propagates all CUDA failures loudly.
+fn try_downscale_area_premul_rgba_gpu(pixels []u8, src_w int, src_h int, dst_w int, dst_h int) !(bool, []u8) {
 	$if cuda ? {
 		if i64(src_w) * i64(src_h) < 4096 || cuda.device_count() <= 0 {
-			return none
+			return false, []u8{}
 		}
 		src_bytes := u64(pixels.len)
 		dst_bytes := u64(dst_w) * u64(dst_h) * 4
-		stream := ops_create_stream() or {
-			eprintln('[diffusion] downscale_area stream create failed: ${err}')
-			return none
-		}
-		mut d_ptrs := []voidptr{cap: 2}
+		dst_off := filters_align_256_u64(src_bytes)!
+		arena_bytes := filters_add_u64(dst_off, filters_align_256_u64(dst_bytes)!)!
+		stream := ops_create_stream()!
+		mut d_ptrs := []voidptr{cap: 1}
 		defer { ops_cleanup_gpu(stream, d_ptrs) }
-		d_src := ops_upload_tracked(pixels.data, src_bytes, stream, mut d_ptrs) or {
-			eprintln('[diffusion] downscale_area upload d_src (${src_bytes}) failed: ${err}')
-			return none
-		}
-		d_dst := ops_alloc_tracked(dst_bytes, mut d_ptrs) or {
-			eprintln('[diffusion] downscale_area malloc d_dst (${dst_bytes}) failed: ${err}')
-			return none
+		d_arena := ops_alloc_tracked(arena_bytes, mut d_ptrs)!
+		d_src := d_arena
+		d_dst := unsafe { voidptr(u64(d_arena) + dst_off) }
+		h2d_rc := cuda.memcpy_async(d_src, pixels.data, src_bytes, cuda.cuda_memcpy_host_to_device, stream)
+		if h2d_rc != 0 {
+			return error('downscale_area cuda H2D copy failed (${src_bytes} bytes): rc=${h2d_rc}')
 		}
 		rc := unsafe {
 			cuda.premul_area_downscale_u8(&u8(d_src), &u8(d_dst), src_w, src_h, dst_w,
 				dst_h, stream)
 		}
 		if rc != 0 {
-			return none
+			return error('downscale_area cuda kernel launch failed: rc=${rc}')
 		}
 		mut out := []u8{len: dst_w * dst_h * 4}
-		if cuda.memcpy_async(out.data, d_dst, dst_bytes, cuda.cuda_memcpy_device_to_host, stream) != 0 {
-			return none
+		d2h_rc := cuda.memcpy_async(out.data, d_dst, dst_bytes, cuda.cuda_memcpy_device_to_host, stream)
+		if d2h_rc != 0 {
+			return error('downscale_area cuda D2H copy failed (${dst_bytes} bytes): rc=${d2h_rc}')
 		}
-		if cuda.stream_synchronize(stream) != 0 {
-			return none
+		sync_rc := cuda.stream_synchronize(stream)
+		if sync_rc != 0 {
+			return error('downscale_area cuda stream_synchronize failed: rc=${sync_rc}')
 		}
-		return out
+		return true, out
 	}
-	return none
+	return false, []u8{}
 }
 
 // downscale_area_premul_rgba downscales an RGBA8 image using exact integer fractional-area
@@ -673,7 +692,8 @@ pub fn downscale_area_premul_rgba(pixels []u8, src_w int, src_h int, dst_w int, 
 	if dst_w == src_w && dst_h == src_h {
 		return pixels.clone()
 	}
-	if gpu_out := try_downscale_area_premul_rgba_gpu(pixels, src_w, src_h, dst_w, dst_h) {
+	ran_gpu, gpu_out := try_downscale_area_premul_rgba_gpu(pixels, src_w, src_h, dst_w, dst_h)!
+	if ran_gpu {
 		return gpu_out
 	}
 	mut out := []u8{len: dst_w * dst_h * 4}
@@ -759,12 +779,14 @@ fn color_grad_norm(guide_rgb []u8, idx_a int, idx_b int) f32 {
 
 // try_geodesic_feather_dist_gpu runs parallel gradient-weighted 8-connected geodesic
 // distance relaxation on CUDA when enabled and width * height >= 4096.
-fn try_geodesic_feather_dist_gpu(mask []f32, guide_rgb []u8, width int, height int, radius f32, edge_weight f32) ?[]f32 {
+// Uses a single 256-byte-aligned device arena allocation and propagates all CUDA failures loudly.
+fn try_geodesic_feather_dist_gpu(mask []f32, guide_rgb []u8, width int, height int, radius f32, edge_weight f32) !(bool, []f32) {
 	$if cuda ? {
-		n := width * height
-		if i64(n) < 4096 || radius > 62.0 || cuda.device_count() <= 0 {
-			return none
+		n_px := i64(width) * i64(height)
+		if n_px < 4096 || n_px > max_i32 || radius > 62.0 || cuda.device_count() <= 0 {
+			return false, []f32{}
 		}
+		n := int(n_px)
 		mut dist_init := []f32{len: n, init: f32(1.0e6)}
 		mut seed_mask := []u8{len: n}
 		for i in 0 .. n {
@@ -780,34 +802,39 @@ fn try_geodesic_feather_dist_gpu(mask []f32, guide_rgb []u8, width int, height i
 		dist_bytes := u64(n) * 4
 		guide_bytes := u64(n) * 3 * 4
 		seed_bytes := u64(n)
-		stream := ops_create_stream() or {
-			eprintln('[diffusion] geodesic_dist stream create failed: ${err}')
-			return none
-		}
-		mut d_ptrs := []voidptr{cap: 4}
+		dist_stride := filters_align_256_u64(dist_bytes)!
+		guide_stride := filters_align_256_u64(guide_bytes)!
+		seed_stride := filters_align_256_u64(seed_bytes)!
+		b_off := dist_stride
+		guide_off := filters_add_u64(b_off, dist_stride)!
+		seed_off := filters_add_u64(guide_off, guide_stride)!
+		arena_bytes := filters_add_u64(seed_off, seed_stride)!
+		stream := ops_create_stream()!
+		mut d_ptrs := []voidptr{cap: 1}
 		defer { ops_cleanup_gpu(stream, d_ptrs) }
-		d_a := ops_upload_tracked(dist_init.data, dist_bytes, stream, mut d_ptrs) or {
-			eprintln('[diffusion] geodesic_dist upload d_a (${dist_bytes}) failed: ${err}')
-			return none
+		d_arena := ops_alloc_tracked(arena_bytes, mut d_ptrs)!
+		d_a := d_arena
+		d_b := unsafe { voidptr(u64(d_arena) + b_off) }
+		d_guide := unsafe { voidptr(u64(d_arena) + guide_off) }
+		d_seed := unsafe { voidptr(u64(d_arena) + seed_off) }
+		rc_a := cuda.memcpy_async(d_a, dist_init.data, dist_bytes, cuda.cuda_memcpy_host_to_device, stream)
+		if rc_a != 0 {
+			return error('geodesic_dist cuda H2D d_a failed (${dist_bytes} bytes): rc=${rc_a}')
 		}
-		d_b := ops_alloc_tracked(dist_bytes, mut d_ptrs) or {
-			eprintln('[diffusion] geodesic_dist malloc d_b (${dist_bytes}) failed: ${err}')
-			return none
+		rc_g := cuda.memcpy_async(d_guide, guide_f32.data, guide_bytes, cuda.cuda_memcpy_host_to_device, stream)
+		if rc_g != 0 {
+			return error('geodesic_dist cuda H2D d_guide failed (${guide_bytes} bytes): rc=${rc_g}')
 		}
-		d_guide := ops_upload_tracked(guide_f32.data, guide_bytes, stream, mut d_ptrs) or {
-			eprintln('[diffusion] geodesic_dist upload d_guide (${guide_bytes}) failed: ${err}')
-			return none
-		}
-		d_seed := ops_upload_tracked(seed_mask.data, seed_bytes, stream, mut d_ptrs) or {
-			eprintln('[diffusion] geodesic_dist upload d_seed (${seed_bytes}) failed: ${err}')
-			return none
+		rc_s := cuda.memcpy_async(d_seed, seed_mask.data, seed_bytes, cuda.cuda_memcpy_host_to_device, stream)
+		if rc_s != 0 {
+			return error('geodesic_dist cuda H2D d_seed failed (${seed_bytes} bytes): rc=${rc_s}')
 		}
 		steps := core.clamp_i(int(math.ceil(f64(radius))) + 2, 2, 64)
 		// CPU color_grad_norm uses RMS sqrt((dr^2+dg^2+db^2)/3); CUDA kernel uses Euclidean
 		// sqrt(dr^2+dg^2+db^2), so scale edge_weight by 1/sqrt(3) for exact GPU/CPU parity.
 		gpu_edge_weight := edge_weight / f32(math.sqrt(3.0))
 		mut use_a_as_in := true
-		for _ in 0 .. steps {
+		for step_idx in 0 .. steps {
 			rc := if use_a_as_in {
 				unsafe {
 					cuda.geodesic_feather_step_f32(&f32(d_a), &f32(d_guide), &u8(d_seed),
@@ -820,21 +847,23 @@ fn try_geodesic_feather_dist_gpu(mask []f32, guide_rgb []u8, width int, height i
 				}
 			}
 			if rc != 0 {
-				return none
+				return error('geodesic_dist cuda kernel launch failed at step ${step_idx}: rc=${rc}')
 			}
 			use_a_as_in = !use_a_as_in
 		}
 		mut dist_out := []f32{len: n}
 		final_ptr := if use_a_as_in { d_a } else { d_b }
-		if cuda.memcpy_async(dist_out.data, final_ptr, dist_bytes, cuda.cuda_memcpy_device_to_host, stream) != 0 {
-			return none
+		d2h_rc := cuda.memcpy_async(dist_out.data, final_ptr, dist_bytes, cuda.cuda_memcpy_device_to_host, stream)
+		if d2h_rc != 0 {
+			return error('geodesic_dist cuda D2H failed (${dist_bytes} bytes): rc=${d2h_rc}')
 		}
-		if cuda.stream_synchronize(stream) != 0 {
-			return none
+		sync_rc := cuda.stream_synchronize(stream)
+		if sync_rc != 0 {
+			return error('geodesic_dist cuda stream_synchronize failed: rc=${sync_rc}')
 		}
-		return dist_out
+		return true, dist_out
 	}
-	return none
+	return false, []f32{}
 }
 
 // geodesic_feather_mask feathers a [0, 1] mask outward from foreground (mask >= 0.5) using
@@ -862,8 +891,11 @@ pub fn geodesic_feather_mask(mask []f32, guide_rgb []u8, width int, height int, 
 		return mask.clone()
 	}
 
-	mut dist := try_geodesic_feather_dist_gpu(mask, guide_rgb, width, height, radius,
-		edge_weight) or {
+	ran_gpu, gpu_dist := try_geodesic_feather_dist_gpu(mask, guide_rgb, width, height, radius,
+		edge_weight)!
+	dist := if ran_gpu {
+		gpu_dist
+	} else {
 		inf_dist := f32(1.0e9)
 		mut cpu_dist := []f32{len: n, init: inf_dist}
 		for i in 0 .. n {

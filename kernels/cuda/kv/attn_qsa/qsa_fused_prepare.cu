@@ -734,8 +734,10 @@ es_status_t es_qsa_fused_prepare_ring_f16(
 {
     if (!q_in_f16 || !k_in_f16 || !q_norm_w_f16 || !k_norm_w_f16 || !cos_table || !sin_table ||
         !q_out_f16 || !k_out_fp8 || !k_out_scales || !raw_k_ring_f16 ||
-        n_tok <= 0 || n_heads <= 0 || head_dim <= 0 || (head_dim & (head_dim - 1)) != 0 ||
-        head_dim > 256) {
+        n_tok <= 0 || n_tok > 65535 || n_heads <= 0 || n_heads > 65535 ||
+        start_pos < 0 || start_pos > INT_MAX - (n_tok - 1) ||
+        head_dim <= 0 || (head_dim & (head_dim - 1)) != 0 || head_dim > 256 ||
+        !isfinite(eps) || eps < 0.0f) {
         return ES_ERR_INVALID_ARG;
     }
     cudaStream_t cu_stream = (cudaStream_t)stream;
@@ -914,9 +916,10 @@ es_status_t es_qsa_sparse_verify_splitk_f16(
 {
     if (!q_f16 || !k_cache_f16 || !v_cache_f16 || !sel_blocks || !out_f16 ||
         !scratch_partial_o || !scratch_partial_lse ||
-        M <= 0 || n_heads <= 0 || n_kv_heads <= 0 || (n_heads % n_kv_heads) != 0 ||
+        M <= 0 || M > 65535 || n_heads <= 0 || n_heads > 65535 || n_kv_heads <= 0 ||
+        (n_heads % n_kv_heads) != 0 ||
         head_dim <= 0 || (head_dim & (head_dim - 1)) != 0 || head_dim > 256 ||
-        top_k <= 0 || block_tokens <= 0 || num_splits <= 0) {
+        top_k <= 0 || block_tokens <= 0 || num_splits <= 0 || !isfinite(sm_scale)) {
         return ES_ERR_INVALID_ARG;
     }
     cudaStream_t cu_stream = (cudaStream_t)stream;

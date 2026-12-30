@@ -303,19 +303,19 @@ __global__ __launch_bounds__(HIDDEN_DIM / 16) void moe_router_gemv_1wave_f16_ker
             __threadfence();
 #endif
         }
-        __syncwarp();
-
-        if (lane == 0) {
+    }
+    // CTA barrier ensures all warp-0 lanes' ws->logits writes happen-before the GPU-scope release atomic.
+    __syncthreads();
+    if (tid == 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-            unsigned int prev;
-            asm volatile("atom.add.acq_rel.gpu.u32 %0, [%1], %2;\n"
-                         : "=r"(prev) : "l"(&ws->done[0]), "r"(1u) : "memory");
+        unsigned int prev;
+        asm volatile("atom.add.acq_rel.gpu.u32 %0, [%1], %2;\n"
+                     : "=r"(prev) : "l"(&ws->done[0]), "r"(1u) : "memory");
 #else
-            __threadfence();
-            unsigned int prev = atomicAdd(&ws->done[0], 1u);
+        __threadfence();
+        unsigned int prev = atomicAdd(&ws->done[0], 1u);
 #endif
-            sh_is_last = (prev + 1u == gridDim.x) ? 1 : 0;
-        }
+        sh_is_last = (prev + 1u == gridDim.x) ? 1 : 0;
     }
     __syncthreads();
     if (!sh_is_last) {

@@ -270,3 +270,101 @@ fn test_preproc_wave5_pub_fn_coverage() {
 	edge := cache.run_preproc_rgb('/tmp/es_nonexistent_cn_dir', noop_cancel, .canny, rgb, 8, 8, &params) or { panic(err) }
 	assert edge.len == 8 * 8 * 3
 }
+
+fn test_wu_palette_quantization_and_otsu_canny() {
+	// 1. Wu 3D variance-minimizing quantizer recovers 4 distinct clusters with low MSE.
+	centers := [[u8(20), 20, 20]!, [u8(240), 30, 30]!, [u8(30), 220, 40]!, [u8(40), 60, 240]!]!
+	w := 32
+	h := 32
+	mut clustered := []u8{len: w * h * 4}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			cid := (if y >= 16 { 2 } else { 0 }) + (if x >= 16 { 1 } else { 0 })
+			jitter := ((x * 7 + y * 13) % 7) - 3
+			b := (y * w + x) * 4
+			clustered[b] = clamp_u8_f32(f32(int(centers[cid][0]) + jitter))
+			clustered[b + 1] = clamp_u8_f32(f32(int(centers[cid][1]) + jitter))
+			clustered[b + 2] = clamp_u8_f32(f32(int(centers[cid][2]) + jitter))
+			clustered[b + 3] = 200
+		}
+	}
+	c_img := core.DecodedPixels{ pixels: clustered, width: w, height: h, channels: 4, mime: 'image/png' }
+	q4 := preprocess_palette_grid(&c_img, 4) or { panic(err) }
+	mut mse := 0.0
+	for i := 0; i < w * h; i++ {
+		assert q4.pixels[i * 4 + 3] == 200, 'alpha must be preserved verbatim'
+		for c := 0; c < 3; c++ {
+			d := f64(q4.pixels[i * 4 + c]) - f64(clustered[i * 4 + c])
+			mse += d * d
+		}
+	}
+	mse /= f64(w * h * 3)
+	assert mse < 12.0, 'Wu 3D 4-cluster MSE too high: ${mse}'
+
+	// Constant image + k_colors=1 must not divide by zero.
+	mut flat := []u8{len: 8 * 8 * 3}
+	for i := 0; i < 64; i++ {
+		flat[i * 3], flat[i * 3 + 1], flat[i * 3 + 2] = 77, 133, 211
+	}
+	flat_img := core.DecodedPixels{ pixels: flat, width: 8, height: 8, channels: 3, mime: 'image/png' }
+	q1 := preprocess_palette_grid(&flat_img, 1) or { panic(err) }
+	assert q1.pixels == flat
+
+	// 2. Adaptive Otsu Canny (low_thresh=0.0, high_thresh=0.0) detects step edge cleanly.
+	step := make_step_edge_rgb(16, 16)
+	otsu_out := preprocess_rgb_cpu(.canny, step, 16, 16, &core.PreprocParams{
+		low_thresh:  0.0
+		high_thresh: 0.0
+	}) or { panic(err) }
+	mut hits := 0
+	for i := 0; i < 16 * 16; i++ {
+		if otsu_out[i * 3] == 255 {
+			hits++
+		}
+	}
+	assert hits > 0, 'Otsu Canny must detect step edge'
+	assert otsu_out[(8 * 16 + 1) * 3] == 0, 'Otsu Canny must keep flat interior 0'
+	flat_edge := preprocess_rgb_cpu(.canny, flat, 8, 8, &core.PreprocParams{
+		low_thresh:  0.0
+		high_thresh: 0.0
+	}) or { panic(err) }
+	for v in flat_edge {
+		assert v == 0
+	}
+
+	// 3. k_colors > unique_colors and k_colors = 256 preserve exact 2 unique colors without drift.
+	mut two_col := []u8{len: 8 * 8 * 3}
+	for i := 0; i < 64; i++ {
+		if i < 32 {
+			two_col[i * 3], two_col[i * 3 + 1], two_col[i * 3 + 2] = 10, 20, 200
+		} else {
+			two_col[i * 3], two_col[i * 3 + 1], two_col[i * 3 + 2] = 240, 190, 30
+		}
+	}
+	two_img := core.DecodedPixels{ pixels: two_col, width: 8, height: 8, channels: 3, mime: 'image/png' }
+	q16 := preprocess_palette_grid(&two_img, 16) or { panic(err) }
+	q256 := preprocess_palette_grid(&two_img, 256) or { panic(err) }
+	assert q16.pixels == two_col
+	assert q256.pixels == two_col
+
+	// 4. Otsu Canny suppresses faint noise edges while retaining the strong step edge.
+	mut noisy_step := []u8{len: 24 * 24 * 3}
+	for y := 0; y < 24; y++ {
+		for x := 0; x < 24; x++ {
+			b := (y * 24 + x) * 3
+			base := if x >= 12 { 245 } else { 10 }
+			faint := if x == 5 || x == 18 { 8 } else { 0 }
+			v := u8(base + (if x >= 12 { -faint } else { faint }))
+			noisy_step[b], noisy_step[b + 1], noisy_step[b + 2] = v, v, v
+		}
+	}
+	n_out := preprocess_rgb_cpu(.canny, noisy_step, 24, 24, &core.PreprocParams{
+		low_thresh:  0.0
+		high_thresh: 0.0
+	}) or { panic(err) }
+	assert n_out[(12 * 24 + 12) * 3] == 255 || n_out[(12 * 24 + 11) * 3] == 255, 'strong step edge missing'
+	assert n_out[(12 * 24 + 5) * 3] == 0 && n_out[(12 * 24 + 18) * 3] == 0, 'faint noise edge not suppressed by Otsu'
+	// Non-finite inputs directly into otsu_canny_thresholds must not panic.
+	lo_nf, hi_nf := otsu_canny_thresholds([f32(math.nan()), f32(math.inf(1)), f32(math.inf(-1)), 0.0, 0.5])
+	assert hi_nf > 0.0 && lo_nf >= 0.0 && lo_nf <= hi_nf
+}

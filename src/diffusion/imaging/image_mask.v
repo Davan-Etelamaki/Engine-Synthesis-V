@@ -14,7 +14,7 @@ pub fn mask_clamp_int(v int, lo int, hi int) int {
 }
 
 pub fn mask_clamp_u8_f32(v f32) u8 {
-	if v <= 0.0 {
+	if math.is_nan(f64(v)) || v <= 0.0 {
 		return 0
 	}
 	if v >= 255.0 {
@@ -662,6 +662,9 @@ pub fn blend_decoded_inpaint_mask(mut pixels []u8, src &core.DecodedPixels, m &c
 }
 
 fn sample_bilinear_pixel(img &core.DecodedPixels, fx f64, fy f64, ch int) u8 {
+	if math.is_nan(fx) || math.is_nan(fy) || math.is_inf(fx, 0) || math.is_inf(fy, 0) {
+		return 0
+	}
 	clamped_x := math.max(0.0, math.min(f64(img.width - 1), fx))
 	clamped_y := math.max(0.0, math.min(f64(img.height - 1), fy))
 	x0 := int(math.floor(clamped_x))

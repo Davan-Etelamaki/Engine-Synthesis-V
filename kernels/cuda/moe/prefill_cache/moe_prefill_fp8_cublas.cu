@@ -23,19 +23,25 @@ void moe_hidden_suh_amax_kernel(
     const size_t stride = (size_t)gridDim.x * blockDim.x;
 
     float h_max = 0.0f;
-    const size_t h_vec8 = hidden_elems >> 3;
-    const uint4* h4 = reinterpret_cast<const uint4*>(hidden_f16);
-    for (size_t i = tid; i < h_vec8; i += stride) {
-        uint4 q = h4[i];
-        half2 a0 = __habs2(*reinterpret_cast<const half2*>(&q.x));
-        half2 a1 = __habs2(*reinterpret_cast<const half2*>(&q.y));
-        half2 a2 = __habs2(*reinterpret_cast<const half2*>(&q.z));
-        half2 a3 = __habs2(*reinterpret_cast<const half2*>(&q.w));
-        half2 m01 = __hmax2(a0, a1);
-        half2 m23 = __hmax2(a2, a3);
-        half2 m = __hmax2(m01, m23);
-        float2 mf = __half22float2(m);
-        h_max = fmaxf(h_max, fmaxf(mf.x, mf.y));
+    if ((((uintptr_t)hidden_f16) & 15u) == 0u && (hidden_elems & 7u) == 0u) {
+        const size_t h_vec8 = hidden_elems >> 3;
+        const uint4* h4 = reinterpret_cast<const uint4*>(hidden_f16);
+        for (size_t i = tid; i < h_vec8; i += stride) {
+            uint4 q = h4[i];
+            half2 a0 = __habs2(*reinterpret_cast<const half2*>(&q.x));
+            half2 a1 = __habs2(*reinterpret_cast<const half2*>(&q.y));
+            half2 a2 = __habs2(*reinterpret_cast<const half2*>(&q.z));
+            half2 a3 = __habs2(*reinterpret_cast<const half2*>(&q.w));
+            half2 m01 = __hmax2(a0, a1);
+            half2 m23 = __hmax2(a2, a3);
+            half2 m = __hmax2(m01, m23);
+            float2 mf = __half22float2(m);
+            h_max = fmaxf(h_max, fmaxf(mf.x, mf.y));
+        }
+    } else {
+        for (size_t i = tid; i < hidden_elems; i += stride) {
+            h_max = fmaxf(h_max, fabsf(__half2float(hidden_f16[i])));
+        }
     }
 
     float g_max = 0.0f;
@@ -111,7 +117,7 @@ void moe_hidden_suh_amax_kernel(
 }
 
 // Single-pass fused Gate (+Up if x_up_fp8 != nullptr) gather + FWHT-128 + FP8 E4M3 quant + tail zero-pad.
-// Grid: ((hidden_dim + 511) / 512, B * n_pad, 1), block: 128 (4 warps/CTA along hidden_dim).
+// Grid: (B * n_pad, (hidden_dim + 511) / 512, 1), block: 128 (4 warps/CTA along hidden_dim).
 __global__ __launch_bounds__(128)
 void moe_gather_had_padded_fp8_kernel(
     const half* __restrict__ hidden_f16,
@@ -139,8 +145,10 @@ void moe_gather_had_padded_fp8_kernel(
 
     const float g_bound = h_amax * (g_suh_amax > 0.0f ? g_suh_amax : 1.0f);
     const float u_bound = h_amax * (u_suh_amax > 0.0f ? u_suh_amax : 1.0f);
-    const float scale_g = (g_bound > 1e-6f) ? (d_gate_suh ? (g_bound * fwht_fp8_k) : (g_bound / 240.0f)) : 1.0f;
-    const float scale_u = (u_bound > 1e-6f) ? (d_up_suh ? (u_bound * fwht_fp8_k) : (u_bound / 240.0f)) : 1.0f;
+    float scale_g = (g_bound > 1e-6f) ? (d_gate_suh ? (g_bound * fwht_fp8_k) : (g_bound / 240.0f)) : 1.0f;
+    float scale_u = (u_bound > 1e-6f) ? (d_up_suh ? (u_bound * fwht_fp8_k) : (u_bound / 240.0f)) : 1.0f;
+    if (!isfinite(scale_g) || scale_g <= 0.0f) scale_g = 1.0f;
+    if (!isfinite(scale_u) || scale_u <= 0.0f) scale_u = 1.0f;
     const float inv_scale_g = 1.0f / scale_g;
     const float inv_scale_u = 1.0f / scale_u;
 
@@ -265,7 +273,8 @@ void moe_f16_to_fp8_padded_kernel(
     int32_t dim)
 {
     const float amax = __uint_as_float(d_fp8_scales[amax_idx]);
-    const float scale_x = (amax > 1e-6f) ? (amax / 240.0f) : 1.0f;
+    float scale_x = (amax > 1e-6f) ? (amax / 240.0f) : 1.0f;
+    if (!isfinite(scale_x) || scale_x <= 0.0f) scale_x = 1.0f;
     const float inv_scale_x = 1.0f / scale_x;
 
     if (blockIdx.x == 0 && threadIdx.x == 0) {
@@ -519,7 +528,7 @@ static bool run_moe_cublaslt_fp8_strided(
     cudaStream_t stream)
 {
     const MoeCublasLtApi& api = get_moe_cublaslt_api();
-    if (!api.ready) return false;
+    if (!api.ready || B <= 0 || M <= 0 || N <= 0 || K <= 0) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
 

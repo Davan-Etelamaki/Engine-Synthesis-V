@@ -55,6 +55,7 @@ tests/cuda/gemv/test_math_proofs_gemv_had.cu
 tests/cuda/gemv/test_math_proofs_moe_routing.cu
 tests/cuda/gemv/test_ranked_scan_kdtree_lut.cu
 tests/cuda/gemv/test_streamk_wht_hybrid.cu
+tests/cuda/kv/test_bc5_snorm_parity.cu
 tests/cuda/kv/test_kdtree_outlier_soundness.cu
 tests/cuda/kv/test_kv_cert_screen.cu
 tests/cuda/kv/test_kv_head_ring_mask.cu

@@ -187,7 +187,7 @@ __global__ void es_ple_ngram_gather_f16_kernel(
                 mixed ^= (uint64_t)src_tok * (uint64_t)d_layer_multipliers[s];
             }
             const int64_t sz = d_head_vocab_sizes[h];
-            row_id = ple_fast_mod_u64(mixed, sz) + d_head_offsets[h];
+            row_id = (sz > 0) ? (ple_fast_mod_u64(mixed, sz) + d_head_offsets[h]) : -1;
         }
         const uint32_t lo = __shfl_sync(0xFFFFFFFFu, (uint32_t)((uint64_t)row_id), 0);
         const uint32_t hi = __shfl_sync(0xFFFFFFFFu, (uint32_t)(((uint64_t)row_id) >> 32), 0);
@@ -206,11 +206,17 @@ __global__ void es_ple_ngram_gather_f16_kernel(
         __syncthreads();
         if (warp == 0) {
             int32_t* dst_hist = d_slot_tok_hist + (int64_t)slot * (int64_t)ctx;
-            // Ring-buffer shift: each lane reads its source element before any write.
-            for (int i = lane; i < ctx; i += 32) {
-                const int32_t next_v = (i + 1 < ctx) ? dst_hist[i + 1] : tok;
+            // Ring-buffer shift: keep all 32 lanes converged at __syncwarp().
+            for (int base = 0; base < ctx; base += 32) {
+                const int i = base + lane;
+                int32_t next_v = 0;
+                if (i < ctx) {
+                    next_v = (i + 1 < ctx) ? dst_hist[i + 1] : tok;
+                }
                 __syncwarp();
-                dst_hist[i] = next_v;
+                if (i < ctx) {
+                    dst_hist[i] = next_v;
+                }
             }
         }
     }

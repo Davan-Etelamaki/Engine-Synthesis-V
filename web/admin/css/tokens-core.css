@@ -26,8 +26,8 @@
 	--idle-soft: rgba(20, 184, 166, 0.14);
 	--warn: #f59e0b;
 	--warn-soft: rgba(245, 158, 11, 0.14);
-	--bad: #f43f5e;
-	--bad-soft: rgba(244, 63, 94, 0.14);
+	--bad: #fb7185;
+	--bad-soft: rgba(251, 113, 133, 0.10);
 	--violet: #a78bfa;
 	--violet-soft: rgba(167, 139, 250, 0.14);
 	--font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, "Helvetica Neue", Arial, sans-serif;
@@ -70,14 +70,14 @@
 	--acc: #0369a1;
 	--acc-strong: #075985;
 	--acc-soft: rgba(3, 105, 161, 0.12);
-	--ok: #047857;
-	--ok-soft: rgba(4, 120, 87, 0.12);
-	--idle: #0f766e;
-	--idle-soft: rgba(15, 118, 110, 0.12);
-	--warn: #b45309;
-	--warn-soft: rgba(180, 83, 9, 0.12);
-	--bad: #be123c;
-	--bad-soft: rgba(190, 18, 60, 0.12);
+	--ok: #065f46;
+	--ok-soft: rgba(6, 95, 70, 0.12);
+	--idle: #115e59;
+	--idle-soft: rgba(17, 94, 89, 0.12);
+	--warn: #92400e;
+	--warn-soft: rgba(146, 64, 14, 0.12);
+	--bad: #9f1239;
+	--bad-soft: rgba(159, 18, 57, 0.10);
 	--violet: #6d28d9;
 	--violet-soft: rgba(109, 40, 217, 0.12);
 }
@@ -110,8 +110,8 @@
 	--idle-soft: rgba(20, 184, 166, 0.14);
 	--warn: #f59e0b;
 	--warn-soft: rgba(245, 158, 11, 0.14);
-	--bad: #f43f5e;
-	--bad-soft: rgba(244, 63, 94, 0.14);
+	--bad: #fb7185;
+	--bad-soft: rgba(251, 113, 133, 0.10);
 	--violet: #a78bfa;
 	--violet-soft: rgba(167, 139, 250, 0.14);
 }
@@ -186,13 +186,61 @@ html, body {
 }
 
 .pill.status-online { background: var(--ok-soft); border-color: rgba(16, 185, 129, 0.35); color: #34d399; }
-.pill.status-online .pill-dot { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+.pill.status-online::before { content: "✓"; font-size: 10px; line-height: 1; }
 .pill.status-active { background: var(--acc-soft); border-color: rgba(56, 189, 248, 0.4); color: #7dd3fc; }
-.pill.status-active .pill-dot { background: var(--acc); box-shadow: 0 0 8px var(--acc); animation: pulse-dot 1.4s infinite; }
+.pill.status-active::before { content: "▸"; font-size: 10px; line-height: 1; animation: pulse-dot 1.4s infinite; }
 .pill.status-idle { background: var(--idle-soft); border-color: rgba(20, 184, 166, 0.35); color: #2dd4bf; }
-.pill.status-idle .pill-dot { background: var(--idle); }
-.pill.status-down { background: var(--bad-soft); border-color: rgba(244, 63, 94, 0.4); color: #fb7185; }
-.pill.status-down .pill-dot { background: var(--bad); }
+.pill.status-idle::before { content: "◇"; font-size: 10px; line-height: 1; }
+.pill.status-down { background: var(--bad-soft); border-color: rgba(251, 113, 133, 0.45); color: #fb7185; }
+.pill.status-down::before { content: "✕"; font-size: 10px; line-height: 1; }
+.pill.status-online .pill-dot,
+.pill.status-active .pill-dot,
+.pill.status-idle .pill-dot,
+.pill.status-down .pill-dot { display: none; }
+
+.fault-ok::before { content: "✓ "; }
+.fault-bad::before { content: "⚠ "; }
+.fail_banner::before { content: "✕ "; }
+.stale_alarm_banner::before { content: "▲ "; }
+.tier-tag.l1::before { content: "● "; }
+.tier-tag.l2::before { content: "◆ "; }
+.tier-tag.l3::before { content: "▲ "; }
+.phase-prefill::before { content: "▸ "; }
+.phase-decode::before { content: "● "; }
+
+[data-theme="light"] .pill.status-online { color: var(--ok); border-color: rgba(6, 95, 70, 0.45); }
+[data-theme="light"] .pill.status-active { color: var(--acc-strong); border-color: rgba(7, 89, 133, 0.45); }
+[data-theme="light"] .pill.status-idle { color: var(--idle); border-color: rgba(17, 94, 89, 0.45); }
+[data-theme="light"] .pill.status-down { color: var(--bad); border-color: rgba(159, 18, 57, 0.45); }
+[data-theme="light"] .fault-ok { color: var(--ok); border-color: rgba(6, 95, 70, 0.4); }
+[data-theme="light"] .fault-bad { color: var(--bad); border-color: rgba(159, 18, 57, 0.4); }
+[data-theme="light"] button.primary { color: var(--acc-strong); border-color: rgba(7, 89, 133, 0.45); }
+[data-theme="light"] button.danger { color: var(--bad); border-color: rgba(159, 18, 57, 0.45); }
+[data-theme="light"] .fail_banner { color: var(--bad); border-color: rgba(159, 18, 57, 0.5); }
+[data-theme="light"] .stale_alarm_banner { color: var(--warn); border-color: rgba(146, 64, 14, 0.55); }
+[data-theme="light"] .diff-preview { color: var(--warn); border-color: rgba(146, 64, 14, 0.45); }
+[data-theme="light"] .tier-tag.l1 { color: var(--acc-strong); }
+[data-theme="light"] .tier-tag.l2 { color: var(--violet); }
+[data-theme="light"] .tier-tag.l3 { color: var(--warn); }
+[data-theme="light"] .phase-prefill { color: var(--violet); }
+[data-theme="light"] .phase-decode { color: var(--acc-strong); }
+[data-theme="light"] .connect-tab.active { color: var(--acc-strong); }
+
+.filter-status-row {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	margin-top: 6px;
+	min-height: 18px;
+}
+
+.filter-match-count {
+	font-size: 11px;
+	color: var(--dim);
+	white-space: nowrap;
+}
+
+.filter-reset-btn[hidden] { display: none; }
 
 @keyframes pulse-dot {
 	0%, 100% { opacity: 1; transform: scale(1); }
@@ -751,5 +799,56 @@ td.bad { color: var(--bad); font-weight: 700; }
 	margin: 0;
 	white-space: pre;
 	line-height: 1.5;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	*, *::before, *::after {
+		animation-duration: 0.001ms !important;
+		animation-iteration-count: 1 !important;
+		transition-duration: 0.001ms !important;
+		scroll-behavior: auto !important;
+	}
+}
+
+@media (prefers-contrast: more) {
+	:root, [data-theme="dark"] {
+		--border: #475b7d;
+		--border-bright: #6f86ad;
+		--dim: #cbd5e1;
+		--muted: #b1c0d6;
+	}
+	[data-theme="light"] {
+		--border: #64748b;
+		--border-bright: #334155;
+		--dim: #1e293b;
+		--muted: #334155;
+	}
+	input:focus-visible, select:focus-visible, button:focus-visible, textarea:focus-visible {
+		outline: 2px solid var(--acc);
+		outline-offset: 2px;
+	}
+	.pill, .panel, .kpi-card, .tab-btn.active { border-width: 1.5px; }
+}
+
+@media (forced-colors: active) {
+	.panel, .kpi-card, .pill, .tier-item, .bar-track, .stage-track, .nav-tabs, button, input, select, textarea {
+		border: 1px solid ButtonText;
+	}
+	.bar-fill, .stage-fill {
+		background: Highlight !important;
+		forced-color-adjust: none;
+	}
+	.tab-btn.active, .connect-tab.active {
+		outline: 2px solid Highlight;
+		outline-offset: -2px;
+	}
+	input:focus-visible, select:focus-visible, button:focus-visible, textarea:focus-visible {
+		outline: 2px solid Highlight;
+		outline-offset: 2px;
+	}
+	.pill-dot {
+		border: 1px solid CanvasText;
+		background: CanvasText;
+	}
 }
 

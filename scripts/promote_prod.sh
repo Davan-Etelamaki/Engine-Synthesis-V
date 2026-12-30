@@ -9,6 +9,8 @@ trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]}:${LINENO}: command failed (rc=${rc})
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 MODE=""
+CHECK_ONLY=0
+DIFF_ONLY=0
 MODEL_DIR=""
 LOG_FILE=""
 PID_FILE=""
@@ -24,7 +26,9 @@ LOCK_FD=""
 
 usage() {
 	cat <<'EOF'
-Usage: promote_prod.sh (--stamp-receipt|--swap|--self-test) [OPTIONS]
+Usage: promote_prod.sh (--stamp-receipt|--swap|--check|--diff|--self-test) [OPTIONS]
+  --check              Read-only preflight check (zero flock/swap/restart)
+  --diff               Print read-only SHA-256 diff vs receipt and live PID
   --repo PATH          Repository root (default: parent of scripts/)
   --model-dir PATH     Optional --model-dir passed to engine-synthesis
   --log PATH           Log file path for detached server output
@@ -42,6 +46,8 @@ while [[ $# -gt 0 ]]; do
 		--repo) REPO_ROOT="$2"; shift 2 ;;
 		--stamp-receipt) MODE="stamp"; shift ;;
 		--swap) MODE="swap"; shift ;;
+		--check) CHECK_ONLY=1; shift ;;
+		--diff) DIFF_ONLY=1; shift ;;
 		--self-test) MODE="self_test"; shift ;;
 		--model-dir) MODEL_DIR="$2"; shift 2 ;;
 		--log) LOG_FILE="$2"; shift 2 ;;
@@ -60,6 +66,15 @@ while [[ $# -gt 0 ]]; do
 done
 
 URL="${URL%/}"
+if (( CHECK_ONLY == 1 || DIFF_ONLY == 1 )); then
+	if [[ "$MODE" == "swap" || "$MODE" == "stamp" ]]; then
+		echo "ERROR: --check/--diff cannot be combined with --swap or --stamp-receipt" >&2
+		exit 1
+	fi
+	if [[ -z "$MODE" ]]; then
+		MODE="check"
+	fi
+fi
 [[ -n "$MODE" ]] || { usage >&2; exit 2; }
 [[ -n "$LOG_FILE" ]] || LOG_FILE="${REPO_ROOT}/bin/engine-synthesis.log"
 [[ -n "$PID_FILE" ]] || PID_FILE="${REPO_ROOT}/bin/engine-synthesis.pid"
@@ -508,6 +523,84 @@ rollback_and_restart() {
 	fi
 }
 
+do_check_diff() {
+	local repo="$1" receipt="${1}/.build_gate.receipt" port=""
+	local eng="${repo}/bin/engine-synthesis" lib="${repo}/bin/libes_kernels.so"
+	local rec_eng="" rec_lib="" cur_eng="" cur_lib="" live_pid="" live_exe_sha="" k="" v=""
+	local rc=0 find_rc=0 risk_gate=""
+	printf '[DRY-RUN] read-only promotion preview for %s (zero lock/swap/restart)\n' "$repo"
+	if ! verify_artifacts_exist "$repo"; then
+		rc=1
+	else
+		cur_eng="$(sha256_file "$eng")"
+		cur_lib="$(sha256_file "$lib")"
+	fi
+	if [[ -f "$receipt" && -r "$receipt" ]]; then
+		while IFS='=' read -r k v || [[ -n "${k:-}" ]]; do
+			case "$k" in
+				engine_sha256) rec_eng="$v" ;;
+				kernels_sha256) rec_lib="$v" ;;
+			esac
+		done < "$receipt"
+	else
+		printf '[DIFF] missing receipt: %s\n' "$receipt"
+		rc=1
+	fi
+	if (( DIFF_ONLY == 1 )); then
+		printf '%s\n' "--- receipt (${receipt})" "+++ candidate (${repo}/bin)"
+		printf '%s\n' "- engine_sha256=${rec_eng:-<missing>}" "+ engine_sha256=${cur_eng:-<missing>}"
+		printf '%s\n' "- kernels_sha256=${rec_lib:-<missing>}" "+ kernels_sha256=${cur_lib:-<missing>}"
+	fi
+	if [[ -n "$cur_eng" && "$cur_eng" != "$rec_eng" ]]; then
+		printf '[FAIL] engine-synthesis sha256 differs from receipt\n'
+		rc=1
+	fi
+	if [[ -n "$cur_lib" && "$cur_lib" != "$rec_lib" ]]; then
+		printf '[FAIL] libes_kernels.so sha256 differs from receipt\n'
+		rc=1
+	fi
+	if ! verify_sources_not_newer "$repo"; then
+		rc=1
+	fi
+	port="$(url_port "$URL")"
+	local pid_err="" gate_out="" gate_rc=0
+	pid_err="$(mktemp /tmp/esv_promote_piderr_XXXXXX)"
+	live_pid="$(find_live_engine_pid "$port" 2>"$pid_err")" || find_rc=$?
+	if (( find_rc == 2 )); then
+		printf '[FAIL] PID identity mismatch: %s\n' "$(cat "$pid_err")" >&2
+		rc=1
+	elif (( find_rc == 0 )) && [[ -n "$live_pid" && -r "/proc/${live_pid}/exe" ]]; then
+		live_exe_sha="$(sha256_file "/proc/${live_pid}/exe" 2>/dev/null)" || live_exe_sha="<unreadable>"
+		if (( DIFF_ONLY == 1 )); then
+			printf '%s\n' "- live_pid=${live_pid} exe_sha256=${live_exe_sha}"
+			if [[ -n "$cur_eng" && "$live_exe_sha" == "$cur_eng" ]]; then
+				printf '[INFO] live binary matches candidate (no binary delta)\n'
+			else
+				printf '[INFO] live binary differs from candidate (swap would update exe)\n'
+			fi
+		fi
+	elif (( DIFF_ONLY == 1 )); then
+		printf '[INFO] live_pid=none (no live engine-synthesis detected for port %s)\n' "$port"
+	fi
+	rm -f "$pid_err"
+	risk_gate="${repo}/scripts/gates/release_integrity/release_risk_gate.sh"
+	[[ -f "$risk_gate" ]] || risk_gate="${SCRIPT_DIR}/gates/release_integrity/release_risk_gate.sh"
+	if [[ ! -f "$risk_gate" ]]; then
+		printf '[FAIL] missing release_risk_gate.sh (%s)\n' "$risk_gate" >&2
+		rc=1
+	else
+		gate_out="$(bash "$risk_gate" --repo "$repo" 2>&1)" || gate_rc=$?
+		if (( gate_rc != 0 )); then
+			printf '[FAIL] release_risk_gate.sh would block promotion (rc=%d): %s\n' "$gate_rc" "$gate_out" >&2
+			rc=1
+		fi
+	fi
+	if (( rc == 0 )); then
+		printf '[OK] dry-run check passed (no service modified)\n'
+	fi
+	return "$rc"
+}
+
 do_swap() {
 	local repo="$1" port="" live_pid="" live_boot="" live_ticks="" xid_before="" xid_after="" new_pid="" new_boot="" new_ticks="" verifier="" risk_gate="" new_xids=0 find_rc=0
 	acquire_promote_lock "$LOCK_FILE"
@@ -681,12 +774,54 @@ run_self_test() {
 		fail_cnt=$((fail_cnt + 1))
 	fi
 
+	# --check/--diff conflicts, missing/mismatched receipt (rc=1), PID identity mismatch (rc=1), and valid dry-run (rc=0).
+	local dry_out="" dry_rc=0
+	if bash "${BASH_SOURCE[0]}" --repo "$tmp" --check --swap >/dev/null 2>&1; then
+		printf '[FAIL] self-test --check --swap conflict unexpectedly succeeded\n' >&2
+		fail_cnt=$((fail_cnt + 1))
+	else
+		printf '[PASS] self-test --check --swap refused conflicting flags\n'
+		pass_cnt=$((pass_cnt + 1))
+	fi
+	dry_out="$(bash "${BASH_SOURCE[0]}" --repo "$tmp" --check --diff 2>&1)" || dry_rc=$?
+	if (( dry_rc == 1 )) && grep -qF '[DRY-RUN] read-only promotion preview' <<< "$dry_out" && grep -qF '[FAIL] PID identity mismatch' <<< "$dry_out" && [[ ! -e "${tmp}/bin/.rollback" ]]; then
+		printf '[PASS] self-test --check --diff failed closed (rc=1) on PID identity mismatch\n'
+		pass_cnt=$((pass_cnt + 1))
+	else
+		printf '[FAIL] self-test --check --diff mismatch test unexpected (rc=%d): %s\n' "$dry_rc" "$dry_out" >&2
+		fail_cnt=$((fail_cnt + 1))
+	fi
+	rm -f "$PID_FILE" "$ID_FILE" "${tmp}/.build_gate.receipt"
+	dry_rc=0
+	dry_out="$(bash "${BASH_SOURCE[0]}" --repo "$tmp" --check --diff 2>&1)" || dry_rc=$?
+	if (( dry_rc == 1 )) && grep -qF '[DIFF] missing receipt:' <<< "$dry_out"; then
+		printf '[PASS] self-test --check --diff failed closed (rc=1) on missing receipt\n'
+		pass_cnt=$((pass_cnt + 1))
+	else
+		printf '[FAIL] self-test --check --diff missing receipt unexpected (rc=%d): %s\n' "$dry_rc" "$dry_out" >&2
+		fail_cnt=$((fail_cnt + 1))
+	fi
+	stamp_receipt "$tmp" >/dev/null
+	mkdir -p "${tmp}/scripts/gates/release_integrity"
+	printf '#!/usr/bin/env bash\nexit 0\n' > "${tmp}/scripts/gates/release_integrity/release_risk_gate.sh"
+	chmod +x "${tmp}/scripts/gates/release_integrity/release_risk_gate.sh"
+	dry_rc=0
+	dry_out="$(bash "${BASH_SOURCE[0]}" --repo "$tmp" --check --diff 2>&1)" || dry_rc=$?
+	if (( dry_rc == 0 )) && grep -qF '[OK] dry-run check passed' <<< "$dry_out" && grep -qF 'engine_sha256=' <<< "$dry_out"; then
+		printf '[PASS] self-test --check --diff passed (rc=0) on valid receipt\n'
+		pass_cnt=$((pass_cnt + 1))
+	else
+		printf '[FAIL] self-test --check --diff valid receipt unexpected (rc=%d): %s\n' "$dry_rc" "$dry_out" >&2
+		fail_cnt=$((fail_cnt + 1))
+	fi
+
 	printf '=== promote_prod.sh self-test summary: PASS=%d FAIL=%d ===\n' "$pass_cnt" "$fail_cnt"
 	(( fail_cnt == 0 ))
 }
 
 case "$MODE" in
 	stamp) stamp_receipt "$REPO_ROOT" ;;
+	check) do_check_diff "$REPO_ROOT" ;;
 	swap) do_swap "$REPO_ROOT" ;;
 	self_test) run_self_test ;;
 esac
