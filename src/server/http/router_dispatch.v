@@ -4,9 +4,7 @@ import scheduler
 import config
 import json2
 import net.http as nhttp
-import strings
 import server.admin
-import server.image_routes
 import server.infra
 import server.protocols.anthropic
 import server.protocols.openai
@@ -174,20 +172,27 @@ fn (h &Handler) resolve_req_cors_origin(req nhttp.Request) string {
 	return wire.resolve_cors_origin(req)
 }
 
-fn (h &Handler) apply_cors(resp nhttp.Response, req nhttp.Request, path string) nhttp.Response {
+fn (h &Handler) apply_cors_inplace(mut r nhttp.Response, req nhttp.Request, path string) {
 	if is_sensitive_cors_path(path) {
-		mut r := resp
-		r.header.delete(.access_control_allow_origin)
-		return r
+		if r.header.contains(.access_control_allow_origin) {
+			r.header.delete(.access_control_allow_origin)
+		}
+		return
 	}
 	orig := h.resolve_req_cors_origin(req)
-	mut r := resp
 	if orig.len == 0 {
-		r.header.delete(.access_control_allow_origin)
+		if r.header.contains(.access_control_allow_origin) {
+			r.header.delete(.access_control_allow_origin)
+		}
 	} else {
 		r.header.set(.access_control_allow_origin, orig)
 		r.header.set(.vary, 'Origin')
 	}
+}
+
+fn (h &Handler) apply_cors(resp nhttp.Response, req nhttp.Request, path string) nhttp.Response {
+	mut r := resp
+	h.apply_cors_inplace(mut r, req, path)
 	return r
 }
 
@@ -285,6 +290,32 @@ fn canonical_trace_route_template(path string) string {
 			return '/unmatched'
 		}
 	}
+}
+
+fn is_readonly_poll_path(method nhttp.Method, path string) bool {
+	if method != .get && method != .head {
+		return false
+	}
+	return path in ['/health', '/metrics', '/v1/telemetry', '/v1/status', '/props', '/api/expert-heat',
+		'/ready', '/health/ready', '/ping']
+}
+
+fn fast_trace_route_label(method nhttp.Method, path string) string {
+	if method == .get {
+		match path {
+			'/health' { return 'GET /health' }
+			'/metrics' { return 'GET /metrics' }
+			'/v1/telemetry' { return 'GET /v1/telemetry' }
+			'/v1/status' { return 'GET /v1/status' }
+			'/props' { return 'GET /props' }
+			'/api/expert-heat' { return 'GET /api/expert-heat' }
+			'/ready' { return 'GET /ready' }
+			'/health/ready' { return 'GET /health/ready' }
+			'/ping' { return 'GET /ping' }
+			else {}
+		}
+	}
+	return '${method.str()} ${canonical_trace_route_template(path)}'
 }
 
 fn (mut h Handler) handle_with_peer_admitted(req nhttp.Request, peer_ip string, already_admitted bool) nhttp.Response {
@@ -387,16 +418,27 @@ fn (mut h Handler) handle_with_peer_admitted(req nhttp.Request, peer_ip string, 
 	req_id := infra.resolve_request_id(h.infra_st.req_id_state, req)
 	mut routed_req := req
 	if path != '/v1/systemone' && path != '/evaluate'
+		&& !is_readonly_poll_path(req.method, path)
 		&& infra.header_get_custom_opt(routed_req.header, 'X-Request-Id').trim_space().len == 0 {
 		infra.header_add_custom_logged(mut routed_req.header, 'X-Request-Id', req_id)
 	}
 	span_tid := sys.current_thread_id()
-	route_tmpl := canonical_trace_route_template(path)
+	route_label := fast_trace_route_label(req.method, path)
 	span_id, span_start_ns := infra.live_trace_span_enter(mut h.infra_st, 'route',
-		'${req.method.str()} ${route_tmpl}', span_tid)
-	raw_route_resp := h.handle_route(routed_req, path, query)
+		route_label, span_tid)
+	mut resp := h.handle_route(routed_req, path, query)
 	infra.live_trace_span_exit(mut h.infra_st, span_id, span_tid, span_start_ns)
-	resp := infra.apply_request_id_header(h.apply_cors(raw_route_resp, req, path), req_id)
+	h.apply_cors_inplace(mut resp, req, path)
+	if req_id.len > 0 {
+		if existing_rid := resp.header.get_custom('X-Request-Id') {
+			if existing_rid.trim_space().len == 0 {
+				resp.header.delete_custom('X-Request-Id')
+				infra.header_add_custom_logged(mut resp.header, 'X-Request-Id', req_id)
+			}
+		} else {
+			infra.header_add_custom_logged(mut resp.header, 'X-Request-Id', req_id)
+		}
+	}
 	elapsed_ms := f64(time.sys_mono_now() - t0) / 1_000_000.0
 	p3_st.record_live_request(req.method.str(), path, resp.status_code, elapsed_ms)
 	h.infra_st.record_api_monitor(telemetry.ApiMonitorRecord{
@@ -533,28 +575,13 @@ fn (h &Handler) has_llm_backend() bool {
 	return h.opts.model != unsafe { nil } && h.opts.model.active_arch.family != .embedding_gemma2
 }
 
-fn health_hardware_json(tel_vram_used u64, tel_vram_total u64) string {
-	hw := sys.probe_hardware_resources_cached('/', 2000)
-	vram_total := if hw.gpu_vram_total_bytes > 0 { hw.gpu_vram_total_bytes } else { tel_vram_total }
-	vram_free := if hw.gpu_vram_total_bytes > 0 {
-		hw.gpu_vram_free_bytes
-	} else if tel_vram_total >= tel_vram_used {
-		tel_vram_total - tel_vram_used
-	} else {
-		u64(0)
-	}
-	gc := sys.read_host_gc_usage()
-	denials, _, _ := sys.host_ram_guard_stats()
-	return '{"host_ram_total_bytes":${hw.host_ram_total_bytes},"host_ram_available_bytes":${hw.host_ram_available_bytes},"effective_available_bytes":${hw.effective_available_bytes},"allocatable_bytes":${hw.allocatable_bytes},"reserve_headroom_bytes":${hw.reserve_headroom_bytes},"inflight_reserved_bytes":${hw.inflight_reserved_bytes},"pinned_live_bytes":${hw.pinned_live_bytes},"process_rss_bytes":${hw.process_rss_bytes},"gc_heap_bytes":${gc.heap_bytes},"gc_free_bytes":${gc.free_bytes},"gc_unmapped_bytes":${gc.unmapped_bytes},"cgroup_active":${hw.cgroup_active},"cgroup_limit_bytes":${hw.cgroup_limit_bytes},"cgroup_high_bytes":${hw.cgroup_high_bytes},"cgroup_max_bytes":${hw.cgroup_max_bytes},"gpu_vram_free_bytes":${vram_free},"gpu_vram_total_bytes":${vram_total},"disk_free_bytes":${hw.disk_free_bytes},"bottleneck":${infra.jstr(hw.bottleneck.str())},"host_ram_guard_denials_total":${denials}}'
-}
-
 pub fn (mut h Handler) handle_route(req nhttp.Request, path string, query map[string]string) nhttp.Response {
 	h.ensure_callbacks_bound()
 	if req.method == .trace || req.method == .connect {
 		return infra.err_resp(.method_not_allowed, 'Method ${req.method.str()} is not allowed', 'method_not_allowed')
 	}
 	infra.live_trace_record_hit(mut h.infra_st, 'route',
-		'${req.method.str()} ${canonical_trace_route_template(path)}')
+		fast_trace_route_label(req.method, path))
 	match path {
 		'/ping' {
 			return h.handle_ping(req)
@@ -576,51 +603,7 @@ pub fn (mut h Handler) handle_route(req nhttp.Request, path string, query map[st
 			} else if h.active_api_key().len > 0 && !h.has_valid_api_key(req) {
 				return infra.json_resp(.ok, '{"status":"ok"}')
 			}
-			cfg := h.cfg_store.snapshot()
-			h.metrics.mu.@lock()
-			active := h.metrics.active_jobs
-			h_req_tot := h.metrics.requests_total
-			h_hook_acc := h.metrics.hook_accepted_draft
-			h_hook_prop := h.metrics.hook_proposed_draft
-			h_df_drafts := h.metrics.dflash_drafts_total
-			h_df_ctx := h.metrics.dflash_ctx_kv_appends_total
-			h.metrics.mu.unlock()
-			h_tel := h.get_telemetry_snapshot()
-			h_sched_m := h_tel.sched_m
-			h_alarm_sched_m := infra_to_sched_metrics(&h_sched_m)
-			h_alarms := h.collect_wiring_alarms(&cfg, &h_alarm_sched_m, h_req_tot,
-				h_hook_acc + h_sched_m.acc_a, h_hook_prop + h_sched_m.acc_w, h_df_drafts,
-				h_df_ctx, h_tel.eager_fallback)
-			has_vision := h.opts.model != unsafe { nil } && h.opts.model.has_vision_encoder()
-			mut caps := []string{}
-			if h.has_llm_backend() {
-				caps << '"chat_completions"'
-				caps << '"completions"'
-				caps << '"responses"'
-				caps << '"anthropic_messages"'
-			}
-			caps << '"streaming_sse"'
-			caps << '"prompt_progress"'
-			caps << '"prompt_logprobs"'
-			caps << '"timings"'
-			caps << '"tool_calling"'
-			caps << '"structured_outputs"'
-			caps << '"ollama_discovery"'
-			caps << '"loopcd_override"'
-			if has_vision {
-				caps << '"vision"'
-			}
-			if image_routes.image_engine_is_active(mut h.image_st) {
-				caps << '"image_gen"'
-			}
-			mut ol_valid := false
-			mut ol_start_ticks := u64(0)
-			if h.owner != unsafe { nil } {
-				pid := h.owner.process_identity()
-				ol_valid = pid.valid
-				ol_start_ticks = pid.start_ticks
-			}
-			return infra.json_resp(.ok, '{"status":"ok","served_name":${infra.jstr(cfg.served_name)},"epoch":${cfg.epoch},"active_jobs":${active},"sched_owner":"${h.owner_mode.mode_str()}","owner_loop_proc_identity_valid":${ol_valid},"owner_loop_proc_start_ticks":${ol_start_ticks},"eager_fallback":${h_tel.eager_fallback},"wiring_alarms_total":${h_alarms.len},"wiring_alarms":${admin.wiring_alarms_json(h_alarms)},"image_engine":${image_routes.image_engine_health_json(mut h.image_st)},"hardware":${health_hardware_json(h_tel.cuda_vram_used_bytes, h_tel.cuda_vram_total_bytes)},"capabilities":[${caps.join(',')}]}')
+			return h.cached_health_full_resp()
 		}
 		'/' {
 			return h.handle_ollama_root(req)
@@ -747,19 +730,7 @@ pub fn (mut h Handler) handle_route(req nhttp.Request, path string, query map[st
 			if req.method != .get {
 				return infra.err_resp(.method_not_allowed, 'GET required on /api/expert-heat', 'method_not_allowed')
 			}
-			mut body := if h.admin_st.expert_heat != unsafe { nil } {
-				h.admin_st.expert_heat.to_json(16)
-			} else {
-				'{"num_layers":0,"num_experts":0,"total_routes":0,"top_experts":[],"layer_entropy":[]}'
-			}
-			mut map_metrics := '"layer_imbalance":[],"layer_entropy_norm":[]'
-			if h.admin_st.expert_heat_map != unsafe { nil } {
-				map_metrics = expert_heatmap_metrics_json(h.admin_st.expert_heat_map)
-			}
-			if body.ends_with('}') {
-				body = '${body[..body.len - 1]},${map_metrics}}'
-			}
-			return infra.json_resp(.ok, body)
+			return h.cached_expert_heat_resp()
 		}
 		'/debug/kernel-coverage' {
 			if req.method != .get {
@@ -1087,14 +1058,7 @@ pub fn (mut h Handler) handle_route(req nhttp.Request, path string, query map[st
 			return infra.json_resp(.ok, '{"epoch":${cfg.epoch},"requests_total":${req_tot},"prompt_tokens_total":${prompt_tot},"completion_tokens_total":${comp_tot},"avg_ttft_ms":${avg_ttft:.3f},"avg_decode_tps":${avg_dec_tps:.3f},"last_prefill_tokens":${lp_tok},"last_prefill_ms":${lp_ms:.3f},"last_prefill_tps":${lp_tps:.3f},"last_decode_tokens":${ld_tok},"last_decode_ms":${ld_ms:.3f},"last_decode_tps":${ld_tps:.3f},"last_ttft_ms":${l_ttft:.3f},"radix_prefix_hits":${radix_hits},"radix_prefix_tokens":${radix_toks},"radix_cached_pages":${radix_pages},"prefix_ram_pages":${sched_m.prefix_ram_pages},"prefix_disk_pages":${sched_m.prefix_disk_pages},"prefix_ram_hits":${sched_m.prefix_ram_hits},"prefix_disk_hits":${sched_m.prefix_disk_hits},"disk_tier_bytes":${disk_bytes},"sysmem_kv_mb":${cfg.sysmem_kv_mb},"sysmem_recurrent_mb":${cfg.sysmem_recurrent_mb},"disk_cache_mb":${cfg.disk_cache_mb},"tpl_ff_chunks":${tpl_ff_chunks},"tpl_ff_tokens":${tpl_ff_toks},"photon_enabled":${cfg.photon_enabled},"draft_tokens":${cfg.draft_tokens},"ev_draft_enabled":${cfg.ev_draft_enabled},"total_kv_tokens":${eff_kv},"dflash_drafts_total":${b_df_drafts},"dflash_ctx_kv_appends_total":${b_df_ctx},"wiring_alarms_total":${b_alarms.len},"wiring_alarms":${admin.wiring_alarms_json(b_alarms)},"profile_stages":${cfg.profile_stages},"stage_profiling_enabled":${stage_profiling_enabled},"stages":{"ple_ms":${sb.ple_ms:.3f},"gr_mix_ms":${sb.gr_mix_ms:.3f},"gdn_proj_ms":${sb.gdn_proj_ms:.3f},"gdn_recur_ms":${sb.gdn_recur_ms:.3f},"qsa_proj_ms":${sb.qsa_proj_ms:.3f},"qsa_attn_ms":${sb.qsa_attn_ms:.3f},"moe_route_ms":${sb.moe_route_ms:.3f},"moe_experts_ms":${sb.moe_experts_ms:.3f},"shared_expert_ms":${sb.shared_expert_ms:.3f},"lm_head_sample_ms":${sb.lm_head_sample_ms:.3f}}}')
 		}
 		'/metrics' {
-			mut m_resp := h.handle_metrics_with_image(req, query)
-			if m_resp.status_code == 200 {
-				ct := infra.header_get_opt(m_resp.header, .content_type)
-				if !ct.contains('application/json') {
-					m_resp.body += h.owner_loop_metrics_prometheus()
-				}
-			}
-			return m_resp
+			return h.cached_metrics_resp(req, query)
 		}
 		'/favicon.ico' {
 			if req.method == .get || req.method == .head {
@@ -1272,24 +1236,6 @@ pub fn (mut h Handler) handle_route(req nhttp.Request, path string, query map[st
 	}
 }
 
-fn (mut h Handler) owner_loop_metrics_prometheus() string {
-	if h.owner == unsafe { nil } {
-		return 'es_owner_loop_proc_identity_valid 0\n'
-	}
-	snap := h.owner.resilience_stats_snapshot()
-	pid := h.owner.process_identity()
-	mut keys := snap.payload.keys()
-	keys.sort()
-	mut sb := strings.new_builder(256)
-	for k in keys {
-		v := snap.payload[k]
-		sb.write_string('es_owner_loop_${k} ${v}\n')
-	}
-	valid_i := if pid.valid { 1 } else { 0 }
-	sb.write_string('es_owner_loop_proc_identity_valid ${valid_i}\n')
-	return sb.str()
-}
-
 pub fn (mut h Handler) live_cidr_rules() []security.CidrRule {
 	h.mu.@lock()
 	defer {
@@ -1402,16 +1348,6 @@ fn (mut h Handler) apply_knobs_and_sync(updates map[string]string) !u64 {
 	h.refresh_telemetry_snapshot()
 	infra.publish_admin_event_to(mut h.infra_st.admin_events, 'changed', '{"epoch":${ep},"source":"knobs"}')
 	return ep
-}
-
-fn expert_heatmap_metrics_json(m &telemetry.ExpertHeatmap) string {
-	mut imb := []string{cap: m.num_layers}
-	mut ent := []string{cap: m.num_layers}
-	for layer := 0; layer < m.num_layers; layer++ {
-		imb << '${m.layer_imbalance_ratio(layer):.4f}'
-		ent << '${m.layer_entropy_norm(layer):.4f}'
-	}
-	return '"layer_imbalance":[${imb.join(',')}],"layer_entropy_norm":[${ent.join(',')}]'
 }
 
 fn parse_cluster_hosts_json(raw string) string {

@@ -4,6 +4,7 @@ import math
 import os
 import strings
 import sync
+import sync.stdatomic
 import time
 
 #flag linux -ldl
@@ -666,7 +667,8 @@ pub:
 
 pub struct ExpertHeatTracker {
 mut:
-	mu sync.Mutex
+	mu          sync.Mutex
+	version_seq u64
 pub mut:
 	num_layers   int
 	num_experts  int
@@ -698,13 +700,22 @@ pub fn (mut t ExpertHeatTracker) record_route(layer_idx int, expert_ids []int) {
 	if layer_idx < 0 || layer_idx >= t.num_layers {
 		return
 	}
+	mut updated := false
 	for eid in expert_ids {
 		if eid >= 0 && eid < t.num_experts {
 			t.expert_hits[eid]++
 			t.layer_hits[layer_idx][eid]++
 			t.total_routes++
+			updated = true
 		}
 	}
+	if updated {
+		stdatomic.add_u64(&t.version_seq, 1)
+	}
+}
+
+pub fn (t &ExpertHeatTracker) version() u64 {
+	return stdatomic.load_u64(&t.version_seq)
 }
 
 fn (t &ExpertHeatTracker) top_experts_locked(k int) []ExpertHeatEntry {

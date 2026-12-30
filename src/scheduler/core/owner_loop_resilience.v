@@ -73,6 +73,10 @@ fn (mut o OwnerLoop) publish_resilience_stats(step_dur_ns i64, kv_used_pages u64
 	}
 }
 
+pub fn (mut o OwnerLoop) resilience_stats_version() u64 {
+	return o.stats_ch.version()
+}
+
 pub fn (mut o OwnerLoop) resilience_stats_snapshot() infra.CowStatsSnapshot {
 	return o.stats_ch.read()
 }

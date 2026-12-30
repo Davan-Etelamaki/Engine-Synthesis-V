@@ -273,3 +273,133 @@ fn test_l11b_symlink_reject_mode_0600_and_atomic_quarantine() {
 	assert t1 != t2
 	assert t1.ends_with('.tmp')
 }
+
+fn build_raw_wal_header() []u8 {
+	mut raw := intent_wal_magic.bytes()
+	wal_append_u32_le(mut raw, intent_wal_version)
+	return raw
+}
+
+fn append_raw_wal_rec_hdr(mut raw []u8, kind u8, op u8, plen u32, tx_id u64) {
+	raw << kind
+	raw << op
+	wal_append_u32_le(mut raw, plen)
+	wal_append_u64_le(mut raw, tx_id)
+}
+
+struct WalBadCase {
+	payload  []u8
+	want_err string
+}
+
+fn test_intent_journal_truncated_begin_prefix_and_directory_read_error() {
+	dir := os.join_path(os.temp_dir(), 'es_intent_wal_prefix_test_${os.getpid()}')
+	os.rmdir_all(dir) or {}
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+
+	// Reading a directory triggers sys.read EISDIR; sys.close succeeds so close_errno must be absent.
+	mut dir_err_msg := ''
+	_ := recover_intent_journal(dir) or {
+		dir_err_msg = err.msg()
+		JournalRecoveryReport{}
+	}
+	assert dir_err_msg.contains('read failed')
+	assert !dir_err_msg.contains('close_errno=')
+
+	path := os.join_path(dir, 'prefix.wal')
+	// Valid truncated begin record (>= 18 bytes): klen=1, blen=1, alen=1, plen=15 (12+1+1+1).
+	mut valid_torn := build_raw_wal_header()
+	append_raw_wal_rec_hdr(mut valid_torn, wal_rec_begin, u8(IntentOpKind.state_mutation), u32(15),
+		u64(1))
+	wal_append_u32_le(mut valid_torn, u32(1))
+	valid_torn << u8(`k`)
+	wal_append_u32_le(mut valid_torn, u32(1))
+	valid_torn << u8(`b`)
+	wal_append_u32_le(mut valid_torn, u32(1))
+	os.write_file_array(path, valid_torn) or { panic(err) }
+	rep := recover_intent_journal(path) or { panic(err) }
+	assert rep.torn_tail_bytes == u64(intent_rec_hdr_len + 14)
+
+	// Mismatched declared plen=16 vs 12+1+1+1=15 must fail closed.
+	mut bad_mismatch := build_raw_wal_header()
+	append_raw_wal_rec_hdr(mut bad_mismatch, wal_rec_begin, u8(IntentOpKind.state_mutation), u32(16),
+		u64(1))
+	wal_append_u32_le(mut bad_mismatch, u32(1))
+	bad_mismatch << u8(`k`)
+	wal_append_u32_le(mut bad_mismatch, u32(1))
+	bad_mismatch << u8(`b`)
+	wal_append_u32_le(mut bad_mismatch, u32(1))
+	os.write_file_array(path, bad_mismatch) or { panic(err) }
+	mut mismatch_err := false
+	_ := recover_intent_journal(path) or {
+		mismatch_err = err.msg().contains('length mismatch')
+		JournalRecoveryReport{}
+	}
+	assert mismatch_err
+
+	// plen < 12, klen overflow, blen overflow, unknown kind, commit plen != 0, plen > max.
+	mut c_short := build_raw_wal_header()
+	append_raw_wal_rec_hdr(mut c_short, wal_rec_begin, u8(1), u32(11), u64(1))
+	c_short << [u8(0), 0, 0, 0]
+
+	mut c_klen := build_raw_wal_header()
+	append_raw_wal_rec_hdr(mut c_klen, wal_rec_begin, u8(1), u32(15), u64(1))
+	wal_append_u32_le(mut c_klen, u32(5))
+
+	mut c_blen := build_raw_wal_header()
+	append_raw_wal_rec_hdr(mut c_blen, wal_rec_begin, u8(1), u32(15), u64(1))
+	wal_append_u32_le(mut c_blen, u32(1))
+	c_blen << u8(`k`)
+	wal_append_u32_le(mut c_blen, u32(4))
+
+	mut c_kind := build_raw_wal_header()
+	append_raw_wal_rec_hdr(mut c_kind, u8(99), u8(1), u32(0), u64(1))
+	c_kind << [u8(0), 0, 0, 0]
+
+	mut c_commit := build_raw_wal_header()
+	append_raw_wal_rec_hdr(mut c_commit, wal_rec_commit, u8(1), u32(1), u64(1))
+	c_commit << [u8(0), 0, 0, 0]
+
+	mut c_max := build_raw_wal_header()
+	append_raw_wal_rec_hdr(mut c_max, wal_rec_begin, u8(1), intent_max_payload_bytes + u32(1), u64(1))
+	c_max << [u8(0), 0, 0, 0]
+
+	bad_cases := [
+		WalBadCase{
+			payload:  c_short
+			want_err: 'corrupt begin payload length 11 (< 12)'
+		},
+		WalBadCase{
+			payload:  c_klen
+			want_err: 'corrupt begin target_key length 5 exceeds payload_len 15'
+		},
+		WalBadCase{
+			payload:  c_blen
+			want_err: 'corrupt begin before_state length 4 exceeds payload_len 15'
+		},
+		WalBadCase{
+			payload:  c_kind
+			want_err: 'unknown record kind 99'
+		},
+		WalBadCase{
+			payload:  c_commit
+			want_err: 'corrupt commit payload length 1'
+		},
+		WalBadCase{
+			payload:  c_max
+			want_err: 'corrupt payload length ${intent_max_payload_bytes + u32(1)} > max ${intent_max_payload_bytes}'
+		},
+	]
+	for bc in bad_cases {
+		os.write_file_array(path, bc.payload) or { panic(err) }
+		mut got_err := ''
+		_ := recover_intent_journal(path) or {
+			got_err = err.msg()
+			JournalRecoveryReport{}
+		}
+		assert got_err.contains(bc.want_err), 'expected error containing "${bc.want_err}", got "${got_err}"'
+	}
+}

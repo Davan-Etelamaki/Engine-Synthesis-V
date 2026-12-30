@@ -21,6 +21,33 @@ fn nc_can_flush_pending_mtp(prev_sid int, sid int, valid []bool, pos []int, mtp_
 		&& sid < mtp_lens.len && mtp_lens[sid] == prev_sid - 1
 }
 
+// extract_batch_candidate_logits_f32 gathers cand_ids from a row-major [n_rows, vocab]
+// f32 logits buffer. Fails closed on invalid dimensions, truncated logits, or OOB token IDs.
+pub fn extract_batch_candidate_logits_f32(logits []f32, n_rows int, vocab int, cand_ids []u32) ![][]f32 {
+	if n_rows <= 0 || vocab <= 0 {
+		return error('extract_batch_candidate_logits_f32: invalid dims n_rows=${n_rows} vocab=${vocab}')
+	}
+	if cand_ids.len == 0 {
+		return [][]f32{}
+	}
+	if u64(n_rows) * u64(vocab) > u64(logits.len) {
+		return error('extract_batch_candidate_logits_f32: logits len ${logits.len} < n_rows=${n_rows} * vocab=${vocab}')
+	}
+	for tid in cand_ids {
+		if u64(tid) >= u64(vocab) {
+			return error('extract_batch_candidate_logits_f32: candidate token id ${tid} out of range for vocab size ${vocab}')
+		}
+	}
+	mut out := [][]f32{len: n_rows, init: []f32{len: cand_ids.len}}
+	for r := 0; r < n_rows; r++ {
+		row_off := r * vocab
+		for ci, tid in cand_ids {
+			out[r][ci] = logits[row_off + int(tid)]
+		}
+	}
+	return out
+}
+
 fn nc_compute_top_logprobs_f32(logits []f32, offset int, vocab int, top_n int) []infra.ModelTopLogprob {
 	if top_n <= 0 || vocab <= 0 || offset < 0 || offset + vocab > logits.len {
 		return []infra.ModelTopLogprob{}
@@ -765,6 +792,13 @@ pub fn (mut m NemoChonkEngine) run_nemochonk_forward(batch &infra.ForwardBatch) 
 						}
 					}
 				}
+				// Layout contract: forward_batch_last (sample_last_n == 1 && stride > 1) holds
+				// bsz rows (last token per lane), unlike forward_batch below which holds
+				// rows = bsz * stride rows so callers can index by b * stride + accepted_b.
+				if need_full_logits && batch.candidate_token_ids.len > 0 {
+					out_batch_cand_logits = extract_batch_candidate_logits_f32(logits, bsz,
+						int(vocab), batch.candidate_token_ids)!
+				}
 			} else {
 				if need_full_logits {
 					logits = []f32{len: int(rows) * int(vocab)}
@@ -817,6 +851,12 @@ pub fn (mut m NemoChonkEngine) run_nemochonk_forward(batch &infra.ForwardBatch) 
 						}
 					}
 				}
+				// Layout contract: forward_batch holds rows = bsz * stride rows (every lane token row)
+				// so callers can index lane b at row b * stride + accepted_b.
+				if need_full_logits && batch.candidate_token_ids.len > 0 {
+					out_batch_cand_logits = extract_batch_candidate_logits_f32(logits, int(rows),
+						int(vocab), batch.candidate_token_ids)!
+				}
 			}
 		} else {
 			sample_n := nc_verify_sample_rows(int(rows), batch.sample_last_n)
@@ -864,12 +904,10 @@ pub fn (mut m NemoChonkEngine) run_nemochonk_forward(batch &infra.ForwardBatch) 
 							row_off := r * int(vocab)
 							if want_cands {
 								for ci, tid in batch.candidate_token_ids {
-									idx := int(tid)
-									if idx >= 0 && idx < int(vocab) {
-										out_batch_cand_logits[off + r][ci] = adapters.f16_u16_to_f32(cand_host_f16[row_off + idx])
-									} else {
-										out_batch_cand_logits[off + r][ci] = f32(-1e30)
+									if u64(tid) >= u64(vocab) {
+										return error('extract verify candidate logits: candidate token id ${tid} out of range for vocab size ${vocab}')
 									}
+									out_batch_cand_logits[off + r][ci] = adapters.f16_u16_to_f32(cand_host_f16[row_off + int(tid)])
 								}
 							}
 							if want_top_lp {

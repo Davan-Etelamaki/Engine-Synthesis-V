@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 15-Gate Live Release E2E Verifier + --prod-matrix + overlap_check + repeat_check for Engine-Synthesis-V.
+# 16-Gate Live Release E2E Verifier + --prod-matrix + overlap_check + repeat_check for Engine-Synthesis-V.
 # Pure bash + curl + jq + awk (ZERO .py files, ZERO sleep).
 set -euo pipefail
 
@@ -24,14 +24,14 @@ usage() {
 	cat <<'EOF'
 Usage: e2e_verify.sh [OPTIONS]
 
-Pure bash 15-gate release verifier, --prod-matrix gate, overlap_check, and repeat_check oracles.
+Pure bash 16-gate release verifier, --prod-matrix gate, overlap_check, and repeat_check oracles.
 
 Options:
   --url URL            Server base URL (default: http://127.0.0.1:8888)
   --model NAME         Served model name (default: engine-synthesis)
   --api-key KEY        Optional Bearer token
-  --all                Run all 15 gates (default)
-  --prod-matrix        Run Gate 1 (/health) + Gate 15 (prefix/stream/bsz=2 coherence + zero-alarm/Xid)
+  --all                Run all 16 gates (default)
+  --prod-matrix        Run Gate 1 (/health) + Gate 16 (decisions repeat & shared-prefix) + Gate 15 (prefix/stream/bsz=2 coherence + zero-alarm/Xid)
   --overlap-check      Run concurrent overlap NLL/output corruption oracle only
   --repeat-check       Run greedy repeatability / determinism oracle only
   --expect-dflash      After decode probes, query /metrics and assert es_dflash_drafts_total > 0 and es_faulted_jobs_total == 0
@@ -158,7 +158,8 @@ source "${E2E_SCRIPT_DIR}/e2e/checks.sh"
 source "${E2E_SCRIPT_DIR}/e2e/self_test.sh"
 # shellcheck source=scripts/e2e/gates.sh
 source "${E2E_SCRIPT_DIR}/e2e/gates.sh"
-
+# shellcheck source=scripts/e2e/decisions_gate.sh
+source "${E2E_SCRIPT_DIR}/e2e/decisions_gate.sh"
 if [[ "$MODE" == "dry_run" ]]; then
 	echo "[e2e_verify] dry-run plan for ${BASE_URL} (model=${MODEL_NAME}):"
 	echo "  Gate 1: /health + /v1/models readiness"
@@ -175,6 +176,7 @@ if [[ "$MODE" == "dry_run" ]]; then
 	echo "  Gate 12: DFlash temp>0 Leviathan + penalties + longctx staged verify (0 faults, 0 alarms)"
 	echo "  Gate 13: >10K-token multi-chunk prefill exact recall (Chunk 1 path + Chunk 2 checkpoint, 0 faults, 0 alarms)"
 	echo "  Gate 14: pf_8k hex checksum + word needle exact recall & per-source MTP draft delta telemetry (prose + code/replay, non-zero denominator)"
+	echo "  Gate 16: /v1/decisions repeat stability (1 cold + 2 warm <= 1e-4) + shared-prefix choice/score cached_tokens > 0"
 	echo "  Gate 15: prod-matrix coherence (2-turn >=600-tok prefix, /v1/responses thinking SSE, bsz=2, vision if advertised) + zero desync/alarms/faults/eager_fallback/Xid"
 	if (( EXPECT_DFLASH == 1 )); then
 		echo "  Gate --expect-dflash: /metrics asserts es_dflash_drafts_total > 0 and es_faulted_jobs_total == 0"
@@ -183,8 +185,10 @@ if [[ "$MODE" == "dry_run" ]]; then
 fi
 
 if [[ "$MODE" == "self_test" ]]; then
-	run_self_test
-	exit $?
+	st_rc=0
+	run_self_test || st_rc=$?
+	run_decisions_self_test || st_rc=$?
+	exit "$st_rc"
 fi
 
 # A real run starts by invalidating any stale receipt FOR ITS OWN MODE ONLY; a crash
@@ -222,6 +226,7 @@ case "$MODE" in
 		;;
 	prod_matrix)
 		gate_1_health
+		gate_decisions_repeat
 		gate_15_prod_matrix_coherence_and_alarms
 		;;
 	all)
@@ -239,6 +244,7 @@ case "$MODE" in
 		gate_12_dflash_temp_leviathan_longctx
 		gate_13_multi_chunk_prefill_exact_recall
 		gate_14_pf8k_hex_word_and_mtp_telemetry
+		gate_decisions_repeat
 		gate_15_prod_matrix_coherence_and_alarms
 		;;
 esac

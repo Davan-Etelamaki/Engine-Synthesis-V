@@ -647,11 +647,7 @@ pub fn (mut a AdminHandler) handle_telemetry(req http.Request) http.Response {
 		expert_top_n = a.expert_heat.top_experts(8).len
 		expert_ent0 = a.expert_heat.layer_entropy(0)
 	}
-	vision_cache_entries := if a.sched != unsafe { nil } {
-		a.sched.vision_cache_len()
-	} else {
-		0
-	}
+	vision_cache_entries := tel.vision_cache_entries
 	mut nvtx_events := []sys.NvtxTraceEvent{}
 	if a.sched != unsafe { nil } {
 		mut sched_ref := a.sched

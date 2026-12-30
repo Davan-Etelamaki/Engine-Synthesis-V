@@ -130,7 +130,7 @@ pub fn (mut h Handler) handle_kv_pivot(req nhttp.Request) nhttp.Response {
 
 pub fn (mut h Handler) handle_telemetry(req nhttp.Request) nhttp.Response {
 	h.ensure_callbacks_bound()
-	return h.admin_st.handle_telemetry(req)
+	return h.cached_telemetry_resp(req)
 }
 
 pub fn (mut h Handler) handle_prewarm(req nhttp.Request) nhttp.Response {
@@ -237,7 +237,7 @@ pub fn (mut h Handler) handle_ollama_show(req nhttp.Request) nhttp.Response {
 
 pub fn (mut h Handler) handle_props_status(req nhttp.Request) nhttp.Response {
 	h.ensure_callbacks_bound()
-	return openai.handle_props_status(mut h.openai_st, req)
+	return h.cached_props_status_resp(req)
 }
 
 pub fn (mut h Handler) run_serialized(work fn ()) {

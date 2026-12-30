@@ -238,8 +238,8 @@ fn drain_before_close_checked(infra_st &ServerInfraState, mut conn net.TcpConn, 
 	return drain_before_close(mut conn, max_bytes)
 }
 
-fn enable_tcp_nodelay(conn &net.TcpConn) {
-	if conn.handle < 0 {
+pub fn enable_tcp_nodelay(conn &net.TcpConn) {
+	if conn == unsafe { nil } || conn.handle < 0 {
 		return
 	}
 	if sys.setsockopt_int(conn.handle, sys.ipproto_tcp, sys.tcp_nodelay, 1) < 0 {
@@ -425,6 +425,7 @@ pub fn sse_headers_string() string {
 }
 
 pub fn write_sse_headers(box &RequestIdStateBox, mut conn net.TcpConn) ! {
+	enable_tcp_nodelay(&conn)
 	req_id, req := get_conn_request_context(box, conn.handle)
 	hdr := sse_headers_string_for_req_with_id(req, req_id)
 	conn.write_string(hdr) or {

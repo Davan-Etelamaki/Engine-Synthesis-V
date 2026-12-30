@@ -4,6 +4,7 @@ import math
 import os
 import strings
 import sync
+import sync.stdatomic
 import sys
 
 // D10-05: Multi-node telemetry/replay/alert hub, OTLP JSON exporter, Grafana bundle,
@@ -232,7 +233,8 @@ pub fn compute_power_efficiency(s PowerSample, tokens_per_sec f64) PowerEfficien
 
 pub struct ExpertHeatmap {
 mut:
-	mu sync.Mutex
+	mu          sync.Mutex
+	version_seq u64
 pub mut:
 	num_layers  int
 	num_experts int
@@ -258,7 +260,12 @@ pub fn (mut h ExpertHeatmap) record_route(layer int, expert int, count u64) bool
 		return false
 	}
 	h.counts[layer * h.num_experts + expert] += count
+	stdatomic.add_u64(&h.version_seq, 1)
 	return true
+}
+
+pub fn (h &ExpertHeatmap) version() u64 {
+	return stdatomic.load_u64(&h.version_seq)
 }
 
 pub fn (h &ExpertHeatmap) layer_imbalance_ratio(layer int) f64 {

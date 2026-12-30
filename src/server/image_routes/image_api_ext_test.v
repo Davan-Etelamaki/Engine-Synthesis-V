@@ -8,6 +8,8 @@ import diffusion.engine
 import math
 import server.image_agent
 import server.infra
+import sync.stdatomic
+import time
 
 fn test_apply_image_advanced_params_propagates_all_five_fields() {
 	mut irh := new_image_routes_handler(ImageWatchdogOptions{}, image_agent.AgentSkillsConfig{})
@@ -59,4 +61,46 @@ fn test_apply_image_advanced_params_rejects_out_of_bounds_cache_and_multi_adapte
 		}
 		assert rejected, 'expected rejection for ${body}'
 	}
+}
+
+fn test_image_gen_interrupt_flag_clear_and_deadline_expiry() {
+	mut irh := new_image_routes_handler(ImageWatchdogOptions{}, image_agent.AgentSkillsConfig{})
+	assert !is_image_gen_interrupted(mut irh)
+	epoch0 := get_image_interrupt_epoch(mut irh)
+	request_image_gen_interrupt(mut irh)
+	assert get_image_interrupt_epoch(mut irh) == epoch0 + 1
+	assert is_image_gen_interrupted(mut irh)
+	clear_image_gen_interrupt(mut irh)
+	assert !is_image_gen_interrupted(mut irh)
+
+	// begin_image_gen_watchdog must clear stale interrupt state immediately.
+	request_image_gen_interrupt(mut irh)
+	assert is_image_gen_interrupted(mut irh)
+	begin_image_gen_watchdog(mut irh, 1000)
+	assert !is_image_gen_interrupted(mut irh)
+
+	// end_image_gen_watchdog must detect an expired deadline directly without
+	// requiring is_image_gen_interrupted to run first.
+	stdatomic.store_i64(&irh.image_ext.deadline_mono_ns, time.sys_mono_now() - 1)
+	did_timeout_direct, did_cancel_direct := end_image_gen_watchdog(mut irh, false, '')
+	assert did_timeout_direct
+	assert !did_cancel_direct
+	assert !is_image_gen_interrupted(mut irh)
+
+	// is_image_gen_interrupted must also trip on expired deadline and clear cleanly.
+	begin_image_gen_watchdog(mut irh, 1000)
+	stdatomic.store_i64(&irh.image_ext.deadline_mono_ns, time.sys_mono_now() - 1)
+	assert is_image_gen_interrupted(mut irh)
+	did_timeout, did_cancel := end_image_gen_watchdog(mut irh, false, '')
+	assert did_timeout
+	assert !did_cancel
+	assert !is_image_gen_interrupted(mut irh)
+
+	// Cooperative cancel path clears interrupt and reports did_cancel only.
+	begin_image_gen_watchdog(mut irh, 1000)
+	request_image_gen_interrupt(mut irh)
+	did_timeout_c, did_cancel_c := end_image_gen_watchdog(mut irh, true, 'cancelled')
+	assert did_cancel_c
+	assert !did_timeout_c
+	assert !is_image_gen_interrupted(mut irh)
 }

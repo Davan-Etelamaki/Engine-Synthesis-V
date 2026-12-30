@@ -907,6 +907,12 @@ pub fn handle_openai_decisions(mut ctx OpenAiProtocolState, req http.Request) ht
 				return oai_dec_err(.service_unavailable, 'Scheduler capacity exceeded',
 					'server_error', '', 'overloaded')
 			}
+			if (r.err_msg.starts_with('candidate token id ')
+				&& r.err_msg.contains(' out of range for vocab size '))
+				|| r.err_msg == 'candidate_token_ids must not be empty' {
+				return oai_dec_err(.bad_request, r.err_msg, 'invalid_request_error', 'questions',
+					'invalid_value')
+			}
 			return oai_dec_err(.internal_server_error, 'Decision evaluation failed for question ${i}: ${r.err_msg}',
 				'server_error', '', 'internal_error')
 		}

@@ -160,7 +160,7 @@ mut:
 	cancelled_wait        map[int]bool
 	retired_jobs       map[int]bool // bounded idempotent receiver set
 	retired_order      []int
-	inbox_mu           sync.Mutex
+	inbox_senders      i64 // atomic in-flight sender count (lock-free close fence)
 	dropped_full_total i64 // atomic counter
 	ctrl_jobs_total    i64 // atomic counter
 	// Reusable per-tick scratch buffers to avoid heap allocations on the hot path.
@@ -385,27 +385,27 @@ fn (o &OwnerLoop) is_closed() bool {
 	return stdatomic.load_i64(&o.closed_flag) != 0
 }
 
-// send_cmd_if_open guards is_closed/shutdown_requested and inbox send under inbox_mu.
+// send_cmd_if_open guards is_closed/shutdown_requested and inbox send via a
+// lock-free seq_cst sender fence so no mutex is held across channel wake.
 fn (mut o OwnerLoop) send_cmd_if_open(cmd &OwnerCmd) bool {
 	mut spins := 0
 	for {
 		if stdatomic.load_i64(&o.shutdown_requested) != 0 {
 			return false
 		}
-		o.inbox_mu.@lock()
+		stdatomic.add_i64(&o.inbox_senders, 1)
 		if o.is_closed() || stdatomic.load_i64(&o.shutdown_requested) != 0 {
-			o.inbox_mu.unlock()
+			stdatomic.sub_i64(&o.inbox_senders, 1)
 			return false
 		}
 		select {
 			o.inbox <- *cmd {
-				o.inbox_mu.unlock()
+				stdatomic.sub_i64(&o.inbox_senders, 1)
 				return true
 			}
-			else {
-			}
+			else {}
 		}
-		o.inbox_mu.unlock()
+		stdatomic.sub_i64(&o.inbox_senders, 1)
 		if spins < 4 {
 			spins++
 			sys.sched_yield()
@@ -591,18 +591,14 @@ pub fn (mut o OwnerLoop) stop() {
 	mut stopped := false
 	for !stopped {
 		if first && !o.is_closed() {
-			o.inbox_mu.@lock()
+			stdatomic.add_i64(&o.inbox_senders, 1)
 			if !o.is_closed() {
 				select {
-					o.inbox <- OwnerCmd{
-						kind: .shutdown
-					} {
-					}
-					else {
-					}
+					o.inbox <- OwnerCmd{ kind: .shutdown } {}
+					else {}
 				}
 			}
-			o.inbox_mu.unlock()
+			stdatomic.sub_i64(&o.inbox_senders, 1)
 		}
 		select {
 			_ := <-o.stopped {
@@ -949,11 +945,7 @@ fn (mut o OwnerLoop) run() {
 			o.handle_cmd(&cmd)
 			o.retire_pending_preemptions(o.step_index())
 			if cmd.kind == .submit && o.alive {
-				mut coalesce_ns := idle_burst_coalesce_ns
-				if o.last_lead_ns > 0 && o.last_lead_ns < coalesce_ns {
-					coalesce_ns = o.last_lead_ns
-				}
-				o.coalesce_idle_submit_burst(coalesce_ns)
+				o.coalesce_idle_submit_burst(idle_coalesce_window_ns(o.last_lead_ns))
 			}
 			continue
 		}
@@ -1146,11 +1138,23 @@ fn (mut o OwnerLoop) run() {
 			o.budget.consume_us((time.sys_mono_now() - t_tail) / 1_000)
 		}
 	}
-	// Shutdown sequence: mark closed atomically under inbox_mu so no new
-	// senders can enqueue while draining remaining buffered inbox commands.
-	o.inbox_mu.@lock()
+	// Shutdown: publish closed_flag and wait for in-flight senders before drain/close.
 	stdatomic.store_i64(&o.closed_flag, 1)
-	o.inbox_mu.unlock()
+	mut wait_spins := 0
+	mut warned_wait := false
+	wait_warn_ns := time.sys_mono_now() + i64(time.second)
+	for stdatomic.load_i64(&o.inbox_senders) > 0 {
+		if wait_spins < 4 {
+			wait_spins++
+			sys.sched_yield()
+		} else {
+			time.sleep(50 * time.microsecond)
+		}
+		if !warned_wait && time.sys_mono_now() >= wait_warn_ns {
+			warned_wait = true
+			eprintln('[owner_loop] WARN: teardown waiting >1s for inbox_senders=${stdatomic.load_i64(&o.inbox_senders)}')
+		}
+	}
 	mut drain_done := false
 	for !drain_done {
 		select {
@@ -1200,10 +1204,7 @@ fn (mut o OwnerLoop) run() {
 	o.retired_order.clear()
 	o.timeout_tree.clear()
 	o.turn_ctrl.clear_all()
-	o.inbox_mu.@lock()
-	stdatomic.store_i64(&o.closed_flag, 1)
 	o.inbox.close()
-	o.inbox_mu.unlock()
 	if !o.close_nvml_bounded(250 * i64(time.millisecond)) {
 		eprintln('[scheduler] close_nvml_bounded timed out')
 	}

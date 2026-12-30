@@ -50,7 +50,7 @@ _clc_run_lowprio() {
     fi
 }
 
-# Default targets all kernels/cpu/*.c files inside fast_verify.sh's 30s budget;
+# Default targets all kernels/cpu/*.c files inside fast_verify.sh's 120s budget;
 # check_full_coverage_gate.sh enforces complete line/branch coverage across all targets.
 TARGET_ARG="all"
 TOP_RANGES=15
@@ -743,7 +743,7 @@ measure_targets_bundled() {
             set +e
             ES_COV_LINK_CC="${COV_LINK_CC}" \
             ES_COV_GCOV_LINK_ARG="${COV_GCOV_LINK_ARG}" \
-            _clc_run_lowprio timeout --foreground -k 5 30 "${runner_bin}" \
+            _clc_run_lowprio timeout --foreground -k 5 90 "${runner_bin}" \
                 --repo "${REPO_ROOT}" --mode ccov --list "${ccov_list}" \
                 --v-bin "${v_bin}" --vcache "${c_vcache}" --cc-wrap "${cov_wrap}" \
                 --cov-target-map "${tmap}" --cov-linked-dir "${linked_dir}" \

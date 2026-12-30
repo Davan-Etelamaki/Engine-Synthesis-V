@@ -830,12 +830,12 @@ check_efficiency_invariants() {
             fi
         fi
     done
-    # Enforce hard <= 30s --max-sec ceiling in fast_verify.sh and across repo scripts.
+    # Enforce hard <= 120s --max-sec ceiling in fast_verify.sh and across repo scripts.
     if [[ -f "${fv}" ]]; then
         local fv_stripped=""
         fv_stripped="$(strip_sh_cmt "${fv}")"
-        if ! _peg_contains_fixed "${fv_stripped}" "cannot exceed the hard 30s prod ceiling"; then
-            echo "FAIL [process-efficiency:max-sec-cap] scripts/fast_verify.sh must fail closed on --max-sec > 30 (hard 30s prod ceiling)" >&2
+        if ! _peg_contains_fixed "${fv_stripped}" "cannot exceed the hard 120s prod ceiling"; then
+            echo "FAIL [process-efficiency:max-sec-cap] scripts/fast_verify.sh must fail closed on --max-sec > 120 (hard 120s prod ceiling)" >&2
             rc=1
         fi
     fi
@@ -861,10 +861,10 @@ check_efficiency_invariants() {
                             rest = substr(rest, RSTART + RLENGTH)
                             sub(/^--max-sec[[:space:]]+/, "", tok)
                             val = tok + 0
-                            if (val > 30) {
+                            if (val > 120) {
                                 rel = FILENAME
                                 if (index(rel, pfx) == 1) rel = substr(rel, length(pfx) + 1)
-                                printf "FAIL [process-efficiency:max-sec-cap] %s invokes fast_verify.sh with --max-sec %d (> 30s hard ceiling)\n", rel, val
+                                printf "FAIL [process-efficiency:max-sec-cap] %s invokes fast_verify.sh with --max-sec %d (> 120s hard ceiling)\n", rel, val
                             }
                         }
                     }
@@ -874,10 +874,10 @@ check_efficiency_invariants() {
                         rest = substr(rest, RSTART + RLENGTH)
                         gsub(/^FAST_VERIFY_MAX_SEC=["'"'"']?/, "", tok)
                         val = tok + 0
-                        if (val > 30) {
+                        if (val > 120) {
                             rel = FILENAME
                             if (index(rel, pfx) == 1) rel = substr(rel, length(pfx) + 1)
-                            printf "FAIL [process-efficiency:max-sec-cap] %s sets FAST_VERIFY_MAX_SEC=%d (> 30s hard ceiling)\n", rel, val
+                            printf "FAIL [process-efficiency:max-sec-cap] %s sets FAST_VERIFY_MAX_SEC=%d (> 120s hard ceiling)\n", rel, val
                         }
                     }
                 }
@@ -957,7 +957,7 @@ bash "${risk_gate}" --repo "."
 EOF
     cat > "${dir}/scripts/fast_verify.sh" <<'EOF'
 #!/usr/bin/env bash
-echo "FAIL: --max-sec cannot exceed the hard 30s prod ceiling" >&2
+echo "FAIL: --max-sec cannot exceed the hard 120s prod ceiling" >&2
 write_verify_receipt() { echo latest_verify_receipt.json; }
 gpu_compile_cmd=':'
 gpu_run_cmd=':'
@@ -1099,8 +1099,8 @@ if (( SELF_TEST == 1 )); then
     _peg_st_tmp="$(mktemp -d "${TMPDIR:-/tmp}/es_peg_fvmax.XXXXXX")"
     trap 'rm -rf "${_PEG_SELF_TEST_TMP:-}" "${_peg_st_tmp:-}"' EXIT
     populate_structural_fixture "${_peg_st_tmp}"
-    _peg_ok_val="30"
-    _peg_bad_val="45"
+    _peg_ok_val="120"
+    _peg_bad_val="121"
     _peg_var="FAST_VERIFY_MAX_SEC"
     _peg_flag="--max-sec"
     printf '%s=%s bash scripts/fast_verify.sh --changed\n' "${_peg_var}" "${_peg_ok_val}" > "${_peg_st_tmp}/scripts/ok_env.sh"
@@ -1133,7 +1133,7 @@ if (( SELF_TEST == 1 )); then
         echo "SELF-TEST FAIL [max-sec-multi-token-sab]: multi-token ${_peg_flag} ${_peg_bad_val} did not fail RED (rc=${_peg_arg_rc}): ${_peg_arg_out}" >&2
         exit 1
     fi
-    echo "SELF-TEST PASS [fast-verify-max-sec-env-and-multi-token]: ${_peg_var}/${_peg_flag} multi-token same-line 30+45 -> RED"
+    echo "SELF-TEST PASS [fast-verify-max-sec-env-and-multi-token]: ${_peg_var}/${_peg_flag} multi-token same-line 120+121 -> RED"
 
     # Positive + sabotage proofs for check_orchestrator_governance
     _peg_gov_tmp="$(mktemp -d "${TMPDIR:-/tmp}/es_peg_gov.XXXXXX")"

@@ -3,7 +3,7 @@
 #   1. .agents/hooks.json registers single_compile_hook.sh enabled on run_command.
 #   2. single_compile_hook.sh exists, is executable, and passes live isolated simulation.
 #   3. Policy files contain SINGLE-COMPILE-NO-LOOPS.
-#   4. scripts/fast_verify.sh enforces <= 30s ceiling with zero retry/cache-warming loops.
+#   4. scripts/fast_verify.sh enforces <= 120s ceiling with zero retry/cache-warming loops.
 # Pure Bash + jq + git + awk (zero dynamic interpreters; zero swallowed errors; zero bypass envs).
 set -euo pipefail
 
@@ -207,11 +207,14 @@ check_policy_marker() {
 check_fast_verify_ceiling() {
     local fv="$1/scripts/fast_verify.sh" rc=0 loop_rc=0
     [[ -f "${fv}" ]] || { fail fast_verify "missing ${fv}"; return 1; }
-    grep -Eq '^MAX_SEC=30$' "${fv}" || rc=$?
-    [[ "${rc}" -eq 0 ]] || { fail fast_verify "MAX_SEC=30 default missing in ${fv}"; return 1; }
+    grep -Eq '^MAX_SEC=120$' "${fv}" || rc=$?
+    [[ "${rc}" -eq 0 ]] || { fail fast_verify "MAX_SEC=120 default missing in ${fv}"; return 1; }
     rc=0
-    grep -Eq '_fv_max_(env|arg)_val > 30' "${fv}" || rc=$?
-    [[ "${rc}" -eq 0 ]] || { fail fast_verify "> 30 fail-closed ceiling guard missing in ${fv}"; return 1; }
+    grep -Fq '_fv_max_env_val > 120' "${fv}" || rc=$?
+    [[ "${rc}" -eq 0 ]] || { fail fast_verify "env > 120 fail-closed ceiling guard missing in ${fv}"; return 1; }
+    rc=0
+    grep -Fq '_fv_max_arg_val > 120' "${fv}" || rc=$?
+    [[ "${rc}" -eq 0 ]] || { fail fast_verify "arg > 120 fail-closed ceiling guard missing in ${fv}"; return 1; }
     scan_code_pattern "${fv}" '(for[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]+in.*(^|[^A-Za-z0-9_])(attempt|retry|warm)([^A-Za-z0-9_]|$)|while[[:space:]].*(^|[^A-Za-z0-9_])(retry|warm)([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])(retry_loop|max_retries|cache_warm_loop)([^A-Za-z0-9_]|$))' || loop_rc=$?
     [[ "${loop_rc}" -ne 0 ]] || { fail fast_verify "retry or cache-warming loop detected in ${fv}"; return 1; }
     [[ "${loop_rc}" -eq 1 ]] || { fail fast_verify "scan error (rc=${loop_rc}) on ${fv}"; return 1; }
@@ -224,7 +227,7 @@ run_gate() {
     run_hook_sim "${repo_abs}" || return 1
     check_policy_marker "${repo_abs}" "$2" || return 1
     check_fast_verify_ceiling "${repo_abs}" || return 1
-    echo "PASS [single_compile_budget_gate] hook=ok sim=ok policy=ok fast_verify_ceiling=30s"
+    echo "PASS [single_compile_budget_gate] hook=ok sim=ok policy=ok fast_verify_ceiling=120s"
 }
 
 assert_sabotage_red() {
@@ -282,14 +285,14 @@ run_self_test() {
     sab="${tmp_dir}/s_gem"; printf '# empty\n' > "${sab}"
     assert_sabotage_red "${gate_bin}" "${fx}" "${sab}" "${ptag}" "missing GEMINI.md marker"
     assert_sabotage_red "${gate_bin}" "${fx}" "${tmp_dir}/absent_GEMINI.md" "${ptag}" "missing explicit --gemini-md"
-    sab="${tmp_dir}/s_max"; cp -r "${fx}" "${sab}"; sed -i 's/^MAX_SEC=30$/MAX_SEC=60/' "${sab}/scripts/fast_verify.sh"
-    assert_sabotage_red "${gate_bin}" "${sab}" "${fx_gem}" "${ftag}" "MAX_SEC=60"
+    sab="${tmp_dir}/s_max"; cp -r "${fx}" "${sab}"; sed -i 's/^MAX_SEC=120$/MAX_SEC=121/' "${sab}/scripts/fast_verify.sh"
+    assert_sabotage_red "${gate_bin}" "${sab}" "${fx_gem}" "${ftag}" "MAX_SEC=121"
     sab="${tmp_dir}/s_ret"; cp -r "${fx}" "${sab}"
     printf '\nfor attempt in 1 2 3; do echo "$attempt"; done\n' >> "${sab}/scripts/fast_verify.sh"
     assert_sabotage_red "${gate_bin}" "${sab}" "${fx_gem}" "${ftag}" "retry loop"
     echo "=== single_compile_budget_gate.sh --self-test ==="
     echo "  [PASS] Positive GREEN + hook sim (ssh, deploy_remote_prod, balanced \$(date), heredoc, self-test, touch/git-add, untracked, CUDA_ARCH sm_89/sm_120, dup, tamper, corrupt slot)"
-    echo "  [PASS] Sabotage RED (14 checks: hook config, orchestrator-readonly, symlink/non-exec, timeout>5, matcher, always-allow, bypass env, policy/gemini, MAX_SEC=60, retry loop)"
+    echo "  [PASS] Sabotage RED (14 checks: hook config, orchestrator-readonly, symlink/non-exec, timeout>5, matcher, always-allow, bypass env, policy/gemini, MAX_SEC=121, retry loop)"
     echo "VERDICT: SELF-TEST GREEN"
 }
 

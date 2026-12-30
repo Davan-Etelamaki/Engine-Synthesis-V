@@ -1,20 +1,150 @@
+// Server lifecycle, telemetry snapshot bus forwarding, cached admin poll HTTP
+// handlers, and host RSS watchdog dispatch delegating cohesive logic to server.admin.
 module http
-import sys
-import contracts
 
 import config
 import net
+import net.http as nhttp
 import os
 import scheduler
 import server.admin
 import server.infra
+import server.protocols.openai
 import sync
 import sync.stdatomic
+import sys
 import time
 import tokenizer
 
+pub const host_rss_default_high_water_bytes = u64(8) * 1024 * 1024 * 1024
+pub const host_rss_gc_growth_step_bytes = u64(512) * 1024 * 1024
+pub const host_rss_gc_recheck_interval_ms = u64(300_000)
+const host_rss_watchdog_min_interval_ms = u64(15_000)
+
+fn (mut h Handler) poll_cache_key(slot int, cfg_epoch u64, kopts admin.PollKeyOptions) u64 {
+	tel := h.get_telemetry_snapshot()
+	return admin.compute_poll_cache_key(slot, cfg_epoch, kopts, admin.PollKeyRefs{
+		poll_cache: h.poll_cache
+		infra_st:   h.infra_st
+		metrics:    h.metrics
+		admin_st:   h.admin_st
+		sched:      h.sched
+		image_st:   h.image_st
+		owner:      h.owner
+		owner_mode: h.owner_mode
+		tel:        tel
+	})
+}
+
+fn (mut h Handler) cached_health_full_resp() nhttp.Response {
+	has_vision := h.opts.model != unsafe { nil } && h.opts.model.has_vision_encoder()
+	has_llm := h.has_llm_backend()
+	kopts := admin.PollKeyOptions{
+		include_p3_hist: true
+		include_image:   true
+		include_owner:   true
+	}
+	mut h_self := unsafe { &h }
+	key_fn := fn [mut h_self, kopts, has_vision, has_llm] () u64 {
+		mut key := h_self.poll_cache_key(admin.poll_slot_health_auth,
+			h_self.cfg_store.snapshot().epoch, kopts)
+		key = admin.poll_mix_bool(key, has_vision)
+		return admin.poll_mix_bool(key, has_llm)
+	}
+	return admin.serve_cached_poll_resp(h.poll_cache, admin.poll_slot_health_auth, true, key_fn,
+		fn [mut h_self, has_vision, has_llm] () nhttp.Response {
+			cfg := h_self.cfg_store.snapshot()
+			ms := h_self.metrics.read_snapshot()
+			h_tel := h_self.get_telemetry_snapshot()
+			h_alarm_sched_m := infra_to_sched_metrics(&h_tel.sched_m)
+			h_alarms := h_self.collect_wiring_alarms(&cfg, &h_alarm_sched_m, ms.requests_total,
+				ms.hook_accepted_draft + h_tel.sched_m.acc_a, ms.hook_proposed_draft + h_tel.sched_m.acc_w,
+				ms.dflash_drafts_total, ms.dflash_ctx_kv_appends_total, h_tel.eager_fallback)
+			body := admin.build_health_full_body_json(&cfg, ms.active_jobs, h_self.owner_mode,
+				h_self.owner, &h_tel, h_alarms, h_self.image_st, has_llm, has_vision)
+			return infra.json_resp(.ok, body)
+		})
+}
+
+fn (mut h Handler) cached_metrics_resp(req nhttp.Request, query map[string]string) nhttp.Response {
+	if req.method != .get && req.method != .head {
+		return infra.err_resp(.method_not_allowed, 'GET or HEAD required on /metrics', 'method_not_allowed')
+	}
+	mut accept_hdr := ''
+	if accept_val := req.header.get(.accept) {
+		accept_hdr = accept_val
+	}
+	want_json := (query['format'] or { '' }).to_lower() == 'json'
+		|| accept_hdr.contains('application/json')
+	slot := if want_json { admin.poll_slot_metrics_json } else { admin.poll_slot_metrics_prom }
+	kopts := admin.PollKeyOptions{
+		include_p3_hist: true
+		include_image:   true
+		include_owner:   true
+		include_lane:    true
+	}
+	mut h_self := unsafe { &h }
+	return admin.serve_cached_poll_resp(h.poll_cache, slot, want_json,
+		fn [mut h_self, slot, kopts] () u64 {
+			return h_self.poll_cache_key(slot, h_self.cfg_store.snapshot().epoch, kopts)
+		}, fn [mut h_self, req, query] () nhttp.Response {
+			mut m_resp := h_self.handle_metrics_with_image(req, query)
+			if m_resp.status_code == 200 && !infra.header_get_opt(m_resp.header, .content_type).contains('application/json') {
+				m_resp.body += admin.owner_loop_metrics_prometheus(h_self.owner)
+			}
+			return m_resp
+		})
+}
+
+fn (mut h Handler) cached_telemetry_resp(req nhttp.Request) nhttp.Response {
+	if req.method != .get {
+		return infra.err_resp(.method_not_allowed, 'GET required on /v1/telemetry', 'method_not_allowed')
+	}
+	kopts := admin.PollKeyOptions{
+		include_expert_heat: true
+	}
+	mut h_self := unsafe { &h }
+	return admin.serve_cached_poll_resp(h.poll_cache, admin.poll_slot_telemetry, true,
+		fn [mut h_self, kopts] () u64 {
+			return h_self.poll_cache_key(admin.poll_slot_telemetry, h_self.cfg_store.snapshot().epoch,
+				kopts)
+		}, fn [mut h_self, req] () nhttp.Response {
+			return h_self.admin_st.handle_telemetry(req)
+		})
+}
+
+fn (mut h Handler) cached_props_status_resp(req nhttp.Request) nhttp.Response {
+	if req.method != .get {
+		return infra.err_resp(.method_not_allowed, 'GET required', 'method_not_allowed')
+	}
+	kopts := admin.PollKeyOptions{
+		include_owner: true
+	}
+	mut h_self := unsafe { &h }
+	return admin.serve_cached_poll_resp(h.poll_cache, admin.poll_slot_props_status, true,
+		fn [mut h_self, kopts] () u64 {
+			return h_self.poll_cache_key(admin.poll_slot_props_status,
+				h_self.cfg_store.snapshot().epoch, kopts)
+		}, fn [mut h_self, req] () nhttp.Response {
+			return openai.handle_props_status(mut h_self.openai_st, req)
+		})
+}
+
+fn (mut h Handler) cached_expert_heat_resp() nhttp.Response {
+	mut h_self := unsafe { &h }
+	return admin.serve_cached_poll_resp(h.poll_cache, admin.poll_slot_expert_heat, true,
+		fn [h_self] () u64 {
+			return admin.compute_expert_heat_cache_key(h_self.admin_st)
+		}, fn [h_self] () nhttp.Response {
+			return infra.json_resp(.ok, admin.build_expert_heat_json_body(h_self.admin_st))
+		})
+}
+
 fn (mut h Handler) refresh_telemetry_snapshot_from_snap(snap &infra.TelemetrySnapshot) {
 	admin.publish_telemetry_snapshot(mut h.infra_st.tel_bus, snap)
+	if h.poll_cache != unsafe { nil } {
+		h.poll_cache.bump_telemetry_epoch()
+	}
 }
 
 fn (mut h Handler) snapshot_telemetry_unlocked() infra.TelemetrySnapshot {
@@ -50,11 +180,6 @@ pub fn (mut h Handler) get_telemetry_snapshot() infra.TelemetrySnapshot {
 	}
 	return snap
 }
-
-pub const host_rss_default_high_water_bytes = u64(8) * 1024 * 1024 * 1024
-pub const host_rss_gc_growth_step_bytes = u64(512) * 1024 * 1024
-pub const host_rss_gc_recheck_interval_ms = u64(300_000)
-const host_rss_watchdog_min_interval_ms = u64(15_000)
 
 pub fn host_rss_high_water_bytes_with_cgroup(host_ram_limit_mb int, cgroup_high u64, cgroup_max u64) u64 {
 	if cgroup_high == 0 && cgroup_max == 0 {
@@ -124,13 +249,7 @@ pub fn (mut h Handler) check_host_rss_watchdog_at(now_ms u64, rss_override u64) 
 		return false
 	}
 	hw := sys.probe_hardware_resources_cached('/', 2000)
-	// Base trigger on process-attributable RSS+swap (never unrelated cgroup neighbors);
-	// allow PSI memory stalls to trigger only when this process holds >= 50% of threshold.
-	rss := if rss_override > 0 {
-		rss_override
-	} else {
-		admin.read_process_rss_plus_swap_bytes()
-	}
+	rss := if rss_override > 0 { rss_override } else { admin.read_process_rss_plus_swap_bytes() }
 	if rss == 0 {
 		return false
 	}
@@ -151,243 +270,51 @@ pub fn (mut h Handler) check_host_rss_watchdog_at(now_ms u64, rss_override u64) 
 	if !grew_enough && !interval_elapsed && !psi_trigger {
 		return false
 	}
-	if stdatomic.load_u64(&h.rss_watchdog_stopping) != 0 || !h.is_rss_watchdog_idle() {
-		_ = stdatomic.compare_and_swap_u64(&h.last_rss_watchdog_ms, now_ms, prev_ms)
-		return false
-	}
-	// Stage 1: small HTTP/search/response/p3 caches, branch memo, and page-table response cache,
-	// serialized under with_rss_pool_lock with an active-job recheck inside the lock.
-	mut stage1_ran := false
-	mut http_evicted := 0
-	mut resp_evicted := 0
-	mut search_evicted := 0
-	mut p3_evicted := 0
-	mut bm_evicted := 0
-	mut pt_rc_evicted := 0
 	mut h_self := unsafe { &h }
-	mut s1_ok_box := &stage1_ran
-	mut http_box := &http_evicted
-	mut resp_box := &resp_evicted
-	mut search_box := &search_evicted
-	mut p3_box := &p3_evicted
-	mut bm_box := &bm_evicted
-	mut rc_box := &pt_rc_evicted
-	h.with_rss_pool_lock(fn [mut h_self, mut s1_ok_box, mut http_box, mut resp_box, mut search_box, mut p3_box, mut bm_box, mut rc_box] () {
-		if stdatomic.load_u64(&h_self.rss_watchdog_stopping) != 0 || !h_self.is_rss_watchdog_idle() {
-			return
+	deps := admin.HostRssWatchdogDeps{
+		admin_st:            h.admin_st
+		infra_st:            h.infra_st
+		pt:                  h.pt
+		sched:               h.sched
+		model:               h.opts.model
+		draft_windows:       h.draft_windows
+		branch_memo:         h.branch_memo
+		is_stopping_fn:      fn [mut h_self] () bool {
+			return stdatomic.load_u64(&h_self.rss_watchdog_stopping) != 0
 		}
-		unsafe {
-			*s1_ok_box = true
+		is_idle_fn:          fn [h_self] () bool {
+			return h_self.is_rss_watchdog_idle()
 		}
-		if h_self.web_tools_st != unsafe { nil } && h_self.web_tools_st.http_fetch_cache != unsafe { nil } {
-			mut http_cache := h_self.web_tools_st.http_fetch_cache
-			unsafe {
-				*http_box = http_cache.evict_for_pressure()
+		with_lock_fn:        fn [mut h_self] (work fn ()) {
+			h_self.with_rss_pool_lock(work)
+		}
+		evict_web_caches_fn: fn [mut h_self] () (int, int) {
+			mut http_ev := 0
+			mut search_ev := 0
+			if h_self.web_tools_st != unsafe { nil }
+				&& h_self.web_tools_st.http_fetch_cache != unsafe { nil } {
+				mut http_cache := h_self.web_tools_st.http_fetch_cache
+				http_ev = http_cache.evict_for_pressure()
 			}
-		}
-		if h_self.infra_st != unsafe { nil } && h_self.infra_st.resp_store != unsafe { nil } {
-			unsafe {
-				*resp_box = h_self.infra_st.resp_store.evict_expired()
+			h_self.tool_ctx_mu.@lock()
+			if h_self.tool_ctx != unsafe { nil } && h_self.tool_ctx.search_cache != unsafe { nil } {
+				search_ev = h_self.tool_ctx.search_cache.evict_for_pressure()
 			}
+			h_self.tool_ctx_mu.unlock()
+			return http_ev, search_ev
 		}
-		h_self.tool_ctx_mu.@lock()
-		if h_self.tool_ctx != unsafe { nil } && h_self.tool_ctx.search_cache != unsafe { nil } {
-			unsafe {
-				*search_box = h_self.tool_ctx.search_cache.evict_for_pressure()
-			}
-		}
-		h_self.tool_ctx_mu.unlock()
-		if h_self.admin_st != unsafe { nil } {
-			mut p3_st := admin.p3_compat_state(mut h_self.admin_st)
-			unsafe {
-				*p3_box = p3_st.evict_caches_for_pressure()
-			}
-		}
-		if h_self.branch_memo != unsafe { nil } {
-			unsafe {
-				*bm_box = h_self.branch_memo.stats().size
-			}
-			h_self.branch_memo.clear()
-		}
-		if h_self.pt != unsafe { nil } {
-			mut pt_ref := h_self.pt
-			unsafe {
-				*rc_box = pt_ref.response_cache.entries.len
-			}
-			pt_ref.response_cache.entries = map[u64]contracts.ResponseCacheEntry{}
-			pt_ref.response_cache.order = []u64{}
-			pt_ref.response_cache.total_bytes = 0
-			pt_ref.response_cache.tick = 0
-		}
-	})
-	if !stage1_ran {
+	}
+	res := admin.run_host_rss_watchdog_eviction(deps, rss, threshold, psi_trigger, last_post_gc,
+		interval_elapsed)
+	if res.rollback_ms {
 		_ = stdatomic.compare_and_swap_u64(&h.last_rss_watchdog_ms, now_ms, prev_ms)
 		return false
 	}
-	stage1_evicted := http_evicted + search_evicted + resp_evicted + p3_evicted + bm_evicted + pt_rc_evicted
-	mut rss_after := rss
-	mut did_gc := false
-	// Avoid redundant STW GC pauses when Stage 1 freed nothing since the prior GC tick.
-	if stage1_evicted > 0 && stdatomic.load_u64(&h.rss_watchdog_stopping) == 0
-		&& h.is_rss_watchdog_idle() {
-		rss_after = sys.trigger_host_gc_unmap()
-		did_gc = true
-	}
-	mut vision_evicted := 0
-	mut pt_chats_evicted := 0
-	mut sched_chats_evicted := 0
-	mut suffix_evicted := 0
-	mut sess_pat_evicted := 0
-	mut dw_evicted := 0
-	mut host_kv_evicted := 0
-	mut gdn_evicted := 0
-	mut scratch_evicted := 0
-	mut dsa_evicted := 0
-	mut dsa_invalidated_nodes := 0
-	mut ple_trimmed := 0
-	// Stage 2: unpinned vision caches, host chat pools, suffix/session drafter stores, and idle draft windows.
-	if (rss_after > threshold || psi_trigger) && stdatomic.load_u64(&h.rss_watchdog_stopping) == 0
-		&& h.is_rss_watchdog_idle() {
-		if h.opts.model != unsafe { nil } && h.opts.model.vision_enc != unsafe { nil } {
-			mut ve := h.opts.model.vision_enc
-			vision_evicted = ve.evict_caches_for_pressure()
-		}
-		if (h.pt != unsafe { nil } || h.sched != unsafe { nil })
-			&& stdatomic.load_u64(&h.rss_watchdog_stopping) == 0 && h.is_rss_watchdog_idle() {
-			mut pt_ref := h.pt
-			mut sched_ref := h.sched
-			mut ptc_box := &pt_chats_evicted
-			mut sc_box := &sched_chats_evicted
-			mut sfx_box := &suffix_evicted
-			mut sp_box := &sess_pat_evicted
-			h.with_rss_pool_lock(fn [mut pt_ref, mut sched_ref, mut ptc_box, mut sc_box, mut sfx_box, mut sp_box] () {
-				if pt_ref != unsafe { nil } {
-					cleared_pt, _ := pt_ref.host_chats_pool.clear_for_pressure()
-					unsafe {
-						*ptc_box = cleared_pt
-					}
-				}
-				if sched_ref != unsafe { nil } {
-					cleared_sc, _ := sched_ref.host_chats.clear_for_pressure()
-					unsafe {
-						*sc_box = cleared_sc
-					}
-					if sched_ref.suffix_drafter.nodes.len > 1 {
-						unsafe {
-							*sfx_box = sched_ref.suffix_drafter.nodes.len
-						}
-						sched_ref.suffix_drafter.reset()
-					}
-					if sched_ref.spec_ctrl.session_patterns.sessions.len > 0 {
-						unsafe {
-							*sp_box = sched_ref.spec_ctrl.session_patterns.clear()
-						}
-					}
-				}
-			})
-		}
-		if h.draft_windows != unsafe { nil } && stdatomic.load_u64(&h.rss_watchdog_stopping) == 0
-			&& h.is_rss_watchdog_idle() {
-			dw_evicted = h.draft_windows.evict_idle_for_pressure()
-		}
-	}
-	// Stage 3: host KV pool excess eviction, unpinned GDN slabs, NemoChonk DSA cache, and PLE mmap trim.
-	if (rss_after > threshold || psi_trigger) && stdatomic.load_u64(&h.rss_watchdog_stopping) == 0
-		&& h.is_rss_watchdog_idle() {
-		excess := if rss_after > threshold { rss_after - threshold } else { rss_after / 4 }
-		mut mdl_dsa := h.opts.model
-		if h.pt != unsafe { nil } || h.sched != unsafe { nil }
-			|| (mdl_dsa != unsafe { nil } && mdl_dsa.active_arch.family == .nemochonk
-				&& mdl_dsa.nc_engine != unsafe { nil }) {
-			mut pt_ref := h.pt
-			mut sched_ref := h.sched
-			mut hkv_box := &host_kv_evicted
-			mut gdn_box := &gdn_evicted
-			mut scratch_box := &scratch_evicted
-			mut dsa_box := &dsa_evicted
-			mut dsa_inv_box := &dsa_invalidated_nodes
-			h.with_rss_pool_lock(fn [mut pt_ref, mut sched_ref, mut mdl_dsa, excess, mut hkv_box, mut gdn_box, mut scratch_box, mut dsa_box, mut dsa_inv_box] () {
-				if pt_ref != unsafe { nil } {
-					ev_hkv, _ := pt_ref.evict_host_kv_for_pressure(excess)
-					unsafe {
-						*hkv_box = ev_hkv
-					}
-				}
-				if sched_ref != unsafe { nil } {
-					// Stage 3 skips active in_use GDN milestones to prevent UAF on live slots;
-					// evict only unpinned slabs and drain any evicted checkpoints recorded earlier.
-					ev_gdn, _, evicted_ids := sched_ref.gdn_milestones.evict_unpinned_slabs_for_pressure()
-					for cid in evicted_ids {
-						if cid >= 0 {
-							sched_ref.radix_tree.clear_gdn_checkpoint(cid)
-							admin.release_prefix_ring_entry(mut pt_ref, mut sched_ref, cid)
-						}
-					}
-					for cid in sched_ref.gdn_milestones.drain_evicted_ckpts() {
-						if cid >= 0 && !sched_ref.gdn_milestones.contains(cid) {
-							sched_ref.radix_tree.clear_gdn_checkpoint(cid)
-							admin.release_prefix_ring_entry(mut pt_ref, mut sched_ref, cid)
-						}
-					}
-					ev_scratch := sched_ref.scratch_pool.evict_for_pressure()
-					unsafe {
-						*gdn_box = ev_gdn
-						*scratch_box = ev_scratch
-					}
-				}
-				if mdl_dsa != unsafe { nil } && mdl_dsa.active_arch.family == .nemochonk
-					&& mdl_dsa.nc_engine != unsafe { nil } {
-					mut protected_set := map[int]bool{}
-					if pt_ref != unsafe { nil } {
-						for pid, cnt in pt_ref.pinned_sys_pages {
-							if pid >= 0 && cnt > 0 {
-								protected_set[pid] = true
-							}
-						}
-						for _, entry in pt_ref.sys_stash {
-							for pid in entry.page_ids {
-								if pid >= 0 {
-									protected_set[pid] = true
-								}
-							}
-						}
-					}
-					mut protected_pids := []int{cap: protected_set.len}
-					for pid, _ in protected_set {
-						protected_pids << pid
-					}
-					ev_dsa, evicted_pids, _ := mdl_dsa.nc_engine.evict_dsa_page_cache_for_pressure_except(excess,
-						protected_pids)
-					inv_nodes := admin.invalidate_evicted_dsa_pages(mut pt_ref, mut sched_ref,
-						evicted_pids)
-					unsafe {
-						*dsa_box = ev_dsa
-						*dsa_inv_box = inv_nodes
-					}
-				}
-			})
-		}
-		if h.opts.model != unsafe { nil } && stdatomic.load_u64(&h.rss_watchdog_stopping) == 0
-			&& h.is_rss_watchdog_idle() {
-			if mut ple_tbl := h.opts.model.ple {
-				ple_trimmed = ple_tbl.trim_mmap_rss()
-			}
-		}
-	}
-	stage23_evicted := vision_evicted + pt_chats_evicted + sched_chats_evicted + suffix_evicted + sess_pat_evicted + dw_evicted + host_kv_evicted + gdn_evicted + scratch_evicted + dsa_evicted + dsa_invalidated_nodes + ple_trimmed
-	// At most one final STW GC pass if Stage 2+3 freed memory or no prior GC tick ran.
-	if (stage23_evicted > 0 || (!did_gc && (last_post_gc == 0 || interval_elapsed)))
-		&& stdatomic.load_u64(&h.rss_watchdog_stopping) == 0 && h.is_rss_watchdog_idle() {
-		rss_after = sys.trigger_host_gc_unmap()
-		did_gc = true
-	}
-	if !did_gc {
+	if !res.did_gc {
 		return false
 	}
 	stdatomic.store_u64(&h.last_rss_gc_ms, now_ms)
-	stdatomic.store_u64(&h.last_rss_post_gc_bytes, if rss_after > 0 { rss_after } else { rss })
-	gc := sys.read_host_gc_usage()
-	eprintln('[engine-synthesis] WARN host_rss_watchdog: rss_before_bytes=${rss} rss_after_bytes=${rss_after} threshold_bytes=${threshold} gc_heap_bytes=${gc.heap_bytes} gc_free_bytes=${gc.free_bytes} gc_unmapped_bytes=${gc.unmapped_bytes} evicted_http=${http_evicted} evicted_search=${search_evicted} evicted_resp=${resp_evicted} evicted_p3=${p3_evicted} evicted_branch_memo=${bm_evicted} evicted_pt_rc=${pt_rc_evicted} evicted_vision=${vision_evicted} evicted_pt_chats=${pt_chats_evicted} evicted_sched_chats=${sched_chats_evicted} evicted_suffix=${suffix_evicted} evicted_sess_pat=${sess_pat_evicted} evicted_draft_win=${dw_evicted} evicted_host_kv=${host_kv_evicted} evicted_gdn=${gdn_evicted} evicted_scratch=${scratch_evicted} evicted_dsa=${dsa_evicted} invalidated_dsa_nodes=${dsa_invalidated_nodes} ple_trimmed_slices=${ple_trimmed}')
+	stdatomic.store_u64(&h.last_rss_post_gc_bytes, res.post_gc_bytes)
 	return true
 }
 

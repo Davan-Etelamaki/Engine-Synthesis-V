@@ -1,6 +1,7 @@
 module http
 import contracts
 
+import math
 import scheduler
 import server.admin
 import server.infra
@@ -39,8 +40,22 @@ fn validate_candidate_token_ids(candidate_token_ids []u32, vocab_size int) ! {
 	}
 }
 
+fn ensure_finite_candidate_logits(vals []f32, requested_ids []u32) ![]f32 {
+	mut out := []f32{len: vals.len}
+	for i, v in vals {
+		vf := f64(v)
+		if math.is_nan(vf) || math.is_inf(vf, 0) {
+			tid := if i < requested_ids.len { requested_ids[i] } else { u32(i) }
+			return error('candidate logit for token id ${tid} is non-finite')
+		}
+		out[i] = v
+	}
+	return out
+}
+
 // Extract logits for requested_ids from either full-vocab logits (is_full_vocab=true)
-// or packed candidate logits (is_full_vocab=false), failing closed on empty, missing, or OOB IDs.
+// or packed candidate logits (is_full_vocab=false), failing closed on empty, missing, OOB IDs,
+// or non-finite values.
 pub fn extract_candidate_logits_for_ids(raw_logits []f32, requested_ids []u32, packed_idx_map map[u32]int, packed_len int, is_full_vocab bool) ![]f32 {
 	if requested_ids.len == 0 {
 		return error('candidate_token_ids must not be empty')
@@ -54,7 +69,12 @@ pub fn extract_candidate_logits_for_ids(raw_logits []f32, requested_ids []u32, p
 			if u64(tid) >= u64(raw_logits.len) {
 				return error('candidate token id ${tid} out of range for logits len ${raw_logits.len}')
 			}
-			out[ci] = raw_logits[int(tid)]
+			v := raw_logits[int(tid)]
+			vf := f64(v)
+			if math.is_nan(vf) || math.is_inf(vf, 0) {
+				return error('candidate logit for token id ${tid} is non-finite')
+			}
+			out[ci] = v
 		}
 		return out
 	}
@@ -68,23 +88,66 @@ pub fn extract_candidate_logits_for_ids(raw_logits []f32, requested_ids []u32, p
 				if uidx < 0 || uidx >= raw_logits.len {
 					return error('candidate token id ${tid} mapped to out-of-range packed idx ${uidx} (len ${raw_logits.len})')
 				}
-				out[ci] = raw_logits[uidx]
+				v := raw_logits[uidx]
+				vf := f64(v)
+				if math.is_nan(vf) || math.is_inf(vf, 0) {
+					return error('candidate logit for token id ${tid} is non-finite')
+				}
+				out[ci] = v
 			}
 			return out
 		}
 		if raw_logits.len == requested_ids.len {
-			return raw_logits.clone()
+			return ensure_finite_candidate_logits(raw_logits, requested_ids)
 		}
 	}
 	if packed_len == 0 && packed_idx_map.len == 0 && raw_logits.len == requested_ids.len {
-		return raw_logits.clone()
+		return ensure_finite_candidate_logits(raw_logits, requested_ids)
 	}
 	return error('candidate logits unavailable (got ${raw_logits.len}, want ${requested_ids.len})')
+}
+
+// Resolve single-lane candidate logits from ForwardResult. When batch_candidate_logits
+// is populated it is authoritative (never falling through to candidate_logits on mismatch).
+// NemoChonk candidate_logits are always treated as full-vocab rows matching vocab_size.
+pub fn resolve_single_candidate_logits(res_cand []f32, res_batch [][]f32, req_ids []u32, is_nemochonk bool, vocab_size int) ![]f32 {
+	if req_ids.len == 0 {
+		return error('candidate_token_ids must not be empty')
+	}
+	if res_batch.len > 0 {
+		if res_batch[0].len != req_ids.len {
+			return error('batch candidate logits row len mismatch (got ${res_batch[0].len}, want ${req_ids.len})')
+		}
+		return extract_candidate_logits_for_ids(res_batch[0], req_ids, map[u32]int{}, 0, false)
+	}
+	if is_nemochonk && res_cand.len > 0 {
+		if vocab_size <= 0 || res_cand.len != vocab_size {
+			return error('nemochonk candidate logits len ${res_cand.len} does not match vocab size ${vocab_size}')
+		}
+		return extract_candidate_logits_for_ids(res_cand, req_ids, map[u32]int{}, 0, true)
+	}
+	return extract_candidate_logits_for_ids(res_cand, req_ids, map[u32]int{}, 0, false)
+}
+
+fn fail_single_candidate_logits(mut fwd_state LiveForwardState, capture &JobCapture, mdl &scheduler.Qwen4ExpModel, gdn_slot int, is_dry bool) {
+	if capture != unsafe { nil } {
+		fwd_state.mu.@lock()
+		mut cap_ptr := unsafe { capture }
+		cap_ptr.candidate_logits = []f32{}
+		fwd_state.mu.unlock()
+	}
+	if mdl != unsafe { nil } && mdl.active_arch.family != .nemochonk && !is_dry {
+		mut mdl_mut := unsafe { mdl }
+		mdl_mut.reset_mtp_kv(gdn_slot)
+	}
 }
 
 pub fn (mut h Handler) run_decision_logits(prompt string, candidate_token_ids []u32) !([]f32, int, int, int) {
 	if candidate_token_ids.len == 0 {
 		return error('candidate_token_ids must not be empty')
+	}
+	if h.opts.model != unsafe { nil } {
+		validate_candidate_token_ids(candidate_token_ids, h.opts.model.manifest.cfg.vocab_size)!
 	}
 	params := contracts.SamplerParams{
 		temperature: 0.0
@@ -96,18 +159,33 @@ pub fn (mut h Handler) run_decision_logits(prompt string, candidate_token_ids []
 		enable_thinking: false
 		passes:          1
 	}
+	mut dec_cap := &JobCapture{}
 	extras := infra.RequestForwardExtras{
 		candidate_token_ids: candidate_token_ids.clone()
 		is_decision_only:    true
 		request_id:          h.next_req_id('dec')
+		capture:             voidptr(dec_cap)
 	}
 	deltas, prompt_tokens, _, _, _, finish_reason, _, cand_logits, max_ctx, res_pages := h.run_scheduled_request_full(prompt,
 		&params, loop_dec, false, '', '', &extras)
 	if finish_reason == 'overloaded' {
 		return error('overloaded')
 	}
+	if finish_reason == 'error' {
+		h.fwd_state.mu.@lock()
+		dec_err := dec_cap.last_error_msg
+		h.fwd_state.mu.unlock()
+		if dec_err.len > 0 {
+			return error(dec_err)
+		}
+		return error('decision request failed (finish_reason=error)')
+	}
+	if finish_reason in ['fault', 'cancelled'] {
+		return error('decision request failed (finish_reason=${finish_reason})')
+	}
 	if cand_logits.len == candidate_token_ids.len {
-		return cand_logits, prompt_tokens, max_ctx, res_pages
+		checked := ensure_finite_candidate_logits(cand_logits, candidate_token_ids)!
+		return checked, prompt_tokens, max_ctx, res_pages
 	}
 	if cand_logits.len > candidate_token_ids.len {
 		extracted := extract_candidate_logits_for_ids(cand_logits, candidate_token_ids,
@@ -795,6 +873,9 @@ pub fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &co
 			if fo.finished {
 				if frame.error_msg.len > 0 {
 					eprintln('[engine-synthesis] job=${job_id} finished=${fo.finish_reason}: ${frame.error_msg}')
+					h.fwd_state.mu.@lock()
+					cap.last_error_msg = frame.error_msg
+					h.fwd_state.mu.unlock()
 				}
 				if fo.finish_reason.len > 0 {
 					fin_reason = fo.finish_reason
@@ -859,6 +940,9 @@ pub fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &co
 		}
 		if prefill_err.len > 0 {
 			eprintln('[engine-synthesis] job=${job_id} prefill step_batch error: ${prefill_err}')
+			h.fwd_state.mu.@lock()
+			cap.last_error_msg = prefill_err
+			h.fwd_state.mu.unlock()
 			fin_reason = 'error'
 		} else {
 			mut dec := scheduler.new_stream_decoder(job_id, params.stop)
@@ -892,6 +976,9 @@ pub fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &co
 					prefill_done = true
 					if o.error_msg.len > 0 {
 						eprintln('[engine-synthesis] job=${job_id} finished=${o.finish_reason}: ${o.error_msg}')
+						h.fwd_state.mu.@lock()
+						cap.last_error_msg = o.error_msg
+						h.fwd_state.mu.unlock()
 					}
 					if fo.finish_reason.len > 0 {
 						fin_reason = fo.finish_reason
@@ -925,6 +1012,9 @@ pub fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &co
 				h.mu.unlock()
 				if step_err.len > 0 {
 					eprintln('[engine-synthesis] job=${job_id} step_batch error: ${step_err}')
+					h.fwd_state.mu.@lock()
+					cap.last_error_msg = step_err
+					h.fwd_state.mu.unlock()
 					fin_reason = 'error'
 					break
 				}
@@ -961,6 +1051,9 @@ pub fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &co
 							done = true
 							if o.error_msg.len > 0 {
 								eprintln('[engine-synthesis] job=${job_id} finished=${o.finish_reason}: ${o.error_msg}')
+								h.fwd_state.mu.@lock()
+								cap.last_error_msg = o.error_msg
+								h.fwd_state.mu.unlock()
 							}
 							if fo.finish_reason.len > 0 {
 								fin_reason = fo.finish_reason

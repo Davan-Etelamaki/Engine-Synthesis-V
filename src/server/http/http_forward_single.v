@@ -63,7 +63,8 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 		fwd_state.mu.unlock()
 		if st.cancel_epoch > 0 && cancel_pipe.is_cancelled(inp.job_id, st.cancel_epoch) {
 			return scheduler.ForwardVerifyOutput{
-				finished: true
+				finished:  true
+				cancelled: true
 			}
 		}
 		// Per-boundary knob snapshot: gdn_staged / graph_buckets /
@@ -210,7 +211,10 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 			[]u32{}
 		}
 		active_mask_row_words := active_mask.len
-		mut eff_draft_tokens := if gbnf_engaged && inp.draft_tokens.len > 0 {
+		is_decision := st.is_decision_only || st.candidate_token_ids.len > 0
+		mut eff_draft_tokens := if is_decision {
+			[]u32{}
+		} else if gbnf_engaged && inp.draft_tokens.len > 0 {
 			if inp.draft_parents.len > 0 {
 				mut branches := [][]int{cap: 2}
 				mut linear_br := []int{cap: inp.draft_tokens.len}
@@ -610,7 +614,7 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 		} else {
 			st.params.temperature
 		}
-		if scheduler.should_dispatch_dflash_tree_verify(cfg.spec_tree_enabled, cfg.kv_codec, is_dry,
+		if !is_decision && scheduler.should_dispatch_dflash_tree_verify(cfg.spec_tree_enabled, cfg.kv_codec, is_dry,
 			is_first_prefill || inp.is_prefill, eff_draft_tokens.len, inp.draft_parents.len, inp.loop_passes,
 			st.want_logprobs, eff_logit_bias.len, gbnf_engaged, st.params.temperature, eff_temp,
 			st.params.repetition_penalty, st.params.presence_penalty, st.params.frequency_penalty,
@@ -659,7 +663,13 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 			return scheduler.ForwardVerifyOutput{ accepted_count: acc_tree.len, accepted_tokens: acc_tree, next_token: bonus_tree, extra_emitted_tokens: extra_tree, mtp_tokens: tree_mtp_toks, mtp_parents: tree_mtp_parents, finished: stop_tree }
 		}
 		if st.candidate_token_ids.len > 0 {
-			validate_candidate_token_ids(st.candidate_token_ids, mdl.manifest.cfg.vocab_size)!
+			validate_candidate_token_ids(st.candidate_token_ids, mdl.manifest.cfg.vocab_size) or {
+				return scheduler.ForwardVerifyOutput{
+					finished:    true
+					fault_stage: 'invalid_candidate_token_ids'
+					error_msg:   err.msg()
+				}
+			}
 		}
 		is_spec_verify := !is_dry && batch_toks.len > 1 && !(is_first_prefill || inp.is_prefill)
 			&& cfg.gdn_staged
@@ -755,17 +765,20 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 			}
 		}
 		mut cand_err := ''
-		if res.candidate_logits.len > 0 {
-			st.candidate_logits = if st.candidate_token_ids.len > 0 {
-				extract_candidate_logits_for_ids(res.candidate_logits, st.candidate_token_ids,
-					map[u32]int{}, 0, mdl.active_arch.family == .nemochonk) or {
-					cand_err = err.msg()
-					eprintln('[engine-synthesis] job=${inp.job_id} candidate logits extraction failed: ${cand_err}')
-					[]f32{}
-				}
-			} else {
-				res.candidate_logits.clone()
+		if st.candidate_token_ids.len > 0 {
+			st.candidate_logits = resolve_single_candidate_logits(res.candidate_logits,
+				res.batch_candidate_logits, st.candidate_token_ids,
+				mdl.active_arch.family == .nemochonk, mdl.manifest.cfg.vocab_size) or {
+				cand_err = err.msg()
+				eprintln('[engine-synthesis] job=${inp.job_id} candidate logits extraction failed: ${cand_err}')
+				[]f32{}
 			}
+		} else if res.candidate_logits.len > 0 {
+			st.candidate_logits = res.candidate_logits.clone()
+		}
+		if cand_err.len > 0 {
+			fail_single_candidate_logits(mut fwd_state, st.capture, mdl, inp.gdn_slot, is_dry)
+			return error(cand_err)
 		}
 		mut accepted := 0
 		mut stop_hit := false
@@ -1279,9 +1292,9 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 		fwd_state.jobs[inp.job_id] = st
 		fwd_state.mu.unlock()
 		mut mtp_toks, mut mtp_parents := []u32{}, []i32{}
-		allow_draft_prop := cfg.draft_mode != 'off' && cfg.draft_mode != 'ngram'
+		allow_draft_prop := !is_decision && cfg.draft_mode != 'off' && cfg.draft_mode != 'ngram'
 			&& (cfg.draft_mode == 'dflash' || cfg.mtp_draft_tokens > 0 || cfg.draft_tokens > 0)
-		if !stop_hit && cand_err.len == 0 && extra_emitted.len == 0 && !inp.skip_mtp && allow_draft_prop && !is_dry {
+		if !stop_hit && extra_emitted.len == 0 && !inp.skip_mtp && allow_draft_prop && !is_dry {
 			t_dr0 := time.sys_mono_now()
 			if cfg.draft_mode == 'dflash' && mdl.dflash_ready() {
 				max_df := if mdl.dflash.cfg.block_size > 1 {
@@ -1295,7 +1308,7 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 					cfg.draft_tokens
 				}
 				gbnf_engaged_post := is_gbnf_engaged(&st, cfg.xgrammar_cache_enabled)
-				if scheduler.should_dispatch_dflash_tree_verify(cfg.spec_tree_enabled, cfg.kv_codec, is_dry, false,
+				if !is_decision && scheduler.should_dispatch_dflash_tree_verify(cfg.spec_tree_enabled, cfg.kv_codec, is_dry, false,
 					2, 2, 1, st.want_logprobs, st.logit_bias.len, gbnf_engaged_post, st.params.temperature, eff_temp,
 					st.params.repetition_penalty, st.params.presence_penalty, st.params.frequency_penalty,
 					st.has_think_ctrl, st.think_ctrl.in_thinking, st.think_ctrl.budget_tokens, st.think_ctrl.think_tokens, 1) {
@@ -1406,9 +1419,6 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 		if !is_dry && metrics_ptr.gpu_health != unsafe { nil } {
 			mut gh := metrics_ptr.gpu_health
 			gh.record_activity()
-		}
-		if cand_err.len > 0 {
-			return error(cand_err)
 		}
 		return scheduler.ForwardVerifyOutput{
 			accepted_count:       accepted

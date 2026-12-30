@@ -252,6 +252,11 @@ fn build_gpu_env(base_env map[string]string, local_cuda_dir string, vtmp string,
 		}
 		prev_pre := env['LD_PRELOAD'] or { '' }
 		env['LD_PRELOAD'] = if prev_pre.len > 0 { '${so_path}:${prev_pre}' } else { so_path }
+		// Only set LAZY for runtime execution (vtmp/vcache empty), keeping compile-time env clean
+		// while covering both run_worker and pipelined elf_deps.v execution.
+		if vtmp.len == 0 && vcache.len == 0 && 'CUDA_MODULE_LOADING' !in env {
+			env['CUDA_MODULE_LOADING'] = 'LAZY'
+		}
 	}
 	return env
 }
@@ -566,6 +571,10 @@ fn (mut st RunnerState) run_worker(worker_id int) {
 		} else {
 			''
 		}, '', '')
+		if (st.cfg.mode == 'gpu' || st.cfg.mode == 'cuda_proofs')
+			&& 'CUDA_MODULE_LOADING' !in run_env {
+			run_env['CUDA_MODULE_LOADING'] = 'LAZY'
+		}
 		if st.cfg.mode == 'ccov' {
 			prepare_ccov_run_env(st.cfg, job.bin_path, mut run_env) or {
 				release_run_slot(mut st, job.exclusive_gpu && st.cfg.mode == 'gpu' && st.cfg.run_jobs > 1)

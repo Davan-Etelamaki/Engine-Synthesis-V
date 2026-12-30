@@ -7,6 +7,7 @@ import config
 import draft.store
 import kv.core as kv_core
 import sync.stdatomic
+import sys
 import time
 
 fn test_monotonic_clock_anchor_and_deadline_resolution() {
@@ -84,6 +85,38 @@ fn test_owner_timeout_tree_order_tie_break_cancel_and_reuse() {
 	capped.insert(owner_timeout_tree_max_nodes + 1, 999_999)
 	assert capped.active == owner_timeout_tree_max_nodes
 	assert (owner_timeout_tree_max_nodes + 1) in capped.job_to_node
+
+	// 4-node zig-zag (left-of-right) splay rotation check:
+	// gg(50) -> right g(100) -> right p(300) -> left x(200), g.left == -1.
+	// Distinguishes zig-zag (rotate_right(p); rotate_left(g) => x.left == gg)
+	// from wrong zig-zig (rotate_right(g) no-op; rotate_right(p) => x.left == g).
+	mut zig := new_owner_timeout_tree(8)
+	gg := zig.alloc_node(1, 50)
+	g := zig.alloc_node(2, 100)
+	p := zig.alloc_node(4, 300)
+	x := zig.alloc_node(3, 200)
+	zig.root = gg
+	zig.nodes[gg].right = g
+	zig.nodes[g].parent = gg
+	zig.nodes[g].right = p
+	zig.nodes[p].parent = g
+	zig.nodes[p].left = x
+	zig.nodes[x].parent = p
+	zig.job_to_node[1] = gg
+	zig.job_to_node[2] = g
+	zig.job_to_node[4] = p
+	zig.job_to_node[3] = x
+	zig.active = 4
+	zig.splay(x)
+	assert zig.root == x
+	assert zig.nodes[x].left == gg
+	assert zig.nodes[gg].right == g
+	assert zig.nodes[x].right == p
+	assert zig.nodes[gg].parent == x
+	assert zig.nodes[g].parent == gg
+	assert zig.nodes[p].parent == x
+	assert zig.pop_expired(350, mut expired) == 4
+	assert expired == [1, 2, 3, 4]
 }
 
 fn test_owner_budget_state_accounting_tail_fairness_and_cfg_cache() {
@@ -457,4 +490,85 @@ fn test_owner_loop_live_deadline_and_turn_suspension_fencing() {
 	assert cap_ts.cancelled_spawns_count == 1
 	assert cap_ts.cleanup_pending_spawns(1) == max_pending_spawns
 	assert cap_ts.pending_spawns.len == 0
+}
+
+struct CoalesceProbe {
+mut:
+	prev_blocked     i64
+	fired            int
+	fired_when_b_ran int
+}
+
+fn test_owner_loop_idle_submit_coalesce_and_barrier_bypass() {
+	mut pt := kv_core.new_page_table(16, 16, false, false)
+	mut st := store.new_mmap_store('', 1024)
+	mut cfg_store := config.new_config_store(config.RuntimeConfig{
+		max_batch_size: 4
+		page_size:      16
+		chunk_size:     32
+	})
+	mut sched := new_scheduler(cfg_store, unsafe { &st }, &pt)
+	mut ol := new_owner_loop(&sched, .serial)
+	mut probe := &CoalesceProbe{
+		fired_when_b_ran: -1
+	}
+	ol.start()
+	// Deterministic kill for `cmd.kind == .submit`: retry barrier probes until
+	// OwnerLoop receives one via its idle select (blocked_ticks advances), then
+	// schedule an already-due retry and enqueue .barrier B + .shutdown. If
+	// .barrier A wrongly enters coalesce_idle_submit_burst, .barrier B runs
+	// before drain_due_retries executes on the next loop iteration.
+	done_b := chan bool{cap: 1}
+	mut entered_idle := false
+	for _ in 0 .. 1000 {
+		done_a := chan bool{cap: 1}
+		hit_ch := chan bool{cap: 1}
+		ol.inbox <- OwnerCmd{
+			kind: .barrier
+			work: fn [mut ol, mut probe, done_b, hit_ch] () {
+				if ol.budget.blocked_ticks > probe.prev_blocked {
+					probe.prev_blocked = ol.budget.blocked_ticks
+					assert ol.turn_ctrl.schedule_retry(77, 0, ol.turn_ctrl.current_turn(0),
+						time.sys_mono_now() - 1, fn [mut probe] () {
+						probe.fired++
+					})
+					ol.inbox <- OwnerCmd{
+						kind: .barrier
+						work: fn [mut probe] () {
+							probe.fired_when_b_ran = probe.fired
+						}
+						done: done_b
+					}
+					ol.inbox <- OwnerCmd{
+						kind: .shutdown
+					}
+					hit_ch <- true
+					return
+				}
+				probe.prev_blocked = ol.budget.blocked_ticks
+				hit_ch <- false
+			}
+			done: done_a
+		}
+		ok_a := <-done_a
+		assert ok_a
+		hit := <-hit_ch
+		if hit {
+			entered_idle = true
+			break
+		}
+		sys.sched_yield()
+	}
+	assert entered_idle
+	ok_b := <-done_b
+	assert ok_b
+	ol.stop()
+	assert probe.fired == 1
+	assert probe.fired_when_b_ran == 1
+
+	// Pure deterministic checks for idle_coalesce_window_ns boundary behavior.
+	assert idle_coalesce_window_ns(0) == 150_000
+	assert idle_coalesce_window_ns(-1) == 150_000
+	assert idle_coalesce_window_ns(1) == 1
+	assert idle_coalesce_window_ns(200_000) == 150_000
 }

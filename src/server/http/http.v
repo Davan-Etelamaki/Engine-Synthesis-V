@@ -475,6 +475,7 @@ pub mut:
 	loop_breaker   contracts.LoopBreakerPort
 	answer_now     &infra.AnswerNowRegistry = infra.new_answer_now_registry(infra.default_answer_now_max_entries)
 	branch_memo    &infra.BranchReadoutMemo = infra.new_branch_readout_memo(infra.default_branch_memo_cap)
+	poll_cache     &admin.AdminPollCache    = admin.new_admin_poll_cache()
 	mcp_ctx_tmpl   mcp.McpCtx
 	bind_mu        sync.Mutex
 	callbacks_bound_ptr voidptr
@@ -1018,6 +1019,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt scheduler.PageTable,
 		recent_reqs:           []infra.RecentRequestEntry{}
 		answer_now:            infra_st.answer_now
 		branch_memo:           bm_val
+		poll_cache:            admin.new_admin_poll_cache()
 	}
 	h_ret.admin_st.has_disk = h_ret.has_disk
 	if opts.gpu_health != unsafe { nil } {

@@ -693,3 +693,10 @@ fn (mut b OwnerBudgetState) snapshot_cfg_cached(mut cs config.ConfigStore, now_m
 	b.cfg_cached_at_ns = now_mono_ns
 	return snap
 }
+
+fn idle_coalesce_window_ns(last_lead_ns i64) i64 {
+	if last_lead_ns > 0 && last_lead_ns < idle_burst_coalesce_ns {
+		return last_lead_ns
+	}
+	return idle_burst_coalesce_ns
+}

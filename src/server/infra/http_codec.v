@@ -416,21 +416,31 @@ pub:
 @[heap]
 pub struct TelemetrySnapshotBus {
 mut:
-	mu       sync.Mutex
-	active   u64
-	slots    [2]TelemetrySnapshot
-	has_data i64
+	mu          sync.Mutex
+	active      u64
+	publish_seq u64
+	slots       [2]TelemetrySnapshot
+	has_data    i64
 }
 
 pub fn new_telemetry_snapshot_bus() &TelemetrySnapshotBus {
 	return &TelemetrySnapshotBus{}
 }
 
+pub fn (b &TelemetrySnapshotBus) seq() u64 {
+	return stdatomic.load_u64(&b.publish_seq)
+}
+
 pub fn (mut b TelemetrySnapshotBus) publish(snap &TelemetrySnapshot) {
 	b.mu.@lock()
+	next_seq := stdatomic.load_u64(&b.publish_seq) + 1
 	next_idx := int((stdatomic.load_u64(&b.active) + 1) & 1)
-	b.slots[next_idx] = *snap
+	b.slots[next_idx] = TelemetrySnapshot{
+		...(*snap)
+		seq: next_seq
+	}
 	stdatomic.store_u64(&b.active, u64(next_idx))
+	stdatomic.store_u64(&b.publish_seq, next_seq)
 	stdatomic.store_i64(&b.has_data, 1)
 	b.mu.unlock()
 }

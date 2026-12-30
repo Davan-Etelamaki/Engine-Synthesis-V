@@ -124,6 +124,7 @@ pub mut:
 	adaptive_promotions int
 	loop_detected       bool
 	loop_cause          string
+	last_error_msg      string
 }
 
 // compute_step_rng_seed derives the per-step RNG seed. When an explicit seed >= 0

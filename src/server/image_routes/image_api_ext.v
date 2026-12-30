@@ -612,6 +612,7 @@ pub fn update_image_health_snapshot_locked(st &ImageServerState) {
 	mut sst := unsafe { st }
 	sst.health_mu.@lock()
 	sst.health_snap = snap
+	sst.health_version++
 	sst.health_mu.unlock()
 }
 
@@ -621,6 +622,14 @@ fn read_image_health_snapshot(mut irh ImageRoutesHandler) ImageHealthSnapshot {
 	snap := st.health_snap
 	st.health_mu.unlock()
 	return snap
+}
+
+pub fn image_engine_health_version(mut irh ImageRoutesHandler) u64 {
+	mut st := irh.image_state
+	st.health_mu.@lock()
+	ver := st.health_version
+	st.health_mu.unlock()
+	return ver
 }
 
 

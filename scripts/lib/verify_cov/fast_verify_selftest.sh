@@ -851,20 +851,20 @@ EOF
     fi
     echo "SELF-TEST PASS [positive-build-overlap]: fresh .so (parallel v_bin) + fresh bin (build@-P0 skip) + missing .so (pre-wave CUDA .so + parallel v_bin) GREEN"
 
-    # Strict 30s hard ceiling even when --build compiles (no 60s exception); explicit --max-sec 31 fails RED.
+    # Strict 120s hard ceiling even when --build compiles; explicit --max-sec 121 fails RED.
     printf 'module main\nfn test_ok() { assert 1 == 1 }\n' > "${bld_dir}/src/ok_test.v"
     touch -d '+10 seconds' "${bld_dir}/src/foo.v"
     : > "${bld_log}"
-    local bld_strict30_out="" bld_strict30_rc=0 bld_auto30_out="" bld_auto30_rc=0 bld_max31_out="" bld_max31_rc=0
+    local bld_strict120_out="" bld_strict120_rc=0 bld_auto120_out="" bld_auto120_rc=0 bld_max121_out="" bld_max121_rc=0
     set +e
-    bld_strict30_out="$(PATH="${bld_bin}:${mock_fastv}:${PATH}" MOCK_BUILD_LOG="${bld_log}" bash "${self_bin}" --self-test-fixture --changed --build --repo "${bld_dir}" 2>&1)"
-    bld_strict30_rc=$?
+    bld_strict120_out="$(PATH="${bld_bin}:${mock_fastv}:${PATH}" MOCK_BUILD_LOG="${bld_log}" bash "${self_bin}" --self-test-fixture --changed --build --repo "${bld_dir}" 2>&1)"
+    bld_strict120_rc=$?
     set -e
-    if [[ "${bld_strict30_rc}" -ne 0 ]] || [[ "${bld_strict30_out}" != *"VERDICT: GREEN"* ]] \
-        || ! grep -qE 'budget_sec[[:space:]]+30s$' <<< "${bld_strict30_out}" \
-        || ! grep -qE 'wave=\[build@-P[1-9]' <<< "${bld_strict30_out}" \
+    if [[ "${bld_strict120_rc}" -ne 0 ]] || [[ "${bld_strict120_out}" != *"VERDICT: GREEN"* ]] \
+        || ! grep -qE 'budget_sec[[:space:]]+120s$' <<< "${bld_strict120_out}" \
+        || ! grep -qE 'wave=\[build@-P[1-9]' <<< "${bld_strict120_out}" \
         || ! grep -qx "${bin_target}" "${bld_log}"; then
-        echo "SELF-TEST FAIL [strict-build-budget-30]: stale --build without --max-sec expected budget_sec 30 + parallel build (rc=${bld_strict30_rc}): ${bld_strict30_out}" >&2
+        echo "SELF-TEST FAIL [strict-build-budget-120]: stale --build without --max-sec expected budget_sec 120 + parallel build (rc=${bld_strict120_rc}): ${bld_strict120_out}" >&2
         return 1
     fi
     touch -d '+20 seconds' "${bld_dir}/${bin_target}"
@@ -872,18 +872,18 @@ EOF
     printf 'src/foo.v\n' | sha256sum | awk '{print $1}' > "${bld_dir}/build/.v_srcs.sha256"
     : > "${bld_log}"
     set +e
-    bld_auto30_out="$(PATH="${bld_bin}:${mock_fastv}:${PATH}" MOCK_BUILD_LOG="${bld_log}" bash "${self_bin}" --self-test-fixture --changed --build --repo "${bld_dir}" 2>&1)"
-    bld_auto30_rc=$?
+    bld_auto120_out="$(PATH="${bld_bin}:${mock_fastv}:${PATH}" MOCK_BUILD_LOG="${bld_log}" bash "${self_bin}" --self-test-fixture --changed --build --repo "${bld_dir}" 2>&1)"
+    bld_auto120_rc=$?
     set -e
-    if [[ "${bld_auto30_rc}" -ne 0 ]] || [[ "${bld_auto30_out}" != *"VERDICT: GREEN"* ]] \
-        || ! grep -qE 'budget_sec[[:space:]]+30s$' <<< "${bld_auto30_out}" \
-        || [[ "${bld_auto30_out}" != *"wave=[build@-P0,"* ]] \
+    if [[ "${bld_auto120_rc}" -ne 0 ]] || [[ "${bld_auto120_out}" != *"VERDICT: GREEN"* ]] \
+        || ! grep -qE 'budget_sec[[:space:]]+120s$' <<< "${bld_auto120_out}" \
+        || [[ "${bld_auto120_out}" != *"wave=[build@-P0,"* ]] \
         || [[ -s "${bld_log}" ]]; then
-        echo "SELF-TEST FAIL [auto-build-budget-fresh-30]: fresh --build without --max-sec expected budget_sec 30 + build@-P0 + empty build log (rc=${bld_auto30_rc}): ${bld_auto30_out}" >&2
+        echo "SELF-TEST FAIL [auto-build-budget-fresh-120]: fresh --build without --max-sec expected budget_sec 120 + build@-P0 + empty build log (rc=${bld_auto120_rc}): ${bld_auto120_out}" >&2
         return 1
     fi
     local _oct_case="" _oct_out="" _oct_rc=0
-    for _oct_case in "arg:036" "arg:08" "env:036" "env:08"; do
+    for _oct_case in "arg:036" "arg:08" "arg:0120" "env:036" "env:08" "env:0120"; do
         _oct_rc=0
         set +e
         if [[ "${_oct_case}" == arg:* ]]; then
@@ -893,39 +893,39 @@ EOF
         fi
         _oct_rc=$?
         set -e
-        if [[ "${_oct_rc}" -eq 0 ]] || [[ "${_oct_out}" != *"cannot exceed the hard 30s prod ceiling"* ]]; then
+        if [[ "${_oct_rc}" -eq 0 ]] || [[ "${_oct_out}" != *"cannot exceed the hard 120s prod ceiling"* ]]; then
             echo "SELF-TEST FAIL [sabotage-octal-max-sec-${_oct_case}]: must fail RED without octal trap (rc=${_oct_rc}): ${_oct_out}" >&2
             return 1
         fi
     done
     set +e
-    bld_max31_out="$(bash "${self_bin}" --max-sec 31 2>&1)"
-    bld_max31_rc=$?
+    bld_max121_out="$(bash "${self_bin}" --max-sec 121 2>&1)"
+    bld_max121_rc=$?
     set -e
-    if [[ "${bld_max31_rc}" -eq 0 ]] || [[ "${bld_max31_out}" != *"cannot exceed the hard 30s prod ceiling"* ]]; then
-        echo "SELF-TEST FAIL [sabotage-max-sec-31]: explicit --max-sec 31 must fail RED (rc=${bld_max31_rc}): ${bld_max31_out}" >&2
+    if [[ "${bld_max121_rc}" -eq 0 ]] || [[ "${bld_max121_out}" != *"cannot exceed the hard 120s prod ceiling"* ]]; then
+        echo "SELF-TEST FAIL [sabotage-max-sec-121]: explicit --max-sec 121 must fail RED (rc=${bld_max121_rc}): ${bld_max121_out}" >&2
         return 1
     fi
-    local bld_env31_out="" bld_env31_rc=0 bld_exp30_out="" bld_exp30_rc=0
+    local bld_env121_out="" bld_env121_rc=0 bld_exp120_out="" bld_exp120_rc=0
     set +e
-    bld_env31_out="$(FAST_VERIFY_MAX_SEC=31 bash "${self_bin}" --changed --repo "${bld_dir}" 2>&1)"
-    bld_env31_rc=$?
+    bld_env121_out="$(FAST_VERIFY_MAX_SEC=121 bash "${self_bin}" --changed --repo "${bld_dir}" 2>&1)"
+    bld_env121_rc=$?
     set -e
-    if [[ "${bld_env31_rc}" -eq 0 ]] || [[ "${bld_env31_out}" != *"cannot exceed the hard 30s prod ceiling"* ]]; then
-        echo "SELF-TEST FAIL [sabotage-env-max-sec-31]: FAST_VERIFY_MAX_SEC=31 must fail RED (rc=${bld_env31_rc}): ${bld_env31_out}" >&2
+    if [[ "${bld_env121_rc}" -eq 0 ]] || [[ "${bld_env121_out}" != *"cannot exceed the hard 120s prod ceiling"* ]]; then
+        echo "SELF-TEST FAIL [sabotage-env-max-sec-121]: FAST_VERIFY_MAX_SEC=121 must fail RED (rc=${bld_env121_rc}): ${bld_env121_out}" >&2
         return 1
     fi
     touch -d '+30 seconds' "${bld_dir}/src/foo.v"
     : > "${bld_log}"
     set +e
-    bld_exp30_out="$(PATH="${bld_bin}:${mock_fastv}:${PATH}" MOCK_BUILD_LOG="${bld_log}" bash "${self_bin}" --self-test-fixture --changed --build --max-sec 30 --repo "${bld_dir}" 2>&1)"
-    bld_exp30_rc=$?
+    bld_exp120_out="$(PATH="${bld_bin}:${mock_fastv}:${PATH}" MOCK_BUILD_LOG="${bld_log}" bash "${self_bin}" --self-test-fixture --changed --build --max-sec 120 --repo "${bld_dir}" 2>&1)"
+    bld_exp120_rc=$?
     set -e
-    if [[ "${bld_exp30_rc}" -ne 0 ]] || [[ "${bld_exp30_out}" != *"VERDICT: GREEN"* ]] \
-        || ! grep -qE 'budget_sec[[:space:]]+30s$' <<< "${bld_exp30_out}" \
-        || ! grep -qE 'wave=\[build@-P[1-9]' <<< "${bld_exp30_out}" \
+    if [[ "${bld_exp120_rc}" -ne 0 ]] || [[ "${bld_exp120_out}" != *"VERDICT: GREEN"* ]] \
+        || ! grep -qE 'budget_sec[[:space:]]+120s$' <<< "${bld_exp120_out}" \
+        || ! grep -qE 'wave=\[build@-P[1-9]' <<< "${bld_exp120_out}" \
         || ! grep -qx "${bin_target}" "${bld_log}"; then
-        echo "SELF-TEST FAIL [explicit-max-sec-30-stale-build]: explicit --max-sec 30 with stale --build must stay 30s and rebuild bin (rc=${bld_exp30_rc}): ${bld_exp30_out}" >&2
+        echo "SELF-TEST FAIL [explicit-max-sec-120-stale-build]: explicit --max-sec 120 with stale --build must stay 120s and rebuild bin (rc=${bld_exp120_rc}): ${bld_exp120_out}" >&2
         return 1
     fi
     # Verify _fv_throttle_wave_slot enforces max_tot=4 (waits until live 4-slot sibling exits) and
@@ -1132,13 +1132,13 @@ EOF
     rbld_rc=$?
     set -e
     if [[ "${rbld_rc}" -ne 0 ]] || [[ "${rbld_out}" != *"VERDICT: GREEN"* ]] \
-        || ! grep -qE 'budget_sec[[:space:]]+30s$' <<< "${rbld_out}" \
+        || ! grep -qE 'budget_sec[[:space:]]+120s$' <<< "${rbld_out}" \
         || ! grep -qE 'wave=\[build@-P1,cov_spills_then_comp@-P1,' <<< "${rbld_out}" \
         || ! grep -qx "${bin_target}" "${bld_log}"; then
-        echo "SELF-TEST FAIL [required-build-unserialized]: expected required --build parallel build@-P1 + cov_spills_then_comp@-P1 + budget_sec 30s (rc=${rbld_rc}): ${rbld_out}" >&2
+        echo "SELF-TEST FAIL [required-build-unserialized]: expected required --build parallel build@-P1 + cov_spills_then_comp@-P1 + budget_sec 120s (rc=${rbld_rc}): ${rbld_out}" >&2
         return 1
     fi
-    echo "SELF-TEST PASS [strict-build-budget]: stale --build->30s, fresh --build->30s, --max-sec 30->30s, --max-sec/env 31->RED, required un-serialized build@-P1 GREEN"
+    echo "SELF-TEST PASS [strict-build-budget]: stale --build->120s, fresh --build->120s, --max-sec 120->120s, --max-sec/env 121->RED, required un-serialized build@-P1 GREEN"
 
     # PGID setsid grandchild kill proof + dynamic spills scaling proof.
     local pg_tmp="${base_tmp}/pgid_test"

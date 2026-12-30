@@ -533,7 +533,7 @@ EOF
     [[ "${bl_out}" == *"baseline-missing"* ]] || { echo "SELF-TEST FAIL [baseline-sab-missing-implicit]: ${bl_out}" >&2; return 1; }
     echo "PASS [baseline-sab-missing-implicit]: absent perf_baseline.json fails closed rc=2 even without --baseline"
 
-    # Sabotage: fast_verify.sh missing 30s --max-sec cap & caller passing --max-sec 240
+    # Sabotage: fast_verify.sh missing 120s --max-sec cap & caller passing --max-sec 240
     populate_structural_fixture "${ws_dir}"
     printf '#!/usr/bin/env bash\nexit 0\n' > "${ws_dir}/scripts/fast_verify.sh"
     ws_rc=0
@@ -542,7 +542,7 @@ EOF
     else
         ws_rc=$?
     fi
-    (( ws_rc == 1 )) || { echo "SELF-TEST FAIL [max-sec-sab-1]: missing 30s cap in fast_verify.sh did not fail RED (rc=${ws_rc})" >&2; return 1; }
+    (( ws_rc == 1 )) || { echo "SELF-TEST FAIL [max-sec-sab-1]: missing 120s cap in fast_verify.sh did not fail RED (rc=${ws_rc})" >&2; return 1; }
     populate_structural_fixture "${ws_dir}"
     local _bad_max=240
     printf '#!/usr/bin/env bash\nbash scripts/fast_verify.sh --max-sec %d\n' "${_bad_max}" > "${ws_dir}/scripts/bad_caller.sh"
@@ -554,7 +554,7 @@ EOF
     fi
     (( ws_rc == 1 )) || { echo "SELF-TEST FAIL [max-sec-sab-2]: --max-sec 240 caller did not fail RED (rc=${ws_rc})" >&2; return 1; }
     rm -f "${ws_dir}/scripts/bad_caller.sh"
-    echo "PASS [max-sec-cap-sab-1..2]: missing 30s cap and --max-sec 240 caller both fail RED"
+    echo "PASS [max-sec-cap-sab-1..2]: missing 120s cap and --max-sec 240 caller both fail RED"
 
     # Positive + sabotage: --override-stage live measurement overrides stale historical row without widening baseline.
     local ov_log="${tmp_dir}/ov.jsonl" ov_bl="${tmp_dir}/ov_bl.json" ov_out="" ov_rc=0

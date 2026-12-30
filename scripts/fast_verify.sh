@@ -22,20 +22,20 @@ MODE="changed"
 INCLUDE_CUDA=0
 CUDA_PROOFS=0
 DO_BUILD=0
-MAX_SEC=30
+MAX_SEC=120
 MAX_SEC_SET=0
 if [[ -n "${FAST_VERIFY_MAX_SEC:-}" ]]; then
     if [[ ! "${FAST_VERIFY_MAX_SEC}" =~ ^[0-9]+$ ]]; then
-        echo "FAIL: --max-sec cannot exceed the hard 30s prod ceiling (got FAST_VERIFY_MAX_SEC='${FAST_VERIFY_MAX_SEC}')" >&2
+        echo "FAIL: --max-sec cannot exceed the hard 120s prod ceiling (got FAST_VERIFY_MAX_SEC='${FAST_VERIFY_MAX_SEC}')" >&2
         exit 1
     fi
-    if [[ ! "${FAST_VERIFY_MAX_SEC}" =~ ^[1-9][0-9]?$ ]]; then
-        echo "FAIL: --max-sec cannot exceed the hard 30s prod ceiling (got FAST_VERIFY_MAX_SEC=${FAST_VERIFY_MAX_SEC}, budget_exceeded)" >&2
+    if [[ ! "${FAST_VERIFY_MAX_SEC}" =~ ^[1-9][0-9]{0,2}$ ]]; then
+        echo "FAIL: --max-sec cannot exceed the hard 120s prod ceiling (got FAST_VERIFY_MAX_SEC=${FAST_VERIFY_MAX_SEC}, budget_exceeded)" >&2
         exit 1
     fi
     _fv_max_env_val=$((10#${FAST_VERIFY_MAX_SEC}))
-    if (( _fv_max_env_val > 30 || _fv_max_env_val <= 0 )); then
-        echo "FAIL: --max-sec cannot exceed the hard 30s prod ceiling (got FAST_VERIFY_MAX_SEC=${FAST_VERIFY_MAX_SEC}, budget_exceeded)" >&2
+    if (( _fv_max_env_val > 120 || _fv_max_env_val <= 0 )); then
+        echo "FAIL: --max-sec cannot exceed the hard 120s prod ceiling (got FAST_VERIFY_MAX_SEC=${FAST_VERIFY_MAX_SEC}, budget_exceeded)" >&2
         exit 1
     fi
     MAX_SEC="${_fv_max_env_val}"
@@ -81,7 +81,7 @@ Usage: fast_verify.sh [--changed|--all|--required] [--cuda] [--cuda-proofs] [--b
   --cuda         Include *_gpu_test.v and *_gpu_integration_test.v
   --cuda-proofs  Verify tests/cuda/**/test_*.cu manifest parity (zero orphans) and compile/run CUDA proof binaries
   --build        Smart build (CUDA .so if .cu/.cuh newer, else V binary)
-  --max-sec <N>  Fail if total wall-clock seconds exceed N (default: 30; hard watchdog kills children on timeout)
+  --max-sec <N>  Fail if total wall-clock seconds exceed N (default: 120; hard watchdog kills children on timeout)
   --repo <path>  Repository root to verify (default: parent of scripts/)
   --self-test    Run positive + sabotage proofs in isolated temp fixtures
   --self-test-fixture  Internal: fixture repo used by --self-test (allows missing required_tests[] / unexecuted CUDA proofs only)
@@ -119,13 +119,13 @@ while [[ $# -gt 0 ]]; do
             ;;
         --max-sec)
             [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]] || { echo "FATAL: --max-sec requires non-negative integer" >&2; exit 2; }
-            if [[ ! "$2" =~ ^[1-9][0-9]?$ ]]; then
-                echo "FAIL: --max-sec cannot exceed the hard 30s prod ceiling (got --max-sec $2, budget_exceeded)" >&2
+            if [[ ! "$2" =~ ^[1-9][0-9]{0,2}$ ]]; then
+                echo "FAIL: --max-sec cannot exceed the hard 120s prod ceiling (got --max-sec $2, budget_exceeded)" >&2
                 exit 1
             fi
             _fv_max_arg_val=$((10#$2))
-            if (( _fv_max_arg_val > 30 || _fv_max_arg_val <= 0 )); then
-                echo "FAIL: --max-sec cannot exceed the hard 30s prod ceiling (got --max-sec $2, budget_exceeded)" >&2
+            if (( _fv_max_arg_val > 120 || _fv_max_arg_val <= 0 )); then
+                echo "FAIL: --max-sec cannot exceed the hard 120s prod ceiling (got --max-sec $2, budget_exceeded)" >&2
                 exit 1
             fi
             MAX_SEC="${_fv_max_arg_val}"

@@ -457,3 +457,59 @@ fn replace_u32_slice(mut dst []u32, src []u32) {
 fn fresh_u32_buf() []u32 {
 	return []u32{}
 }
+
+// handle_terminal_verify_outcome applies cancellation and terminal error/fault outcomes
+// returned in ForwardVerifyOutput. Invalid client candidate token IDs finish as 'error'
+// without faulting the scheduler health counter.
+fn (mut s Scheduler) handle_terminal_verify_outcome(idx int, vout &ForwardVerifyOutput, bucket int) ?StepOutput {
+	if vout.cancelled {
+		jid := s.jobs[idx].id
+		if s.is_job_parked_on_prefix(jid) {
+			s.prefix_coalesce_fallbacks++
+		}
+		flushed := s.flush_before_cancel(jid)
+		if flushed > 0 {
+			eprintln('[scheduler] cancel job=${jid}: flushed ${flushed} pending disk persist item(s)')
+		}
+		s.release_job_resources(&s.jobs[idx])
+		s.jobs[idx].cancelled = true
+		s.jobs[idx].finished = true
+		s.jobs[idx].finish_reason = 'cancelled'
+		s.cancelled_jobs++
+		s.transfer_ring.advance_cancel_epoch()
+		s.counters.add_relaxed(counter_slot_cancels, 1)
+		return StepOutput{
+			job_id:        jid
+			finished:      true
+			finish_reason: 'cancelled'
+			graph_bucket:  bucket
+		}
+	}
+	mut j := &s.jobs[idx]
+	if vout.fault_stage == 'invalid_candidate_token_ids' {
+		j.finished = true
+		j.finish_reason = 'error'
+		s.release_job_resources(j)
+		return StepOutput{
+			job_id:        j.id
+			finished:      true
+			finish_reason: 'error'
+			error_msg:     vout.error_msg
+			graph_bucket:  bucket
+		}
+	}
+	if vout.fault_stage.len > 0 || vout.error_msg.len > 0 {
+		stage := if vout.fault_stage.len > 0 {
+			vout.fault_stage
+		} else {
+			'forward_verify'
+		}
+		msg := if vout.error_msg.len > 0 {
+			vout.error_msg
+		} else {
+			stage
+		}
+		return s.fault_job(idx, stage, msg, bucket)
+	}
+	return none
+}

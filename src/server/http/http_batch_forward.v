@@ -192,7 +192,8 @@ pub fn build_batch_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref schedu
 					cancelled_mask[i] = true
 					any_cancelled = true
 					results[i] = scheduler.ForwardVerifyOutput{
-						finished: true
+						finished:  true
+						cancelled: true
 					}
 				}
 			}
@@ -343,7 +344,8 @@ pub fn build_batch_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref schedu
 				cand_states << st
 				cand_synced << kv_synced
 				cand_pages << page_ids
-				if inp.draft_tokens.len > 0 {
+				is_decision_lane := st.is_decision_only || st.candidate_token_ids.len > 0
+				if inp.draft_tokens.len > 0 && !is_decision_lane {
 					n_draft_cand++
 				}
 			} else {
@@ -363,14 +365,23 @@ pub fn build_batch_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref schedu
 				validate_candidate_token_ids(cand_states[ci].candidate_token_ids,
 					mdl.manifest.cfg.vocab_size) or {
 					eprintln('[engine-synthesis] job=${inputs[orig_i].job_id} invalid candidate_token_ids: ${err.msg()}')
-					kernel_watchdog.record_faulted_job()
+					if cand_states[ci].capture != unsafe { nil } {
+						fwd_state.mu.@lock()
+						mut cap_ptr := unsafe { cand_states[ci].capture }
+						cap_ptr.candidate_logits = []f32{}
+						fwd_state.mu.unlock()
+					}
 					results[orig_i] = scheduler.ForwardVerifyOutput{
-						finished: true
+						finished:    true
+						fault_stage: 'invalid_candidate_token_ids'
+						error_msg:   err.msg()
 					}
 					continue
 				}
 			}
-			has_d := inputs[orig_i].draft_tokens.len > 0
+			is_decision_ci := cand_states[ci].is_decision_only
+				|| cand_states[ci].candidate_token_ids.len > 0
+			has_d := inputs[orig_i].draft_tokens.len > 0 && !is_decision_ci
 			take := if use_draft_batch {
 				has_d && elig_orig_idx.len < 8
 			} else {
@@ -416,7 +427,8 @@ pub fn build_batch_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref schedu
 
 		if elig_orig_idx.len < 2 {
 			if inputs.len == 1 {
-				if !cancelled_mask[0] {
+				if !cancelled_mask[0]
+					&& results[0].fault_stage != 'invalid_candidate_token_ids' {
 					results[0] = fwd(inputs[0])!
 				}
 				return results
@@ -424,7 +436,8 @@ pub fn build_batch_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref schedu
 			mut last_err := ''
 			mut ok_cnt := 0
 			for i, inp in inputs {
-				if cancelled_mask[i] {
+				if cancelled_mask[i]
+					|| results[i].fault_stage == 'invalid_candidate_token_ids' {
 					ok_cnt++
 					continue
 				}
@@ -435,7 +448,9 @@ pub fn build_batch_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref schedu
 					kernel_watchdog.record_faulted_job()
 					last_err = err.msg()
 					results[i] = scheduler.ForwardVerifyOutput{
-						finished: true
+						finished:    true
+						fault_stage: 'forward_verify'
+						error_msg:   last_err
 					}
 				}
 			}
@@ -715,21 +730,45 @@ pub fn build_batch_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref schedu
 			st.rng_step++
 			accepted_b := fwd_state.batch_accepted_scratch[b]
 			cand_row := b * stride + accepted_b
-			if st.candidate_token_ids.len > 0 && cand_row < res.batch_candidate_logits.len {
-				row_logits := res.batch_candidate_logits[cand_row]
-				mut job_cands := extract_candidate_logits_for_ids(row_logits, st.candidate_token_ids,
-					cand_idx_map, union_cands.len, false) or {
-					eprintln('[engine-synthesis] job=${inp.job_id} batch candidate logits extraction failed: ${err.msg()}')
+			if st.candidate_token_ids.len > 0 {
+				mut cand_fail_msg := ''
+				if cand_row >= res.batch_candidate_logits.len {
+					cand_fail_msg = 'batch candidate logits missing row ${cand_row} (len ${res.batch_candidate_logits.len})'
+				} else {
+					row_logits := res.batch_candidate_logits[cand_row]
+					mut job_cands := extract_candidate_logits_for_ids(row_logits,
+						st.candidate_token_ids, cand_idx_map, union_cands.len, false) or {
+						cand_fail_msg = err.msg()
+						[]f32{}
+					}
+					if cand_fail_msg.len == 0 {
+						apply_host_candidate_logit_guards(mut job_cands, inp.prefix, &st, f32(0.0))
+						st.candidate_logits = job_cands
+					}
+				}
+				if cand_fail_msg.len > 0 {
+					eprintln('[engine-synthesis] job=${inp.job_id} batch candidate logits extraction failed: ${cand_fail_msg}')
 					kernel_watchdog.record_faulted_job()
 					st.candidate_logits = []f32{}
+					st.kv_synced_len = 0
+					fwd_state.mu.@lock()
+					if st.capture != unsafe { nil } {
+						mut cap_ptr := unsafe { st.capture }
+						cap_ptr.candidate_logits = []f32{}
+					}
+					fwd_state.jobs[inp.job_id] = st
+					fwd_state.mu.unlock()
+					if mdl.active_arch.family != .nemochonk && !is_dry {
+						mdl.reset_mtp_kv(inp.gdn_slot)
+					}
 					elig_states[b] = st
 					results[orig_i] = scheduler.ForwardVerifyOutput{
-						finished: true
+						finished:    true
+						fault_stage: 'batch_candidate_logits'
+						error_msg:   cand_fail_msg
 					}
 					continue
 				}
-				apply_host_candidate_logit_guards(mut job_cands, inp.prefix, &st, f32(0.0))
-				st.candidate_logits = job_cands
 			}
 			next_tok := fwd_state.batch_next_tok_scratch[b]
 			mut stop_hit := fwd_state.batch_stop_hit_scratch[b]
@@ -928,7 +967,8 @@ pub fn build_batch_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref schedu
 				mtp_resync_ok = false
 			}
 			mut mtp_toks := []u32{}
-			allow_draft_b := cfg.draft_mode != 'off' && cfg.draft_mode != 'ngram'
+			is_decision_b := st.is_decision_only || st.candidate_token_ids.len > 0
+			allow_draft_b := !is_decision_b && cfg.draft_mode != 'off' && cfg.draft_mode != 'ngram'
 				&& (cfg.draft_mode == 'dflash' || cfg.mtp_draft_tokens > 0 || cfg.draft_tokens > 0)
 			if !stop_hit && extra_emitted_b.len == 0 && !inp.skip_mtp && allow_draft_b && !is_dry {
 				if cfg.draft_mode == 'dflash' && mdl.dflash_ready() {
@@ -1109,7 +1149,9 @@ pub fn build_batch_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref schedu
 			results[orig_i] = fwd(inputs[orig_i]) or {
 				kernel_watchdog.record_faulted_job()
 				scheduler.ForwardVerifyOutput{
-					finished: true
+					finished:    true
+					fault_stage: 'forward_verify'
+					error_msg:   err.msg()
 				}
 			}
 		}

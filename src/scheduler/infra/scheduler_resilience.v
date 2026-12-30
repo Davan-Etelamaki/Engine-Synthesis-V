@@ -153,6 +153,13 @@ pub fn (mut ch CowStatsChannel) publish(stats map[string]i64) u64 {
 	return ch.next
 }
 
+pub fn (mut ch CowStatsChannel) version() u64 {
+	ch.mu.@lock()
+	ver := ch.cur.version
+	ch.mu.unlock()
+	return ver
+}
+
 pub fn (mut ch CowStatsChannel) read() CowStatsSnapshot {
 	ch.mu.@lock()
 	snap := ch.cur

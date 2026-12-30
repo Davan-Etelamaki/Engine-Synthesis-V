@@ -436,6 +436,7 @@ fn (mut st RunnerState) compile_cuda_proof_bundle(job TestJob, worker_id int) (b
 	// Generate sequential wrapper .cpp calling each es_proof_main_<id> in order.
 	mut wsb := strings.new_builder(4096)
 	wsb.write_string('#include <cstdio>\n')
+	wsb.write_string('#include <cstdlib>\n')
 	wsb.write_string('#include <cuda_runtime.h>\n')
 	for i, _ in job.bundle_files {
 		sym_id := job.proof_sym_ids[i]
@@ -447,6 +448,7 @@ fn (mut st RunnerState) compile_cuda_proof_bundle(job TestJob, worker_id int) (b
 	}
 	wsb.write_string('int main(int argc, char** argv) {\n')
 	wsb.write_string('    (void)argc; (void)argv;\n')
+	wsb.write_string('    setenv("CUDA_MODULE_LOADING", "LAZY", 0);\n')
 	for i, rel in job.bundle_files {
 		sym_id := job.proof_sym_ids[i]
 		call := if job.proof_takes_args[i] { '${sym_id}(argc, argv)' } else { '${sym_id}()' }

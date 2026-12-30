@@ -1,0 +1,276 @@
+// Staged idle cache eviction and Boehm GC unmap execution for the HTTP server
+// host RSS watchdog loop.
+module admin
+
+import contracts
+import scheduler
+import server.infra
+import sys
+
+pub struct HostRssWatchdogDeps {
+pub mut:
+	admin_st            &AdminHandler                 = unsafe { nil }
+	infra_st            &infra.ServerInfraState       = unsafe { nil }
+	pt                  &scheduler.PageTable          = unsafe { nil }
+	sched               &scheduler.Scheduler          = unsafe { nil }
+	model               &scheduler.Qwen4ExpModel      = unsafe { nil }
+	draft_windows       &scheduler.DraftWindowRuntime = unsafe { nil }
+	branch_memo         &infra.BranchReadoutMemo      = unsafe { nil }
+	is_stopping_fn      fn () bool                    = unsafe { nil }
+	is_idle_fn          fn () bool                    = unsafe { nil }
+	with_lock_fn        fn (fn ())                    = unsafe { nil }
+	evict_web_caches_fn fn () (int, int)              = unsafe { nil }
+}
+
+pub struct HostRssWatchdogResult {
+pub:
+	did_gc        bool
+	post_gc_bytes u64
+	rollback_ms   bool
+}
+
+// run_host_rss_watchdog_eviction performs staged idle eviction + Boehm GC unmap
+// after the caller has verified threshold, growth/interval hysteresis, and idle guards.
+pub fn run_host_rss_watchdog_eviction(deps HostRssWatchdogDeps, rss u64, threshold u64, psi_trigger bool, last_post_gc u64, interval_elapsed bool) HostRssWatchdogResult {
+	if deps.is_stopping_fn == unsafe { nil } || deps.is_idle_fn == unsafe { nil }
+		|| deps.with_lock_fn == unsafe { nil } {
+		return HostRssWatchdogResult{
+			rollback_ms: true
+		}
+	}
+	if deps.is_stopping_fn() || !deps.is_idle_fn() {
+		return HostRssWatchdogResult{
+			rollback_ms: true
+		}
+	}
+	// Stage 1: small HTTP/search/response/p3 caches, branch memo, and page-table response cache,
+	// serialized under with_lock_fn with an active-job recheck inside the lock.
+	mut stage1_ran := false
+	mut http_evicted := 0
+	mut resp_evicted := 0
+	mut search_evicted := 0
+	mut p3_evicted := 0
+	mut bm_evicted := 0
+	mut pt_rc_evicted := 0
+	mut s1_ok_box := &stage1_ran
+	mut http_box := &http_evicted
+	mut resp_box := &resp_evicted
+	mut search_box := &search_evicted
+	mut p3_box := &p3_evicted
+	mut bm_box := &bm_evicted
+	mut rc_box := &pt_rc_evicted
+	is_stopping_fn := deps.is_stopping_fn
+	is_idle_fn := deps.is_idle_fn
+	evict_web_caches_fn := deps.evict_web_caches_fn
+	mut infra_ref := deps.infra_st
+	mut admin_ref := deps.admin_st
+	mut bm_ref := deps.branch_memo
+	mut pt_ref := deps.pt
+	deps.with_lock_fn(fn [is_stopping_fn, is_idle_fn, evict_web_caches_fn, mut infra_ref, mut admin_ref, mut bm_ref, mut pt_ref, mut s1_ok_box, mut http_box, mut resp_box, mut search_box, mut p3_box, mut bm_box, mut rc_box] () {
+		if is_stopping_fn() || !is_idle_fn() {
+			return
+		}
+		unsafe {
+			*s1_ok_box = true
+		}
+		if evict_web_caches_fn != unsafe { nil } {
+			ev_http, ev_search := evict_web_caches_fn()
+			unsafe {
+				*http_box = ev_http
+				*search_box = ev_search
+			}
+		}
+		if infra_ref != unsafe { nil } && infra_ref.resp_store != unsafe { nil } {
+			unsafe {
+				*resp_box = infra_ref.resp_store.evict_expired()
+			}
+		}
+		if admin_ref != unsafe { nil } {
+			mut p3_st := p3_compat_state(mut admin_ref)
+			unsafe {
+				*p3_box = p3_st.evict_caches_for_pressure()
+			}
+		}
+		if bm_ref != unsafe { nil } {
+			unsafe {
+				*bm_box = bm_ref.stats().size
+			}
+			bm_ref.clear()
+		}
+		if pt_ref != unsafe { nil } {
+			unsafe {
+				*rc_box = pt_ref.response_cache.entries.len
+			}
+			pt_ref.response_cache.entries = map[u64]contracts.ResponseCacheEntry{}
+			pt_ref.response_cache.order = []u64{}
+			pt_ref.response_cache.total_bytes = 0
+			pt_ref.response_cache.tick = 0
+		}
+	})
+	if !stage1_ran {
+		return HostRssWatchdogResult{
+			rollback_ms: true
+		}
+	}
+	stage1_evicted := http_evicted + search_evicted + resp_evicted + p3_evicted + bm_evicted + pt_rc_evicted
+	mut rss_after := rss
+	mut did_gc := false
+	// Avoid redundant STW GC pauses when Stage 1 freed nothing since the prior GC tick.
+	if stage1_evicted > 0 && !is_stopping_fn() && is_idle_fn() {
+		rss_after = sys.trigger_host_gc_unmap()
+		did_gc = true
+	}
+	mut vision_evicted := 0
+	mut pt_chats_evicted := 0
+	mut sched_chats_evicted := 0
+	mut suffix_evicted := 0
+	mut sess_pat_evicted := 0
+	mut dw_evicted := 0
+	mut host_kv_evicted := 0
+	mut gdn_evicted := 0
+	mut scratch_evicted := 0
+	mut dsa_evicted := 0
+	mut dsa_invalidated_nodes := 0
+	mut ple_trimmed := 0
+	// Stage 2: unpinned vision caches, host chat pools, suffix/session drafter stores, and idle draft windows.
+	if (rss_after > threshold || psi_trigger) && !is_stopping_fn() && is_idle_fn() {
+		if deps.model != unsafe { nil } && deps.model.vision_enc != unsafe { nil } {
+			mut ve := deps.model.vision_enc
+			vision_evicted = ve.evict_caches_for_pressure()
+		}
+		if (deps.pt != unsafe { nil } || deps.sched != unsafe { nil })
+			&& !is_stopping_fn() && is_idle_fn() {
+			mut sched_ref := deps.sched
+			mut ptc_box := &pt_chats_evicted
+			mut sc_box := &sched_chats_evicted
+			mut sfx_box := &suffix_evicted
+			mut sp_box := &sess_pat_evicted
+			deps.with_lock_fn(fn [mut pt_ref, mut sched_ref, mut ptc_box, mut sc_box, mut sfx_box, mut sp_box] () {
+				if pt_ref != unsafe { nil } {
+					cleared_pt, _ := pt_ref.host_chats_pool.clear_for_pressure()
+					unsafe {
+						*ptc_box = cleared_pt
+					}
+				}
+				if sched_ref != unsafe { nil } {
+					cleared_sc, _ := sched_ref.host_chats.clear_for_pressure()
+					unsafe {
+						*sc_box = cleared_sc
+					}
+					if sched_ref.suffix_drafter.nodes.len > 1 {
+						unsafe {
+							*sfx_box = sched_ref.suffix_drafter.nodes.len
+						}
+						sched_ref.suffix_drafter.reset()
+					}
+					if sched_ref.spec_ctrl.session_patterns.sessions.len > 0 {
+						unsafe {
+							*sp_box = sched_ref.spec_ctrl.session_patterns.clear()
+						}
+					}
+				}
+			})
+		}
+		if deps.draft_windows != unsafe { nil } && !is_stopping_fn() && is_idle_fn() {
+			mut dw_ref := deps.draft_windows
+			dw_evicted = dw_ref.evict_idle_for_pressure()
+		}
+	}
+	// Stage 3: host KV pool excess eviction, unpinned GDN slabs, NemoChonk DSA cache, and PLE mmap trim.
+	if (rss_after > threshold || psi_trigger) && !is_stopping_fn() && is_idle_fn() {
+		excess := if rss_after > threshold { rss_after - threshold } else { rss_after / 4 }
+		mut mdl_dsa := deps.model
+		if deps.pt != unsafe { nil } || deps.sched != unsafe { nil }
+			|| (mdl_dsa != unsafe { nil } && mdl_dsa.active_arch.family == .nemochonk
+				&& mdl_dsa.nc_engine != unsafe { nil }) {
+			mut sched_ref := deps.sched
+			mut hkv_box := &host_kv_evicted
+			mut gdn_box := &gdn_evicted
+			mut scratch_box := &scratch_evicted
+			mut dsa_box := &dsa_evicted
+			mut dsa_inv_box := &dsa_invalidated_nodes
+			deps.with_lock_fn(fn [mut pt_ref, mut sched_ref, mut mdl_dsa, excess, mut hkv_box, mut gdn_box, mut scratch_box, mut dsa_box, mut dsa_inv_box] () {
+				if pt_ref != unsafe { nil } {
+					ev_hkv, _ := pt_ref.evict_host_kv_for_pressure(excess)
+					unsafe {
+						*hkv_box = ev_hkv
+					}
+				}
+				if sched_ref != unsafe { nil } {
+					// Stage 3 skips active in_use GDN milestones to prevent UAF on live slots;
+					// evict only unpinned slabs and drain any evicted checkpoints recorded earlier.
+					ev_gdn, _, evicted_ids := sched_ref.gdn_milestones.evict_unpinned_slabs_for_pressure()
+					for cid in evicted_ids {
+						if cid >= 0 {
+							sched_ref.radix_tree.clear_gdn_checkpoint(cid)
+							release_prefix_ring_entry(mut pt_ref, mut sched_ref, cid)
+						}
+					}
+					for cid in sched_ref.gdn_milestones.drain_evicted_ckpts() {
+						if cid >= 0 && !sched_ref.gdn_milestones.contains(cid) {
+							sched_ref.radix_tree.clear_gdn_checkpoint(cid)
+							release_prefix_ring_entry(mut pt_ref, mut sched_ref, cid)
+						}
+					}
+					ev_scratch := sched_ref.scratch_pool.evict_for_pressure()
+					unsafe {
+						*gdn_box = ev_gdn
+						*scratch_box = ev_scratch
+					}
+				}
+				if mdl_dsa != unsafe { nil } && mdl_dsa.active_arch.family == .nemochonk
+					&& mdl_dsa.nc_engine != unsafe { nil } {
+					mut protected_set := map[int]bool{}
+					if pt_ref != unsafe { nil } {
+						for pid, cnt in pt_ref.pinned_sys_pages {
+							if pid >= 0 && cnt > 0 {
+								protected_set[pid] = true
+							}
+						}
+						for _, entry in pt_ref.sys_stash {
+							for pid in entry.page_ids {
+								if pid >= 0 {
+									protected_set[pid] = true
+								}
+							}
+						}
+					}
+					mut protected_pids := []int{cap: protected_set.len}
+					for pid, _ in protected_set {
+						protected_pids << pid
+					}
+					ev_dsa, evicted_pids, _ := mdl_dsa.nc_engine.evict_dsa_page_cache_for_pressure_except(excess,
+						protected_pids)
+					inv_nodes := invalidate_evicted_dsa_pages(mut pt_ref, mut sched_ref,
+						evicted_pids)
+					unsafe {
+						*dsa_box = ev_dsa
+						*dsa_inv_box = inv_nodes
+					}
+				}
+			})
+		}
+		if deps.model != unsafe { nil } && !is_stopping_fn() && is_idle_fn() {
+			mut mdl_ple := deps.model
+			if mut ple_tbl := mdl_ple.ple {
+				ple_trimmed = ple_tbl.trim_mmap_rss()
+			}
+		}
+	}
+	stage23_evicted := vision_evicted + pt_chats_evicted + sched_chats_evicted + suffix_evicted + sess_pat_evicted + dw_evicted + host_kv_evicted + gdn_evicted + scratch_evicted + dsa_evicted + dsa_invalidated_nodes + ple_trimmed
+	// At most one final STW GC pass if Stage 2+3 freed memory or no prior GC tick ran.
+	if (stage23_evicted > 0 || (!did_gc && (last_post_gc == 0 || interval_elapsed)))
+		&& !is_stopping_fn() && is_idle_fn() {
+		rss_after = sys.trigger_host_gc_unmap()
+		did_gc = true
+	}
+	if !did_gc {
+		return HostRssWatchdogResult{}
+	}
+	gc := sys.read_host_gc_usage()
+	eprintln('[engine-synthesis] WARN host_rss_watchdog: rss_before_bytes=${rss} rss_after_bytes=${rss_after} threshold_bytes=${threshold} gc_heap_bytes=${gc.heap_bytes} gc_free_bytes=${gc.free_bytes} gc_unmapped_bytes=${gc.unmapped_bytes} evicted_http=${http_evicted} evicted_search=${search_evicted} evicted_resp=${resp_evicted} evicted_p3=${p3_evicted} evicted_branch_memo=${bm_evicted} evicted_pt_rc=${pt_rc_evicted} evicted_vision=${vision_evicted} evicted_pt_chats=${pt_chats_evicted} evicted_sched_chats=${sched_chats_evicted} evicted_suffix=${suffix_evicted} evicted_sess_pat=${sess_pat_evicted} evicted_draft_win=${dw_evicted} evicted_host_kv=${host_kv_evicted} evicted_gdn=${gdn_evicted} evicted_scratch=${scratch_evicted} evicted_dsa=${dsa_evicted} invalidated_dsa_nodes=${dsa_invalidated_nodes} ple_trimmed_slices=${ple_trimmed}')
+	return HostRssWatchdogResult{
+		did_gc:        true
+		post_gc_bytes: if rss_after > 0 { rss_after } else { rss }
+	}
+}

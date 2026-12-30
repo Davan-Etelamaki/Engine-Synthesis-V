@@ -1,5 +1,7 @@
 module infra
 
+import sync.stdatomic
+
 pub const shm_layout_magic = [u8(`E`), `S`, `V`, `R`, `I`, `N`, `G`, `1`]!
 pub const shm_layout_version = u16(1)
 pub const shm_layout_header_size = u16(64)
@@ -230,6 +232,9 @@ pub fn decode_and_validate_shm_header(raw []u8, expected_kind u16, expected_elem
 
 // PaddedSeq isolates a single 64-bit sequence cursor onto its own 64-byte
 // cache line to eliminate false sharing between producer and consumer cores.
+// Kept at 64 bytes to preserve the validated ABI contract in
+// shm_disruptor_ring_proof_test.v (sizeof(PaddedSeq) == 64); ring-level
+// producer cursors use 128-byte bidirectional padding below.
 pub struct PaddedSeq {
 pub mut:
 	seq i64
@@ -246,7 +251,10 @@ pub:
 }
 
 // ShmDisruptorRing implements a single-producer, N-consumer broadcast ring
-// buffer with cache-line-isolated cursors and a flat zero-alloc payload slab.
+// buffer with 128-byte bidirectionally padded producer cursors, cache-line-isolated
+// consumer cursors, atomic acquire/release-ordered sequence publication, and a
+// flat pre-allocated payload slab. try_consume() returns an owned heap copy
+// taken strictly before releasing the consumer cursor.
 pub struct ShmDisruptorRing {
 pub:
 	header   ShmLayoutHeaderV1
@@ -255,12 +263,17 @@ pub:
 pub mut:
 	slots                       []ShmRingSlot
 	slab                        []u8
+	producer_lead_pad           [128]u8
 	producer_seq                i64
-	producer_pad                [56]u8
+	producer_pad                [128]u8
 	sequence_clear_of_consumers i64
-	clear_pad                   [56]u8
+	clear_pad                   [128]u8
 	consumer_seqs               []PaddedSeq
+	barrier_lead_pad            [128]u8
 	barrier_scans               u64
+	invariant_lead_pad          [128]u8
+	invariant_violations        i64
+	barrier_tail_pad            [128]u8
 }
 
 // new_shm_disruptor_ring allocates a validated ring buffer for num_consumers.
@@ -268,7 +281,13 @@ pub fn new_shm_disruptor_ring(capacity u64, element_size u64, num_consumers int)
 	if num_consumers <= 0 {
 		return error('num_consumers must be > 0')
 	}
+	if capacity > u64(max_i32) {
+		return error('capacity exceeds max_i32: ${capacity}')
+	}
 	hdr := new_shm_layout_header(shm_layout_kind_ring, 64, element_size, capacity)!
+	if hdr.payload_size > u64(max_i32) {
+		return error('payload_size exceeds max_i32: ${hdr.payload_size}')
+	}
 	// Self-validate encoded header bytes before exposing ring memory.
 	dec_hdr := decode_and_validate_shm_header(hdr.encode_bytes(), shm_layout_kind_ring, element_size,
 		capacity)!
@@ -279,7 +298,7 @@ pub fn new_shm_disruptor_ring(capacity u64, element_size u64, num_consumers int)
 		return error('shm ring header encode/decode round-trip mismatch')
 	}
 	mut slots := []ShmRingSlot{len: int(capacity)}
-	mut slab := []u8{len: int(capacity * element_size)}
+	mut slab := []u8{len: int(hdr.payload_size)}
 	mut cseqs := []PaddedSeq{len: num_consumers, init: PaddedSeq{
 		seq: -1
 	}}
@@ -297,28 +316,40 @@ pub fn new_shm_disruptor_ring(capacity u64, element_size u64, num_consumers int)
 }
 
 // min_consumer_sequence returns the minimum sequence consumed across all
-// registered consumers.
+// registered consumers using acquire-ordered atomic loads (C11 seq_cst via
+// sync.stdatomic for x86_64 + ARM64 and TinyCC + GCC/Clang portability).
 pub fn (r &ShmDisruptorRing) min_consumer_sequence() i64 {
 	if r.consumer_seqs.len == 0 {
-		return r.producer_seq
+		return stdatomic.load_i64(&r.producer_seq)
 	}
-	mut min_seq := r.consumer_seqs[0].seq
+	mut min_seq := stdatomic.load_i64(&r.consumer_seqs[0].seq)
 	for i in 1 .. r.consumer_seqs.len {
-		if r.consumer_seqs[i].seq < min_seq {
-			min_seq = r.consumer_seqs[i].seq
+		s := stdatomic.load_i64(&r.consumer_seqs[i].seq)
+		if s < min_seq {
+			min_seq = s
 		}
 	}
 	return min_seq
 }
 
+// invariant_violation_count returns the count of slot or bounds violations
+// rejected fail-closed by try_consume().
+pub fn (r &ShmDisruptorRing) invariant_violation_count() i64 {
+	return stdatomic.load_i64(&r.invariant_violations)
+}
+
 // try_publish writes payload directly into the pre-allocated slab for the next
 // sequence slot, scanning consumer cursors only when the wrap point exceeds
-// the cached sequence_clear_of_consumers.
+// the cached sequence_clear_of_consumers, and release-publishes producer_seq.
 pub fn (mut r ShmDisruptorRing) try_publish(payload []u8) !u64 {
-	if u64(payload.len) > r.header.element_size {
+	elem_sz_u64 := r.header.element_size
+	if elem_sz_u64 == 0 || elem_sz_u64 > u64(max_i32) {
+		return error('invalid element_size: ${elem_sz_u64}')
+	}
+	if u64(payload.len) > elem_sz_u64 {
 		return error('payload exceeds element_size')
 	}
-	next_seq := r.producer_seq + 1
+	next_seq := stdatomic.load_i64(&r.producer_seq) + 1
 	wrap_point := next_seq - i64(r.capacity)
 	if wrap_point > r.sequence_clear_of_consumers {
 		min_c := r.min_consumer_sequence()
@@ -329,8 +360,14 @@ pub fn (mut r ShmDisruptorRing) try_publish(payload []u8) !u64 {
 		}
 	}
 	idx := int(u64(next_seq) & r.mask)
-	elem_sz := int(r.header.element_size)
-	base := idx * elem_sz
+	if idx < 0 || idx >= r.slots.len {
+		return error('slot index out of bounds: ${idx}')
+	}
+	base_u64 := u64(idx) * elem_sz_u64
+	if base_u64 > u64(r.slab.len) || u64(payload.len) > u64(r.slab.len) - base_u64 {
+		return error('slab bounds exceeded at slot=${idx} len=${payload.len}')
+	}
+	base := int(base_u64)
 	for i in 0 .. payload.len {
 		r.slab[base + i] = payload[i]
 	}
@@ -338,29 +375,55 @@ pub fn (mut r ShmDisruptorRing) try_publish(payload []u8) !u64 {
 		seq: u64(next_seq)
 		len: u32(payload.len)
 	}
-	r.producer_seq = next_seq
+	// Release-publish after slab + slot writes so ARM64/x86_64 consumers
+	// observe fully initialized slot contents upon acquire-loading producer_seq.
+	stdatomic.store_i64(&r.producer_seq, next_seq)
 	return u64(next_seq)
 }
 
-// try_consume reads the next unread slot for consumer_id and advances its cursor.
+// try_consume reads the next unread slot for consumer_id, returns an owned heap
+// copy taken strictly before releasing the slot back to the producer, and
+// advances its consumer cursor.
 pub fn (mut r ShmDisruptorRing) try_consume(consumer_id int) ?ShmRingSlot {
 	if consumer_id < 0 || consumer_id >= r.consumer_seqs.len {
 		return none
 	}
-	next_seq := r.consumer_seqs[consumer_id].seq + 1
-	if next_seq > r.producer_seq {
+	next_seq := stdatomic.load_i64(&r.consumer_seqs[consumer_id].seq) + 1
+	if next_seq > stdatomic.load_i64(&r.producer_seq) {
 		return none
 	}
 	idx := int(u64(next_seq) & r.mask)
+	if idx < 0 || idx >= r.slots.len {
+		stdatomic.add_i64(&r.invariant_violations, 1)
+		eprintln('[shm_disruptor_ring] ERROR: slot index out of bounds consumer=${consumer_id} idx=${idx} slots=${r.slots.len}')
+		return none
+	}
 	raw_slot := r.slots[idx]
-	elem_sz := int(r.header.element_size)
-	base := idx * elem_sz
+	elem_sz_u64 := r.header.element_size
+	msg_len_u64 := u64(raw_slot.len)
+	if elem_sz_u64 == 0 || elem_sz_u64 > u64(max_i32) || msg_len_u64 > elem_sz_u64
+		|| raw_slot.seq != u64(next_seq) {
+		stdatomic.add_i64(&r.invariant_violations, 1)
+		eprintln('[shm_disruptor_ring] ERROR: slot invariant violated consumer=${consumer_id} expected_seq=${next_seq} got_seq=${raw_slot.seq} len=${raw_slot.len}')
+		return none
+	}
+	base_u64 := u64(idx) * elem_sz_u64
+	if base_u64 > u64(r.slab.len) || msg_len_u64 > u64(r.slab.len) - base_u64 {
+		stdatomic.add_i64(&r.invariant_violations, 1)
+		eprintln('[shm_disruptor_ring] ERROR: slab bounds exceeded consumer=${consumer_id} idx=${idx} len=${raw_slot.len} slab=${r.slab.len}')
+		return none
+	}
+	base := int(base_u64)
+	msg_len := int(msg_len_u64)
+	// Clone payload strictly before releasing consumer_seqs[consumer_id].seq so
+	// concurrent producer wrap-around cannot overwrite bytes the caller reads.
+	payload_copy := r.slab[base..base + msg_len].clone()
 	slot := ShmRingSlot{
 		seq:     raw_slot.seq
 		len:     raw_slot.len
-		payload: unsafe { r.slab[base..base + int(raw_slot.len)] }
+		payload: payload_copy
 	}
-	r.consumer_seqs[consumer_id].seq = next_seq
+	stdatomic.store_i64(&r.consumer_seqs[consumer_id].seq, next_seq)
 	return slot
 }
 
@@ -595,13 +658,17 @@ pub fn (mut s RequiredConsumerSupervisor) check_backpressure(producer_seq i64, c
 pub fn supervise_cluster_rpc_step(worker_count int, payload []u8, now_ms i64) !(LivenessEvalResult, bool) {
 	mut topo := new_shm_cluster_topology(worker_count, 8, 8, u64(if payload.len > 64 { payload.len } else { 64 }))!
 	slots := topo.broadcast_and_consume(payload)!
+	v := topo.rpc_ring.invariant_violation_count()
+	if v > 0 {
+		return error('cluster RPC ring invariant violations: ${v}')
+	}
 	if slots.len != worker_count {
 		return error('broadcast slot count mismatch: expected=${worker_count} got=${slots.len}')
 	}
 	mut c_seqs := []i64{cap: worker_count}
 	for i in 0 .. worker_count {
-		c_seqs << topo.rpc_ring.consumer_seqs[i].seq
+		c_seqs << stdatomic.load_i64(&topo.rpc_ring.consumer_seqs[i].seq)
 	}
 	mut sup := new_required_consumer_supervisor(worker_count, now_ms, RequiredConsumerLivenessConfig{})!
-	return sup.check_backpressure(topo.rpc_ring.producer_seq, c_seqs, now_ms)
+	return sup.check_backpressure(stdatomic.load_i64(&topo.rpc_ring.producer_seq), c_seqs, now_ms)
 }

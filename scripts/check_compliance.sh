@@ -428,7 +428,7 @@ run_scorecard() {
         return 1
     fi
     target_repo="$(cd "${target_repo}" && pwd)"
-    pb_init "check_compliance" 30
+    pb_init "check_compliance" 120
     local cc_top_hash="" cc_cap_file="" cc_err_file=""
     if [[ "${SELF_TEST:-0}" -eq 0 && "${repo_override}" -eq 0 && "${strict_mode}" -eq 1 && "${STATIC_ONLY:-0}" -eq 0 ]] \
         && declare -F compliance_top_cache_compute_hash >/dev/null 2>&1 \

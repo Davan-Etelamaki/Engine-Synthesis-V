@@ -126,10 +126,11 @@ fn wal_read_all_safe(path string) ![]u8 {
 			if err_no == sys.eintr {
 				continue
 			}
+			mut close_detail := ''
 			if sys.close(fd) != 0 {
-				eprintln('[recovery] WARN: close failed after read error on ${path} (errno=${sys.last_errno()})')
+				close_detail = '; close_errno=${sys.last_errno()}'
 			}
-			return error('intent journal: read failed for ${path} (errno=${err_no})')
+			return error('intent journal: read failed for ${path} (errno=${err_no}${close_detail})')
 		}
 		if n == 0 {
 			break
@@ -438,6 +439,42 @@ pub fn (mut j IntentJournal) abort_intent(tx_id u64, reason string) ! {
 	j.aborted_count++
 }
 
+// validate_begin_prefix_matches_plen rejects a truncated begin record whose
+// already-present length fields contradict declared_plen (proving mid-stream
+// length corruption rather than a genuine crash-torn tail write).
+fn validate_begin_prefix_matches_plen(tail []u8, plen u32) ! {
+	if plen < u32(12) {
+		return error('intent journal: corrupt begin payload length ${plen} (< 12)')
+	}
+	max_p := u64(plen)
+	mut pos := 0
+	if tail.len - pos < 4 {
+		return
+	}
+	klen := u64(wal_read_u32_le(tail, pos))
+	pos += 4
+	if klen > max_p - u64(12) {
+		return error('intent journal: corrupt begin target_key length ${klen} exceeds payload_len ${plen}')
+	}
+	if u64(tail.len - pos) < klen + u64(4) {
+		return
+	}
+	pos += int(klen)
+	blen := u64(wal_read_u32_le(tail, pos))
+	pos += 4
+	if blen > max_p - u64(12) - klen {
+		return error('intent journal: corrupt begin before_state length ${blen} exceeds payload_len ${plen}')
+	}
+	if u64(tail.len - pos) < blen + u64(4) {
+		return
+	}
+	pos += int(blen)
+	alen := u64(wal_read_u32_le(tail, pos))
+	if u64(12) + klen + blen + alen != max_p {
+		return error('intent journal: corrupt begin payload length mismatch (${u64(12) + klen + blen + alen} != ${max_p})')
+	}
+}
+
 // Deterministically replays an intent WAL file, tolerating a torn tail record
 // at EOF while rejecting invalid headers or mid-stream corruption, and builds
 // a LIFO rollback plan for all uncommitted intents.
@@ -472,12 +509,20 @@ pub fn recover_intent_journal(path string) !JournalRecoveryReport {
 		op_raw := raw[pos + 1]
 		plen := wal_read_u32_le(raw, pos + 2)
 		tx_id := wal_read_u64_le(raw, pos + 6)
+		if rec_kind != wal_rec_begin && rec_kind != wal_rec_commit && rec_kind != wal_rec_abort {
+			return error('intent journal: unknown record kind ${rec_kind} at offset ${pos}')
+		}
 		if plen > intent_max_payload_bytes {
-			torn_tail = u64(rem)
-			break
+			return error('intent journal: corrupt payload length ${plen} > max ${intent_max_payload_bytes} at offset ${pos}')
+		}
+		if rec_kind == wal_rec_commit && plen != 0 {
+			return error('intent journal: corrupt commit payload length ${plen} at offset ${pos}')
 		}
 		total_rec := intent_rec_hdr_len + int(plen) + intent_rec_crc_len
 		if rem < total_rec {
+			if rec_kind == wal_rec_begin {
+				validate_begin_prefix_matches_plen(raw[pos + intent_rec_hdr_len..], plen)!
+			}
 			torn_tail = u64(rem)
 			break
 		}

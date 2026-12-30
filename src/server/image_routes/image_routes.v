@@ -25,6 +25,7 @@ pub mut:
 	upload_mu        sync.Mutex
 	health_mu        sync.Mutex
 	health_snap      ImageHealthSnapshot
+	health_version   u64
 	catalog_mu       sync.Mutex
 	catalog_snap     ImageCatalogSnapshot
 	upload_tmp_by_id map[string]string

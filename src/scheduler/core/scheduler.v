@@ -156,6 +156,9 @@ pub:
 	mtp_tokens           []u32
 	mtp_parents          []i32
 	finished             bool
+	cancelled            bool
+	fault_stage          string
+	error_msg            string
 }
 
 pub type ForwardFn = fn (inp ForwardVerifyInput) !ForwardVerifyOutput

@@ -384,6 +384,10 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg &config.RuntimeConfig) ![]StepO
 									if j_idx < 0 {
 										continue
 									}
+									if term_out := s.handle_terminal_verify_outcome(j_idx, &batch_outs[pi], bucket) {
+										outputs << term_out
+										continue
+									}
 									mut j := &s.jobs[j_idx]
 									start_pos := prep_starts[pi]
 									end_pos := start_pos + common_len
@@ -482,6 +486,10 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg &config.RuntimeConfig) ![]StepO
 					prefill_has_more:   end_pos < j.tokens.len
 					loop_passes:        j.loop_passes
 				}) {
+					if term_out := s.handle_terminal_verify_outcome(idx, &fwd_out, bucket) {
+						outputs << term_out
+						continue
+					}
 					if fwd_out.finished && end_pos < j.tokens.len {
 						eprintln('[scheduler] WARN: prefill forward finished early job=${j.id}')
 					}
@@ -1105,6 +1113,10 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg &config.RuntimeConfig) ![]StepO
 		} else {
 			// Fail closed: absence of a real forward backend is a job fault, never synthetic tokens.
 			outputs << s.fault_job(idx, 'forward_backend_missing', 'no live forward backend configured (set_forward_fn or set_forward_batch_fn)', bucket)
+			continue
+		}
+		if term_out := s.handle_terminal_verify_outcome(idx, &vout, bucket) {
+			outputs << term_out
 			continue
 		}
 
