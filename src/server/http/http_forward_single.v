@@ -1142,7 +1142,6 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 		}
 		mut ff_toks := []u32{}
 		mut ff_is_gbnf := false
-		mut tpl_before_ff := st.tpl_ctrl
 		if st.has_tpl && !st.has_gbnf && !stop_hit {
 			mut step_toks := []u32{cap: accepted + 1}
 			for k := 0; k < accepted; k++ { step_toks << eff_draft_tokens[k] }
@@ -1159,7 +1158,6 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 				}
 			}
 			if st.tpl_ctrl.active {
-				tpl_before_ff = st.tpl_ctrl
 				ff := if st.tpl_ctrl.active_syntax == .qwen_xml && st.tpl_ctrl.awaiting_value
 					&& step_txt.contains('</parameter>') {
 					st.tpl_ctrl.close_current_xml_parameter()
@@ -1188,7 +1186,12 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 			ps := if cfg.page_size > 0 { cfg.page_size } else { 256 }
 			need_ff_pages := (ff_start_pos + ingest_toks.len + ps - 1) / ps
 			if !is_dry && need_ff_pages > block_table.len {
-				if !ff_is_gbnf { st.tpl_ctrl = tpl_before_ff }
+				eprintln('[engine-synthesis] error=ff_kv_headroom job_id=${inp.job_id} need=${need_ff_pages} alloc=${block_table.len} ff_is_gbnf=${ff_is_gbnf}')
+				return scheduler.ForwardVerifyOutput{
+					finished:    true
+					fault_stage: 'ff_kv_headroom'
+					error_msg:   'fast-forward KV page headroom exhausted (job_id=${inp.job_id}, need=${need_ff_pages}, alloc=${block_table.len})'
+				}
 			} else {
 				if ff_is_gbnf {
 					if !advance_gbnf_tokens_buffered(&st.gbnf_grammar, mut st.gbnf_state,

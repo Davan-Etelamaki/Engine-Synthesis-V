@@ -1060,7 +1060,6 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 				enabled:             snap.swarm_dynamic_batch_enabled
 				min_slots:           1
 				warm_baseline_slots: 0
-				idle_cooldown_steps: 64
 				vram_reserve_bytes:  vram_res
 			})
 			handler.sched.set_slot_resize_hook(fn [mut qptr] (target_slots int) !int {

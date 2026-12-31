@@ -225,61 +225,94 @@ detect_cuda_preload() {
     return 0
 }
 
+# Resolve canonical baseline suite target list and CUDA mode for a mutant row.
+# Prints: "<use_cuda>\t<space-separated test_targets>".
+resolve_baseline_suite_plan() {
+    local repo_dir="$1"
+    local rel_file="$2"
+    local line_num="$3"
+    local sargs="$4"
+    local tok fdir stem gfile already
+    local -a test_targets=()
+    for tok in ${sargs}; do
+        test_targets+=("${tok}")
+    done
+    local use_cuda=0
+    local in_cuda=0
+    if is_line_in_cuda_if_block "${repo_dir}/${rel_file}" "${line_num}"; then
+        in_cuda=1
+        use_cuda=1
+    fi
+    for tok in "${test_targets[@]}"; do
+        case "${tok}" in
+            *_gpu_test.v|*_gpu_integration_test.v) use_cuda=1 ;;
+        esac
+    done
+    if [[ "${in_cuda}" -eq 1 ]]; then
+        fdir="$(dirname "${rel_file}")"
+        stem="$(basename "${rel_file}" .v)"
+        while IFS= read -r gfile; do
+            [[ -n "${gfile}" ]] || continue
+            already=0
+            for tok in "${test_targets[@]}"; do
+                if [[ "${tok}" == "${gfile}" ]]; then
+                    already=1
+                    break
+                fi
+            done
+            if [[ "${already}" -eq 0 ]]; then
+                test_targets+=("${gfile}")
+            fi
+        done < <(
+            cd "${repo_dir}"
+            find "${fdir}" -maxdepth 1 -type f \
+                \( -name "${stem}_gpu_test.v" -o -name "${stem}_*_gpu_test.v" -o -name "${stem}_gpu_integration_test.v" \) \
+                | LC_ALL=C sort
+        )
+    fi
+    printf '%s\t%s\n' "${use_cuda}" "${test_targets[*]}"
+}
+
 # Run each unique baseline suite once on the unmutated snapshot before executing mutants.
+# Optional 5th arg seen_file persists canonical "<use_cuda>:<targets>" keys across waves.
 run_baseline_suites() {
     local snap_root="$1"
     local sel_tsv="$2"
     local v_bin="$3"
     local timeout_sec="$4"
+    local seen_file="${5:-}"
     local base_vtmp="${snap_root}/.base_vtmp"
     local base_vcache="${snap_root}/.shared_vcache"
     mkdir -p "${base_vtmp}" "${base_vcache}"
+    if [[ -n "${seen_file}" ]]; then
+        touch "${seen_file}"
+    fi
     local cuda_preload=""
     cuda_preload="$(detect_cuda_preload "${snap_root}/repo")"
     local -A seen_suite=()
-    local mid rel_file line_num kind btok atok slabel sargs tok fdir stem gfile already
+    local mid rel_file line_num kind btok atok slabel sargs plan_line use_cuda plan_targets tok
     local -a test_targets=()
     while IFS=$'\t' read -r mid rel_file line_num kind btok atok slabel sargs; do
         [[ -n "${sargs}" ]] || continue
+        plan_line="$(resolve_baseline_suite_plan "${snap_root}/repo" "${rel_file}" "${line_num}" "${sargs}")"
+        IFS=$'\t' read -r use_cuda plan_targets <<< "${plan_line}"
         test_targets=()
-        for tok in ${sargs}; do
+        for tok in ${plan_targets}; do
             test_targets+=("${tok}")
         done
-        local use_cuda=0
-        local in_cuda=0
-        if is_line_in_cuda_if_block "${snap_root}/repo/${rel_file}" "${line_num}"; then
-            in_cuda=1
-            use_cuda=1
-        fi
-        for tok in "${test_targets[@]}"; do
-            case "${tok}" in
-                *_gpu_test.v|*_gpu_integration_test.v) use_cuda=1 ;;
-            esac
-        done
-        if [[ "${in_cuda}" -eq 1 ]]; then
-            fdir="$(dirname "${rel_file}")"
-            stem="$(basename "${rel_file}" .v)"
-            while IFS= read -r gfile; do
-                [[ -n "${gfile}" ]] || continue
-                already=0
-                for tok in "${test_targets[@]}"; do
-                    if [[ "${tok}" == "${gfile}" ]]; then
-                        already=1
-                        break
-                    fi
-                done
-                if [[ "${already}" -eq 0 ]]; then
-                    test_targets+=("${gfile}")
-                fi
-            done < <(
-                cd "${snap_root}/repo"
-                find "${fdir}" -maxdepth 1 -type f \
-                    \( -name "${stem}_gpu_test.v" -o -name "${stem}_*_gpu_test.v" -o -name "${stem}_gpu_integration_test.v" \) \
-                    | LC_ALL=C sort
-            )
-        fi
         local skey="${use_cuda}:${test_targets[*]}"
         [[ -n "${seen_suite[${skey}]:-}" ]] && continue
+        if [[ -n "${seen_file}" ]]; then
+            local g_rc=0
+            grep -Fqx -- "${skey}" "${seen_file}" || g_rc=$?
+            if [[ "${g_rc}" -eq 0 ]]; then
+                seen_suite["${skey}"]=1
+                continue
+            elif [[ "${g_rc}" -ge 2 ]]; then
+                echo "FAIL [mutation_campaign] baseline seen-file grep failed (rc=${g_rc}): ${seen_file}" >&2
+                return 1
+            fi
+        fi
         seen_suite["${skey}"]=1
         local -a v_flags=(-cc tcc -enable-globals)
         if [[ "${use_cuda}" -eq 1 ]]; then
@@ -307,6 +340,9 @@ run_baseline_suites() {
                 tail -n 20 "${blog}" >&2
             fi
             return 1
+        fi
+        if [[ -n "${seen_file}" ]]; then
+            printf '%s\n' "${skey}" >> "${seen_file}"
         fi
     done < "${sel_tsv}"
     return 0

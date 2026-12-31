@@ -646,7 +646,7 @@ if [[ "${SELF_TEST}" -eq 0 && -f "${_fc_root_abs}/scripts/lib/gate_helpers/gate_
                         done
                         if [[ -d src ]]; then find src -type f \( -name '*.v' -o -name '*.c' -o -name '*.h' \) -print0 || exit 1; fi
                         if [[ -d tools ]]; then find tools -type f -name '*.v' -print0 || exit 1; fi
-                        if [[ -d kernels ]]; then find kernels -type f \( -name '*.c' -o -name '*.h' -o -name '*.cu' -o -name '*.cuh' \) -print0 || exit 1; fi
+                        if [[ -d kernels ]]; then find kernels -type f \( -name '*.c' -o -name '*.h' -o -name '*.cu' -o -name '*.cuh' -o -name '*.cpp' -o -name '*.hpp' \) -print0 || exit 1; fi
                         if [[ -d scripts ]]; then find scripts -type f -name '*.sh' -print0 || exit 1; fi
                     ) | gate_cache_hash_nul_stdin "${_fc_root_abs}" "full_coverage_tree_v4:${_fc_self_hash}:trace=${_fc_trace_self_hash}:strict=${STRICT_ALL_C}"
                 )" || FC_TREE_HASH=""

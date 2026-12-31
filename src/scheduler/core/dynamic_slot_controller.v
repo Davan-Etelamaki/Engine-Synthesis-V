@@ -7,18 +7,20 @@ module core
 import cuda
 import kv.gdn
 import sys.telemetry
+import time
 
 pub struct DynamicSlotConfig {
 pub mut:
-	enabled             bool
-	min_slots           int = 1
-	warm_baseline_slots int
-	idle_cooldown_steps u64 = 64
-	vram_reserve_bytes  u64 = u64(2) * 1024 * 1024 * 1024
-	ram_reserve_bytes   u64 = u64(256) * 1024 * 1024 // scale-up OOM guard only (never shrinks GPU slots)
-	bytes_per_slot_vram u64 = u64(192) * 1024 * 1024
-	bytes_per_slot_ram  u64 = u64(1) * 1024 * 1024
-	pressure_high_water f64
+	enabled               bool
+	min_slots             int = 1
+	warm_baseline_slots   int
+	idle_cooldown_steps   u64 = 256
+	idle_reclaim_grace_ms i64 = 2000
+	vram_reserve_bytes    u64 = u64(2) * 1024 * 1024 * 1024
+	ram_reserve_bytes     u64 = u64(256) * 1024 * 1024 // scale-up OOM guard only (never shrinks GPU slots)
+	bytes_per_slot_vram   u64 = u64(192) * 1024 * 1024
+	bytes_per_slot_ram    u64 = u64(1) * 1024 * 1024
+	pressure_high_water   f64
 }
 
 pub enum DynamicSlotAction {
@@ -58,6 +60,7 @@ pub mut:
 	cfg                         DynamicSlotConfig
 	active_slot_capacity        int
 	idle_steps                  u64
+	idle_since_ns               i64
 	scale_up_events             u64
 	scale_down_events           u64
 	eval_steps                  u64
@@ -245,6 +248,9 @@ pub fn (mut c DynamicSlotController) evaluate(snap DynamicSlotSnapshot) DynamicS
 	min_s := if c.cfg.min_slots > 0 { c.cfg.min_slots } else { 1 }
 	active := if snap.active_jobs > 0 { snap.active_jobs } else { 0 }
 	waiting := if snap.waiting_jobs > 0 { snap.waiting_jobs } else { 0 }
+	if active > 0 || waiting > 0 {
+		c.idle_since_ns = 0
+	}
 	res := if snap.reserved_slots > 0 { snap.reserved_slots } else { 0 }
 	demand := active + waiting
 	needed_demand := demand + res
@@ -598,23 +604,54 @@ pub fn (mut s Scheduler) evaluate_dynamic_slots(waiting_jobs int, free_kv_pages 
 	return s.apply_dynamic_slot_snapshot(snap)
 }
 
-// reclaim_idle_dynamic_slots immediately releases surplus GPU slots down to the exact
-// idle floor before OwnerLoop blocks on <-o.inbox when no jobs are active or pending.
-fn (mut o OwnerLoop) reclaim_idle_dynamic_slots() {
-	if o.sched == unsafe { nil } || !unsafe { o.sched.dynamic_slots.cfg.enabled } {
-		return
+// next_idle_wakeup_deadline_ns returns the earliest positive deadline (0 if both <= 0).
+fn next_idle_wakeup_deadline_ns(timeout_dl i64, reclaim_dl i64) i64 {
+	if timeout_dl > 0 && reclaim_dl > 0 {
+		return if timeout_dl < reclaim_dl { timeout_dl } else { reclaim_dl }
 	}
-	if o.pending.len > 0 {
-		return
+	if timeout_dl > 0 {
+		return timeout_dl
+	}
+	if reclaim_dl > 0 {
+		return reclaim_dl
+	}
+	return 0
+}
+
+// reclaim_idle_dynamic_slots releases surplus GPU slots down to the exact idle floor
+// once the server remains continuously idle past idle_reclaim_grace_ms (<= 0 reclaims
+// immediately). Returns the monotonic wakeup deadline ns when waiting out the grace
+// window, or 0 when disabled, busy, already at floor, cooling down, or reclaimed.
+fn (mut o OwnerLoop) reclaim_idle_dynamic_slots() i64 {
+	if o.sched == unsafe { nil } {
+		return 0
+	}
+	if !unsafe { o.sched.dynamic_slots.cfg.enabled } {
+		unsafe {
+			o.sched.dynamic_slots.idle_since_ns = 0
+		}
+		return 0
+	}
+	if o.pending.len > 0 || o.waiting.len > 0 {
+		unsafe {
+			o.sched.dynamic_slots.idle_since_ns = 0
+		}
+		return 0
 	}
 	for j in unsafe { o.sched.jobs } {
 		if !j.finished && !j.cancelled && !j.faulted {
-			return
+			unsafe {
+				o.sched.dynamic_slots.idle_since_ns = 0
+			}
+			return 0
 		}
 	}
 	cs := unsafe { o.sched.cfg_store }
 	if cs != unsafe { nil } && !unsafe { cs.snapshot().swarm_dynamic_batch_enabled } {
-		return
+		unsafe {
+			o.sched.dynamic_slots.idle_since_ns = 0
+		}
+		return 0
 	}
 	min_s := if unsafe { o.sched.dynamic_slots.cfg.min_slots } > 0 {
 		unsafe { o.sched.dynamic_slots.cfg.min_slots }
@@ -625,10 +662,40 @@ fn (mut o OwnerLoop) reclaim_idle_dynamic_slots() {
 	warm := unsafe { o.sched.dynamic_slots.cfg.warm_baseline_slots }
 	floor := if warm > eff_min { warm } else { eff_min }
 	if unsafe { o.sched.active_slot_capacity() } <= floor {
-		return
+		unsafe {
+			o.sched.dynamic_slots.idle_since_ns = 0
+		}
+		return 0
 	}
 	if unsafe { o.sched.dynamic_slots.in_direction_cooldown(true) } {
-		return
+		unsafe {
+			o.sched.dynamic_slots.idle_since_ns = 0
+		}
+		return 0
+	}
+	grace_ms := unsafe { o.sched.dynamic_slots.cfg.idle_reclaim_grace_ms }
+	if grace_ms > 0 {
+		now_ns := time.sys_mono_now()
+		mut since_ns := unsafe { o.sched.dynamic_slots.idle_since_ns }
+		if since_ns <= 0 {
+			since_ns = now_ns
+			unsafe {
+				o.sched.dynamic_slots.idle_since_ns = since_ns
+			}
+		}
+		max_i64 := i64(0x7fff_ffff_ffff_ffff)
+		ms_ns := i64(time.millisecond)
+		deadline_ns := if since_ns >= max_i64 || grace_ms > (max_i64 - since_ns) / ms_ns {
+			max_i64
+		} else {
+			since_ns + grace_ms * ms_ns
+		}
+		if now_ns < deadline_ns {
+			return deadline_ns
+		}
+	}
+	unsafe {
+		o.sched.dynamic_slots.idle_since_ns = 0
 	}
 	cooldown := if unsafe { o.sched.dynamic_slots.cfg.idle_cooldown_steps } > 0 {
 		unsafe { o.sched.dynamic_slots.cfg.idle_cooldown_steps }
@@ -648,6 +715,7 @@ fn (mut o OwnerLoop) reclaim_idle_dynamic_slots() {
 	if dec.action == .hold && dec.reason == 'rollback_failed' {
 		eprintln('[scheduler] ERROR: idle dynamic slot reclaim rollback failed (${dec.prev_capacity} -> ${dec.new_capacity})')
 	}
+	return 0
 }
 
 // apply_dynamic_slot_snapshot runs DynamicSlotController.evaluate on an

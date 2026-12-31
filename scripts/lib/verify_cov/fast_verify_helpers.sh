@@ -44,12 +44,12 @@ _fv_walk_files() {
             case "${_fv_filter}" in
                 kernels_all)
                     case "${_fv_name}" in
-                        *.cu|*.cuh|*.h|*.c) _fv_walk_out+=("${_fv_prefix}${_fv_name}") ;;
+                        *.cu|*.cuh|*.cpp|*.hpp|*.h|*.c) _fv_walk_out+=("${_fv_prefix}${_fv_name}") ;;
                     esac
                     ;;
                 kernels_cu)
                     case "${_fv_name}" in
-                        *.cu|*.cuh) _fv_walk_out+=("${_fv_prefix}${_fv_name}") ;;
+                        *.cu|*.cuh|*.cpp|*.hpp) _fv_walk_out+=("${_fv_prefix}${_fv_name}") ;;
                     esac
                     ;;
                 tests_cuda)

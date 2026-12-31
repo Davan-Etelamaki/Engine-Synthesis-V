@@ -173,7 +173,7 @@ collect_repo_files() {
                 [[ "${base}" != *.tmp && "${base}" != *.log ]] && include=1
                 ;;
             kernels_cuda)
-                [[ "${base}" == *.cu || "${base}" == *.cuh || "${base}" == *.h ]] && include=1
+                [[ "${base}" == *.cu || "${base}" == *.cuh || "${base}" == *.cpp || "${base}" == *.hpp || "${base}" == *.c || "${base}" == *.h ]] && include=1
                 ;;
             kernels_include)
                 [[ "${base}" == *.h || "${base}" == *.cuh ]] && include=1

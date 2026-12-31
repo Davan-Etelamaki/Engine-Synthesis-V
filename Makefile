@@ -109,6 +109,10 @@ $(error CUDA_SM120A_SRCS scan failed (rc=$(.SHELLSTATUS)))
 endif
 C_EXTRA_OBJS :=
 endif
+CXX ?= g++
+CUDA_INC_DIR := $(shell nvcc_bin=$$(command -v $(NVCC) 2>/dev/null || echo $(NVCC)); nvcc_bin=$$(readlink -f "$$nvcc_bin" 2>/dev/null || echo "$$nvcc_bin"); dirname "$$(dirname "$$nvcc_bin")")/include
+CUDA_HOST_CPP_SRCS := kernels/cuda/common/es_stream_scratch.cpp
+CUDA_HOST_CPP_OBJS := $(patsubst kernels/cuda/%.cpp,$(OBJ_DIR)/%.o,$(CUDA_HOST_CPP_SRCS))
 CUDA_PORTABLE_SRCS := $(filter-out $(CUDA_SM120A_SRCS),$(CUDA_SRCS))
 CUDA_SM120A_OBJS := $(patsubst kernels/cuda/%.cu,$(OBJ_DIR)/%.o,$(CUDA_SM120A_SRCS))
 CUDA_PORTABLE_OBJS := $(patsubst kernels/cuda/%.cu,$(OBJ_DIR)/%.o,$(CUDA_PORTABLE_SRCS))
@@ -152,7 +156,7 @@ CUDA_TEST_BINS := $(patsubst tests/cuda/%.cu,$(CUDA_TEST_DIR)/%,$(CUDA_TEST_SRCS
 CUDA_TEST_OBJS := $(patsubst tests/cuda/%.cu,$(CUDA_TEST_DIR)/%.o,$(CUDA_TEST_SRCS))
 CUDA_TEST_DEPS := $(CUDA_TEST_OBJS:.o=.d)
 .SECONDARY: $(CUDA_TEST_OBJS)
-CUDA_DEPS := $(CUDA_OBJS:.o=.d) $(C_EXTRA_OBJS:.o=.d) $(CPU_ISA_DEPS)
+CUDA_DEPS := $(CUDA_OBJS:.o=.d) $(CUDA_HOST_CPP_OBJS:.o=.d) $(C_EXTRA_OBJS:.o=.d) $(CPU_ISA_DEPS)
 ES_KERNEL_HDRS := $(wildcard kernels/include/es_kernels/*.h) $(wildcard kernels/include/es_kernels/detail/*.h)
 V_PROD_OPT ?= -O1
 _FORTIFY_CHECK := $(shell $(CC) -O2 -dM -E - </dev/null 2>/dev/null | grep -q '_FORTIFY_SOURCE' && echo C_HAS || echo C_ADD)
@@ -690,13 +694,16 @@ build-cuda-all:
 build-orin-eg2:
 	$(MAKE) build/lib/sm_87_eg2/libes_kernels.so ORIN_EMBED_ONLY=1 CUDA_ARCH=sm_87
 
+CUDA_HOST_CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Werror=return-type -Wframe-larger-than=32768 -fstack-protector-strong $(C_FORTIFY_FLAG) -Wsign-compare -Wshadow -fPIC -pipe
 CUDA_FLAGS_STAMP := $(OBJ_DIR)/.cudaflags
 C_FLAGS_STAMP := $(OBJ_DIR)/.cflags
+CXX_FLAGS_STAMP := $(OBJ_DIR)/.cxxflags
 LD_FLAGS_STAMP := $(OBJ_DIR)/.ldflags
 CPU_AVX2_FLAGS_STAMP := $(CPU_AVX2_DIR)/.cflags
 CPU_SCALAR_FLAGS_STAMP := $(CPU_SCALAR_DIR)/.cflags
 CUDA_STAMP_VAL := $(NVCC) -O3 -std=c++20 -Xcompiler -fPIC,-pipe $(CUDA_ARCH_DEFS) $(CUDA_DEBUG_STRIP_FLAG) $(CUDA_EXTRA_FLAGS) $(CUDA_PTXAS_FLAGS) $(CUDA_GENCODE) -I kernels/include -I kernels/cuda
 C_STAMP_VAL := $(CC) $(CFLAGS) -fPIC -I kernels/include -I kernels/cuda
+CXX_STAMP_VAL := $(CXX) $(CUDA_HOST_CXXFLAGS) -I kernels/include -I kernels/cuda -I $(CUDA_INC_DIR)
 LD_STAMP_VAL := $(NVCC) --shared -Xcompiler -fPIC $(LLD_FLAG) $(NVCC_HARDEN_LDFLAGS) $(CUDA_GENCODE) -lcublas
 CPU_AVX2_STAMP_VAL := $(CC) $(CFLAGS) -fPIC $(CPU_AVX2_ISA_FLAGS) -I kernels/include -I kernels/cpu
 CPU_SCALAR_STAMP_VAL := $(CC) $(CFLAGS) -fPIC $(CPU_SCALAR_ISA_FLAGS) -I kernels/include -I kernels/cpu
@@ -707,6 +714,7 @@ _es_stamp_init := $(shell mkdir -p "$(OBJ_DIR)" "$(CPU_AVX2_DIR)" "$(CPU_SCALAR_
 		else rm -f "$$f.cand"; fi; }; \
 	upd "$(CUDA_FLAGS_STAMP)" "$(CUDA_STAMP_VAL)"; \
 	upd "$(C_FLAGS_STAMP)" "$(C_STAMP_VAL)"; \
+	upd "$(CXX_FLAGS_STAMP)" "$(CXX_STAMP_VAL)"; \
 	upd "$(LD_FLAGS_STAMP)" "$(LD_STAMP_VAL)"; \
 	upd "$(CPU_AVX2_FLAGS_STAMP)" "$(CPU_AVX2_STAMP_VAL)"; \
 	upd "$(CPU_SCALAR_FLAGS_STAMP)" "$(CPU_SCALAR_STAMP_VAL)")
@@ -732,6 +740,12 @@ $(OBJ_DIR)/%.o: kernels/cuda/%.c $(C_FLAGS_STAMP)
 	@mkdir -p $(dir $@) $(TMPDIR) $(CCACHE_TEMPDIR)
 	@objtmp="$@.tmp.$$$$"; dtmp="$(@:.o=.d).tmp.$$$$"; trap 'rm -f "$$objtmp" "$$dtmp"' EXIT; \
 	$(CCACHE) $(CC) $(CFLAGS) -fPIC -I kernels/include -I kernels/cuda -MD -MP -MF "$$dtmp" -MT $@ -c $< -o "$$objtmp" && mv -Tf "$$objtmp" "$@" && mv -Tf "$$dtmp" "$(@:.o=.d)"
+
+$(OBJ_DIR)/%.o: kernels/cuda/%.cpp $(CXX_FLAGS_STAMP)
+	@mkdir -p $(dir $@) $(TMPDIR) $(CCACHE_TEMPDIR)
+	@[ -f "$(CUDA_INC_DIR)/cuda_runtime.h" ] || { echo "FAIL [cxx-cuda-inc]: missing $(CUDA_INC_DIR)/cuda_runtime.h (NVCC=$(NVCC))" >&2; exit 1; }
+	@objtmp="$@.tmp.$$$$"; dtmp="$(@:.o=.d).tmp.$$$$"; trap 'rm -f "$$objtmp" "$$dtmp"' EXIT; \
+	$(CCACHE) $(CXX) $(CUDA_HOST_CXXFLAGS) -I kernels/include -I kernels/cuda -I $(CUDA_INC_DIR) -MD -MP -MF "$$dtmp" -MT $@ -c $< -o "$$objtmp" && mv -Tf "$$objtmp" "$@" && mv -Tf "$$dtmp" "$(@:.o=.d)"
 
 $(CPU_AVX2_DIR)/%.o: kernels/cpu/%.c $(CPU_AVX2_FLAGS_STAMP)
 	@mkdir -p $(dir $@) $(TMPDIR) $(CCACHE_TEMPDIR)
@@ -783,13 +797,13 @@ build-cuda-sm120a-only: $(CUDA_SM120A_LIB)
 build-cuda-portable: $(CUDA_PORTABLE_OBJS)
 	@echo "PASS [build-cuda-portable]: $(words $(CUDA_PORTABLE_OBJS)) portable TU(s) (proxy_gencode='$(CUDA_PORTABLE_GENCODE)')"
 
-$(ARCH_SO): $(CUDA_OBJS) $(C_EXTRA_OBJS) $(LD_FLAGS_STAMP)
+$(ARCH_SO): $(CUDA_OBJS) $(CUDA_HOST_CPP_OBJS) $(C_EXTRA_OBJS) $(LD_FLAGS_STAMP)
 	@mkdir -p build $(LIB_DIR) $(TMPDIR) $(CCACHE_TEMPDIR)
 	@tmp="$@.tmp.$$$$"; trap 'rm -f "$$tmp"' EXIT; \
 	if command -v flock >/dev/null 2>&1; then \
-		flock -w 30 build/.link_slot.lock $(NVCC) --shared -Xcompiler -fPIC $(LLD_FLAG) $(NVCC_HARDEN_LDFLAGS) $(CUDA_GENCODE) $(CUDA_OBJS) $(C_EXTRA_OBJS) -lcublas -o "$$tmp"; \
+		flock -w 30 build/.link_slot.lock $(NVCC) --shared -Xcompiler -fPIC $(LLD_FLAG) $(NVCC_HARDEN_LDFLAGS) $(CUDA_GENCODE) $(CUDA_OBJS) $(CUDA_HOST_CPP_OBJS) $(C_EXTRA_OBJS) -lcublas -o "$$tmp"; \
 	else \
-		$(NVCC) --shared -Xcompiler -fPIC $(LLD_FLAG) $(NVCC_HARDEN_LDFLAGS) $(CUDA_GENCODE) $(CUDA_OBJS) $(C_EXTRA_OBJS) -lcublas -o "$$tmp"; \
+		$(NVCC) --shared -Xcompiler -fPIC $(LLD_FLAG) $(NVCC_HARDEN_LDFLAGS) $(CUDA_GENCODE) $(CUDA_OBJS) $(CUDA_HOST_CPP_OBJS) $(C_EXTRA_OBJS) -lcublas -o "$$tmp"; \
 	fi && mv -Tf "$$tmp" $@
 	@bash scripts/lib/verify_cov/process_bench.sh --merge-compile-weights "$(COMPILE_WEIGHTS_JSON)" "$(OBJ_DIR)"
 	@if command -v objdump >/dev/null 2>&1; then \

@@ -11,6 +11,7 @@ import kv.gdn
 import scheduler.infra
 import sync
 import sys.telemetry
+import time
 
 struct AuxCooldownProbe {
 mut:
@@ -466,6 +467,8 @@ fn test_bounded_resident_ram_pressure_owner_cap_defer_and_non_evict() {
 	// Default DynamicSlotConfig: zero warm slots, 256 MiB RAM reserve, 1 MiB/slot RAM, high-water disabled.
 	def_cfg := DynamicSlotConfig{}
 	assert def_cfg.warm_baseline_slots == 0
+	assert def_cfg.idle_cooldown_steps == 256
+	assert def_cfg.idle_reclaim_grace_ms == 2000
 	assert def_cfg.ram_reserve_bytes == u64(256) * 1024 * 1024
 	assert def_cfg.bytes_per_slot_ram == u64(1) * 1024 * 1024
 	assert def_cfg.pressure_high_water == 0.0
@@ -681,10 +684,11 @@ fn test_bounded_resident_ram_pressure_owner_cap_defer_and_non_evict() {
 			sched_r.gdn_mgr.enable_bounded_resident_pool(64)
 		}
 		sched_r.configure_dynamic_slots(DynamicSlotConfig{
-			enabled:             true
-			min_slots:           1
-			warm_baseline_slots: 0
-			idle_cooldown_steps: 64
+			enabled:               true
+			min_slots:             1
+			warm_baseline_slots:   0
+			idle_cooldown_steps:   256
+			idle_reclaim_grace_ms: 0
 		})
 		mut ol_r := new_owner_loop(&sched_r, .serial)
 		ol_r.nvml_cached_sample = telemetry.NvmlSample{
@@ -694,13 +698,103 @@ fn test_bounded_resident_ram_pressure_owner_cap_defer_and_non_evict() {
 		}
 		ol_r.nvml_cached_ram_avail = u64(16) * gib
 		ol_r.nvml_cached_ram_total = u64(64) * gib
-		ol_r.reclaim_idle_dynamic_slots()
+		assert ol_r.reclaim_idle_dynamic_slots() == 0
 		want_floor := if bounded { 2 } else { 1 }
 		assert sched_r.active_slot_capacity() == want_floor
 		assert sched_r.dynamic_slots.scale_down_events == 1
-		ol_r.reclaim_idle_dynamic_slots()
+		assert ol_r.reclaim_idle_dynamic_slots() == 0
 		assert sched_r.dynamic_slots.scale_down_events == 1
 	}
+
+	// Idle reclaim grace window (2000 ms) avoids sub-second thrashing on micro-lulls.
+	assert next_idle_wakeup_deadline_ns(0, 0) == 0
+	assert next_idle_wakeup_deadline_ns(100, 0) == 100
+	assert next_idle_wakeup_deadline_ns(0, 200) == 200
+	assert next_idle_wakeup_deadline_ns(100, 200) == 100
+	assert next_idle_wakeup_deadline_ns(300, 200) == 200
+	assert next_idle_wakeup_deadline_ns(-5, 0) == 0
+	assert next_idle_wakeup_deadline_ns(0, -5) == 0
+	assert next_idle_wakeup_deadline_ns(-5, 200) == 200
+	assert next_idle_wakeup_deadline_ns(100, -5) == 100
+	mut pt_g := kv_core.new_page_table(64, 256, false, false)
+	mut st_g := store.new_mmap_store('', 1024)
+	mut cs_g := config.new_config_store(config.RuntimeConfig{
+		max_batch_size:              64
+		max_seq_len:                 32768
+		page_size:                   256
+		chunk_size:                  4096
+		swarm_dynamic_batch_enabled: true
+	})
+	mut sched_g := new_scheduler(cs_g, unsafe { &st_g }, &pt_g)
+	sched_g.configure_dynamic_slots(DynamicSlotConfig{
+		enabled:               true
+		min_slots:             1
+		warm_baseline_slots:   0
+		idle_cooldown_steps:   256
+		idle_reclaim_grace_ms: 2000
+	})
+	mut ol_g := new_owner_loop(&sched_g, .serial)
+	ol_g.nvml_cached_sample = telemetry.NvmlSample{
+		available:      true
+		vram_used_mib:  10000
+		vram_total_mib: 98304
+	}
+	ol_g.nvml_cached_ram_avail = u64(16) * gib
+	ol_g.nvml_cached_ram_total = u64(64) * gib
+	before_g := time.sys_mono_now()
+	dl_g := ol_g.reclaim_idle_dynamic_slots()
+	assert dl_g > before_g
+	assert sched_g.dynamic_slots.idle_since_ns > 0
+	assert sched_g.active_slot_capacity() == 64
+	ol_g.waiting << 1
+	assert ol_g.reclaim_idle_dynamic_slots() == 0
+	assert sched_g.dynamic_slots.idle_since_ns == 0
+	assert sched_g.active_slot_capacity() == 64
+	ol_g.waiting.clear()
+	dl_g2 := ol_g.reclaim_idle_dynamic_slots()
+	assert dl_g2 > 0
+	assert sched_g.dynamic_slots.idle_since_ns > 0
+	// Idle evaluate (active=0, waiting=0) must preserve idle_since_ns (kills `> 0` -> `>= 0`).
+	sched_g.dynamic_slots.idle_since_ns = 555
+	assert sched_g.dynamic_slots.evaluate(DynamicSlotSnapshot{
+		active_jobs:      0
+		waiting_jobs:     0
+		free_vram_bytes:  u64(48) * gib
+		total_vram_bytes: u64(96) * gib
+		free_ram_bytes:   u64(16) * gib
+		total_ram_bytes:  u64(64) * gib
+		free_kv_pages:    200
+		pages_per_slot:   1
+	}).action == .hold
+	assert sched_g.dynamic_slots.idle_since_ns == 555
+	assert sched_g.dynamic_slots.evaluate(DynamicSlotSnapshot{
+		active_jobs:      1
+		free_vram_bytes:  u64(48) * gib
+		total_vram_bytes: u64(96) * gib
+		free_ram_bytes:   u64(16) * gib
+		total_ram_bytes:  u64(64) * gib
+		free_kv_pages:    200
+		pages_per_slot:   1
+	}).action == .hold
+	assert sched_g.dynamic_slots.idle_since_ns == 0
+	sched_g.dynamic_slots.idle_since_ns = time.sys_mono_now() - i64(2500) * i64(time.millisecond)
+	assert ol_g.reclaim_idle_dynamic_slots() == 0
+	assert sched_g.dynamic_slots.idle_since_ns == 0
+	assert sched_g.active_slot_capacity() == 1
+	// Extreme grace_ms saturates cleanly at max_i64 without overflow; !enabled and shrink cooldown clear stale idle_since_ns.
+	sched_g.dynamic_slots.active_slot_capacity = 8
+	sched_g.dynamic_slots.cfg.idle_reclaim_grace_ms = i64(0x7fff_ffff_ffff_ffff)
+	sched_g.dynamic_slots.idle_since_ns = 0
+	assert ol_g.reclaim_idle_dynamic_slots() == i64(0x7fff_ffff_ffff_ffff)
+	assert sched_g.active_slot_capacity() == 8
+	sched_g.dynamic_slots.record_resize_failure(true)
+	assert ol_g.reclaim_idle_dynamic_slots() == 0
+	assert sched_g.dynamic_slots.idle_since_ns == 0
+	sched_g.dynamic_slots.reset_failure_backoff(true)
+	sched_g.dynamic_slots.idle_since_ns = 12345
+	sched_g.dynamic_slots.cfg.enabled = false
+	assert ol_g.reclaim_idle_dynamic_slots() == 0
+	assert sched_g.dynamic_slots.idle_since_ns == 0
 
 	hw_cg_fallback := cuda.HardwareResourceSnapshot{
 		...hw_ok

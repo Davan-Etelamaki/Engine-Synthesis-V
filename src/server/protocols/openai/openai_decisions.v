@@ -526,7 +526,7 @@ fn eval_oai_decision_question_uncached(mut ctx OpenAiProtocolState, shared_prefi
 					role:    'user'
 					content: pb.str()
 				},
-			], []tokenizer.ChatTool{}, false, false, '')
+			], []tokenizer.ChatTool{}, false, false, default_chat_template(ctx, ''))
 
 			mut cand_ids := []u32{}
 			mut is_yes := []bool{}
@@ -597,7 +597,7 @@ fn eval_oai_decision_question_uncached(mut ctx OpenAiProtocolState, shared_prefi
 					role:    'user'
 					content: pb.str()
 				},
-			], []tokenizer.ChatTool{}, false, false, '')
+			], []tokenizer.ChatTool{}, false, false, default_chat_template(ctx, ''))
 
 			logits, in_toks, _, _ := ctx.run_decision_logits(prompt, cand_ids) or {
 				return OaiDecisionEvalResult{
@@ -651,7 +651,7 @@ fn eval_oai_decision_question_uncached(mut ctx OpenAiProtocolState, shared_prefi
 					role:    'user'
 					content: pb.str()
 				},
-			], []tokenizer.ChatTool{}, false, false, '')
+			], []tokenizer.ChatTool{}, false, false, default_chat_template(ctx, ''))
 
 			logits, in_toks, _, _ := ctx.run_decision_logits(prompt, cand_ids) or {
 				return OaiDecisionEvalResult{

@@ -134,7 +134,7 @@ if [[ -d "${REPO_ROOT}" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>
                 [[ -d "${d}" ]] && local_dirs+=("${d}")
             done
             if [[ "${#local_dirs[@]}" -gt 0 ]]; then
-                find "${local_dirs[@]}" -type f \( -name '*.v' -o -name '*.c' -o -name '*.h' -o -name '*.cu' -o -name '*.cuh' -o -name '*.html' -o -name '*.js' \) -print0
+                find "${local_dirs[@]}" -type f \( -name '*.v' -o -name '*.c' -o -name '*.h' -o -name '*.cu' -o -name '*.cuh' -o -name '*.cpp' -o -name '*.hpp' -o -name '*.html' -o -name '*.js' \) -print0
             fi
             if [[ -d "docs/adr" ]]; then
                 find "docs/adr" -maxdepth 1 -type f -name 'ADR-*.md' -print0

@@ -899,7 +899,7 @@ if [[ -z "${LIVE_COVERAGE_URL}" && -f "${REPO_ROOT}/scripts/lib/gate_helpers/gat
             (
                 cd "${REPO_ROOT}"
                 find kernels/include -type f -name '*.h' -print0
-                find kernels/cuda -type f \( -name '*.cu' -o -name '*.cuh' -o -name '*.c' -o -name '*.h' \) -print0
+                find kernels/cuda -type f \( -name '*.cu' -o -name '*.cuh' -o -name '*.c' -o -name '*.h' -o -name '*.cpp' -o -name '*.hpp' \) -print0
                 find src -type f -name '*.v' -print0
                 find scripts -maxdepth 1 -type f -name '*.sh' -print0
                 find src kernels scripts tests -type f -name '*.py' -print0

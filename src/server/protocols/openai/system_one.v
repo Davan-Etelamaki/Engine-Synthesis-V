@@ -503,7 +503,7 @@ fn eval_s1_question(mut ctx OpenAiProtocolState, state string, q &S1ParsedQuesti
 					role:    'user'
 					content: pb.str()
 				},
-			], []tokenizer.ChatTool{}, false, false, '')
+			], []tokenizer.ChatTool{}, false, false, default_chat_template(ctx, ''))
 
 			mut cand_ids := []u32{}
 			mut is_yes := []bool{}
@@ -579,7 +579,7 @@ fn eval_s1_question(mut ctx OpenAiProtocolState, state string, q &S1ParsedQuesti
 					role:    'user'
 					content: pb.str()
 				},
-			], []tokenizer.ChatTool{}, false, false, '')
+			], []tokenizer.ChatTool{}, false, false, default_chat_template(ctx, ''))
 
 			logits, in_toks, _, _ := ctx.run_decision_logits(prompt, cand_ids) or {
 				return S1QuestionEvalResult{
@@ -625,7 +625,7 @@ fn eval_s1_question(mut ctx OpenAiProtocolState, state string, q &S1ParsedQuesti
 					role:    'user'
 					content: pb.str()
 				},
-			], []tokenizer.ChatTool{}, false, false, '')
+			], []tokenizer.ChatTool{}, false, false, default_chat_template(ctx, ''))
 
 			logits, in_toks, _, _ := ctx.run_decision_logits(prompt, cand_ids) or {
 				return S1QuestionEvalResult{
@@ -816,7 +816,34 @@ pub fn parse_s1_fields(f_any json2.Any) ![]S1ParsedField {
 }
 
 pub fn extract_json_object_text(raw string) string {
-	trimmed := raw.trim_space()
+	mut trimmed := raw.trim_space()
+	if trimmed.starts_with('```') {
+		after_open := trimmed[3..]
+		nl_idx := after_open.index_u8(`\n`)
+		if nl_idx >= 0 {
+			header := after_open[..nl_idx].trim_space().to_lower()
+			if header.len == 0 || header == 'json' {
+				trimmed = after_open[nl_idx + 1..].trim_space()
+				if trimmed.ends_with('```') {
+					trimmed = trimmed[..trimmed.len - 3].trim_space()
+				}
+			}
+		} else {
+			has_close := after_open.ends_with('```')
+			cand := if has_close { after_open[..after_open.len - 3] } else { after_open }
+			is_json_hdr := cand.len >= 4 && (cand[0] | 0x20) == `j` && (cand[1] | 0x20) == `s`
+				&& (cand[2] | 0x20) == `o` && (cand[3] | 0x20) == `n`
+				&& (cand.len == 4 || cand[4] in [` `, `\t`, `{`])
+			if is_json_hdr {
+				trimmed = cand[4..].trim_space()
+			} else {
+				rest := cand.trim_space()
+				if rest.len == 0 || rest.starts_with('{') {
+					trimmed = rest
+				}
+			}
+		}
+	}
 	if trimmed.starts_with('{') && trimmed.ends_with('}') {
 		return trimmed
 	}
@@ -1343,7 +1370,7 @@ fn handle_system_one_mode(mut ctx OpenAiProtocolState, req http.Request, extract
 			role:    'user'
 			content: user_sb.str()
 		},
-	], []tokenizer.ChatTool{}, false, false, '')
+	], []tokenizer.ChatTool{}, false, false, default_chat_template(ctx, ''))
 
 	// Fold the deterministic opening JSON template (`{"<first_key>":"`) directly
 	// into the assistant turn prefill so token 0 is immediately the first field
@@ -1408,8 +1435,20 @@ fn handle_system_one_mode(mut ctx OpenAiProtocolState, req http.Request, extract
 		}
 	}
 	raw_ext := out_sb.str()
+	has_open_brace := raw_ext.contains('{')
+	has_close_brace := raw_ext.contains('}')
+	if finish_reason == 'length' {
+		eprintln('[openai] extraction_truncated req_id=${req_id} finish_reason=${finish_reason} prompt_toks=${prompt_toks} comp_toks=${comp_toks} init_prefix_len=${init_prefix.len} raw_len=${raw_ext.len} has_open_brace=${has_open_brace} has_close_brace=${has_close_brace}')
+		if has_idem && ctx.s1_idem != unsafe { nil } {
+			ctx.s1_idem.release(idem_key)
+			idem_finalized = true
+		}
+		return s1_err_resp(.bad_gateway, 'extraction_truncated', 'Extraction reached token budget before closing JSON object',
+			req_id)
+	}
 	json_txt := extract_json_object_text(raw_ext)
 	ext_dec := json2.decode[json2.Any](json_txt) or {
+		eprintln('[openai] extraction_invalid_json req_id=${req_id} finish_reason=${finish_reason} prompt_toks=${prompt_toks} comp_toks=${comp_toks} init_prefix_len=${init_prefix.len} raw_len=${raw_ext.len} has_open_brace=${has_open_brace} has_close_brace=${has_close_brace}')
 		if has_idem && ctx.s1_idem != unsafe { nil } {
 			ctx.s1_idem.release(idem_key)
 			idem_finalized = true
@@ -1418,6 +1457,7 @@ fn handle_system_one_mode(mut ctx OpenAiProtocolState, req http.Request, extract
 			req_id)
 	}
 	if ext_dec !is map[string]json2.Any {
+		eprintln('[openai] extraction_non_object req_id=${req_id} finish_reason=${finish_reason} prompt_toks=${prompt_toks} comp_toks=${comp_toks} init_prefix_len=${init_prefix.len} raw_len=${raw_ext.len} has_open_brace=${has_open_brace} has_close_brace=${has_close_brace}')
 		if has_idem && ctx.s1_idem != unsafe { nil } {
 			ctx.s1_idem.release(idem_key)
 			idem_finalized = true

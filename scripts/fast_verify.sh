@@ -623,7 +623,7 @@ run_verify() {
                             comp_jobs=$(( max_total_jobs < 6 ? 1 : 2 ))
                         else
                             build_jobs=0
-                            comp_jobs=2
+                            comp_jobs=3
                         fi
                         comp_jobs="$(_fv_overlap_wave_comp_jobs "${max_total_jobs}" "${build_jobs}" "${comp_jobs}" "${cov_spills_jobs}" "${cpu_pre_started}" "${cpu_pre_done}" "${cpu_pre_jobs}" "${gpu_jobs}")"
                         cpu_jobs=$(( max_total_jobs - build_jobs - comp_jobs - cov_spills_jobs - gpu_jobs ))

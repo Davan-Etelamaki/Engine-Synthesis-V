@@ -638,7 +638,7 @@ check_gate_26a_cuda_isa_and_safety() {
         return 1
     fi
     local files=()
-    _g26_collect_files "${cuda_dir}" files -type f \( -name '*.cu' -o -name '*.cuh' \)
+    _g26_collect_files "${cuda_dir}" files -type f \( -name '*.cu' -o -name '*.cuh' -o -name '*.cpp' -o -name '*.hpp' \)
     if [[ "${#files[@]}" -eq 0 ]]; then
         echo "  [FAIL] Gate 26a: scanned 0 CUDA files under ${cuda_dir}" >&2
         return 1
@@ -770,7 +770,7 @@ check_gate_26d_perf_and_concurrency() {
     [[ -d "${srv_dir}" ]] || { echo "  [FAIL] Gate 26d: missing ${srv_dir}" >&2; return 1; }
 
     local cu_files=()
-    _g26_collect_files "${cuda_dir}" cu_files -type f \( -name '*.cu' -o -name '*.cuh' \)
+    _g26_collect_files "${cuda_dir}" cu_files -type f \( -name '*.cu' -o -name '*.cuh' -o -name '*.cpp' -o -name '*.hpp' \)
     if [[ "${#cu_files[@]}" -eq 0 ]]; then
         echo "  [FAIL] Gate 26d: scanned 0 CUDA files under ${cuda_dir}" >&2
         return 1

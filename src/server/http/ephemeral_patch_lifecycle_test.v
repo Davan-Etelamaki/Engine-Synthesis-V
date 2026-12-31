@@ -298,3 +298,54 @@ fn test_alarm_logged_cap_and_oneshot_warning() {
 	assert metrics.alarm_logged.len == max_alarm_logged_codes
 	assert cap_state.warned
 }
+
+fn test_empty_vocab_strs_skips_template_mask_and_preserves_draft_acceptance() {
+	mut dry_mdl := &scheduler.Qwen4ExpModel{}
+	mut pt := kv_core.new_page_table(4, 16, false, false)
+	mut mmap_store := &draft_store.MmapStore{}
+	cs := config.new_config_store(config.RuntimeConfig{
+		contexts:               4
+		max_batch_size:         4
+		page_size:              16
+		xgrammar_cache_enabled: false
+	})
+	mut sched := scheduler.new_scheduler(cs, mmap_store, &pt)
+	mut fwd_state := &LiveForwardState{
+		jobs: map[int]JobForwardState{}
+	}
+	mut metrics := &infra.ServerMetrics{}
+	mut watchdog := &telemetry.KernelCoverageWatchdog{}
+	mut heat := &telemetry.ExpertHeatTracker{}
+	mut heatmap := &telemetry.ExpertHeatmap{}
+	mut admin_st := &admin.AdminHandler{}
+	mut cancel_pipe := infra.new_cancel_pipe()
+	defer {
+		cancel_pipe.close()
+	}
+	// Non-empty trie paired with empty vocab_strs: kills `vocab_strs.len > 0` -> `>= 0`
+	// at http_forward_single.v:191 (mutant compiles non-empty active_mask and zeroes drafts).
+	trie := scheduler.new_tokenizer_prefix_tree(['}', '{'])
+	assert trie.nodes.len > 0
+	dry_fwd := build_single_forward_fn(dry_mdl, mut pt, &sched, fwd_state, metrics, watchdog, heat,
+		heatmap, admin_st, cancel_pipe, cs, true, []u32{}, ?&tokenizer.BpeTokenizer(none),
+		[]string{}, u64(0), trie)
+	fwd_state.jobs[401] = JobForwardState{
+		kv_synced_len: 1
+		has_tpl:       true
+		tpl_ctrl:      scheduler.DynamicTemplateController{
+			active:             false
+			auto_activate_name: 'tool'
+			in_think:           false
+		}
+	}
+	// Dry-run Qwen4ExpModel emits token 0 on every verify row.
+	out := dry_fwd(scheduler.ForwardVerifyInput{
+		job_id:       401
+		gdn_slot:     0
+		prefix:       [u32(1), u32(2)]
+		draft_tokens: [u32(0), u32(0)]
+		is_prefill:   false
+	}) or { panic('dry template decode failed: ${err}') }
+	assert !out.finished
+	assert out.accepted_count == 2, 'expected 2 accepted drafts with empty vocab_strs, got ${out.accepted_count}'
+}

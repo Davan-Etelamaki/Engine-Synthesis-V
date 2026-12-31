@@ -104,6 +104,7 @@ run_self_test() {
     printf '# Repo Doc\n' > "${repo}/docs/spec.md"
     printf '# Agents\n' > "${repo}/AGENTS.md"
     printf '__global__ void k() {}\n' > "${repo}/kernels/cuda/k.cu"
+    printf 'int k_host(void) { return 0; }\n' > "${repo}/kernels/cuda/k_host.cpp"
     printf 'int k_hdr(void);\n' > "${repo}/kernels/include/k.h"
     printf 'int kernel_stub(void) { return 0; }\n' > "${repo}/kernels/cuda/es_stub.c"
     printf 'int main(void) { return 0; }\n' > "${repo}/tests/cuda/t.cu"
@@ -232,6 +233,11 @@ run_self_test() {
     printf 'fn main() { println("dirty") }\n' > "${repo}/src/diffusion/main.v"
     assert_verify_fails "sabotage-2-dirty-v" "${repo}" "mismatch"
     printf 'fn main() {}\n' > "${repo}/src/diffusion/main.v"
+
+    bash "${self_bin}" --stamp --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains >/dev/null
+    printf 'int k_host(void) { return 1; }\n' > "${repo}/kernels/cuda/k_host.cpp"
+    assert_verify_fails "sabotage-2b-dirty-cuda-cpp" "${repo}" "mismatch"
+    printf 'int k_host(void) { return 0; }\n' > "${repo}/kernels/cuda/k_host.cpp"
 
     bash "${self_bin}" --stamp --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains >/dev/null
     assert_stamp_fails "sabotage-3a-stamp-findings-1" "findings_count=1" --repo "${repo}" --reviewer "rev-1" --findings 1 --cuda-pass 1 --live-behavioral-pass 1 --all-domains
@@ -558,5 +564,5 @@ run_self_test() {
         echo "SELF-TEST PASS [sabotage-20-max-age-${bad_age}]: rejected RED"
     done
 
-    echo "SELF-TEST VERDICT: GREEN (4 positives + 91 sabotage RED proofs passed)"
+    echo "SELF-TEST VERDICT: GREEN (4 positives + 92 sabotage RED proofs passed)"
 }

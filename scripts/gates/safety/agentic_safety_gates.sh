@@ -1211,7 +1211,7 @@ if [[ -d "${TARGET_REPO}" && -f "${DEFAULT_REPO_ROOT}/scripts/lib/gate_helpers/g
                 set -o pipefail
                 cd "${asg_root_abs}" || exit 1
                 if [[ -d src ]]; then find src -type f -name '*.v' -print0 || exit 1; fi
-                if [[ -d kernels/cuda ]]; then find kernels/cuda -type f \( -name '*.cu' -o -name '*.cuh' \) -print0 || exit 1; fi
+                if [[ -d kernels/cuda ]]; then find kernels/cuda -type f \( -name '*.cu' -o -name '*.cuh' -o -name '*.cpp' -o -name '*.hpp' \) -print0 || exit 1; fi
                 [[ -f web/admin.html ]] && printf 'web/admin.html\0'
                 [[ -f web/admin.js ]] && printf 'web/admin.js\0'
                 if [[ -d web/admin/partials ]]; then find web/admin/partials -type f -name '*.html' -print0 || exit 1; fi

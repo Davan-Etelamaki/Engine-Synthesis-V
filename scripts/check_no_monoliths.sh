@@ -222,7 +222,7 @@ run_check() {
                 ! -name '*.woff' ! -name '*.woff2' ! -name '*.ico' ! -name '*.wasm' -print
         fi
         if [[ -d "${root}/kernels" ]]; then
-            find "${root}/kernels" -name .git -prune -o -type f ! -name '.*' \( -name '*.cu' -o -name '*.cuh' -o -name '*.c' -o -name '*.h' \) -print
+            find "${root}/kernels" -name .git -prune -o -type f ! -name '.*' \( -name '*.cu' -o -name '*.cuh' -o -name '*.c' -o -name '*.h' -o -name '*.cpp' -o -name '*.hpp' \) -print
         fi
         if [[ -d "${root}/tests/cuda" ]]; then
             find "${root}/tests/cuda" -type f ! -name '.*' \( -name '*.cu' -o -name '*.cuh' \) -print

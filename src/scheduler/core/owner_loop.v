@@ -901,10 +901,9 @@ fn (mut o OwnerLoop) run() {
 				o.alive = false
 				break
 			}
-			o.reclaim_idle_dynamic_slots()
-			// Idle: block on inbox receive, waking early for the nearest timeout_tree deadline.
+			reclaim_dl := o.reclaim_idle_dynamic_slots()
 			wait_start_ns := time.sys_mono_now()
-			next_dl := o.timeout_tree.next_deadline_ns()
+			next_dl := next_idle_wakeup_deadline_ns(o.timeout_tree.next_deadline_ns(), reclaim_dl)
 			mut cmd := OwnerCmd{}
 			mut got_cmd := false
 			if next_dl > 0 {

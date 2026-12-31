@@ -285,10 +285,11 @@ gate_6_overflow_and_coverage() {
 
 gate_7_batch_saturation() {
 	local max_batch=8
-	local ck cs detected=""
+	local ck cs detected="" dyn_enabled="false"
 	ck="$(get_json "/admin/knobs" "${TMP_DIR}/g7_knobs.json")"
 	if [[ "$ck" == "200" ]]; then
 		detected="$(jq -r '.max_batch_size // empty' "${TMP_DIR}/g7_knobs.json" 2>/dev/null || true)"
+		dyn_enabled="$(jq -r '.swarm_dynamic_batch_enabled // false' "${TMP_DIR}/g7_knobs.json" 2>/dev/null || true)"
 	fi
 	if [[ -z "$detected" ]]; then
 		cs="$(get_json "/v1/status" "${TMP_DIR}/g7_status.json")"
@@ -301,6 +302,9 @@ gate_7_batch_saturation() {
 		if (( max_batch > 32 )); then
 			max_batch=16
 		fi
+	fi
+	if [[ "$dyn_enabled" == "true" ]] && (( max_batch < 16 )); then
+		max_batch=16
 	fi
 
 	mkdir -p "${TMP_DIR}/g7"
