@@ -61,7 +61,8 @@ fn json_string_encoded_bytes(s string) i64 {
 
 pub fn is_allowed_top_key(k string) bool {
 	return k in ['model', 'inputs', 'questions', 'instructions', 'temperature', 'top_p',
-		'max_output_tokens', 'metadata', 'parallel_questions', 'stream', 'seed', 'user']
+		'max_output_tokens', 'metadata', 'parallel_questions', 'stream', 'seed', 'user',
+		'prompt_cache_key', 'prompt_cache_options', 'safety_identifier']
 }
 
 pub fn is_allowed_question_key(k string) bool {
@@ -196,6 +197,61 @@ fn validate_message_obj(msg map[string]json2.Any, path string) ?DecisionsValidat
 	return none
 }
 
+// validate_decisions_optional_top_fields strictly validates optional OpenAI/LiteLLM
+// top-level cache and safety metadata fields without altering prompt content.
+pub fn validate_decisions_optional_top_fields(root map[string]json2.Any) ?DecisionsValidationError {
+	for field in ['prompt_cache_key', 'safety_identifier'] {
+		if val_any := root[field] {
+			match val_any {
+				json2.Null {}
+				string {
+					if val_any.trim_space().len == 0 {
+						return dec_val_err('invalid_value', field, '`${field}` must be a non-empty string')
+					}
+					if val_any.len > 256 {
+						return dec_val_err('invalid_value', field, '`${field}` exceeds 256 bytes')
+					}
+				}
+				else {
+					return dec_val_err('invalid_type', field, '`${field}` must be a string or null')
+				}
+			}
+		}
+	}
+	if opts_any := root['prompt_cache_options'] {
+		match opts_any {
+			json2.Null {}
+			map[string]json2.Any {
+				if opts_any.len > 16 {
+					return dec_val_err('invalid_value', 'prompt_cache_options', '`prompt_cache_options` exceeds max 16 keys')
+				}
+				for ok, ov in opts_any {
+					if ok.trim_space().len == 0 || ok.len > 64 {
+						return dec_val_err('invalid_value', 'prompt_cache_options', '`prompt_cache_options` keys must be non-empty strings <= 64 bytes')
+					}
+					match ov {
+						json2.Null {}
+						string {
+							if ov.len > 128 {
+								return dec_val_err('invalid_value', 'prompt_cache_options',
+									'option value exceeds 128 bytes')
+							}
+						}
+						else {
+							return dec_val_err('invalid_type', 'prompt_cache_options',
+								'option value must be a string or null')
+						}
+					}
+				}
+			}
+			else {
+				return dec_val_err('invalid_type', 'prompt_cache_options', '`prompt_cache_options` must be an object or null')
+			}
+		}
+	}
+	return none
+}
+
 // validate_decisions_payload_strict enforces strict unknown-field rejection, cross-product
 // answer-count and answer-name-byte amplification caps, field-length caps, and role-aware
 // content-part semantics before any inference work is dispatched.
@@ -215,6 +271,9 @@ pub fn validate_decisions_payload_strict(raw_json string) (DecisionsValidationSu
 		if !is_allowed_top_key(k) {
 			return DecisionsValidationSummary{}, dec_val_err('unsupported_field', k, 'unsupported top-level field `${k}`')
 		}
+	}
+	if verr := validate_decisions_optional_top_fields(root) {
+		return DecisionsValidationSummary{}, verr
 	}
 
 	// 2. Optional top-level instructions cap.

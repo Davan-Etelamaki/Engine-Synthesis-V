@@ -379,7 +379,9 @@ pub fn parse_oai_decisions_questions(q_any json2.Any) ![]OaiDecisionQuestion {
 								match d_any {
 									string { desc = d_any }
 									json2.Null {}
-									else { return error('questions[${q_idx}].choices[${c_idx}].description must be a string') }
+									else {
+										return error('questions[${q_idx}].choices[${c_idx}].description must be a string')
+									}
 								}
 							}
 							choices << OaiDecisionChoice{
@@ -430,7 +432,9 @@ pub fn parse_oai_decisions_questions(q_any json2.Any) ![]OaiDecisionQuestion {
 								match lb_any {
 									string { label = lb_any }
 									json2.Null {}
-									else { return error('questions[${q_idx}].levels[${l_idx}].label must be a string') }
+									else {
+										return error('questions[${q_idx}].levels[${l_idx}].label must be a string')
+									}
 								}
 							}
 							mut desc := ''
@@ -438,7 +442,9 @@ pub fn parse_oai_decisions_questions(q_any json2.Any) ![]OaiDecisionQuestion {
 								match d_any {
 									string { desc = d_any }
 									json2.Null {}
-									else { return error('questions[${q_idx}].levels[${l_idx}].description must be a string') }
+									else {
+										return error('questions[${q_idx}].levels[${l_idx}].description must be a string')
+									}
 								}
 							}
 							if label.trim_space().len == 0 {
@@ -779,6 +785,9 @@ pub fn handle_openai_decisions(mut ctx OpenAiProtocolState, req http.Request) ht
 					'invalid_request_error', k, 'unsupported_field')
 			}
 		}
+		if verr := infra.validate_decisions_optional_top_fields(req_map) {
+			return oai_dec_err(.bad_request, verr.message, verr.err_type, verr.param, verr.code)
+		}
 	}
 
 	cfg := ctx.cfg_store.snapshot()
@@ -950,8 +959,8 @@ pub fn handle_openai_decisions(mut ctx OpenAiProtocolState, req http.Request) ht
 
 	budget := ctx.compute_budget_for_request(total_in, &contracts.SamplerParams{ max_tokens: 1 },
 		false, &infra.RequestForwardExtras{
-		is_decision_only: true
-		request_id:       dec_id
-	})
+			is_decision_only: true
+			request_id:       dec_id
+		})
 	return with_openai_budget_headers(wire.json_resp(.ok, body), budget)
 }

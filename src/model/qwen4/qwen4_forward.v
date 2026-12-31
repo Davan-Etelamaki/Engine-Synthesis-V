@@ -595,8 +595,16 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch &infra.ForwardBatch) !infra.Forw
 	} else {
 		0
 	}
-	slot_pcl := if m.slot_bank != unsafe { nil } { m.slot_bank.photon_coarse_len_for(int(slot0)) } else { 0 }
-	eff_photon_chunks_key := if slot_pcl < max_photon_chunks_key { slot_pcl } else { max_photon_chunks_key }
+	slot_pcl := if m.slot_bank != unsafe { nil } {
+		m.slot_bank.photon_coarse_len_for(int(slot0))
+	} else {
+		0
+	}
+	eff_photon_chunks_key := if slot_pcl < max_photon_chunks_key {
+		slot_pcl
+	} else {
+		max_photon_chunks_key
+	}
 	photon_active := !batch.is_prefill && !use_qsa_topk_key && m.cfg.photon_enabled && bsz == 1 && min_kv_key > 2048 && n_pages_key >= qsa_topk_n_key * 2
 		&& m.kv_bufs.photon_owner_slot == int(slot0) && m.kv_bufs.photon_k_coarse != unsafe { nil }
 		&& eff_photon_chunks_key > 0 && m.kv_bufs.qsa_topk_indices != unsafe { nil } && photon_sparse_safe
@@ -618,7 +626,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch &infra.ForwardBatch) !infra.Forw
 	} else {
 		8
 	}
-	mut can_graph := q4rt.can_use_cuda_graph_for_rows(rows, bsz, bucket, is_tree_verify, batch.dry_run, batch.image_spans.len > 0, false, async_attn_active, batch.use_cuda_graph, batch.is_prefill, m.ple_state.loaded, m.ple_state.gpu_ready, batch.candidate_token_ids.len > 0) && !m.obs_active()
+	mut can_graph := q4rt.can_use_cuda_graph_for_rows(rows, bsz, bucket, is_tree_verify, batch.dry_run, batch.image_spans.len > 0, false, async_attn_active, batch.use_cuda_graph, batch.is_prefill, m.ple_state.loaded, m.ple_state.gpu_ready, batch.candidate_token_ids.len > 0) && !m.obs_active() && !m.ephemeral_patch.active
 	mut full_graph := can_graph && passes == 1 && (bsz == 1 || rows == bsz) && rows >= 1 && rows <= full_graph_max_rows && (batch.sample_last_n <= 0 || batch.sample_last_n == rows) && !batch.dry_run && batch.temperature <= 0.0 && batch.row_samplers.len == 0 && batch.token_bitmask.len == 0 && batch.logit_bias.len == 0 && !batch.want_logprobs && !has_penalties && m.act.lm_head_w != unsafe { nil } && m.act.logits_f16 != unsafe { nil } && m.act.logits != unsafe { nil } && m.act.d_out_tokens != unsafe { nil } && !m.obs_active()
 	mut graph_guard := contracts.SharedGraphPoolGuard{}
 	mut graph_guard_decision := contracts.GraphCaptureDecision{}
@@ -641,7 +649,11 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch &infra.ForwardBatch) !infra.Forw
 			for p in batch.positions {
 				log_pos << int(p)
 			}
-			kv_bps := if head_dim > 0 && num_kv_heads > 0 { u64(num_kv_heads) * u64(head_dim) * 4 } else { u64(1) }
+			kv_bps := if head_dim > 0 && num_kv_heads > 0 {
+				u64(num_kv_heads) * u64(head_dim) * 4
+			} else {
+				u64(1)
+			}
 			_, rope_pos := m.resolve_sink_ring_step(.qsa_full_attention, log_pos, kv_bps)!
 			if m.host_kv_stager.main_sink_ring.recalled_cap > 0 {
 				m.host_kv_stager.sync_sink_ring_rehydrate_hook(i64(log_pos[0]))!
@@ -660,7 +672,13 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch &infra.ForwardBatch) !infra.Forw
 	if moe_budget_active && bsz > 1 && rows % bsz != 0 {
 		return error('qwen4_forward: moe_spec_budget requires rows(${rows}) divisible by bsz(${bsz})')
 	}
-	moe_budget_root_stride := if !moe_budget_active { 0 } else if bsz <= 1 { rows } else { rows / bsz }
+	moe_budget_root_stride := if !moe_budget_active {
+		0
+	} else if bsz <= 1 {
+		rows
+	} else {
+		rows / bsz
+	}
 	moe_budget_launch := moe_budget_active && moe_budget_root_stride > 1
 	gkey := cuda.GraphBucketKey{
 		bucket_rows:            if batch.is_prefill {
@@ -703,7 +721,11 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch &infra.ForwardBatch) !infra.Forw
 		loop_cd_enabled:        m.cfg.loop_cd_enabled
 		lm_head_screen:         !batch.is_prefill && rows >= 1 && rows <= 16 && m.cfg.lm_head_screen_enabled && m.act.lm_head_exl3 && m.act.lm_head_bpw > 4 && m.act.lm_head_screen_hi != unsafe { nil } && m.act.lm_head_screen_sc != unsafe { nil }
 		moe_conf_topk:          !batch.is_prefill && rows >= 2 && m.cfg.moe_conf_topk
-		moe_conf_thresh:        if !batch.is_prefill && rows >= 2 && m.cfg.moe_conf_topk { m.cfg.moe_conf_thresh } else { f32(0.0) }
+		moe_conf_thresh:        if !batch.is_prefill && rows >= 2 && m.cfg.moe_conf_topk {
+			m.cfg.moe_conf_thresh
+		} else {
+			f32(0.0)
+		}
 		moe_budget_tokens:      if moe_budget_launch { m.cfg.moe_spec_budget } else { 0 }
 		moe_budget_rows:        if moe_budget_launch { rows } else { 0 }
 		moe_budget_top_k:       if moe_budget_launch { top_k } else { 0 }
@@ -979,7 +1001,11 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch &infra.ForwardBatch) !infra.Forw
 						for li := m.layer_weights.len - 1; li >= 0; li-- {
 							last_lw := m.layer_weights[li]
 							if last_lw.d_gate_trellis != unsafe { nil } && last_lw.moe_router != unsafe { nil } {
-								eff_k := if last_lw.shared_expert_folded && rows <= 63 { top_k + 1 } else { top_k }
+								eff_k := if last_lw.shared_expert_folded && rows <= 63 {
+									top_k + 1
+								} else {
+									top_k
+								}
 								m.enqueue_moe_heat_readback(last_lw.idx, rows, eff_k, num_experts)!
 								break
 							}
@@ -1312,7 +1338,11 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch &infra.ForwardBatch) !infra.Forw
 		if !m.dflash.scratch_ready || m.dflash.scratch_bsz < bsz {
 			m.ensure_dflash_runtime_buffers()!
 		}
-		cap := if m.dflash.tap_cap_rows > 0 { m.dflash.tap_cap_rows } else { dflash.dflash_max_batch * 8 }
+		cap := if m.dflash.tap_cap_rows > 0 {
+			m.dflash.tap_cap_rows
+		} else {
+			dflash.dflash_max_batch * 8
+		}
 		mut eff_new := if bsz == 1 { rows } else { batch.extra_tokens }
 		mut ring_starts := []i32{len: bsz}
 		if bsz == 1 {

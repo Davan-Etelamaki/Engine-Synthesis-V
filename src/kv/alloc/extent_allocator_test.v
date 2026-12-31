@@ -4,6 +4,8 @@
 // and live wiring in HostKvStreamPool.
 module alloc
 
+import cuda
+
 fn test_extent_allocator_best_fit_split_and_tie_break() {
 	mut a := new_extent_allocator()
 	_ = a.free_extent(0, 0, 1024) or { panic(err) }
@@ -340,4 +342,275 @@ fn test_host_kv_reclaim_empty_slabs_3_slab_remap_may_write_and_hook() {
 struct PressureHookRec {
 mut:
 	seqs []u64
+}
+
+fn test_host_kv_11_slab_put_promote_evict_reclaim_cycle_and_clear() {
+	mut pool := new_host_kv_stream_pool(16, 32)
+	defer {
+		pool.free_all()
+	}
+	// Each 1920 KiB page occupies its own 2 MiB slab (128 KiB tail < 1920 KiB).
+	page_sz := 1920 * 1024
+	for i in 0 .. 11 {
+		data := []u8{len: page_sz, init: u8(0x20 + i)}
+		pool.put_page(u64(i + 1), 0, data) or { panic(err) }
+	}
+	assert pool.slabs.len == 11
+	assert pool.pages.len == 11
+	assert pool.used_host_bytes == u64(11) * u64(page_sz)
+
+	// Promote odd-indexed slabs (seq 2,4,6,8,10) so GDSF keeps them and evicts even slabs (0,2,4,6,8,10).
+	for i in [1, 3, 5, 7, 9] {
+		got := pool.get_page_tracked(u64(i + 1), 0) or { panic(err) }
+		assert got.len == page_sz && got[0] == u8(0x20 + i)
+	}
+	mut rec := &PressureHookRec{}
+	ev1, rec_b1 := pool.evict_for_pressure_with_hook(u64(6) * u64(page_sz), fn [mut rec] (seq_id u64, _ int) {
+		rec.seqs << seq_id
+	})
+	assert ev1 == 6
+	assert rec.seqs == [u64(1), 3, 5, 7, 9, 11]
+	assert rec_b1 == u64(6) * host_kv_slab_bytes
+	assert pool.slabs.len == 5
+	assert pool.pages.len == 5
+	assert pool.extent_alloc.stats().free_extents == 0
+	assert pool.free_slots.len == 0
+	assert pool.used_host_bytes == u64(5) * u64(page_sz)
+	for i in [1, 3, 5, 7, 9] {
+		got := pool.get_page(u64(i + 1), 0) or { panic(err) }
+		assert got.len == page_sz && got[0] == u8(0x20 + i)
+		entry := pool.pages[host_kv_page_key(u64(i + 1), 0)]
+		assert entry.slab_idx >= 0 && entry.slab_idx < 5
+	}
+
+	// Put 6 new slabs back (total 11 slabs), then evict everything via pressure hook.
+	for i in 11 .. 17 {
+		data := []u8{len: page_sz, init: u8(0x40 + i)}
+		pool.put_page(u64(i + 1), 0, data) or { panic(err) }
+	}
+	assert pool.slabs.len == 11
+	ev2, rec_b2 := pool.evict_for_pressure_with_hook(u64(32) * host_kv_slab_bytes, fn (_ u64, _ int) {})
+	assert ev2 == 11
+	assert rec_b2 == u64(11) * host_kv_slab_bytes
+	assert pool.slabs.len == 0
+	assert pool.pages.len == 0
+	assert pool.free_slots.len == 0
+	assert pool.extent_alloc.stats().free_extents == 0
+	assert pool.extent_alloc.stats().free_bytes == 0
+	assert pool.used_host_bytes == 0
+
+	// Second 11-slab wave using explicit remove_page + reclaim_empty_slabs + free_all clear.
+	for i in 0 .. 11 {
+		data := []u8{len: page_sz, init: u8(0x60 + i)}
+		pool.put_page(u64(100 + i), 0, data) or { panic(err) }
+	}
+	assert pool.slabs.len == 11
+	for i in 0 .. 11 {
+		assert pool.remove_page(u64(100 + i), 0)
+	}
+	assert pool.extent_alloc.stats().free_extents == 11
+	rs, rb := pool.reclaim_empty_slabs()
+	assert rs == 11 && rb == u64(11) * host_kv_slab_bytes
+	pool.free_all()
+	assert pool.slabs.len == 0
+	assert pool.pages.len == 0
+	assert pool.free_slots.len == 0
+	st := pool.extent_alloc.stats()
+	assert st.free_extents == 0 && st.free_bytes == 0 && st.active_reserves == 0
+	assert pool.used_host_bytes == 0
+	assert pool.swap_stored_bytes == 0
+}
+
+fn test_host_kv_corrupt_extent_bounds_and_retire_latching() {
+	page_sz := 1920 * 1024
+
+	// (a) Corrupt free extent bounds on a surviving slab latches may_write=false and drops bad extent.
+	mut p_surv := new_host_kv_stream_pool(4, 16)
+	defer {
+		p_surv.free_all()
+	}
+	p_surv.put_page(1, 0, []u8{len: page_sz, init: u8(0x11)}) or { panic(err) }
+	p_surv.put_page(2, 0, []u8{len: page_sz, init: u8(0x22)}) or { panic(err) }
+	assert p_surv.remove_page(2, 0)
+	_ = p_surv.extent_alloc.free_extent(0, host_kv_slab_bytes, 64) or { panic(err) }
+	assert p_surv.extent_alloc.may_write
+	rs1, rb1 := p_surv.reclaim_empty_slabs()
+	assert rs1 == 1 && rb1 == host_kv_slab_bytes
+	assert !p_surv.extent_alloc.may_write
+	assert p_surv.extent_alloc.stats().free_extents == 0
+
+	// (b) Corrupt free extent bounds on a reclaimed slab latches may_write=false.
+	mut p_recl := new_host_kv_stream_pool(4, 16)
+	defer {
+		p_recl.free_all()
+	}
+	p_recl.put_page(1, 0, []u8{len: page_sz, init: u8(0x33)}) or { panic(err) }
+	p_recl.put_page(2, 0, []u8{len: page_sz, init: u8(0x44)}) or { panic(err) }
+	assert p_recl.remove_page(2, 0)
+	_ = p_recl.extent_alloc.free_extent(1, host_kv_slab_bytes, 64) or { panic(err) }
+	assert p_recl.extent_alloc.may_write
+	rs2, rb2 := p_recl.reclaim_empty_slabs()
+	assert rs2 == 1 && rb2 == host_kv_slab_bytes
+	assert !p_recl.extent_alloc.may_write
+
+	// (c) retire_replaced_extent latches on negative length and on overlapping free_extent error.
+	mut p_ret := new_host_kv_stream_pool(4, 16)
+	defer {
+		p_ret.free_all()
+	}
+	p_ret.put_page(1, 0, []u8{len: 1024, init: u8(0x55)}) or { panic(err) }
+	p_ret.retire_replaced_extent(0, 0, -1, false)
+	assert !p_ret.extent_alloc.may_write
+	assert p_ret.used_host_bytes == 1024
+	p_ret.extent_alloc.reset()
+	assert p_ret.extent_alloc.may_write
+	p_ret.retire_replaced_extent(0, 0, 512, false)
+	assert p_ret.extent_alloc.may_write
+	p_ret.retire_replaced_extent(0, 256, 512, false)
+	assert !p_ret.extent_alloc.may_write
+
+	// (d) remove_page_locked latches on negative stored length, leaves used_host_bytes intact, and clears swap_stored_bytes.
+	mut p_rm := new_host_kv_stream_pool(4, 16)
+	defer {
+		p_rm.free_all()
+	}
+	p_rm.put_page(1, 0, []u8{len: 256, init: u8(0x66)}) or { panic(err) }
+	k1 := host_kv_page_key(1, 0)
+	p_rm.pages[k1] = HostPageEntry{
+		...p_rm.pages[k1]
+		length: -4
+	}
+	assert p_rm.remove_page(1, 0)
+	assert !p_rm.extent_alloc.may_write
+	assert p_rm.used_host_bytes == 256
+	p_rm.swap_stored_bytes = 128
+	p_rm.free_all()
+	assert p_rm.swap_stored_bytes == 0
+}
+
+@[heap]
+struct QuarantineDrainRec {
+mut:
+	sync_calls        int
+	freed             []voidptr
+	fail_stream       cuda.Stream
+	fail_all          bool
+	pool_ref          &HostKvStreamPool = unsafe { nil }
+	saw_unlocked_stat bool
+	concurrent_enq_ok int
+	concurrent_enq_no bool
+	did_concurrent    bool
+	did_free_all_chk  bool
+}
+
+fn test_host_kv_pinned_quarantine_cap_dedup_retry_and_drain() {
+	mut pool := new_host_kv_stream_pool(4, 16)
+	defer {
+		pool.free_all()
+	}
+	stream_ok := unsafe { cuda.Stream(u64(0xA00)) }
+	stream_fail := unsafe { cuda.Stream(u64(0xB00)) }
+
+	// Enqueue up to cap across two streams, reject duplicates, overflow, and nil.
+	for i in 0 .. host_kv_max_quarantined_pinned {
+		ptr := unsafe { voidptr(u64(0x10000 + i * 16)) }
+		st := if i < 32 { stream_ok } else { stream_fail }
+		assert pool.enqueue_quarantined_pinned_locked(ptr, 64, st, false)
+	}
+	assert pool.quarantined_pinned.len == host_kv_max_quarantined_pinned
+	assert !pool.enqueue_quarantined_pinned_locked(unsafe { voidptr(u64(0x10000)) }, 64, stream_ok, false)
+	assert !pool.enqueue_quarantined_pinned_locked(unsafe { voidptr(u64(0x90000)) }, 64, stream_ok, false)
+	assert !pool.enqueue_quarantined_pinned_locked(unsafe { nil }, 64, stream_ok, false)
+	assert pool.quarantined_pinned.len == host_kv_max_quarantined_pinned
+
+	// (a) Partial sync failure + per-pass memoization + (b) p.mu unlocked during sync_fn.
+	mut rec := &QuarantineDrainRec{
+		fail_stream: stream_fail
+		pool_ref:    &pool
+	}
+	freed0 := pool.drain_quarantined_pinned_with_sync(fn [mut rec] (s cuda.Stream) int {
+		rec.sync_calls++
+		// Calling pool.stats() inside sync_fn proves p.mu is NOT held across sync.
+		st := rec.pool_ref.stats()
+		if st.stored_pages == 0 {
+			rec.saw_unlocked_stat = true
+		}
+		return if rec.fail_all || s == rec.fail_stream { 1 } else { 0 }
+	}, fn [mut rec] (p voidptr) {
+		rec.freed << p
+	})
+	assert rec.sync_calls == 2, 'expected memoized 1 sync per unique stream, got ${rec.sync_calls}'
+	assert rec.saw_unlocked_stat
+	assert freed0 == 32
+	assert rec.freed.len == 32
+	assert pool.quarantined_pinned.len == 32
+	assert pool.quarantined_in_flight == 0
+
+	// (d) Concurrent enqueue during drain respects quarantined_in_flight cap and never drops still_pending.
+	for i in 0 .. 18 {
+		ptr := unsafe { voidptr(u64(0x20000 + i * 16)) }
+		assert pool.enqueue_quarantined_pinned_locked(ptr, 64, stream_fail, false)
+	}
+	assert pool.quarantined_pinned.len == 50
+	rec.sync_calls = 0
+	rec.fail_all = true
+	freed_conc := pool.drain_quarantined_pinned_with_sync(fn [mut rec] (_ cuda.Stream) int {
+		rec.sync_calls++
+		if !rec.did_concurrent {
+			rec.did_concurrent = true
+			rec.pool_ref.mu.@lock()
+			assert rec.pool_ref.quarantined_in_flight == 50
+			for j in 0 .. 14 {
+				nptr := unsafe { voidptr(u64(0x30000 + j * 16)) }
+				if rec.pool_ref.enqueue_quarantined_pinned_locked(nptr, 64, rec.fail_stream, false) {
+					rec.concurrent_enq_ok++
+				}
+			}
+			// 65th total (14 queued + 50 in flight + 1) must be rejected while preserving in-flight slots.
+			rec.concurrent_enq_no = !rec.pool_ref.enqueue_quarantined_pinned_locked(unsafe { voidptr(u64(0x40000)) },
+				64, rec.fail_stream, false)
+			rec.pool_ref.mu.unlock()
+		}
+		return 1
+	}, fn [mut rec] (p voidptr) {
+		rec.freed << p
+	})
+	assert freed_conc == 0
+	assert rec.sync_calls == 1
+	assert rec.concurrent_enq_ok == 14
+	assert rec.concurrent_enq_no
+	assert pool.quarantined_in_flight == 0
+	assert pool.quarantined_pinned.len == host_kv_max_quarantined_pinned
+
+	// (c) free_all() retains in-flight/quarantined entries on persistent failure (never wipes tracking).
+	rec.sync_calls = 0
+	freed_hold := pool.drain_quarantined_pinned_with_sync(fn [mut rec] (_ cuda.Stream) int {
+		rec.sync_calls++
+		if !rec.did_free_all_chk {
+			rec.did_free_all_chk = true
+			rec.pool_ref.free_all()
+		}
+		return 1
+	}, fn [mut rec] (p voidptr) {
+		rec.freed << p
+	})
+	assert freed_hold == 0
+	assert pool.quarantined_pinned.len == host_kv_max_quarantined_pinned
+	assert pool.quarantined_in_flight == 0
+
+	// Subsequent drain succeeds -> frees all 64 remaining quarantined buffers exactly once.
+	rec.fail_all = false
+	rec.fail_stream = unsafe { nil }
+	rec.sync_calls = 0
+	freed1 := pool.drain_quarantined_pinned_with_sync(fn [mut rec] (_ cuda.Stream) int {
+		rec.sync_calls++
+		return 0
+	}, fn [mut rec] (p voidptr) {
+		rec.freed << p
+	})
+	assert rec.sync_calls == 1
+	assert freed1 == host_kv_max_quarantined_pinned
+	assert rec.freed.len == 32 + host_kv_max_quarantined_pinned
+	assert pool.quarantined_pinned.len == 0
+	assert pool.quarantined_in_flight == 0
 }

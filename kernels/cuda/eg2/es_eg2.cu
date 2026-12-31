@@ -11,6 +11,7 @@
 
 #include "es_kernels/eg2.h"
 #include "gemv/dense_nvfp4/gemv_common.cuh"
+#include "common/es_stream_scratch.cuh"
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -21,43 +22,294 @@
 
 namespace {
 
-static constexpr int kEg2MaxStreams = 32;
+static constexpr int kEg2MaxStreams = es_internal::kEsMaxStreams;
 struct Eg2CublasSlot {
     bool valid = false;
+    bool pinned_by_graph = false;
     cudaStream_t stream = nullptr;
+    std::mutex mu;
     cublasHandle_t handle = nullptr;
 };
-static std::mutex g_eg2_cublas_mu;
-static Eg2CublasSlot g_eg2_cublas_slots[16][kEg2MaxStreams] = {};
+struct Eg2CublasDeferredHandle {
+    int dev = -1;
+    cublasHandle_t handle = nullptr;
+};
+struct Eg2CublasTable {
+    std::mutex mu;
+    Eg2CublasSlot slots[es_internal::kEsMaxDevices][kEg2MaxStreams] = {};
+    Eg2CublasDeferredHandle deferred[es_internal::kEsMaxDevices * kEg2MaxStreams] = {};
+    int deferred_count = 0;
+};
 
-static cublasHandle_t eg2_get_cublas_locked(int dev, cudaStream_t stream) {
-    if (dev < 0 || dev >= 16) return nullptr;
+// Intentionally leak-on-exit (no static destructor CUDA runtime calls) to avoid
+// static-destruction-order crashes after CUDA driver shutdown; stream churn is
+// reclaimed by eg2_cublas_on_release via es_register_stream_release_cb().
+static Eg2CublasTable& eg2_cublas_table() {
+    static Eg2CublasTable* tbl = new Eg2CublasTable();
+    return *tbl;
+}
+
+static void eg2_cublas_destroy_handles(int target_dev, const cublasHandle_t* handles, int count) {
+    for (int i = 0; i < count; ++i) {
+        if (!handles[i]) continue;
+        cublasStatus_t dst = cublasDestroy(handles[i]);
+        if (dst != CUBLAS_STATUS_SUCCESS) {
+            fprintf(stderr, "eg2_cublas: cublasDestroy failed on dev=%d status=%d\n",
+                    target_dev, (int)dst);
+        }
+    }
+}
+
+static void eg2_cublas_drain_deferred(int dev) {
+    if (dev < 0 || dev >= es_internal::kEsMaxDevices) return;
+    if (es_internal::es_dev_active_captured_graphs(dev) > 0) return;
+    auto& tbl = eg2_cublas_table();
+    cublasHandle_t to_destroy[es_internal::kEsMaxDevices * kEg2MaxStreams];
+    int n_destroy = 0;
+    {
+        std::lock_guard<std::mutex> lock(tbl.mu);
+        for (int i = 0; i < tbl.deferred_count; ) {
+            if (tbl.deferred[i].dev == dev) {
+                to_destroy[n_destroy++] = tbl.deferred[i].handle;
+                tbl.deferred[i] = tbl.deferred[--tbl.deferred_count];
+                tbl.deferred[tbl.deferred_count] = {};
+            } else {
+                ++i;
+            }
+        }
+    }
+    if (n_destroy == 0) return;
+    int prev_dev = -1;
+    bool switched = false;
+    if (cudaGetDevice(&prev_dev) != cudaSuccess) {
+        fprintf(stderr, "eg2_cublas_drain_deferred: cudaGetDevice failed for dev=%d; deferring %d handle(s)\n",
+                dev, n_destroy);
+        (void)cudaGetLastError();
+        std::lock_guard<std::mutex> lock(tbl.mu);
+        for (int i = 0; i < n_destroy; ++i) {
+            if (tbl.deferred_count < es_internal::kEsMaxDevices * kEg2MaxStreams) {
+                tbl.deferred[tbl.deferred_count++] = {dev, to_destroy[i]};
+            } else {
+                fprintf(stderr, "eg2_cublas_drain_deferred: deferred table full on dev=%d\n", dev);
+            }
+        }
+        return;
+    }
+    if (prev_dev != dev) {
+        if (cudaSetDevice(dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            std::lock_guard<std::mutex> lock(tbl.mu);
+            for (int i = 0; i < n_destroy; ++i) {
+                if (tbl.deferred_count < es_internal::kEsMaxDevices * kEg2MaxStreams) {
+                    tbl.deferred[tbl.deferred_count++] = {dev, to_destroy[i]};
+                } else {
+                    fprintf(stderr, "eg2_cublas_drain_deferred: deferred table full on dev=%d\n", dev);
+                }
+            }
+            return;
+        }
+        switched = true;
+    }
+    cudaError_t sync_err = cudaDeviceSynchronize();
+    if (sync_err != cudaSuccess) {
+        fprintf(stderr, "eg2_cublas_drain_deferred: cudaDeviceSynchronize failed on dev=%d: %s\n",
+                dev, cudaGetErrorString(sync_err));
+        (void)cudaGetLastError();
+        std::lock_guard<std::mutex> lock(tbl.mu);
+        for (int i = 0; i < n_destroy; ++i) {
+            if (tbl.deferred_count < es_internal::kEsMaxDevices * kEg2MaxStreams) {
+                tbl.deferred[tbl.deferred_count++] = {dev, to_destroy[i]};
+            } else {
+                fprintf(stderr, "eg2_cublas_drain_deferred: deferred table full on dev=%d\n", dev);
+            }
+        }
+    } else {
+        eg2_cublas_destroy_handles(dev, to_destroy, n_destroy);
+    }
+    if (switched) (void)cudaSetDevice(prev_dev);
+}
+
+static void eg2_cublas_on_unpin(int dev, cudaStream_t s) {
+    if (dev < 0 || dev >= es_internal::kEsMaxDevices) return;
+    auto& tbl = eg2_cublas_table();
+    {
+        std::lock_guard<std::mutex> lock(tbl.mu);
+        for (int i = 0; i < kEg2MaxStreams; ++i) {
+            Eg2CublasSlot& sl = tbl.slots[dev][i];
+            if (!sl.valid || sl.stream != s) continue;
+            std::lock_guard<std::mutex> slock(sl.mu);
+            sl.pinned_by_graph = false;
+        }
+    }
+    eg2_cublas_drain_deferred(dev);
+}
+
+static void eg2_cublas_on_release(int cur_dev, cudaStream_t s) {
+    auto& tbl = eg2_cublas_table();
+    int target_dev = -1;
+    int other_match_devs = 0;
+    {
+        std::lock_guard<std::mutex> lock(tbl.mu);
+        if (cur_dev >= 0 && cur_dev < es_internal::kEsMaxDevices) {
+            for (int i = 0; i < kEg2MaxStreams; ++i) {
+                if (tbl.slots[cur_dev][i].valid && tbl.slots[cur_dev][i].stream == s) {
+                    target_dev = cur_dev;
+                    break;
+                }
+            }
+        }
+        if (target_dev < 0) {
+            for (int dev = 0; dev < es_internal::kEsMaxDevices; ++dev) {
+                bool found = false;
+                for (int i = 0; i < kEg2MaxStreams; ++i) {
+                    if (tbl.slots[dev][i].valid && tbl.slots[dev][i].stream == s) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (found) {
+                    if (target_dev < 0) target_dev = dev;
+                    else ++other_match_devs;
+                }
+            }
+        }
+    }
+    if (target_dev < 0) return;
+    if (other_match_devs > 0) {
+        fprintf(stderr,
+                "eg2_cublas_on_release: WARN %d additional device(s) hold matching stream=%p; releasing dev=%d\n",
+                other_match_devs, (void*)s, target_dev);
+    }
+
+    int prev_dev = cur_dev;
+    bool switched = false;
+    if (target_dev != cur_dev) {
+        if (cudaSetDevice(target_dev) != cudaSuccess) {
+            fprintf(stderr, "eg2_cublas_on_release: cudaSetDevice(%d) failed\n", target_dev);
+            (void)cudaGetLastError();
+            return;
+        }
+        switched = (prev_dev >= 0 && prev_dev < es_internal::kEsMaxDevices);
+    }
+
+    bool capturing = false;
+    if (!es_internal::es_stream_capture_query(s, &capturing) || capturing) {
+        if (switched) (void)cudaSetDevice(prev_dev);
+        return;
+    }
+
+    const int32_t dev_active = es_internal::es_dev_active_captured_graphs(target_dev);
+    cublasHandle_t to_destroy[kEg2MaxStreams];
+    int n_destroy = 0;
+    {
+        std::lock_guard<std::mutex> lock(tbl.mu);
+        for (int i = 0; i < kEg2MaxStreams; ++i) {
+            Eg2CublasSlot& sl = tbl.slots[target_dev][i];
+            if (!sl.valid || sl.stream != s) continue;
+            std::lock_guard<std::mutex> slock(sl.mu);
+            if (sl.pinned_by_graph) {
+                fprintf(stderr,
+                        "eg2_cublas_on_release: skipping slot=%d dev=%d (pinned_by_graph=true, dev_active=%d)\n",
+                        i, target_dev, dev_active);
+                continue;
+            }
+            if (sl.handle && n_destroy < kEg2MaxStreams) {
+                to_destroy[n_destroy++] = sl.handle;
+            }
+            sl.handle = nullptr;
+            sl.stream = nullptr;
+            sl.pinned_by_graph = false;
+            sl.valid = false;
+        }
+    }
+    if (n_destroy == 0) {
+        if (switched) (void)cudaSetDevice(prev_dev);
+        return;
+    }
+
+    cudaError_t sync_err = cudaStreamSynchronize(s);
+    if (sync_err != cudaSuccess) {
+        fprintf(stderr,
+                "eg2_cublas_on_release: cudaStreamSynchronize failed on dev=%d (%s); deferring %d handle(s)\n",
+                target_dev, cudaGetErrorString(sync_err), n_destroy);
+        (void)cudaGetLastError();
+        std::lock_guard<std::mutex> lock(tbl.mu);
+        for (int i = 0; i < n_destroy; ++i) {
+            if (tbl.deferred_count < es_internal::kEsMaxDevices * kEg2MaxStreams) {
+                tbl.deferred[tbl.deferred_count++] = {target_dev, to_destroy[i]};
+            } else {
+                fprintf(stderr, "eg2_cublas_on_release: deferred table full on dev=%d\n", target_dev);
+            }
+        }
+        if (switched) (void)cudaSetDevice(prev_dev);
+        return;
+    }
+
+    eg2_cublas_destroy_handles(target_dev, to_destroy, n_destroy);
+    if (switched) (void)cudaSetDevice(prev_dev);
+    if (dev_active == 0) {
+        eg2_cublas_drain_deferred(target_dev);
+    }
+}
+
+static bool ensure_eg2_cublas_callbacks_registered() {
+    static std::atomic<bool> s_reg{false};
+    if (s_reg.load(std::memory_order_acquire)) return true;
+    const bool u = es_internal::es_register_stream_graph_unpin_cb(&eg2_cublas_on_unpin);
+    const bool r = es_internal::es_register_stream_release_cb(&eg2_cublas_on_release);
+    if (u && r) {
+        s_reg.store(true, std::memory_order_release);
+        return true;
+    }
+    fprintf(stderr, "eg2_cublas: callback registration failed (unpin=%d release=%d)\n",
+            (int)u, (int)r);
+    return false;
+}
+
+static Eg2CublasSlot* eg2_get_cublas_slot_locked(
+    Eg2CublasTable& tbl, int dev, cudaStream_t stream, bool capturing) {
+    if (dev < 0 || dev >= es_internal::kEsMaxDevices) return nullptr;
     int free_idx = -1;
     for (int i = 0; i < kEg2MaxStreams; ++i) {
-        if (g_eg2_cublas_slots[dev][i].valid && g_eg2_cublas_slots[dev][i].stream == stream) {
-            return g_eg2_cublas_slots[dev][i].handle;
+        Eg2CublasSlot& sl = tbl.slots[dev][i];
+        if (sl.valid && sl.stream == stream) {
+            if (capturing) sl.pinned_by_graph = true;
+            return &sl;
         }
-        if (!g_eg2_cublas_slots[dev][i].valid && free_idx < 0) {
+        if (!sl.valid && free_idx < 0) {
             free_idx = i;
         }
     }
-    if (free_idx < 0) {
-        // Table full: fail-safe to nullptr so caller runs the stream-isolated GEMV fallback.
+    if (capturing || free_idx < 0) {
+        // Capturing or table full: fail-safe to nullptr so caller runs the stream-isolated GEMV fallback.
         return nullptr;
     }
     cublasHandle_t h = nullptr;
     if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
         return nullptr;
     }
-    cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
-    if (cublasSetStream(h, stream) != CUBLAS_STATUS_SUCCESS) {
-        cublasDestroy(h);
+    cublasStatus_t mst = cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
+    if (mst != CUBLAS_STATUS_SUCCESS) {
+        fprintf(stderr, "eg2_get_cublas_slot_locked: cublasSetMathMode failed on dev=%d status=%d\n",
+                dev, (int)mst);
+    }
+    cublasStatus_t sst = cublasSetStream(h, stream);
+    if (sst != CUBLAS_STATUS_SUCCESS) {
+        fprintf(stderr, "eg2_get_cublas_slot_locked: cublasSetStream failed on dev=%d status=%d\n",
+                dev, (int)sst);
+        cublasStatus_t dst = cublasDestroy(h);
+        if (dst != CUBLAS_STATUS_SUCCESS) {
+            fprintf(stderr, "eg2_get_cublas_slot_locked: cublasDestroy failed on dev=%d status=%d\n",
+                    dev, (int)dst);
+        }
         return nullptr;
     }
-    g_eg2_cublas_slots[dev][free_idx].valid = true;
-    g_eg2_cublas_slots[dev][free_idx].stream = stream;
-    g_eg2_cublas_slots[dev][free_idx].handle = h;
-    return h;
+    Eg2CublasSlot& sl = tbl.slots[dev][free_idx];
+    sl.valid = true;
+    sl.pinned_by_graph = false;
+    sl.stream = stream;
+    sl.handle = h;
+    return &sl;
 }
 
 // Warp-per-row FP32 GEMV/GEMM fallback (used for rows==1 or if cuBLAS is unavailable).
@@ -552,28 +804,32 @@ int es_eg2_gemm_f32(
 
     if (rows >= 2) {
         int dev = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess) {
-            cublasHandle_t h = nullptr;
-            {
-                std::lock_guard<std::mutex> lock(g_eg2_cublas_mu);
-                h = eg2_get_cublas_locked(dev, stream);
-            }
-            if (h) {
-                // Row-major Y[rows, out_dim] = X[rows, in_dim] @ W[out_dim, in_dim]^T
-                // <=> Col-major Y^T[out_dim, rows] = W[out_dim, in_dim] @ X^T[in_dim, rows].
-                const float alpha = 1.0f;
-                const float beta = 0.0f;
-                cublasStatus_t st = cublasSgemm(
-                    h,
-                    CUBLAS_OP_T, CUBLAS_OP_N,
-                    out_dim, rows, in_dim,
-                    &alpha,
-                    w, in_dim,
-                    x, in_dim,
-                    &beta,
-                    y, out_dim);
-                if (st == CUBLAS_STATUS_SUCCESS) {
-                    return 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < es_internal::kEsMaxDevices) {
+            bool capturing = false;
+            if (ensure_eg2_cublas_callbacks_registered() &&
+                es_internal::es_stream_capture_query(stream, &capturing)) {
+                auto& tbl = eg2_cublas_table();
+                std::unique_lock<std::mutex> tlock(tbl.mu);
+                Eg2CublasSlot* sl = eg2_get_cublas_slot_locked(tbl, dev, stream, capturing);
+                if (sl && sl->handle) {
+                    std::lock_guard<std::mutex> slock(sl->mu);
+                    tlock.unlock();
+                    // Row-major Y[rows, out_dim] = X[rows, in_dim] @ W[out_dim, in_dim]^T
+                    // <=> Col-major Y^T[out_dim, rows] = W[out_dim, in_dim] @ X^T[in_dim, rows].
+                    const float alpha = 1.0f;
+                    const float beta = 0.0f;
+                    cublasStatus_t st = cublasSgemm(
+                        sl->handle,
+                        CUBLAS_OP_T, CUBLAS_OP_N,
+                        out_dim, rows, in_dim,
+                        &alpha,
+                        w, in_dim,
+                        x, in_dim,
+                        &beta,
+                        y, out_dim);
+                    if (st == CUBLAS_STATUS_SUCCESS) {
+                        return 0;
+                    }
                 }
             }
         }
@@ -803,4 +1059,9 @@ extern "C" int es_eg2_dequant_exl3_had_f32(
         case 8: return dispatch_eg2_dequant_cb<8>(trellis, suh_h, svh_h, w_out_f32, k_dim, n_dim, cb, stream);
         default: return (int)cudaErrorInvalidValue;
     }
+}
+
+extern "C" void es_eg2_release_stream(es_stream_t stream) {
+    if (!stream) return;
+    es_internal::es_run_stream_cleanups(reinterpret_cast<cudaStream_t>(stream));
 }

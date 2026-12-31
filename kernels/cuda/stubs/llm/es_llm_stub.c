@@ -903,8 +903,11 @@ int es_dflash2_kv_ring_append_multi_bf16(
     return ES_ERR_UNSUPPORTED;
 }
 
+extern void es_eg2_release_stream(es_stream_t stream);
+
 void es_cublas_release_stream(es_stream_t stream) {
-    (void)stream;
+    if (!stream) return;
+    es_eg2_release_stream(stream);
 }
 
 #if defined(__GNUC__) || defined(__clang__)

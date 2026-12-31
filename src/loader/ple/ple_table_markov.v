@@ -26,32 +26,35 @@ pub fn (mut p PleTable) update_markov(prev_tok u32, next_tok u32) {
 			break
 		}
 	}
-	mut cmap := if prev_tok in p.markov_counts {
-		unsafe { p.markov_counts[prev_tok].clone() }
-	} else {
-		map[u32]u32{}
+	if prev_tok !in p.markov_counts {
+		p.markov_counts[prev_tok] = map[u32]u32{}
 	}
-	if next_tok !in cmap && cmap.len >= markov_max_succ_per_key {
+	if next_tok !in p.markov_counts[prev_tok]
+		&& p.markov_counts[prev_tok].len >= markov_max_succ_per_key {
 		mut min_tok := u32(0)
 		mut min_cnt := u32(0xffffffff)
 		mut found := false
-		for tok, cnt in cmap {
-			if !found || cnt < min_cnt {
+		for tok, cnt in p.markov_counts[prev_tok] {
+			if !found || cnt < min_cnt || (cnt == min_cnt && tok < min_tok) {
 				min_tok = tok
 				min_cnt = cnt
 				found = true
 			}
 		}
 		if found {
-			cmap.delete(min_tok)
+			p.markov_counts[prev_tok].delete(min_tok)
 		}
 	}
-	cmap[next_tok] = (cmap[next_tok] or { u32(0) }) + 1
-	p.markov_counts[prev_tok] = cmap.clone()
+	cur_cnt := p.markov_counts[prev_tok][next_tok] or { u32(0) }
+	p.markov_counts[prev_tok][next_tok] = if cur_cnt < u32(0xffffffff) {
+		cur_cnt + 1
+	} else {
+		cur_cnt
+	}
 
 	// Recompute top-4 highest-frequency successors
-	mut pairs := []MarkovPair{cap: cmap.len}
-	for tok, cnt in cmap {
+	mut pairs := []MarkovPair{cap: p.markov_counts[prev_tok].len}
+	for tok, cnt in p.markov_counts[prev_tok] {
 		pairs << MarkovPair{
 			cnt: cnt
 			tok: tok
@@ -87,5 +90,6 @@ pub fn (p &PleTable) predict_top4(prev_tok u32) []u32 {
 			p.state_mu.unlock()
 		}
 	}
-	return p.markov_top[prev_tok] or { []u32{} }
+	top := p.markov_top[prev_tok] or { return []u32{} }
+	return top.clone()
 }

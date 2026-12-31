@@ -1,4 +1,4 @@
-module storage
+module range_cache
 
 import sync
 
@@ -20,15 +20,15 @@ pub:
 
 pub struct RangeCacheStats {
 pub:
-	used_bytes    u64
-	max_bytes     u64
-	key_count     int
-	span_count    int
-	hits          u64
-	partial_hits  u64
-	misses        u64
-	evictions     u64
-	stale_decays  u64
+	used_bytes   u64
+	max_bytes    u64
+	key_count    int
+	span_count   int
+	hits         u64
+	partial_hits u64
+	misses       u64
+	evictions    u64
+	stale_decays u64
 }
 
 struct CachedSpan {
@@ -61,7 +61,11 @@ mut:
 }
 
 pub fn new_range_read_cache(cfg RangeCacheConfig) RangeReadCache {
-	max_b := if cfg.max_total_bytes > 0 { cfg.max_total_bytes } else { range_cache_default_max_bytes }
+	max_b := if cfg.max_total_bytes > 0 {
+		cfg.max_total_bytes
+	} else {
+		range_cache_default_max_bytes
+	}
 	max_s := if cfg.max_spans_per_key > 0 {
 		cfg.max_spans_per_key
 	} else {
@@ -255,7 +259,7 @@ pub fn (mut c RangeReadCache) put(key string, start u64, data []u8) ! {
 }
 
 fn (c &RangeReadCache) compute_missing_locked(key string, start u64, end u64) []ByteSpan {
-	spans := c.keys[key] or { return [ByteSpan{start: start, end: end}] }
+	spans := c.keys[key] or { return [ByteSpan{ start: start, end: end }] }
 	mut missing := []ByteSpan{}
 	mut cursor := start
 	for sp in spans {

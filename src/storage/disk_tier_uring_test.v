@@ -153,7 +153,7 @@ fn test_shared_persistent_io_uring_cross_thread_no_teardown() {
 	p1 := []u8{len: 4096, init: u8((index * 3 + 9) & 0xff)}
 	dt.put_page(u64(303), p1) or { panic(err) }
 
-	pages_main, used_main := dt.read_pages_batch_uring([u64(303)])
+	pages_main, used_main := dt.read_pages_batch_uring([u64(303)], []u64{})
 	assert pages_main == [p1]
 	fd_main := dt.uring.fd
 	flags_main := dt.uring.flags_used
@@ -167,7 +167,7 @@ fn test_shared_persistent_io_uring_cross_thread_no_teardown() {
 	dt_ptr := &dt
 	worker := spawn fn [dt_ptr, p1] () (bool, int, u32) {
 		mut d := unsafe { dt_ptr }
-		pages_w, used_w := d.read_pages_batch_uring([u64(303)])
+		pages_w, used_w := d.read_pages_batch_uring([u64(303)], []u64{})
 		assert pages_w == [p1]
 		return used_w, d.uring.fd, d.uring.flags_used
 	}()
@@ -190,7 +190,7 @@ fn test_persistent_io_uring_ring_reuse_and_close() {
 	dt.put_page(u64(101), p1) or { panic(err) }
 	dt.put_page(u64(202), p2) or { panic(err) }
 
-	pages1, used1 := dt.read_pages_batch_uring([u64(101), u64(202)])
+	pages1, used1 := dt.read_pages_batch_uring([u64(101), u64(202)], []u64{})
 	assert pages1.len == 2
 	assert pages1[0] == p1
 	assert pages1[1] == p2
@@ -201,7 +201,7 @@ fn test_persistent_io_uring_ring_reuse_and_close() {
 		assert dt.uring.flags_used == uring_setup_coop_taskrun || dt.uring.flags_used == 0
 	}
 
-	pages2, used2 := dt.read_pages_batch_uring([u64(202), u64(101)])
+	pages2, used2 := dt.read_pages_batch_uring([u64(202), u64(101)], []u64{})
 	assert pages2.len == 2
 	assert pages2[0] == p2
 	assert pages2[1] == p1

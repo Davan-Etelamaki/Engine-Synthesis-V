@@ -12,6 +12,13 @@ pub const host_kv_slab_bytes = u64(2 * 1024 * 1024)
 pub const host_kv_default_max_bytes = u64(256 * 1024 * 1024)
 pub const elastic_vmm_slab_bytes = u64(2 * 1024 * 1024)
 const elastic_vmm_synthetic_zero_handle = u64(0x7a65726f50616765)
+const host_kv_max_quarantined_pinned = 64
+
+struct QuarantinedPinnedBuf {
+	ptr    voidptr
+	bytes  u64
+	stream cuda.Stream
+}
 
 @[inline]
 pub fn host_kv_page_key(seq_id u64, page_idx int) u64 {
@@ -261,7 +268,9 @@ pub mut:
 	swap_bypass_puts         u64
 	swap_stored_bytes        u64
 mut:
-	mu &sync.Mutex = sync.new_mutex()
+	mu                    &sync.Mutex = sync.new_mutex()
+	quarantined_pinned    []QuarantinedPinnedBuf
+	quarantined_in_flight int
 }
 
 pub fn new_host_kv_stream_pool(resident_budget_pages int, max_host_mb int) HostKvStreamPool {
@@ -430,8 +439,88 @@ fn (mut p HostKvStreamPool) record_swap_put(stored_len u64, is_compressed bool, 
 	}
 }
 
+fn (mut p HostKvStreamPool) enqueue_quarantined_pinned_locked(ptr voidptr, bytes u64, stream cuda.Stream, reserved bool) bool {
+	if ptr == unsafe { nil } {
+		return false
+	}
+	for existing in p.quarantined_pinned {
+		if existing.ptr == ptr {
+			return false
+		}
+	}
+	if !reserved && p.quarantined_pinned.len + p.quarantined_in_flight >= host_kv_max_quarantined_pinned {
+		eprintln('[host_kv_stream] ERROR: pinned quarantine full (${host_kv_max_quarantined_pinned}); retaining untracked buffer (${bytes}B) without free to prevent DMA UAF')
+		return false
+	}
+	p.quarantined_pinned << QuarantinedPinnedBuf{
+		ptr:    ptr
+		bytes:  bytes
+		stream: stream
+	}
+	return true
+}
+
+fn (mut p HostKvStreamPool) drain_quarantined_pinned_with_sync(sync_fn fn (cuda.Stream) int, free_fn fn (voidptr)) int {
+	p.mu.@lock()
+	if p.quarantined_pinned.len == 0 {
+		p.mu.unlock()
+		return 0
+	}
+	pending := p.quarantined_pinned
+	p.quarantined_pinned = []QuarantinedPinnedBuf{}
+	p.quarantined_in_flight += pending.len
+	p.mu.unlock()
+	mut freed := 0
+	mut still_pending := []QuarantinedPinnedBuf{}
+	mut stream_rc_cache := map[u64]int{}
+	for q in pending {
+		if q.ptr == unsafe { nil } {
+			continue
+		}
+		skey := u64(q.stream)
+		mut rc := 0
+		if cached := stream_rc_cache[skey] {
+			rc = cached
+		} else {
+			rc = sync_fn(q.stream)
+			stream_rc_cache[skey] = rc
+		}
+		if rc == 0 {
+			free_fn(q.ptr)
+			freed++
+		} else {
+			still_pending << q
+		}
+	}
+	p.mu.@lock()
+	p.quarantined_in_flight -= pending.len
+	if p.quarantined_in_flight < 0 {
+		p.quarantined_in_flight = 0
+	}
+	for q in still_pending {
+		if !p.enqueue_quarantined_pinned_locked(q.ptr, q.bytes, q.stream, true) {
+			eprintln('[host_kv_stream] WARN: failed to re-enqueue quarantined pinned buffer (${q.bytes}B)')
+		}
+	}
+	p.mu.unlock()
+	return freed
+}
+
+fn (mut p HostKvStreamPool) drain_quarantined_pinned() int {
+	return p.drain_quarantined_pinned_with_sync(cuda.stream_synchronize, cuda.free_host_pinned)
+}
+
 fn (mut p HostKvStreamPool) retire_replaced_extent(old_slab int, old_off u64, old_len int, old_compressed bool) {
-	_ = p.extent_alloc.free_extent(old_slab, old_off, u64(old_len)) or { ExtentSpan{} }
+	if old_len < 0 {
+		eprintln('host_kv_stream: ERROR: negative length=${old_len} retiring slab=${old_slab} off=${old_off}; latching write error')
+		p.extent_alloc.latch_write_error()
+		return
+	}
+	_ = p.extent_alloc.free_extent(old_slab, old_off, u64(old_len)) or {
+		eprintln('host_kv_stream: WARN: free_extent failed retiring slab=${old_slab} off=${old_off} len=${old_len}: ${err}')
+		p.extent_alloc.latch_write_error()
+		ExtentSpan{}
+	}
 	p.sync_free_slots_from_extent_alloc()
 	if p.used_host_bytes >= u64(old_len) {
 		p.used_host_bytes -= u64(old_len)
@@ -744,6 +833,7 @@ pub fn (mut p HostKvStreamPool) get_page_tracked(seq_id u64, page_idx int) ![]u8
 // (nbytes, did_sync). did_sync is true iff this call already synchronized
 // `stream` (compressed CUDA H2D path before releasing pinned staging memory).
 pub fn (mut p HostKvStreamPool) get_page_h2d_async_sync_info(seq_id u64, page_idx int, dst_dev voidptr, stream cuda.Stream) !(int, bool) {
+	_ = p.drain_quarantined_pinned()
 	key := host_kv_page_key(seq_id, page_idx)
 	p.mu.@lock()
 	entry := p.pages[key] or {
@@ -804,8 +894,14 @@ pub fn (mut p HostKvStreamPool) get_page_h2d_async_sync_info(seq_id u64, page_id
 			sync_rc := cuda.stream_synchronize(stream)
 			p.mu.@lock()
 			if sync_rc != 0 {
-				// Quarantine pinned staging buffer on sync failure to prevent DMA UAF.
-				eprintln('[host_kv_stream] ERROR: stream_synchronize failed after compressed H2D seq=${seq_id} page=${page_idx} (rc=${sync_rc}); retaining pinned staging buffer')
+				// Quarantine pinned staging buffer on sync failure to prevent DMA UAF,
+				// retrying stream_synchronize + free on subsequent pool operations.
+				queued := p.enqueue_quarantined_pinned_locked(pinned, u64(decoded.len), stream, false)
+				if queued {
+					eprintln('[host_kv_stream] ERROR: stream_synchronize failed after compressed H2D seq=${seq_id} page=${page_idx} (rc=${sync_rc}); quarantined pinned staging buffer (count=${p.quarantined_pinned.len})')
+				} else {
+					eprintln('[host_kv_stream] ERROR: stream_synchronize failed after compressed H2D seq=${seq_id} page=${page_idx} (rc=${sync_rc}); quarantine full; retaining untracked pinned staging buffer (${decoded.len}B) without free')
+				}
 				p.misses++
 				p.mu.unlock()
 				return error('stream_synchronize failed after compressed H2D seq=${seq_id} page=${page_idx} (rc=${sync_rc})')
@@ -838,20 +934,27 @@ pub fn (mut p HostKvStreamPool) get_page_h2d_async_sync_info(seq_id u64, page_id
 fn (mut p HostKvStreamPool) remove_page_locked(seq_id u64, page_idx int) bool {
 	key := host_kv_page_key(seq_id, page_idx)
 	if entry := p.pages[key] {
-		_ = p.extent_alloc.free_extent(entry.slab_idx, entry.offset, u64(entry.length)) or {
-			ExtentSpan{}
-		}
-		p.sync_free_slots_from_extent_alloc()
-		if p.used_host_bytes >= u64(entry.length) {
-			p.used_host_bytes -= u64(entry.length)
+		if entry.length < 0 {
+			eprintln('host_kv_stream: ERROR: negative length=${entry.length} removing seq=${seq_id} page=${page_idx} slab=${entry.slab_idx}; latching write error')
+			p.extent_alloc.latch_write_error()
 		} else {
-			p.used_host_bytes = 0
-		}
-		if entry.compressed {
-			if p.swap_stored_bytes >= u64(entry.length) {
-				p.swap_stored_bytes -= u64(entry.length)
+			_ = p.extent_alloc.free_extent(entry.slab_idx, entry.offset, u64(entry.length)) or {
+				eprintln('host_kv_stream: WARN: free_extent failed removing slab=${entry.slab_idx} off=${entry.offset} len=${entry.length}: ${err}')
+				p.extent_alloc.latch_write_error()
+				ExtentSpan{}
+			}
+			p.sync_free_slots_from_extent_alloc()
+			if p.used_host_bytes >= u64(entry.length) {
+				p.used_host_bytes -= u64(entry.length)
 			} else {
-				p.swap_stored_bytes = 0
+				p.used_host_bytes = 0
+			}
+			if entry.compressed {
+				if p.swap_stored_bytes >= u64(entry.length) {
+					p.swap_stored_bytes -= u64(entry.length)
+				} else {
+					p.swap_stored_bytes = 0
+				}
 			}
 		}
 		p.pages.delete(key)
@@ -956,6 +1059,17 @@ fn (mut p HostKvStreamPool) reclaim_empty_slabs_locked() (int, u64) {
 		}
 		occupied[entry.slab_idx] = true
 	}
+	// Pre-validate every live page entry maps to an occupied slab before freeing any slab.
+	mut has_empty := false
+	for occ in occupied {
+		if !occ {
+			has_empty = true
+			break
+		}
+	}
+	if !has_empty {
+		return 0, 0
+	}
 	mut old_to_new := []int{len: p.slabs.len, init: -1}
 	mut kept_slabs := []HostSlab{cap: p.slabs.len}
 	mut freed_slabs := 0
@@ -989,15 +1103,7 @@ fn (mut p HostKvStreamPool) reclaim_empty_slabs_locked() (int, u64) {
 	}
 	mut remapped_pages := map[u64]HostPageEntry{}
 	for k, entry in p.pages {
-		if entry.slab_idx < 0 || entry.slab_idx >= old_to_new.len {
-			eprintln('host_kv_stream: out-of-range slab_idx=${entry.slab_idx} during remap on key=${k}; aborting page table swap')
-			return 0, 0
-		}
 		new_idx := old_to_new[entry.slab_idx]
-		if new_idx < 0 {
-			eprintln('host_kv_stream: remapped slab_idx=${entry.slab_idx} -> -1 on key=${k}; aborting page table swap')
-			return 0, 0
-		}
 		remapped_pages[k] = HostPageEntry{
 			seq_id:       entry.seq_id
 			page_idx:     entry.page_idx
@@ -1014,23 +1120,40 @@ fn (mut p HostKvStreamPool) reclaim_empty_slabs_locked() (int, u64) {
 	}
 	old_spans := p.extent_alloc.list_free_extents_by_offset()
 	prev_may_write := p.extent_alloc.may_write
+	mut corrupt_extent := false
 	p.extent_alloc.reset()
 	for sp in old_spans {
 		if sp.slab_idx < 0 || sp.slab_idx >= old_to_new.len {
 			eprintln('host_kv_stream: skipping out-of-range free extent slab_idx=${sp.slab_idx} (slabs=${old_to_new.len})')
+			corrupt_extent = true
 			continue
 		}
 		new_idx := old_to_new[sp.slab_idx]
+		slab_sz := p.slabs[sp.slab_idx].size
 		if new_idx < 0 {
-			eprintln('host_kv_stream: skipping free extent on reclaimed slab_idx=${sp.slab_idx}')
+			if !occupied[sp.slab_idx] && p.slabs[sp.slab_idx].base == unsafe { nil } {
+				if sp.offset > slab_sz || sp.size > slab_sz - sp.offset {
+					eprintln('host_kv_stream: corrupt free extent bounds on reclaimed slab_idx=${sp.slab_idx} off=${sp.offset} sz=${sp.size} slab_sz=${slab_sz}')
+					corrupt_extent = true
+				}
+				continue
+			}
+			eprintln('host_kv_stream: unexpected free extent on non-reclaimed slab_idx=${sp.slab_idx}')
+			corrupt_extent = true
+			continue
+		}
+		if sp.offset > slab_sz || sp.size > slab_sz - sp.offset {
+			eprintln('host_kv_stream: corrupt free extent bounds on surviving slab_idx=${sp.slab_idx} off=${sp.offset} sz=${sp.size} slab_sz=${slab_sz}')
+			corrupt_extent = true
 			continue
 		}
 		_ = p.extent_alloc.free_extent(new_idx, sp.offset, sp.size) or {
 			eprintln('host_kv_stream: extent remap failed slab=${new_idx} off=${sp.offset} sz=${sp.size}: ${err}')
+			corrupt_extent = true
 			ExtentSpan{}
 		}
 	}
-	if !prev_may_write {
+	if !prev_may_write || corrupt_extent {
 		p.extent_alloc.latch_write_error()
 	}
 	p.slabs = kept_slabs
@@ -1058,7 +1181,9 @@ pub fn (mut p HostKvStreamPool) evict_for_pressure_with_hook(target_free_bytes u
 			evicted_seqs << ev_seq
 			evicted_pis << ev_pi
 			evicted_pages++
-			reclaimed_page_bytes += u64(entry.length)
+			if entry.length > 0 {
+				reclaimed_page_bytes += u64(entry.length)
+			}
 		} else {
 			break
 		}
@@ -1068,6 +1193,7 @@ pub fn (mut p HostKvStreamPool) evict_for_pressure_with_hook(target_free_bytes u
 		max_hot_ts = p.hot_tracker.hot_shards.max_stamp()
 	}
 	p.mu.unlock()
+	_ = p.drain_quarantined_pinned()
 	reclaimed_bytes := if reclaimed_slab_bytes > reclaimed_page_bytes {
 		reclaimed_slab_bytes
 	} else {
@@ -1085,9 +1211,13 @@ pub fn (mut p HostKvStreamPool) evict_for_pressure_with_hook(target_free_bytes u
 }
 
 pub fn (mut p HostKvStreamPool) free_all() {
+	_ = p.drain_quarantined_pinned()
 	p.mu.@lock()
 	defer {
 		p.mu.unlock()
+	}
+	if p.quarantined_pinned.len > 0 || p.quarantined_in_flight > 0 {
+		eprintln('[host_kv_stream] WARN: free_all leaving quarantined=${p.quarantined_pinned.len} in_flight=${p.quarantined_in_flight} pinned buffer(s) unreleased to prevent DMA UAF')
 	}
 	for mut s in p.slabs {
 		if s.base != unsafe { nil } {

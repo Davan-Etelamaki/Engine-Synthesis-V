@@ -389,6 +389,21 @@ fn mp_forward_batch(toks []u32, positions []i32, seq_lens []i32, block_table []i
 // GPU Proof 1: Full-Model Strict Causality Proof (EXACTLY 0 differing bits)
 // ============================================================================
 
+fn mp_run_causality_seq(tmp_dir string, ple_path string, seq []u32, bt []i32) [][]f32 {
+	mut m := mp_load_full_hybrid_gpu_model(tmp_dir, ple_path) or { panic(err) }
+	defer {
+		m.close()
+	}
+	_ = m.forward_step(mp_forward_batch(seq, mp_make_positions(0, seq.len), [i32(0)], bt, [
+		i32(0),
+	], seq.len, true)) or { panic(err) }
+	mut logits := [][]f32{cap: seq.len}
+	for r := 0; r < seq.len; r++ {
+		logits << mp_read_logits_row(m, r)
+	}
+	return logits
+}
+
 fn test_math_gpu_qwen4_strict_causality_zero_bit_diff() {
 	assert cuda.is_cuda_enabled() && cuda.device_count() > 0
 
@@ -403,29 +418,9 @@ fn test_math_gpu_qwen4_strict_causality_zero_bit_diff() {
 	seq_b[7] = u32((int(seq_a[7]) + 97) % 250 + 1) // perturb ONLY token 7!
 	bt := [i32(0)]
 
-	mut m_a := mp_load_full_hybrid_gpu_model(tmp_dir, ple_path) or { panic(err) }
-	defer {
-		m_a.close()
-	}
-	_ = m_a.forward_step(mp_forward_batch(seq_a, mp_make_positions(0, 8), [i32(0)], bt, [i32(0)], 8, true)) or {
-		panic(err)
-	}
-	mut logits_a := [][]f32{cap: 8}
-	for r := 0; r < 8; r++ {
-		logits_a << mp_read_logits_row(m_a, r)
-	}
-
-	mut m_b := mp_load_full_hybrid_gpu_model(tmp_dir, ple_path) or { panic(err) }
-	defer {
-		m_b.close()
-	}
-	_ = m_b.forward_step(mp_forward_batch(seq_b, mp_make_positions(0, 8), [i32(0)], bt, [i32(0)], 8, true)) or {
-		panic(err)
-	}
-	mut logits_b := [][]f32{cap: 8}
-	for r := 0; r < 8; r++ {
-		logits_b << mp_read_logits_row(m_b, r)
-	}
+	// Run sequentially so m_a is fully closed before m_b loads (~1.03 GiB peak VRAM).
+	logits_a := mp_run_causality_seq(tmp_dir, ple_path, seq_a, bt)
+	logits_b := mp_run_causality_seq(tmp_dir, ple_path, seq_b, bt)
 
 	// Positions 0..6 MUST have EXACTLY 0 differing bits (strict causality across GDN + QSA + MoE + HC + PLE)
 	for pos := 0; pos < 7; pos++ {
@@ -444,6 +439,21 @@ fn test_math_gpu_qwen4_strict_causality_zero_bit_diff() {
 //   across full hybrid GDN + QSA + MoE + HC + PLE model
 // ============================================================================
 
+fn mp_run_chunked_logits(tmp_dir string, ple_path string, toks []u32, chunk_lens []int, is_prefill bool, bt []i32) []f32 {
+	mut m := mp_load_full_hybrid_gpu_model(tmp_dir, ple_path) or { panic(err) }
+	defer {
+		m.close()
+	}
+	mut offset := 0
+	for clen in chunk_lens {
+		_ = m.forward_step(mp_forward_batch(toks[offset..offset + clen].clone(), mp_make_positions(offset, clen),
+			[i32(offset)], bt, [i32(0)], 1, is_prefill)) or { panic(err) }
+		offset += clen
+	}
+	assert offset == toks.len
+	return mp_read_logits_row(m, 0)
+}
+
 fn test_math_gpu_qwen4_prefill_chunking_associativity() {
 	assert cuda.is_cuda_enabled() && cuda.device_count() > 0
 
@@ -457,39 +467,14 @@ fn test_math_gpu_qwen4_prefill_chunking_associativity() {
 	bt := [i32(0)]
 
 	// Path A: single chunk(12)
-	mut m_c12 := mp_load_full_hybrid_gpu_model(tmp_dir, ple_path) or { panic(err) }
-	defer {
-		m_c12.close()
-	}
-	_ = m_c12.forward_step(mp_forward_batch(toks, mp_make_positions(0, 12), [i32(0)], bt, [i32(0)], 1, true)) or {
-		panic(err)
-	}
-	logits_c12 := mp_read_logits_row(m_c12, 0)
+	logits_c12 := mp_run_chunked_logits(tmp_dir, ple_path, toks, [12], true, bt)
 
 	// Path B: chunk(4) + chunk(8)
-	mut m_c48 := mp_load_full_hybrid_gpu_model(tmp_dir, ple_path) or { panic(err) }
-	defer {
-		m_c48.close()
-	}
-	_ = m_c48.forward_step(mp_forward_batch(toks[0..4].clone(), mp_make_positions(0, 4), [i32(0)], bt, [i32(0)], 1, true)) or {
-		panic(err)
-	}
-	_ = m_c48.forward_step(mp_forward_batch(toks[4..12].clone(), mp_make_positions(4, 8), [i32(4)], bt, [i32(0)], 1, true)) or {
-		panic(err)
-	}
-	logits_c48 := mp_read_logits_row(m_c48, 0)
+	logits_c48 := mp_run_chunked_logits(tmp_dir, ple_path, toks, [4, 8], true, bt)
 
 	// Path C: sequential 1-by-1 decode across all 12 tokens
-	mut m_seq := mp_load_full_hybrid_gpu_model(tmp_dir, ple_path) or { panic(err) }
-	defer {
-		m_seq.close()
-	}
-	for t := 0; t < toks.len; t++ {
-		_ = m_seq.forward_step(mp_forward_batch([toks[t]], [i32(t)], [i32(t)], bt, [i32(0)], 1, false)) or {
-			panic(err)
-		}
-	}
-	logits_seq := mp_read_logits_row(m_seq, 0)
+	logits_seq := mp_run_chunked_logits(tmp_dir, ple_path, toks, [1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+		1, 1], false, bt)
 
 	err_c12_c48 := mp_max_abs_diff(logits_c12, logits_c48)
 	err_c12_seq := mp_max_abs_diff(logits_c12, logits_seq)

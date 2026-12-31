@@ -3,16 +3,17 @@
 module storage
 
 import os
+import storage.range_cache
 
 @[heap]
 struct TestFetchLog {
 mut:
 	bytes u64
-	spans []ByteSpan
+	spans []range_cache.ByteSpan
 }
 
 fn test_range_read_cache_merge_missing_and_overwrite_precedence() {
-	mut cache := new_range_read_cache(RangeCacheConfig{
+	mut cache := range_cache.new_range_read_cache(range_cache.RangeCacheConfig{
 		max_total_bytes:   4096
 		max_spans_per_key: 16
 	})
@@ -33,9 +34,9 @@ fn test_range_read_cache_merge_missing_and_overwrite_precedence() {
 	cache.put('shard-a', 25, [u8(25), 26, 27, 28, 29]) or { panic(err) }
 	gaps := cache.missing_spans('shard-a', 5, 35) or { panic(err) }
 	assert gaps.len == 3
-	assert gaps[0] == ByteSpan{start: 5, end: 10}
-	assert gaps[1] == ByteSpan{start: 20, end: 25}
-	assert gaps[2] == ByteSpan{start: 30, end: 35}
+	assert gaps[0] == range_cache.ByteSpan{ start: 5, end: 10 }
+	assert gaps[1] == range_cache.ByteSpan{ start: 20, end: 25 }
+	assert gaps[2] == range_cache.ByteSpan{ start: 30, end: 35 }
 
 	// read_through fetches strictly missing gaps (5+5+5 = 15 bytes, not 30).
 	mut oracle := []u8{len: 40}
@@ -49,7 +50,7 @@ fn test_range_read_cache_merge_missing_and_overwrite_precedence() {
 	mut log := &TestFetchLog{}
 	full := cache.read_through('shard-a', 5, 35, fn [oracle, mut log] (s u64, e u64) ![]u8 {
 		log.bytes += e - s
-		log.spans << ByteSpan{start: s, end: e}
+		log.spans << range_cache.ByteSpan{ start: s, end: e }
 		return oracle[int(s)..int(e)].clone()
 	}) or { panic(err) }
 	assert log.bytes == 15
@@ -60,7 +61,7 @@ fn test_range_read_cache_merge_missing_and_overwrite_precedence() {
 }
 
 fn test_range_read_cache_displacement_decay_invalidate_and_lru_caps() {
-	mut cache := new_range_read_cache(RangeCacheConfig{
+	mut cache := range_cache.new_range_read_cache(range_cache.RangeCacheConfig{
 		max_total_bytes:            16
 		max_spans_per_key:          2
 		max_staleness_displacement: 5
@@ -95,7 +96,7 @@ fn test_range_read_cache_displacement_decay_invalidate_and_lru_caps() {
 	mut bad_range := false
 	_ = cache.missing_spans('k2', 5, 5) or {
 		bad_range = true
-		[]ByteSpan{}
+		[]range_cache.ByteSpan{}
 	}
 	assert bad_range
 	mut ovf_err := false

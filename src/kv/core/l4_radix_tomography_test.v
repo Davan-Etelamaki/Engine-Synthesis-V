@@ -871,3 +871,114 @@ fn test_h19_h73_mode2_hot_sibling_no_self_evict_sync_and_arena_cap() {
 	rt_cap.tenant_id = 't_1'
 	assert rt_cap.match_prefix_full([u32(2), 2, 3, 4], 4).page_ids == [1]
 }
+
+fn test_mode2_global_node_ceiling_zero_quota_and_reset_owner_cleanup() {
+	// With tenant_node_quota == 0, Mode-2 arenas share rt.max_nodes globally
+	// (including free_nodes reuse) instead of granting max_nodes per tenant.
+	mut rt := new_radix_tree()
+	rt.portfolio_evict_enabled = false
+	rt.tenant_isolation_mode2 = true
+	rt.tenant_node_quota = 0
+	rt.max_nodes = 12
+	rt.tenant_id = 'ta'
+	a_toks := [u32(1), 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+	a_leaf, a_ins := rt.insert_prefix_with_state_tracked(a_toks, [1, 2, 3, 4, 5], 4, -1, 0)
+	assert a_leaf > 0 && a_ins.len == 5
+	assert rt.global_arena_nodes_used(unsafe { nil }) == 5
+
+	rt.tenant_id = 'tb'
+	b_toks := [u32(21), 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
+		40]
+	b_leaf, b_ins := rt.insert_prefix_with_state_tracked(b_toks, [6, 7, 8, 9, 10], 4, -1, 0)
+	assert b_leaf > 0 && b_ins.len == 5
+	assert rt.global_arena_nodes_used(unsafe { nil }) == 10
+
+	// Tenant C requests 4 blocks when only 2 global slots remain.
+	rt.tenant_id = 'tc'
+	c_toks := [u32(41), 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56]
+	c_leaf, c_ins := rt.insert_prefix_with_state_tracked(c_toks, [11, 12, 13, 14], 4, -1, 0)
+	assert c_leaf == -1 && c_ins.len == 2
+	assert rt.global_arena_nodes_used(unsafe { nil }) == 12
+
+	// Tenant D must fail closed without allocating a new empty arena.
+	arenas_before := rt.tenant_arenas.len
+	rt.tenant_id = 'td'
+	d_leaf, d_ins := rt.insert_prefix_with_state_tracked([u32(61), 62, 63, 64], [15], 4, -1, 0)
+	assert d_leaf == -1 && d_ins.len == 0
+	assert rt.tenant_arenas.len == arenas_before
+
+	// Evict 2 nodes from ta (creating free_nodes in ta), refill global budget via tb,
+	// and verify ta cannot bypass the global ceiling by popping from its own free_nodes.
+	rt.tenant_id = 'ta'
+	ev_a, _ := rt.evict_lru_with_checkpoints(2)
+	assert ev_a.len == 2
+	slot_a := rt.tenant_slot_key('ta')
+	arena_a := rt.tenant_arenas[slot_a] or { panic('missing ta arena') }
+	assert arena_a.free_nodes.len == 2
+	assert rt.global_arena_nodes_used(unsafe { nil }) == 10
+
+	rt.tenant_id = 'tb'
+	b2_toks := [u32(71), 72, 73, 74, 75, 76, 77, 78]
+	b2_leaf, b2_ins := rt.insert_prefix_with_state_tracked(b2_toks, [16, 17], 4, -1, 0)
+	assert b2_leaf > 0 && b2_ins.len == 2
+	assert rt.global_arena_nodes_used(unsafe { nil }) == 12
+
+	rt.tenant_id = 'ta'
+	a2_leaf, a2_ins := rt.insert_prefix_with_state_tracked([u32(81), 82, 83, 84], [18], 4, -1, 0)
+	assert a2_leaf == -1 && a2_ins.len == 0
+	assert rt.global_arena_nodes_used(unsafe { nil }) == 12
+
+	// Verify single-tenant q==0 gets full max_nodes data capacity (not max_nodes - overhead).
+	mut rt_full := new_radix_tree()
+	rt_full.portfolio_evict_enabled = false
+	rt_full.tenant_isolation_mode2 = true
+	rt_full.tenant_node_quota = 0
+	rt_full.max_nodes = 12
+	rt_full.tenant_id = 'solo'
+	mut solo_toks := []u32{len: 48, init: u32(200 + index)}
+	mut solo_pids := []int{len: 12, init: 200 + index}
+	solo_leaf, solo_ins := rt_full.insert_prefix_with_state_tracked(solo_toks, solo_pids, 4, -1, 0)
+	assert solo_leaf > 0 && solo_ins.len == 12
+	assert rt_full.global_arena_nodes_used(unsafe { nil }) == 12
+
+	// Cross-component RadixTree <-> PageTable eviction + O(1) reverse-index host_kv_owners cleanup.
+	mut pt := new_page_table(4, 16, false, false)
+	pid := pt.alloc_page(false) or { panic(err) }
+	pid_live := pt.alloc_page(false) or { panic(err) }
+	owner_key := u64(0x123456)
+	live_key := u64(0xabcdef)
+	pt.set_host_kv_owner(owner_key, HostKvOwnerLoc{
+		seq_id:   7
+		page_idx: 0
+		pid:      pid
+	})
+	pt.set_host_kv_owner(live_key, HostKvOwnerLoc{
+		seq_id:   9
+		page_idx: 0
+		pid:      pid_live
+	})
+	mut rt_x := new_radix_tree()
+	rt_x.portfolio_evict_enabled = false
+	rt_x.tier_pt = &pt
+	rt_x.insert_prefix([u32(1), 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], [pid], 16)
+	ev_x, _ := rt_x.evict_lru_with_checkpoints(1)
+	assert ev_x == [pid]
+	pt.free_page(pid)
+	assert owner_key !in pt.host_kv_owners
+	assert pid !in pt.host_kv_pid_owners
+	assert live_key in pt.host_kv_owners && pid_live in pt.host_kv_pid_owners
+	// Idempotent when caller already removed owner entry before free_page.
+	pid2 := pt.alloc_page(false) or { panic(err) }
+	owner_key2 := u64(0x654321)
+	pt.set_host_kv_owner(owner_key2, HostKvOwnerLoc{
+		seq_id:   8
+		page_idx: 0
+		pid:      pid2
+	})
+	pt.delete_host_kv_owner(owner_key2)
+	pt.free_page(pid2)
+	assert owner_key2 !in pt.host_kv_owners && pid2 !in pt.host_kv_pid_owners
+	assert live_key in pt.host_kv_owners
+	pt.clear_ram_and_host_kv()
+	assert pt.host_kv_owners.len == 0 && pt.host_kv_pid_owners.len == 0
+}

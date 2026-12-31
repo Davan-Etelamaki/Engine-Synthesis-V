@@ -238,14 +238,8 @@ fn (rt &RadixTree) lookup_tenant_arena() ?&RadixTree {
 }
 
 fn (mut rt RadixTree) sync_arena_config(mut a RadixTree) {
-	q := rt.tenant_node_quota
-	cap_n := if q > 0 {
-		if q <= max_int - 2 { q + 2 } else { max_int }
-	} else {
-		rt.max_nodes
-	}
-	a.tenant_node_quota = q
-	a.max_nodes = cap_n
+	a.tenant_node_quota = rt.tenant_node_quota
+	a.max_nodes = rt.arena_effective_max_nodes(mut a)
 	a.model_fp = rt.model_fp
 	a.lora_id = rt.lora_id
 	a.kv_codec = rt.kv_codec
@@ -877,6 +871,15 @@ pub fn (mut rt RadixTree) insert_prefix_with_keys_u64_tracked(tokens []u32, keys
 				completed = false
 				break
 			}
+		}
+		live_nodes := if rt.nodes.len > rt.free_nodes.len {
+			rt.nodes.len - rt.free_nodes.len
+		} else {
+			0
+		}
+		if live_nodes >= cap_nodes {
+			completed = false
+			break
 		}
 		mut new_idx := -1
 		if rt.free_nodes.len > 0 {

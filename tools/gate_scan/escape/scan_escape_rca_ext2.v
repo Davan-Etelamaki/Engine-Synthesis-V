@@ -160,6 +160,298 @@ fn rca_sh_has_cmd_word(line string, word string) bool {
 	return false
 }
 
+fn rca_t_is_readonly_cmdsub_cmd(rest string, allow_copy bool) bool {
+	cmds := ['sha256sum', 'sha256_file', 'md5sum', 'objdump', 'readlink', 'basename', 'dirname',
+		'stat', 'file', 'ls']
+	for cmd in cmds {
+		if rest.starts_with(cmd) && rest.len > cmd.len && rca_is_blank(rest[cmd.len]) {
+			return true
+		}
+	}
+	if allow_copy && rest.starts_with('atomic_copy_verified')
+		&& rest.len > 'atomic_copy_verified'.len
+		&& rca_is_blank(rest['atomic_copy_verified'.len]) {
+		return true
+	}
+	return false
+}
+
+fn rca_t_has_unquoted_procsub(s string) bool {
+	mut in_sq := false
+	mut in_dq := false
+	for i := 0; i < s.len; i++ {
+		c := s[i]
+		if in_sq {
+			if c == `'` {
+				in_sq = false
+			}
+			continue
+		}
+		if c == `\\` && i + 1 < s.len {
+			i++
+			continue
+		}
+		if in_dq {
+			if c == `"` {
+				in_dq = false
+			}
+			continue
+		}
+		if c == `'` {
+			in_sq = true
+		} else if c == `"` {
+			in_dq = true
+		} else if (c == `<` || c == `>`) && i + 1 < s.len && s[i + 1] == `(` {
+			return true
+		}
+	}
+	return false
+}
+
+fn rca_t_strip_unquoted_comment(s string) string {
+	mut in_sq := false
+	mut in_dq := false
+	for i := 0; i < s.len; i++ {
+		c := s[i]
+		if in_sq {
+			if c == `'` {
+				in_sq = false
+			}
+			continue
+		}
+		if c == `\\` && i + 1 < s.len {
+			i++
+			continue
+		}
+		if in_dq {
+			if c == `"` {
+				in_dq = false
+			}
+			continue
+		}
+		if c == `'` {
+			in_sq = true
+		} else if c == `"` {
+			in_dq = true
+		} else if c == `#` && (i == 0 || rca_is_blank(s[i - 1]) || s[i - 1] == `;`) {
+			return s[..i]
+		}
+	}
+	return s
+}
+
+// Validates that a $(...) body starting right after '$(' invokes an allowlisted
+// helper with zero shell chaining or nested command substitution before its ')'.
+fn rca_t_safe_cmdsub_body(s string, start int, allow_copy bool) (bool, int) {
+	if !rca_t_is_readonly_cmdsub_cmd(s[start..], allow_copy) {
+		return false, start
+	}
+	mut i := start
+	mut in_sq := false
+	mut in_dq := false
+	for i < s.len {
+		c := s[i]
+		if in_sq {
+			if c == `'` {
+				in_sq = false
+			}
+			i++
+			continue
+		}
+		if c == `\\` && i + 1 < s.len {
+			i += 2
+			continue
+		}
+		if in_dq {
+			if c == `"` {
+				in_dq = false
+			} else if c == `\`` || (c == `$` && i + 1 < s.len && s[i + 1] == `(`) {
+				return false, i
+			}
+			i++
+			continue
+		}
+		if c == `'` {
+			in_sq = true
+		} else if c == `"` {
+			in_dq = true
+		} else if c == `)` {
+			return true, i + 1
+		} else if c == `(` || c == `;` || c == `|` || c == `&` || c == `\``
+			|| (c == `$` && i + 1 < s.len && s[i + 1] == `(`) {
+			return false, i
+		}
+		i++
+	}
+	return false, s.len
+}
+
+fn rca_t_is_safe_echo_fail_tail(s string) bool {
+	t := s.trim_space()
+	if !t.starts_with('|| { echo ') || !t.ends_with('}') {
+		return false
+	}
+	after_or := t[2..].trim_space()
+	cleaned := after_or.replace('2>&1', '').replace('1>&2', '').replace('>&2', '').replace('>&1', '')
+	if cleaned.contains('\$(') || cleaned.contains('`') || cleaned.contains('&')
+		|| cleaned.contains('|') || rca_t_has_unquoted_procsub(cleaned) {
+		return false
+	}
+	inner := after_or[1..after_or.len - 1]
+	for seg_raw in inner.split(';') {
+		seg := seg_raw.trim_space()
+		if seg.len == 0 || seg.starts_with('echo ') {
+			continue
+		}
+		if seg == 'return' || seg.starts_with('return ') || seg.starts_with('return\t')
+			|| seg == 'exit' || seg.starts_with('exit ') || seg.starts_with('exit\t') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+fn rca_t_is_unary_test(body string) bool {
+	t := body.trim_space()
+	for flag in ['-f ', '-e ', '-r ', '-x ', '-s ', '-d ', '-L ', '-n ', '-z '] {
+		if t.starts_with(flag) {
+			return true
+		}
+	}
+	return false
+}
+
+// Returns true when every service token on the line sits strictly inside a
+// [[ ... ]] equality/glob or unary comparison with no chaining and only
+// allowlisted read-only $(...) command substitutions (plus optional
+// `|| { echo ...; return/exit ...; }` failure tail).
+fn rca_t_tokens_only_in_safe_test_expr(trimmed string) bool {
+	mut pos := 0
+	mut saw_safe_token := false
+	for pos < trimmed.len {
+		open_idx := trimmed.index_after_('[[', pos)
+		if open_idx < 0 {
+			tail_t := trimmed[pos..].trim_space()
+			if tail_t.len == 0 || tail_t == '; then' || tail_t == '; do' {
+				break
+			}
+			if rca_t_is_safe_echo_fail_tail(tail_t) {
+				if rca_is_service_token_match(tail_t) {
+					saw_safe_token = true
+				}
+				break
+			}
+			return false
+		}
+		left_ok := open_idx == 0 || rca_is_blank(trimmed[open_idx - 1])
+			|| trimmed[open_idx - 1] == `;` || trimmed[open_idx - 1] == `|`
+			|| trimmed[open_idx - 1] == `&` || trimmed[open_idx - 1] == `(`
+		right_ok := open_idx + 2 < trimmed.len && rca_is_blank(trimmed[open_idx + 2])
+		if !left_ok || !right_ok {
+			if rca_is_service_token_match(trimmed[pos..open_idx + 2]) {
+				return false
+			}
+			pos = open_idx + 2
+			continue
+		}
+		if rca_is_service_token_match(trimmed[pos..open_idx]) {
+			return false
+		}
+		body_start := open_idx + 2
+		close_idx := trimmed.index_after_(']]', body_start)
+		if close_idx < 0 || close_idx == body_start || !rca_is_blank(trimmed[close_idx - 1]) {
+			return false
+		}
+		body := trimmed[body_start..close_idx]
+		if rca_is_service_token_match(body) {
+			if !body.contains('==') && !body.contains('!=') && !rca_t_is_unary_test(body) {
+				return false
+			}
+			mut i := 0
+			mut in_sq := false
+			mut in_dq := false
+			for i < body.len {
+				c := body[i]
+				if in_sq {
+					if c == `'` {
+						in_sq = false
+					}
+					i++
+					continue
+				}
+				if c == `\\` && i + 1 < body.len {
+					i += 2
+					continue
+				}
+				if c == `$` && i + 1 < body.len && body[i + 1] == `(` {
+					ok, next_i := rca_t_safe_cmdsub_body(body, i + 2, false)
+					if !ok {
+						return false
+					}
+					i = next_i
+					continue
+				}
+				if c == `\`` {
+					return false
+				}
+				if in_dq {
+					if c == `"` {
+						in_dq = false
+					}
+					i++
+					continue
+				}
+				if c == `'` {
+					in_sq = true
+				} else if c == `"` {
+					in_dq = true
+				} else if c == `;` || c == `|` || c == `&`
+					|| ((c == `<` || c == `>`) && i + 1 < body.len && body[i + 1] == `(`) {
+					return false
+				}
+				i++
+			}
+			if in_sq || in_dq {
+				return false
+			}
+			saw_safe_token = true
+		}
+		pos = close_idx + 2
+	}
+	return saw_safe_token
+}
+
+// Narrowly matches selftest FIFO-reader mocks that spoof argv[0] of
+// `bash -c "cat ..."` via `exec -a weight-keeper` (never a weight-keeper binary).
+fn rca_t_is_mock_exec_cat(trimmed string) bool {
+	prefix := 'bash -c \'exec -a weight-keeper bash -c "cat '
+	if !trimmed.starts_with(prefix) || trimmed.contains('bin/engine-synthesis') {
+		return false
+	}
+	rest := trimmed[prefix.len..]
+	if rca_is_service_token_match(rest) {
+		return false
+	}
+	end_q := rest.index("'") or { return false }
+	inner := rest[..end_q]
+	if inner.contains(';') || inner.contains('|') || inner.contains('&') || inner.contains('`')
+		|| inner.contains('\$(') {
+		return false
+	}
+	tail := rca_t_strip_unquoted_comment(rest[end_q + 1..]).trim_right(' \t')
+	if !tail.contains('</dev/null') || tail.contains(';') || tail.contains('|')
+		|| tail.contains('&&') || tail.contains('`') || tail.contains('\$(')
+		|| rca_t_has_unquoted_procsub(tail) {
+		return false
+	}
+	tail_no_amp := if tail.ends_with('&') { tail[..tail.len - 1] } else { tail }
+	if tail_no_amp.contains('&') {
+		return false
+	}
+	return true
+}
+
 pub fn rca_t_skip_line(trimmed string) bool {
 	if trimmed.starts_with('--') {
 		mut k := 2
@@ -170,25 +462,37 @@ pub fn rca_t_skip_line(trimmed string) bool {
 		if k > 2 && (k >= trimmed.len || rca_is_blank(trimmed[k])) {
 			return true
 		}
+		// Multi-branch --flag|--other=*) case pattern arm with no command body on the same line.
+		if !trimmed.contains(' ') && !trimmed.contains('\t') && !trimmed.contains('\$(')
+			&& !trimmed.contains('`') {
+			if rp := trimmed.last_index(')') {
+				before := trimmed[..rp]
+				after := rca_t_strip_unquoted_comment(trimmed[rp + 1..]).trim_space()
+				if !before.contains(';') && !before.contains('&') && !before.contains('(')
+					&& !before.contains(')') && (after.len == 0 || after == ';;' || after == ':;;'
+					|| (after.starts_with(':') && after[1..].trim_left(' \t') == ';;')) {
+					return true
+				}
+			}
+		}
 	}
 	if trimmed.len > 0 && (trimmed[0] == `"` || trimmed[0] == `'` || trimmed[0] == `*`) {
 		if rp := trimmed.last_index(')') {
-			after := trimmed[rp + 1..].trim_left(' \t')
-			if after.starts_with(';;')
-				|| (after.starts_with(':') && after[1..].trim_left(' \t').starts_with(';;')) {
+			after := rca_t_strip_unquoted_comment(trimmed[rp + 1..]).trim_space()
+			if after == ';;' || after == ':;;'
+				|| (after.starts_with(':') && after[1..].trim_left(' \t') == ';;') {
 				return true
 			}
 		}
 	}
 	// re_skip_prefix
-	prefixes := ['local ', 'local\t', 'export ', 'export\t', 'echo ', 'echo\t', 'printf ',
-		'printf\t', 'cat ', 'cat\t', 'grep ', 'grep\t', 'awk ', 'awk\t', 'sed ', 'sed\t',
-		'sha256sum ', 'sha256sum\t', 'sha256_file ', 'sha256_file\t', 'atomic_copy_verified ',
-		'atomic_copy_verified\t', 'if atomic_copy_verified ', 'if ! atomic_copy_verified ',
-		'! atomic_copy_verified ', 'cp ', 'cp\t', 'mv ', 'mv\t', 'chmod ', 'chmod\t', 'find ',
-		'find\t', 'test ', 'test\t', '[', 'rm ', 'rm\t', 'pgrep ', 'pgrep\t', 'ps ', 'ps\t',
-		'objdump ', 'objdump\t', 'readlink ', 'readlink\t', 'make ', 'make\t', 'assert_', 'usage',
-		'-h|--help', '--help']
+	prefixes := ['local ', 'local\t', 'export ', 'export\t', 'echo ', 'echo\t', 'printf ', 'printf\t',
+		'cat ', 'cat\t', 'grep ', 'grep\t', 'awk ', 'awk\t', 'sed ', 'sed\t', 'sha256sum ', 'sha256sum\t',
+		'sha256_file ', 'sha256_file\t', 'atomic_copy_verified ', 'atomic_copy_verified\t',
+		'if atomic_copy_verified ', 'if ! atomic_copy_verified ', '! atomic_copy_verified ', 'cp ',
+		'cp\t', 'mv ', 'mv\t', 'chmod ', 'chmod\t', 'find ', 'find\t', 'test ', 'test\t', 'rm ',
+		'rm\t', 'pgrep ', 'pgrep\t', 'ps ', 'ps\t', 'objdump ', 'objdump\t', 'readlink ', 'readlink\t',
+		'make ', 'make\t', 'assert_', 'usage', '-h|--help', '--help']
 	for p in prefixes {
 		if trimmed.starts_with(p) {
 			return true
@@ -205,7 +509,7 @@ pub fn rca_t_skip_line(trimmed string) bool {
 			return true
 		}
 	}
-	// re_cmdsub: ^[a-z_][a-z0-9_]*="\$\((sha256sum|md5sum|objdump|readlink|basename|dirname|stat|file|ls)[[:blank:]]+
+	// re_cmdsub: ^[a-z_][a-z0-9_]*="\$\((sha256sum|sha256_file|md5sum|objdump|readlink|basename|dirname|stat|file|ls|atomic_copy_verified)[[:blank:]]+
 	if trimmed.len > 4 && ((trimmed[0] >= `a` && trimmed[0] <= `z`) || trimmed[0] == `_`) {
 		mut k := 1
 		for k < trimmed.len
@@ -213,13 +517,28 @@ pub fn rca_t_skip_line(trimmed string) bool {
 			k++
 		}
 		if rca_starts_at(trimmed, k, '="\$(') {
-			rest := trimmed[k + 4..]
-			for cmd in ['sha256sum', 'sha256_file', 'md5sum', 'objdump', 'readlink', 'basename',
-				'dirname', 'stat', 'file', 'ls'] {
-				if rest.starts_with(cmd) && rest.len > cmd.len && rca_is_blank(rest[cmd.len]) {
-					return true
-				}
+			ok, end_idx := rca_t_safe_cmdsub_body(trimmed, k + 4, true)
+			if ok && !rca_is_service_token_match(trimmed[end_idx..]) {
+				return true
 			}
+		}
+	}
+	if rca_t_tokens_only_in_safe_test_expr(trimmed) {
+		return true
+	}
+	if rca_t_is_mock_exec_cat(trimmed) {
+		return true
+	}
+	if trimmed.starts_with('wait_neg_exec ') && !trimmed.contains('bin/engine-synthesis')
+		&& !trimmed.contains(';') && !trimmed.contains('&') && !trimmed.contains('`')
+		&& !trimmed.contains('\$(') && !rca_t_has_unquoted_procsub(trimmed)
+		&& !trimmed.replace('||', '').contains('|') {
+		if or_idx := trimmed.index('||') {
+			if !rca_is_service_token_match(trimmed[or_idx + 2..]) {
+				return true
+			}
+		} else {
+			return true
 		}
 	}
 	// re_logfile / re_logref
@@ -684,18 +1003,21 @@ fn rca_ext_check_x(mut cache RcaRepoCache) bool {
 		failed = true
 	}
 	// X4
-	x4_body := if fb := rca_extract_fn(sc, 'build_agent_upstream_request_json_with_state', false) {
-		fb
-	} else {
-		rca_extract_fn(sc, 'build_agent_upstream_request_json_ex', false) or { '' }
+	mut x4_name := 'build_agent_upstream_request_json_for_choice'
+	mut x4_body := ''
+	if fb := rca_extract_fn(sc, 'build_agent_upstream_request_json_for_choice', false) {
+		x4_body = fb
+	} else if fb := rca_extract_fn(sc, 'build_agent_upstream_request_json_ex', false) {
+		x4_name = 'build_agent_upstream_request_json_ex'
+		x4_body = fb
 	}
 	if x4_body.len > 0 {
 		if !x4_body.contains('"reasoning_content"') {
-			eprintln('  [X4] build_agent_upstream_request_json_ex missing reasoning_content')
+			eprintln('  [X4] ${x4_name} missing reasoning_content')
 			failed = true
 		}
 	} else {
-		eprintln('  [X4] image_agent_session.v missing fn build_agent_upstream_request_json_ex')
+		eprintln('  [X4] image_agent_session.v missing fn build_agent_upstream_request_json_for_choice')
 		failed = true
 	}
 	// X5

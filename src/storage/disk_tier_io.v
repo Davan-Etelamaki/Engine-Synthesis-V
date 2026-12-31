@@ -1,6 +1,7 @@
 module storage
 
 import os
+import storage.range_cache
 import sys
 
 pub fn (mut dt DiskTier) put_page(phash u64, data []u8) ! {
@@ -472,11 +473,11 @@ fn (mut dt DiskTier) read_fd_or_path(phash u64, existing_fd int, seg_path string
 	mut from_cache := false
 	if use_rc {
 		missing := dt.range_cache.missing_spans(seg_path, loc.offset, r_end) or {
-			[ByteSpan{start: loc.offset, end: r_end}]
+			[range_cache.ByteSpan{ start: loc.offset, end: r_end }]
 		}
 		if missing.len == 0 {
 			cached, rem := dt.range_cache.read_range(seg_path, loc.offset, r_end) or {
-				[]u8{}, [ByteSpan{start: loc.offset, end: r_end}]
+				[]u8{}, [range_cache.ByteSpan{ start: loc.offset, end: r_end }]
 			}
 			if rem.len == 0 && cached.len == loc.length {
 				buf = cached.clone()
@@ -807,23 +808,27 @@ pub fn (dt &DiskTier) stats() DiskTierStats {
 	defer {
 		dt.mu.runlock()
 	}
-	rc_stats := if dt.range_cache_active { dt.range_cache.stats() } else { RangeCacheStats{} }
+	rc_stats := if dt.range_cache_active {
+		dt.range_cache.stats()
+	} else {
+		range_cache.RangeCacheStats{}
+	}
 	return DiskTierStats{
-		total_pages:          dt.page_index.len
-		used_bytes:           dt.used_bytes
-		max_bytes:            dt.max_bytes_limit()
-		segment_count:        dt.segments.len
-		hits:                 dt.hits
-		misses:               dt.misses
-		writes:               dt.writes
-		evictions:            dt.evictions
-		flushes:              dt.flushes
-		admit_after:          dt.admit_after
-		admission_admitted:   dt.admission_admitted
-		admission_rejected:   dt.admission_rejected
-		branch_anchor_admits: dt.branch_anchor_admits
-		io_uring_reads:       dt.io_uring_reads
-		io_uring_fallbacks:   dt.io_uring_fallbacks
+		total_pages:               dt.page_index.len
+		used_bytes:                dt.used_bytes
+		max_bytes:                 dt.max_bytes_limit()
+		segment_count:             dt.segments.len
+		hits:                      dt.hits
+		misses:                    dt.misses
+		writes:                    dt.writes
+		evictions:                 dt.evictions
+		flushes:                   dt.flushes
+		admit_after:               dt.admit_after
+		admission_admitted:        dt.admission_admitted
+		admission_rejected:        dt.admission_rejected
+		branch_anchor_admits:      dt.branch_anchor_admits
+		io_uring_reads:            dt.io_uring_reads
+		io_uring_fallbacks:        dt.io_uring_fallbacks
 		range_cache_hits:          rc_stats.hits
 		range_cache_bytes:         rc_stats.used_bytes
 		range_cache_invalidations: dt.range_cache_invalidations
@@ -878,32 +883,113 @@ pub fn (mut dt DiskTier) finish_prefetch(t &DiskPrefetchTicket) [][]u8 {
 	return out
 }
 
+const disk_prefetch_chunk_bytes = u64(16) * 1024 * 1024
+const disk_prefetch_total_bytes_cap = u64(128) * 1024 * 1024
+
+fn prefetch_budget_bytes(len_u64 u64, use_o_direct bool) ?u64 {
+	if !use_o_direct {
+		return len_u64
+	}
+	if len_u64 > (~u64(0) / 2) - 4096 {
+		return none
+	}
+	return u64(2) * align4k(len_u64)
+}
+
 pub fn (mut dt DiskTier) prefetch_sparse_pages(hashes []u64) int {
-	if hashes.len == 0 {
-		return 0
+	warmed, _ := dt.prefetch_sparse_pages_bounded(hashes, disk_prefetch_chunk_bytes, disk_prefetch_total_bytes_cap)
+	return warmed
+}
+
+fn (mut dt DiskTier) prefetch_sparse_pages_bounded(hashes []u64, chunk_bytes u64, max_total_bytes u64) (int, int) {
+	if hashes.len == 0 || chunk_bytes == 0 || max_total_bytes == 0 {
+		return 0, 0
 	}
-	pages, _ := dt.read_pages_batch_uring(hashes)
+	eff_chunk := if chunk_bytes < max_total_bytes { chunk_bytes } else { max_total_bytes }
+	mut chunks := [][]u64{}
+	mut chunk_lens := [][]u64{}
+	mut cur := []u64{}
+	mut cur_lens := []u64{}
+	mut cur_bytes := u64(0)
+	mut cum_bytes := u64(0)
+	mut seen := map[u64]bool{}
 	dt.mu.@lock()
-	defer {
-		dt.mu.unlock()
+	for h in hashes {
+		if seen[h] {
+			continue
+		}
+		seen[h] = true
+		loc := dt.page_index[h] or {
+			dt.echo_stats.requested++
+			dt.echo_stats.misses++
+			dt.misses++
+			continue
+		}
+		if loc.length <= 0 {
+			dt.echo_stats.requested++
+			dt.echo_stats.misses++
+			dt.misses++
+			continue
+		}
+		len_u64 := u64(loc.length)
+		eff_bytes := prefetch_budget_bytes(len_u64, dt.use_o_direct) or {
+			dt.echo_stats.requested++
+			dt.echo_stats.misses++
+			dt.misses++
+			continue
+		}
+		if eff_bytes > eff_chunk {
+			dt.echo_stats.requested++
+			dt.echo_stats.misses++
+			dt.misses++
+			continue
+		}
+		if cum_bytes > max_total_bytes - eff_bytes {
+			break
+		}
+		if cur.len > 0 && cur_bytes > eff_chunk - eff_bytes {
+			chunks << cur
+			chunk_lens << cur_lens
+			cur = []u64{}
+			cur_lens = []u64{}
+			cur_bytes = 0
+		}
+		cur << h
+		cur_lens << len_u64
+		cur_bytes += eff_bytes
+		cum_bytes += eff_bytes
 	}
+	if cur.len > 0 {
+		chunks << cur
+		chunk_lens << cur_lens
+	}
+	dt.mu.unlock()
 	mut warmed := 0
-	for i, h in hashes {
-		dt.echo_stats.requested++
-		if loc := dt.page_index[h] {
-			dt.access_tick++
-			dt.touch_page_loc_locked(h, loc, []u32{})
-			if i < pages.len && pages[i].len == loc.length {
-				dt.echo_stats.resident++
-				warmed++
+	for ci, chunk in chunks {
+		planned := chunk_lens[ci]
+		mut pages, _ := dt.read_pages_batch_uring(chunk, planned)
+		dt.mu.@lock()
+		for i, h in chunk {
+			dt.echo_stats.requested++
+			planned_len := planned[i]
+			if loc := dt.page_index[h] {
+				if loc.length > 0 && u64(loc.length) == planned_len && i < pages.len
+					&& pages[i].len == loc.length {
+					dt.access_tick++
+					dt.touch_page_loc_locked(h, loc, []u32{})
+					dt.echo_stats.resident++
+					warmed++
+				} else {
+					dt.echo_stats.misses++
+				}
 			} else {
 				dt.echo_stats.misses++
 			}
-		} else {
-			dt.echo_stats.misses++
 		}
+		dt.mu.unlock()
+		pages = [][]u8{}
 	}
-	return warmed
+	return warmed, chunks.len
 }
 
 // ---- Admission Policy (admit_after + Branch-Point Anchors) ----
@@ -1020,4 +1106,3 @@ pub fn (mut dt DiskTier) put_page_admitted_with_tokens(phash u64, data []u8, tok
 	dt.put_page_with_tokens(phash, data, token_ids)!
 	return true
 }
-

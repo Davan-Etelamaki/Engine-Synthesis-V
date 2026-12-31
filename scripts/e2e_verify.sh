@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 16-Gate Live Release E2E Verifier + --prod-matrix + overlap_check + repeat_check for Engine-Synthesis-V.
+# 17-Gate Live Release E2E Verifier + --prod-matrix + overlap_check + repeat_check for Engine-Synthesis-V.
 # Pure bash + curl + jq + awk (ZERO .py files, ZERO sleep).
 set -euo pipefail
 
@@ -24,14 +24,14 @@ usage() {
 	cat <<'EOF'
 Usage: e2e_verify.sh [OPTIONS]
 
-Pure bash 16-gate release verifier, --prod-matrix gate, overlap_check, and repeat_check oracles.
+Pure bash 17-gate release verifier, --prod-matrix gate, overlap_check, and repeat_check oracles.
 
 Options:
   --url URL            Server base URL (default: http://127.0.0.1:8888)
   --model NAME         Served model name (default: engine-synthesis)
   --api-key KEY        Optional Bearer token
-  --all                Run all 16 gates (default)
-  --prod-matrix        Run Gate 1 (/health) + Gate 16 (decisions repeat & shared-prefix) + Gate 15 (prefix/stream/bsz=2 coherence + zero-alarm/Xid)
+  --all                Run all 17 gates (default)
+  --prod-matrix        Run Gate 1 (/health) + Gate 16 (decisions) + Gate 17 (zero_leak_burst) + Gate 15 (coherence/alarms)
   --overlap-check      Run concurrent overlap NLL/output corruption oracle only
   --repeat-check       Run greedy repeatability / determinism oracle only
   --expect-dflash      After decode probes, query /metrics and assert es_dflash_drafts_total > 0 and es_faulted_jobs_total == 0
@@ -86,72 +86,8 @@ skip() {
 E2E_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${E2E_SCRIPT_DIR}/.." && pwd)"
 
-# Receipt file for each e2e mode. ONLY full mode ("all") is the hash-bound live
-# behavioral receipt consumed by review_receipt_gate.sh; subset modes (e.g.
-# optional --prod-matrix override in promote_prod.sh) MUST write distinct
-# receipts so they can never delete or overwrite the bound all-mode receipt.
-e2e_receipt_filename_for_mode() {
-	local mode="$1"
-	case "${mode}" in
-		all) printf 'latest_e2e_receipt.json\n' ;;
-		prod_matrix) printf 'latest_e2e_prod_matrix_receipt.json\n' ;;
-		overlap) printf 'latest_e2e_overlap_receipt.json\n' ;;
-		repeat) printf 'latest_e2e_repeat_receipt.json\n' ;;
-		*) return 1 ;;
-	esac
-}
-
-write_e2e_receipt() {
-	local repo_root="$1" mode="$2" verdict="$3" pass_count="$4" skip_count="$5" fail_count="$6" tree_hash_override="${7:-}"
-	local receipt_name="" receipt_path="" tmp_path="" hash_script="" tree_hash="" now_unix="" now_utc=""
-	if ! receipt_name="$(e2e_receipt_filename_for_mode "${mode}")"; then
-		echo "[e2e_verify] FAIL: unsupported mode '${mode}' for e2e receipt emission" >&2
-		return 1
-	fi
-	if [[ -n "${tree_hash_override}" ]]; then
-		tree_hash="${tree_hash_override}"
-	else
-		hash_script="${E2E_SCRIPT_DIR}/gates/release_integrity/review_receipt_gate.sh"
-		if [[ ! -f "${hash_script}" ]]; then
-			echo "[e2e_verify] FAIL: missing ${hash_script}; cannot emit hash-bound e2e receipt" >&2
-			return 1
-		fi
-		if ! tree_hash="$(bash "${hash_script}" --hash --repo "${repo_root}")"; then
-			echo "[e2e_verify] FAIL: review_receipt_gate.sh --hash failed; refusing to emit unbound e2e receipt" >&2
-			return 1
-		fi
-	fi
-	if [[ ! "${tree_hash}" =~ ^[0-9a-f]{64}$ ]]; then
-		echo "[e2e_verify] FAIL: invalid source tree hash '${tree_hash}'" >&2
-		return 1
-	fi
-	now_unix="$(date +%s)"
-	now_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-	mkdir -p "${repo_root}/.reviews"
-	receipt_path="${repo_root}/.reviews/${receipt_name}"
-	tmp_path="${receipt_path}.tmp.$$"
-	if ! jq -n \
-		--arg source_tree_sha256 "${tree_hash}" \
-		--arg script "scripts/e2e_verify.sh" \
-		--arg mode "${mode}" \
-		--arg verdict "${verdict}" \
-		--argjson pass_count "${pass_count}" \
-		--argjson fail_count "${fail_count}" \
-		--argjson skip_count "${skip_count}" \
-		--argjson timestamp_unix "${now_unix}" \
-		--arg timestamp_utc "${now_utc}" \
-		'{source_tree_sha256:$source_tree_sha256,script:$script,mode:$mode,verdict:$verdict,pass_count:$pass_count,fail_count:$fail_count,skip_count:$skip_count,timestamp_unix:$timestamp_unix,timestamp_utc:$timestamp_utc}' \
-		> "${tmp_path}"; then
-		rm -f "${tmp_path}"
-		echo "[e2e_verify] FAIL: jq failed writing ${receipt_path}" >&2
-		return 1
-	fi
-	chmod 644 "${tmp_path}"
-	mv -f "${tmp_path}" "${receipt_path}"
-	printf '[e2e_verify] wrote %s (verdict=%s mode=%s pass=%d skip=%d fail=%d sha256=%s)\n' \
-		"${receipt_path}" "${verdict}" "${mode}" "${pass_count}" "${skip_count}" "${fail_count}" "${tree_hash:0:12}"
-}
-
+# shellcheck source=scripts/e2e/receipt.sh
+source "${E2E_SCRIPT_DIR}/e2e/receipt.sh"
 # shellcheck source=scripts/e2e/checks.sh
 source "${E2E_SCRIPT_DIR}/e2e/checks.sh"
 # shellcheck source=scripts/e2e/self_test.sh
@@ -160,6 +96,8 @@ source "${E2E_SCRIPT_DIR}/e2e/self_test.sh"
 source "${E2E_SCRIPT_DIR}/e2e/gates.sh"
 # shellcheck source=scripts/e2e/decisions_gate.sh
 source "${E2E_SCRIPT_DIR}/e2e/decisions_gate.sh"
+# shellcheck source=scripts/e2e/zero_leak_burst_gate.sh
+source "${E2E_SCRIPT_DIR}/e2e/zero_leak_burst_gate.sh"
 if [[ "$MODE" == "dry_run" ]]; then
 	echo "[e2e_verify] dry-run plan for ${BASE_URL} (model=${MODEL_NAME}):"
 	echo "  Gate 1: /health + /v1/models readiness"
@@ -177,6 +115,7 @@ if [[ "$MODE" == "dry_run" ]]; then
 	echo "  Gate 13: >10K-token multi-chunk prefill exact recall (Chunk 1 path + Chunk 2 checkpoint, 0 faults, 0 alarms)"
 	echo "  Gate 14: pf_8k hex checksum + word needle exact recall & per-source MTP draft delta telemetry (prose + code/replay, non-zero denominator)"
 	echo "  Gate 16: /v1/decisions repeat stability (1 cold + 2 warm <= 1e-4) + shared-prefix choice/score cached_tokens > 0"
+	echo "  Gate 17: zero_leak_burst (2x12 concurrent /v1/chat/completions, max_tokens=32, 0 aux resize/rollback mismatch, 0 faults/alarms, RSS <= 80% cgroup_high or baseline + 3 GiB)"
 	echo "  Gate 15: prod-matrix coherence (2-turn >=600-tok prefix, /v1/responses thinking SSE, bsz=2, vision if advertised) + zero desync/alarms/faults/eager_fallback/Xid"
 	if (( EXPECT_DFLASH == 1 )); then
 		echo "  Gate --expect-dflash: /metrics asserts es_dflash_drafts_total > 0 and es_faulted_jobs_total == 0"
@@ -188,6 +127,7 @@ if [[ "$MODE" == "self_test" ]]; then
 	st_rc=0
 	run_self_test || st_rc=$?
 	run_decisions_self_test || st_rc=$?
+	run_zero_leak_burst_self_test || st_rc=$?
 	exit "$st_rc"
 fi
 
@@ -204,6 +144,7 @@ rm -f "${REPO_ROOT}/.reviews/${E2E_RECEIPT_NAME}"
 TMP_DIR="$(mktemp -d /tmp/esv_e2e_verify_XXXXXX)"
 SAVED_DRAFT_MODE=""
 cleanup_e2e() {
+	cleanup_zero_leak_burst_pids
 	if [[ -n "${SAVED_DRAFT_MODE:-}" ]]; then
 		local restore_body="${TMP_DIR}/restore_draft_mode.json"
 		if jq -n --arg dm "$SAVED_DRAFT_MODE" '{draft_mode:$dm}' > "$restore_body" 2>/dev/null; then
@@ -216,6 +157,8 @@ cleanup_e2e() {
 	rm -rf "$TMP_DIR"
 }
 trap cleanup_e2e EXIT
+trap 'cleanup_e2e; exit 130' INT
+trap 'cleanup_e2e; exit 143' TERM
 
 case "$MODE" in
 	overlap)
@@ -227,6 +170,7 @@ case "$MODE" in
 	prod_matrix)
 		gate_1_health
 		gate_decisions_repeat
+		gate_17_zero_leak_burst
 		gate_15_prod_matrix_coherence_and_alarms
 		;;
 	all)
@@ -245,6 +189,7 @@ case "$MODE" in
 		gate_13_multi_chunk_prefill_exact_recall
 		gate_14_pf8k_hex_word_and_mtp_telemetry
 		gate_decisions_repeat
+		gate_17_zero_leak_burst
 		gate_15_prod_matrix_coherence_and_alarms
 		;;
 esac

@@ -508,9 +508,17 @@ fn test_nemochonk_dsa_page_cache_lru_pressure_and_guards_gpu() {
 	assert 100 in mdl.nc.dsa.dsa_page_cache
 	assert 102 in mdl.nc.dsa.dsa_page_cache
 	assert 101 !in mdl.nc.dsa.dsa_page_cache
-	// Active batch protection: capturing 3 pages [200,201,202] must never evict active members.
+	// Active batch protection + hard byte cap: capturing 3 pages [200,201,202] under a 2-page
+	// cap must never evict active members and must refuse inserting 202 past dsa_cache_max_bytes.
+	mdl.capture_nc_prefix_pages(0, [200, 201, 202], ps) or { panic(err) }
+	assert 200 in mdl.nc.dsa.dsa_page_cache && 201 in mdl.nc.dsa.dsa_page_cache
+	assert 202 !in mdl.nc.dsa.dsa_page_cache
+	assert mdl.nc.dsa.dsa_cache_bytes == page_b * 2
+	// Raising the cap to 3 pages allows all 3 active members to be cached together.
+	mdl.nc.dsa.dsa_cache_max_bytes = page_b * 3
 	mdl.capture_nc_prefix_pages(0, [200, 201, 202], ps) or { panic(err) }
 	assert 200 in mdl.nc.dsa.dsa_page_cache && 201 in mdl.nc.dsa.dsa_page_cache && 202 in mdl.nc.dsa.dsa_page_cache
+	assert mdl.nc.dsa.dsa_cache_bytes == page_b * 3
 	// Pressure eviction with protected_pids skips protected entries; empty protected list evicts remainder.
 	p_n, p_pids, p_freed := mdl.evict_dsa_page_cache_for_pressure_except(page_b, [200, 201])
 	assert p_n == 1 && p_pids == [202] && p_freed == page_b

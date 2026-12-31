@@ -275,6 +275,9 @@ pub fn build_batch_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref schedu
 						}
 					}
 				}
+				if mdl.ephemeral_patch.active {
+					mdl.ephemeral_patch.clear()
+				}
 				_ = mdl.forward_step(&contracts.ForwardBatch{
 					token_ids:      p_toks
 					positions:      p_pos
@@ -610,6 +613,9 @@ pub fn build_batch_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref schedu
 				mdl.snapshot_ple_slot(int(fwd_state.batch_slot_ids_scratch[b]))
 			}
 		}
+		if mdl.ephemeral_patch.active {
+			mdl.ephemeral_patch.clear()
+		}
 		res := mdl.forward_step(&contracts.ForwardBatch{
 			token_ids:           fwd_state.batch_toks_scratch
 			positions:           fwd_state.batch_pos_scratch
@@ -901,6 +907,9 @@ pub fn build_batch_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref schedu
 								} else {
 									s_base_ff ^ (u64(inp.job_id) * 0x9E3779B97F4A7C15) ^ st.rng_step
 								}
+								if mdl.ephemeral_patch.active {
+									mdl.ephemeral_patch.clear()
+								}
 								_ = mdl.forward_step(&contracts.ForwardBatch{
 									token_ids:      ingest_toks_b
 									positions:      ff_positions_b
@@ -1035,6 +1044,9 @@ pub fn build_batch_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref schedu
 				u64(0)
 			} else {
 				ds_base ^ (u64(dinp.job_id) * 0x9E3779B97F4A7C15) ^ dst.rng_step
+			}
+			if mdl.ephemeral_patch.active {
+				mdl.ephemeral_patch.clear()
 			}
 			_ = mdl.forward_step(&contracts.ForwardBatch{
 				token_ids:      d_ingest

@@ -345,15 +345,7 @@ fn mtp_ple_test_count_nonzero_dev(ptr voidptr, nbytes u64) int {
 // Proves sibling isolation: child B's logits MUST match [root, B] and NEVER be
 // polluted by child A, and grandchild C's logits MUST match [root, A, C] and
 // NEVER be polluted by child B.
-fn test_gpu_speculative_tree_verify_sibling_isolation() {
-	assert cuda.is_cuda_enabled()
-	prefix := mtp_ple_test_seq_tokens(6, 101)
-	root_tok := u32(31)
-	child_a := u32(77)
-	child_b := u32(193)
-	grandchild_c := u32(142)
-	bt := [i32(0), i32(1)]
-
+fn mtp_ple_run_tree_verify_branch(prefix []u32, tree_toks []u32, tree_pos []i32, tree_parents []i32, tree_masks []u16, bt []i32) ([]f32, []f32, []f32, []f32) {
 	mut m_tree, allocs_tree := mtp_ple_test_build_hybrid_model(config.RuntimeConfig{
 		graph_buckets:       []
 		gdn_staged:          true
@@ -363,48 +355,13 @@ fn test_gpu_speculative_tree_verify_sibling_isolation() {
 		m_tree.close()
 		mtp_ple_test_free_allocs(allocs_tree)
 	}
-
-	mut m_branch_a, allocs_a := mtp_ple_test_build_hybrid_model(config.RuntimeConfig{
-		graph_buckets: []
-	}, 1) or { panic(err) }
-	defer {
-		m_branch_a.close()
-		mtp_ple_test_free_allocs(allocs_a)
-	}
-
-	mut m_branch_b, allocs_b := mtp_ple_test_build_hybrid_model(config.RuntimeConfig{
-		graph_buckets: []
-	}, 1) or { panic(err) }
-	defer {
-		m_branch_b.close()
-		mtp_ple_test_free_allocs(allocs_b)
-	}
-
-	// Positive-control polluted branch: [root, A, B] in a chain
-	mut m_polluted, allocs_pol := mtp_ple_test_build_hybrid_model(config.RuntimeConfig{
-		graph_buckets: []
-	}, 1) or { panic(err) }
-	defer {
-		m_polluted.close()
-		mtp_ple_test_free_allocs(allocs_pol)
-	}
-
-	// Prefill identical 6-token prefix on all 4 models
-	pfx_batch := mtp_ple_test_batch(prefix, mtp_ple_test_positions(0, 6), [i32(0)], bt, [i32(0)], 6, true)
+	pfx_batch := mtp_ple_test_batch(prefix, mtp_ple_test_positions(0, prefix.len), [i32(0)], bt,
+		[i32(0)], prefix.len, true)
 	_ = m_tree.forward_step(pfx_batch) or { panic(err) }
-	_ = m_branch_a.forward_step(pfx_batch) or { panic(err) }
-	_ = m_branch_b.forward_step(pfx_batch) or { panic(err) }
-	_ = m_polluted.forward_step(pfx_batch) or { panic(err) }
-
-	// Run 4-node branching tree [root, A, B, C] on m_tree
-	tree_toks := [root_tok, child_a, child_b, grandchild_c]
-	tree_pos := [i32(6), i32(7), i32(7), i32(8)]
-	tree_parents := [i32(-1), i32(0), i32(0), i32(1)]
-	tree_masks := [u16(0b0001), u16(0b0011), u16(0b0101), u16(0b1011)]
 	_ = m_tree.forward_step(&infra.ForwardBatch{
 		token_ids:       tree_toks
 		positions:       tree_pos
-		seq_lens:        [i32(6)]
+		seq_lens:        [i32(prefix.len)]
 		block_table:     bt
 		slot_ids:        [i32(0)]
 		extra_tokens:    4
@@ -420,30 +377,62 @@ fn test_gpu_speculative_tree_verify_sibling_isolation() {
 		tree_parent_idx: tree_parents
 		tree_mask:       tree_masks
 	}) or { panic(err) }
+	return mtp_ple_test_read_logits(m_tree, 0), mtp_ple_test_read_logits(m_tree, 1), mtp_ple_test_read_logits(m_tree, 2), mtp_ple_test_read_logits(m_tree, 3)
+}
 
-	tree_root_logits := mtp_ple_test_read_logits(m_tree, 0)
-	tree_a_logits := mtp_ple_test_read_logits(m_tree, 1)
-	tree_b_logits := mtp_ple_test_read_logits(m_tree, 2)
-	tree_c_logits := mtp_ple_test_read_logits(m_tree, 3)
+fn mtp_ple_run_seq_branch(prefix []u32, decode_toks []u32, bt []i32) [][]f32 {
+	mut m, allocs := mtp_ple_test_build_hybrid_model(config.RuntimeConfig{
+		graph_buckets: []
+	}, 1) or { panic(err) }
+	defer {
+		m.close()
+		mtp_ple_test_free_allocs(allocs)
+	}
+	pfx_batch := mtp_ple_test_batch(prefix, mtp_ple_test_positions(0, prefix.len), [i32(0)], bt,
+		[i32(0)], prefix.len, true)
+	_ = m.forward_step(pfx_batch) or { panic(err) }
+	mut out := [][]f32{cap: decode_toks.len}
+	for i, tok in decode_toks {
+		pos := i32(prefix.len + i)
+		_ = m.forward_step(mtp_ple_test_batch([tok], [pos], [pos], bt, [i32(0)], 1, false)) or {
+			panic(err)
+		}
+		out << mtp_ple_test_read_logits(m, 0)
+	}
+	return out
+}
+
+fn test_gpu_speculative_tree_verify_sibling_isolation() {
+	assert cuda.is_cuda_enabled()
+	prefix := mtp_ple_test_seq_tokens(6, 101)
+	root_tok := u32(31)
+	child_a := u32(77)
+	child_b := u32(193)
+	grandchild_c := u32(142)
+	bt := [i32(0), i32(1)]
+
+	// Run 4-node branching tree [root, A, B, C] and each sequential reference in
+	// its own scope so at most one GPU model is resident at a time.
+	tree_toks := [root_tok, child_a, child_b, grandchild_c]
+	tree_pos := [i32(6), i32(7), i32(7), i32(8)]
+	tree_parents := [i32(-1), i32(0), i32(0), i32(1)]
+	tree_masks := [u16(0b0001), u16(0b0011), u16(0b0101), u16(0b1011)]
+	tree_root_logits, tree_a_logits, tree_b_logits, tree_c_logits := mtp_ple_run_tree_verify_branch(prefix,
+		tree_toks, tree_pos, tree_parents, tree_masks, bt)
 
 	// Reference branch A: [root -> A -> C]
-	_ = m_branch_a.forward_step(mtp_ple_test_batch([root_tok], [i32(6)], [i32(6)], bt, [i32(0)], 1, false)) or { panic(err) }
-	ref_root_logits := mtp_ple_test_read_logits(m_branch_a, 0)
-	_ = m_branch_a.forward_step(mtp_ple_test_batch([child_a], [i32(7)], [i32(7)], bt, [i32(0)], 1, false)) or { panic(err) }
-	ref_a_logits := mtp_ple_test_read_logits(m_branch_a, 0)
-	_ = m_branch_a.forward_step(mtp_ple_test_batch([grandchild_c], [i32(8)], [i32(8)], bt, [i32(0)], 1, false)) or { panic(err) }
-	ref_c_logits := mtp_ple_test_read_logits(m_branch_a, 0)
+	ref_a := mtp_ple_run_seq_branch(prefix, [root_tok, child_a, grandchild_c], bt)
+	ref_root_logits := ref_a[0]
+	ref_a_logits := ref_a[1]
+	ref_c_logits := ref_a[2]
 
 	// Reference branch B: [root -> B]
-	_ = m_branch_b.forward_step(mtp_ple_test_batch([root_tok], [i32(6)], [i32(6)], bt, [i32(0)], 1, false)) or { panic(err) }
-	_ = m_branch_b.forward_step(mtp_ple_test_batch([child_b], [i32(7)], [i32(7)], bt, [i32(0)], 1, false)) or { panic(err) }
-	ref_b_logits := mtp_ple_test_read_logits(m_branch_b, 0)
+	ref_b := mtp_ple_run_seq_branch(prefix, [root_tok, child_b], bt)
+	ref_b_logits := ref_b[1]
 
 	// Positive control: polluted chain [root -> A -> B]
-	_ = m_polluted.forward_step(mtp_ple_test_batch([root_tok], [i32(6)], [i32(6)], bt, [i32(0)], 1, false)) or { panic(err) }
-	_ = m_polluted.forward_step(mtp_ple_test_batch([child_a], [i32(7)], [i32(7)], bt, [i32(0)], 1, false)) or { panic(err) }
-	_ = m_polluted.forward_step(mtp_ple_test_batch([child_b], [i32(8)], [i32(8)], bt, [i32(0)], 1, false)) or { panic(err) }
-	polluted_b_logits := mtp_ple_test_read_logits(m_polluted, 0)
+	pol_b := mtp_ple_run_seq_branch(prefix, [root_tok, child_a, child_b], bt)
+	polluted_b_logits := pol_b[2]
 
 	err_root := mtp_ple_test_max_abs_diff(tree_root_logits, ref_root_logits)
 	err_a := mtp_ple_test_max_abs_diff(tree_a_logits, ref_a_logits)
@@ -817,13 +806,7 @@ fn test_gpu_gdn_int8_ef_poison_and_reset_slot_zero_leak() {
 //    - Multi-row decode (rows=3: [12..15)) + follow-up decode [15] vs sequential single-token decode
 //    - Slot reuse (seq A -> seq B at pos=0 on slot 0) vs fresh clean model
 //    - bsz > 1 returns a clean error instead of silently running unshifted attention
-fn test_gpu_async_attn_chunked_multirow_reuse_and_bsz_guard() {
-	assert cuda.is_cuda_enabled()
-	toks := mtp_ple_test_seq_tokens(16, 404)
-	seq_b := mtp_ple_test_seq_tokens(8, 808)
-	bt := [i32(0), i32(1)]
-
-	// Model A: chunked prefill [0..6) + [6..12) -> multi-row decode rows=3 [12..15) -> decode [15]
+fn mtp_ple_run_async_model(toks []u32, seq_b []u32, bt []i32) ([]f32, [][]f32, []f32, []f32, bool, string) {
 	mut m_async, allocs_a := mtp_ple_test_build_hybrid_model(config.RuntimeConfig{
 		graph_buckets:      []
 		async_attn_enabled: true
@@ -832,17 +815,6 @@ fn test_gpu_async_attn_chunked_multirow_reuse_and_bsz_guard() {
 		m_async.close()
 		mtp_ple_test_free_allocs(allocs_a)
 	}
-
-	// Reference model: pure single-token decode [0..16) with async_attn_enabled: true
-	mut m_ref, allocs_r := mtp_ple_test_build_hybrid_model(config.RuntimeConfig{
-		graph_buckets:      []
-		async_attn_enabled: true
-	}, 1) or { panic(err) }
-	defer {
-		m_ref.close()
-		mtp_ple_test_free_allocs(allocs_r)
-	}
-
 	// Chunked prefill [0..6) + [6..12)
 	_ = m_async.forward_step(mtp_ple_test_batch(toks[0..6], mtp_ple_test_positions(0, 6), [i32(0)], bt, [i32(0)], 6, true)) or {
 		panic(err)
@@ -851,79 +823,29 @@ fn test_gpu_async_attn_chunked_multirow_reuse_and_bsz_guard() {
 		panic(err)
 	}
 	logits_chunked := mtp_ple_test_read_logits(m_async, 0)
-
-	// Run 12 single-token decodes on m_ref
-	for t := 0; t < 12; t++ {
-		_ = m_ref.forward_step(mtp_ple_test_batch([toks[t]], [i32(t)], [i32(t)], bt, [i32(0)], 1, false)) or {
-			panic(err)
-		}
-	}
-	logits_ref12 := mtp_ple_test_read_logits(m_ref, 0)
-	chunk_err := mtp_ple_test_max_abs_diff(logits_chunked, logits_ref12)
-	assert mtp_ple_test_argmax(logits_chunked) == mtp_ple_test_argmax(logits_ref12)
-	assert chunk_err < f32(5e-2)
-
-	// Multi-row decode (rows=3: tokens 12, 13, 14) on m_async vs 3 single-token decodes on m_ref
+	// Multi-row decode (rows=3: tokens 12, 13, 14)
 	_ = m_async.forward_step(mtp_ple_test_batch(toks[12..15], mtp_ple_test_positions(12, 3), [i32(12)], bt, [i32(0)], 3, false)) or {
 		panic(err)
 	}
-	mut mr_max_err := f32(0.0)
+	mut la_rows := [][]f32{cap: 3}
 	for r := 0; r < 3; r++ {
-		_ = m_ref.forward_step(mtp_ple_test_batch([toks[12 + r]], [i32(12 + r)], [i32(12 + r)], bt, [i32(0)], 1, false)) or {
-			panic(err)
-		}
-		la := mtp_ple_test_read_logits(m_async, r)
-		lr := mtp_ple_test_read_logits(m_ref, 0)
-		d := mtp_ple_test_max_abs_diff(la, lr)
-		if d > mr_max_err {
-			mr_max_err = d
-		}
-		assert mtp_ple_test_argmax(la) == mtp_ple_test_argmax(lr)
+		la_rows << mtp_ple_test_read_logits(m_async, r)
 	}
-	assert mr_max_err < f32(5e-2)
-
 	// Follow-up single-token decode [15] verifies async_attn carry-out from rows=3 into rows=1
 	_ = m_async.forward_step(mtp_ple_test_batch([toks[15]], [i32(15)], [i32(15)], bt, [i32(0)], 1, false)) or {
 		panic(err)
 	}
-	_ = m_ref.forward_step(mtp_ple_test_batch([toks[15]], [i32(15)], [i32(15)], bt, [i32(0)], 1, false)) or {
-		panic(err)
-	}
 	l_f15_a := mtp_ple_test_read_logits(m_async, 0)
-	l_f15_r := mtp_ple_test_read_logits(m_ref, 0)
-	f15_err := mtp_ple_test_max_abs_diff(l_f15_a, l_f15_r)
-	assert mtp_ple_test_argmax(l_f15_a) == mtp_ple_test_argmax(l_f15_r)
-	assert f15_err < f32(5e-2)
-
-	// Slot reuse: start new sequence B at pos=0 on slot 0 of m_async vs fresh clean model
-	mut m_fresh, allocs_f := mtp_ple_test_build_hybrid_model(config.RuntimeConfig{
-		graph_buckets:      []
-		async_attn_enabled: true
-	}, 1) or { panic(err) }
-	defer {
-		m_fresh.close()
-		mtp_ple_test_free_allocs(allocs_f)
-	}
+	// Slot reuse: start new sequence B at pos=0 on slot 0
 	_ = m_async.forward_step(mtp_ple_test_batch(seq_b[0..6], mtp_ple_test_positions(0, 6), [i32(0)], bt, [i32(0)], 6, true)) or {
-		panic(err)
-	}
-	_ = m_fresh.forward_step(mtp_ple_test_batch(seq_b[0..6], mtp_ple_test_positions(0, 6), [i32(0)], bt, [i32(0)], 6, true)) or {
 		panic(err)
 	}
 	for t := 6; t < 8; t++ {
 		_ = m_async.forward_step(mtp_ple_test_batch([seq_b[t]], [i32(t)], [i32(t)], bt, [i32(0)], 1, false)) or {
 			panic(err)
 		}
-		_ = m_fresh.forward_step(mtp_ple_test_batch([seq_b[t]], [i32(t)], [i32(t)], bt, [i32(0)], 1, false)) or {
-			panic(err)
-		}
 	}
 	l_reuse := mtp_ple_test_read_logits(m_async, 0)
-	l_fresh := mtp_ple_test_read_logits(m_fresh, 0)
-	reuse_err := mtp_ple_test_max_abs_diff(l_reuse, l_fresh)
-	assert mtp_ple_test_argmax(l_reuse) == mtp_ple_test_argmax(l_fresh)
-	assert reuse_err < f32(1e-4)
-
 	// bsz > 1 is a supported batched step with async_attn cleanly inactive (no hard error),
 	// so the batched path must execute rather than rejecting the batch.
 	mut bsz_ok := true
@@ -933,6 +855,90 @@ fn test_gpu_async_attn_chunked_multirow_reuse_and_bsz_guard() {
 		bsz_err_msg = err.msg()
 		infra.ForwardResult{}
 	}
+	return logits_chunked, la_rows, l_f15_a, l_reuse, bsz_ok, bsz_err_msg
+}
+
+fn mtp_ple_run_async_ref(toks []u32, bt []i32) ([]f32, [][]f32, []f32) {
+	mut m_ref, allocs_r := mtp_ple_test_build_hybrid_model(config.RuntimeConfig{
+		graph_buckets:      []
+		async_attn_enabled: true
+	}, 1) or { panic(err) }
+	defer {
+		m_ref.close()
+		mtp_ple_test_free_allocs(allocs_r)
+	}
+	for t := 0; t < 12; t++ {
+		_ = m_ref.forward_step(mtp_ple_test_batch([toks[t]], [i32(t)], [i32(t)], bt, [i32(0)], 1, false)) or {
+			panic(err)
+		}
+	}
+	logits_ref12 := mtp_ple_test_read_logits(m_ref, 0)
+	mut lr_rows := [][]f32{cap: 3}
+	for r := 0; r < 3; r++ {
+		_ = m_ref.forward_step(mtp_ple_test_batch([toks[12 + r]], [i32(12 + r)], [i32(12 + r)], bt, [i32(0)], 1, false)) or {
+			panic(err)
+		}
+		lr_rows << mtp_ple_test_read_logits(m_ref, 0)
+	}
+	_ = m_ref.forward_step(mtp_ple_test_batch([toks[15]], [i32(15)], [i32(15)], bt, [i32(0)], 1, false)) or {
+		panic(err)
+	}
+	return logits_ref12, lr_rows, mtp_ple_test_read_logits(m_ref, 0)
+}
+
+fn mtp_ple_run_async_fresh(seq_b []u32, bt []i32) []f32 {
+	mut m_fresh, allocs_f := mtp_ple_test_build_hybrid_model(config.RuntimeConfig{
+		graph_buckets:      []
+		async_attn_enabled: true
+	}, 1) or { panic(err) }
+	defer {
+		m_fresh.close()
+		mtp_ple_test_free_allocs(allocs_f)
+	}
+	_ = m_fresh.forward_step(mtp_ple_test_batch(seq_b[0..6], mtp_ple_test_positions(0, 6), [i32(0)], bt, [i32(0)], 6, true)) or {
+		panic(err)
+	}
+	for t := 6; t < 8; t++ {
+		_ = m_fresh.forward_step(mtp_ple_test_batch([seq_b[t]], [i32(t)], [i32(t)], bt, [i32(0)], 1, false)) or {
+			panic(err)
+		}
+	}
+	return mtp_ple_test_read_logits(m_fresh, 0)
+}
+
+fn test_gpu_async_attn_chunked_multirow_reuse_and_bsz_guard() {
+	assert cuda.is_cuda_enabled()
+	toks := mtp_ple_test_seq_tokens(16, 404)
+	seq_b := mtp_ple_test_seq_tokens(8, 808)
+	bt := [i32(0), i32(1)]
+
+	logits_chunked, la_rows, l_f15_a, l_reuse, bsz_ok, bsz_err_msg := mtp_ple_run_async_model(toks,
+		seq_b, bt)
+	logits_ref12, lr_rows, l_f15_r := mtp_ple_run_async_ref(toks, bt)
+	l_fresh := mtp_ple_run_async_fresh(seq_b, bt)
+
+	chunk_err := mtp_ple_test_max_abs_diff(logits_chunked, logits_ref12)
+	assert mtp_ple_test_argmax(logits_chunked) == mtp_ple_test_argmax(logits_ref12)
+	assert chunk_err < f32(5e-2)
+
+	mut mr_max_err := f32(0.0)
+	for r := 0; r < 3; r++ {
+		d := mtp_ple_test_max_abs_diff(la_rows[r], lr_rows[r])
+		if d > mr_max_err {
+			mr_max_err = d
+		}
+		assert mtp_ple_test_argmax(la_rows[r]) == mtp_ple_test_argmax(lr_rows[r])
+	}
+	assert mr_max_err < f32(5e-2)
+
+	f15_err := mtp_ple_test_max_abs_diff(l_f15_a, l_f15_r)
+	assert mtp_ple_test_argmax(l_f15_a) == mtp_ple_test_argmax(l_f15_r)
+	assert f15_err < f32(5e-2)
+
+	reuse_err := mtp_ple_test_max_abs_diff(l_reuse, l_fresh)
+	assert mtp_ple_test_argmax(l_reuse) == mtp_ple_test_argmax(l_fresh)
+	assert reuse_err < f32(1e-4)
+
 	assert bsz_ok, 'async_attn_enabled bsz=2 must run with async inactive: ${bsz_err_msg}'
 
 	println('[suite3-4] async_attn: chunk_err=${chunk_err:.6f} mr3_err=${mr_max_err:.6f} f15_err=${f15_err:.6f} reuse_err=${reuse_err:.6f} bsz_ok=${bsz_ok}')

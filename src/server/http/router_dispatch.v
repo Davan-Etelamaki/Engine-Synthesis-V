@@ -347,6 +347,11 @@ fn (mut h Handler) handle_with_peer_admitted(req nhttp.Request, peer_ip string, 
 			h.security_st.tenant_quotas.release_slot(acquired_tenant_key)
 		}
 	}
+	if req.method == .post && h.has_llm_backend() {
+		if shed_resp := h.check_memory_pressure_admission(path) {
+			return h.apply_cors(shed_resp, req, path)
+		}
+	}
 	mut lane_res := infra.LaneAdmissionReservation{
 		released: true
 	}

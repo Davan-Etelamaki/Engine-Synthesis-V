@@ -136,6 +136,9 @@ fn test_fitq_qwen4_real_load_gdn_f32_bands_gpu() {
 		draft_lm_32k_enabled:   false
 	}
 	mut m := build_qwen4_exp(cfg, manifest, 4.0) or { panic(err) }
+	defer {
+		m.close()
+	}
 	loaded := m.load_weights(false) or { panic(err) }
 	assert loaded > 0
 	// Real GDN load path consumed exact FITQ BF16 dt_bias/A_log via load_widened_f32.

@@ -1,6 +1,7 @@
 // Scope: Unit and live-host/loopback tests for L1 sys hardware_resource_guard, http_pinned, posix_fs, and profiler.
 // Targets: parse_proc_meminfo, read_cgroup_mem_for_root, guard_host_ram_alloc, reserve/release,
-//          clamp_host_ram_budget_bytes, probe_hardware_resources_with_gpu, validate_outbound_url,
+//          clamp_host_ram_budget_bytes, probe_hardware_resources_with_gpu, trigger_host_gc_and_malloc_trim,
+//          trigger_host_gc_and_malloc_trim_bounded, trigger_host_gc_unmap, validate_outbound_url,
 //          validate_outbound_redirect, is_private_or_reserved_ip, http_post_json_pinned_capped, ProfilerConfig.
 // Invariants: Corrupt meminfo fails closed, GPU device stats merge cleanly, and SSRF/size/encoding caps reject unsafe targets.
 module sys
@@ -583,10 +584,10 @@ fn test_sys_remaining_coverage_helpers() {
 		}
 		assert burst[0][0] == 1 && burst[7][0] == 8
 		burst = [][]u8{}
-		assert trigger_host_gc_unmap() > 0
+		// Single call must perform the follow-up pass needed by bdwgc's hb_last_reclaimed check.
 		assert trigger_host_gc_unmap() > 0
 		unmapped_after := read_host_gc_usage().unmapped_bytes
-		assert unmapped_after >= unmapped_before + u64(4 * 1024 * 1024), 'trigger_host_gc_unmap() must unmap freed multi-MiB blocks to OS (before=${unmapped_before}, after=${unmapped_after})'
+		assert unmapped_after >= unmapped_before + u64(4 * 1024 * 1024), 'single trigger_host_gc_unmap() must unmap freed multi-MiB blocks to OS (before=${unmapped_before}, after=${unmapped_after})'
 		for i in 0 .. 4 {
 			mut ring := []f32{len: 1050 * 1024} // >= 4.1 MiB
 			ring[0] = f32(i + 1)
@@ -1063,5 +1064,82 @@ fn test_hw_timestamp_and_zstd_ffi_wrappers() {
 		assert zstd_is_error(zstd_decompress_dctx(unsafe { nil }, unsafe { nil }, 0,
 			unsafe { nil }, 0))
 		assert zstd_error_name(1).contains('zstd unavailable')
+	}
+}
+
+fn alloc_and_touch_256mib_churn_and_measure_anon() (u64, u64) {
+	mut churn := [][]u8{cap: 64}
+	mut checksum := u64(0)
+	for i in 0 .. 64 {
+		mut buf := []u8{len: 4 * 1024 * 1024}
+		for off := 0; off < buf.len; off += 4096 {
+			v := u8((i + (off >> 12)) & 0xff)
+			buf[off] = if v == 0 { u8(1) } else { v }
+		}
+		checksum += u64(buf[0]) + u64(buf[buf.len - 4096])
+		churn << buf
+	}
+	anon_peak := read_host_memory_breakdown().rss_anon_bytes
+	for i in 0 .. churn.len {
+		churn[i] = []u8{}
+	}
+	churn = [][]u8{}
+	return anon_peak, checksum
+}
+
+fn test_boehm_gc_256mib_unmap_reclaims_rss_anon() {
+	$if gcboehm ? {
+		configure_host_gc_hygiene()
+		base := read_host_memory_breakdown()
+		assert base.gc_live_bytes == saturating_sub_u64(base.gc_heap_bytes, base.gc_free_bytes)
+		peak_anon, checksum := alloc_and_touch_256mib_churn_and_measure_anon()
+		assert checksum > 0
+		assert peak_anon >= base.rss_anon_bytes + u64(200 * 1024 * 1024), 'expected 256 MiB churn to raise RssAnon by >= 200 MiB (base=${base.rss_anon_bytes}, peak=${peak_anon})'
+		after, _ := trigger_host_gc_and_malloc_trim()
+		assert after.gc_live_bytes == saturating_sub_u64(after.gc_heap_bytes, after.gc_free_bytes)
+		reclaimed := saturating_sub_u64(peak_anon, after.rss_anon_bytes)
+		assert reclaimed >= u64(192 * 1024 * 1024), 'trigger_host_gc_and_malloc_trim() must reclaim >= 192 MiB RssAnon after 256 MiB churn (peak=${peak_anon}, after=${after.rss_anon_bytes}, reclaimed=${reclaimed}, gc_heap=${after.gc_heap_bytes}, gc_free=${after.gc_free_bytes}, gc_unmapped=${after.gc_unmapped_bytes})'
+
+		// Bounded emergency GC API clamps safely and respects operator env opt-outs.
+		bounded, _ := trigger_host_gc_and_malloc_trim_bounded(2)
+		assert bounded.rss_bytes > 0
+		assert bounded.gc_live_bytes == saturating_sub_u64(bounded.gc_heap_bytes, bounded.gc_free_bytes)
+
+		prev_unmap := os.getenv('GC_UNMAP_THRESHOLD')
+		prev_force := os.getenv('GC_FORCE_UNMAP_ON_GCOLLECT')
+		prev_force_flag := C.GC_get_force_unmap_on_gcollect()
+		defer {
+			if prev_unmap.len > 0 {
+				os.setenv('GC_UNMAP_THRESHOLD', prev_unmap, true)
+			} else {
+				os.unsetenv('GC_UNMAP_THRESHOLD')
+			}
+			if prev_force.len > 0 {
+				os.setenv('GC_FORCE_UNMAP_ON_GCOLLECT', prev_force, true)
+			} else {
+				os.unsetenv('GC_FORCE_UNMAP_ON_GCOLLECT')
+			}
+			C.GC_set_force_unmap_on_gcollect(prev_force_flag)
+			mut g_rst := g_host_ram_guard
+			g_rst.mu.lock()
+			g_rst.gc_unmap_disabled_warned = false
+			g_rst.mu.unlock()
+		}
+		os.setenv('GC_UNMAP_THRESHOLD', '0', true)
+		os.setenv('GC_FORCE_UNMAP_ON_GCOLLECT', '0', true)
+		assert !should_force_boehm_unmap()
+		C.GC_set_force_unmap_on_gcollect(0)
+		// With GC_UNMAP_THRESHOLD=0 and GC_FORCE_UNMAP_ON_GCOLLECT=0, run_boehm_gcollect_unmap_passes
+		// logs warning once and does NOT force GC_force_unmap_on_gcollect back to 1.
+		run_boehm_gcollect_unmap_passes(2)
+		assert C.GC_get_force_unmap_on_gcollect() == 0
+		mut g_chk := g_host_ram_guard
+		g_chk.mu.lock()
+		warned_flag := g_chk.gc_unmap_disabled_warned
+		g_chk.mu.unlock()
+		assert warned_flag
+		// Second call stays quiet (flag remains true) and still keeps opt-out intact.
+		run_boehm_gcollect_unmap_passes(3)
+		assert C.GC_get_force_unmap_on_gcollect() == 0
 	}
 }

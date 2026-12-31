@@ -1,5 +1,5 @@
 // Scope: Prompt-vs-output token penalty history splitting and application semantics.
-// Targets: split history slicing, two-pass penalty scoring, duplicate Host/Origin DNS-rebinding rejection, fast_trace_route_label, and empty live_cidr_rules.
+// Targets: split history slicing, two-pass penalty scoring, duplicate Host/Origin DNS-rebinding rejection, fast_trace_route_label, empty live_cidr_rules, check_memory_pressure_admission_at, hw_snapshot_fn, HTTP/SSE 503 wire contract, and emergency under-load watchdog.
 // Invariants: prompt-only tokens receive repetition penalty only while output tokens receive all three.
 module http
 
@@ -882,10 +882,15 @@ fn test_r2_soft_trim_decoupling_override_guard_and_draft_mode_cache_invalidation
 	fresh_rss := admin.read_process_rss_plus_swap_bytes()
 	fresh_mem := sys.read_host_memory_breakdown()
 	assert fresh_rss > 0 && fresh_mem.rss_anon_bytes > 0
+	// wm = 3/8 * threshold (9/32 * limit), while psi_trigger fires at rss >= 1/2 * threshold
+	// (3/8 * limit). Prefer soft_limit_mb in (8/3 * fresh_rss, 32/9 * rss_anon] so
+	// fresh_rss < threshold / 2 keeps psi_trigger false deterministically even under host PSI.
 	min_lim := int((fresh_rss * 4) / (3 * 1024 * 1024)) + 64
+	min_lim_no_psi := int((fresh_rss * 8) / (3 * 1024 * 1024)) + 16
 	max_wm_lim := int((fresh_mem.rss_anon_bytes * 32) / (9 * 1024 * 1024))
-	soft_limit_mb := if max_wm_lim > min_lim {
-		min_lim + (max_wm_lim - min_lim) / 2
+	used_no_psi := max_wm_lim > min_lim_no_psi
+	soft_limit_mb := if used_no_psi {
+		min_lim_no_psi + (max_wm_lim - min_lim_no_psi) / 2
 	} else {
 		min_lim
 	}
@@ -894,15 +899,27 @@ fn test_r2_soft_trim_decoupling_override_guard_and_draft_mode_cache_invalidation
 	cs_soft := config.new_config_store(soft_cfg)
 	h.cfg_store = cs_soft
 	h.openai_st.cfg_store = cs_soft
+	prev_hw_fn := h.hw_snapshot_fn
+	// Pin a fresh hardware/PSI snapshot in both branches so the test checks and
+	// watchdog observe the identical snapshot without a 2s cache-expiry race.
+	hw_pre := sys.probe_hardware_resources('/')
+	h.hw_snapshot_fn = fn [hw_pre] () sys.HardwareResourceSnapshot {
+		return hw_pre
+	}
 	defer {
 		h.cfg_store = cs
 		h.openai_st.cfg_store = cs
+		h.hw_snapshot_fn = prev_hw_fn
 	}
 	h.last_rss_gc_ms = 55_555
 	h.last_rss_soft_trim_ms = 0
 	h.last_rss_soft_gc_heap = 0
-	threshold := host_rss_high_water_bytes(soft_limit_mb)
+	threshold := host_rss_high_water_bytes_with_cgroup(soft_limit_mb, hw_pre.cgroup_high_bytes,
+		hw_pre.cgroup_max_bytes)
 	wm := admin.host_rss_soft_trim_watermark_bytes(threshold)
+	if used_no_psi && threshold == host_rss_high_water_bytes(soft_limit_mb) {
+		assert fresh_rss < threshold / 2
+	}
 	assert !h.check_host_rss_watchdog_at(100_000, wm)
 	assert h.last_rss_soft_trim_ms == 0
 	assert h.last_rss_soft_gc_heap == 0
@@ -913,25 +930,349 @@ fn test_r2_soft_trim_decoupling_override_guard_and_draft_mode_cache_invalidation
 	assert !h.check_host_rss_watchdog_at(120_000, 0)
 	assert h.last_rss_watchdog_ms == 100_000
 	h.rss_watchdog_stopping = 0
+	psi_hot := hw_pre.psi_memory.available
+		&& (hw_pre.psi_memory.some_avg10 >= 10.0 || hw_pre.psi_memory.full_avg10 >= 1.0)
+		&& fresh_rss >= threshold / 2
+	em_psi := hw_pre.psi_memory.available && hw_pre.psi_memory.full_avg10 >= 5.0
+	hard_preempt := psi_hot || em_psi
 	if fresh_mem.rss_anon_bytes >= wm {
 		assert fresh_rss <= threshold
 		assert h.check_host_rss_watchdog_at(200_000, 0)
-		assert h.last_rss_soft_trim_ms == 200_000
-		$if gcboehm ? {
-			assert h.last_rss_soft_gc_heap > 0
-		} $else {
-			assert h.last_rss_soft_gc_heap == 0
+		if hard_preempt {
+			// Active host PSI (threshold/2 trigger or emergency full_avg10 >= 5.0): hard watchdog preempts soft-trim.
+			assert h.last_rss_gc_ms == 200_000
+			assert h.last_rss_soft_trim_ms == 0
+		} else {
+			assert h.last_rss_soft_trim_ms == 200_000
+			$if gcboehm ? {
+				assert h.last_rss_soft_gc_heap > 0
+			} $else {
+				assert h.last_rss_soft_gc_heap == 0
+			}
+			assert h.last_rss_gc_ms == 55_555
+			// Immediate repeat inside 60s cooldown is suppressed without touching last_rss_gc_ms.
+			assert !h.check_host_rss_watchdog_at(220_000, 0)
+			assert h.last_rss_soft_trim_ms == 200_000
+			assert h.last_rss_gc_ms == 55_555
 		}
-		assert h.last_rss_gc_ms == 55_555
-		// Immediate repeat inside 60s cooldown is suppressed without touching last_rss_gc_ms.
-		assert !h.check_host_rss_watchdog_at(220_000, 0)
-		assert h.last_rss_soft_trim_ms == 200_000
-		assert h.last_rss_gc_ms == 55_555
 	} else {
 		// File-backed-heavy host where fresh_rss_anon < watermark: must stay fail-closed with zero soft-trim.
 		assert fresh_rss <= threshold
-		assert !h.check_host_rss_watchdog_at(200_000, 0)
-		assert h.last_rss_soft_trim_ms == 0
-		assert h.last_rss_gc_ms == 55_555
+		if hard_preempt {
+			assert h.check_host_rss_watchdog_at(200_000, 0)
+			assert h.last_rss_gc_ms == 200_000
+			assert h.last_rss_soft_trim_ms == 0
+		} else {
+			assert !h.check_host_rss_watchdog_at(200_000, 0)
+			assert h.last_rss_soft_trim_ms == 0
+			assert h.last_rss_gc_ms == 55_555
+		}
 	}
+}
+
+fn test_memory_pressure_shedding_and_under_load_emergency_watchdog() {
+	cfg := config.RuntimeConfig{
+		served_name:       'shed-test'
+		max_batch_size:    4
+		host_ram_limit_mb: 16384
+	}
+	mut cs := config.new_config_store(cfg)
+	mut pt := kv_core.new_page_table(16, 4, false, false)
+	mut h := new_handler(mut cs, mut pt, ServerOptions{
+		dry_run: true
+	})
+	defer {
+		h.close_resources()
+	}
+	gib := u64(1024 * 1024 * 1024)
+	cg_high := u64(16) * gib
+	shed_lim := admin.percent_of_u64(cg_high, admin.host_rss_shed_cgroup_pct)
+	em_lim := admin.percent_of_u64(cg_high, admin.host_rss_emergency_cgroup_pct)
+
+	// (a) cgroup_high == 0 never sheds; < 88% * cgroup_high admits inference routes.
+	assert h.check_memory_pressure_admission_at('/v1/chat/completions', 100_000, u64(100) * gib, 0) == none
+	for p in ['/v1/chat/completions', '/v1/completions', '/v1/messages', '/v1/responses'] {
+		assert h.check_memory_pressure_admission_at(p, 100_000, shed_lim - 1, cg_high) == none
+	}
+	// Router POST dispatch skips memory shedding when LLM backend is unavailable even under active pressure.
+	mut cs_no_llm := config.new_config_store(cfg)
+	mut pt_no_llm := kv_core.new_page_table(8, 4, false, false)
+	mut h_no_llm := new_handler(mut cs_no_llm, mut pt_no_llm, ServerOptions{
+		dry_run: false
+	})
+	defer {
+		h_no_llm.close_resources()
+	}
+	no_llm_rss := admin.read_process_rss_plus_swap_bytes()
+	assert no_llm_rss > 0
+	h_no_llm.hw_snapshot_fn = fn [no_llm_rss] () sys.HardwareResourceSnapshot {
+		return sys.HardwareResourceSnapshot{
+			cgroup_high_bytes: no_llm_rss
+		}
+	}
+	no_llm_resp := h_no_llm.handle(nhttp.Request{
+		method: .post
+		url:    '/v1/chat/completions'
+		data:   '{}'
+	})
+	assert no_llm_resp.status_code == 503 && no_llm_resp.body.contains('llm_backend_unavailable')
+
+	// (c) /health*, /metrics, /v1/status, /v1/models, /admin* are never shed even at 99% * cgroup_high.
+	for p in ['/health', '/health/live', '/health/ready', '/health/startup', '/metrics', '/v1/status',
+		'/v1/models', '/admin', '/admin/hosts'] {
+		assert h.check_memory_pressure_admission_at(p, 100_000, cg_high, cg_high) == none
+	}
+
+	// (b) & (d) >= 88% * cgroup_high while active_jobs > 0 runs non-blocking emergency reclaim
+	//     (evicting self-locked caches, preserving owner-thread pt.response_cache) and sheds
+	//     inference routes with HTTP 503 + Retry-After: 5 + canonical JSON error body.
+	h.metrics.mu.@lock()
+	h.metrics.active_jobs = 1
+	h.metrics.mu.unlock()
+	mut hc := h.web_tools_st.http_fetch_cache
+	hc.put(&web_tools.HttpCacheEntry{
+		url:       'https://em-shed.example/item'
+		body:      'cached'
+		byte_size: 64
+		protected: false
+	})
+	h.branch_memo.put(infra.Digest128{
+		hi: 99
+		lo: 1
+	}, infra.BranchReadoutValue{
+		payload:       'memo'
+		input_tokens:  1
+		output_tokens: 1
+	})
+	h.pt.response_cache.entries[u64(123)] = contracts.ResponseCacheEntry{}
+	assert em_lim < shed_lim
+	for p in ['/v1/chat/completions', '/v1/completions', '/v1/messages', '/v1/v1/messages',
+		'/v1/responses'] {
+		resp := h.check_memory_pressure_admission_at(p, 120_000, shed_lim, cg_high) or {
+			panic('expected 503 shed response for ${p}')
+		}
+		assert resp.status_code == 503
+		assert infra.header_get_opt(resp.header, .retry_after) == '5'
+		assert resp.body == '{"error":{"type":"server_overloaded","code":"memory_pressure_high","message":"Server under memory pressure; retry shortly"}}'
+	}
+	// Emergency reclaim ran during active_jobs=1 without touching owner-thread pt.response_cache.
+	assert hc.get('https://em-shed.example/item') == none
+	assert h.branch_memo.stats().size == 0
+	assert u64(123) in h.pt.response_cache.entries
+	// Live post_gc_bytes fell below 85% * 16 GiB, so emergency streak resets to 0.
+	assert h.rss_emergency_streak == 0
+	assert h.last_rss_gc_ms == 120_000
+
+	// Exponential backoff (5 -> 15 -> 30 -> 60s) + GC growth hysteresis (< +256 MiB & < 30s skips STW GC).
+	h.rss_emergency_streak = 1
+	h.last_rss_post_gc_bytes = shed_lim
+	h.last_rss_watchdog_ms = 120_000
+	h.last_rss_gc_ms = 120_000
+	hc.put(&web_tools.HttpCacheEntry{
+		url:       'https://em-backoff.example/item'
+		body:      'cached'
+		byte_size: 64
+		protected: false
+	})
+	assert !h.run_host_rss_watchdog_core(125_000, shed_lim, cg_high)
+	assert hc.get('https://em-backoff.example/item') != none
+	// At +15s (streak 1 cooldown elapsed), flat RSS and < 30s since GC => cache-only tick, no STW GC.
+	assert !h.run_host_rss_watchdog_core(135_000, shed_lim, cg_high)
+	assert hc.get('https://em-backoff.example/item') == none
+	assert h.last_rss_gc_ms == 120_000
+	assert h.rss_emergency_streak == 2
+	// Streak 2 cooldown requires +30s (165_000).
+	assert !h.run_host_rss_watchdog_core(150_000, shed_lim, cg_high)
+	assert h.run_host_rss_watchdog_core(165_000, shed_lim, cg_high)
+	assert h.last_rss_gc_ms == 165_000
+	// Streak 3 caps at 60s cooldown.
+	h.rss_emergency_streak = 3
+	h.last_rss_watchdog_ms = 165_000
+	assert !h.run_host_rss_watchdog_core(224_999, shed_lim, cg_high)
+	// Dropping below 85% resets streak to 0; +256 MiB spike re-triggers GC after 5s cooldown.
+	assert !h.run_host_rss_watchdog_core(225_000, em_lim - 1, cg_high)
+	assert h.rss_emergency_streak == 0
+	h.last_rss_post_gc_bytes = shed_lim
+	h.last_rss_gc_ms = 220_000 // < 30s ago so only +256 MiB growth triggers GC
+	assert h.run_host_rss_watchdog_core(230_000, shed_lim + admin.host_rss_emergency_gc_growth_step_bytes,
+		cg_high)
+	assert h.last_rss_gc_ms == 230_000
+
+	// Mutex-backed RSS+swap cache honors 250ms TTL hit, expires at >= 250ms, and bumps gen on invalidate.
+	h.rss_swap_cache_mu.@lock()
+	h.rss_swap_cached_bytes = u64(123456)
+	h.rss_swap_cached_ms = 200_000
+	gen_before := h.rss_swap_cache_gen
+	h.rss_swap_cache_mu.unlock()
+	assert h.read_rss_swap_cached_at(200_249, admin.host_rss_cached_read_ttl_ms) == u64(123456)
+	refreshed := h.read_rss_swap_cached_at(200_250, admin.host_rss_cached_read_ttl_ms)
+	assert refreshed > 0 && refreshed != u64(123456)
+	assert h.rss_swap_cached_bytes == refreshed && h.rss_swap_cached_ms == 200_250
+	h.invalidate_rss_swap_cache()
+	assert h.rss_swap_cached_bytes == 0 && h.rss_swap_cached_ms == 0
+	assert h.rss_swap_cache_gen == gen_before + 1
+}
+
+fn test_memory_pressure_live_wire_contract_http_and_sse() {
+	cfg := config.RuntimeConfig{
+		served_name:       'wire-shed-test'
+		max_batch_size:    4
+		host_ram_limit_mb: 16384
+	}
+	mut cs := config.new_config_store(cfg)
+	mut pt := kv_core.new_page_table(16, 4, false, false)
+	mut h := new_handler(mut cs, mut pt, ServerOptions{
+		dry_run:       true
+		transport_cfg: infra.TransportConfig{
+			cors_origin: 'http://127.0.0.1'
+		}
+	})
+	defer {
+		h.close_resources()
+	}
+	live_rss := admin.read_process_rss_plus_swap_bytes()
+	assert live_rss > 0
+	// Force real OS RSS+swap read to exceed 88% * cgroup_high via production hw_snapshot_fn hook.
+	h.hw_snapshot_fn = fn [live_rss] () sys.HardwareResourceSnapshot {
+		return sys.HardwareResourceSnapshot{
+			cgroup_high_bytes: live_rss
+			cgroup_max_bytes:  live_rss * 2
+		}
+	}
+	h.bind_handler_callbacks()
+	want_body := '{"error":{"type":"server_overloaded","code":"memory_pressure_high","message":"Server under memory pressure; retry shortly"}}'
+
+	// 1. Live POST /v1/chat/completions through router_dispatch.v -> handle_with_peer_admitted.
+	mut post_hdr := nhttp.new_header()
+	post_hdr.set(.origin, 'http://127.0.0.1')
+	post_resp := h.handle(nhttp.Request{
+		method: .post
+		url:    '/v1/chat/completions'
+		header: post_hdr
+		data:   '{"model":"wire-shed-test","messages":[{"role":"user","content":"secret-prompt"}]}'
+	})
+	assert post_resp.status_code == 503
+	assert infra.header_get_opt(post_resp.header, .retry_after) == '5'
+	assert infra.header_get_opt(post_resp.header, .access_control_allow_origin) == 'http://127.0.0.1'
+	assert infra.header_get_opt(post_resp.header, .vary) == 'Origin'
+	assert infra.header_get_opt(post_resp.header, .x_content_type_options) == 'nosniff'
+	assert infra.header_get_opt(post_resp.header, .x_frame_options) == 'DENY'
+	assert infra.header_get_opt(post_resp.header, .content_security_policy).len > 0
+	assert post_resp.body == want_body
+	assert !post_resp.body.contains('secret-prompt')
+
+	// 2. Live SSE dispatch_sse_fn through http_wiring.v over loopback TCP socket.
+	mut ln := net.listen_tcp(.ip, '127.0.0.1:0') or { panic(err) }
+	defer {
+		ln.close() or { panic(err) }
+	}
+	addr := ln.addr() or { panic(err) }
+	port := addr.port() or { panic(err) }
+	mut sse_hdr := nhttp.new_header()
+	sse_hdr.set(.origin, 'http://127.0.0.1')
+	sse_req := nhttp.Request{
+		method: .post
+		url:    '/v1/chat/completions'
+		header: sse_hdr
+		data:   '{"stream":true,"messages":[{"role":"user","content":"secret-sse"}]}'
+	}
+	mut h_ptr := &h
+	mut sse_status := 0
+	mut sse_detail := ''
+	mut st_box := &sse_status
+	mut det_box := &sse_detail
+	srv_t := spawn fn [mut ln, mut h_ptr, sse_req, mut st_box, mut det_box] () {
+		mut sconn := ln.accept() or { return }
+		defer {
+			infra.clear_conn_request_id(h_ptr.infra_st.req_id_state, sconn.handle)
+			sconn.close() or { eprintln('sconn close failed: ${err}') }
+		}
+		infra.set_conn_request_context(h_ptr.infra_st.req_id_state, sconn.handle, 'req-sse-shed',
+			sse_req)
+		h_ptr.infra_st.dispatch_sse_fn(sse_req, '/v1/chat/completions', map[string]json2.Any{}, mut
+			sconn)
+		st, det := infra.get_conn_sse_outcome(h_ptr.infra_st.req_id_state, sconn.handle)
+		unsafe {
+			*st_box = st
+			*det_box = det
+		}
+	}()
+	mut cli := net.dial_tcp('127.0.0.1:${port}') or { panic(err) }
+	defer {
+		cli.close() or { panic(err) }
+	}
+	mut buf := [4096]u8{}
+	mut raw_sse := ''
+	for {
+		n := cli.read(mut buf[..]) or { break }
+		if n <= 0 {
+			break
+		}
+		raw_sse += buf[..n].bytestr()
+	}
+	srv_t.wait()
+	assert sse_status == 503 && sse_detail == 'memory_pressure_high'
+	assert raw_sse.contains('503 Service Unavailable')
+	assert raw_sse.contains('Retry-After: 5')
+	assert raw_sse.contains('Access-Control-Allow-Origin: http://127.0.0.1')
+	assert raw_sse.contains('Vary: Origin')
+	assert raw_sse.contains('X-Content-Type-Options: nosniff')
+	assert raw_sse.contains('X-Frame-Options: DENY')
+	assert raw_sse.contains('Content-Security-Policy:')
+	assert raw_sse.ends_with(want_body)
+	assert !raw_sse.contains('secret-sse')
+
+	// 3. Under identical active pressure, /health and /metrics still return 200 with consistent fields.
+	health_resp := h.handle(nhttp.Request{
+		method: .get
+		url:    '/health'
+	})
+	assert health_resp.status_code == 200
+	h_obj := infra.decode_json_object(health_resp.body) or {
+		panic('invalid /health JSON: ${err}')
+	}
+	hw := (h_obj['hardware'] or { panic('missing hardware in /health') }).as_map()
+	assert (hw['process_rss_bytes'] or { panic('missing process_rss_bytes') }).i64() > 0
+	assert 'gc_heap_bytes' in hw && 'gc_free_bytes' in hw && 'gc_unmapped_bytes' in hw
+	assert 'cgroup_high_bytes' in hw && 'cgroup_max_bytes' in hw
+
+	metrics_resp := h.handle(nhttp.Request{
+		method: .get
+		url:    '/metrics'
+	})
+	assert metrics_resp.status_code == 200
+	for metric_name in ['es_gc_heap_bytes', 'es_gc_free_bytes', 'es_gc_unmapped_bytes',
+		'es_rss_anon_bytes', 'es_rss_non_gc_anon_bytes'] {
+		assert metrics_resp.body.contains(metric_name), 'missing ${metric_name} in /metrics'
+	}
+
+	// 4. PSI full_avg10 >= 5.0 with cgroup_high == 0 unlocks emergency eviction while active_jobs = 1.
+	h.metrics.mu.@lock()
+	h.metrics.active_jobs = 1
+	h.metrics.mu.unlock()
+	h.last_rss_watchdog_ms = 0
+	h.last_rss_gc_ms = 0
+	h.last_rss_post_gc_bytes = 0
+	h.rss_emergency_streak = 0
+	h.hw_snapshot_fn = fn () sys.HardwareResourceSnapshot {
+		return sys.HardwareResourceSnapshot{
+			cgroup_high_bytes: 0
+			psi_memory:        sys.PsiPressure{
+				available:  true
+				full_avg10: 5.0
+			}
+		}
+	}
+	mut hc := h.web_tools_st.http_fetch_cache
+	hc.put(&web_tools.HttpCacheEntry{
+		url:       'https://psi-em.example/item'
+		body:      'cached'
+		byte_size: 64
+		protected: false
+	})
+	h.pt.response_cache.entries[u64(456)] = contracts.ResponseCacheEntry{}
+	assert h.run_host_rss_watchdog_core(300_000, 0, 0)
+	assert hc.get('https://psi-em.example/item') == none
+	assert u64(456) in h.pt.response_cache.entries
+	assert h.rss_emergency_streak == 1
 }

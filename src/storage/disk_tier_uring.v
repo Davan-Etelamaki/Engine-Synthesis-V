@@ -532,7 +532,8 @@ pub fn io_uring_read_batch(reqs []IoUringReadReq) IoUringReadResult {
 
 // read_pages_batch_uring reads a batch of persisted pages via direct io_uring
 // (falling back to pread_all if unavailable), verifying CRC32C and SHA-256.
-pub fn (mut dt DiskTier) read_pages_batch_uring(hashes []u64) ([][]u8, bool) {
+// Optional max_lens[i] > 0 caps per-slot allocation/read length against TOCTOU growth.
+pub fn (mut dt DiskTier) read_pages_batch_uring(hashes []u64, max_lens []u64) ([][]u8, bool) {
 	mut out := [][]u8{len: hashes.len}
 	if hashes.len == 0 { return out, false }
 	dt.begin_demand_read()
@@ -547,10 +548,18 @@ pub fn (mut dt DiskTier) read_pages_batch_uring(hashes []u64) ([][]u8, bool) {
 	verify_sha := dt.verify_sha256
 	for i, h in hashes {
 		if loc := dt.page_index[h] {
-			dt.access_tick++
-			dt.page_index[h] = PageLoc{ seg_id: loc.seg_id, offset: loc.offset, length: loc.length, last_access: dt.access_tick, crc32: loc.crc32, has_crc: loc.has_crc, sha256_sum: loc.sha256_sum, token_ids: loc.token_ids }
-			dt.lru_touch_locked(h)
+			if max_lens.len > i && max_lens[i] > 0 && (loc.length <= 0 || u64(loc.length) > max_lens[i]) {
+				out[i] = []u8{}
+				dt.misses++
+				continue
+			}
 			if loc.length <= 0 {
+				dt.access_tick++
+				dt.page_index[h] = PageLoc{
+					...loc
+					last_access: dt.access_tick
+				}
+				dt.lru_touch_locked(h)
 				out[i] = []u8{}
 				dt.hits++
 				continue
@@ -630,6 +639,7 @@ pub fn (mut dt DiskTier) read_pages_batch_uring(hashes []u64) ([][]u8, bool) {
 	}
 	mut hits_add := u64(0)
 	mut misses_add := u64(0)
+	mut ok_req_idx := []int{cap: req_orig_idx.len}
 	for j, orig_i in req_orig_idx {
 		loc := req_locs[j]
 		if res.dma_unsafe && j < res.unreaped.len && res.unreaped[j] {
@@ -665,6 +675,7 @@ pub fn (mut dt DiskTier) read_pages_batch_uring(hashes []u64) ([][]u8, bool) {
 			misses_add++
 			continue
 		}
+		ok_req_idx << j
 		hits_add++
 	}
 	if can_submit {
@@ -676,6 +687,20 @@ pub fn (mut dt DiskTier) read_pages_batch_uring(hashes []u64) ([][]u8, bool) {
 		dt.uring.q_mu.unlock()
 	}
 	dt.mu.@lock()
+	for j in ok_req_idx {
+		h := hashes[req_orig_idx[j]]
+		loc := req_locs[j]
+		if cur_loc := dt.page_index[h] {
+			if cur_loc.seg_id == loc.seg_id && cur_loc.offset == loc.offset && cur_loc.length == loc.length {
+				dt.access_tick++
+				dt.page_index[h] = PageLoc{
+					...cur_loc
+					last_access: dt.access_tick
+				}
+				dt.lru_touch_locked(h)
+			}
+		}
+	}
 	dt.hits += hits_add
 	dt.misses += misses_add
 	if res.used_io_uring {

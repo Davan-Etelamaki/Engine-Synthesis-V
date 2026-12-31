@@ -26,6 +26,33 @@ import sync.stdatomic
 import time
 import tokenizer
 
+const max_alarm_logged_codes = 256
+
+@[heap]
+struct AlarmLoggedCapState {
+mut:
+	warned bool
+}
+
+fn mark_alarm_code_logged(mut metrics_ref infra.ServerMetrics, code string, mut cap_state AlarmLoggedCapState) bool {
+	metrics_ref.mu.@lock()
+	defer {
+		metrics_ref.mu.unlock()
+	}
+	if metrics_ref.alarm_logged[code] {
+		return false
+	}
+	if metrics_ref.alarm_logged.len >= max_alarm_logged_codes {
+		if !cap_state.warned {
+			cap_state.warned = true
+			eprintln('[http_wiring] warn=alarm_logged_cap_reached cap=${max_alarm_logged_codes}')
+		}
+		return false
+	}
+	metrics_ref.alarm_logged[code] = true
+	return true
+}
+
 fn parse_digest128_hex(s string) ?infra.Digest128 {
 	t := s.trim_space()
 	if t.len != 32 {
@@ -224,16 +251,9 @@ fn bind_heap_component_callbacks(mut sec_st security.AuthSecurityState, mut infr
 		}
 		return out
 	}
-	admin_st.alarm_mark_logged_fn = fn [mut metrics_ref] (code string) bool {
-		metrics_ref.mu.@lock()
-		defer {
-			metrics_ref.mu.unlock()
-		}
-		if metrics_ref.alarm_logged[code] {
-			return false
-		}
-		metrics_ref.alarm_logged[code] = true
-		return true
+	mut alarm_cap := &AlarmLoggedCapState{}
+	admin_st.alarm_mark_logged_fn = fn [mut metrics_ref, mut alarm_cap] (code string) bool {
+		return mark_alarm_code_logged(mut metrics_ref, code, mut alarm_cap)
 	}
 	admin_st.gpu_health_json_fn = fn [mut metrics_ref] () string {
 		if metrics_ref.gpu_health == unsafe { nil } {
@@ -630,6 +650,17 @@ pub fn (mut h Handler) bind_handler_callbacks() {
 		return admin.p3_compat_state(mut h_ref.admin_st).check_supervisor_inference_gate(path)
 	}
 	h.infra_st.dispatch_sse_fn = fn [mut h_ref] (req nhttp.Request, path string, req_map map[string]json2.Any, mut conn net.TcpConn) {
+		if admin.is_memory_shed_route(path) && h_ref.has_llm_backend() {
+			if shed_resp := h_ref.check_memory_pressure_admission(path) {
+				if h_ref.infra_st.req_id_state != unsafe { nil } {
+					infra.set_conn_sse_outcome_box(h_ref.infra_st.req_id_state, conn.handle, 503,
+						'memory_pressure_high')
+				}
+				out_resp := h_ref.apply_cors(shed_resp, req, path)
+				infra.write_http_response_logged(mut conn, out_resp, false, 'dispatch_sse_mem_shed')
+				return
+			}
+		}
 		match path {
 			'/v1/responses' {
 				if !h_ref.has_llm_backend() {

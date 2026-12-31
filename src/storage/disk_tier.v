@@ -3,6 +3,7 @@ module storage
 import crypto.sha256
 import encoding.hex
 import os
+import storage.range_cache
 import sync
 import sys
 
@@ -344,7 +345,7 @@ pub mut:
 	io_uring_fallbacks        u64
 	echo_stats                EchoPrefetchStats
 	range_cache_active        bool
-	range_cache               RangeReadCache = new_range_read_cache(RangeCacheConfig{})
+	range_cache               range_cache.RangeReadCache = range_cache.new_range_read_cache(range_cache.RangeCacheConfig{})
 	range_cache_invalidations u64
 	range_cache_displacements u64
 	anchor_spills_drained     u64
@@ -510,7 +511,7 @@ pub fn new_disk_tier_with_config(cfg DiskTierConfig) DiskTier {
 		} else {
 			u64(4 * 1024 * 1024)
 		}
-		dt.range_cache = new_range_read_cache(RangeCacheConfig{
+		dt.range_cache = range_cache.new_range_read_cache(range_cache.RangeCacheConfig{
 			max_total_bytes:            rc_cap
 			max_spans_per_key:          256
 			max_staleness_displacement: 1024
@@ -815,7 +816,7 @@ fn (mut dt DiskTier) release_resources_locked() {
 	dt.clear_aligned_pool()
 	dt.aead.close()
 	if dt.range_cache_active {
-		dt.range_cache = new_range_read_cache(RangeCacheConfig{
+		dt.range_cache = range_cache.new_range_read_cache(range_cache.RangeCacheConfig{
 			max_total_bytes:            dt.range_cache.max_total_bytes
 			max_spans_per_key:          dt.range_cache.max_spans_per_key
 			max_staleness_displacement: dt.range_cache.max_staleness_displacement

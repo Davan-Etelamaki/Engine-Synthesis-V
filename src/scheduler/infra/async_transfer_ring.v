@@ -11,6 +11,24 @@ import sys
 pub const transfer_completion_fault_bit = u64(1) << 63
 pub const transfer_cache_line_bytes = 64
 pub const graph_max_tokens = contracts.graph_max_tokens
+const transfer_completions_min_cap = 1024
+const transfer_completions_max_half_cap = 536870911
+const transfer_completions_max_cap = transfer_completions_max_half_cap * 2
+
+fn (r &AsyncTransferRing) completions_cap() int {
+	if r.per_tier_cap <= 0 {
+		return transfer_completions_min_cap
+	}
+	if r.per_tier_cap > transfer_completions_max_half_cap {
+		return transfer_completions_max_cap
+	}
+	scaled := r.per_tier_cap * 2
+	return if scaled > transfer_completions_min_cap {
+		scaled
+	} else {
+		transfer_completions_min_cap
+	}
+}
 
 // ============================================================================
 // 3-Priority AsyncTransferRing + CancelEpoch + Bit-63 Fault Sentinel
@@ -148,19 +166,20 @@ pub:
 	per_tier_cap       int
 	bounce_slots_total int
 pub mut:
-	bounce_slots_free   int
-	free_bounce_slots   []int
-	cancel_epoch        u64
-	next_cmd_id         u64
-	urgent_ring         TransferTierRing
-	normal_ring         TransferTierRing
-	background_ring     TransferTierRing
-	in_flight_h2d       []TransferCommand
-	in_flight_d2h       []TransferCommand
-	completions         map[u64]u64
-	dropped_stale_count u64
-	fault_count         u64
-	completed_count     u64
+	bounce_slots_free         int
+	free_bounce_slots         []int
+	cancel_epoch              u64
+	next_cmd_id               u64
+	urgent_ring               TransferTierRing
+	normal_ring               TransferTierRing
+	background_ring           TransferTierRing
+	in_flight_h2d             []TransferCommand
+	in_flight_d2h             []TransferCommand
+	completions               map[u64]u64
+	dropped_stale_count       u64
+	evicted_completions_count u64
+	fault_count               u64
+	completed_count           u64
 }
 
 pub fn new_async_transfer_ring(per_tier_cap int, bounce_slots int) !AsyncTransferRing {
@@ -349,6 +368,25 @@ pub fn (mut r AsyncTransferRing) complete_transfer(cmd_id u64, faulted bool) !u6
 	cookie := make_completion_cookie(cmd_id, faulted)
 	cmd.cookie_value = cookie
 	cmd.status = if faulted { TransferStatus.faulted } else { TransferStatus.completed }
+	comp_cap := r.completions_cap()
+	for cmd_id !in r.completions && r.completions.len >= comp_cap {
+		mut oldest_id := u64(0)
+		mut has_oldest := false
+		for k, _ in r.completions {
+			if !has_oldest || k < oldest_id {
+				oldest_id = k
+				has_oldest = true
+			}
+		}
+		if !has_oldest {
+			break
+		}
+		r.completions.delete(oldest_id)
+		r.evicted_completions_count++
+		if r.evicted_completions_count == 1 || r.evicted_completions_count % 1024 == 0 {
+			eprintln('[async_transfer_ring] warn=completions_cap_evicted evicted_cmd_id=${oldest_id} cap=${comp_cap} new_cmd_id=${cmd_id} total_evicted=${r.evicted_completions_count}')
+		}
+	}
 	r.completions[cmd_id] = cookie
 	if faulted {
 		r.fault_count++
@@ -363,7 +401,7 @@ pub fn (mut r AsyncTransferRing) complete_transfer(cmd_id u64, faulted bool) !u6
 // bit 63 set.
 pub fn (mut r AsyncTransferRing) read_completion_payload_safe(cmd_id u64) !u64 {
 	cookie := r.completions[cmd_id] or {
-		return error('transfer cmd_id=${cmd_id} has not completed')
+		return error('transfer cmd_id=${cmd_id} completion not found (not yet completed, already consumed, or evicted)')
 	}
 	r.completions.delete(cmd_id)
 	if completion_cookie_is_fault(cookie) {

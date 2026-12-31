@@ -10,19 +10,39 @@ import sys
 
 @[inline]
 fn saturating_sub_u64(a u64, b u64) u64 { return sys.saturating_sub_u64(a, b) }
+
 @[inline]
 fn saturating_add_u64(a u64, b u64) u64 { return sys.saturating_add_u64(a, b) }
+
 @[inline]
 fn checked_kib_to_bytes(kib u64) u64 { return sys.checked_kib_to_bytes(kib) }
+
 @[inline]
 fn checked_mib_to_bytes(mib int) u64 { return sys.checked_mib_to_bytes(mib) }
+
 fn parse_proc_meminfo(raw string) sys.ProcMemInfo { return sys.parse_proc_meminfo(raw) }
-fn parse_cgroup_v2_path(proc_self_cgroup string) string { return sys.parse_cgroup_v2_path(proc_self_cgroup) }
-fn parse_cgroup_v1_memory_path(proc_self_cgroup string) string { return sys.parse_cgroup_v1_memory_path(proc_self_cgroup) }
-fn read_cgroup_mem_for_root(proc_self_cgroup string, cgroup_root string) sys.CgroupMemReading { return sys.read_cgroup_mem_for_root(proc_self_cgroup, cgroup_root) }
+
+fn parse_cgroup_v2_path(proc_self_cgroup string) string {
+	return sys.parse_cgroup_v2_path(proc_self_cgroup)
+}
+
+fn parse_cgroup_v1_memory_path(proc_self_cgroup string) string {
+	return sys.parse_cgroup_v1_memory_path(proc_self_cgroup)
+}
+
+fn read_cgroup_mem_for_root(proc_self_cgroup string, cgroup_root string) sys.CgroupMemReading {
+	return sys.read_cgroup_mem_for_root(proc_self_cgroup, cgroup_root)
+}
+
 fn parse_psi_line(raw string) PsiPressure { return sys.parse_psi_line(raw) }
-fn compute_effective_available(mem_avail u64, cg sys.CgroupMemReading, configured_limit u64, rss_bytes u64, pinned_bytes u64) u64 { return sys.compute_effective_available(mem_avail, cg, configured_limit, rss_bytes, pinned_bytes) }
-fn classify_hardware_bottleneck(snap &HardwareResourceSnapshot) HardwareBottleneckKind { return sys.classify_hardware_bottleneck(snap) }
+
+fn compute_effective_available(mem_avail u64, cg sys.CgroupMemReading, configured_limit u64, rss_bytes u64, pinned_bytes u64) u64 {
+	return sys.compute_effective_available(mem_avail, cg, configured_limit, rss_bytes, pinned_bytes)
+}
+
+fn classify_hardware_bottleneck(snap &HardwareResourceSnapshot) HardwareBottleneckKind {
+	return sys.classify_hardware_bottleneck(snap)
+}
 
 fn test_parse_proc_meminfo_valid_and_fail_closed() {
 	valid := 'MemTotal:       65536000 kB\nMemFree:        12000000 kB\nMemAvailable:   32768000 kB\nSwapTotal:       8192000 kB\nSwapFree:        4096000 kB\n'
@@ -482,4 +502,107 @@ fn test_parse_cuda_rc_and_read_fault_log_boundaries() {
 	assert p.observe_cuda_rc(0, 'ok_ctx') == .healthy
 	assert p.observe_cuda_rc(700, 'fatal_ctx') == .sticky_fault
 	assert p.observe_cuda_rc(0, 'still_sticky') == .sticky_fault
+}
+
+fn test_gpu_health_check_stall_fatal_at_thresholds_and_guards() {
+	tmp_dir := os.join_path(os.temp_dir(), 'es_gpu_health_stall_fatal_${os.getpid()}')
+	os.mkdir_all(tmp_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	fault_log := os.join_path(tmp_dir, 'faults.jsonl')
+	sec_ns := i64(1_000_000_000)
+	base_ns := i64(10_000) * sec_ns
+
+	// stall_timeout_s=120 -> stall_fatal_s = max(180, 360) = 360s.
+	mut p := new_gpu_health_probe(5, 120, true, fault_log)
+	p.set_active_requests(41)
+	p.set_activity_ns(base_ns)
+	f_warn1, el_w1, act_w1 := p.check_stall_fatal_at(base_ns + 120 * sec_ns)
+	assert !f_warn1 && el_w1 >= 119.9 && act_w1 == 41
+	f_warn2, el_w2, act_w2 := p.check_stall_fatal_at(base_ns + 359 * sec_ns)
+	assert !f_warn2 && el_w2 >= 358.9 && act_w2 == 41
+	assert read_fault_log(fault_log).len == 0
+
+	// Reaching 360s with exit_on_dead=true and active_requests>0 returns fatal and rate-limits log to once per stall episode.
+	f_hit, el_hit, act_hit := p.check_stall_fatal_at(base_ns + 360 * sec_ns)
+	assert f_hit && el_hit >= 359.9 && act_hit == 41
+	assert p.snapshot().status == .stalled
+	assert p.snapshot().stall_count == 1
+	f_hit2, el_hit2, act_hit2 := p.check_stall_fatal_at(base_ns + 370 * sec_ns)
+	assert f_hit2 && el_hit2 >= 369.9 && act_hit2 == 41
+	lines := read_fault_log(fault_log)
+	assert lines.len == 1 && lines[0].contains('"kind":"gpu_stall_fatal"') && lines[0].contains('"action":"exit_on_stall_fatal"')
+
+	// tick_if_due exercises probe_now() + check_stall_at() when due.
+	p.last_probe_ns = base_ns - 10 * sec_ns
+	before_probes := p.snapshot().probe_count
+	snap_tick := p.tick_if_due(base_ns + 120 * sec_ns)
+	assert snap_tick.probe_count == before_probes + 1
+
+	// Progress resets stall timer, status, and fatal-log rate limit cleanly.
+	p.record_activity()
+	assert p.snapshot().status == .healthy
+	assert p.last_stall_fatal_log_ns == 0
+	f_reset, el_reset, _ := p.check_stall_fatal_at(p.snapshot().last_activity_ns + 5 * sec_ns)
+	assert !f_reset && el_reset < 10.0
+
+	// A new stall episode after record_activity logs gpu_stall_fatal once more.
+	p.set_activity_ns(base_ns)
+	f_rehit, _, _ := p.check_stall_fatal_at(base_ns + 361 * sec_ns)
+	assert f_rehit
+	assert read_fault_log(fault_log).len == 2
+
+	// stall_timeout_s=30 -> stall_fatal_s = max(180, 90) = 180s floor.
+	mut p_floor := new_gpu_health_probe(5, 30, true, '')
+	p_floor.set_active_requests(3)
+	p_floor.set_activity_ns(base_ns)
+	f_fl1, _, _ := p_floor.check_stall_fatal_at(base_ns + 179 * sec_ns)
+	assert !f_fl1
+	f_fl2, el_fl2, act_fl2 := p_floor.check_stall_fatal_at(base_ns + 180 * sec_ns)
+	assert f_fl2 && el_fl2 >= 179.9 && act_fl2 == 3
+
+	// exit_on_dead=false never exits fatally even well past stall_fatal_s.
+	mut p_noexit := new_gpu_health_probe(5, 60, false, fault_log)
+	p_noexit.set_active_requests(41)
+	p_noexit.set_activity_ns(base_ns)
+	f_ne, el_ne, act_ne := p_noexit.check_stall_fatal_at(base_ns + 600 * sec_ns)
+	assert !f_ne && el_ne >= 599.9 && act_ne == 41
+	assert read_fault_log(fault_log).len == 2
+
+	// Zero active requests, zero stall_timeout_s, negative elapsed, negative timestamp overflow, sticky_fault, and huge timeout.
+	p_floor.set_active_requests(0)
+	f_zero_req, _, _ := p_floor.check_stall_fatal_at(base_ns + 500 * sec_ns)
+	assert !f_zero_req
+	mut p_disabled := new_gpu_health_probe(5, 0, true, '')
+	p_disabled.set_active_requests(4)
+	p_disabled.set_activity_ns(base_ns)
+	f_dis, _, _ := p_disabled.check_stall_fatal_at(base_ns + 9999 * sec_ns)
+	assert !f_dis
+	// Restore active_requests and activity_ns before f_neg so elapsed_ns < 0 is actually tested.
+	p_floor.set_active_requests(2)
+	p_floor.set_activity_ns(base_ns)
+	f_neg, _, _ := p_floor.check_stall_fatal_at(base_ns - 10 * sec_ns)
+	assert !f_neg
+	// Negative last_activity_ns overflow-free unsigned difference across max_i64 - 101, -100, and max_i64.
+	p_floor.set_active_requests(2)
+	p_floor.set_activity_ns(i64(-100))
+	f_ovf_lo, el_ovf_lo, act_ovf_lo := p_floor.check_stall_fatal_at(i64(0x7fffffffffffffff) - 101)
+	assert f_ovf_lo && el_ovf_lo > 9.2e9 && act_ovf_lo == 2
+	f_ovf_eq, el_ovf_eq, act_ovf_eq := p_floor.check_stall_fatal_at(i64(0x7fffffffffffffff) - 100)
+	assert f_ovf_eq && el_ovf_eq > 9.2e9 && act_ovf_eq == 2
+	f_ovf, el_ovf, act_ovf := p_floor.check_stall_fatal_at(i64(0x7fffffffffffffff))
+	assert f_ovf && el_ovf >= f64(u64(0x7fffffffffffffff) + u64(100)) / 1e9 - 1.0 && act_ovf == 2
+	// Restore active_requests and activity_ns before f_sticky so sticky_fault branch is actually tested.
+	p_floor.record_activity()
+	p_floor.set_active_requests(2)
+	p_floor.set_activity_ns(base_ns)
+	_ = p_floor.observe_cuda_rc(700, 'sticky')
+	f_sticky, _, _ := p_floor.check_stall_fatal_at(base_ns + 900 * sec_ns)
+	assert !f_sticky
+	mut p_huge := new_gpu_health_probe(5, 2_000_000_000, true, '')
+	p_huge.set_active_requests(2)
+	p_huge.set_activity_ns(base_ns)
+	f_huge, _, _ := p_huge.check_stall_fatal_at(base_ns + 900 * sec_ns)
+	assert !f_huge
 }

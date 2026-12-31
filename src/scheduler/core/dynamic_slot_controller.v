@@ -4,6 +4,7 @@
 // DOWN when slots sit idle past cooldown or when memory pressure rises.
 module core
 
+import cuda
 import kv.gdn
 import sys.telemetry
 
@@ -31,6 +32,7 @@ pub struct DynamicSlotSnapshot {
 pub:
 	active_jobs      int
 	waiting_jobs     int
+	reserved_slots   int
 	free_vram_bytes  u64
 	total_vram_bytes u64
 	free_ram_bytes   u64
@@ -47,13 +49,97 @@ pub:
 	reason        string
 }
 
+const dynamic_slot_fail_cooldown_base = u64(64)
+const dynamic_slot_fail_cooldown_max = u64(512)
+const dynamic_slot_max_u64 = u64(0xffff_ffff_ffff_ffff)
+
 pub struct DynamicSlotController {
 pub mut:
-	cfg                  DynamicSlotConfig
-	active_slot_capacity int
-	idle_steps           u64
-	scale_up_events      u64
-	scale_down_events    u64
+	cfg                         DynamicSlotConfig
+	active_slot_capacity        int
+	idle_steps                  u64
+	scale_up_events             u64
+	scale_down_events           u64
+	eval_steps                  u64
+	healthy_steps               u64
+	grow_consecutive_failures   u64
+	grow_cooldown_steps         u64
+	last_grow_fail_step         u64
+	shrink_consecutive_failures u64
+	shrink_cooldown_steps       u64
+	last_shrink_fail_step       u64
+	rollback_events             u64
+}
+
+fn dynamic_slot_backoff_steps(consecutive_failures u64) u64 {
+	if consecutive_failures == 0 {
+		return u64(0)
+	}
+	mut steps := dynamic_slot_fail_cooldown_base
+	mut n := consecutive_failures - 1
+	for n > 0 && steps < dynamic_slot_fail_cooldown_max {
+		steps *= 2
+		n--
+	}
+	return if steps > dynamic_slot_fail_cooldown_max {
+		dynamic_slot_fail_cooldown_max
+	} else {
+		steps
+	}
+}
+
+fn (c &DynamicSlotController) in_direction_cooldown(is_shrink bool) bool {
+	cd := if is_shrink { c.shrink_cooldown_steps } else { c.grow_cooldown_steps }
+	if cd == 0 {
+		return false
+	}
+	last := if is_shrink { c.last_shrink_fail_step } else { c.last_grow_fail_step }
+	// Unsigned wrapping subtraction handles eval_steps wraparound cleanly.
+	elapsed := c.eval_steps - last
+	return elapsed < cd
+}
+
+fn (mut c DynamicSlotController) record_resize_failure(is_shrink bool) {
+	if is_shrink {
+		if c.shrink_consecutive_failures < dynamic_slot_max_u64 {
+			c.shrink_consecutive_failures++
+		}
+		c.shrink_cooldown_steps = dynamic_slot_backoff_steps(c.shrink_consecutive_failures)
+		c.last_shrink_fail_step = c.eval_steps
+	} else {
+		if c.grow_consecutive_failures < dynamic_slot_max_u64 {
+			c.grow_consecutive_failures++
+		}
+		c.grow_cooldown_steps = dynamic_slot_backoff_steps(c.grow_consecutive_failures)
+		c.last_grow_fail_step = c.eval_steps
+	}
+	c.idle_steps = 0
+	c.healthy_steps = 0
+}
+
+fn (mut c DynamicSlotController) reset_failure_backoff(is_shrink bool) {
+	if is_shrink {
+		c.shrink_consecutive_failures = 0
+		c.shrink_cooldown_steps = 0
+		c.last_shrink_fail_step = 0
+	} else {
+		c.grow_consecutive_failures = 0
+		c.grow_cooldown_steps = 0
+		c.last_grow_fail_step = 0
+	}
+}
+
+fn (mut c DynamicSlotController) note_healthy_step() {
+	if c.grow_consecutive_failures == 0 && c.shrink_consecutive_failures == 0 {
+		c.healthy_steps = 0
+		return
+	}
+	c.healthy_steps++
+	if c.healthy_steps >= dynamic_slot_fail_cooldown_max {
+		c.reset_failure_backoff(false)
+		c.reset_failure_backoff(true)
+		c.healthy_steps = 0
+	}
 }
 
 pub type SlotResizeFn = fn (target_slots int) !int
@@ -77,6 +163,46 @@ fn new_dynamic_slot_controller(initial_slots int, cfg DynamicSlotConfig) Dynamic
 		cfg:                  eff_cfg
 		active_slot_capacity: init_s
 	}
+}
+
+// effective_dynamic_slot_ram returns matching (available_bytes, total_bytes) from
+// whichever pool is tighter (active cgroup ceiling vs host /proc/meminfo) so
+// cgroup-constrained services avoid false ram_pressure without masking real host pressure.
+fn effective_dynamic_slot_ram(hw cuda.HardwareResourceSnapshot) (u64, u64) {
+	cg_lim := if hw.cgroup_limit_bytes > 0 { hw.cgroup_limit_bytes } else { hw.cgroup_high_bytes }
+	if hw.cgroup_active && cg_lim > 0 {
+		cg_avail := if hw.cgroup_available_bytes > 0 {
+			hw.cgroup_available_bytes
+		} else if hw.cgroup_current_bytes > 0 && cg_lim > hw.cgroup_current_bytes {
+			cg_lim - hw.cgroup_current_bytes
+		} else {
+			u64(0)
+		}
+		if hw.meminfo_ok && hw.host_ram_available_bytes < cg_avail {
+			return hw.host_ram_available_bytes, hw.host_ram_total_bytes
+		}
+		return cg_avail, cg_lim
+	}
+	if hw.meminfo_ok {
+		return hw.host_ram_available_bytes, hw.host_ram_total_bytes
+	}
+	return u64(0), u64(0)
+}
+
+fn effective_ram_reserve_bytes(total_bytes u64, reserve_bytes u64) u64 {
+	return if total_bytes > 0 && reserve_bytes > total_bytes / 4 {
+		total_bytes / 4
+	} else {
+		reserve_bytes
+	}
+}
+
+fn (s &Scheduler) usable_per_slot_kv_cap() int {
+	if s.gdn_mgr.bounded_resident && s.gdn_mgr.resident_cap >= 2
+		&& s.on_restore_prefix_pages != none {
+		return s.gdn_mgr.resident_cap - 1
+	}
+	return 0
 }
 
 fn memory_under_pressure(free_bytes u64, total_bytes u64, reserve_bytes u64, high_water f64) bool {
@@ -109,22 +235,36 @@ pub fn (mut c DynamicSlotController) evaluate(snap DynamicSlotSnapshot) DynamicS
 			reason:        'disabled'
 		}
 	}
+	c.eval_steps++
 	min_s := if c.cfg.min_slots > 0 { c.cfg.min_slots } else { 1 }
 	active := if snap.active_jobs > 0 { snap.active_jobs } else { 0 }
 	waiting := if snap.waiting_jobs > 0 { snap.waiting_jobs } else { 0 }
+	res := if snap.reserved_slots > 0 { snap.reserved_slots } else { 0 }
 	demand := active + waiting
+	needed_demand := demand + res
 
+	eff_ram_reserve := effective_ram_reserve_bytes(snap.total_ram_bytes, c.cfg.ram_reserve_bytes)
 	vram_pressure := memory_under_pressure(snap.free_vram_bytes, snap.total_vram_bytes,
 		c.cfg.vram_reserve_bytes, c.cfg.pressure_high_water)
 	ram_pressure := memory_under_pressure(snap.free_ram_bytes, snap.total_ram_bytes,
-		c.cfg.ram_reserve_bytes, c.cfg.pressure_high_water)
+		eff_ram_reserve, c.cfg.pressure_high_water)
 
 	// 1. Memory pressure always wins: immediately reclaim idle slots down to
-	//    max(min_slots, active_jobs) without evicting live running jobs.
+	//    max(min_slots, active_jobs + reserved_slots) without evicting live running jobs.
+	//    Grow-failure cooldown never blocks emergency pressure scale-down.
 	if vram_pressure || ram_pressure {
 		c.idle_steps = 0
-		floor_live := if active > min_s { active } else { min_s }
+		live_slots := active + res
+		floor_live := if live_slots > min_s { live_slots } else { min_s }
 		if prev > floor_live {
+			if c.in_direction_cooldown(true) {
+				return DynamicSlotDecision{
+					action:        .hold
+					prev_capacity: prev
+					new_capacity:  prev
+					reason:        'shrink_failure_cooldown'
+				}
+			}
 			surplus := prev - floor_live
 			drop := if surplus >= 2 { (surplus + 1) / 2 } else { 1 }
 			next_cap := if prev - drop >= floor_live { prev - drop } else { floor_live }
@@ -144,6 +284,7 @@ pub fn (mut c DynamicSlotController) evaluate(snap DynamicSlotSnapshot) DynamicS
 				reason:        reason
 			}
 		}
+		c.note_healthy_step()
 		return DynamicSlotDecision{
 			action:        .hold
 			prev_capacity: prev
@@ -154,9 +295,17 @@ pub fn (mut c DynamicSlotController) evaluate(snap DynamicSlotSnapshot) DynamicS
 
 	// 2. Scale UP on demand: no static ceiling — bounded strictly by live free
 	//    VRAM, free host RAM, and free KV pages above configured reserves.
-	if demand > prev {
+	if needed_demand > prev {
 		c.idle_steps = 0
-		mut max_add := demand - prev
+		if c.in_direction_cooldown(false) {
+			return DynamicSlotDecision{
+				action:        .hold
+				prev_capacity: prev
+				new_capacity:  prev
+				reason:        'grow_failure_cooldown'
+			}
+		}
+		mut max_add := needed_demand - prev
 		if snap.total_vram_bytes > 0 && c.cfg.bytes_per_slot_vram > 0 {
 			avail_vram := if snap.free_vram_bytes > c.cfg.vram_reserve_bytes {
 				snap.free_vram_bytes - c.cfg.vram_reserve_bytes
@@ -169,8 +318,8 @@ pub fn (mut c DynamicSlotController) evaluate(snap DynamicSlotSnapshot) DynamicS
 			}
 		}
 		if snap.total_ram_bytes > 0 && c.cfg.bytes_per_slot_ram > 0 {
-			avail_ram := if snap.free_ram_bytes > c.cfg.ram_reserve_bytes {
-				snap.free_ram_bytes - c.cfg.ram_reserve_bytes
+			avail_ram := if snap.free_ram_bytes > eff_ram_reserve {
+				snap.free_ram_bytes - eff_ram_reserve
 			} else {
 				u64(0)
 			}
@@ -196,6 +345,7 @@ pub fn (mut c DynamicSlotController) evaluate(snap DynamicSlotSnapshot) DynamicS
 				reason:        'concurrency_demand'
 			}
 		}
+		c.note_healthy_step()
 		return DynamicSlotDecision{
 			action:        .hold
 			prev_capacity: prev
@@ -206,8 +356,16 @@ pub fn (mut c DynamicSlotController) evaluate(snap DynamicSlotSnapshot) DynamicS
 
 	// 3. Scale DOWN when surplus slots sit idle past the cooldown window.
 	warm := if c.cfg.warm_baseline_slots > min_s { c.cfg.warm_baseline_slots } else { min_s }
-	idle_floor := if demand > warm { demand } else { warm }
+	idle_floor := if needed_demand > warm { needed_demand } else { warm }
 	if prev > idle_floor {
+		if c.in_direction_cooldown(true) {
+			return DynamicSlotDecision{
+				action:        .hold
+				prev_capacity: prev
+				new_capacity:  prev
+				reason:        'shrink_failure_cooldown'
+			}
+		}
 		c.idle_steps++
 		cooldown := if c.cfg.idle_cooldown_steps > 0 { c.cfg.idle_cooldown_steps } else { u64(1) }
 		if c.idle_steps >= cooldown {
@@ -228,6 +386,7 @@ pub fn (mut c DynamicSlotController) evaluate(snap DynamicSlotSnapshot) DynamicS
 		c.idle_steps = 0
 	}
 
+	c.note_healthy_step()
 	return DynamicSlotDecision{
 		action:        .hold
 		prev_capacity: prev
@@ -325,13 +484,18 @@ fn (mut s Scheduler) release_backend_gdn_slot(slot_id int, job_id int, ctx strin
 }
 
 fn (mut s Scheduler) rollback_dynamic_slot_state(prev_cap int, prev_ups u64, prev_downs u64, rollback_backend bool, rollback_lp bool, prev_lp_cap int, rollback_aux bool, prev_aux_cap int) bool {
+	s.dynamic_slots.rollback_events++
 	mut ok := true
 	if rollback_aux {
 		if aux_hook := s.on_resize_aux_slots {
-			_ = aux_hook(prev_aux_cap) or {
+			rb_aux := aux_hook(prev_aux_cap) or {
 				eprintln('[scheduler] ERROR: dynamic auto-slots aux rollback failed (${prev_aux_cap}): ${err}')
 				ok = false
 				prev_aux_cap
+			}
+			if rb_aux <= 0 || rb_aux < prev_aux_cap {
+				eprintln('[scheduler] ERROR: dynamic auto-slots aux rollback returned ${rb_aux}, expected >= ${prev_aux_cap}')
+				ok = false
 			}
 		}
 	}
@@ -430,6 +594,7 @@ pub fn (mut s Scheduler) evaluate_dynamic_slots(waiting_jobs int, free_kv_pages 
 	snap := DynamicSlotSnapshot{
 		active_jobs:      active_jobs
 		waiting_jobs:     waiting_jobs
+		reserved_slots:   if s.gdn_mgr.bounded_resident { 1 } else { 0 }
 		free_vram_bytes:  free_vram
 		total_vram_bytes: total_vram
 		free_ram_bytes:   free_ram_bytes
@@ -447,9 +612,17 @@ pub fn (mut s Scheduler) apply_dynamic_slot_snapshot(snap DynamicSlotSnapshot) D
 	if s.gdn_mgr.bounded_resident && s.dynamic_slots.cfg.min_slots < 2 {
 		s.dynamic_slots.cfg.min_slots = 2
 	}
+	eff_snap := if s.gdn_mgr.bounded_resident && snap.reserved_slots < 1 {
+		DynamicSlotSnapshot{
+			...snap
+			reserved_slots: 1
+		}
+	} else {
+		snap
+	}
 	prev_ups := s.dynamic_slots.scale_up_events
 	prev_downs := s.dynamic_slots.scale_down_events
-	dec := s.dynamic_slots.evaluate(snap)
+	dec := s.dynamic_slots.evaluate(eff_snap)
 	if dec.action == .hold || dec.new_capacity == dec.prev_capacity {
 		return dec
 	}
@@ -466,6 +639,8 @@ pub fn (mut s Scheduler) apply_dynamic_slot_snapshot(snap DynamicSlotSnapshot) D
 			s.dynamic_slots.active_slot_capacity = s.gdn_mgr.max_slots
 			s.dynamic_slots.scale_up_events = prev_ups
 			s.dynamic_slots.scale_down_events = prev_downs
+			s.dynamic_slots.rollback_events++
+			s.dynamic_slots.record_resize_failure(true)
 			return DynamicSlotDecision{
 				action:        .hold
 				prev_capacity: prev_cap
@@ -502,7 +677,9 @@ pub fn (mut s Scheduler) apply_dynamic_slot_snapshot(snap DynamicSlotSnapshot) D
 				s.dynamic_slots.active_slot_capacity = prev_cap
 				s.dynamic_slots.scale_up_events = prev_ups
 				s.dynamic_slots.scale_down_events = prev_downs
+				s.dynamic_slots.rollback_events++
 			}
+			s.dynamic_slots.record_resize_failure(is_shrink)
 			return DynamicSlotDecision{
 				action:        .hold
 				prev_capacity: prev_cap
@@ -526,6 +703,7 @@ pub fn (mut s Scheduler) apply_dynamic_slot_snapshot(snap DynamicSlotSnapshot) D
 					eprintln('[scheduler] ERROR: dynamic auto-slots rollback failed after gdn_reconcile_failed (${prev_cap} -> ${applied_cap})')
 					fail_reason = 'rollback_failed'
 				}
+				s.dynamic_slots.record_resize_failure(is_shrink)
 				return DynamicSlotDecision{
 					action:        .hold
 					prev_capacity: prev_cap
@@ -540,6 +718,8 @@ pub fn (mut s Scheduler) apply_dynamic_slot_snapshot(snap DynamicSlotSnapshot) D
 			s.dynamic_slots.active_slot_capacity = s.gdn_mgr.max_slots
 			s.dynamic_slots.scale_up_events = prev_ups
 			s.dynamic_slots.scale_down_events = prev_downs
+			s.dynamic_slots.rollback_events++
+			s.dynamic_slots.record_resize_failure(false)
 			return DynamicSlotDecision{
 				action:        .hold
 				prev_capacity: prev_cap
@@ -555,6 +735,7 @@ pub fn (mut s Scheduler) apply_dynamic_slot_snapshot(snap DynamicSlotSnapshot) D
 			eprintln('[scheduler] ERROR: dynamic auto-slots rollback failed after gdn_conservation_failed (${prev_cap} -> ${applied_cap})')
 			fail_reason = 'rollback_failed'
 		}
+		s.dynamic_slots.record_resize_failure(is_shrink)
 		return DynamicSlotDecision{
 			action:        .hold
 			prev_capacity: prev_cap
@@ -587,6 +768,7 @@ pub fn (mut s Scheduler) apply_dynamic_slot_snapshot(snap DynamicSlotSnapshot) D
 				eprintln('[scheduler] ERROR: dynamic auto-slots rollback failed after loop_pass_pool_resize_failed (${prev_cap} -> ${applied_cap})')
 				fail_reason = 'rollback_failed'
 			}
+			s.dynamic_slots.record_resize_failure(is_shrink)
 			return DynamicSlotDecision{
 				action:        .hold
 				prev_capacity: prev_cap
@@ -596,7 +778,7 @@ pub fn (mut s Scheduler) apply_dynamic_slot_snapshot(snap DynamicSlotSnapshot) D
 		}
 		lp_changed = true
 	}
-	mut aux_changed := false
+	mut aux_needs_rollback := false
 	if aux_hook := s.on_resize_aux_slots {
 		aux_cap := aux_hook(applied_cap) or {
 			eprintln('[scheduler] WARN: dynamic auto-slots aux resize failed (${applied_cap}): ${err}')
@@ -606,6 +788,7 @@ pub fn (mut s Scheduler) apply_dynamic_slot_snapshot(snap DynamicSlotSnapshot) D
 				eprintln('[scheduler] ERROR: dynamic auto-slots rollback failed after aux_resize_failed (${prev_cap} -> ${applied_cap})')
 				fail_reason = 'rollback_failed'
 			}
+			s.dynamic_slots.record_resize_failure(is_shrink)
 			return DynamicSlotDecision{
 				action:        .hold
 				prev_capacity: prev_cap
@@ -613,14 +796,15 @@ pub fn (mut s Scheduler) apply_dynamic_slot_snapshot(snap DynamicSlotSnapshot) D
 				reason:        fail_reason
 			}
 		}
-		if aux_cap > 0 && aux_cap != applied_cap {
-			eprintln('[scheduler] WARN: dynamic auto-slots aux resize returned ${aux_cap}, expected ${applied_cap}')
+		if aux_cap <= 0 || aux_cap < applied_cap {
+			eprintln('[scheduler] WARN: dynamic auto-slots aux resize returned ${aux_cap}, expected >= ${applied_cap}')
 			mut fail_reason := 'aux_resize_mismatch'
 			if !s.rollback_dynamic_slot_state(prev_cap, prev_ups, prev_downs, backend_changed,
 				lp_changed, prev_lp_cap, true, prev_cap) {
 				eprintln('[scheduler] ERROR: dynamic auto-slots rollback failed after aux_resize_mismatch (${prev_cap} -> ${applied_cap})')
 				fail_reason = 'rollback_failed'
 			}
+			s.dynamic_slots.record_resize_failure(is_shrink)
 			return DynamicSlotDecision{
 				action:        .hold
 				prev_capacity: prev_cap
@@ -628,7 +812,9 @@ pub fn (mut s Scheduler) apply_dynamic_slot_snapshot(snap DynamicSlotSnapshot) D
 				reason:        fail_reason
 			}
 		}
-		aux_changed = true
+		// Only skip aux rollback when a grow-only aux pool strictly exceeded applied_cap
+		// and already covers prev_cap (aux_cap > applied_cap && aux_cap >= prev_cap).
+		aux_needs_rollback = !(aux_cap > applied_cap && aux_cap >= prev_cap)
 	}
 	if s.sync_cfg_store_on_scale && s.cfg_store != unsafe { nil } && applied_cap != prev_cap {
 		cur_cfg := unsafe { s.cfg_store.snapshot() }
@@ -639,10 +825,11 @@ pub fn (mut s Scheduler) apply_dynamic_slot_snapshot(snap DynamicSlotSnapshot) D
 					eprintln('[scheduler] WARN: dynamic auto-slots cfg_store sync failed: ${err}')
 					mut fail_reason := 'cfg_store_resize_failed'
 					if !s.rollback_dynamic_slot_state(prev_cap, prev_ups, prev_downs, backend_changed,
-						lp_changed, prev_lp_cap, aux_changed, prev_cap) {
+						lp_changed, prev_lp_cap, aux_needs_rollback, prev_cap) {
 						eprintln('[scheduler] ERROR: dynamic auto-slots rollback failed after cfg_store_resize_failed (${prev_cap} -> ${applied_cap})')
 						fail_reason = 'rollback_failed'
 					}
+					s.dynamic_slots.record_resize_failure(is_shrink)
 					return DynamicSlotDecision{
 						action:        .hold
 						prev_capacity: prev_cap
@@ -655,6 +842,8 @@ pub fn (mut s Scheduler) apply_dynamic_slot_snapshot(snap DynamicSlotSnapshot) D
 	}
 	s.dynamic_slots.active_slot_capacity = applied_cap
 	if applied_cap != prev_cap {
+		s.dynamic_slots.reset_failure_backoff(is_shrink)
+		s.dynamic_slots.healthy_steps = 0
 		dir := if applied_cap > prev_cap { 'UP' } else { 'DOWN' }
 		println('[scheduler] dynamic auto-slots: scaled ${dir} active_slot_capacity ${prev_cap} -> ${applied_cap} (active=${snap.active_jobs}, waiting=${snap.waiting_jobs}, reason=${dec.reason})')
 	}

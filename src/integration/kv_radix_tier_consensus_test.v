@@ -41,10 +41,10 @@ fn test_d5_17_lock_free_mailbox_and_contended_link_optimizer() {
 
 	// 2. Contended-link CPU-vs-GPU MoE miss optimizer: light token miss -> CPU under high PCIe contention, heavy -> GPU.
 	params := infra.ContendedLinkParams{
-		pcie_bw_gbps:        32.0
-		cpu_bw_gbps:         60.0
-		expert_bytes:        16 * 1024 * 1024
-		active_pcie_streams: 8
+		pcie_bw_gbps:         32.0
+		cpu_bw_gbps:          60.0
+		expert_bytes:         16 * 1024 * 1024
+		active_pcie_streams:  8
 		cpu_flops_per_tok_us: 15.0
 		gpu_flops_per_tok_us: 1.0
 	}
@@ -315,7 +315,11 @@ fn test_w5_03_210k_compaction_deepconf_and_guards() {
 	for i := 8; i < 14; i++ {
 		msgs << codecs.CompactionMessage210k{
 			role:              if i % 2 == 0 { 'assistant' } else { 'tool' }
-			content:           if i % 2 == 0 { '<think>${long_reason}</think>Recent ${i}.' } else { big_tool_body }
+			content:           if i % 2 == 0 {
+				'<think>${long_reason}</think>Recent ${i}.'
+			} else {
+				big_tool_body
+			}
 			reasoning_content: if i % 2 == 0 { long_reason } else { '' }
 			tokens:            5000
 		}
@@ -810,7 +814,7 @@ fn test_disk_tier_admit_after_branch_anchors_and_io_uring_batch_read() {
 	assert dt.is_branch_anchor(u64(0x3003))
 
 	// Batch read via direct io_uring (with automatic pread_all fallback if kernel/sandbox denies io_uring).
-	pages, used_uring := dt.read_pages_batch_uring([u64(0x2002), u64(0x9999), u64(0x3003)])
+	pages, used_uring := dt.read_pages_batch_uring([u64(0x2002), u64(0x9999), u64(0x3003)], []u64{})
 	assert pages.len == 3
 	assert pages[0] == p_shared
 	assert pages[1].len == 0

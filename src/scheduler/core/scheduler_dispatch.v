@@ -214,6 +214,20 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 	mut gdn_slot := if s.gdn_mgr.bounded_resident {
 		s.gdn_mgr.alloc_slot_bounded() or {
 			s.bounded_slot_exhausted++
+			if s.on_restore_prefix_pages != none {
+				if has_prefix_match {
+					for nidx in matched_prefix.node_indices {
+						if nidx > 0 && nidx < s.radix_tree.nodes.len
+							&& s.radix_tree.nodes[nidx].ref_count > 0 {
+							s.radix_tree.nodes[nidx].ref_count--
+						}
+					}
+				}
+				eprintln('[scheduler] WARN: bounded_resident GDN pool exhausted for per-slot KV backend job=${job_id}; deferring')
+				return KvOutOfPagesError{
+					message: 'bounded_resident GDN pool exhausted for per-slot KV backend; deferring job'
+				}
+			}
 			eprintln('[scheduler] ALARM: bounded_resident GDN pool exhausted for job=${job_id}; prefix cache disabled for this request')
 			-1
 		}

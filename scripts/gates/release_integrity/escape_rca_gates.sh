@@ -78,7 +78,13 @@ check_m_hash_truncation_and_stale_exempts() {
         done < <(find "${repo}/src" -type f -name '*.v' ! -name '*_test.v' -print0)
         if (( ${#v_files[@]} > 0 )); then
             hits="$(awk '
-                FNR == 1 { in_block = 0; depth = 0; start_line = 0; buf = ""; start_raw = "" }
+                FNR == 1 {
+                    in_block = 0
+                    depth = 0
+                    start_line = 0
+                    buf = ""
+                    start_raw = ""
+                }
                 {
                     raw = $0
                     code = ""
@@ -235,15 +241,36 @@ EOF
 }
 
 run_all_checks() {
-    local repo="$1"
+    local repo="$1" rc=0 sub_rc=0
     [[ -d "${repo}" ]] || { echo "FATAL: repo directory not found: ${repo}" >&2; return 2; }
-    ensure_escape_rca_scanner
+    ensure_escape_rca_scanner || return $?
     if [[ "${repo}" == "${DEFAULT_REPO_ROOT}" ]]; then
-        "${ES_GATE_SCAN}" escape-rca "${repo}" --with-ext
+        "${ES_GATE_SCAN}" escape-rca "${repo}" --with-ext || sub_rc=$?
     else
-        "${ES_GATE_SCAN}" escape-rca "${repo}"
+        "${ES_GATE_SCAN}" escape-rca "${repo}" || sub_rc=$?
     fi
-    check_m_hash_truncation_and_stale_exempts "${repo}"
+    if (( sub_rc == 2 )); then
+        return 2
+    elif (( sub_rc != 0 )); then
+        rc=1
+    fi
+    sub_rc=0
+    check_m_hash_truncation_and_stale_exempts "${repo}" || sub_rc=$?
+    if (( sub_rc == 2 )); then
+        return 2
+    elif (( sub_rc != 0 )); then
+        rc=1
+    fi
+    if [[ "${repo}" == "${DEFAULT_REPO_ROOT}" ]]; then
+        sub_rc=0
+        bash "${SCRIPT_DIR}/escape_rca_gates_ext.sh" --gate-y-only --repo "${repo}" || sub_rc=$?
+        if (( sub_rc == 2 )); then
+            return 2
+        elif (( sub_rc != 0 )); then
+            rc=1
+        fi
+    fi
+    return "${rc}"
 }
 
 if [[ "${SELF_TEST}" -eq 1 ]]; then
@@ -251,6 +278,7 @@ if [[ "${SELF_TEST}" -eq 1 ]]; then
     source "${SCRIPT_DIR}/escape_rca_gates_part2.sh"
     run_self_test
     self_test_check_m
+    bash "${SCRIPT_DIR}/escape_rca_gates_ext.sh" --gate-y-only --self-test
     exit $?
 fi
 run_all_checks "${REPO_ROOT}" || exit $?

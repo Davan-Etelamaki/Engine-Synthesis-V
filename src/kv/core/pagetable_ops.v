@@ -194,15 +194,15 @@ pub fn (mut pt PageTable) attach_prefix_pages(seq_id int, pids []int, seq_len in
 		if opid !in seen_pids {
 			pt.unshare_page_checked(opid, u64(seq_id))
 		}
-		pt.host_kv_owners.delete(alloc.host_kv_page_key(u64(seq_id), pi))
+		pt.delete_host_kv_owner(alloc.host_kv_page_key(u64(seq_id), pi))
 		pt.free_page(opid)
 	}
 	for pi, pid in pids {
-		pt.host_kv_owners[alloc.host_kv_page_key(u64(seq_id), pi)] = HostKvOwnerLoc{
+		pt.set_host_kv_owner(alloc.host_kv_page_key(u64(seq_id), pi), HostKvOwnerLoc{
 			seq_id:   seq_id
 			page_idx: pi
 			pid:      pid
-		}
+		})
 	}
 	pt.typed_history.put(gdn.KvDomainEntry{
 		domain:    .block
@@ -225,6 +225,40 @@ pub fn (mut pt PageTable) free_page(pid int) {
 		&& !pt.is_page_owned_by_active_seq(pid) {
 		pt.reset_page_to_free(pid)
 	}
+}
+
+fn (mut pt PageTable) remove_host_kv_pid_owner(pid int, key u64) {
+	mut keys := pt.host_kv_pid_owners[pid] or { return }
+	for i := keys.len - 1; i >= 0; i-- {
+		if keys[i] == key {
+			keys.delete(i)
+		}
+	}
+	if keys.len == 0 {
+		pt.host_kv_pid_owners.delete(pid)
+	} else {
+		pt.host_kv_pid_owners[pid] = keys
+	}
+}
+
+fn (mut pt PageTable) set_host_kv_owner(key u64, loc HostKvOwnerLoc) {
+	if prev := pt.host_kv_owners[key] {
+		if prev.pid != loc.pid {
+			pt.remove_host_kv_pid_owner(prev.pid, key)
+		}
+	}
+	pt.host_kv_owners[key] = loc
+	mut keys := pt.host_kv_pid_owners[loc.pid] or { []u64{} }
+	if key !in keys {
+		keys << key
+		pt.host_kv_pid_owners[loc.pid] = keys
+	}
+}
+
+fn (mut pt PageTable) delete_host_kv_owner(key u64) {
+	prev := pt.host_kv_owners[key] or { return }
+	pt.host_kv_owners.delete(key)
+	pt.remove_host_kv_pid_owner(prev.pid, key)
 }
 
 fn (mut pt PageTable) reset_page_to_free(pid int) {
@@ -258,6 +292,16 @@ fn (mut pt PageTable) reset_page_to_free(pid int) {
 	assert !live_seq_ref, 'reset_page_to_free called while seq_pages still references page ${pid}'
 	if !live_seq_ref {
 		pt.provenance.shares.drop_page(pid)
+	}
+	if owner_keys := pt.host_kv_pid_owners[pid] {
+		pt.host_kv_pid_owners.delete(pid)
+		for k in owner_keys {
+			if loc := pt.host_kv_owners[k] {
+				if loc.pid == pid {
+					pt.host_kv_owners.delete(k)
+				}
+			}
+		}
 	}
 	if pt.on_free_page != unsafe { nil } {
 		pt.on_free_page(pid)
@@ -387,17 +431,17 @@ pub fn (mut pt PageTable) fork_sequence(snap_id int, new_seq_id int) ![]int {
 			if opid >= 0 && opid < pt.pages.len && pt.pages[opid].owner_count > 0 {
 				pt.pages[opid].owner_count--
 			}
-			pt.host_kv_owners.delete(alloc.host_kv_page_key(u64(new_seq_id), pi))
+			pt.delete_host_kv_owner(alloc.host_kv_page_key(u64(new_seq_id), pi))
 		}
 	}
 	for pi, pid in out {
 		pt.pages[pid].owner_count++
 		pt.share_page_checked(pid, u64(new_seq_id))
-		pt.host_kv_owners[alloc.host_kv_page_key(u64(new_seq_id), pi)] = HostKvOwnerLoc{
+		pt.set_host_kv_owner(alloc.host_kv_page_key(u64(new_seq_id), pi), HostKvOwnerLoc{
 			seq_id:   new_seq_id
 			page_idx: pi
 			pid:      pid
-		}
+		})
 	}
 	if old_pids := pt.seq_pages[new_seq_id] {
 		for opid in old_pids {
@@ -501,7 +545,7 @@ pub fn (mut pt PageTable) free_sequence(seq_id int) {
 				pt.unshare_page_checked(pid, u64(seq_id))
 			}
 		}
-		pt.host_kv_owners.delete(alloc.host_kv_page_key(u64(seq_id), pi))
+		pt.delete_host_kv_owner(alloc.host_kv_page_key(u64(seq_id), pi))
 		pt.free_page(pid)
 	}
 	pt.seq_lens.delete(seq_id)
@@ -526,7 +570,11 @@ pub fn (mut pt PageTable) append_tokens_kv(seq_id int, tokens []u32) ![]int {
 	orig_tail_data_len := if orig_tail_pid >= 0 { pt.pages[orig_tail_pid].data.len } else { 0 }
 	orig_tail_phash := if orig_tail_pid >= 0 { pt.pages[orig_tail_pid].phash } else { u64(0) }
 	orig_tail_ref := if orig_tail_pid >= 0 { pt.pages[orig_tail_pid].ref_count } else { 0 }
-	orig_tail_last_access := if orig_tail_pid >= 0 { pt.pages[orig_tail_pid].last_access } else { u64(0) }
+	orig_tail_last_access := if orig_tail_pid >= 0 {
+		pt.pages[orig_tail_pid].last_access
+	} else {
+		u64(0)
+	}
 	orig_access_tick := pt.access_tick
 	mut pids := orig_pids.clone()
 	mut seq_len := pt.seq_lens[seq_id] or { 0 }
@@ -665,11 +713,11 @@ pub fn (mut pt PageTable) append_tokens_kv(seq_id int, tokens []u32) ![]int {
 			pt.pages[pid].owner_count++
 			pt.share_page_checked(pid, u64(seq_id))
 		}
-		pt.host_kv_owners[alloc.host_kv_page_key(u64(seq_id), pi)] = HostKvOwnerLoc{
+		pt.set_host_kv_owner(alloc.host_kv_page_key(u64(seq_id), pi), HostKvOwnerLoc{
 			seq_id:   seq_id
 			page_idx: pi
 			pid:      pid
-		}
+		})
 	}
 	for pi, opid in orig_pids {
 		if (pi >= pids.len || pids[pi] != opid) && opid !in pids {
@@ -770,7 +818,7 @@ pub fn (mut pt PageTable) rewind(seq_id int, num_tokens int) !int {
 		if drop_pid !in pids {
 			pt.unshare_page_checked(drop_pid, u64(seq_id))
 		}
-		pt.host_kv_owners.delete(alloc.host_kv_page_key(u64(seq_id), drop_pi))
+		pt.delete_host_kv_owner(alloc.host_kv_page_key(u64(seq_id), drop_pi))
 		pt.free_page(drop_pid)
 	}
 	if new_num_pages > 0 {
@@ -798,11 +846,11 @@ pub fn (mut pt PageTable) rewind(seq_id int, num_tokens int) !int {
 			pt.pages[cow_new_pid].seq_id = seq_id
 			pt.pages[cow_new_pid].phash = pt.pages[tail_pid].phash
 			pids[tail_idx] = cow_new_pid
-			pt.host_kv_owners[alloc.host_kv_page_key(u64(seq_id), tail_idx)] = HostKvOwnerLoc{
+			pt.set_host_kv_owner(alloc.host_kv_page_key(u64(seq_id), tail_idx), HostKvOwnerLoc{
 				seq_id:   seq_id
 				page_idx: tail_idx
 				pid:      cow_new_pid
-			}
+			})
 			tail_pid = cow_new_pid
 		} else {
 			need_bytes := tail_toks * 4
@@ -1138,7 +1186,11 @@ pub fn (mut l FractionalPageLedger) unshare(pid int, tenant u64) bool {
 	if rec.holders.len == 0 {
 		l.pages.delete(pid)
 		q := l.page_quanta()
-		l.total_page_quanta = if l.total_page_quanta >= q { l.total_page_quanta - q } else { u64(0) }
+		l.total_page_quanta = if l.total_page_quanta >= q {
+			l.total_page_quanta - q
+		} else {
+			u64(0)
+		}
 		l.total_tenant_quanta = if l.total_tenant_quanta >= released {
 			l.total_tenant_quanta - released
 		} else {

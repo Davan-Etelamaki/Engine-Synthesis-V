@@ -4,6 +4,7 @@
 module storage
 
 import os
+import storage.range_cache
 
 #flag linux @VMODROOT/tools/mem_torture/fault_inject.c
 #flag linux -I @VMODROOT/tools/mem_torture
@@ -241,7 +242,7 @@ fn test_storage_fault_inject_read_gen_pin_and_range_cache_rollback() {
 	}
 
 	// RangeReadCache.read_through fault injection at each missing gap 1..3.
-	mut cache := new_range_read_cache(RangeCacheConfig{
+	mut cache := range_cache.new_range_read_cache(range_cache.RangeCacheConfig{
 		max_total_bytes:   4096
 		max_spans_per_key: 16
 	})

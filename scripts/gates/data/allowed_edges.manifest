@@ -4,7 +4,7 @@
 # zero_range_grants: true
 # schema: src_pkg<TAB>dst_pkg (exact single-edge grants only; no wildcards, braces, or ranges)
 #
-# Exact live acyclic production DAG (76 packages, 439 edges, 0 SCC cycles).
+# Exact live acyclic production DAG (77 packages, 440 edges, 0 SCC cycles).
 # All legacy substrate entries and TEMP_PRESPLIT_COMPAT sections retired.
 # Known live cross-edges retained verbatim to match current src/ without illegal edges:
 #   - config -> contracts (L0 -> L0 DTO types; src/config/runtime_config*.v)
@@ -22,7 +22,7 @@
 #   L2: loader/{exlr8,fitq,manifest,ple,runtime}, multimodal,
 #       cognition/{consensus,dfa,grammar,jinja,parser,policy},
 #       kv/{alloc,codecs,core,gdn}, draft/{control,methods,replay,store,template}
-#   L1: cuda, storage, storage/csr_graph, storage/wal_codec, weight_reader, recovery, sys, sys/{cpu_ops,telemetry}
+#   L1: cuda, storage, storage/csr_graph, storage/range_cache, storage/wal_codec, weight_reader, recovery, sys, sys/{cpu_ops,telemetry}
 #   L0: contracts, config, media, tokenizer
 #
 # Non-prod: src/integration/ may import L0-L5 (outbound exempt); prod -> integration FORBIDDEN.
@@ -606,14 +606,17 @@ cuda	sys
 recovery	contracts
 recovery	sys
 
-# L1: storage (3 edges)
+# L1: storage (4 edges)
 storage	contracts
+storage	storage/range_cache
 storage	storage/wal_codec
 storage	sys
 
 # L1: storage/csr_graph (2 edges)
 storage/csr_graph	contracts
 storage/csr_graph	sys
+
+# L1: storage/range_cache (0 internal package imports)
 
 # L1: storage/wal_codec (1 edge)
 storage/wal_codec	sys

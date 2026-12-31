@@ -19,6 +19,11 @@ pub fn record_forward_hidden_taps(mut dw &scheduler.DraftWindowRuntime, mdl &sch
 	admin.record_forward_hidden_taps(mut dw, mdl, slot, start_pos, row_count)
 }
 
+fn single_step_can_use_cuda_graph(graph_buckets_len int, is_first_prefill bool, is_prefill bool, cand_len int, patch_active bool, weight_edits_len int) bool {
+	return graph_buckets_len > 0 && !is_first_prefill && !is_prefill && cand_len == 0
+		&& !patch_active && weight_edits_len == 0
+}
+
 fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler.PageTable, sched_in &scheduler.Scheduler, fwd_state_in &LiveForwardState, metrics_in &infra.ServerMetrics, watchdog_in &telemetry.KernelCoverageWatchdog, heat_in &telemetry.ExpertHeatTracker, heatmap_in &telemetry.ExpertHeatmap, admin_in &admin.AdminHandler, cancel_in &infra.CancelPipe, cs_ref &config.ConfigStore, is_dry bool, stop_ids []u32, tok_opt ?&tokenizer.BpeTokenizer, vocab_strs []string, vocab_sig u64, vocab_trie scheduler.TokenizerPrefixTree) scheduler.ForwardFn {
 	// Capture raw T* by value (avoids V lowering `mut &T` to caller-stack T** UAF).
 	tok_val := if tk := tok_opt {
@@ -37,6 +42,13 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 		mut expert_heat_map := unsafe { heatmap_in }
 		mut admin_ref := unsafe { admin_in }
 		mut cancel_pipe := unsafe { cancel_in }
+		mut fwd_step_ok := false
+		mut fwd_step_finished := false
+		defer {
+			if mdl.ephemeral_patch.active && (!fwd_step_ok || fwd_step_finished) {
+				mdl.ephemeral_patch.clear()
+			}
+		}
 		// Owner thread reads map directly under the armed loop; lock only this critical section.
 		fwd_state.mu.@lock()
 		mut st := fwd_state.jobs[inp.job_id] or { JobForwardState{} }
@@ -297,6 +309,9 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 		batch_toks << unsynced
 		batch_toks << eff_draft_tokens
 		mut start_pos := st.kv_synced_len
+		if st.weight_edits.len > 0 || mdl.ephemeral_patch.active {
+			mdl.ephemeral_patch.set_edits_for_job(u64(inp.job_id), st.weight_edits)
+		}
 		if inp.is_prefill {
 			// Intermediate prefill chunks (prefill_has_more) forward all unsynced tokens
 			// so milestone snapshots land on exact page boundaries. The final prefill chunk
@@ -308,6 +323,7 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 						fwd_state.jobs[inp.job_id] = st
 						fwd_state.mu.unlock()
 					}
+					fwd_step_ok = true
 					return scheduler.ForwardVerifyOutput{}
 				}
 			} else if unsynced.len <= 1 {
@@ -316,6 +332,7 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 					fwd_state.jobs[inp.job_id] = st
 					fwd_state.mu.unlock()
 				}
+				fwd_step_ok = true
 				return scheduler.ForwardVerifyOutput{}
 			}
 			pre_len := prefill_chunk_forward_len(unsynced.len, inp.prefill_has_more)
@@ -340,7 +357,6 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 			if st.has_loopcd_ref {
 				mdl.cfg.loopcd_ref = st.loopcd_ref
 			}
-			mdl.ephemeral_patch.set_edits_for_job(u64(inp.job_id), st.weight_edits)
 			if st.prompt_logprobs_n > 0 && pre_toks.len > 0 {
 				// Prefill full pre_toks in a single transformer pass; forward_step chunks
 				// only the LM head + sampling pass internally when sample_last_n > chunk_cap.
@@ -548,6 +564,7 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 			fwd_state.mu.@lock()
 			fwd_state.jobs[inp.job_id] = st
 			fwd_state.mu.unlock()
+			fwd_step_ok = true
 			return scheduler.ForwardVerifyOutput{}
 		}
 		if batch_toks.len == 0 {
@@ -639,6 +656,8 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 			fwd_state.mu.@lock()
 			fwd_state.jobs[inp.job_id] = st
 			fwd_state.mu.unlock()
+			fwd_step_ok = true
+			fwd_step_finished = stop_tree
 			return scheduler.ForwardVerifyOutput{ accepted_count: acc_tree.len, accepted_tokens: acc_tree, next_token: bonus_tree, extra_emitted_tokens: extra_tree, mtp_tokens: tree_mtp_toks, mtp_parents: tree_mtp_parents, finished: stop_tree }
 		}
 		if st.candidate_token_ids.len > 0 {
@@ -700,7 +719,7 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 			rng_seed:            step_seed
 			token_bitmask:       active_mask
 			dry_run:             is_dry
-			use_cuda_graph:      cfg.graph_buckets.len > 0 && !is_first_prefill && !inp.is_prefill && st.candidate_token_ids.len == 0
+			use_cuda_graph:      single_step_can_use_cuda_graph(cfg.graph_buckets.len, is_first_prefill, inp.is_prefill, st.candidate_token_ids.len, mdl.ephemeral_patch.active, st.weight_edits.len)
 			dflash_active:       cfg.draft_mode == 'dflash'
 			image_spans:         if is_first_prefill || inp.is_prefill {
 				st.image_spans
@@ -899,7 +918,7 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 					rng_seed:           replay_seed
 					token_bitmask:      replay_mask
 					dry_run:            false
-					use_cuda_graph:     cfg.graph_buckets.len > 0
+					use_cuda_graph:     single_step_can_use_cuda_graph(cfg.graph_buckets.len, false, false, 0, mdl.ephemeral_patch.active, st.weight_edits.len)
 					dflash_active:      cfg.draft_mode == 'dflash'
 				})!
 				if !is_dry && fwd_state_in.draft_windows != unsafe { nil } && inp.gdn_slot >= 0 {
@@ -1390,6 +1409,8 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 			mut gh := metrics_ptr.gpu_health
 			gh.record_activity()
 		}
+		fwd_step_ok = true
+		fwd_step_finished = stop_hit
 		return scheduler.ForwardVerifyOutput{
 			accepted_count:       accepted
 			next_token:           next_tok

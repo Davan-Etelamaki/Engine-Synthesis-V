@@ -1338,3 +1338,70 @@ fn test_w11c1_w12c1_parse_strict_i64_template_logprobs_and_logit_bias() {
 	})
 	assert lb_map.len == 2 && lb_map[0] == f32(-100.0) && lb_map[42] == f32(100.0)
 }
+
+fn test_validate_decisions_optional_top_fields_edge_cases() {
+	assert is_allowed_top_key('prompt_cache_key')
+	assert is_allowed_top_key('prompt_cache_options')
+	assert is_allowed_top_key('safety_identifier')
+
+	k64 := 'k'.repeat(64)
+	k65 := 'k'.repeat(65)
+	assert validate_decisions_optional_top_fields({
+		'prompt_cache_options': json2.Any({
+			k64: json2.Any('ok')
+		})
+	}) == none
+
+	for bad_key in ['', '  ', k65] {
+		verr := validate_decisions_optional_top_fields({
+			'prompt_cache_options': json2.Any({
+				bad_key: json2.Any('v')
+			})
+		}) or { panic('expected rejection for prompt_cache_options key len=${bad_key.len}') }
+		assert verr.status == 400 && verr.code == 'invalid_value'
+		assert verr.param == 'prompt_cache_options'
+		assert verr.message.contains('64 bytes')
+		if bad_key.len > 0 {
+			assert !verr.message.contains(bad_key)
+		}
+	}
+
+	// Ensure invalid option values do not reflect untrusted option keys.
+	verr_len := validate_decisions_optional_top_fields({
+		'prompt_cache_options': json2.Any({
+			'secret_opt_key': json2.Any('v'.repeat(129))
+		})
+	}) or { panic('expected rejection for oversized option value') }
+	assert verr_len.status == 400 && verr_len.param == 'prompt_cache_options'
+	assert verr_len.message.contains('128 bytes') && !verr_len.message.contains('secret_opt_key')
+
+	verr_type := validate_decisions_optional_top_fields({
+		'prompt_cache_options': json2.Any({
+			'secret_opt_key': json2.Any(42)
+		})
+	}) or { panic('expected rejection for non-string option value') }
+	assert verr_type.status == 400 && verr_type.code == 'invalid_type'
+	assert verr_type.param == 'prompt_cache_options' && !verr_type.message.contains('secret_opt_key')
+
+	verr_pck_len := validate_decisions_optional_top_fields({
+		'prompt_cache_key': json2.Any('a'.repeat(257))
+	}) or { panic('expected rejection for oversized prompt_cache_key') }
+	assert verr_pck_len.status == 400 && verr_pck_len.message.contains('256 bytes')
+
+	// Reject array and object values on string fields and array on prompt_cache_options.
+	empty_arr := json2.Any([]json2.Any{})
+	empty_obj := json2.Any(map[string]json2.Any{})
+	for field in ['prompt_cache_key', 'safety_identifier'] {
+		for bad_val in [empty_arr, empty_obj] {
+			verr := validate_decisions_optional_top_fields({
+				field: bad_val
+			}) or { panic('expected type rejection for ${field}') }
+			assert verr.status == 400 && verr.code == 'invalid_type' && verr.param == field
+		}
+	}
+	verr_opts_arr := validate_decisions_optional_top_fields({
+		'prompt_cache_options': empty_arr
+	}) or { panic('expected type rejection for prompt_cache_options array') }
+	assert verr_opts_arr.status == 400 && verr_opts_arr.code == 'invalid_type'
+	assert verr_opts_arr.param == 'prompt_cache_options'
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# escape_rca_gates_ext.sh — Extended escape-RCA regression gates (Gates L, M, N, O, P, Q, R, S, T, U, V, W, X):
+# escape_rca_gates_ext.sh — Extended escape-RCA regression gates (Gates L, M, N, O, P, Q, R, S, T, U, V, W, X, Y):
 #   L. stride64_upsample_align: SD1.5/SDXL stride_px=64 + edit snap + maybe_crop_upsample_*
 #   M. ui_hydration_clear_mask_and_svg_sanitizer: refresh hydration, Clear AI Edits, mask_b64, SVG XSS/SSRF/XXE sanitizer
 #   N. sd15_clip_skip_openpose_seg_and_ref_helpers: SD1.5 clip_skip FLN, OpenPose/SegFormer, multi-ref helpers
@@ -13,6 +13,7 @@
 #   V. agent_surface_dom_and_wire_contract: Rule 47 policy in AGENTS.md + orchestrator-review.md, imgStudioAgentHandleUiAction DOM IDs exist in web/admin.html, staged_layer SSE + commit response include "kind":
 #   W. exl3_dequant_cache_vram_guard: EXL3 BF16 dequant cache reserves >= 8 GiB free VRAM, caps total cached bytes <= 4 GiB, and enforces both bounds in exl3_dequant_cache_can_fit and gpu_runner.v
 #   X. prod_bug_escape_regressions: no hardcoded max_turns cap, detach_runtime_stream before free, if exec_out.ok dedup guard, reasoning_content preserved, no diffusion budget, guarded [TOOL_CALLS] leak
+#   Y. zero_leak_regression_guards: (a) dynamic_slot_controller grow-only aux cap + cooldown/rollback tracking, (b) main_bootstrap locked draft_win.slot_capacity(), (c) http_telemetry_snap emergency RSS watchdog under load, (d) e2e_verify Gate 17 zero_leak_burst presence in all) and prod_matrix)
 set -euo pipefail
 trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]}:${LINENO}: command failed (rc=${rc}): ${BASH_COMMAND}" >&2; exit ${rc}' ERR
 
@@ -20,6 +21,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 REPO_ROOT="${DEFAULT_REPO_ROOT}"
 SELF_TEST=0
+GATE_Y_ONLY=0
 EXT_TMP_DIRS=()
 
 cleanup_exit() {
@@ -44,8 +46,12 @@ while [[ $# -gt 0 ]]; do
             SELF_TEST=1
             shift
             ;;
+        --gate-y-only)
+            GATE_Y_ONLY=1
+            shift
+            ;;
         -h|--help)
-            printf '%s\n' "Usage: escape_rca_gates_ext.sh [--repo <path>] [--self-test]"
+            printf '%s\n' "Usage: escape_rca_gates_ext.sh [--repo <path>] [--self-test] [--gate-y-only]"
             exit 0
             ;;
         *)
@@ -62,15 +68,27 @@ ensure_ext_scanner() {
     source "${DEFAULT_REPO_ROOT}/scripts/lib/gate_helpers/ensure_gate_scan.sh"
 }
 
+# shellcheck source=scripts/lib/zero_leak_gates_lib.sh
+source "${SCRIPT_DIR}/../../lib/zero_leak_gates_lib.sh"
+
 run_all() {
-    local repo="$1"
+    local repo="$1" rc=0 sub_rc=0
     [[ -d "${repo}" ]] || { echo "FATAL: repo not found: ${repo}" >&2; return 2; }
-    ensure_ext_scanner
-    "${ES_GATE_SCAN}" escape-rca-ext "${repo}"
+    ensure_ext_scanner || return $?
+    sub_rc=0
+    "${ES_GATE_SCAN}" escape-rca-ext "${repo}" || sub_rc=$?
+    rc="$(_merge_rc "${rc}" "${sub_rc}")"
+    sub_rc=0
+    check_y_zero_leak_guards "${repo}" || sub_rc=$?
+    rc="$(_merge_rc "${rc}" "${sub_rc}")"
     if [[ "${SELF_TEST}" -eq 0 && ( -f "${repo}/web/admin.js" || -d "${repo}/web/admin/js" ) && -f "${SCRIPT_DIR}/../parity_runtime/admin_ui_runtime_gate.sh" ]]; then
-        bash "${SCRIPT_DIR}/../parity_runtime/admin_ui_runtime_gate.sh" --repo "${repo}"
+        sub_rc=0
+        bash "${SCRIPT_DIR}/../parity_runtime/admin_ui_runtime_gate.sh" --repo "${repo}" || sub_rc=$?
+        rc="$(_merge_rc "${rc}" "${sub_rc}")"
     fi
+    return "${rc}"
 }
+
 
 write_clean_ext_fixture() {
     local d="$1"
@@ -400,6 +418,7 @@ fn exl3_get_or_cache_had_bf16() {
 	}
 }
 EOF
+    write_clean_y_fixture "${d}"
 }
 
 fixture_replace() {
@@ -457,8 +476,22 @@ assert_ext_sabotage_fails() {
     echo "SELF-TEST PASS [${label}]: triggered RED"
 }
 
+assert_y_sabotage_fails() {
+    local label="$1" dir="$2" token="$3" out="" rc=0
+    set +e
+    out="$(check_y_zero_leak_guards "${dir}" 2>&1)"
+    rc=$?
+    set -e
+    if [[ "${rc}" -eq 0 ]] || [[ "${out}" != *"${token}"* ]]; then
+        echo "SELF-TEST FAIL: ${label} did not fail ${token} (rc=${rc})" >&2
+        echo "${out}" >&2
+        return 1
+    fi
+    echo "SELF-TEST PASS [${label}]: triggered RED"
+}
+
 run_self_test() {
-    local bt="" sb="${BASH_SOURCE[0]}" out=""
+    local bt="" out=""
     ensure_ext_scanner || { echo "SELF-TEST FAIL: could not build es_gate_scan" >&2; return 2; }
     bt="$(mktemp -d "${TMPDIR:-/tmp}/escape_rca_ext_st.XXXXXX")"
     EXT_TMP_DIRS+=("${bt}")
@@ -643,9 +676,18 @@ run_self_test() {
     fixture_replace "${bt}/sab_x6/src/cognition/parser/stream_parser.v" 'p.tool_call_index += 0' "out << StreamDelta{content: '[TOOL_CALLS]' + name + '[ARGS]' + raw_args}"
     assert_ext_sabotage_fails "sabotage-X6-unconditional-tool-calls-leak" "${bt}/sab_x6" "FAIL [prod_bug_escape_regressions]"
 
-    echo "SELF-TEST VERDICT: GREEN (1 positive + 44 sabotage RED proofs passed)"
+    run_gate_y_self_test
+    echo "SELF-TEST VERDICT: GREEN (1 positive + 44 sabotage RED proofs + Gate Y suite passed)"
 }
 
+if [[ "${GATE_Y_ONLY}" -eq 1 ]]; then
+    if [[ "${SELF_TEST}" -eq 1 ]]; then
+        run_gate_y_self_test
+        exit $?
+    fi
+    check_y_zero_leak_guards "${REPO_ROOT}"
+    exit $?
+fi
 if [[ "${SELF_TEST}" -eq 1 ]]; then
     run_self_test
     exit $?

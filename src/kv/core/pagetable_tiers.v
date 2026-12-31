@@ -1293,6 +1293,10 @@ fn (mut rt RadixTree) ensure_tenant_arena() ?&RadixTree {
 		rt.sync_arena_config(mut ex)
 		return ex
 	}
+	global_cap := if rt.max_nodes > 0 { rt.max_nodes } else { radix_tree_default_max_nodes }
+	if rt.global_arena_nodes_used(unsafe { nil }) >= global_cap {
+		return none
+	}
 	if rt.tenant_arenas.len >= radix_max_tenant_arenas && !rt.reclaim_idle_tenant_arena() {
 		return none
 	}

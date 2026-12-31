@@ -394,6 +394,23 @@ pub fn (mut d DraftWindowRuntime) ensure_slot_capacity(slot_cap int) ! {
 	}
 }
 
+// slot_capacity returns the live draft-window pool slot count under d.mu so
+// concurrent dynamic-slot resizes never observe an unlocked slice header.
+pub fn (d &DraftWindowRuntime) slot_capacity() int {
+	if d == unsafe { nil } {
+		return 0
+	}
+	mut md := unsafe { &DraftWindowRuntime(d) }
+	if md.mu == unsafe { nil } {
+		return md.pool.slots.len
+	}
+	md.mu.lock()
+	defer {
+		md.mu.unlock()
+	}
+	return md.pool.slots.len
+}
+
 pub fn new_draft_window_runtime_with_cuda(mdl &qwen4.Qwen4ExpModel, cfg &config.RuntimeConfig, slot_cap int, cuda_enabled bool) !&DraftWindowRuntime {
 	mcfg := mdl.manifest.cfg
 	hidden_dim := mcfg.hidden_size

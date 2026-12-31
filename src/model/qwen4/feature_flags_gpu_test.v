@@ -415,6 +415,7 @@ fn test_gpu_suffix_replay_milestone_slot_isolation_and_fail_closed() {
 		}
 		manifest:     manifest.ModelManifest{
 			cfg: manifest.ModelConfig{
+				hidden_size:            vh * dv
 				num_hidden_layers:      n_gdn
 				full_attention_interval: 4
 				layer_types:            ['linear_attention', 'linear_attention']

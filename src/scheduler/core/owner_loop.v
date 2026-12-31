@@ -497,9 +497,10 @@ fn (mut o OwnerLoop) nvml_sampler_loop() {
 
 		o.nvml_cache_mu.@lock()
 		o.nvml_cached_sample = fresh
-		if hw.meminfo_ok {
-			o.nvml_cached_ram_avail = hw.host_ram_available_bytes
-			o.nvml_cached_ram_total = hw.host_ram_total_bytes
+		ram_avail, ram_total := effective_dynamic_slot_ram(hw)
+		if ram_total > 0 {
+			o.nvml_cached_ram_avail = ram_avail
+			o.nvml_cached_ram_total = ram_total
 		}
 		o.nvml_refresh_inflight = false
 		interval_ms := if o.nvml_sampler_interval_ms >= 2000 {
@@ -1016,6 +1017,9 @@ fn (mut o OwnerLoop) run() {
 				unsafe { o.sched.submit_request_at_with_cfg(o.pending[pid], pid, false, ctx.cfg) } or {
 					// Transient KV page OOM at boundary: re-queue instead of permanently killing the job.
 					if err is KvOutOfPagesError {
+						if unsafe { o.sched.jobs.len == 0 } {
+							time.sleep(1 * time.millisecond)
+						}
 						break
 					}
 					if ch := o.outs[pid] {
@@ -1433,6 +1437,9 @@ fn (mut o OwnerLoop) build_step_ctx_with_cfg(cfg &config.RuntimeConfig, has_cfg 
 		}
 		if dec.new_capacity > 0 {
 			max_b = dec.new_capacity
+			if unsafe { o.sched.gdn_mgr.bounded_resident } && dec.new_capacity >= 2 {
+				max_b = dec.new_capacity - 1
+			}
 		}
 	} else if has_cfg && cfg.swarm_dynamic_batch_enabled && o.waiting.len > 0 && page_budget > 0 {
 		gdn_cap := unsafe { o.sched.gdn_mgr.max_slots }
@@ -1455,6 +1462,10 @@ fn (mut o OwnerLoop) build_step_ctx_with_cfg(cfg &config.RuntimeConfig, has_cfg 
 		if dyn_cap > max_b {
 			max_b = if dyn_cap < phys_cap { dyn_cap } else { phys_cap }
 		}
+	}
+	usable_res := unsafe { o.sched.usable_per_slot_kv_cap() }
+	if usable_res > 0 && max_b > usable_res {
+		max_b = usable_res
 	}
 	ecu_cap := unsafe { o.sched.ecu_max_batch }
 	if ecu_cap > 0 && ecu_cap < max_b {

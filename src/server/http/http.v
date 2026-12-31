@@ -455,6 +455,12 @@ pub mut:
 	last_rss_gc_ms         u64
 	last_rss_soft_trim_ms  u64
 	last_rss_soft_gc_heap  u64
+	rss_swap_cache_mu      sync.Mutex
+	rss_swap_cached_bytes  u64
+	rss_swap_cached_ms     u64
+	rss_swap_cache_gen     u64
+	rss_emergency_streak   u64
+	hw_snapshot_fn         fn () sys.HardwareResourceSnapshot = unsafe { nil }
 	rss_watchdog_inflight  u64
 	rss_watchdog_stopping  u64
 	rss_wake_ch            chan bool = chan bool{cap: 1}

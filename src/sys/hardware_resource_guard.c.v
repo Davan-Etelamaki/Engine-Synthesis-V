@@ -55,11 +55,14 @@ pub:
 
 pub struct HostMemoryBreakdown {
 pub:
-	rss_bytes             u64
-	rss_anon_bytes        u64
-	gc_heap_bytes         u64
-	gc_free_bytes         u64
-	gc_unmapped_bytes     u64
+	rss_bytes         u64
+	rss_anon_bytes    u64
+	gc_heap_bytes     u64
+	gc_free_bytes     u64
+	gc_unmapped_bytes u64
+	// Upper-bound mapped non-free GC heap bytes (GC_heapsize - GC_large_free_bytes);
+	// includes objects on small-block freelists in addition to live allocations.
+	gc_live_bytes         u64
 	rss_non_gc_anon_bytes u64
 }
 
@@ -168,20 +171,21 @@ pub const max_u64_val = u64(0xffffffffffffffff)
 @[heap]
 pub struct HostRamGuardState {
 pub mut:
-	mu                      &sync.Mutex = sync.new_mutex()
-	reserve_headroom_bytes  u64         = default_host_ram_reserve_bytes
-	configured_limit_bytes  u64
-	inflight_reserved_bytes u64
-	pinned_live_bytes       u64
-	pinned_allocs           map[u64]u64
-	denials_total           u64
-	gc_hygiene_configured   bool
-	glibc_alloc_configured  bool
-	glibc_alloc_ok          bool
-	cached_hw_snap          HardwareResourceSnapshot
-	cached_hw_disk_path     string
-	cached_hw_mono_ns       i64
-	cached_hw_valid         bool
+	mu                       &sync.Mutex = sync.new_mutex()
+	reserve_headroom_bytes   u64         = default_host_ram_reserve_bytes
+	configured_limit_bytes   u64
+	inflight_reserved_bytes  u64
+	pinned_live_bytes        u64
+	pinned_allocs            map[u64]u64
+	denials_total            u64
+	gc_hygiene_configured    bool
+	gc_unmap_disabled_warned bool
+	glibc_alloc_configured   bool
+	glibc_alloc_ok           bool
+	cached_hw_snap           HardwareResourceSnapshot
+	cached_hw_disk_path      string
+	cached_hw_mono_ns        i64
+	cached_hw_valid          bool
 }
 
 pub const g_host_ram_guard = &HostRamGuardState{
@@ -730,6 +734,8 @@ pub fn read_host_memory_breakdown() HostMemoryBreakdown {
 		gc_heap_bytes:         gc.heap_bytes
 		gc_free_bytes:         gc.free_bytes
 		gc_unmapped_bytes:     gc.unmapped_bytes
+		// Upper-bound mapped non-free bytes (GC_heapsize - GC_large_free_bytes); includes small-block freelists.
+		gc_live_bytes:         saturating_sub_u64(gc.heap_bytes, gc.free_bytes)
 		rss_non_gc_anon_bytes: compute_rss_non_gc_anon_bytes(rss_anon_b, gc.heap_bytes)
 	}
 }
@@ -754,13 +760,85 @@ pub fn configure_host_glibc_allocator() bool {
 	return ok
 }
 
-pub fn trigger_host_gc_and_malloc_trim() (HostMemoryBreakdown, bool) {
-	configure_host_gc_hygiene()
-	$if gcboehm ? {
-		C.GC_gcollect()
+fn should_force_boehm_unmap() bool {
+	return os.getenv('GC_FORCE_UNMAP_ON_GCOLLECT') != '0'
+}
+
+fn warn_gc_unmap_disabled_once() {
+	mut g := g_host_ram_guard
+	g.mu.lock()
+	already := g.gc_unmap_disabled_warned
+	if !already {
+		g.gc_unmap_disabled_warned = true
 	}
+	g.mu.unlock()
+	if !already {
+		eprintln('[hardware_resource_guard] WARN: GC_UNMAP_THRESHOLD=0 disables Boehm GC page unmapping')
+	}
+}
+
+fn run_boehm_gcollect_unmap_passes(max_passes int) {
+	$if gcboehm ? {
+		// In V's bundled bdwgc (gc.c:14591, 14962, 13528, 13571, 15048, 12917):
+		// - GC_gc_no++ runs in GC_stopped_mark() before GC_start_reclaim(FALSE).
+		// - GC_freehblk() stamps hb_last_reclaimed = GC_gc_no on newly freed blocks
+		//   (and overwrites prevhdr->hb_last_reclaimed = GC_gc_no when coalescing).
+		// - GC_try_to_collect_general() sets GC_unmap_threshold = 1 when
+		//   GC_force_unmap_on_gcollect != 0 && old_unmap_threshold > 0 (default 7),
+		//   without setting GC_heapsize_at_forced_unmap (avoiding SIGABRT "Too many
+		//   retries in GC_alloc_large").
+		// - GC_unmap_old(1) only unmaps blocks where (GC_gc_no - hb_last_reclaimed) >= 1,
+		//   so a single GC_gcollect() leaves blocks freed or coalesced during that pass
+		//   mapped in RSS. A second GC_gcollect() advances GC_gc_no by 1 so those free
+		//   hblks are returned to the OS synchronously via madvise(..., MADV_DONTNEED).
+		limit := if max_passes < 1 {
+			1
+		} else if max_passes > 3 {
+			3
+		} else {
+			max_passes
+		}
+		force_unmap := should_force_boehm_unmap()
+		unmap_disabled := os.getenv('GC_UNMAP_THRESHOLD') == '0'
+		if unmap_disabled {
+			warn_gc_unmap_disabled_once()
+		}
+		if force_unmap {
+			C.GC_set_force_unmap_on_gcollect(1)
+		}
+		C.GC_gcollect()
+		if limit < 2 || unmap_disabled || !force_unmap {
+			return
+		}
+		after1 := read_host_gc_usage()
+		if after1.free_bytes >= u64(1 * 1024 * 1024) {
+			C.GC_gcollect()
+			if limit < 3 {
+				return
+			}
+			after2 := read_host_gc_usage()
+			// If coalescing with newly freed blocks during pass 2 stamped fresh
+			// hb_last_reclaimed = GC_gc_no on a large free span (or partial unmap
+			// progressed), run one bounded third pass.
+			if after2.free_bytes >= u64(64 * 1024 * 1024)
+				&& (after2.unmapped_bytes > after1.unmapped_bytes || after2.free_bytes > after1.free_bytes) {
+				C.GC_gcollect()
+			}
+		}
+	}
+}
+
+// trigger_host_gc_and_malloc_trim_bounded runs Boehm GC collection + unmap capped
+// at max_passes (clamped to [1, 3]; emergency under-load paths pass 2) plus malloc_trim(0).
+pub fn trigger_host_gc_and_malloc_trim_bounded(max_passes int) (HostMemoryBreakdown, bool) {
+	configure_host_gc_hygiene()
+	run_boehm_gcollect_unmap_passes(max_passes)
 	trimmed := trigger_host_malloc_trim()
 	return read_host_memory_breakdown(), trimmed
+}
+
+pub fn trigger_host_gc_and_malloc_trim() (HostMemoryBreakdown, bool) {
+	return trigger_host_gc_and_malloc_trim_bounded(3)
 }
 
 pub fn read_process_rss_bytes() u64 {
@@ -786,7 +864,7 @@ pub fn configure_host_gc_hygiene() {
 		// explicit GC_gcollect() (unless the user disables unmapping via
 		// GC_UNMAP_THRESHOLD=0) without clamping GC_heapsize_at_forced_unmap.
 		C.GC_set_free_space_divisor(uint(3))
-		C.GC_set_force_unmap_on_gcollect(1)
+		C.GC_set_force_unmap_on_gcollect(if should_force_boehm_unmap() { 1 } else { 0 })
 	}
 	g.gc_hygiene_configured = true
 }
@@ -812,19 +890,12 @@ pub fn read_host_gc_usage() HostGcUsage {
 }
 
 pub fn trigger_host_gc_unmap() u64 {
-	$if gcboehm ? {
-		// Use GC_set_force_unmap_on_gcollect(1) + GC_gcollect() instead of
-		// GC_gcollect_and_unmap(): both temporarily set GC_unmap_threshold=1
-		// (when unmapping is enabled, i.e. GC_UNMAP_THRESHOLD > 0) to return
-		// free heap pages to the OS, while GC_gcollect() avoids clamping
-		// GC_heapsize_at_forced_unmap = GC_heapsize, which otherwise zeroes
-		// `(GC_heapsize - GC_heapsize_at_forced_unmap) / (HBLKSIZE * GC_free_space_divisor)`
-		// leaving `blocks_to_get = needed_blocks <= maxincr` (zero black-list
-		// slop) and triggering SIGABRT ("Too many retries in GC_alloc_large")
-		// on subsequent multi-MiB allocations.
-		C.GC_set_force_unmap_on_gcollect(1)
-		C.GC_gcollect()
-	}
+	// Use GC_set_force_unmap_on_gcollect(1) + multi-pass GC_gcollect() instead of
+	// GC_gcollect_and_unmap(): GC_gcollect_and_unmap() clamps
+	// GC_heapsize_at_forced_unmap = GC_heapsize, zeroing the proportional expansion
+	// term in GC_collect_or_expand and triggering SIGABRT ("Too many retries in
+	// GC_alloc_large") on subsequent multi-MiB allocations.
+	run_boehm_gcollect_unmap_passes(3)
 	return read_live_vm_rss_bytes()
 }
 
@@ -1047,7 +1118,11 @@ pub fn probe_hardware_resources_with_gpu(disk_path string, gpu_devices []GpuDevi
 	} else {
 		PsiPressure{}
 	}
-	psi_mem := if cg_psi_mem.available { cg_psi_mem } else { read_psi_file('/proc/pressure/memory') }
+	psi_mem := if cg_psi_mem.available {
+		cg_psi_mem
+	} else {
+		read_psi_file('/proc/pressure/memory')
+	}
 	psi_cpu := read_psi_file('/proc/pressure/cpu')
 	psi_io := read_psi_file('/proc/pressure/io')
 

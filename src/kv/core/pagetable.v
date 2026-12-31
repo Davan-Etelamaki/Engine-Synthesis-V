@@ -285,6 +285,7 @@ pub mut:
 	disk_synced_queue     []int
 	disk_synced_head      int
 	host_kv_owners        map[u64]HostKvOwnerLoc
+	host_kv_pid_owners    map[int][]u64
 	pending_ram_demotions []u64
 	// vmm_tx_pools holds one VmmAtomicTxPool per KV layer, sized from the live
 	// PageTable page geometry and bounded by the live ElasticVmmPool capacity.
@@ -325,37 +326,38 @@ pub fn new_page_table(num_pages int, page_size int, sealkv_enabled bool, xpool_r
 	}
 	vmm_bytes := compute_vmm_pool_bytes(.nvfp4, num_pages, eff_ps, 12, 4, 256)
 	mut pt := PageTable{
-		page_size:         eff_ps
-		kv_codec:          .nvfp4
-		photon_hier:       codecs.new_photon_hierarchy(codecs.PhotonConfig{})
-		host_kv_pool:      alloc.new_host_kv_stream_pool(0, 0)
-		host_chats_pool:   alloc.new_host_chats_pool(0)
-		vmm_pool:          alloc.new_elastic_vmm_pool(vmm_bytes)
-		page_bounds:       map[int]QuestPageBounds{}
-		pages:             pages
-		free_list:         free_list
-		snapshots:         map[int]Snapshot{}
-		sealkv_enabled:    sealkv_enabled
-		xpool_reclaim:     xpool_reclaim
-		seq_pages:         map[int][]int{}
-		seq_lens:          map[int]int{}
-		seq_hashes:        map[int]u64{}
-		ram_pages:         map[u64]ArchivedPage{}
-		ram_lru_prev:      map[u64]u64{}
-		ram_lru_next:      map[u64]u64{}
-		disk_pages:        map[u64]ArchivedPage{}
-		sys_stash:         map[string]PinnedSysEntry{}
-		pinned_sys_pages:  map[int]int{}
-		page_token_keys:   map[int][]u32{}
-		user_branch_pages: map[int]bool{}
-		provenance:        new_page_provenance_table()
-		prefix_ring:       new_double_buffered_prefix_ring(prefix_ring_slot_bytes)
-		branch_wb:         new_branch_write_behind_queue()
-		mixed_prec_policy: codecs.new_mixed_precision_kv_policy(48, .nvfp4, [0, 47])
-		typed_history:     gdn.new_typed_kv_history()
-		recurrent_tape:    gdn.new_unified_recurrent_tape(128)
-		response_cache:    new_response_cache(256)
-		host_kv_owners:    map[u64]HostKvOwnerLoc{}
+		page_size:          eff_ps
+		kv_codec:           .nvfp4
+		photon_hier:        codecs.new_photon_hierarchy(codecs.PhotonConfig{})
+		host_kv_pool:       alloc.new_host_kv_stream_pool(0, 0)
+		host_chats_pool:    alloc.new_host_chats_pool(0)
+		vmm_pool:           alloc.new_elastic_vmm_pool(vmm_bytes)
+		page_bounds:        map[int]QuestPageBounds{}
+		pages:              pages
+		free_list:          free_list
+		snapshots:          map[int]Snapshot{}
+		sealkv_enabled:     sealkv_enabled
+		xpool_reclaim:      xpool_reclaim
+		seq_pages:          map[int][]int{}
+		seq_lens:           map[int]int{}
+		seq_hashes:         map[int]u64{}
+		ram_pages:          map[u64]ArchivedPage{}
+		ram_lru_prev:       map[u64]u64{}
+		ram_lru_next:       map[u64]u64{}
+		disk_pages:         map[u64]ArchivedPage{}
+		sys_stash:          map[string]PinnedSysEntry{}
+		pinned_sys_pages:   map[int]int{}
+		page_token_keys:    map[int][]u32{}
+		user_branch_pages:  map[int]bool{}
+		provenance:         new_page_provenance_table()
+		prefix_ring:        new_double_buffered_prefix_ring(prefix_ring_slot_bytes)
+		branch_wb:          new_branch_write_behind_queue()
+		mixed_prec_policy:  codecs.new_mixed_precision_kv_policy(48, .nvfp4, [0, 47])
+		typed_history:      gdn.new_typed_kv_history()
+		recurrent_tape:     gdn.new_unified_recurrent_tape(128)
+		response_cache:     new_response_cache(256)
+		host_kv_owners:     map[u64]HostKvOwnerLoc{}
+		host_kv_pid_owners: map[int][]u64{}
 	}
 	pt.apply_kv_policy_config(contracts.KvPolicyConfig{
 		sealkv_enabled: sealkv_enabled
@@ -456,7 +458,7 @@ pub fn (mut pt PageTable) close_pools() {
 // KV layer for one logical PageTable page from the live codec/head geometry.
 pub fn (pt &PageTable) vmm_tx_layer_page_bytes() u64 {
 	ps := if pt.page_size > 0 { pt.page_size } else { 256 }
-	heads := if pt.vmm_num_kv_heads > 0 { pt.vmm_num_kv_heads } else { 4 }
+	heads := pt.vmm_num_kv_heads
 	dim := if pt.vmm_head_dim > 0 { pt.vmm_head_dim } else { 256 }
 	bpt := codecs.kv_codec_bytes_per_token(pt.kv_codec, 1, heads, dim)
 	per_page := math.ceil(bpt * f64(ps))
@@ -852,6 +854,7 @@ pub fn (mut pt PageTable) clear_ram_and_host_kv() int {
 	pt.ram_bytes_used = 0
 	pt.pending_ram_demotions = []u64{}
 	pt.host_kv_owners = map[u64]HostKvOwnerLoc{}
+	pt.host_kv_pid_owners = map[int][]u64{}
 	pt.host_kv_pool.free_all()
 	pt.host_kv_pool.alloc_slabs_count = 0
 	return ram_cnt
@@ -932,7 +935,7 @@ pub fn (pt &PageTable) mixed_precision_page_bytes() u64 {
 	} else {
 		12
 	}
-	heads := if pt.vmm_num_kv_heads > 0 { pt.vmm_num_kv_heads } else { 4 }
+	heads := pt.vmm_num_kv_heads
 	dim := if pt.vmm_head_dim > 0 { pt.vmm_head_dim } else { 256 }
 	mut total_bpt := f64(0.0)
 	for l := 0; l < layers; l++ {

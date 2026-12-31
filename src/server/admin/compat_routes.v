@@ -344,6 +344,19 @@ pub fn (mut s P3CompatState) evict_caches_for_pressure() int {
 	return evicted
 }
 
+// evict_ephemeral_caches_only clears only regenerable learned_400_map entries,
+// preserving non-regenerable image_files and tool_media buffers during active traffic.
+pub fn (mut s P3CompatState) evict_ephemeral_caches_only() int {
+	s.mu.@lock()
+	defer {
+		s.mu.unlock()
+	}
+	evicted := s.learned_400_map.len
+	s.learned_400_map.clear()
+	s.learned_400_order = []string{}
+	return evicted
+}
+
 pub fn (s &P3CompatState) snapshot_request_history_locked() []LiveRequestRecord {
 	if s.request_history_count <= 0 {
 		return []LiveRequestRecord{}

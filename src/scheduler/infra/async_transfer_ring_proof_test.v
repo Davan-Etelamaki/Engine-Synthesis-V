@@ -150,3 +150,71 @@ fn test_proof_async_transfer_ring_ooo_bounce_slots_and_completion_prune() {
 	assert ring.completions.len == 0
 	assert ring.bounce_slots_free == 3
 }
+
+fn test_proof_async_transfer_ring_completions_cap_evicts_oldest() {
+	// Default floor cap: per_tier_cap=8 -> max(8*2, 1024) == 1024.
+	mut ring := new_async_transfer_ring(8, 2) or { panic(err) }
+	assert ring.completions_cap() == 1024
+	for i := 0; i < 1030; i++ {
+		id := ring.enqueue(.normal, .host_to_dev, u64(0x1000 + i), u64(0x2000 + i), 64) or {
+			panic(err)
+		}
+		c := ring.dispatch_next() or { panic(err) }
+		assert c.id == id
+		_ = ring.complete_transfer(id, false) or { panic(err) }
+		assert ring.completions.len <= 1024
+	}
+	assert ring.completions.len == 1024
+	// Oldest 6 completions (1..6) were evicted and must fail closed on read.
+	for evicted := u64(1); evicted <= 6; evicted++ {
+		if _ := ring.read_completion_payload_safe(evicted) {
+			assert false, 'expected evicted completion cmd_id=${evicted} to fail closed'
+		}
+	}
+	// Newest completion (1030) and oldest retained (7) remain intact.
+	assert (ring.read_completion_payload_safe(7) or { panic(err) }) == 7
+	assert (ring.read_completion_payload_safe(1030) or { panic(err) }) == 1030
+	assert ring.completions.len == 1022
+
+	// Scaled cap: per_tier_cap=600 -> max(600*2, 1024) == 1200.
+	ring_scaled := new_async_transfer_ring(600, 1) or { panic(err) }
+	assert ring_scaled.completions_cap() == 1200
+
+	// Overflow saturation: per_tier_cap > 536870911 saturates to 1073741822 (never drops to 1024).
+	ring_sat := AsyncTransferRing{
+		per_tier_cap: 536870912
+	}
+	assert ring_sat.completions_cap() == transfer_completions_max_cap
+	assert ring_sat.completions_cap() == 1073741822
+	ring_sat_huge := AsyncTransferRing{
+		per_tier_cap: 2000000000
+	}
+	assert ring_sat_huge.completions_cap() == 1073741822
+	assert ring.evicted_completions_count == 6
+
+	// Out-of-order completion eviction & faulted-completion eviction:
+	// complete id=2 before id=1 (faulted), then fill past 1024 -> oldest cmd_id (1, faulted) is evicted first.
+	mut ring_ooo := new_async_transfer_ring(8, 2) or { panic(err) }
+	id1 := ring_ooo.enqueue(.normal, .host_to_dev, 0x1000, 0x2000, 64) or { panic(err) }
+	id2 := ring_ooo.enqueue(.normal, .host_to_dev, 0x1000, 0x2000, 64) or { panic(err) }
+	_ = ring_ooo.dispatch_next() or { panic(err) }
+	_ = ring_ooo.dispatch_next() or { panic(err) }
+	_ = ring_ooo.complete_transfer(id2, false) or { panic(err) }
+	_ = ring_ooo.complete_transfer(id1, true) or { panic(err) }
+	for i := 0; i < 1023; i++ {
+		nid := ring_ooo.enqueue(.normal, .host_to_dev, 0x1000, 0x2000, 64) or { panic(err) }
+		_ = ring_ooo.dispatch_next() or { panic(err) }
+		_ = ring_ooo.complete_transfer(nid, false) or { panic(err) }
+	}
+	assert ring_ooo.completions.len == 1024
+	assert ring_ooo.evicted_completions_count == 1
+	assert id1 !in ring_ooo.completions
+	assert id2 in ring_ooo.completions
+	mut ev_err := ''
+	_ = ring_ooo.read_completion_payload_safe(id1) or {
+		ev_err = err.msg()
+		u64(0)
+	}
+	assert ev_err.contains('evicted')
+	assert (ring_ooo.read_completion_payload_safe(id2) or { panic(err) }) == id2
+}

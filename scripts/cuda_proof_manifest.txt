@@ -1,3 +1,4 @@
+tests/cuda/common/test_cublas_stream_release_lifecycle.cu
 tests/cuda/common/test_graph_pin_refcount.cu
 tests/cuda/common/test_host_mem_tracked.cu
 tests/cuda/common/test_proof_oracle.cu

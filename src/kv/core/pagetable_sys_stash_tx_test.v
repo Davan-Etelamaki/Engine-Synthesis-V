@@ -399,6 +399,27 @@ fn test_mixed_precision_page_bytes_unit_boundary() {
 		vmm_head_dim:      1
 	}
 	assert pt.mixed_precision_page_bytes() == u64(1)
+	// vmm_num_kv_heads == 0 must fall back to default 4 heads, never 0 (kills > -> >= mutant).
+	pt_zero_heads := PageTable{
+		page_size:         1
+		mixed_prec_policy: codecs.MixedPrecisionKvPolicy{
+			num_layers:      1
+			default_codec:   .polar_quant
+			layer_overrides: {
+				0: .polar_quant
+			}
+		}
+		vmm_num_kv_layers: 1
+		vmm_num_kv_heads:  0
+		vmm_head_dim:      1
+	}
+	pt_four_heads := PageTable{
+		...pt_zero_heads
+		vmm_num_kv_heads: 4
+	}
+	got_zero_heads := pt_zero_heads.mixed_precision_page_bytes()
+	assert got_zero_heads > 0
+	assert got_zero_heads == pt_four_heads.mixed_precision_page_bytes()
 	assert finite_page_bytes(math.nan()) == u64(0)
 	assert finite_page_bytes(math.inf(1)) == u64(0)
 	assert finite_page_bytes(math.inf(-1)) == u64(0)
@@ -407,4 +428,17 @@ fn test_mixed_precision_page_bytes_unit_boundary() {
 	assert finite_page_bytes(0.5) == u64(0)
 	assert finite_page_bytes(1.0) == u64(1)
 	assert finite_page_bytes(2.9) == u64(2)
+	// vmm_tx_layer_budget with pages.len == 0 (total == 0) must use cap_bytes (kills pagetable.v:483 mutant).
+	pt_empty := PageTable{
+		page_size:         256
+		kv_codec:          .fp16
+		vmm_num_kv_layers: 2
+		vmm_num_kv_heads:  4
+		vmm_head_dim:      256
+		vmm_pool:          alloc.ElasticVmmPool{
+			max_slabs:  8
+			slab_bytes: u64(2 * 1024 * 1024)
+		}
+	}
+	assert pt_empty.vmm_tx_layer_budget(u64(1024 * 1024)) == u64(8 * 1024 * 1024)
 }

@@ -1,5 +1,5 @@
 // Scope: Unit tests for admin poll cache keys, health/metrics/expert-heat builders, cached poll responses, and staged host RSS watchdog eviction.
-// Targets: poll_mix_bool, poll_mix_str, compute_expert_heat_cache_key, compute_poll_cache_key, health_hardware_json, owner_loop_metrics_prometheus, expert_heatmap_metrics_json, build_expert_heat_json_body, build_health_full_body_json, serve_cached_poll_resp, run_host_rss_watchdog_eviction, host_rss_soft_trim_watermark_bytes, should_run_host_rss_soft_trim_with_gc, is_image_subsystem_idle, run_host_rss_soft_trim, canonical_trace_route_template, is_readonly_poll_path, fast_trace_route_label, parse_cluster_hosts_json.
+// Targets: poll_mix_bool, poll_mix_str, compute_expert_heat_cache_key, compute_poll_cache_key, health_hardware_json, owner_loop_metrics_prometheus, expert_heatmap_metrics_json, build_expert_heat_json_body, build_health_full_body_json, serve_cached_poll_resp, run_host_rss_watchdog_eviction, run_host_rss_emergency_eviction, emergency_cooldown_ms_for_streak, should_shed_after_reclaim, evict_ephemeral_caches_only, percent_of_u64, is_host_rss_emergency, is_memory_shed_route, build_memory_pressure_shed_resp, host_rss_soft_trim_watermark_bytes, should_run_host_rss_soft_trim_with_gc, is_image_subsystem_idle, run_host_rss_soft_trim, canonical_trace_route_template, is_readonly_poll_path, fast_trace_route_label, parse_cluster_hosts_json.
 // Invariants: nil-safe fail-closed behavior, key sensitivity across all PollKeyRefs/options, A-B-A post-render cache skip, Content-Type parity, idle/stopping guards, and Stage 1/2/3 eviction.
 // Roofline: host CPU unit tests; health/owner checks read local /proc and probe_hardware_resources_cached with zero model loads, network, or CUDA kernel launches.
 module admin
@@ -16,6 +16,7 @@ import server.image_routes
 import server.infra
 import sys
 import sys.telemetry
+import sync
 import time
 
 fn test_admin_poll_cache_get_put_boundaries() {
@@ -1041,4 +1042,166 @@ fn test_route_labels_readonly_poll_and_cluster_hosts_json() {
 	assert parse_cluster_hosts_json('ftp://bad.host,http://bad host,ok\nline=http://good.local,ok\rline=http://good.local') == '{"hosts":[]}'
 	got := parse_cluster_hosts_json('gpu1=http://127.0.0.1:8889,https://example.org/api,=http://bare.local:9000,UP1=HTTP://up1.local,UP2=HTTPS://up2.local,a"b\\c=http://esc.local/q"x\\y')
 	assert got == '{"hosts":[{"label":"gpu1","url":"http://127.0.0.1:8889"},{"label":"example.org","url":"https://example.org/api"},{"label":"http://bare.local:9000","url":"http://bare.local:9000"},{"label":"UP1","url":"HTTP://up1.local"},{"label":"UP2","url":"HTTPS://up2.local"},{"label":"a\\"b\\\\c","url":"http://esc.local/q\\"x\\\\y"}]}'
+}
+
+fn test_host_rss_emergency_and_shed_helpers() {
+	gib := u64(1024 * 1024 * 1024)
+	cg_16g := u64(16) * gib
+	assert percent_of_u64(0, 88) == 0
+	assert percent_of_u64(cg_16g, 0) == 0
+	assert percent_of_u64(cg_16g, 100) == cg_16g
+	assert percent_of_u64(cg_16g, 85) == (cg_16g / 100) * 85 + ((cg_16g % 100) * 85) / 100
+	max_u := ~u64(0)
+	p88 := percent_of_u64(max_u, 88)
+	assert p88 < max_u && p88 > (max_u / 10) * 8
+
+	// Emergency trigger: idle-only below 85% * cgroup_high, unlocked at >= 85% or PSI full_avg10 >= 5.0.
+	em_lim := percent_of_u64(cg_16g, host_rss_emergency_cgroup_pct)
+	psi_ok := sys.PsiPressure{
+		full_avg10: 4.9
+		available:  true
+	}
+	psi_hot := sys.PsiPressure{
+		full_avg10: 5.0
+		available:  true
+	}
+	assert !is_host_rss_emergency(em_lim - 1, cg_16g, psi_ok, true)
+	assert is_host_rss_emergency(em_lim, cg_16g, psi_ok, true)
+	assert !is_host_rss_emergency(em_lim - 1, 0, psi_hot, false)
+	assert is_host_rss_emergency(em_lim - 1, 0, psi_hot, true)
+	assert !is_host_rss_emergency(em_lim - 1, 0, sys.PsiPressure{
+		full_avg10: 99.0
+		available:  false
+	}, true)
+
+	// Route classification: only heavy LLM inference endpoints shed.
+	for p in ['/v1/chat/completions', '/v1/completions', '/v1/messages', '/v1/messages/',
+		'/v1/v1/messages', '/v1/v1/messages/', '/v1/responses'] {
+		assert is_memory_shed_route(p), 'expected ${p} to be shed-eligible'
+	}
+	for p in ['/health', '/health/live', '/health/ready', '/health/startup', '/metrics', '/v1/status',
+		'/v1/models', '/admin', '/admin/hosts', '/ping', '/ready'] {
+		assert !is_memory_shed_route(p), 'expected ${p} to never shed'
+	}
+	shed_resp := build_memory_pressure_shed_resp()
+	assert shed_resp.status_code == 503
+	assert infra.header_get_opt(shed_resp.header, .retry_after) == '5'
+	assert shed_resp.body == '{"error":{"type":"server_overloaded","code":"memory_pressure_high","message":"Server under memory pressure; retry shortly"}}'
+
+	// Exponential emergency cooldown backoff (5s -> 15s -> 30s -> 60s cap) and post-reclaim shed guard.
+	assert emergency_cooldown_ms_for_streak(0) == 5_000
+	assert emergency_cooldown_ms_for_streak(1) == 15_000
+	assert emergency_cooldown_ms_for_streak(2) == 30_000
+	assert emergency_cooldown_ms_for_streak(3) == 60_000
+	assert emergency_cooldown_ms_for_streak(10) == 60_000
+	assert !should_shed_after_reclaim(100, 100, 0)
+	assert !should_shed_after_reclaim(99, 99, 100)
+	assert !should_shed_after_reclaim(120, 99, 100) // admit-after-reclaim
+	assert should_shed_after_reclaim(120, 100, 100)
+	assert should_shed_after_reclaim(120, 0, 100) // fail-closed on transient 0
+
+	// Emergency eviction runs while !is_idle and NEVER invokes with_lock_fn (owner.run_barrier),
+	// NEVER touches draft_windows, preserves image_files/tool_media, and clears only ephemeral caches.
+	mut infra_st := &infra.ServerInfraState{
+		resp_store: infra.new_response_state_store()
+	}
+	infra_st.resp_store.put(&infra.StoredResponse{
+		id:         'resp-em-exp'
+		created_at: time.now().unix() - infra.resp_store_default_ttl_sec - 10
+		model:      'test'
+		status:     'completed'
+		stored:     true
+	})
+	mut ah := new_admin_handler(unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
+		unsafe { nil })
+	ah.p3_state.image_files['img1'] = [u8(1), 2, 3]
+	ah.p3_state.image_files_order << 'img1'
+	ah.p3_state.image_files_bytes = 3
+	ah.p3_state.tool_media['tm1'] = [u8(4), 5]
+	ah.p3_state.learned_400_map['k400'] = ['v']
+	ah.p3_state.learned_400_order << 'k400'
+	mut dw := &scheduler.DraftWindowRuntime{
+		mu:               sync.new_mutex()
+		windows:          {
+			1: [f32(1.0)]
+		}
+		prefix_snapshots: {
+			'pf1': scheduler.DraftWindowSnapshot{}
+		}
+	}
+	mut bm := infra.new_branch_readout_memo(16)
+	bm.put(infra.Digest128{
+		hi: 42
+		lo: 1
+	}, infra.BranchReadoutValue{
+		payload:       'memo'
+		input_tokens:  1
+		output_tokens: 1
+	})
+	mut pt := kv_core.new_page_table(16, 4, false, false)
+	pt.response_cache.entries[u64(7)] = contracts.ResponseCacheEntry{}
+	mut web_ev_calls := [0]
+	mut barrier_calls := [0]
+	false_fn := fn () bool {
+		return false
+	}
+	true_fn := fn () bool {
+		return true
+	}
+	deps_stop := HostRssWatchdogDeps{
+		is_stopping_fn: true_fn
+		is_idle_fn:     false_fn
+		with_lock_fn:   fn [mut barrier_calls] (work fn ()) {
+			barrier_calls[0]++
+			work()
+		}
+	}
+	assert run_host_rss_emergency_eviction(deps_stop, em_lim, cg_16g, cg_16g, 0.0, true).rollback_ms
+	assert barrier_calls[0] == 0
+
+	deps_em := HostRssWatchdogDeps{
+		admin_st:            &ah
+		infra_st:            infra_st
+		pt:                  &pt
+		draft_windows:       dw
+		branch_memo:         bm
+		is_stopping_fn:      false_fn
+		is_idle_fn:          false_fn
+		with_lock_fn:        fn [mut barrier_calls] (work fn ()) {
+			barrier_calls[0]++
+			work()
+		}
+		evict_web_caches_fn: fn [mut web_ev_calls] () (int, int) {
+			web_ev_calls[0]++
+			return 1, 2
+		}
+	}
+	// Cache-only tick (run_gc=false): evicts ephemeral caches, skips GC, preserves draft_windows/media.
+	em_cache_only := run_host_rss_emergency_eviction(deps_em, em_lim, (cg_16g / 4) * 3, cg_16g,
+		6.2, false)
+	assert !em_cache_only.did_gc && !em_cache_only.rollback_ms
+	assert barrier_calls[0] == 0
+	assert web_ev_calls[0] == 1
+	assert 'resp-em-exp' !in infra_st.resp_store.entries
+	assert bm.stats().size == 0
+	assert 'k400' !in ah.p3_state.learned_400_map
+	assert 'img1' in ah.p3_state.image_files
+	assert 'tm1' in ah.p3_state.tool_media
+	assert 1 in dw.windows && 'pf1' in dw.prefix_snapshots
+	assert u64(7) in pt.response_cache.entries
+
+	// Direct evict_ephemeral_caches_only test + run_gc=true tick.
+	ah.p3_state.learned_400_map['k401'] = ['v2']
+	assert ah.p3_state.evict_ephemeral_caches_only() == 1
+	assert 'k401' !in ah.p3_state.learned_400_map
+	assert 'img1' in ah.p3_state.image_files && 'tm1' in ah.p3_state.tool_media
+	ah.p3_state.learned_400_map['k402'] = ['v3']
+	em_res := run_host_rss_emergency_eviction(deps_em, em_lim, (cg_16g / 4) * 3, cg_16g, 6.2, true)
+	assert em_res.did_gc && !em_res.rollback_ms
+	assert barrier_calls[0] == 0
+	assert web_ev_calls[0] == 2
+	assert 'k402' !in ah.p3_state.learned_400_map
+	assert 'img1' in ah.p3_state.image_files && 'tm1' in ah.p3_state.tool_media
+	assert 1 in dw.windows && 'pf1' in dw.prefix_snapshots
+	assert u64(7) in pt.response_cache.entries
 }

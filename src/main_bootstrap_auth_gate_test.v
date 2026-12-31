@@ -5,8 +5,11 @@ module main
 
 import config
 import contracts
+import cuda
+import es_cli
 import kv.core as kv_core
 import net
+import os
 import scheduler
 import scheduler.core as sched_core
 import server.http as srv_http
@@ -199,4 +202,50 @@ fn test_w8c2_05_signal_shutdown_all_before_conn_drain() {
 	_ = signal_shutdown_all(mut listener2, chan &TcpConnJob{cap: 1}, chan &TcpConnJob{cap: 1},
 		mut h_nil, mut wg2, chan bool{cap: 1}, chan bool{cap: 1})
 	assert stdatomic.load_u64(&h_nil.rss_watchdog_stopping) == 1
+}
+
+fn test_check_serve_watchdogs_stall_fatal_matrix() {
+	sec_ns := i64(1_000_000_000)
+	parent_pid := os.getppid()
+	mut lifeline := es_cli.new_lifeline_watchdog(parent_pid)
+
+	// (a) Elapsed < stall_fatal_s (120s -> fatal at 360s) only warns and returns (true, false).
+	mut p_warn := cuda.new_gpu_health_probe(1, 120, true, '')
+	p_warn.set_active_requests(41)
+	p_warn.set_activity_ns(time.now().unix_nano() - 150 * sec_ns)
+	keep_a, fatal_a := check_serve_watchdogs(mut p_warn, mut lifeline, parent_pid)
+	assert keep_a && !fatal_a
+
+	// (b) Progress resets stall timer cleanly and restores healthy status.
+	p_warn.record_activity()
+	assert p_warn.snapshot().status == .healthy
+	keep_b, fatal_b := check_serve_watchdogs(mut p_warn, mut lifeline, parent_pid)
+	assert keep_b && !fatal_b
+
+	// (c) exit_on_dead=false never exits fatally even well past stall_fatal_s (60s -> 180s).
+	mut p_noexit := cuda.new_gpu_health_probe(1, 60, false, '')
+	p_noexit.set_active_requests(41)
+	p_noexit.set_activity_ns(time.now().unix_nano() - 250 * sec_ns)
+	keep_c, fatal_c := check_serve_watchdogs(mut p_noexit, mut lifeline, parent_pid)
+	assert keep_c && !fatal_c
+
+	// (d) exit_on_dead=true && elapsed_s >= stall_fatal_s && active_requests > 0 returns (false, true).
+	mut p_fatal := cuda.new_gpu_health_probe(1, 60, true, '')
+	p_fatal.set_active_requests(41)
+	p_fatal.set_activity_ns(time.now().unix_nano() - 190 * sec_ns)
+	keep_d, fatal_d := check_serve_watchdogs(mut p_fatal, mut lifeline, parent_pid)
+	assert !keep_d && fatal_d
+	assert p_fatal.snapshot().status == .stalled
+
+	// Zero active requests never triggers stall-fatal exit.
+	p_fatal.set_active_requests(0)
+	keep_z, fatal_z := check_serve_watchdogs(mut p_fatal, mut lifeline, parent_pid)
+	assert keep_z && !fatal_z
+
+	// (e) Mismatched parent lifeline_ppid (> 1) triggers exit with stall_fatal=false.
+	dead_ppid := parent_pid + 1
+	mut lost_lifeline := es_cli.new_lifeline_watchdog(dead_ppid)
+	keep_e, fatal_e := check_serve_watchdogs(mut p_fatal, mut lost_lifeline, dead_ppid)
+	assert !keep_e && !fatal_e
+	assert lost_lifeline.tripped
 }

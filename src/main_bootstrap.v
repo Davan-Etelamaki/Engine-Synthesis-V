@@ -1080,7 +1080,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 				mut draft_win := handler.draft_windows
 				handler.sched.set_aux_slot_resize_hook(fn [mut draft_win] (target_slots int) !int {
 					draft_win.ensure_slot_capacity(target_slots)!
-					return draft_win.pool.slots.len
+					return draft_win.slot_capacity()
 				})
 			}
 		}
@@ -1259,6 +1259,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 	mut gh_stall := snap.stall_sentinel_s
 	mut gh_exit := snap.exit_if_gpu_dead
 	mut loop_cfg_epoch := snap.epoch
+	mut stall_fatal_exit := false
 	watchdog_stop := chan bool{cap: 1}
 	watchdog_done := chan bool{cap: 1}
 	spawn handler_ptr.start_host_rss_watchdog_loop(watchdog_stop, watchdog_done)
@@ -1277,7 +1278,10 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 				eprintln('[engine-synthesis] info: gpu_health config updated (interval_s=${gh_interval}, stall_s=${gh_stall}, exit_dead=${gh_exit}); live probe pointer preserved')
 			}
 		}
-		if !check_serve_watchdogs(mut gpu_health, mut lifeline, snap.lifeline_ppid) {
+		keep_running, stall_fatal := check_serve_watchdogs(mut gpu_health, mut lifeline,
+			snap.lifeline_ppid)
+		if !keep_running {
+			stall_fatal_exit = stall_fatal
 			break
 		}
 		mut conn := listener.accept() or {
@@ -1469,7 +1473,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 			regime:  shutdown_cfg.prefill_profile
 			metric:  'uptime_s'
 			value:   f64(uptime_s)
-			passed:  true
+			passed:  !stall_fatal_exit
 			ts_unix: time.now().unix()
 		}) or {
 			eprintln('[engine-synthesis] warning: ledger append failed: ${err}')
@@ -1488,4 +1492,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 	}
 	check_serve_shutdown_resources(have_boot_res_snap, boot_res_snap, assert_res_on_shutdown)
 	println('[engine-synthesis] shutdown: done')
+	if stall_fatal_exit {
+		exit(87)
+	}
 }

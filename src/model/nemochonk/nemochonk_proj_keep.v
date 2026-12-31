@@ -203,14 +203,11 @@ fn (mut m NemoChonkEngine) rebuild_nc_stage_gdp_layer_ptrs() ! {
 	m.nc.gdp.d_stage_gdp_ssm_layer_ptrs = new_s
 }
 
-fn (mut m NemoChonkEngine) rebuild_nc_stage_gdp_ptrs(n_gdp int) ! {
+fn (mut m NemoChonkEngine) stage_nc_stage_gdp_ptrs(n_gdp int) !([][]&voidptr, []&voidptr) {
 	if n_gdp <= 0 || m.nc.gdp.max_slots <= 0 {
-		return
+		return [][]&voidptr{}, []&voidptr{}
 	}
-	mut new_sq := []&voidptr{cap: n_gdp}
-	mut new_sk := []&voidptr{cap: n_gdp}
-	mut new_sv := []&voidptr{cap: n_gdp}
-	mut new_ss := []&voidptr{cap: n_gdp}
+	mut stg_in := [][]&voidptr{}
 	slots := m.nc.slots.stage_slot_allocated.len
 	for gidx := 0; gidx < n_gdp; gidx++ {
 		mut sq_tbl := []voidptr{cap: slots}
@@ -231,40 +228,17 @@ fn (mut m NemoChonkEngine) rebuild_nc_stage_gdp_ptrs(n_gdp int) ! {
 				ss_tbl << voidptr(unsafe { nil })
 			}
 		}
-		new_sq << nc_alloc_ptr_table(sq_tbl)!
-		new_sk << nc_alloc_ptr_table(sk_tbl)!
-		new_sv << nc_alloc_ptr_table(sv_tbl)!
-		new_ss << nc_alloc_ptr_table(ss_tbl)!
-	}
-	if m.nc.gdp.d_stage_gdp_conv_q_ptrs.len > 0 || m.nc.gdp.d_stage_gdp_conv_k_ptrs.len > 0
-		|| m.nc.gdp.d_stage_gdp_conv_v_ptrs.len > 0 || m.nc.gdp.d_stage_gdp_ssm_ptrs.len > 0 {
-		m.invalidate_nc_graphs_before_free('rebuild_nc_stage_gdp_ptrs')!
-	}
-	for p in m.nc.gdp.d_stage_gdp_conv_q_ptrs {
-		if p != unsafe { nil } {
-			cuda.free_device(voidptr(p))
+		g := nc_alloc_ptr_table_group([sq_tbl, sk_tbl, sv_tbl, ss_tbl]) or {
+			nc_free_ptr_tables(stg_in)
+			return err
 		}
+		nc_push_ptr_group(mut stg_in, g)
 	}
-	for p in m.nc.gdp.d_stage_gdp_conv_k_ptrs {
-		if p != unsafe { nil } {
-			cuda.free_device(voidptr(p))
-		}
+	stg_layers := nc_build_outer_group(stg_in) or {
+		nc_free_ptr_tables(stg_in)
+		return err
 	}
-	for p in m.nc.gdp.d_stage_gdp_conv_v_ptrs {
-		if p != unsafe { nil } {
-			cuda.free_device(voidptr(p))
-		}
-	}
-	for p in m.nc.gdp.d_stage_gdp_ssm_ptrs {
-		if p != unsafe { nil } {
-			cuda.free_device(voidptr(p))
-		}
-	}
-	m.nc.gdp.d_stage_gdp_conv_q_ptrs = new_sq
-	m.nc.gdp.d_stage_gdp_conv_k_ptrs = new_sk
-	m.nc.gdp.d_stage_gdp_conv_v_ptrs = new_sv
-	m.nc.gdp.d_stage_gdp_ssm_ptrs = new_ss
-	m.rebuild_nc_stage_gdp_layer_ptrs()!
+	return stg_in, stg_layers
 }
 
 fn (mut m NemoChonkEngine) update_nc_stage_gdp_slot_ptrs(sid int) ! {

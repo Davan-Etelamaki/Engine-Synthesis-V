@@ -79,17 +79,17 @@ pub fn (mut m NemoChonkEngine) invalidate_nc_mtp_graph() {
 	}
 }
 
-fn (mut m NemoChonkEngine) rebuild_nc_mtp_dsa_ptrs() ! {
-	if m.nc.gdp.max_slots <= 0 || m.nc.dsa.d_mtp_dsa_k_ptrs == unsafe { nil } {
-		return
+fn (mut m NemoChonkEngine) stage_nc_mtp_dsa_ptrs_for(max_slots int) ![]&voidptr {
+	if max_slots <= 0 || m.nc.dsa.d_mtp_dsa_k_ptrs == unsafe { nil } {
+		return []&voidptr{}
 	}
-	mut k_tbl := []voidptr{cap: m.nc.gdp.max_slots}
-	mut v_tbl := []voidptr{cap: m.nc.gdp.max_slots}
-	mut ik_tbl := []voidptr{cap: m.nc.gdp.max_slots}
-	mut ks_tbl := []voidptr{cap: m.nc.gdp.max_slots}
-	mut vs_tbl := []voidptr{cap: m.nc.gdp.max_slots}
-	mut iks_tbl := []voidptr{cap: m.nc.gdp.max_slots}
-	for sid := 0; sid < m.nc.gdp.max_slots; sid++ {
+	mut k_tbl := []voidptr{cap: max_slots}
+	mut v_tbl := []voidptr{cap: max_slots}
+	mut ik_tbl := []voidptr{cap: max_slots}
+	mut ks_tbl := []voidptr{cap: max_slots}
+	mut vs_tbl := []voidptr{cap: max_slots}
+	mut iks_tbl := []voidptr{cap: max_slots}
+	for sid := 0; sid < max_slots; sid++ {
 		if sid < m.nc.dsa.mtp_dsa_k_cache.len {
 			k_tbl << m.nc.dsa.mtp_dsa_k_cache[sid]
 			v_tbl << m.nc.dsa.mtp_dsa_v_cache[sid]
@@ -109,53 +109,7 @@ fn (mut m NemoChonkEngine) rebuild_nc_mtp_dsa_ptrs() ! {
 			iks_tbl << voidptr(unsafe { nil })
 		}
 	}
-	new_k := nc_alloc_ptr_table(k_tbl)!
-	new_v := nc_alloc_ptr_table(v_tbl) or {
-		cuda.free_device(voidptr(new_k))
-		return err
-	}
-	new_ik := nc_alloc_ptr_table(ik_tbl) or {
-		cuda.free_device(voidptr(new_v))
-		cuda.free_device(voidptr(new_k))
-		return err
-	}
-	new_ks := nc_alloc_ptr_table(ks_tbl) or {
-		cuda.free_device(voidptr(new_ik))
-		cuda.free_device(voidptr(new_v))
-		cuda.free_device(voidptr(new_k))
-		return err
-	}
-	new_vs := nc_alloc_ptr_table(vs_tbl) or {
-		cuda.free_device(voidptr(new_ks))
-		cuda.free_device(voidptr(new_ik))
-		cuda.free_device(voidptr(new_v))
-		cuda.free_device(voidptr(new_k))
-		return err
-	}
-	new_iks := nc_alloc_ptr_table(iks_tbl) or {
-		cuda.free_device(voidptr(new_vs))
-		cuda.free_device(voidptr(new_ks))
-		cuda.free_device(voidptr(new_ik))
-		cuda.free_device(voidptr(new_v))
-		cuda.free_device(voidptr(new_k))
-		return err
-	}
-	if cuda.is_cuda_enabled() && m.streams.compute != unsafe { nil } {
-		nc_check(cuda.stream_synchronize(m.streams.compute), 'stream_synchronize(rebuild_nc_mtp_dsa_ptrs)')!
-	}
-	m.invalidate_nc_mtp_graph()
-	nc_free_ptr_table_ref(&m.nc.dsa.d_mtp_dsa_k_ptrs)
-	nc_free_ptr_table_ref(&m.nc.dsa.d_mtp_dsa_v_ptrs)
-	nc_free_ptr_table_ref(&m.nc.dsa.d_mtp_dsa_idx_k_ptrs)
-	nc_free_ptr_table_ref(&m.nc.dsa.d_mtp_dsa_k_scale_ptrs)
-	nc_free_ptr_table_ref(&m.nc.dsa.d_mtp_dsa_v_scale_ptrs)
-	nc_free_ptr_table_ref(&m.nc.dsa.d_mtp_dsa_idx_k_scale_ptrs)
-	m.nc.dsa.d_mtp_dsa_k_ptrs = new_k
-	m.nc.dsa.d_mtp_dsa_v_ptrs = new_v
-	m.nc.dsa.d_mtp_dsa_idx_k_ptrs = new_ik
-	m.nc.dsa.d_mtp_dsa_k_scale_ptrs = new_ks
-	m.nc.dsa.d_mtp_dsa_v_scale_ptrs = new_vs
-	m.nc.dsa.d_mtp_dsa_idx_k_scale_ptrs = new_iks
+	return nc_alloc_ptr_table_group([k_tbl, v_tbl, ik_tbl, ks_tbl, vs_tbl, iks_tbl])!
 }
 
 fn (mut m NemoChonkEngine) update_nc_mtp_dsa_slot_ptrs(sid int) ! {
@@ -345,7 +299,11 @@ fn (mut m NemoChonkEngine) run_nemochonk_mtp_graph_body(depth int, stream cuda.S
 		}
 		pos_ptr := unsafe { &i32(u64(m.nc.io.d_positions) + u64(step) * 4) }
 		out_tok_ptr := unsafe { &i32(u64(m.nc.io.d_mtp_out_ids) + u64(step) * 4) }
-		cur_hidden := if step == 0 { m.nc.scratch.last_hidden_f16 } else { m.nc.scratch.mtp_proj_buf }
+		cur_hidden := if step == 0 {
+			m.nc.scratch.last_hidden_f16
+		} else {
+			m.nc.scratch.mtp_proj_buf
+		}
 
 		if m.nc.weights.tok_embeddings_lin.sc != unsafe { nil } && !m.nc.weights.tok_embeddings_lin.is_exl3 {
 			nc_check(cuda.nc_embed_lookup_int8_w32_f16(tok_in_ptr, m.nc.weights.tok_embeddings_lin.w,
@@ -388,17 +346,21 @@ fn (mut m NemoChonkEngine) run_nemochonk_mtp_graph_body(depth int, stream cuda.S
 				&& nc_is_gemv_4b6b(&lw.dsa_wv, h, dsa_kv_dim) {
 				if lw.dsa_idx_wq_b.w != unsafe { nil } && lw.dsa_idx_wk.w != unsafe { nil }
 					&& nc_is_gemv_4b6b(&lw.dsa_idx_wk, h, dsa_hd) {
-					projs := [nc_make_gemv_proj(&lw.dsa_wq, m.nc.scratch.q_buf, dsa_q_dim),
+					projs := [
+						nc_make_gemv_proj(&lw.dsa_wq, m.nc.scratch.q_buf, dsa_q_dim),
 						nc_make_gemv_proj(&lw.dsa_wk, m.nc.scratch.k_buf, dsa_kv_dim),
 						nc_make_gemv_proj(&lw.dsa_wv, m.nc.scratch.v_buf, dsa_kv_dim),
-						nc_make_gemv_proj(&lw.dsa_idx_wk, m.nc.scratch.idx_k_buf, dsa_hd)]
+						nc_make_gemv_proj(&lw.dsa_idx_wk, m.nc.scratch.idx_k_buf, dsa_hd),
+					]
 					nc_check(cuda.nc_gemv_4b6b_fused_f16(attn_in, &projs[0], 4, 1, h, 0, stream),
 						'nc_gemv_4b6b_fused_f16(mtp_graph_dsa_qkv_idxk)')!
 					idx_wk_fused = true
 				} else {
-					projs := [nc_make_gemv_proj(&lw.dsa_wq, m.nc.scratch.q_buf, dsa_q_dim),
+					projs := [
+						nc_make_gemv_proj(&lw.dsa_wq, m.nc.scratch.q_buf, dsa_q_dim),
 						nc_make_gemv_proj(&lw.dsa_wk, m.nc.scratch.k_buf, dsa_kv_dim),
-						nc_make_gemv_proj(&lw.dsa_wv, m.nc.scratch.v_buf, dsa_kv_dim)]
+						nc_make_gemv_proj(&lw.dsa_wv, m.nc.scratch.v_buf, dsa_kv_dim),
+					]
 					nc_check(cuda.nc_gemv_4b6b_fused_f16(attn_in, &projs[0], 3, 1, h, 0, stream),
 						'nc_gemv_4b6b_fused_f16(mtp_graph_dsa_qkv)')!
 				}

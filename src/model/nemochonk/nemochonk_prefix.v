@@ -363,7 +363,11 @@ fn (mut m NemoChonkEngine) export_nc_dsa_page_slice(sid int, page_idx int, page_
 	mut has_pending_mtp_h := false
 	pend_h_bytes := nc_mtp_pending_h_bytes(&m.manifest.cfg)
 	if m.nc.weights.mtp.active {
-		mtp_len := if sid < m.nc.dsa.mtp_dsa_kv_lens.len { m.nc.dsa.mtp_dsa_kv_lens[sid] } else { 0 }
+		mtp_len := if sid < m.nc.dsa.mtp_dsa_kv_lens.len {
+			m.nc.dsa.mtp_dsa_kv_lens[sid]
+		} else {
+			0
+		}
 		// Only the two invariant-preserving coverage shapes are cacheable:
 		//   (1) mtp_len == end_tok            -> full page, pending=false on restore
 		//   (2) mtp_len == end_tok - 1 + pending hidden at end_tok-1
@@ -719,8 +723,13 @@ fn (mut m NemoChonkEngine) store_nc_dsa_page_cache_bounded(pid int, data []u8, p
 		m.nc.dsa.dsa_page_cache.delete(pid)
 		m.nc.dsa.dsa_cache_lru.delete(pid)
 	}
-	for m.nc.dsa.dsa_page_cache.len > 0
-		&& (new_bytes > limit || m.nc.dsa.dsa_cache_bytes > limit - new_bytes) {
+	if m.nc.dsa.dsa_page_cache.len == 0 {
+		m.nc.dsa.dsa_cache_bytes = 0
+	}
+	if new_bytes > limit {
+		return
+	}
+	for m.nc.dsa.dsa_page_cache.len > 0 && m.nc.dsa.dsa_cache_bytes > limit - new_bytes {
 		mut victim := -1
 		mut oldest_seq := max_u64
 		for k, _ in m.nc.dsa.dsa_page_cache {
@@ -744,6 +753,9 @@ fn (mut m NemoChonkEngine) store_nc_dsa_page_cache_bounded(pid int, data []u8, p
 		}
 		m.nc.dsa.dsa_page_cache.delete(victim)
 		m.nc.dsa.dsa_cache_lru.delete(victim)
+	}
+	if new_bytes > limit || m.nc.dsa.dsa_cache_bytes > limit - new_bytes {
+		return
 	}
 	m.nc.dsa.dsa_cache_seq++
 	m.nc.dsa.dsa_page_cache[pid] = data
@@ -1054,7 +1066,11 @@ pub fn (mut m NemoChonkEngine) restore_nc_prefix_pages(sid int, page_ids []int, 
 		m.nc.dsa.mtp_dsa_kv_lens[sid] = if m.nc.weights.mtp.active { restored_mtp_len } else { 0 }
 	}
 	if sid < m.nc.slots.pending_mtp_valid.len {
-		m.nc.slots.pending_mtp_valid[sid] = if m.nc.weights.mtp.active { restored_pend_valid } else { false }
+		m.nc.slots.pending_mtp_valid[sid] = if m.nc.weights.mtp.active {
+			restored_pend_valid
+		} else {
+			false
+		}
 	}
 	if sid < m.nc.slots.pending_mtp_pos.len {
 		m.nc.slots.pending_mtp_pos[sid] = if m.nc.weights.mtp.active && restored_pend_valid {

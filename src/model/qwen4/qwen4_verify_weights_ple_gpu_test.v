@@ -1083,18 +1083,7 @@ fn test_gpu_weights_safetensors_load_and_validation() {
 	vwpg_write_safetensors(os.join_path(drift_dir, 'model.safetensors'), [
 		SynthTensor{ name: '${l0}.linear_attn.dt_bias', dtype: 'BF16', shape: [i64(65)], data: vwpg_bf16_bytes(big_dt) },
 	]) or { panic(err) }
-	m_drift_man := runtime.load_model_manifest(drift_dir) or { panic(err) }
-	mut m_drift := build_qwen4_exp(cfg, m_drift_man, 4.0) or { panic(err) }
-	defer {
-		m_drift.close()
-	}
-	mut failed_drift := false
-	_ = m_drift.load_weights(false) or {
-		failed_drift = true
-		assert err.msg().contains('geometry drift')
-		0
-	}
-	assert failed_drift
+	vwpg_assert_load_weights_fails(cfg, drift_dir, 'geometry drift')
 
 	// --- Part D: GDN in_proj_a non-bare EXL3 discriminator rejection ---
 	bad_ab_dir := os.join_path(tmp_root, 'bad_ab_model')
@@ -1103,18 +1092,7 @@ fn test_gpu_weights_safetensors_load_and_validation() {
 	mut bad_ab_ts := []SynthTensor{}
 	vwpg_add_exl3_synth(mut bad_ab_ts, '${l0}.linear_attn.in_proj_a', hidden, 16, 4, 'mul1', 200)
 	vwpg_write_safetensors(os.join_path(bad_ab_dir, 'model.safetensors'), bad_ab_ts) or { panic(err) }
-	m_ab_man := runtime.load_model_manifest(bad_ab_dir) or { panic(err) }
-	mut m_ab := build_qwen4_exp(cfg, m_ab_man, 4.0) or { panic(err) }
-	defer {
-		m_ab.close()
-	}
-	mut failed_ab := false
-	_ = m_ab.load_weights(false) or {
-		failed_ab = true
-		assert err.msg().contains('not bare-pattern')
-		0
-	}
-	assert failed_ab
+	vwpg_assert_load_weights_fails(cfg, bad_ab_dir, 'not bare-pattern')
 
 	// --- Part E: MTP non-EXL3 discriminator rejection ---
 	bad_mtp_dir := os.join_path(tmp_root, 'bad_mtp_model')
@@ -1125,18 +1103,22 @@ fn test_gpu_weights_safetensors_load_and_validation() {
 		SynthTensor{ name: 'mtp.fc_hidden.weight', dtype: 'F16', shape: [i64(hidden), i64(hidden)], data: vwpg_f16_bytes(vwpg_det_f16_weights(hidden * hidden, 77, 0.05, 0.0)) },
 		SynthTensor{ name: 'mtp.fc_embedding.weight', dtype: 'F16', shape: [i64(hidden), i64(hidden)], data: vwpg_f16_bytes(vwpg_det_f16_weights(hidden * hidden, 78, 0.05, 0.0)) },
 	]) or { panic(err) }
-	m_mtp_man := runtime.load_model_manifest(bad_mtp_dir) or { panic(err) }
-	mut m_mtp := build_qwen4_exp(cfg, m_mtp_man, 4.0) or { panic(err) }
-	defer {
-		m_mtp.close()
-	}
-	mut failed_mtp := false
-	_ = m_mtp.load_weights(false) or {
-		failed_mtp = true
-		assert err.msg().contains('mtp fc_hidden/fc_embed not exl3')
-		0
-	}
-	assert failed_mtp
+	vwpg_assert_load_weights_fails(cfg, bad_mtp_dir, 'mtp fc_hidden/fc_embed not exl3')
 
 	println('[vwpg-4] weights_safetensors_load_and_validation: loaded=${loaded} all_guards=PASS')
+}
+
+fn vwpg_assert_load_weights_fails(cfg config.RuntimeConfig, dir string, expected_substr string) {
+	man := runtime.load_model_manifest(dir) or { panic(err) }
+	mut mm := build_qwen4_exp(cfg, man, 4.0) or { panic(err) }
+	defer {
+		mm.close()
+	}
+	mut failed := false
+	_ = mm.load_weights(false) or {
+		failed = true
+		assert err.msg().contains(expected_substr)
+		0
+	}
+	assert failed
 }

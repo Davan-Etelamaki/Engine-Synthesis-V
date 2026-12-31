@@ -150,16 +150,22 @@ fn parse_env_f64_finite(name string, val string) f64 {
 	return f
 }
 
-fn check_serve_watchdogs(mut gpu_health cuda.GpuHealthProbe, mut lifeline es_cli.LifelineWatchdog, lifeline_ppid int) bool {
-	_ = gpu_health.tick_if_due(time.now().unix_nano())
+fn check_serve_watchdogs(mut gpu_health cuda.GpuHealthProbe, mut lifeline es_cli.LifelineWatchdog, lifeline_ppid int) (bool, bool) {
+	now_ns := time.now().unix_nano()
+	_ = gpu_health.tick_if_due(now_ns)
 	if gpu_health.should_exit_on_dead() {
 		gpu_health.exit_if_gpu_dead(86)
 	}
+	is_fatal, elapsed_s, active_reqs := gpu_health.check_stall_fatal_at(now_ns)
+	if is_fatal {
+		eprintln('[engine-synthesis] FATAL: GPU health probe request stall exceeded fatal threshold elapsed_s=${elapsed_s:.1f} active_requests=${active_reqs}; exiting for systemd restart')
+		return false, true
+	}
 	if lifeline_ppid > 1 && !lifeline.check_parent_alive(os.getppid()) {
 		eprintln('[engine-synthesis] parent lifeline lost (ppid=${lifeline_ppid}); exiting')
-		return false
+		return false, false
 	}
-	return true
+	return true, false
 }
 
 fn apply_security_env_overrides(mut store security.HotTokenStore, api_rot_csv string, write_keys_csv string, read_keys_csv string, sock_family_raw string) ! {

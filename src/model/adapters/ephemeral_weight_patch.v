@@ -150,6 +150,7 @@ pub fn (mut p EphemeralWeightPatch) clear() {
 	}
 	p.layers = map[int]EphemeralLayerPatch{}
 	p.active = false
+	p.last_job_id = 0
 }
 
 pub fn (p &EphemeralWeightPatch) has_layer(layer_idx int) bool {

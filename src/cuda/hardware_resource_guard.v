@@ -88,23 +88,24 @@ pub fn clamp_host_ram_budget_bytes(requested u64, purpose string) !u64 {
 @[heap]
 pub struct GpuHealthProbe {
 mut:
-	mu                  sync.Mutex
-	interval_s          int  = 5
-	stall_timeout_s     int  = 120
-	exit_on_dead        bool = true
-	fault_log_path      string
-	last_probe_ns       i64
-	last_activity_ns    i64
-	last_stall_log_ns   i64
-	active_requests     int
-	status              GpuHealthStatus = .healthy
-	sticky_fault_rc     int
-	sticky_fault_reason string
-	probe_count         u64
-	oom_count           u64
-	stall_count         u64
-	last_free_bytes     u64
-	last_total_bytes    u64
+	mu                      sync.Mutex
+	interval_s              int  = 5
+	stall_timeout_s         int  = 120
+	exit_on_dead            bool = true
+	fault_log_path          string
+	last_probe_ns           i64
+	last_activity_ns        i64
+	last_stall_log_ns       i64
+	last_stall_fatal_log_ns i64
+	active_requests         int
+	status                  GpuHealthStatus = .healthy
+	sticky_fault_rc         int
+	sticky_fault_reason     string
+	probe_count             u64
+	oom_count               u64
+	stall_count             u64
+	last_free_bytes         u64
+	last_total_bytes        u64
 }
 
 pub fn is_sticky_cuda_error(rc int) bool {
@@ -232,11 +233,13 @@ pub fn (mut p GpuHealthProbe) update_config(interval_s int, stall_timeout_s int,
 }
 
 pub fn (mut p GpuHealthProbe) record_activity() {
-	p.set_activity_ns(time.now().unix_nano())
+	now_ns := time.now().unix_nano()
 	p.mu.@lock()
 	defer {
 		p.mu.unlock()
 	}
+	p.last_activity_ns = now_ns
+	p.last_stall_fatal_log_ns = 0
 	if p.status == .stalled {
 		p.status = .healthy
 		p.last_stall_log_ns = 0
@@ -417,6 +420,51 @@ pub fn (mut p GpuHealthProbe) check_stall_should_log() (bool, f64, int) {
 
 pub fn (mut p GpuHealthProbe) check_stall() bool {
 	return p.check_stall_at(time.now().unix_nano())
+}
+
+fn (p &GpuHealthProbe) stall_fatal_s_locked() i64 {
+	if p.stall_timeout_s <= 0 {
+		return 0
+	}
+	// Default fatal threshold is max(180s, stall_timeout_s * 3).
+	// On V's 32-bit signed int, max stall_timeout_s * 3 is ~6.44e9s (~6.44e18 ns < max_i64).
+	tripled := i64(p.stall_timeout_s) * 3
+	return if tripled > 180 { tripled } else { i64(180) }
+}
+
+// check_stall_fatal_at reports whether an active request stall has exceeded the
+// fatal auto-recovery threshold (max(180s, stall_timeout_s * 3)) with
+// exit_on_dead enabled. Returns (is_fatal, elapsed_s, active_requests).
+pub fn (mut p GpuHealthProbe) check_stall_fatal_at(now_ns i64) (bool, f64, int) {
+	p.mu.@lock()
+	defer {
+		p.mu.unlock()
+	}
+	fatal_s := p.stall_fatal_s_locked()
+	if fatal_s <= 0 || p.active_requests <= 0 || p.status == .sticky_fault {
+		return false, 0.0, p.active_requests
+	}
+	if now_ns < p.last_activity_ns {
+		return false, 0.0, p.active_requests
+	}
+	// Exact two's-complement unsigned difference handles all i64 pairs (including
+	// negative last_activity_ns) without signed overflow or clamping.
+	elapsed_u := u64(now_ns) - u64(p.last_activity_ns)
+	elapsed_s := f64(elapsed_u) / 1e9
+	fatal_ns := u64(fatal_s) * u64(1_000_000_000)
+	if !p.exit_on_dead || elapsed_u < fatal_ns {
+		return false, elapsed_s, p.active_requests
+	}
+	if p.status != .stalled {
+		p.status = .stalled
+		p.stall_count++
+	}
+	if p.last_stall_fatal_log_ns == 0 {
+		p.last_stall_fatal_log_ns = now_ns
+		p.log_fault_locked('gpu_stall_fatal', 0, 'engine stalled for ${elapsed_u / u64(1_000_000_000)}s (>= ${fatal_s}s fatal) with ${p.active_requests} active request(s)',
+			'exit_on_stall_fatal')
+	}
+	return true, elapsed_s, p.active_requests
 }
 
 pub fn (mut p GpuHealthProbe) tick_if_due(now_ns i64) GpuHealthSnapshot {

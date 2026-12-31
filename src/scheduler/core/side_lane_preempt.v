@@ -125,8 +125,8 @@ pub fn (mut s Scheduler) ensure_resident_gdn_slot(job_idx int, protected_ids []i
 	}
 	if s.jobs[job_idx].gdn_slot >= 0
 		&& (!s.gdn_mgr.bounded_resident
-		|| (s.jobs[job_idx].gdn_slot > 0
-		&& (s.gdn_mgr.resident_cap <= 0 || s.jobs[job_idx].gdn_slot < s.gdn_mgr.resident_cap))) {
+			|| (s.jobs[job_idx].gdn_slot > 0
+				&& (s.gdn_mgr.resident_cap <= 0 || s.jobs[job_idx].gdn_slot < s.gdn_mgr.resident_cap))) {
 		s.jobs[job_idx].last_active_step = s.step_counter
 		return s.jobs[job_idx].gdn_slot
 	}
@@ -147,12 +147,18 @@ pub fn (mut s Scheduler) ensure_resident_gdn_slot(job_idx int, protected_ids []i
 			if v.id in protected_ids || s.side_lane.is_owner_borrowed(v.id) {
 				continue
 			}
+			if s.on_restore_prefix_pages != none && (v.seq_len > 0 || v.prefix_synced_len > 0) {
+				continue
+			}
 			if victim_idx < 0 || v.last_active_step < oldest_step {
 				victim_idx = i
 				oldest_step = v.last_active_step
 			}
 		}
 		if victim_idx < 0 {
+			if s.on_restore_prefix_pages != none {
+				return error('no swappable resident gdn slot available (per-slot KV jobs pinned)')
+			}
 			return error('no swappable resident gdn slot available')
 		}
 		if snap_fn := s.on_snapshot_milestone {

@@ -1439,3 +1439,59 @@ fn test_w11c1_completions_and_responses_validation_and_logprob_strip() {
 		}
 	}
 }
+
+fn test_openai_decisions_optional_top_fields() {
+	mut cs := config.new_config_store(config.RuntimeConfig{ served_name: 'test-m' })
+	mut ctx := OpenAiProtocolState{
+		cfg_store: &cs
+	}
+	opts := '"prompt_cache_key":"k1","safety_identifier":"u1","prompt_cache_options":{"mode":"default","ttl":"5m"}'
+	q_ok := '"questions":[{"name":"q1","type":"predicate","instructions":"ok?"}]'
+	for body in [
+		'{"input":"hi",${q_ok},${opts}}',
+		'{"inputs":["hi"],${q_ok},${opts}}',
+		'{"input":"hi",${q_ok},"prompt_cache_key":null,"safety_identifier":null,"prompt_cache_options":null}',
+		'{"inputs":["hi"],${q_ok},"prompt_cache_key":"${'a'.repeat(256)}","prompt_cache_options":{"retention":"24h","x":null}}',
+	] {
+		r := handle_openai_decisions(mut ctx, http.Request{
+			method: .post
+			data:   body
+		})
+		assert r.status_code == 503, 'expected 503 past validation, got ${r.status_code}: ${r.body}'
+		assert !r.body.contains('unsupported_field')
+	}
+	mut k17 := []string{cap: 17}
+	for i in 0 .. 17 {
+		k17 << '"k${i}":"v"'
+	}
+	long257 := 'x'.repeat(257)
+	long129 := 'y'.repeat(129)
+	for bad in [
+		'"prompt_cache_key":123',
+		'"prompt_cache_key":""',
+		'"prompt_cache_key":"   "',
+		'"prompt_cache_key":"${long257}"',
+		'"safety_identifier":true',
+		'"safety_identifier":""',
+		'"safety_identifier":"  \t "',
+		'"safety_identifier":"${long257}"',
+		'"prompt_cache_options":"bad"',
+		'"prompt_cache_options":{"mode":123}',
+		'"prompt_cache_options":{"mode":"${long129}"}',
+		'"prompt_cache_options":{${k17.join(',')}}',
+	] {
+		for inp_fld in ['"input":"hi"', '"inputs":["hi"]'] {
+			r := handle_openai_decisions(mut ctx, http.Request{
+				method: .post
+				data:   '{${inp_fld},${q_ok},${bad}}'
+			})
+			assert r.status_code == 400, 'expected 400 for ${inp_fld} ${bad}, got ${r.status_code}: ${r.body}'
+		}
+	}
+	assert infra.validate_decisions_optional_top_fields({
+		'prompt_cache_options': json2.Any({
+			'retention': json2.Any('24h')
+			'note':      json2.Any(json2.Null{})
+		})
+	}) == none
+}

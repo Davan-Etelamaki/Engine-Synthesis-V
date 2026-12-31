@@ -3,6 +3,7 @@
 module admin
 
 import contracts
+import net.http as nhttp
 import scheduler
 import server.image_routes
 import server.infra
@@ -27,6 +28,70 @@ pub const host_rss_soft_trim_cooldown_ms = u64(60_000)
 pub const host_rss_soft_trim_ratio_num = u64(3)
 pub const host_rss_soft_trim_ratio_den = u64(8)
 pub const host_rss_soft_trim_gc_delta_bytes = u64(128) * 1024 * 1024
+pub const host_rss_emergency_cgroup_pct = u64(85)
+pub const host_rss_shed_cgroup_pct = u64(88)
+pub const host_rss_cached_read_ttl_ms = u64(250)
+pub const host_rss_emergency_cooldown_ms = u64(5_000)
+pub const host_rss_emergency_gc_growth_step_bytes = u64(256) * 1024 * 1024
+pub const host_rss_emergency_gc_recheck_ms = u64(30_000)
+
+// emergency_cooldown_ms_for_streak returns exponential emergency cooldown backoff
+// (5s -> 15s -> 30s -> 60s cap) to avoid STW GC storms under sustained un-reclaimable RSS.
+pub fn emergency_cooldown_ms_for_streak(streak u64) u64 {
+	return match streak {
+		0 { host_rss_emergency_cooldown_ms }
+		1 { u64(15_000) }
+		2 { u64(30_000) }
+		else { u64(60_000) }
+	}
+}
+
+// should_shed_after_reclaim fails closed on transient 0 post-reclaim reads while
+// admitting requests when post-reclaim RSS drops strictly below shed_limit.
+pub fn should_shed_after_reclaim(rss_before u64, rss_after u64, shed_limit u64) bool {
+	if shed_limit == 0 || rss_before < shed_limit {
+		return false
+	}
+	if rss_after == 0 {
+		return true
+	}
+	return rss_after >= shed_limit
+}
+
+// percent_of_u64 computes floor(val * pct / 100) without intermediate u64 overflow.
+@[inline]
+pub fn percent_of_u64(val u64, pct u64) u64 {
+	if val == 0 || pct == 0 {
+		return 0
+	}
+	if pct >= 100 {
+		return val
+	}
+	return (val / 100) * pct + ((val % 100) * pct) / 100
+}
+
+// is_host_rss_emergency returns true when RSS reaches >= 85% of cgroup memory.high
+// or when live kernel memory PSI reports full_avg10 >= 5.0 (thrashing/livelock).
+pub fn is_host_rss_emergency(rss u64, cgroup_high u64, psi_mem sys.PsiPressure, allow_psi bool) bool {
+	cg_hit := cgroup_high > 0 && rss >= percent_of_u64(cgroup_high, host_rss_emergency_cgroup_pct)
+	psi_hit := allow_psi && psi_mem.available && psi_mem.full_avg10 >= 5.0
+	return cg_hit || psi_hit
+}
+
+// is_memory_shed_route matches only heavy LLM inference endpoints; health, metrics,
+// status, models, and admin routes are never eligible for memory-pressure shedding.
+pub fn is_memory_shed_route(path string) bool {
+	norm := if path.len > 1 { path.trim_right('/') } else { path }
+	return norm in ['/v1/chat/completions', '/v1/completions', '/v1/messages', '/v1/v1/messages',
+		'/v1/responses']
+}
+
+// build_memory_pressure_shed_resp constructs the canonical pre-MemoryHigh 503 response.
+pub fn build_memory_pressure_shed_resp() nhttp.Response {
+	mut resp := infra.json_resp(.service_unavailable, '{"error":{"type":"server_overloaded","code":"memory_pressure_high","message":"Server under memory pressure; retry shortly"}}')
+	resp.header.set(.retry_after, '5')
+	return resp
+}
 
 pub struct HostRssWatchdogResult {
 pub:
@@ -402,9 +467,60 @@ pub fn run_host_rss_watchdog_eviction(deps HostRssWatchdogDeps, rss u64, thresho
 	if !did_gc {
 		return HostRssWatchdogResult{}
 	}
-	eprintln('[engine-synthesis] WARN host_rss_watchdog: rss_before_bytes=${rss} rss_after_bytes=${rss_after} rss_anon_bytes=${mem_after.rss_anon_bytes} rss_non_gc_anon_bytes=${mem_after.rss_non_gc_anon_bytes} threshold_bytes=${threshold} gc_heap_bytes=${mem_after.gc_heap_bytes} gc_free_bytes=${mem_after.gc_free_bytes} gc_unmapped_bytes=${mem_after.gc_unmapped_bytes} trimmed=${malloc_trimmed} evicted_http=${http_evicted} evicted_search=${search_evicted} evicted_resp=${resp_evicted} evicted_p3=${p3_evicted} evicted_branch_memo=${bm_evicted} evicted_pt_rc=${pt_rc_evicted} evicted_vision=${vision_evicted} evicted_pt_chats=${pt_chats_evicted} evicted_sched_chats=${sched_chats_evicted} evicted_suffix=${suffix_evicted} evicted_sess_pat=${sess_pat_evicted} evicted_draft_win=${dw_evicted} evicted_host_kv=${host_kv_evicted} evicted_gdn=${gdn_evicted} evicted_scratch=${scratch_evicted} evicted_dsa=${dsa_evicted} invalidated_dsa_nodes=${dsa_invalidated_nodes} ple_trimmed_slices=${ple_trimmed}')
+	eprintln('[engine-synthesis] WARN host_rss_watchdog: rss_before_bytes=${rss} rss_after_bytes=${rss_after} rss_anon_bytes=${mem_after.rss_anon_bytes} rss_non_gc_anon_bytes=${mem_after.rss_non_gc_anon_bytes} threshold_bytes=${threshold} gc_heap_bytes=${mem_after.gc_heap_bytes} gc_live_bytes=${mem_after.gc_live_bytes} gc_free_bytes=${mem_after.gc_free_bytes} gc_unmapped_bytes=${mem_after.gc_unmapped_bytes} trimmed=${malloc_trimmed} evicted_http=${http_evicted} evicted_search=${search_evicted} evicted_resp=${resp_evicted} evicted_p3=${p3_evicted} evicted_branch_memo=${bm_evicted} evicted_pt_rc=${pt_rc_evicted} evicted_vision=${vision_evicted} evicted_pt_chats=${pt_chats_evicted} evicted_sched_chats=${sched_chats_evicted} evicted_suffix=${suffix_evicted} evicted_sess_pat=${sess_pat_evicted} evicted_draft_win=${dw_evicted} evicted_host_kv=${host_kv_evicted} evicted_gdn=${gdn_evicted} evicted_scratch=${scratch_evicted} evicted_dsa=${dsa_evicted} invalidated_dsa_nodes=${dsa_invalidated_nodes} ple_trimmed_slices=${ple_trimmed}')
 	return HostRssWatchdogResult{
 		did_gc:        true
 		post_gc_bytes: if rss_after > 0 { rss_after } else { rss }
+	}
+}
+
+// run_host_rss_emergency_eviction reclaims only verified deadlock-free, active-job-safe
+// caches (never draft_windows, never image_files/tool_media, never deps.with_lock_fn /
+// owner.run_barrier, and never owner-thread PageTable or Scheduler structures).
+// Runs bounded (<= 2 pass) Boehm GC unmap + malloc_trim(0) only when run_gc is true.
+pub fn run_host_rss_emergency_eviction(deps HostRssWatchdogDeps, rss u64, threshold u64, cgroup_high u64, psi_full_avg10 f64, run_gc bool) HostRssWatchdogResult {
+	if deps.is_stopping_fn != unsafe { nil } && deps.is_stopping_fn() {
+		return HostRssWatchdogResult{
+			rollback_ms: true
+		}
+	}
+	mut http_evicted := 0
+	mut search_evicted := 0
+	if deps.evict_web_caches_fn != unsafe { nil } {
+		http_evicted, search_evicted = deps.evict_web_caches_fn()
+	}
+	mut resp_evicted := 0
+	if deps.infra_st != unsafe { nil } && deps.infra_st.resp_store != unsafe { nil } {
+		resp_evicted = deps.infra_st.resp_store.evict_expired()
+	}
+	mut p3_evicted := 0
+	if deps.admin_st != unsafe { nil } {
+		mut adm_ref := deps.admin_st
+		mut p3_st := p3_compat_state(mut adm_ref)
+		p3_evicted = p3_st.evict_ephemeral_caches_only()
+	}
+	mut bm_evicted := 0
+	if deps.branch_memo != unsafe { nil } {
+		mut bm_ref := deps.branch_memo
+		// Best-effort diagnostic count before clear() (void API outside owned package).
+		bm_evicted = bm_ref.stats().size
+		bm_ref.clear()
+	}
+	mut vision_evicted := 0
+	if deps.model != unsafe { nil } && deps.model.vision_enc != unsafe { nil } {
+		mut ve := deps.model.vision_enc
+		vision_evicted = ve.evict_caches_for_pressure()
+	}
+	mut mem_after := sys.HostMemoryBreakdown{}
+	mut malloc_trimmed := false
+	mut rss_after := rss
+	if run_gc {
+		mem_after, malloc_trimmed = sys.trigger_host_gc_and_malloc_trim_bounded(2)
+		rss_after = if mem_after.rss_bytes > 0 { mem_after.rss_bytes } else { rss }
+	}
+	eprintln('[engine-synthesis] WARN host_rss_watchdog emergency: rss_before_bytes=${rss} rss_after_bytes=${rss_after} rss_anon_bytes=${mem_after.rss_anon_bytes} threshold_bytes=${threshold} cgroup_high_bytes=${cgroup_high} psi_full_avg10=${psi_full_avg10:.2f} ran_gc=${run_gc} gc_heap_bytes=${mem_after.gc_heap_bytes} gc_live_bytes=${mem_after.gc_live_bytes} gc_free_bytes=${mem_after.gc_free_bytes} gc_unmapped_bytes=${mem_after.gc_unmapped_bytes} trimmed=${malloc_trimmed} evicted_http=${http_evicted} evicted_search=${search_evicted} evicted_resp=${resp_evicted} evicted_p3_ephemeral=${p3_evicted} evicted_branch_memo=${bm_evicted} evicted_vision=${vision_evicted}')
+	return HostRssWatchdogResult{
+		did_gc:        run_gc
+		post_gc_bytes: rss_after
 	}
 }

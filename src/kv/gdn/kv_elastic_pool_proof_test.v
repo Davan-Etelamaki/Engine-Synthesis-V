@@ -3,6 +3,9 @@
 module gdn
 
 import math
+import os
+import storage
+import sys
 
 // Proof 21: Static Batch Metadata Reuse Key Invalidation.
 // Proves the composite key `(bsz, slot_hash, bt_hash)` hits on steady-state decode
@@ -877,4 +880,154 @@ fn test_gdn_milestone_slab_mmap_backing_and_reset() {
 	assert 23 !in mc_b.slab_id_to_idx && 23 in mc_b.last_evicted_ckpts
 	assert !mc_b.reclaim_one_idle_slab_backing(-1)
 	mc_b.free_slabs()
+}
+
+fn read_proc_rss_anon_kib() i64 {
+	txt := os.read_file('/proc/self/status') or { panic('read /proc/self/status failed: ${err}') }
+	for line in txt.split_into_lines() {
+		if line.starts_with('RssAnon:') {
+			parts := line.all_after('RssAnon:').trim_space().split(' ')
+			if parts.len > 0 {
+				return parts[0].i64()
+			}
+		}
+	}
+	panic('RssAnon not found in /proc/self/status')
+}
+
+fn test_gdn_milestone_mmap_evict_rss_drop_and_bounds() {
+	slab_bytes := u64(4) * 1024 * 1024
+	ple_bytes := u64(2) * 1024 * 1024
+	mut mc := new_gdn_milestone_cache(16)
+	mc.configure_slabs(10, slab_bytes, ple_bytes)
+	defer {
+		mc.free_slabs()
+	}
+	rss_base := read_proc_rss_anon_kib()
+	// Allocate and touch 8 x (4 MiB gdn + 2 MiB ple) = 48 MiB anonymous mmap slabs.
+	for id := 1; id <= 8; id++ {
+		mut s := mc.alloc_slot(id, id * 4, [i64(id)], 1) or { panic('alloc_slot ${id} failed') }
+		assert s.gdn_ptr != unsafe { nil } && s.gdn_is_mmap
+		assert s.ple_ptr != unsafe { nil } && s.ple_is_mmap
+		unsafe {
+			gp := &u8(s.gdn_ptr)
+			for off := u64(0); off < slab_bytes; off += 4096 {
+				gp[int(off)] = u8((id + int(off >> 12)) & 0xff)
+			}
+			pp := &u8(s.ple_ptr)
+			for off := u64(0); off < ple_bytes; off += 4096 {
+				pp[int(off)] = u8((id * 3 + int(off >> 12)) & 0xff)
+			}
+		}
+		mc.disk_ckpts[id] = true
+		mc.disk_ckpt_hashes[id] = u64(0xabc000 + id)
+	}
+	rss_peak := read_proc_rss_anon_kib()
+	assert rss_peak - rss_base >= 40 * 1024, 'expected >=40 MiB RssAnon faulted in, got ${rss_peak - rss_base} KiB'
+	// Evict all 8 unpinned slabs: warm floor keeps 4 virtual mappings (MADV_DONTNEED) and unmaps 4.
+	for id := 1; id <= 8; id++ {
+		mc.evict_slot(id)
+	}
+	rss_after := read_proc_rss_anon_kib()
+	mut gdn_backed := 0
+	mut gdn_unmapped := 0
+	mut ple_backed := 0
+	mut ple_unmapped := 0
+	for s in mc.slabs {
+		if s.gdn_ptr != unsafe { nil } {
+			gdn_backed++
+		} else if !s.gdn_is_mmap {
+			gdn_unmapped++
+		}
+		if s.ple_ptr != unsafe { nil } {
+			ple_backed++
+		} else if !s.ple_is_mmap {
+			ple_unmapped++
+		}
+	}
+	assert gdn_backed == 4 && gdn_unmapped == 6
+	assert ple_backed == 4 && ple_unmapped == 6
+	assert mc.slab_id_to_idx.len == 0
+	assert mc.disk_ckpts.len == 0
+	assert mc.disk_ckpt_hashes.len == 0
+	assert rss_peak - rss_after >= 36 * 1024, 'expected >=36 MiB RssAnon drop after evict, got ${rss_peak - rss_after} KiB'
+
+	// madvise(MADV_DONTNEED) failure on mlocked anonymous mmap must fall back to munmap.
+	mut mc_madv := new_gdn_milestone_cache(2)
+	mc_madv.configure_slabs(2, u64(4096), u64(0))
+	madv_p := sys.mmap(unsafe { nil }, u64(4096), sys.prot_read | sys.prot_write,
+		sys.map_private | sys.map_anonymous, -1, 0)
+	assert madv_p != unsafe { nil } && madv_p != sys.map_failed
+	if sys.mlock(madv_p, u64(4096)) == 0 {
+		mc_madv.slabs[0].gdn_ptr = madv_p
+		mc_madv.slabs[0].gdn_is_mmap = true
+		mc_madv.release_evicted_slab_backing(mut mc_madv.slabs[0], 0)
+		assert mc_madv.slabs[0].gdn_ptr == unsafe { nil } && !mc_madv.slabs[0].gdn_is_mmap
+	} else {
+		eprintln('[test] INFO: sys.mlock unavailable (errno=${sys.last_errno()}); skipping madvise-failure fallback assertion')
+		if sys.munmap(madv_p, u64(4096)) != 0 {
+			eprintln('[test] WARN: munmap failed in mlock skip path (errno=${sys.last_errno()})')
+		}
+	}
+	mc_madv.free_slabs()
+
+	// Real attached DiskTier: spill/evict/reclaim/free_slabs keep disk_ckpts consistent.
+	tmp_dir := os.join_path(os.temp_dir(), 'es_gdn_p0f_disk_${os.getpid()}')
+	if os.exists(tmp_dir) {
+		os.rmdir_all(tmp_dir) or { panic(err) }
+	}
+	os.mkdir_all(tmp_dir) or { panic(err) }
+	mut dt := storage.new_disk_tier(tmp_dir, 64)
+	defer {
+		dt.close_all()
+		os.rmdir_all(tmp_dir) or {}
+	}
+	mut mc_d := new_gdn_milestone_cache(4)
+	mc_d.configure_slabs(2, 64, 32)
+	mc_d.attach_disk_tier(&dt)
+	mut d1 := mc_d.alloc_slot(101, 4, [i64(1)], 1) or { panic('alloc 101 failed') }
+	d1.chained_hash = u64(0x1111)
+	mut d2 := mc_d.alloc_slot(102, 4, [i64(2)], 1) or { panic('alloc 102 failed') }
+	d2.chained_hash = u64(0x2222)
+	mc_d.spill_slab_to_disk(d1) or { panic(err) }
+	mc_d.spill_slab_to_disk(d2) or { panic(err) }
+	assert 101 in mc_d.disk_ckpts && 102 in mc_d.disk_ckpts
+	mc_d.slabs[0].in_use = false
+	mc_d.slabs[1].in_use = false
+	assert mc_d.reclaim_one_idle_slab_backing(-1)
+	freed_n, _, _ := mc_d.evict_unpinned_slabs_for_pressure()
+	assert freed_n == 1
+	assert mc_d.disk_ckpts.len == 0 && mc_d.disk_ckpt_hashes.len == 0
+	assert !dt.has_page(gdn_ckpt_disk_key(101)) && !dt.has_page(gdn_hash_disk_key(u64(0x1111)))
+	assert !dt.has_page(gdn_ckpt_disk_key(102)) && !dt.has_page(gdn_hash_disk_key(u64(0x2222)))
+	// Prune stale disk_ckpts entries on spill/evict when DiskTier loses pages underneath.
+	mut d3 := mc_d.alloc_slot(201, 4, [i64(3)], 1) or { panic('alloc 201 failed') }
+	d3.chained_hash = u64(0x3333)
+	mc_d.spill_slab_to_disk(d3) or { panic(err) }
+	for sid := 300; sid < 400; sid++ {
+		mc_d.disk_ckpts[sid] = true
+		mc_d.disk_ckpt_hashes[sid] = u64(sid)
+	}
+	_ = mc_d.alloc_slot(202, 4, [i64(4)], 1) or { panic('alloc 202 failed') }
+	_ = mc_d.alloc_slot(203, 4, [i64(5)], 1) or { panic('alloc 203 failed') }
+	assert mc_d.disk_ckpts.len <= 4 && mc_d.disk_ckpt_hashes.len <= 4
+	mc_d.free_slabs()
+	assert mc_d.disk_ckpts.len == 0 && mc_d.disk_ckpt_hashes.len == 0
+
+	// Burst alloc/evict without disk tier drops stale disk_ckpts and caps last_evicted_ckpts FIFO exactly.
+	mc.configure_slabs(2, 64, 32)
+	_ = mc.drain_evicted_ckpts()
+	for id := 1; id <= gdn_max_evicted_ckpts_queue + 500; id++ {
+		mc.disk_ckpts[id] = true
+		mc.disk_ckpt_hashes[id] = u64(id)
+		assert mc.alloc_slot(id, 4, [i64(id)], 1) != none
+	}
+	assert mc.last_evicted_ckpts.len == gdn_max_evicted_ckpts_queue
+	assert mc.last_evicted_ckpts[0] == 499
+	assert mc.last_evicted_ckpts[gdn_max_evicted_ckpts_queue - 1] == 4594
+	assert mc.disk_ckpts.len <= 2 && mc.disk_ckpt_hashes.len <= 2
+	last_id := gdn_max_evicted_ckpts_queue + 500
+	mc.evict_slot(last_id)
+	mc.evict_slot(last_id - 1)
+	assert mc.disk_ckpts.len == 0 && mc.disk_ckpt_hashes.len == 0
 }
