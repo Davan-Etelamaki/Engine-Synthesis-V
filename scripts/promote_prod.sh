@@ -414,7 +414,7 @@ snapshot_live_for_rollback() {
 		dev = $4
 		inode = $5
 		path = $0
-		sub(/^([^[:space:]]+[[:space:]]+){5}/, "", path)
+		for (i = 1; i <= 5; i++) sub(/^[^[:space:]]+[[:space:]]+/, "", path)
 		deleted = (path ~ / \(deleted\)$/) ? 1 : 0
 		sub(/ \(deleted\)$/, "", path)
 		print range "\t" dev "\t" inode "\t" deleted "\t" path
