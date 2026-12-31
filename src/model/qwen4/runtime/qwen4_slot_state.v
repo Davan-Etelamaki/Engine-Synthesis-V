@@ -23,6 +23,19 @@ pub fn (mut sb Qwen4SlotBank) set_photon_coarse_len(slot int, val int) {
 		m.kv_bufs.photon_coarse_len << 0
 	}
 	m.kv_bufs.photon_coarse_len[slot] = val
+	if slot == m.kv_bufs.photon_owner_slot {
+		if val <= 0 {
+			for i := 0; i < m.kv_bufs.photon_log_m_eff_valid_chunks.len; i++ {
+				m.kv_bufs.photon_log_m_eff_valid_chunks[i] = 0
+			}
+		} else {
+			for i := 0; i < m.kv_bufs.photon_log_m_eff_valid_chunks.len; i++ {
+				if m.kv_bufs.photon_log_m_eff_valid_chunks[i] > val {
+					m.kv_bufs.photon_log_m_eff_valid_chunks[i] = val
+				}
+			}
+		}
+	}
 }
 
 pub fn (mut sb Qwen4SlotBank) score_next_token_logits(token_ids []u32, candidate_ids []u32, slot int, block_table []i32, start_pos int, dry_run bool) ![]f32 {
@@ -153,7 +166,11 @@ pub fn (mut sb Qwen4SlotBank) snapshot_ple_slot(slot int) {
 	if m.device_arena.dry_run || !cuda.is_cuda_enabled() || m.ple_state.conv_state_dev == unsafe { nil } {
 		return
 	}
-	max_slots := if m.ple_state.conv_state_slots > 0 { m.ple_state.conv_state_slots } else { m.cfg.max_batch_size }
+	max_slots := if m.ple_state.conv_state_slots > 0 {
+		m.ple_state.conv_state_slots
+	} else {
+		m.cfg.max_batch_size
+	}
 	if slot >= max_slots {
 		return
 	}
@@ -208,7 +225,11 @@ pub fn (mut sb Qwen4SlotBank) restore_ple_slot(slot int) {
 	if m.device_arena.dry_run || !cuda.is_cuda_enabled() || m.ple_state.conv_state_dev == unsafe { nil } {
 		return
 	}
-	max_slots := if m.ple_state.conv_state_slots > 0 { m.ple_state.conv_state_slots } else { m.cfg.max_batch_size }
+	max_slots := if m.ple_state.conv_state_slots > 0 {
+		m.ple_state.conv_state_slots
+	} else {
+		m.cfg.max_batch_size
+	}
 	if slot >= max_slots {
 		return
 	}
@@ -266,7 +287,11 @@ pub fn (mut sb Qwen4SlotBank) reset_slot_state(slot int) {
 				slots
 			}
 			if slot < max_slots {
-				dilation := if m.manifest.cfg.ngram_size > 0 { m.manifest.cfg.ngram_size } else { 3 }
+				dilation := if m.manifest.cfg.ngram_size > 0 {
+					m.manifest.cfg.ngram_size
+				} else {
+					3
+				}
 				k_sz := if m.manifest.cfg.ple_conv_kernel_size > 0 {
 					m.manifest.cfg.ple_conv_kernel_size
 				} else {
@@ -338,9 +363,21 @@ pub fn (mut sb Qwen4SlotBank) reset_slot_state(slot int) {
 		&& m.gdn_bufs.base_ssm_fp8s_scales != unsafe { nil } && slot < m.gdn_bufs.ssm_fp8s_slots {
 		n_gdn := m.manifest.cfg.gdn_layer_count()
 		slots_fp8s := m.gdn_bufs.ssm_fp8s_slots
-		vh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
-		dk := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
-		dv := if m.manifest.cfg.linear_value_head_dim > 0 { m.manifest.cfg.linear_value_head_dim } else { 128 }
+		vh := if m.manifest.cfg.linear_num_value_heads > 0 {
+			m.manifest.cfg.linear_num_value_heads
+		} else {
+			48
+		}
+		dk := if m.manifest.cfg.linear_key_head_dim > 0 {
+			m.manifest.cfg.linear_key_head_dim
+		} else {
+			128
+		}
+		dv := if m.manifest.cfg.linear_value_head_dim > 0 {
+			m.manifest.cfg.linear_value_head_dim
+		} else {
+			128
+		}
 		ssm_per_ls := u64(vh) * u64(dk) * u64(dv)
 		sc_per_ls := u64(vh) * u64(dk) * u64((dv + 31) / 32) * 4
 		for li := 0; li < n_gdn; li++ {
@@ -353,9 +390,21 @@ pub fn (mut sb Qwen4SlotBank) reset_slot_state(slot int) {
 		&& m.gdn_bufs.base_ssm_scales != unsafe { nil } && slot < m.gdn_bufs.ssm_i8_slots {
 		n_gdn := m.manifest.cfg.gdn_layer_count()
 		slots_i8 := m.gdn_bufs.ssm_i8_slots
-		vh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
-		dk := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
-		dv := if m.manifest.cfg.linear_value_head_dim > 0 { m.manifest.cfg.linear_value_head_dim } else { 128 }
+		vh := if m.manifest.cfg.linear_num_value_heads > 0 {
+			m.manifest.cfg.linear_num_value_heads
+		} else {
+			48
+		}
+		dk := if m.manifest.cfg.linear_key_head_dim > 0 {
+			m.manifest.cfg.linear_key_head_dim
+		} else {
+			128
+		}
+		dv := if m.manifest.cfg.linear_value_head_dim > 0 {
+			m.manifest.cfg.linear_value_head_dim
+		} else {
+			128
+		}
 		ssm_per_ls := u64(vh) * u64(dk) * u64(dv)
 		sc_per_ls := u64(vh) * u64(dk) * u64(dv / 64) * 4
 		err_per_ls := ssm_per_ls / 2
@@ -413,14 +462,34 @@ pub fn (mut sb Qwen4SlotBank) flush_gdn_deltalog(slot int) ! {
 		m.gdn_bufs.host_log_len[slot] = 0
 		return
 	}
-	slots := if m.gdn_bufs.deltalog_slots > 0 { m.gdn_bufs.deltalog_slots } else { m.cfg.max_batch_size }
+	slots := if m.gdn_bufs.deltalog_slots > 0 {
+		m.gdn_bufs.deltalog_slots
+	} else {
+		m.cfg.max_batch_size
+	}
 	if slot >= slots {
 		return
 	}
-	kh := if m.manifest.cfg.linear_num_key_heads > 0 { m.manifest.cfg.linear_num_key_heads } else { 16 }
-	vh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
-	dk := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
-	dv := if m.manifest.cfg.linear_value_head_dim > 0 { m.manifest.cfg.linear_value_head_dim } else { 128 }
+	kh := if m.manifest.cfg.linear_num_key_heads > 0 {
+		m.manifest.cfg.linear_num_key_heads
+	} else {
+		16
+	}
+	vh := if m.manifest.cfg.linear_num_value_heads > 0 {
+		m.manifest.cfg.linear_num_value_heads
+	} else {
+		48
+	}
+	dk := if m.manifest.cfg.linear_key_head_dim > 0 {
+		m.manifest.cfg.linear_key_head_dim
+	} else {
+		128
+	}
+	dv := if m.manifest.cfg.linear_value_head_dim > 0 {
+		m.manifest.cfg.linear_value_head_dim
+	} else {
+		128
+	}
 	len_arr := [i32(m.gdn_bufs.host_log_len[slot])]
 	d_slot_ptr := unsafe { voidptr(u64(m.gdn_bufs.d_log_len) + u64(slot) * 4) }
 	m.stage_aux_h2d_async(d_slot_ptr, len_arr.data, 4)!
@@ -460,9 +529,21 @@ pub fn (mut sb Qwen4SlotBank) quant_slot_gdn_to_i8(slot int) ! {
 	if slot >= slots {
 		return
 	}
-	vh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
-	dk := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
-	dv := if m.manifest.cfg.linear_value_head_dim > 0 { m.manifest.cfg.linear_value_head_dim } else { 128 }
+	vh := if m.manifest.cfg.linear_num_value_heads > 0 {
+		m.manifest.cfg.linear_num_value_heads
+	} else {
+		48
+	}
+	dk := if m.manifest.cfg.linear_key_head_dim > 0 {
+		m.manifest.cfg.linear_key_head_dim
+	} else {
+		128
+	}
+	dv := if m.manifest.cfg.linear_value_head_dim > 0 {
+		m.manifest.cfg.linear_value_head_dim
+	} else {
+		128
+	}
 	_, ss := m.gdn_strides()
 	ssm_elems := u64(vh) * u64(dk) * u64(dv)
 	sc_bytes := u64(vh) * u64(dk) * u64(dv / 64) * 4
@@ -531,9 +612,21 @@ pub fn (mut sb Qwen4SlotBank) dequant_slot_gdn_from_i8(slot int) ! {
 		}
 		return
 	}
-	vh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
-	dk := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
-	dv := if m.manifest.cfg.linear_value_head_dim > 0 { m.manifest.cfg.linear_value_head_dim } else { 128 }
+	vh := if m.manifest.cfg.linear_num_value_heads > 0 {
+		m.manifest.cfg.linear_num_value_heads
+	} else {
+		48
+	}
+	dk := if m.manifest.cfg.linear_key_head_dim > 0 {
+		m.manifest.cfg.linear_key_head_dim
+	} else {
+		128
+	}
+	dv := if m.manifest.cfg.linear_value_head_dim > 0 {
+		m.manifest.cfg.linear_value_head_dim
+	} else {
+		128
+	}
 	_, ss := m.gdn_strides()
 	ssm_elems := u64(vh) * u64(dk) * u64(dv)
 	sc_bytes := u64(vh) * u64(dk) * u64(dv / 64) * 4
@@ -740,10 +833,26 @@ pub fn (mut sb Qwen4SlotBank) commit_or_replay_proj_keep_slot(slot int, keep_end
 		return
 	}
 	m.gdn_bufs.proj_keep_active = false
-	lkh := if m.manifest.cfg.linear_num_key_heads > 0 { m.manifest.cfg.linear_num_key_heads } else { 16 }
-	lvh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
-	hkd := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
-	hvd := if m.manifest.cfg.linear_value_head_dim > 0 { m.manifest.cfg.linear_value_head_dim } else { 128 }
+	lkh := if m.manifest.cfg.linear_num_key_heads > 0 {
+		m.manifest.cfg.linear_num_key_heads
+	} else {
+		16
+	}
+	lvh := if m.manifest.cfg.linear_num_value_heads > 0 {
+		m.manifest.cfg.linear_num_value_heads
+	} else {
+		48
+	}
+	hkd := if m.manifest.cfg.linear_key_head_dim > 0 {
+		m.manifest.cfg.linear_key_head_dim
+	} else {
+		128
+	}
+	hvd := if m.manifest.cfg.linear_value_head_dim > 0 {
+		m.manifest.cfg.linear_value_head_dim
+	} else {
+		128
+	}
 	group := if lkh > 0 && lvh % lkh == 0 { lvh / lkh } else { -1 }
 	state_is_f16 := if m.cfg.gdn_state_f16 { i32(1) } else { i32(0) }
 	use_aux := m.streams.aux != unsafe { nil }
@@ -852,10 +961,26 @@ pub fn (mut sb Qwen4SlotBank) replay_proj_keep_many_slots(slot_ids []i32, keep_c
 	m.kv_bufs.last_md_bsz = 0
 	m.stage_aux_h2d_async(voidptr(m.gdn_bufs.d_accept_path), keep_counts.data, u64(num_lanes) * 4)!
 	m.gdn_bufs.proj_keep_active = false
-	lkh := if m.manifest.cfg.linear_num_key_heads > 0 { m.manifest.cfg.linear_num_key_heads } else { 16 }
-	lvh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
-	hkd := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
-	hvd := if m.manifest.cfg.linear_value_head_dim > 0 { m.manifest.cfg.linear_value_head_dim } else { 128 }
+	lkh := if m.manifest.cfg.linear_num_key_heads > 0 {
+		m.manifest.cfg.linear_num_key_heads
+	} else {
+		16
+	}
+	lvh := if m.manifest.cfg.linear_num_value_heads > 0 {
+		m.manifest.cfg.linear_num_value_heads
+	} else {
+		48
+	}
+	hkd := if m.manifest.cfg.linear_key_head_dim > 0 {
+		m.manifest.cfg.linear_key_head_dim
+	} else {
+		128
+	}
+	hvd := if m.manifest.cfg.linear_value_head_dim > 0 {
+		m.manifest.cfg.linear_value_head_dim
+	} else {
+		128
+	}
 	group := if lkh > 0 && lvh % lkh == 0 { lvh / lkh } else { -1 }
 	state_is_f16 := if m.cfg.gdn_state_f16 { i32(1) } else { i32(0) }
 	use_aux := m.streams.aux != unsafe { nil }
@@ -926,10 +1051,26 @@ pub fn (mut sb Qwen4SlotBank) commit_tree_verify_slot(slot int, accept_path []i3
 	}
 	m.stage_aux_h2d_async(voidptr(m.gdn_bufs.d_accept_path), accept_path.data, u64(eff_keep) * 4)!
 	m.gdn_bufs.proj_keep_active = false
-	lkh := if m.manifest.cfg.linear_num_key_heads > 0 { m.manifest.cfg.linear_num_key_heads } else { 16 }
-	lvh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
-	hkd := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
-	hvd := if m.manifest.cfg.linear_value_head_dim > 0 { m.manifest.cfg.linear_value_head_dim } else { 128 }
+	lkh := if m.manifest.cfg.linear_num_key_heads > 0 {
+		m.manifest.cfg.linear_num_key_heads
+	} else {
+		16
+	}
+	lvh := if m.manifest.cfg.linear_num_value_heads > 0 {
+		m.manifest.cfg.linear_num_value_heads
+	} else {
+		48
+	}
+	hkd := if m.manifest.cfg.linear_key_head_dim > 0 {
+		m.manifest.cfg.linear_key_head_dim
+	} else {
+		128
+	}
+	hvd := if m.manifest.cfg.linear_value_head_dim > 0 {
+		m.manifest.cfg.linear_value_head_dim
+	} else {
+		128
+	}
 	group := if lkh > 0 && lvh % lkh == 0 { lvh / lkh } else { -1 }
 	state_is_f16 := if m.cfg.gdn_state_f16 { i32(1) } else { i32(0) }
 	use_aux := m.streams.aux != unsafe { nil }
@@ -989,7 +1130,11 @@ pub fn (mut sb Qwen4SlotBank) append_dflash2_context_kv(slot_ids []i32, ring_pos
 	m.stage_aux_h2d_async(voidptr(sb.dflash.d_slot_ids), slot_ids.data, u64(bsz) * 4)!
 	m.stage_aux_h2d_async(voidptr(sb.dflash.d_ring_pos), ring_pos.data, u64(bsz) * 4)!
 	sb.dflash.append_context_kv(sb.dflash.d_slot_ids, sb.dflash.d_ring_pos, bsz, n_new, m.streams.compute)!
-	cap := if sb.dflash.tap_cap_rows > 0 { sb.dflash.tap_cap_rows } else { dflash.dflash_max_batch * 8 }
+	cap := if sb.dflash.tap_cap_rows > 0 {
+		sb.dflash.tap_cap_rows
+	} else {
+		dflash.dflash_max_batch * 8
+	}
 	eff_new := if bsz * n_new > cap { cap / bsz } else { n_new }
 	for b in 0 .. bsz {
 		sb.dflash.note_ring_append(int(slot_ids[b]), int(ring_pos[b]), eff_new)
@@ -1082,10 +1227,26 @@ pub fn (mut sb Qwen4SlotBank) record_suffix_replay_anchors(slot int, layer_idx i
 	if n_gdn <= 0 || slots <= 0 || slot < 0 || slot >= slots || layer_idx < 0 || layer_idx >= n_gdn {
 		return error('record_suffix_replay_anchors: invalid slot=${slot}/${slots} or layer_idx=${layer_idx}/${n_gdn}')
 	}
-	kh := if m.manifest.cfg.linear_num_key_heads > 0 { m.manifest.cfg.linear_num_key_heads } else { 16 }
-	vh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
-	dk := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
-	dv := if m.manifest.cfg.linear_value_head_dim > 0 { m.manifest.cfg.linear_value_head_dim } else { 128 }
+	kh := if m.manifest.cfg.linear_num_key_heads > 0 {
+		m.manifest.cfg.linear_num_key_heads
+	} else {
+		16
+	}
+	vh := if m.manifest.cfg.linear_num_value_heads > 0 {
+		m.manifest.cfg.linear_num_value_heads
+	} else {
+		48
+	}
+	dk := if m.manifest.cfg.linear_key_head_dim > 0 {
+		m.manifest.cfg.linear_key_head_dim
+	} else {
+		128
+	}
+	dv := if m.manifest.cfg.linear_value_head_dim > 0 {
+		m.manifest.cfg.linear_value_head_dim
+	} else {
+		128
+	}
 	if kh <= 0 || vh <= 0 || (vh % kh) != 0 || dk <= 0 || dk > 128 || dv <= 0 || dv > 128 {
 		return error('record_suffix_replay_anchors: invalid head dims kh=${kh} vh=${vh} dk=${dk} dv=${dv}')
 	}
@@ -1250,7 +1411,11 @@ pub fn (mut sb Qwen4SlotBank) record_suffix_replay_from_layer(gdn_idx int, layer
 					conv_st[co + 1] = conv_st[co + 2]
 					conv_st[co + 2] = conv_st[co + 3]
 					conv_st[co + 3] = qkv_h[row_off + c]
-					mut acc := if conv_b != unsafe { nil } { adapters.f16_bits_to_f32(cb_h[c]) } else { f32(0.0) }
+					mut acc := if conv_b != unsafe { nil } {
+						adapters.f16_bits_to_f32(cb_h[c])
+					} else {
+						f32(0.0)
+					}
 					for j := 0; j < 4; j++ {
 						acc += adapters.f16_bits_to_f32(conv_st[co + j]) * adapters.f16_bits_to_f32(cw_h[co + j])
 					}
@@ -1273,7 +1438,11 @@ pub fn (mut sb Qwen4SlotBank) record_suffix_replay_from_layer(gdn_idx int, layer
 					conv_st[co + 1] = conv_st[co + 2]
 					conv_st[co + 2] = conv_st[co + 3]
 					conv_st[co + 3] = qkv_h[row_off + c]
-					mut acc := if conv_b != unsafe { nil } { adapters.f16_bits_to_f32(cb_h[c]) } else { f32(0.0) }
+					mut acc := if conv_b != unsafe { nil } {
+						adapters.f16_bits_to_f32(cb_h[c])
+					} else {
+						f32(0.0)
+					}
 					for j2 := 0; j2 < 4; j2++ {
 						acc += adapters.f16_bits_to_f32(conv_st[co + j2]) * adapters.f16_bits_to_f32(cw_h[co + j2])
 					}

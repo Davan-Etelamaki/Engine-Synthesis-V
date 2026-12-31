@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # release_risk_gate.sh — fail-closed pre-deploy risk-assessment gate.
-# Verifies clean tracked git tree, fresh GREEN verify receipt, valid review
-# receipt (via review_receipt_gate.sh), and absence of rejected quick-op IDs
-# in web/admin.js before permitting deployment.
+# Verifies clean tracked git tree and no untracked source/script files, fresh
+# GREEN verify receipt, valid review receipt (via review_receipt_gate.sh), and
+# absence of rejected quick-op IDs in web/admin.js and web/admin/**/*.{js,mjs,cjs}.
 set -euo pipefail
 
 trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]}:${LINENO}: command failed (rc=${rc}): ${BASH_COMMAND}" >&2; exit ${rc}' ERR
@@ -100,6 +100,44 @@ sha256_file_hex() {
     printf '%s\n' "${out%% *}"
 }
 
+_rrisk_js_files=()
+
+collect_admin_js_files() {
+    local dir="$1" root="$2"
+    local LC_ALL=C
+    local -a entries=()
+    local entry="" base="" base_lc="" rel=""
+    rel="${dir#"${root}/"}"
+    if [[ -L "${dir}" ]]; then
+        record_blocker "symlink not allowed under web/admin: ${rel}"
+        return 0
+    fi
+    [[ -d "${dir}" ]] || return 0
+    if [[ ! -r "${dir}" || ! -x "${dir}" ]]; then
+        record_blocker "unreadable or non-traversable directory under web/admin: ${rel}"
+        return 0
+    fi
+    entries=("${dir}"/*)
+    for entry in "${entries[@]}"; do
+        base="${entry##*/}"
+        rel="${entry#"${root}/"}"
+        if [[ -L "${entry}" ]]; then
+            record_blocker "symlink not allowed under web/admin: ${rel}"
+            continue
+        fi
+        if [[ -d "${entry}" ]]; then
+            [[ "${base}" == ".git" ]] && continue
+            collect_admin_js_files "${entry}" "${root}"
+            continue
+        fi
+        [[ -f "${entry}" ]] || continue
+        base_lc="${base,,}"
+        case "${base_lc}" in
+            *.js|*.mjs|*.cjs) _rrisk_js_files+=("${entry}") ;;
+        esac
+    done
+}
+
 detect_heredoc_delim() {
     local line="$1" i=0 n=${#1} ch="" prev="" sq=0 dq=0 rest=""
     local _q_chars="'\""
@@ -164,6 +202,7 @@ detect_heredoc_delim() {
 
 cmd_check() {
     local repo="$1" allow_dirty="$2" phase="${3:-post-swap}"
+    local LC_ALL=C
     local repo_real=""
     if [[ "${phase}" != "pre-swap" && "${phase}" != "post-swap" ]]; then
         echo "FATAL: --phase requires pre-swap or post-swap" >&2
@@ -193,7 +232,8 @@ cmd_check() {
         record_blocker "missing review_receipt_gate.sh helper"
     fi
 
-    # 1. Clean tracked git tree (untracked files allowed; any tracked modification/deletion/staging blocks).
+    # 1. Clean tracked git tree and no untracked non-gitignored source/script files.
+    # Only flat .reviews/*.{json,txt,md,jsonl} artifacts are explicitly excluded.
     if [[ "${allow_dirty}" -eq 0 ]]; then
         if ! git -C "${repo_real}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
             record_blocker "not a git work tree: ${repo_real}"
@@ -212,6 +252,52 @@ cmd_check() {
                     printf '  %s\n' "${dirty_line}" >&2
                 done <<< "${dirty_tracked}"
             fi
+
+            local ut_dir="" ut_file="" ut_rc=0 ufile="" u_lc="" base_lc=""
+            local -a untracked_dirty=()
+            ut_dir="$(mktemp -d "${TMPDIR:-/tmp}/rrisk_ut.XXXXXX")"
+            RISK_TMP_DIRS+=("${ut_dir}")
+            ut_file="${ut_dir}/untracked.z"
+            set +e
+            git -C "${repo_real}" ls-files --others --exclude-standard -z > "${ut_file}" 2>"${ut_dir}/err.txt"
+            ut_rc=$?
+            set -e
+            if [[ "${ut_rc}" -ne 0 ]]; then
+                record_blocker "git ls-files failed (rc=${ut_rc})"
+                if [[ -s "${ut_dir}/err.txt" ]]; then
+                    head -n 3 "${ut_dir}/err.txt" >&2
+                fi
+            else
+                while IFS= read -r -d '' ufile; do
+                    [[ -n "${ufile}" ]] || continue
+                    u_lc="${ufile,,}"
+                    base_lc="${u_lc##*/}"
+                    case "${u_lc}" in
+                        .reviews/*.json|.reviews/*.txt|.reviews/*.md|.reviews/*.jsonl)
+                            [[ "${u_lc}" != .reviews/*/* ]] && continue
+                            ;;
+                    esac
+                    case "${base_lc}" in
+                        makefile|gnumakefile|makefile.*|*.mk|.gitignore|.gitattributes|.gitmodules|.env|.env.*|cmakelists.txt|dockerfile|dockerfile.*|v.mod|agents.md)
+                            untracked_dirty+=("${ufile}")
+                            continue
+                            ;;
+                    esac
+                    case "${u_lc}" in
+                        */|src/*|web/*|tools/*|scripts/*|kernels/*|tests/*|.githooks/*|.agents/*|docs/*|\
+                        *.v|*.vsh|*.c|*.cc|*.cpp|*.h|*.hh|*.hpp|*.cu|*.cuh|*.s|*.asm|*.sh|*.js|*.mjs|*.cjs|*.ts|*.css|*.html|*.json|*.jsonl|*.toml|*.yaml|*.yml|*.xml|*.svg|*.sql|*.conf|*.cfg|*.ini|*.py|*.rb|*.pl|*.lua|*.md|*.baseline)
+                            untracked_dirty+=("${ufile}")
+                            ;;
+                    esac
+                done < "${ut_file}"
+                if [[ "${#untracked_dirty[@]}" -gt 0 ]]; then
+                    record_blocker "dirty untracked source/script files detected:"
+                    for ufile in "${untracked_dirty[@]}"; do
+                        printf '  ?? %s\n' "${ufile}" >&2
+                    done
+                fi
+            fi
+            rm -rf "${ut_dir}"
         fi
     fi
 
@@ -416,32 +502,60 @@ cmd_check() {
         fi
     fi
 
-    # 4. No stale/rejected op IDs in web/admin.js.
-    local admin_js="${repo_real}/web/admin.js"
-    if [[ -f "${admin_js}" ]]; then
-        local bad_ops=("tone.shadows_highlights" "fx.unsharp_mask" "sel.cutout")
-        local op="" hit="" hit_line="" scan_line="" scan_no=0 hit_rc=0
-        for op in "${bad_ops[@]}"; do
-            hit=""
-            scan_no=0
+    # 4. No stale/rejected op IDs in web/admin.js or web/admin/**/*.{js,mjs,cjs}.
+    local -a admin_js_files=()
+    if [[ -L "${repo_real}/web/admin.js" ]]; then
+        record_blocker "symlink not allowed under web/admin: web/admin.js"
+    elif [[ -f "${repo_real}/web/admin.js" ]]; then
+        admin_js_files+=("${repo_real}/web/admin.js")
+    fi
+    if [[ -L "${repo_real}/web/admin" ]]; then
+        record_blocker "symlink not allowed under web/admin: web/admin"
+    elif [[ -d "${repo_real}/web/admin" ]]; then
+        local _old_ng=0 _old_dg=0
+        if shopt -q nullglob; then _old_ng=1; fi
+        if shopt -q dotglob; then _old_dg=1; fi
+        shopt -s nullglob dotglob
+        _rrisk_js_files=()
+        collect_admin_js_files "${repo_real}/web/admin" "${repo_real}"
+        if [[ "${_old_ng}" -eq 0 ]]; then shopt -u nullglob; fi
+        if [[ "${_old_dg}" -eq 0 ]]; then shopt -u dotglob; fi
+        admin_js_files+=("${_rrisk_js_files[@]}")
+    fi
+    if [[ "${#admin_js_files[@]}" -gt 0 ]]; then
+        local -a bad_ops=("tone.shadows_highlights" "fx.unsharp_mask" "sel.cutout")
+        local -a op_hits=()
+        local admin_js="" admin_js_rel="" op="" hit_line="" scan_line="" scan_no=0 hit_rc=0 idx=0
+        for admin_js in "${admin_js_files[@]}"; do
+            admin_js_rel="${admin_js#"${repo_real}/"}"
             if [[ ! -r "${admin_js}" ]]; then
                 hit_rc=2
-                record_blocker "grep error rc=${hit_rc} scanning rejected quick-op '${op}' in web/admin.js"
+                record_blocker "grep error rc=${hit_rc} scanning rejected quick-ops in ${admin_js_rel}"
                 continue
             fi
+            op_hits=()
+            for idx in "${!bad_ops[@]}"; do
+                op_hits[idx]=""
+            done
+            scan_no=0
             while IFS= read -r scan_line || [[ -n "${scan_line}" ]]; do
                 scan_no=$((scan_no + 1))
-                if [[ "${scan_line}" == *"${op}"* ]]; then
-                    hit+="${scan_no}:${scan_line}"$'\n'
-                fi
+                for idx in "${!bad_ops[@]}"; do
+                    op="${bad_ops[idx]}"
+                    if [[ "${scan_line}" == *"${op}"* ]]; then
+                        op_hits[idx]+="${scan_no}:${scan_line}"$'\n'
+                    fi
+                done
             done < "${admin_js}"
-            hit="${hit%$'\n'}"
-            if [[ -n "${hit}" ]]; then
-                record_blocker "rejected stale quick-op '${op}' present in web/admin.js:"
-                while IFS= read -r hit_line; do
-                    printf '  %s\n' "${hit_line}" >&2
-                done <<< "${hit}"
-            fi
+            for idx in "${!bad_ops[@]}"; do
+                if [[ -n "${op_hits[idx]:-}" ]]; then
+                    op="${bad_ops[idx]}"
+                    record_blocker "rejected stale quick-op '${op}' present in ${admin_js_rel}:"
+                    while IFS= read -r hit_line; do
+                        printf '  %s\n' "${hit_line}" >&2
+                    done <<< "${op_hits[idx]%$'\n'}"
+                fi
+            done
         done
     fi
 
@@ -537,7 +651,7 @@ run_self_test() {
     rr_gate="${SCRIPT_DIR}/review_receipt_gate.sh"
     [[ -f "${rr_gate}" ]] || { echo "SELF-TEST FAIL: missing ${rr_gate}" >&2; return 1; }
 
-    mkdir -p "${repo}/src" "${repo}/web" "${repo}/.agents/rules" \
+    mkdir -p "${repo}/src" "${repo}/web/admin/js/studio/edit" "${repo}/.agents/rules" \
         "${repo}/scripts/gates/release_integrity" "${repo}/scripts/gates/safety" \
         "${repo}/scripts/gates/parity_runtime" "${repo}/scripts/gates/data" \
         "${repo}/scripts/lib/verify_cov" "${repo}/scripts/lib/gate_helpers"
@@ -577,8 +691,9 @@ run_self_test() {
     printf 'fn main() {}\n' > "${repo}/src/main.v"
     printf '<html></html>\n' > "${repo}/web/admin.html"
     printf 'const ops = ["tone.exposure"];\n' > "${repo}/web/admin.js"
+    printf 'const nestedOps = ["tone.exposure"];\n' > "${repo}/web/admin/js/studio/edit/layers.js"
     printf '# Checklist\n- 1_diff_hygiene\n- 8_release_protocol\n' > "${repo}/.agents/rules/orchestrator-review.md"
-    printf '.reviews/\n' > "${repo}/.gitignore"
+    printf '.reviews/\n.v3cache/\n' > "${repo}/.gitignore"
 
     git -C "${repo}" init -q
     git -C "${repo}" config user.email "selftest@example.org"
@@ -645,6 +760,62 @@ run_self_test() {
     git -C "${repo}" add scripts/gates/data/perf_baseline.json
     git -C "${repo}" commit -q -m "selftest: restore tracked perf_baseline.json"
 
+    # Positive control: gitignored .v3cache/* and .reviews/*.json must not trigger untracked blocker.
+    mkdir -p "${repo}/.v3cache"
+    printf 'cache\n' > "${repo}/.v3cache/entry.bin"
+    printf '{"ok":true}\n' > "${repo}/.reviews/extra_receipt.json"
+    out="$(bash "${self_bin}" --repo "${repo}" 2>&1)" \
+        || { echo "SELF-TEST FAIL [positive-ignore-v3cache-and-reviews]: expected GREEN, got: ${out}" >&2; return 1; }
+    [[ "${out}" == *"VERDICT: GREEN (risk_blockers=0)"* ]] \
+        || { echo "SELF-TEST FAIL [positive-ignore-v3cache-and-reviews]: missing GREEN verdict: ${out}" >&2; return 1; }
+    rm -rf "${repo}/.v3cache" "${repo}/.reviews/extra_receipt.json"
+    echo "SELF-TEST PASS [positive-ignore-v3cache-and-reviews]: .v3cache and .reviews ignored cleanly"
+
+    # Sabotage: untracked non-gitignored source/script/build-hijack files must block release.
+    printf 'fn rogue() {}\n' > "${repo}/src/untracked_rogue.v"
+    assert_check_fails "sabotage-1b-untracked-src" "${repo}" "dirty untracked source/script files detected"
+    rm -f "${repo}/src/untracked_rogue.v"
+
+    printf '#!/usr/bin/env bash\necho rogue\n' > "${repo}/scripts/untracked_rogue.sh"
+    assert_check_fails "sabotage-1c-untracked-script" "${repo}" "dirty untracked source/script files detected"
+    rm -f "${repo}/scripts/untracked_rogue.sh"
+
+    printf 'const rogue = 1;\n' > "${repo}/web/admin/js/untracked_rogue.js"
+    assert_check_fails "sabotage-1d-untracked-nested-admin-js" "${repo}" "dirty untracked source/script files detected"
+    rm -f "${repo}/web/admin/js/untracked_rogue.js"
+
+    printf 'all:\n\t@true\n' > "${repo}/GNUmakefile"
+    assert_check_fails "sabotage-1e-untracked-gnumakefile" "${repo}" "GNUmakefile"
+    rm -f "${repo}/GNUmakefile"
+
+    printf 'fn root_rogue() {}\n' > "${repo}/rogue.v"
+    assert_check_fails "sabotage-1f-untracked-root-v" "${repo}" "rogue.v"
+    rm -f "${repo}/rogue.v"
+
+    printf 'const x = 1;\n' > "${repo}/web/admin/js/space file.js"
+    assert_check_fails "sabotage-1g-untracked-space-name" "${repo}" "web/admin/js/space file.js"
+    rm -f "${repo}/web/admin/js/space file.js"
+
+    # Positive + sabotage: explicit .reviews/*.{json,txt,md,jsonl} skip holds without .gitignore,
+    # while .reviews/evil.sh and unignored .v3cache/cov_wrap/evil.sh MUST still block.
+    local unignored_repo="${base_tmp}/unignored_reviews_repo"
+    cp -r "${repo}" "${unignored_repo}"
+    : > "${unignored_repo}/.gitignore"
+    git -C "${unignored_repo}" add .gitignore
+    git -C "${unignored_repo}" commit -q -m "selftest: clear .gitignore"
+    out="$(bash "${self_bin}" --repo "${unignored_repo}" 2>&1)" \
+        || { echo "SELF-TEST FAIL [positive-explicit-skip-unignored-reviews]: expected GREEN, got: ${out}" >&2; return 1; }
+    [[ "${out}" == *"VERDICT: GREEN (risk_blockers=0)"* ]] \
+        || { echo "SELF-TEST FAIL [positive-explicit-skip-unignored-reviews]: missing GREEN verdict: ${out}" >&2; return 1; }
+    echo "SELF-TEST PASS [positive-explicit-skip-unignored-reviews]: explicit flat .reviews skip kept GREEN"
+    printf '#!/usr/bin/env bash\nexit 0\n' > "${unignored_repo}/.reviews/evil.sh"
+    assert_check_fails "sabotage-1h-untracked-reviews-evil-sh" "${unignored_repo}" ".reviews/evil.sh"
+    rm -f "${unignored_repo}/.reviews/evil.sh"
+    mkdir -p "${unignored_repo}/.v3cache/cov_wrap"
+    printf '#!/usr/bin/env bash\nexit 0\n' > "${unignored_repo}/.v3cache/cov_wrap/evil.sh"
+    assert_check_fails "sabotage-1i-unignored-v3cache-evil-sh" "${unignored_repo}" ".v3cache/cov_wrap/evil.sh"
+    rm -rf "${unignored_repo}/.v3cache"
+
     # Sabotage 1: dirty tracked file.
     printf 'fn main() { /* dirty */ }\n' > "${repo}/src/main.v"
     assert_check_fails "sabotage-1-dirty-tracked" "${repo}" "dirty tracked git files"
@@ -704,6 +875,42 @@ run_self_test() {
     printf 'const ops = ["tone.exposure"];\n' > "${repo}/web/admin.js"
     git -C "${repo}" add web/admin.js
     git -C "${repo}" commit -q -m "selftest: restore admin.js"
+    tree_hash="$(bash "${repo}/scripts/gates/release_integrity/review_receipt_gate.sh" --hash --repo "${repo}")"
+    write_valid_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    write_valid_e2e_receipt "${repo}" "${tree_hash}" "GREEN"
+    bash "${repo}/scripts/gates/release_integrity/review_receipt_gate.sh" --stamp \
+        --repo "${repo}" --reviewer "selftest" --findings 0 \
+        --cuda-pass 1 --live-behavioral-pass 1 --all-domains >/dev/null
+
+    # Sabotage 4b: stale rejected quick-op in nested web/admin/**/*.js.
+    printf 'const nestedOps = ["tone.shadows_highlights"];\n' > "${repo}/web/admin/js/studio/edit/layers.js"
+    git -C "${repo}" add web/admin/js/studio/edit/layers.js
+    git -C "${repo}" commit -q -m "selftest: stale quick-op in nested admin js"
+    tree_hash="$(bash "${repo}/scripts/gates/release_integrity/review_receipt_gate.sh" --hash --repo "${repo}")"
+    write_valid_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    write_valid_e2e_receipt "${repo}" "${tree_hash}" "GREEN"
+    bash "${repo}/scripts/gates/release_integrity/review_receipt_gate.sh" --stamp \
+        --repo "${repo}" --reviewer "selftest" --findings 0 \
+        --cuda-pass 1 --live-behavioral-pass 1 --all-domains >/dev/null
+    assert_check_fails "sabotage-4b-stale-quick-op-nested-admin-js" "${repo}" "rejected stale quick-op 'tone.shadows_highlights' present in web/admin/js/studio/edit/layers.js"
+    printf 'const nestedOps = ["fx.unsharp_mask", "sel.cutout"];' > "${repo}/web/admin/js/studio/edit/extra.mjs"
+    git -C "${repo}" add web/admin/js/studio/edit/extra.mjs
+    git -C "${repo}" commit -q -m "selftest: stale quick-ops without trailing newline in mjs"
+    tree_hash="$(bash "${repo}/scripts/gates/release_integrity/review_receipt_gate.sh" --hash --repo "${repo}")"
+    write_valid_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    write_valid_e2e_receipt "${repo}" "${tree_hash}" "GREEN"
+    bash "${repo}/scripts/gates/release_integrity/review_receipt_gate.sh" --stamp \
+        --repo "${repo}" --reviewer "selftest" --findings 0 \
+        --cuda-pass 1 --live-behavioral-pass 1 --all-domains >/dev/null
+    assert_check_fails "sabotage-4c-stale-quick-op-nested-mjs-no-nl" "${repo}" "rejected stale quick-op 'fx.unsharp_mask' present in web/admin/js/studio/edit/extra.mjs"
+    assert_check_fails "sabotage-4d-stale-quick-op-sel-cutout-mjs" "${repo}" "rejected stale quick-op 'sel.cutout' present in web/admin/js/studio/edit/extra.mjs"
+    git -C "${repo}" rm -q web/admin/js/studio/edit/extra.mjs
+    ln -s "layers.js" "${repo}/web/admin/js/link.js"
+    assert_check_fails "sabotage-4e-symlink-web-admin-js" "${repo}" "symlink not allowed under web/admin: web/admin/js/link.js"
+    rm -f "${repo}/web/admin/js/link.js"
+    printf 'const nestedOps = ["tone.exposure"];\n' > "${repo}/web/admin/js/studio/edit/layers.js"
+    git -C "${repo}" add web/admin/js/studio/edit/layers.js
+    git -C "${repo}" commit -q -m "selftest: restore nested admin js"
     tree_hash="$(bash "${repo}/scripts/gates/release_integrity/review_receipt_gate.sh" --hash --repo "${repo}")"
     write_valid_verify_receipt "${repo}" "${tree_hash}" "GREEN"
     write_valid_e2e_receipt "${repo}" "${tree_hash}" "GREEN"
@@ -817,7 +1024,7 @@ run_self_test() {
     fi
     echo "SELF-TEST PASS [sabotage-10d-invalid-phase]: rejected RED"
 
-    echo "SELF-TEST VERDICT: GREEN (3 positives + 29 sabotage RED proofs passed)"
+    echo "SELF-TEST VERDICT: GREEN (5 positives + 41 sabotage RED proofs passed)"
 }
 
 case "${ACTION}" in

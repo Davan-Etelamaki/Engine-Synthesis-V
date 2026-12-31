@@ -263,3 +263,124 @@ fn test_mark_compute_stream_synced_only_disarms_matching_stream() {
 	assert !a.aux_ring.armed[2]
 	assert a.aux_ring.armed_stream[2] == unsafe { nil }
 }
+
+fn test_checked_u64_math_boundaries() {
+	max_u := ~u64(0)
+
+	// mul_u64_checked: zeros, identity, exact boundary, and overflow cases.
+	v_05, ok_05 := mul_u64_checked(0, 5)
+	assert ok_05 && v_05 == 0
+	v_50, ok_50 := mul_u64_checked(5, 0)
+	assert ok_50 && v_50 == 0
+	v_00, ok_00 := mul_u64_checked(0, 0)
+	assert ok_00 && v_00 == 0
+	v_norm, ok_norm := mul_u64_checked(7, 13)
+	assert ok_norm && v_norm == 91
+	v_id, ok_id := mul_u64_checked(max_u, 1)
+	assert ok_id && v_id == max_u
+	v_edge_ok, ok_edge_ok := mul_u64_checked(u64(1) << 32, (u64(1) << 32) - 1)
+	assert ok_edge_ok && v_edge_ok == (u64(1) << 32) * ((u64(1) << 32) - 1)
+	v_ov1, ok_ov1 := mul_u64_checked(max_u, 2)
+	assert !ok_ov1 && v_ov1 == 0
+	v_ov2, ok_ov2 := mul_u64_checked(u64(1) << 32, u64(1) << 32)
+	assert !ok_ov2 && v_ov2 == 0
+
+	// align_up_256_checked: 0/1/255/256/257 and overflow boundary near max_u64.
+	a0, ok_a0 := align_up_256_checked(0)
+	assert ok_a0 && a0 == 0
+	a1, ok_a1 := align_up_256_checked(1)
+	assert ok_a1 && a1 == 256
+	a255, ok_a255 := align_up_256_checked(255)
+	assert ok_a255 && a255 == 256
+	a256, ok_a256 := align_up_256_checked(256)
+	assert ok_a256 && a256 == 256
+	a257, ok_a257 := align_up_256_checked(257)
+	assert ok_a257 && a257 == 512
+	a_max_ok, ok_a_max_ok := align_up_256_checked(max_u - 255)
+	assert ok_a_max_ok && a_max_ok == max_u - 255
+	a_max_ov1, ok_a_max_ov1 := align_up_256_checked(max_u - 254)
+	assert !ok_a_max_ov1 && a_max_ov1 == 0
+	a_max_ov2, ok_a_max_ov2 := align_up_256_checked(max_u)
+	assert !ok_a_max_ov2 && a_max_ov2 == 0
+}
+
+fn test_photon_layout_helpers_boundaries_and_overflow() {
+	max_i := int(0x7fffffff)
+
+	// photon_fine_ring_layout: 0, -1, 1 for every arg.
+	for bad in [
+		[0, 1, 1, 1],
+		[-1, 1, 1, 1],
+		[1, 0, 1, 1],
+		[1, -1, 1, 1],
+		[1, 1, 0, 1],
+		[1, 1, -1, 1],
+		[1, 1, 1, 0],
+		[1, 1, 1, -1],
+	] {
+		ls, pl, nd, ok := photon_fine_ring_layout(bad[0], bad[1], bad[2], bad[3])
+		assert !ok && ls == 0 && pl == 0 && nd == 0
+	}
+	// Minimum valid (1, 1, 1, 1): raw=2 -> aligned=256, plane=256, need=512.
+	ls1, pl1, nd1, ok1 := photon_fine_ring_layout(1, 1, 1, 1)
+	assert ok1 && ls1 == 256 && pl1 == 256 && nd1 == 512
+	// Non-256-aligned normal case: (3, 5, 2, 65): raw=5*2*65*2=1300 -> 1536, plane=4608, need=9216.
+	ls2, pl2, nd2, ok2 := photon_fine_ring_layout(3, 5, 2, 65)
+	assert ok2 && ls2 == 1536 && pl2 == 4608 && nd2 == 9216
+	// Overflow cases.
+	_, _, _, ok_fov1 := photon_fine_ring_layout(2, max_i, max_i, 4)
+	assert !ok_fov1
+	_, _, _, ok_fov2 := photon_fine_ring_layout(2, 0x40000000, 0x40000000, 8)
+	assert !ok_fov2
+	_, _, _, ok_fov3 := photon_fine_ring_layout(max_i, max_i, 0x10000, 1)
+	assert !ok_fov3
+
+	// photon_lse_total_layout: 0, -1, 1 for every arg.
+	for bad in [
+		[0, 1, 1],
+		[-1, 1, 1],
+		[1, 0, 1],
+		[1, -1, 1],
+		[1, 1, 0],
+		[1, 1, -1],
+	] {
+		ls, nd, ok := photon_lse_total_layout(bad[0], bad[1], bad[2])
+		assert !ok && ls == 0 && nd == 0
+	}
+	// Minimum valid (1, 1, 1): raw=4 -> aligned=256, need=256.
+	els1, end1, eok1 := photon_lse_total_layout(1, 1, 1)
+	assert eok1 && els1 == 256 && end1 == 256
+	// Non-256-aligned normal case: (3, 2, 33): raw=264 -> 512, need=1536.
+	els2, end2, eok2 := photon_lse_total_layout(3, 2, 33)
+	assert eok2 && els2 == 512 && end2 == 1536
+	// Overflow case.
+	_, _, eok_ov := photon_lse_total_layout(max_i, max_i, max_i)
+	assert !eok_ov
+
+	// photon_log_m_eff_layout: 0, -1, 1 for every arg + preserve_chunks bounds.
+	for bad in [
+		[0, 1, 1, 0],
+		[-1, 1, 1, 0],
+		[1, 0, 1, 0],
+		[1, -1, 1, 0],
+		[1, 1, 0, 0],
+		[1, 1, -1, 0],
+		[1, 4, 2, -1],
+		[1, 4, 2, 5],
+	] {
+		sb, nd, cb, ok := photon_log_m_eff_layout(bad[0], bad[1], bad[2], bad[3])
+		assert !ok && sb == 0 && nd == 0 && cb == 0
+	}
+	// preserve_chunks == 0 -> copy_b == 0.
+	sb0, nd0, cb0, ok0 := photon_log_m_eff_layout(1, 1, 1, 0)
+	assert ok0 && sb0 == 4 && nd0 == 256 && cb0 == 0
+	// preserve_chunks == num_chunks -> copy_b == stride_b.
+	sbf, ndf, cbf, okf := photon_log_m_eff_layout(3, 5, 2, 5)
+	assert okf && sbf == 40 && ndf == 256 && cbf == 40
+	// Non-256-aligned total rounding up: (3, 17, 2, 4): stride=136, total=408 -> 512, copy=32.
+	sbm, ndm, cbm, okm := photon_log_m_eff_layout(3, 17, 2, 4)
+	assert okm && sbm == 136 && ndm == 512 && cbm == 32
+	// Overflow case.
+	_, _, _, ok_mov := photon_log_m_eff_layout(max_i, max_i, max_i, 0)
+	assert !ok_mov
+}

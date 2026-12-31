@@ -363,15 +363,8 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch &infra.ForwardBatch) !infra.Forw
 	if !batch.dry_run && cuda.is_cuda_enabled() && m.cfg.photon_enabled && bsz == 1 && batch.is_prefill && rows >= 16 {
 		photon_layers := if m.kv_bufs.kv_num_layers > 0 { m.kv_bufs.kv_num_layers } else { 1 }
 		start_pos := if batch.positions.len > 0 { int(batch.positions[0]) } else { 0 }
-		if m.kv_bufs.photon_owner_slot < 0 {
-			m.kv_bufs.photon_owner_slot = int(slot0)
-		} else if m.kv_bufs.photon_owner_slot != int(slot0) && batch.is_prefill && start_pos == 0 {
-			prev_owner := m.kv_bufs.photon_owner_slot
-			m.slot_bank.set_photon_coarse_len(prev_owner, 0)
-			m.kv_bufs.photon_owner_slot = int(slot0)
-			m.graph_runner.invalidate_captured()
-		}
-		if m.kv_bufs.photon_owner_slot == int(slot0) {
+		aligned_start := m.sync_photon_slot_for_prefill(int(slot0), start_pos)
+		if aligned_start && m.kv_bufs.photon_owner_slot == int(slot0) {
 			chunk_off := if start_pos > 0 { start_pos / 16 } else { 0 }
 			num_chunks := rows / 16
 			total_chunks := chunk_off + num_chunks
@@ -383,7 +376,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch &infra.ForwardBatch) !infra.Forw
 				// Prefix chunks [0..chunk_off) are not present on GPU (e.g., disk/RAM milestone restore
 				// or a different sequence); disable PHOTON for this slot so QSA min/max pool handles it cleanly.
 				if prev_cl != 0 {
-					m.slot_bank.set_photon_coarse_len(int(slot0), 0)
+					m.set_photon_coarse_len_synced(int(slot0), 0)
 					m.graph_runner.invalidate_captured()
 				}
 			} else {
@@ -469,7 +462,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch &infra.ForwardBatch) !infra.Forw
 						m.kv_bufs.photon_v_coarse = unsafe { nil }
 						m.kv_bufs.photon_coarse_cap = 0
 						m.kv_bufs.photon_coarse_stride = 0
-						m.slot_bank.set_photon_coarse_len(int(slot0), 0)
+						m.set_photon_coarse_len_synced(int(slot0), 0)
 						m.graph_runner.invalidate_captured()
 					}
 				} else if chunk_off == 0 && stride_b > m.kv_bufs.photon_coarse_stride && u64(photon_layers) * stride_b <= m.kv_bufs.photon_coarse_cap {
@@ -478,7 +471,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch &infra.ForwardBatch) !infra.Forw
 				}
 				if stride_b > 0 && m.kv_bufs.photon_k_coarse != unsafe { nil } && m.kv_bufs.photon_coarse_stride >= stride_b {
 					cur_cl := m.slot_bank.photon_coarse_len_for(int(slot0))
-					m.slot_bank.set_photon_coarse_len(int(slot0), total_chunks)
+					m.set_photon_coarse_len_synced(int(slot0), total_chunks)
 					if total_chunks != cur_cl {
 						m.graph_runner.invalidate_captured()
 					}
@@ -491,11 +484,15 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch &infra.ForwardBatch) !infra.Forw
 		if pv3_plan.compressed_chunks > 0 {
 			exact_tail := (start_pos + rows) - pv3_plan.exact_tail_start
 			tail_cap := if exact_tail > 512 { exact_tail } else { 512 }
+			old_fine := m.kv_bufs.photon_fine_k_ring
 			m.sync_to_arenas()
 			if !m.arenas.ensure_photon_fine_ring(tail_cap, num_kv_heads, head_dim) {
 				eprintln('[photon] WARN: ensure_photon_fine_ring failed for tail_cap=${tail_cap}')
 			}
 			m.sync_from_arenas()
+			if old_fine != unsafe { nil } && start_pos > 0 && m.kv_bufs.photon_fine_k_ring != old_fine {
+				m.set_photon_coarse_len_synced(int(slot0), 0)
+			}
 			if m.cfg.kv_codec == 'photon_v3_streams' && m.hc_slots.streams_f32 != unsafe { nil } && rows > exact_tail && exact_tail > 0 {
 				hc_mult_p := if m.manifest.cfg.hc_count > 0 { m.manifest.cfg.hc_count } else { 4 }
 				rc_pc := cuda.photon_compress_streams_f32(m.hc_slots.streams_f32, m.hc_slots.streams_f32, i32(rows), i32(exact_tail), i32(pv3_cfg.compress_ratio), i32(hidden_dim), i32(hc_mult_p), m.streams.compute)

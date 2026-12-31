@@ -368,6 +368,11 @@ pub fn (mut h Handler) handle_system_one(req nhttp.Request) nhttp.Response {
 	return openai.handle_system_one(mut h.openai_st, req)
 }
 
+pub fn (mut h Handler) handle_system_one_extraction(req nhttp.Request) nhttp.Response {
+	h.ensure_callbacks_bound()
+	return openai.handle_system_one_extraction(mut h.openai_st, req)
+}
+
 pub fn (mut h Handler) handle_system_one_config(req nhttp.Request) nhttp.Response {
 	h.ensure_callbacks_bound()
 	return openai.handle_system_one_config(mut h.openai_st, req)

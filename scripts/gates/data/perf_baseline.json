@@ -9,17 +9,17 @@
         "total_ms": {
           "relative_pct": 25.0,
           "absolute_floor_ms": 500,
-          "baseline_ms": 650000
+          "baseline_ms": 96000
         },
         "stage.tests": {
           "relative_pct": 25.0,
           "absolute_floor_ms": 500,
-          "baseline_ms": 480000
+          "baseline_ms": 90000
         },
         "stage.line_coverage": {
           "relative_pct": 25.0,
           "absolute_floor_ms": 250,
-          "baseline_ms": 80000
+          "baseline_ms": 60000
         },
         "stage.compliance": {
           "relative_pct": 25.0,

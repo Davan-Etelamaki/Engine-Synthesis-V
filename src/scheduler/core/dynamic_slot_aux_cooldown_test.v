@@ -237,15 +237,15 @@ fn test_dynamic_slots_exponential_failure_cooldown_and_pressure_bypass() {
 	assert sched.dynamic_slots.grow_cooldown_steps == 64
 	assert sched.apply_dynamic_slot_snapshot(plenty_snapshot(50, 4)).reason == 'grow_failure_cooldown'
 
-	// Emergency VRAM pressure MUST bypass grow-failure cooldown immediately.
+	// Emergency VRAM pressure MUST bypass grow-failure cooldown immediately in 1 exact step.
 	probe.fail_backend = false
-	dec_p_ok := sched.apply_dynamic_slot_snapshot(pressure_snapshot(6))
+	dec_p_ok := sched.apply_dynamic_slot_snapshot(pressure_snapshot(16))
 	assert dec_p_ok.action == .scale_down_pressure
-	assert dec_p_ok.new_capacity == 28
+	assert dec_p_ok.new_capacity == 16
 	assert sched.dynamic_slots.grow_consecutive_failures == 1
-	assert sched.apply_dynamic_slot_snapshot(plenty_snapshot(28, 4)).reason == 'grow_failure_cooldown'
+	assert sched.apply_dynamic_slot_snapshot(plenty_snapshot(16, 4)).reason == 'grow_failure_cooldown'
 
-	// Failing aux resize during pressure shrink engages independent shrink cooldown.
+	// Failing aux resize during pressure shrink (16 -> 6) engages independent shrink cooldown.
 	probe.fail_aux_err = true
 	dec_pe := sched.apply_dynamic_slot_snapshot(pressure_snapshot(6))
 	assert dec_pe.action == .hold
@@ -392,7 +392,7 @@ fn test_dynamic_slots_cfg_store_failure_respects_aux_needs_rollback() {
 fn test_bounded_resident_ram_pressure_owner_cap_defer_and_non_evict() {
 	gib := u64(1024) * 1024 * 1024
 
-	// (e) effective_dynamic_slot_ram bounds by tightest active cgroup ceiling and host meminfo.
+	// (e) effective_dynamic_slot_ram pool selection + default DynamicSlotConfig evaluation.
 	cg_avail_11_3 := u64(113) * gib / u64(10)
 	cg_cur_4_7 := u64(16) * gib - cg_avail_11_3
 	hw_ok := cuda.HardwareResourceSnapshot{
@@ -408,31 +408,202 @@ fn test_bounded_resident_ram_pressure_owner_cap_defer_and_non_evict() {
 	eff_a, eff_t := effective_dynamic_slot_ram(hw_ok)
 	assert eff_a == cg_avail_11_3
 	assert eff_t == u64(16) * gib
-	assert !memory_under_pressure(eff_a, eff_t, u64(4) * gib, 0.85)
+	mut def_eval_ctrl := new_dynamic_slot_controller(4, DynamicSlotConfig{ enabled: true })
+	assert def_eval_ctrl.evaluate(DynamicSlotSnapshot{
+		active_jobs:      4
+		waiting_jobs:     2
+		free_vram_bytes:  u64(48) * gib
+		total_vram_bytes: u64(96) * gib
+		free_ram_bytes:   eff_a
+		total_ram_bytes:  eff_t
+		free_kv_pages:    200
+		pages_per_slot:   1
+	}).new_capacity == 6
 
-	hw_host_tight := cuda.HardwareResourceSnapshot{
+	// Host 2/124 GiB (> 1 GiB emergency) stays on cgroup (11.3/16 GiB).
+	hw_host_2g := cuda.HardwareResourceSnapshot{
 		...hw_ok
 		host_ram_available_bytes: u64(2) * gib
 	}
-	eff_a2, eff_t2 := effective_dynamic_slot_ram(hw_host_tight)
-	assert eff_a2 == u64(2) * gib
-	assert eff_t2 == u64(124) * gib
-	assert memory_under_pressure(eff_a2, eff_t2, u64(4) * gib, 0.85)
+	eff_a2, eff_t2 := effective_dynamic_slot_ram(hw_host_2g)
+	assert eff_a2 == cg_avail_11_3 && eff_t2 == u64(16) * gib
 
-	// Host high-water pressure (12/128 = 90.6% used) must not be masked by roomy cgroup (16/16).
-	hw_host_hw := cuda.HardwareResourceSnapshot{
-		host_ram_total_bytes:     u64(128) * gib
-		host_ram_available_bytes: u64(12) * gib
+	// Host 11/124 GiB (> 1 GiB emergency) with roomy cgroup 13.3/16 GiB stays on cgroup.
+	cg_avail_13_3 := u64(133) * gib / u64(10)
+	cg_cur_2_7 := u64(16) * gib - cg_avail_13_3
+	hw_host_above_emerg := cuda.HardwareResourceSnapshot{
+		host_ram_total_bytes:     u64(124) * gib
+		host_ram_available_bytes: u64(11) * gib
 		meminfo_ok:               true
 		cgroup_active:            true
 		cgroup_limit_bytes:       u64(16) * gib
-		cgroup_available_bytes:   u64(16) * gib
+		cgroup_current_bytes:     cg_cur_2_7
+		cgroup_available_bytes:   cg_avail_13_3
 	}
-	eff_hw_a, eff_hw_t := effective_dynamic_slot_ram(hw_host_hw)
-	assert eff_hw_a == u64(12) * gib && eff_hw_t == u64(128) * gib
-	assert memory_under_pressure(eff_hw_a, eff_hw_t, u64(4) * gib, 0.85)
+	eff_ne_a, eff_ne_t := effective_dynamic_slot_ram(hw_host_above_emerg)
+	assert eff_ne_a == cg_avail_13_3 && eff_ne_t == u64(16) * gib
 
-	// Multi-level cgroup pairs avail with cgroup_limit_bytes (4/32 = 87.5% used >= 85%).
+	// Host 512 MiB / 124 GiB (< 1 GiB emergency) switches to host pool (scale-up guard only; no shrink).
+	host_512m := u64(512) * 1024 * 1024
+	hw_host_emerg := cuda.HardwareResourceSnapshot{
+		...hw_host_above_emerg
+		host_ram_available_bytes: host_512m
+	}
+	eff_em_a, eff_em_t := effective_dynamic_slot_ram(hw_host_emerg)
+	assert eff_em_a == host_512m && eff_em_t == u64(124) * gib
+	dec_em_steady := def_eval_ctrl.evaluate(DynamicSlotSnapshot{
+		active_jobs:      4
+		waiting_jobs:     0
+		free_vram_bytes:  u64(48) * gib
+		total_vram_bytes: u64(96) * gib
+		free_ram_bytes:   eff_em_a
+		total_ram_bytes:  eff_em_t
+		free_kv_pages:    200
+		pages_per_slot:   1
+	})
+	assert dec_em_steady.action == .hold && dec_em_steady.reason == 'steady'
+
+	// Default DynamicSlotConfig: zero warm slots, 256 MiB RAM reserve, 1 MiB/slot RAM, high-water disabled.
+	def_cfg := DynamicSlotConfig{}
+	assert def_cfg.warm_baseline_slots == 0
+	assert def_cfg.ram_reserve_bytes == u64(256) * 1024 * 1024
+	assert def_cfg.bytes_per_slot_ram == u64(1) * 1024 * 1024
+	assert def_cfg.pressure_high_water == 0.0
+	mut exact_ctrl := new_dynamic_slot_controller(120, DynamicSlotConfig{
+		enabled:             true
+		min_slots:           2
+		idle_cooldown_steps: 1
+	})
+	assert exact_ctrl.cfg.warm_baseline_slots == 0
+	// 87.5% VRAM used (12 GiB free > 2 GiB reserve) must NOT false-trigger pressure; exact 1-step shrink 120 -> 13.
+	dec_exact_13 := exact_ctrl.evaluate(DynamicSlotSnapshot{
+		active_jobs:      12
+		waiting_jobs:     0
+		reserved_slots:   1
+		free_vram_bytes:  u64(12) * gib
+		total_vram_bytes: u64(96) * gib
+		free_ram_bytes:   u64(2) * gib
+		total_ram_bytes:  u64(128) * gib
+		free_kv_pages:    200
+		pages_per_slot:   1
+	})
+	assert dec_exact_13.action == .scale_down_idle && dec_exact_13.new_capacity == 13
+	// Zero active/waiting on bounded_resident (reserved=1) drops 13 -> 2 in 1 exact step.
+	dec_exact_2 := exact_ctrl.evaluate(DynamicSlotSnapshot{
+		active_jobs:      0
+		waiting_jobs:     0
+		reserved_slots:   1
+		free_vram_bytes:  u64(12) * gib
+		total_vram_bytes: u64(96) * gib
+		free_ram_bytes:   u64(2) * gib
+		total_ram_bytes:  u64(128) * gib
+		free_kv_pages:    200
+		pages_per_slot:   1
+	})
+	assert dec_exact_2.action == .scale_down_idle && dec_exact_2.new_capacity == 2
+
+	// Non-bounded default shrinks 120 -> 1 in 1 step when idle.
+	mut nb_ctrl := new_dynamic_slot_controller(120, DynamicSlotConfig{
+		enabled:             true
+		idle_cooldown_steps: 1
+	})
+	dec_nb_1 := nb_ctrl.evaluate(DynamicSlotSnapshot{
+		free_vram_bytes:  u64(48) * gib
+		total_vram_bytes: u64(96) * gib
+		free_ram_bytes:   u64(16) * gib
+		total_ram_bytes:  u64(64) * gib
+		free_kv_pages:    200
+		pages_per_slot:   1
+	})
+	assert dec_nb_1.action == .scale_down_idle && dec_nb_1.new_capacity == 1
+
+	// Waiting surge 0 -> 127 scales UP in 1 step to exact 127 (non-bounded) and 128 (bounded_resident).
+	dec_nb_surge := nb_ctrl.evaluate(DynamicSlotSnapshot{
+		waiting_jobs:     127
+		free_vram_bytes:  u64(48) * gib
+		total_vram_bytes: u64(96) * gib
+		free_ram_bytes:   u64(16) * gib
+		total_ram_bytes:  u64(64) * gib
+		free_kv_pages:    200
+		pages_per_slot:   1
+	})
+	assert dec_nb_surge.action == .scale_up && dec_nb_surge.new_capacity == 127
+	dec_br_surge := exact_ctrl.evaluate(DynamicSlotSnapshot{
+		waiting_jobs:     127
+		reserved_slots:   1
+		free_vram_bytes:  u64(48) * gib
+		total_vram_bytes: u64(96) * gib
+		free_ram_bytes:   u64(16) * gib
+		total_ram_bytes:  u64(64) * gib
+		free_kv_pages:    200
+		pages_per_slot:   1
+	})
+	assert dec_br_surge.action == .scale_up && dec_br_surge.new_capacity == 128
+
+	// free_ram_bytes == 0 holds headroom_exhausted on scale-up without shrinking on steady/idle.
+	mut zero_ram_ctrl := new_dynamic_slot_controller(4, DynamicSlotConfig{
+		enabled:             true
+		idle_cooldown_steps: 1
+	})
+	dec_zr_up := zero_ram_ctrl.evaluate(DynamicSlotSnapshot{
+		active_jobs:      4
+		waiting_jobs:     2
+		free_vram_bytes:  u64(48) * gib
+		total_vram_bytes: u64(96) * gib
+		free_ram_bytes:   0
+		total_ram_bytes:  u64(16) * gib
+		free_kv_pages:    200
+		pages_per_slot:   1
+	})
+	assert dec_zr_up.action == .hold && dec_zr_up.reason == 'headroom_exhausted'
+	dec_zr_st := zero_ram_ctrl.evaluate(DynamicSlotSnapshot{
+		active_jobs:      4
+		free_vram_bytes:  u64(48) * gib
+		total_vram_bytes: u64(96) * gib
+		free_ram_bytes:   0
+		total_ram_bytes:  u64(16) * gib
+		free_kv_pages:    200
+		pages_per_slot:   1
+	})
+	assert dec_zr_st.action == .hold && dec_zr_st.reason == 'steady'
+
+	// Default RAM guard boundary: 256 MiB denies scale-up; 512 MiB permits exact 256 slots.
+	mib := u64(1024) * 1024
+	mut bnd_ctrl := new_dynamic_slot_controller(1, DynamicSlotConfig{ enabled: true })
+	dec_ram_256 := bnd_ctrl.evaluate(DynamicSlotSnapshot{
+		waiting_jobs:     257
+		free_vram_bytes:  u64(64) * gib
+		total_vram_bytes: u64(96) * gib
+		free_ram_bytes:   u64(256) * mib
+		total_ram_bytes:  u64(16) * gib
+		free_kv_pages:    500
+		pages_per_slot:   1
+	})
+	assert dec_ram_256.action == .hold && dec_ram_256.reason == 'headroom_exhausted'
+	dec_ram_512 := bnd_ctrl.evaluate(DynamicSlotSnapshot{
+		waiting_jobs:     257
+		free_vram_bytes:  u64(64) * gib
+		total_vram_bytes: u64(96) * gib
+		free_ram_bytes:   u64(512) * mib
+		total_ram_bytes:  u64(16) * gib
+		free_kv_pages:    500
+		pages_per_slot:   1
+	})
+	assert dec_ram_512.action == .scale_up && dec_ram_512.new_capacity == 257
+
+	// warm_baseline_slots clamps: positive below min_slots -> min_slots; negative -> 0.
+	clamped_warm := new_dynamic_slot_controller(4, DynamicSlotConfig{
+		min_slots:           4
+		warm_baseline_slots: 2
+	})
+	assert clamped_warm.cfg.warm_baseline_slots == 4
+	neg_warm := new_dynamic_slot_controller(4, DynamicSlotConfig{
+		min_slots:           2
+		warm_baseline_slots: -1
+	})
+	assert neg_warm.cfg.warm_baseline_slots == 0
+
+	// Multi-level cgroup pairs avail with cgroup_limit_bytes (4/32 GiB).
 	hw_multi := cuda.HardwareResourceSnapshot{
 		host_ram_total_bytes:     u64(124) * gib
 		host_ram_available_bytes: u64(64) * gib
@@ -445,9 +616,8 @@ fn test_bounded_resident_ram_pressure_owner_cap_defer_and_non_evict() {
 	}
 	eff_m_a, eff_m_t := effective_dynamic_slot_ram(hw_multi)
 	assert eff_m_a == u64(4) * gib && eff_m_t == u64(32) * gib
-	assert memory_under_pressure(eff_m_a, eff_m_t, u64(4) * gib, 0.85)
 
-	// Exhausted/zeroed cgroup counters must fail closed to (0, 32 GiB) -> pressure.
+	// Exhausted/zeroed cgroup counters return (0, 32 GiB) -> halts scale-up without shrinking.
 	hw_cg_zero := cuda.HardwareResourceSnapshot{
 		host_ram_total_bytes:     u64(124) * gib
 		host_ram_available_bytes: u64(64) * gib
@@ -459,19 +629,27 @@ fn test_bounded_resident_ram_pressure_owner_cap_defer_and_non_evict() {
 	}
 	eff_z_a, eff_z_t := effective_dynamic_slot_ram(hw_cg_zero)
 	assert eff_z_a == 0 && eff_z_t == u64(32) * gib
-	assert memory_under_pressure(eff_z_a, eff_z_t, u64(4) * gib, 0.85)
+	mut cg_zero_ctrl := new_dynamic_slot_controller(4, DynamicSlotConfig{ enabled: true })
+	assert cg_zero_ctrl.evaluate(DynamicSlotSnapshot{
+		active_jobs:      4
+		waiting_jobs:     1
+		free_vram_bytes:  u64(48) * gib
+		total_vram_bytes: u64(96) * gib
+		free_ram_bytes:   eff_z_a
+		total_ram_bytes:  eff_z_t
+		free_kv_pages:    200
+		pages_per_slot:   1
+	}).reason == 'headroom_exhausted'
 
-	// Small cgroup (total=6 GiB, avail=3 GiB) caps 4 GiB default reserve to 1.5 GiB (no false pressure).
+	// Small cgroup (total=6 GiB, avail=3 GiB) caps 4 GiB reserve to 1.5 GiB and scales UP cleanly.
 	eff_small_res := effective_ram_reserve_bytes(u64(6) * gib, u64(4) * gib)
 	assert eff_small_res == u64(3) * gib / u64(2)
-	assert !memory_under_pressure(u64(3) * gib, u64(6) * gib, eff_small_res, 0.85)
 	mut small_ctrl := new_dynamic_slot_controller(4, DynamicSlotConfig{
 		enabled:             true
 		min_slots:           2
 		warm_baseline_slots: 2
 		ram_reserve_bytes:   u64(4) * gib
-		bytes_per_slot_ram:  u64(256) * 1024 * 1024
-		pressure_high_water: 0.85
+		bytes_per_slot_ram:  u64(256) * mib
 	})
 	dec_small_up := small_ctrl.evaluate(DynamicSlotSnapshot{
 		active_jobs:      3
@@ -485,6 +663,44 @@ fn test_bounded_resident_ram_pressure_owner_cap_defer_and_non_evict() {
 		pages_per_slot:   1
 	})
 	assert dec_small_up.action == .scale_up && dec_small_up.new_capacity == 6
+
+	// Idle reclaim via OwnerLoop.reclaim_idle_dynamic_slots: 64 -> 1 (non-bounded) and 64 -> 2 (bounded_resident).
+	for bounded in [false, true] {
+		mut pt_r := kv_core.new_page_table(64, 256, false, false)
+		mut st_r := store.new_mmap_store('', 1024)
+		mut cs_r := config.new_config_store(config.RuntimeConfig{
+			max_batch_size:              64
+			max_seq_len:                 32768
+			page_size:                   256
+			chunk_size:                  4096
+			swarm_dynamic_batch_enabled: true
+		})
+		mut sched_r := new_scheduler(cs_r, unsafe { &st_r }, &pt_r)
+		if bounded {
+			sched_r.gdn_mgr = gdn.new_gdn_state_manager(64, 16, true)
+			sched_r.gdn_mgr.enable_bounded_resident_pool(64)
+		}
+		sched_r.configure_dynamic_slots(DynamicSlotConfig{
+			enabled:             true
+			min_slots:           1
+			warm_baseline_slots: 0
+			idle_cooldown_steps: 64
+		})
+		mut ol_r := new_owner_loop(&sched_r, .serial)
+		ol_r.nvml_cached_sample = telemetry.NvmlSample{
+			available:      true
+			vram_used_mib:  10000
+			vram_total_mib: 98304
+		}
+		ol_r.nvml_cached_ram_avail = u64(16) * gib
+		ol_r.nvml_cached_ram_total = u64(64) * gib
+		ol_r.reclaim_idle_dynamic_slots()
+		want_floor := if bounded { 2 } else { 1 }
+		assert sched_r.active_slot_capacity() == want_floor
+		assert sched_r.dynamic_slots.scale_down_events == 1
+		ol_r.reclaim_idle_dynamic_slots()
+		assert sched_r.dynamic_slots.scale_down_events == 1
+	}
 
 	hw_cg_fallback := cuda.HardwareResourceSnapshot{
 		...hw_ok
@@ -531,7 +747,23 @@ fn test_bounded_resident_ram_pressure_owner_cap_defer_and_non_evict() {
 		free_kv_pages:    200
 		pages_per_slot:   1
 	}
-	dec_floor := sched_a.apply_dynamic_slot_snapshot(ram_press)
+	// Host RAM tightness NEVER shrinks GPU slots.
+	dec_ram_hold := sched_a.apply_dynamic_slot_snapshot(ram_press)
+	assert dec_ram_hold.action == .hold
+	assert dec_ram_hold.reason == 'steady'
+	assert sched_a.active_slot_capacity() == 4
+	// Physical VRAM pressure holds at bounded_resident floor_live = active(3) + reserved(1) = 4.
+	vram_press := DynamicSlotSnapshot{
+		active_jobs:      3
+		waiting_jobs:     0
+		free_vram_bytes:  u64(1) * gib
+		total_vram_bytes: u64(96) * gib
+		free_ram_bytes:   u64(12) * gib
+		total_ram_bytes:  u64(16) * gib
+		free_kv_pages:    200
+		pages_per_slot:   1
+	}
+	dec_floor := sched_a.apply_dynamic_slot_snapshot(vram_press)
 	assert dec_floor.action == .hold
 	assert dec_floor.reason == 'pressure_at_live_floor'
 	assert sched_a.active_slot_capacity() == 4

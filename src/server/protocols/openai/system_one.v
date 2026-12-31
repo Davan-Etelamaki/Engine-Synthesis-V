@@ -982,9 +982,17 @@ pub fn coerce_s1_extracted_fields(raw_text string, fields []S1ParsedField) strin
 	return sb.str()
 }
 
-// ===== Main System One Endpoint: POST /v1/systemone and POST /evaluate =====
+// ===== Main System One Endpoints: POST /v1/systemone, /evaluate, /v1/extraction, /extraction =====
 
 pub fn handle_system_one(mut ctx OpenAiProtocolState, req http.Request) http.Response {
+	return handle_system_one_mode(mut ctx, req, false)
+}
+
+pub fn handle_system_one_extraction(mut ctx OpenAiProtocolState, req http.Request) http.Response {
+	return handle_system_one_mode(mut ctx, req, true)
+}
+
+fn handle_system_one_mode(mut ctx OpenAiProtocolState, req http.Request, extraction_only bool) http.Response {
 	incoming_req_id := infra.header_get_custom_opt(req.header, 'X-Request-Id').trim_space()
 	mut valid_req_id := incoming_req_id.len > 0 && incoming_req_id.len <= 128
 	if valid_req_id {
@@ -1002,8 +1010,9 @@ pub fn handle_system_one(mut ctx OpenAiProtocolState, req http.Request) http.Res
 			return s1_err_resp(.internal_server_error, 'internal_error', 'ID generation failed', '')
 		}
 	}
+	endpoint_name := if extraction_only { 'extraction' } else { 'System One' }
 	if req.method != .post {
-		return s1_err_resp(.method_not_allowed, 'method_not_allowed', 'POST required on System One endpoint',
+		return s1_err_resp(.method_not_allowed, 'method_not_allowed', 'POST required on ${endpoint_name} endpoint',
 			req_id)
 	}
 	ct_raw := wire.header_get_opt(req.header, .content_type)
@@ -1045,6 +1054,20 @@ pub fn handle_system_one(mut ctx OpenAiProtocolState, req http.Request) http.Res
 		}
 	}
 
+	// Enforce explicit top-level JSON key allowlist (fail closed).
+	mut req_keys := req_map.keys()
+	req_keys.sort()
+	for k in req_keys {
+		if extraction_only && k == 'questions' {
+			return s1_err_resp(.unprocessable_entity, 'invalid_request', 'Field `questions` is not allowed on extraction endpoint',
+				req_id)
+		}
+		if k !in ['model', 'state', 'fields', 'questions', 'images', 'reference_date', 'options'] {
+			return s1_err_resp(.unprocessable_entity, 'invalid_request', 'Unknown field `${truncate_s1_key(k)}`',
+				req_id)
+		}
+	}
+
 	// Validate full request schema BEFORE claiming the Idempotency-Key so invalid
 	// requests never poison an idempotency key for 24h.
 	cfg := ctx.cfg_store.snapshot()
@@ -1056,7 +1079,12 @@ pub fn handle_system_one(mut ctx OpenAiProtocolState, req http.Request) http.Res
 					return s1_err_resp(.unprocessable_entity, 'invalid_request', '`model` must be a non-empty string',
 						req_id)
 				}
-				if !is_supported_s1_model(mo, cfg.served_name) {
+				model_ok := if extraction_only {
+					mo == cfg.served_name || mo == 'clairic'
+				} else {
+					is_supported_s1_model(mo, cfg.served_name)
+				}
+				if !model_ok {
 					return s1_err_resp(.unprocessable_entity, 'unsupported_model', 'Unsupported model `${mo}`',
 						req_id)
 				}
@@ -1113,7 +1141,16 @@ pub fn handle_system_one(mut ctx OpenAiProtocolState, req http.Request) http.Res
 			has_fields = true
 		}
 	}
-	if (has_questions && has_fields) || (!has_questions && !has_fields) {
+	if extraction_only {
+		if has_questions {
+			return s1_err_resp(.unprocessable_entity, 'invalid_request', 'Field `questions` is not allowed on extraction endpoint',
+				req_id)
+		}
+		if !has_fields {
+			return s1_err_resp(.unprocessable_entity, 'invalid_request', 'Missing required field `fields`',
+				req_id)
+		}
+	} else if (has_questions && has_fields) || (!has_questions && !has_fields) {
 		return s1_err_resp(.unprocessable_entity, 'invalid_request', 'Exactly one of `questions` or `fields` must be provided',
 			req_id)
 	}
@@ -1126,27 +1163,29 @@ pub fn handle_system_one(mut ctx OpenAiProtocolState, req http.Request) http.Res
 			return s1_err_resp(.unprocessable_entity, 'invalid_request', '${err}', req_id)
 		}
 	} else {
+		if actual_model != cfg.served_name && actual_model != 'clairic' {
+			return s1_err_resp(.unprocessable_entity, 'unsupported_model', 'Unsupported model `${actual_model}`',
+				req_id)
+		}
 		parsed_fields = parse_s1_fields(req_map['fields'] or { json2.Any('') }) or {
 			return s1_err_resp(.unprocessable_entity, 'invalid_request', '${err}', req_id)
 		}
 		if rd := req_map['reference_date'] {
-			match rd {
-				string { ref_date = rd }
-				json2.Null {}
-				else {
-					return s1_err_resp(.unprocessable_entity, 'invalid_request', '`reference_date` must be a string',
+			if rd is string {
+				if !is_valid_s1_reference_date(rd) {
+					return s1_err_resp(.unprocessable_entity, 'invalid_request', '`reference_date` must be a valid ISO-8601 date or timestamp',
 						req_id)
 				}
+				ref_date = rd
+			} else if rd !is json2.Null {
+				return s1_err_resp(.unprocessable_entity, 'invalid_request', '`reference_date` must be a string',
+					req_id)
 			}
 		}
 		if opts_any := req_map['options'] {
-			match opts_any {
-				map[string]json2.Any {}
-				json2.Null {}
-				else {
-					return s1_err_resp(.unprocessable_entity, 'invalid_request', '`options` must be an object',
-						req_id)
-				}
+			validate_s1_options(opts_any) or {
+				return s1_err_resp(.unprocessable_entity, 'invalid_request', '${err}',
+					req_id)
 			}
 		}
 	}

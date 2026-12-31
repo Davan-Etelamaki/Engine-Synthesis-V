@@ -870,7 +870,7 @@ pub fn new_scheduler(cfg_store &config.ConfigStore, store &draft_store.MmapStore
 		dynamic_slots:       new_dynamic_slot_controller(slot_cap, DynamicSlotConfig{
 			enabled:             false
 			min_slots:           1
-			warm_baseline_slots: if slot_cap > 0 { slot_cap } else { 4 }
+			warm_baseline_slots: 0
 		})
 	}
 	sched.set_smart_tree_enabled(cfg.spec_tree_enabled)

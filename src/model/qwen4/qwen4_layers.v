@@ -5,6 +5,55 @@ import kv.codecs
 import model.qwen4.infra
 import model.qwen4.runtime as q4rt
 
+fn (mut m Qwen4ExpModel) set_photon_coarse_len_synced(slot int, val int) {
+	m.sync_to_arenas()
+	m.slot_bank.set_photon_coarse_len(slot, val)
+	m.sync_from_arenas()
+}
+
+fn photon_decode_range(total_kv int, tail_cap int, coarse_len int, rows int) (bool, int, int, int) {
+	if rows != 1 || total_kv <= 0 || tail_cap <= 0 || coarse_len <= 0 {
+		return false, 0, 0, -1
+	}
+	fine_len := if total_kv < tail_cap { total_kv } else { tail_cap }
+	fine_start := total_kv - fine_len
+	coarse_tokens := coarse_len * 16
+	if fine_len <= 0 || fine_start < 0 || coarse_tokens < fine_start
+		|| ((coarse_tokens - fine_start) % 16) != 0 {
+		return false, fine_len, fine_start, -1
+	}
+	return true, fine_len, fine_start, (coarse_tokens - fine_start) / 16
+}
+
+fn (mut m Qwen4ExpModel) sync_photon_slot_for_prefill(slot0 int, start_pos int) bool {
+	m.sync_to_arenas()
+	if m.kv_bufs.photon_owner_slot < 0 {
+		m.arenas.kv_bufs.photon_owner_slot = slot0
+		if start_pos == 0 {
+			m.slot_bank.set_photon_coarse_len(slot0, 0)
+			m.arenas.clear_photon_fine_rings()
+			m.arenas.graph_runner.invalidate_captured()
+		}
+	} else if m.kv_bufs.photon_owner_slot != slot0 && start_pos == 0 {
+		prev_owner := m.kv_bufs.photon_owner_slot
+		m.slot_bank.set_photon_coarse_len(prev_owner, 0)
+		m.arenas.clear_photon_fine_rings()
+		m.arenas.kv_bufs.photon_owner_slot = slot0
+		m.arenas.graph_runner.invalidate_captured()
+	} else if m.kv_bufs.photon_owner_slot == slot0 && start_pos == 0 {
+		m.slot_bank.set_photon_coarse_len(slot0, 0)
+		m.arenas.clear_photon_fine_rings()
+		m.arenas.graph_runner.invalidate_captured()
+	}
+	aligned := start_pos >= 0 && (start_pos % 16) == 0
+	if !aligned && m.arenas.kv_bufs.photon_owner_slot == slot0 {
+		m.slot_bank.set_photon_coarse_len(slot0, 0)
+		m.arenas.graph_runner.invalidate_captured()
+	}
+	m.sync_from_arenas()
+	return aligned
+}
+
 fn (m &Qwen4ExpModel) run_linear_on_stream(x voidptr, t &infra.LinearTensor, y voidptr, rows int, k_dim int, n_dim int, stream cuda.Stream) int {
 	if t.w == unsafe { nil } {
 		return cuda.es_err_invalid_arg
@@ -329,34 +378,91 @@ fn (mut m Qwen4ExpModel) run_qsa_attention_step(lw &infra.LayerRuntimeWeights, l
 				}
 			}
 		}
+		fine_plane_ok := m.kv_bufs.photon_fine_layer_stride > 0
+			&& (u64(safe_kv_idx) + 1) * m.kv_bufs.photon_fine_layer_stride <= m.kv_bufs.photon_fine_cap / 2
 		if m.cfg.photon_enabled && bsz == 1 && m.kv_bufs.photon_owner_slot == slot0 && m.kv_bufs.photon_fine_k_ring != unsafe { nil }
-			&& m.kv_bufs.photon_fine_v_ring != unsafe { nil } && m.kv_bufs.photon_tail_cap > 0 && m.kv_bufs.d_positions != unsafe { nil } {
-			rc_pt := cuda.photon_tail_append_f16(m.act.k_buf, m.act.v_buf, m.kv_bufs.photon_fine_k_ring, m.kv_bufs.photon_fine_v_ring, m.kv_bufs.d_positions, i32(rows), i32(m.kv_bufs.photon_tail_cap), i32(num_kv_heads), i32(head_dim), m.streams.compute)
+			&& m.kv_bufs.photon_fine_v_ring != unsafe { nil } && fine_plane_ok && m.kv_bufs.photon_tail_cap > 0 && m.kv_bufs.d_positions != unsafe { nil } {
+			lk_fine_app := unsafe { voidptr(u64(m.kv_bufs.photon_fine_k_ring) + u64(safe_kv_idx) * m.kv_bufs.photon_fine_layer_stride) }
+			lv_fine_app := unsafe { voidptr(u64(m.kv_bufs.photon_fine_v_ring) + u64(safe_kv_idx) * m.kv_bufs.photon_fine_layer_stride) }
+			app_skip := if rows > m.kv_bufs.photon_tail_cap {
+				rows - m.kv_bufs.photon_tail_cap
+			} else {
+				0
+			}
+			app_rows := rows - app_skip
+			app_k := unsafe { voidptr(u64(m.act.k_buf) + u64(app_skip) * u64(num_kv_heads) * u64(head_dim) * 2) }
+			app_v := unsafe { voidptr(u64(m.act.v_buf) + u64(app_skip) * u64(num_kv_heads) * u64(head_dim) * 2) }
+			app_pos := unsafe { &i32(u64(voidptr(m.kv_bufs.d_positions)) + u64(app_skip) * 4) }
+			rc_pt := cuda.photon_tail_append_f16(app_k, app_v, lk_fine_app, lv_fine_app, app_pos, i32(app_rows), i32(m.kv_bufs.photon_tail_cap), i32(num_kv_heads), i32(head_dim), m.streams.compute)
 			if rc_pt != 0 {
 				return error('${layer_label} photon_tail_append_f16 failed: rc=${rc_pt}')
 			}
 		}
 		if m.cfg.photon_enabled && bsz == 1 && m.kv_bufs.photon_owner_slot == slot0 && is_prefill && rows >= 16 && m.kv_bufs.photon_k_coarse != unsafe { nil } && m.kv_bufs.photon_v_coarse != unsafe { nil } {
 			photon_cs := 16
-			chunk_off := if start_pos > 0 { start_pos / photon_cs } else { 0 }
-			num_chunks := rows / photon_cs
-			chunk_bytes := u64(num_kv_heads) * u64(head_dim) * 2
-			byte_off := u64(chunk_off) * chunk_bytes
-			need_coarse := u64(chunk_off + num_chunks) * chunk_bytes
-			if need_coarse <= m.kv_bufs.photon_coarse_stride {
-				lk_coarse := unsafe { voidptr(u64(m.kv_bufs.photon_k_coarse) + u64(safe_kv_idx) * m.kv_bufs.photon_coarse_stride + byte_off) }
-				lv_coarse := unsafe { voidptr(u64(m.kv_bufs.photon_v_coarse) + u64(safe_kv_idx) * m.kv_bufs.photon_coarse_stride + byte_off) }
-				use_photon_aux := m.cfg.aux_stream_overlap && m.streams.aux != unsafe { nil }
-				if use_photon_aux {
-					m.streams.fork_aux()
-				}
-				photon_stream := if use_photon_aux { m.streams.aux } else { m.streams.compute }
-				rc_pc := cuda.photon_chunk_compress_f16(m.act.k_buf, m.act.v_buf, lk_coarse, lv_coarse, i32(num_chunks), i32(photon_cs), i32(num_kv_heads), i32(head_dim), photon_stream)
-				if rc_pc != 0 {
-					return error('${layer_label} photon_chunk_compress_f16 failed: rc=${rc_pc}')
-				}
-				if use_photon_aux {
-					photon_aux_pending = true
+			if start_pos < 0 || (start_pos % photon_cs) != 0 {
+				m.set_photon_coarse_len_synced(slot0, 0)
+			} else {
+				chunk_off := start_pos / photon_cs
+				num_chunks := rows / photon_cs
+				chunk_bytes := u64(num_kv_heads) * u64(head_dim) * 2
+				if chunk_bytes > 0 {
+					byte_off := u64(chunk_off) * chunk_bytes
+					need_coarse := u64(chunk_off + num_chunks) * chunk_bytes
+					if need_coarse <= m.kv_bufs.photon_coarse_stride {
+						lk_coarse := unsafe { voidptr(u64(m.kv_bufs.photon_k_coarse) + u64(safe_kv_idx) * m.kv_bufs.photon_coarse_stride + byte_off) }
+						lv_coarse := unsafe { voidptr(u64(m.kv_bufs.photon_v_coarse) + u64(safe_kv_idx) * m.kv_bufs.photon_coarse_stride + byte_off) }
+						photon_layers := if m.kv_bufs.kv_num_layers > 0 {
+							m.kv_bufs.kv_num_layers
+						} else {
+							1
+						}
+						max_chunks := int(m.kv_bufs.photon_coarse_stride / chunk_bytes)
+						prev_valid_c := if safe_kv_idx < m.kv_bufs.photon_log_m_eff_valid_chunks.len {
+							m.kv_bufs.photon_log_m_eff_valid_chunks[safe_kv_idx]
+						} else {
+							0
+						}
+						prev_lme_ok := chunk_off == 0 || prev_valid_c >= chunk_off
+						mut use_lse_compress := false
+						if prev_lme_ok {
+							m.sync_to_arenas()
+							use_lse_compress = m.arenas.ensure_photon_log_m_eff(photon_layers, max_chunks, num_kv_heads, chunk_off)
+							m.sync_from_arenas()
+						}
+						use_photon_aux := m.cfg.aux_stream_overlap && m.streams.aux != unsafe { nil }
+						if use_photon_aux {
+							m.streams.fork_aux()
+						}
+						photon_stream := if use_photon_aux {
+							m.streams.aux
+						} else {
+							m.streams.compute
+						}
+						if use_lse_compress {
+							lme_byte_off := u64(chunk_off) * u64(num_kv_heads) * 4
+							l_log_m_eff := unsafe { &f32(u64(voidptr(m.kv_bufs.photon_log_m_eff)) + u64(safe_kv_idx) * m.kv_bufs.photon_log_m_eff_stride + lme_byte_off) }
+							rc_pc := cuda.photon_lse_compress_f16(m.act.k_buf, m.act.v_buf, unsafe { nil }, lk_coarse, lv_coarse, l_log_m_eff, i32(num_chunks), i32(photon_cs), i32(num_kv_heads), i32(head_dim), sm_scale, photon_stream)
+							if rc_pc != 0 {
+								return error('${layer_label} photon_lse_compress_f16 failed: rc=${rc_pc}')
+							}
+							for m.kv_bufs.photon_log_m_eff_valid_chunks.len <= safe_kv_idx {
+								m.kv_bufs.photon_log_m_eff_valid_chunks << 0
+							}
+							m.kv_bufs.photon_log_m_eff_valid_chunks[safe_kv_idx] = chunk_off + num_chunks
+						} else {
+							if safe_kv_idx < m.kv_bufs.photon_log_m_eff_valid_chunks.len {
+								m.kv_bufs.photon_log_m_eff_valid_chunks[safe_kv_idx] = 0
+							}
+							rc_pc := cuda.photon_chunk_compress_f16(m.act.k_buf, m.act.v_buf, lk_coarse, lv_coarse, i32(num_chunks), i32(photon_cs), i32(num_kv_heads), i32(head_dim), photon_stream)
+							if rc_pc != 0 {
+								return error('${layer_label} photon_chunk_compress_f16 failed: rc=${rc_pc}')
+							}
+						}
+						if use_photon_aux {
+							photon_aux_pending = true
+						}
+					}
 				}
 			}
 		}
@@ -439,6 +545,17 @@ fn (mut m Qwen4ExpModel) run_qsa_attention_step(lw &infra.LayerRuntimeWeights, l
 		}
 	}
 	use_sparse_topk := use_qsa_topk || use_photon_topk
+	if use_photon_topk && !is_prefill && rows == 1 && bsz == 1 && total_kv_wv > 32768
+		&& m.kv_bufs.photon_fine_k_ring != unsafe { nil } && m.kv_bufs.photon_fine_v_ring != unsafe { nil }
+		&& m.kv_bufs.photon_k_coarse != unsafe { nil } && m.kv_bufs.photon_v_coarse != unsafe { nil }
+		&& m.kv_bufs.photon_tail_cap > 0 && m.kv_bufs.photon_log_m_eff != unsafe { nil } {
+		photon_layers_lse := if m.kv_bufs.kv_num_layers > 0 { m.kv_bufs.kv_num_layers } else { 1 }
+		m.sync_to_arenas()
+		if !m.arenas.ensure_photon_lse_total(photon_layers_lse, rows, num_q_heads) {
+			eprintln('[photon] WARN: ensure_photon_lse_total failed for layers=${photon_layers_lse}, rows=${rows}, nq=${num_q_heads}')
+		}
+		m.sync_from_arenas()
+	}
 	mut async_state_ok := false
 	if m.cfg.async_attn_enabled && bsz == 1 && qsa_n > 0 && kv_idx >= 0
 		&& kv_idx < m.qsa_layers.len && lw.o_proj != unsafe { nil } && slot0 >= 0 {
@@ -731,35 +848,76 @@ fn (mut m Qwen4ExpModel) run_qsa_attention_step(lw &infra.LayerRuntimeWeights, l
 			&& m.kv_bufs.hydragen_active && m.kv_bufs.hydragen_shared_pages >= 2
 			&& m.kv_bufs.hydragen_scratch != unsafe { nil } && !use_sparse_topk
 			&& head_dim <= 256 && (head_dim % 16) == 0 && m.kv_bufs.d_block_table != unsafe { nil }
-		can_photon_hier := use_photon_topk && !is_prefill && rows == 1 && bsz == 1 && kv_len > 32768
+		photon_fine_plane_ok := m.kv_bufs.photon_fine_layer_stride > 0
+			&& (u64(safe_kv_idx) + 1) * m.kv_bufs.photon_fine_layer_stride <= m.kv_bufs.photon_fine_cap / 2
+		photon_coarse_len := m.slot_bank.photon_coarse_len_for(slot0)
+		photon_aligned_exact, photon_fine_len, _, photon_overlap_chunks := photon_decode_range(total_kv_wv, m.kv_bufs.photon_tail_cap, photon_coarse_len, rows)
+		photon_chunk_bytes_ov := u64(num_kv_heads) * u64(head_dim) * 2
+		photon_max_coarse := if photon_chunk_bytes_ov > 0 {
+			int(m.kv_bufs.photon_coarse_stride / photon_chunk_bytes_ov)
+		} else {
+			0
+		}
+		photon_lme_valid_c := if safe_kv_idx < m.kv_bufs.photon_log_m_eff_valid_chunks.len {
+			m.kv_bufs.photon_log_m_eff_valid_chunks[safe_kv_idx]
+		} else {
+			0
+		}
+		photon_lme_need := u64(photon_coarse_len) * u64(num_kv_heads) * 4
+		photon_lse_need := u64(rows) * u64(num_q_heads) * 4
+		photon_lse_layer_ok := m.kv_bufs.photon_lse_total != unsafe { nil }
+			&& m.kv_bufs.photon_lse_layer_stride >= photon_lse_need
+			&& (u64(safe_kv_idx) + 1) * m.kv_bufs.photon_lse_layer_stride <= m.kv_bufs.photon_lse_cap
+		photon_can_ie := photon_aligned_exact && photon_overlap_chunks > 0
+			&& photon_overlap_chunks <= photon_coarse_len && photon_coarse_len <= photon_max_coarse
+			&& photon_lme_valid_c >= photon_coarse_len && m.kv_bufs.photon_log_m_eff != unsafe { nil }
+			&& m.kv_bufs.photon_log_m_eff_stride >= photon_lme_need && photon_lse_layer_ok
+		photon_can_no_ov := photon_aligned_exact && photon_overlap_chunks == 0
+			&& photon_coarse_len <= photon_max_coarse
+		can_photon_hier := use_photon_topk && !is_prefill && rows == 1 && bsz == 1 && total_kv_wv > 32768
 			&& m.kv_bufs.photon_fine_k_ring != unsafe { nil } && m.kv_bufs.photon_fine_v_ring != unsafe { nil }
-			&& m.kv_bufs.photon_k_coarse != unsafe { nil } && m.kv_bufs.photon_v_coarse != unsafe { nil }
-			&& m.kv_bufs.photon_tail_cap > 0
+			&& photon_fine_plane_ok && m.kv_bufs.photon_k_coarse != unsafe { nil }
+			&& m.kv_bufs.photon_v_coarse != unsafe { nil } && m.kv_bufs.photon_tail_cap > 0
+			&& (photon_can_ie || photon_can_no_ov)
 		can_cluster_decode := !is_prefill && rows == 1 && bsz == 1 && m.cfg.kv_codec == 'fp16_cluster'
 			&& m.kv_bufs.flat_kv_k_buf != unsafe { nil } && m.kv_bufs.flat_kv_v_buf != unsafe { nil }
 			&& kv_len > 0 && m.kv_bufs.flat_kv_cap >= u64(kv_len) * u64(num_kv_heads) * u64(head_dim) * 2
 		if can_photon_hier {
 			lk_coarse := unsafe { voidptr(u64(m.kv_bufs.photon_k_coarse) + u64(safe_kv_idx) * m.kv_bufs.photon_coarse_stride) }
 			lv_coarse := unsafe { voidptr(u64(m.kv_bufs.photon_v_coarse) + u64(safe_kv_idx) * m.kv_bufs.photon_coarse_stride) }
-			fine_len := if kv_len < m.kv_bufs.photon_tail_cap {
-				kv_len
-			} else {
-				m.kv_bufs.photon_tail_cap
-			}
-			coarse_len := m.slot_bank.photon_coarse_len_for(slot0)
-			rc_ph := cuda.photon_hier_attn_decode_f16(m.act.q_buf, m.kv_bufs.photon_fine_k_ring, m.kv_bufs.photon_fine_v_ring, lk_coarse, lv_coarse, m.act.attn_out, i32(rows), i32(fine_len), i32(coarse_len), i32(num_q_heads), i32(num_kv_heads), i32(head_dim), sm_scale, attn_stream)
-			if rc_ph != 0 {
-				return error('${layer_label} photon_hier_attn_decode_f16 failed: rc=${rc_ph}')
-			}
-			overlap_chunks := fine_len / 16
-			if overlap_chunks > 0 && overlap_chunks <= coarse_len && m.kv_bufs.pillar_ema_scores != unsafe { nil } {
-				chunk_bytes_ov := u64(num_kv_heads) * u64(head_dim) * 2
-				ov_off := u64(coarse_len - overlap_chunks) * chunk_bytes_ov
+			lk_fine := unsafe { voidptr(u64(m.kv_bufs.photon_fine_k_ring) + u64(safe_kv_idx) * m.kv_bufs.photon_fine_layer_stride) }
+			lv_fine := unsafe { voidptr(u64(m.kv_bufs.photon_fine_v_ring) + u64(safe_kv_idx) * m.kv_bufs.photon_fine_layer_stride) }
+			if photon_can_ie {
+				if m.kv_bufs.photon_lse_cap == 0 || m.kv_bufs.photon_log_m_eff_cap == 0 {
+					return error('${layer_label} photon_inclusion_exclusion_sub_f16 missing buffer capacity metadata')
+				}
+				lse_base := u64(voidptr(m.kv_bufs.photon_lse_total))
+				lme_base := u64(voidptr(m.kv_bufs.photon_log_m_eff))
+				disjoint := (lse_base < lme_base && lme_base - lse_base >= m.kv_bufs.photon_lse_cap)
+					|| (lme_base < lse_base && lse_base - lme_base >= m.kv_bufs.photon_log_m_eff_cap)
+				if !disjoint {
+					return error('${layer_label} photon_inclusion_exclusion_sub_f16 aliased lse_total and log_m_eff buffers')
+				}
+				l_lse_total := unsafe { &f32(u64(voidptr(m.kv_bufs.photon_lse_total)) + u64(safe_kv_idx) * m.kv_bufs.photon_lse_layer_stride) }
+				l_log_m_eff := unsafe { &f32(u64(voidptr(m.kv_bufs.photon_log_m_eff)) + u64(safe_kv_idx) * m.kv_bufs.photon_log_m_eff_stride) }
+				// Step 1: coarse-only attention writes attn_out and per-layer running LSE (no fine double-count).
+				rc_ph := cuda.photon_lse_hier_attn_f16(m.act.q_buf, unsafe { nil }, unsafe { nil }, lk_coarse, lv_coarse, l_log_m_eff, m.act.attn_out, l_lse_total, i32(rows), i32(0), i32(photon_coarse_len), i32(num_q_heads), i32(num_kv_heads), i32(head_dim), sm_scale, attn_stream)
+				if rc_ph != 0 {
+					return error('${layer_label} photon_lse_hier_attn_f16 failed: rc=${rc_ph}')
+				}
+				// Step 2: inclusion-exclusion subtracts overlapping coarse chunks and adds exact fine ring once.
+				ov_off := u64(photon_coarse_len - photon_overlap_chunks) * photon_chunk_bytes_ov
 				lk_coarse_ov := unsafe { voidptr(u64(lk_coarse) + ov_off) }
 				lv_coarse_ov := unsafe { voidptr(u64(lv_coarse) + ov_off) }
-				rc_ie := cuda.photon_inclusion_exclusion_sub_f16(m.act.q_buf, m.act.attn_out, m.kv_bufs.pillar_ema_scores, lk_coarse_ov, lv_coarse_ov, m.kv_bufs.pillar_ema_scores, m.kv_bufs.photon_fine_k_ring, m.kv_bufs.photon_fine_v_ring, i32(rows), i32(overlap_chunks), i32(fine_len), i32(num_q_heads), i32(num_kv_heads), i32(head_dim), sm_scale, attn_stream)
+				l_log_m_eff_ov := unsafe { &f32(u64(voidptr(l_log_m_eff)) + u64(photon_coarse_len - photon_overlap_chunks) * u64(num_kv_heads) * 4) }
+				rc_ie := cuda.photon_inclusion_exclusion_sub_f16(m.act.q_buf, m.act.attn_out, l_lse_total, lk_coarse_ov, lv_coarse_ov, l_log_m_eff_ov, lk_fine, lv_fine, i32(rows), i32(photon_overlap_chunks), i32(photon_fine_len), i32(num_q_heads), i32(num_kv_heads), i32(head_dim), sm_scale, attn_stream)
 				if rc_ie != 0 {
 					return error('${layer_label} photon_inclusion_exclusion_sub_f16 failed: rc=${rc_ie}')
+				}
+			} else {
+				rc_ph := cuda.photon_hier_attn_decode_f16(m.act.q_buf, lk_fine, lv_fine, lk_coarse, lv_coarse, m.act.attn_out, i32(rows), i32(photon_fine_len), i32(photon_coarse_len), i32(num_q_heads), i32(num_kv_heads), i32(head_dim), sm_scale, attn_stream)
+				if rc_ph != 0 {
+					return error('${layer_label} photon_hier_attn_decode_f16 failed: rc=${rc_ph}')
 				}
 			}
 		} else if head_dim > 256 && m.kv_bufs.flat_kv_k_buf != unsafe { nil } && m.kv_bufs.flat_kv_v_buf != unsafe { nil } && kv_len > 0 {
@@ -1139,7 +1297,9 @@ fn (mut m Qwen4ExpModel) run_moe_exl3_block(lw &infra.LayerRuntimeWeights, layer
 			}
 			m.enqueue_moe_heat_readback(lw.idx, rows, top_k + 1, num_experts)!
 			cpu_execs := m.expert_offload.moe_offload_partition(&m.manifest, m.streams, &m.act, lw, layer_label, rows, hidden_dim, moe_inter_dim, num_experts, top_k + 1)!
-			reordered := m.expert_offload.moe_reorder_observe_and_apply(m.streams, &m.act, lw, layer_label, rows, num_experts, top_k + 1, fn [mut m] () { m.graph_runner.invalidate_captured() })!
+			reordered := m.expert_offload.moe_reorder_observe_and_apply(m.streams, &m.act, lw, layer_label, rows, num_experts, top_k + 1, fn [mut m] () {
+				m.graph_runner.invalidate_captured()
+			})!
 			if reordered && m.expert_offload.reordered_experts.len <= lw.idx {
 				return error('${layer_label} expert reorder reported applied without stored mapping')
 			}
@@ -1232,7 +1392,9 @@ fn (mut m Qwen4ExpModel) run_moe_exl3_block(lw &infra.LayerRuntimeWeights, layer
 		}
 		m.enqueue_moe_heat_readback(lw.idx, rows, top_k, num_experts)!
 		cpu_execs := m.expert_offload.moe_offload_partition(&m.manifest, m.streams, &m.act, lw, layer_label, rows, hidden_dim, moe_inter_dim, num_experts, top_k)!
-		reordered := m.expert_offload.moe_reorder_observe_and_apply(m.streams, &m.act, lw, layer_label, rows, num_experts, top_k, fn [mut m] () { m.graph_runner.invalidate_captured() })!
+		reordered := m.expert_offload.moe_reorder_observe_and_apply(m.streams, &m.act, lw, layer_label, rows, num_experts, top_k, fn [mut m] () {
+			m.graph_runner.invalidate_captured()
+		})!
 		if reordered && m.expert_offload.reordered_experts.len <= lw.idx {
 			return error('${layer_label} expert reorder reported applied without stored mapping')
 		}

@@ -83,7 +83,7 @@ pub fn is_host_rss_emergency(rss u64, cgroup_high u64, psi_mem sys.PsiPressure, 
 pub fn is_memory_shed_route(path string) bool {
 	norm := if path.len > 1 { path.trim_right('/') } else { path }
 	return norm in ['/v1/chat/completions', '/v1/completions', '/v1/messages', '/v1/v1/messages',
-		'/v1/responses']
+		'/v1/responses', '/v1/decisions', '/v1/systemone', '/evaluate', '/v1/extraction', '/extraction']
 }
 
 // build_memory_pressure_shed_resp constructs the canonical pre-MemoryHigh 503 response.

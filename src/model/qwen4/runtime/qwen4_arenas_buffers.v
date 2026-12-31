@@ -33,6 +33,14 @@ pub fn (mut m Qwen4Arenas) malloc_device_reclaim(bytes u64) !voidptr {
 		m.kv_bufs.flat_kv_v_buf = unsafe { nil }
 	}
 	m.kv_bufs.flat_kv_cap = 0
+	if m.kv_bufs.photon_k_coarse != unsafe { nil } || m.kv_bufs.photon_v_coarse != unsafe { nil }
+		|| m.kv_bufs.photon_fine_k_ring != unsafe { nil } || m.kv_bufs.photon_lse_total != unsafe { nil }
+		|| m.kv_bufs.photon_log_m_eff != unsafe { nil } {
+		rc_ps := m.sync_photon_streams()
+		if rc_ps != 0 {
+			return error('malloc_device_reclaim: sync photon streams failed: rc=${rc_ps}')
+		}
+	}
 	if m.kv_bufs.photon_k_coarse != unsafe { nil } {
 		cuda.free_device(m.kv_bufs.photon_k_coarse)
 		m.kv_bufs.photon_k_coarse = unsafe { nil }
@@ -41,8 +49,32 @@ pub fn (mut m Qwen4Arenas) malloc_device_reclaim(bytes u64) !voidptr {
 		cuda.free_device(m.kv_bufs.photon_v_coarse)
 		m.kv_bufs.photon_v_coarse = unsafe { nil }
 	}
+	if m.kv_bufs.photon_fine_k_ring != unsafe { nil } {
+		cuda.free_device(m.kv_bufs.photon_fine_k_ring)
+		m.kv_bufs.photon_fine_k_ring = unsafe { nil }
+		m.kv_bufs.photon_fine_v_ring = unsafe { nil }
+	}
+	m.kv_bufs.photon_fine_cap = 0
+	m.kv_bufs.photon_fine_layer_stride = 0
+	m.kv_bufs.photon_tail_cap = 0
+	if m.kv_bufs.photon_lse_total != unsafe { nil } {
+		cuda.free_device(voidptr(m.kv_bufs.photon_lse_total))
+		m.kv_bufs.photon_lse_total = unsafe { nil }
+	}
+	m.kv_bufs.photon_lse_cap = 0
+	m.kv_bufs.photon_lse_layer_stride = 0
+	if m.kv_bufs.photon_log_m_eff != unsafe { nil } {
+		cuda.free_device(voidptr(m.kv_bufs.photon_log_m_eff))
+		m.kv_bufs.photon_log_m_eff = unsafe { nil }
+	}
+	m.kv_bufs.photon_log_m_eff_cap = 0
+	m.kv_bufs.photon_log_m_eff_stride = 0
+	m.kv_bufs.photon_log_m_eff_valid_chunks = []int{}
 	m.kv_bufs.photon_coarse_cap = 0
 	m.kv_bufs.photon_coarse_stride = 0
+	if m.kv_bufs.photon_owner_slot >= 0 && m.kv_bufs.photon_owner_slot < m.kv_bufs.photon_coarse_len.len {
+		m.kv_bufs.photon_coarse_len[m.kv_bufs.photon_owner_slot] = 0
+	}
 	if m.gdn_bufs.deltalog_base != unsafe { nil } {
 		for s := 0; s < m.gdn_bufs.host_log_len.len; s++ {
 			if m.gdn_bufs.host_log_len[s] > 0 {
@@ -134,10 +166,26 @@ pub fn (mut m Qwen4Arenas) ensure_proj_keep_arena(req_rows int) {
 		|| m.gdn_bufs.stage_ssm_state == unsafe { nil } {
 		return
 	}
-	kh := if m.manifest.cfg.linear_num_key_heads > 0 { m.manifest.cfg.linear_num_key_heads } else { 16 }
-	dk := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
-	vh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
-	dv := if m.manifest.cfg.linear_value_head_dim > 0 { m.manifest.cfg.linear_value_head_dim } else { 128 }
+	kh := if m.manifest.cfg.linear_num_key_heads > 0 {
+		m.manifest.cfg.linear_num_key_heads
+	} else {
+		16
+	}
+	dk := if m.manifest.cfg.linear_key_head_dim > 0 {
+		m.manifest.cfg.linear_key_head_dim
+	} else {
+		128
+	}
+	vh := if m.manifest.cfg.linear_num_value_heads > 0 {
+		m.manifest.cfg.linear_num_value_heads
+	} else {
+		48
+	}
+	dv := if m.manifest.cfg.linear_value_head_dim > 0 {
+		m.manifest.cfg.linear_value_head_dim
+	} else {
+		128
+	}
 	conv_dim := u64(2 * kh * dk + vh * dv)
 	if conv_dim == 0 || vh <= 0 {
 		return
@@ -156,7 +204,19 @@ pub fn (mut m Qwen4Arenas) ensure_proj_keep_arena(req_rows int) {
 	if n_gdn == 0 {
 		return
 	}
-	cap_rows := if req_rows <= 32 { 32 } else if req_rows <= 64 { 64 } else if req_rows <= 128 { 128 } else if req_rows <= 256 { 256 } else if req_rows <= 512 { 512 } else { infra.gdn_proj_keep_max_rows }
+	cap_rows := if req_rows <= 32 {
+		32
+	} else if req_rows <= 64 {
+		64
+	} else if req_rows <= 128 {
+		128
+	} else if req_rows <= 256 {
+		256
+	} else if req_rows <= 512 {
+		512
+	} else {
+		infra.gdn_proj_keep_max_rows
+	}
 	qkv_stride := align_up_256(u64(cap_rows) * conv_dim * 2)
 	ab_stride := align_up_256(u64(cap_rows) * u64(vh) * 2)
 	qkv_total := align_up_256(n_gdn * qkv_stride)
@@ -253,10 +313,26 @@ pub fn (mut m Qwen4Arenas) ensure_deltalog_buffers(window_w int) {
 		m.gdn_bufs.deltalog_conv_ring = unsafe { nil }
 		m.gdn_bufs.d_log_len = unsafe { nil }
 	}
-	kh := if m.manifest.cfg.linear_num_key_heads > 0 { m.manifest.cfg.linear_num_key_heads } else { 16 }
-	vh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
-	dk := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
-	dv := if m.manifest.cfg.linear_value_head_dim > 0 { m.manifest.cfg.linear_value_head_dim } else { 128 }
+	kh := if m.manifest.cfg.linear_num_key_heads > 0 {
+		m.manifest.cfg.linear_num_key_heads
+	} else {
+		16
+	}
+	vh := if m.manifest.cfg.linear_num_value_heads > 0 {
+		m.manifest.cfg.linear_num_value_heads
+	} else {
+		48
+	}
+	dk := if m.manifest.cfg.linear_key_head_dim > 0 {
+		m.manifest.cfg.linear_key_head_dim
+	} else {
+		128
+	}
+	dv := if m.manifest.cfg.linear_value_head_dim > 0 {
+		m.manifest.cfg.linear_value_head_dim
+	} else {
+		128
+	}
 	cs, _ := m.gdn_strides()
 	total_ls := n_gdn * u64(slots)
 	w := u64(window_w)
@@ -321,8 +397,7 @@ pub fn (mut m Qwen4Arenas) ensure_lm_head_screen(hidden_dim int, vocab_size int)
 		cuda.free_device(hi_ptr)
 		return false
 	}
-	rc := cuda.build_lm_head_screen_4bit_exl3(
-		m.act.lm_head_w, m.act.lm_head_suh, m.act.lm_head_svh,
+	rc := cuda.build_lm_head_screen_4bit_exl3(m.act.lm_head_w, m.act.lm_head_suh, m.act.lm_head_svh,
 		unsafe { &u8(hi_ptr) }, sc_ptr,
 		i32(hidden_dim), i32(vocab_size), i32(m.act.lm_head_bpw), i32(m.act.lm_head_cb),
 		m.streams.compute)
@@ -355,9 +430,21 @@ fn (mut m Qwen4Arenas) ensure_gdn_i8_buffers() bool {
 		}
 		return true
 	}
-	vh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
-	dk := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
-	dv := if m.manifest.cfg.linear_value_head_dim > 0 { m.manifest.cfg.linear_value_head_dim } else { 128 }
+	vh := if m.manifest.cfg.linear_num_value_heads > 0 {
+		m.manifest.cfg.linear_num_value_heads
+	} else {
+		48
+	}
+	dk := if m.manifest.cfg.linear_key_head_dim > 0 {
+		m.manifest.cfg.linear_key_head_dim
+	} else {
+		128
+	}
+	dv := if m.manifest.cfg.linear_value_head_dim > 0 {
+		m.manifest.cfg.linear_value_head_dim
+	} else {
+		128
+	}
 	if dk != dv || (dv & 63) != 0 {
 		return false
 	}
@@ -367,7 +454,11 @@ fn (mut m Qwen4Arenas) ensure_gdn_i8_buffers() bool {
 	err_per_ls := ssm_per_ls / 2
 	i8_plane := align_up_256(total_ls * ssm_per_ls)
 	sc_plane := align_up_256(total_ls * sc_per_ls)
-	err_plane := if m.cfg.gdn_state_ef_enabled { align_up_256(total_ls * err_per_ls) } else { u64(0) }
+	err_plane := if m.cfg.gdn_state_ef_enabled {
+		align_up_256(total_ls * err_per_ls)
+	} else {
+		u64(0)
+	}
 	half_sz := i8_plane + sc_plane + err_plane
 	total_sz := half_sz * 2
 	if total_sz == 0 {
@@ -404,10 +495,18 @@ fn (mut m Qwen4Arenas) ensure_gdn_i8_buffers() bool {
 	m.gdn_bufs.ssm_i8_slots = slots
 	m.gdn_bufs.base_ssm_i8 = unsafe { &i8(b) }
 	m.gdn_bufs.base_ssm_scales = unsafe { &f32(b + i8_plane) }
-	m.gdn_bufs.base_ssm_err_i4 = if err_plane > 0 { unsafe { &u8(b + i8_plane + sc_plane) } } else { unsafe { &u8(nil) } }
+	m.gdn_bufs.base_ssm_err_i4 = if err_plane > 0 {
+		unsafe { &u8(b + i8_plane + sc_plane) }
+	} else {
+		unsafe { &u8(nil) }
+	}
 	m.gdn_bufs.stage_ssm_i8 = unsafe { &i8(b + half_sz) }
 	m.gdn_bufs.stage_ssm_scales = unsafe { &f32(b + half_sz + i8_plane) }
-	m.gdn_bufs.stage_ssm_err_i4 = if err_plane > 0 { unsafe { &u8(b + half_sz + i8_plane + sc_plane) } } else { unsafe { &u8(nil) } }
+	m.gdn_bufs.stage_ssm_err_i4 = if err_plane > 0 {
+		unsafe { &u8(b + half_sz + i8_plane + sc_plane) }
+	} else {
+		unsafe { &u8(nil) }
+	}
 	m.gdn_bufs.slot_gdn_is_i8 = []bool{len: slots, init: false}
 	m.gdn_bufs.slot_gdn_is_ef = []bool{len: slots, init: false}
 	cuda.memset_async(dbase, 0, total_sz, m.streams.compute)
@@ -432,9 +531,21 @@ pub fn (mut m Qwen4Arenas) ensure_gdn_fp8s_buffers() bool {
 		}
 		return true
 	}
-	vh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
-	dk := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
-	dv := if m.manifest.cfg.linear_value_head_dim > 0 { m.manifest.cfg.linear_value_head_dim } else { 128 }
+	vh := if m.manifest.cfg.linear_num_value_heads > 0 {
+		m.manifest.cfg.linear_num_value_heads
+	} else {
+		48
+	}
+	dk := if m.manifest.cfg.linear_key_head_dim > 0 {
+		m.manifest.cfg.linear_key_head_dim
+	} else {
+		128
+	}
+	dv := if m.manifest.cfg.linear_value_head_dim > 0 {
+		m.manifest.cfg.linear_value_head_dim
+	} else {
+		128
+	}
 	total_ls := n_gdn * u64(slots)
 	ssm_per_ls := u64(vh) * u64(dk) * u64(dv)
 	sc_per_ls := u64(vh) * u64(dk) * u64((dv + 31) / 32) * 4
@@ -839,44 +950,6 @@ pub fn (mut m Qwen4Arenas) ensure_specache_buffers(num_pages int, num_kv_heads i
 	return true
 }
 
-pub fn (mut m Qwen4Arenas) ensure_photon_fine_ring(tail_cap int, num_kv_heads int, head_dim int) bool {
-	if m.device_arena.dry_run || !cuda.is_cuda_enabled() || tail_cap <= 0 || num_kv_heads <= 0 || head_dim <= 0 {
-		return false
-	}
-	plane := align_up_256(u64(tail_cap) * u64(num_kv_heads) * u64(head_dim) * 2)
-	need := plane * 2
-	if m.kv_bufs.photon_fine_k_ring != unsafe { nil } && m.kv_bufs.photon_fine_cap >= need {
-		return true
-	}
-	free_b, _ := cuda.mem_info_bytes() or {
-		eprintln('[qwen4_arenas] WARN: photon_fine mem_info_bytes failed: ${err}')
-		return false
-	}
-	if free_b <= need + m.optional_vram_floor_bytes() {
-		return false
-	}
-	if m.kv_bufs.photon_fine_k_ring != unsafe { nil } {
-		cuda.stream_synchronize(m.streams.compute)
-		m.graph_runner.invalidate_captured()
-		cuda.free_device(m.kv_bufs.photon_fine_k_ring)
-		m.kv_bufs.photon_fine_k_ring = unsafe { nil }
-		m.kv_bufs.photon_fine_v_ring = unsafe { nil }
-		m.kv_bufs.photon_fine_cap = 0
-		m.kv_bufs.photon_tail_cap = 0
-	}
-	ptr := cuda.malloc_device(need) or {
-		eprintln('[qwen4_arenas] WARN: photon_fine malloc_device(${need}) failed: ${err}')
-		return false
-	}
-	m.graph_runner.invalidate_captured()
-	cuda.memset_async(ptr, 0, need, m.streams.compute)
-	m.kv_bufs.photon_fine_k_ring = ptr
-	m.kv_bufs.photon_fine_v_ring = unsafe { voidptr(u64(ptr) + plane) }
-	m.kv_bufs.photon_fine_cap = need
-	m.kv_bufs.photon_tail_cap = tail_cap
-	return true
-}
-
 pub fn (mut m Qwen4Arenas) ensure_pillar_buffers(num_pages int) bool {
 	if m.device_arena.dry_run || !cuda.is_cuda_enabled() || num_pages <= 0 {
 		return false
@@ -1150,10 +1223,26 @@ fn (mut m Qwen4Arenas) ensure_suffix_replay_buffers(req_anchors int) ! {
 	}
 	n_gdn := m.manifest.cfg.gdn_layer_count()
 	slots := if m.cfg.max_batch_size > 0 { m.cfg.max_batch_size } else { 1 }
-	kh := if m.manifest.cfg.linear_num_key_heads > 0 { m.manifest.cfg.linear_num_key_heads } else { 16 }
-	vh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
-	dk := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
-	dv := if m.manifest.cfg.linear_value_head_dim > 0 { m.manifest.cfg.linear_value_head_dim } else { 128 }
+	kh := if m.manifest.cfg.linear_num_key_heads > 0 {
+		m.manifest.cfg.linear_num_key_heads
+	} else {
+		16
+	}
+	vh := if m.manifest.cfg.linear_num_value_heads > 0 {
+		m.manifest.cfg.linear_num_value_heads
+	} else {
+		48
+	}
+	dk := if m.manifest.cfg.linear_key_head_dim > 0 {
+		m.manifest.cfg.linear_key_head_dim
+	} else {
+		128
+	}
+	dv := if m.manifest.cfg.linear_value_head_dim > 0 {
+		m.manifest.cfg.linear_value_head_dim
+	} else {
+		128
+	}
 	if n_gdn <= 0 || slots <= 0 || kh <= 0 || vh <= 0 || (vh % kh) != 0 || dk <= 0 || dk > 128
 		|| dv <= 0 || dv > 128 {
 		return error('ensure_suffix_replay_buffers: invalid GDN shape layers=${n_gdn} slots=${slots} kh=${kh} vh=${vh} dk=${dk} dv=${dv}')
@@ -1213,7 +1302,7 @@ fn (mut m Qwen4Arenas) ensure_suffix_replay_buffers(req_anchors int) ! {
 		cuda.free_device(na)
 		return err
 	}
-	rollback_new := fn [nk, nv, na, nb]() {
+	rollback_new := fn [nk, nv, na, nb] () {
 		cuda.free_device(nk)
 		cuda.free_device(nv)
 		cuda.free_device(na)

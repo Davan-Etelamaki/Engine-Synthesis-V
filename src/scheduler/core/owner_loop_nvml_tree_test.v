@@ -459,3 +459,52 @@ fn test_owner_loop_nil_store_prefill_and_nil_pt_step() {
 	assert ol_nil_pt.step_index() == 1
 	assert ol_nil_pt.kv_hwm.mark == 0
 }
+
+fn test_coalesce_idle_submit_burst_asymmetric_stop_flags() {
+	// Asymmetric checks kill the `|| -> &&` mutant on coalesce_idle_submit_burst.
+	for case_idx in [0, 1] {
+		mut pt := kv_core.new_page_table(4, 16, false, false)
+		mut st := store.new_mmap_store('', 1024)
+		mut cfg_store := config.new_config_store(config.RuntimeConfig{ max_batch_size: 4 })
+		mut sched := new_scheduler(cfg_store, unsafe { &st }, &pt)
+		mut ol := new_owner_loop(&sched, .serial)
+		ol.alive = true
+		if case_idx == 0 {
+			stdatomic.store_i64(&ol.shutdown_requested, 1)
+			stdatomic.store_i64(&ol.stop_sent, 0)
+		} else {
+			stdatomic.store_i64(&ol.shutdown_requested, 0)
+			stdatomic.store_i64(&ol.stop_sent, 1)
+		}
+		ol.coalesce_idle_submit_burst(5 * i64(time.millisecond))
+		assert !ol.alive, 'case ${case_idx} must exit burst and clear alive'
+	}
+}
+
+fn test_build_step_ctx_dynamic_waiting_zero_page_size_fallback() {
+	// Guards owner_loop.v:1448 against `cfg.page_size > 0` -> `>= 0` (divide-by-zero).
+	mut pt := kv_core.new_page_table(16, 256, false, false)
+	mut st := store.new_mmap_store('', 1024)
+	mut cfg := config.RuntimeConfig{
+		max_batch_size:              1
+		page_size:                   0
+		swarm_dynamic_batch_enabled: true
+	}
+	mut cs := config.new_config_store(cfg)
+	mut sched := new_scheduler(cs, unsafe { &st }, &pt)
+	sched.gdn_mgr.max_slots = 4
+	sched.dynamic_slots.cfg.enabled = false
+	mut ol := new_owner_loop(&sched, .serial)
+	ol.waiting << 1
+	ol.pending[1] = SubmitReq{
+		prompt_tokens:  []u32{len: 256, init: u32(1)}
+		max_new_tokens: 16
+	}
+	ol.waiting << 2
+	ol.pending[2] = SubmitReq{
+		prompt_tokens:  []u32{len: 256, init: u32(2)}
+		max_new_tokens: 16
+	}
+	ctx := ol.build_step_ctx_with_cfg(&cfg, true)
+	assert ctx.max_batch == 2
+}

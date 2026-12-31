@@ -438,7 +438,23 @@ pub fn (mut m Qwen4Arenas) close() {
 		m.kv_bufs.photon_fine_k_ring = unsafe { nil }
 		m.kv_bufs.photon_fine_v_ring = unsafe { nil }
 		m.kv_bufs.photon_fine_cap = 0
+		m.kv_bufs.photon_fine_layer_stride = 0
 		m.kv_bufs.photon_tail_cap = 0
+	}
+	$if cuda ? {
+		if m.kv_bufs.photon_lse_total != unsafe { nil } {
+			cuda.free_device(voidptr(m.kv_bufs.photon_lse_total))
+			m.kv_bufs.photon_lse_total = unsafe { nil }
+			m.kv_bufs.photon_lse_cap = 0
+			m.kv_bufs.photon_lse_layer_stride = 0
+		}
+		if m.kv_bufs.photon_log_m_eff != unsafe { nil } {
+			cuda.free_device(voidptr(m.kv_bufs.photon_log_m_eff))
+			m.kv_bufs.photon_log_m_eff = unsafe { nil }
+			m.kv_bufs.photon_log_m_eff_cap = 0
+			m.kv_bufs.photon_log_m_eff_stride = 0
+			m.kv_bufs.photon_log_m_eff_valid_chunks = []int{}
+		}
 	}
 	if m.kv_bufs.pillar_ema_scores != unsafe { nil } {
 		cuda.free_device(voidptr(m.kv_bufs.pillar_ema_scores))
@@ -505,6 +521,379 @@ pub fn (mut m Qwen4Arenas) close() {
 	m.graph_runner.destroy()
 	m.device_arena.free()
 	m.streams.destroy()
+}
+
+fn align_up_256_checked(bytes u64) (u64, bool) {
+	if bytes > (~u64(0)) - u64(255) {
+		return 0, false
+	}
+	return (bytes + u64(255)) & ~u64(255), true
+}
+
+fn mul_u64_checked(a u64, b u64) (u64, bool) {
+	if b == 0 {
+		return 0, true
+	}
+	if a > (~u64(0)) / b {
+		return 0, false
+	}
+	return a * b, true
+}
+
+fn (m &Qwen4Arenas) sync_photon_streams() int {
+	$if cuda ? {
+		rc_c := cuda.stream_synchronize(m.streams.compute)
+		if rc_c != 0 {
+			return rc_c
+		}
+		if m.streams.aux != unsafe { nil } {
+			return cuda.stream_synchronize(m.streams.aux)
+		}
+		return 0
+	} $else {
+		return 0
+	}
+}
+
+fn (m &Qwen4Arenas) has_optional_vram(need u64, label string) bool {
+	$if cuda ? {
+		free_b, _ := cuda.mem_info_bytes() or {
+			eprintln('[qwen4_arenas] WARN: ${label} mem_info_bytes failed: ${err}')
+			return false
+		}
+		floor := m.optional_vram_floor_bytes()
+		return free_b > floor && free_b - floor > need
+	} $else {
+		return false
+	}
+}
+
+fn (mut m Qwen4Arenas) free_temp_photon_buf(ptr voidptr, label string) {
+	$if cuda ? {
+		rc_s := m.sync_photon_streams()
+		if rc_s != 0 {
+			eprintln('[qwen4_arenas] WARN: ${label} rollback sync failed: rc=${rc_s}')
+		}
+		m.graph_runner.invalidate_captured()
+		cuda.free_device(ptr)
+	}
+}
+
+fn photon_fine_ring_layout(num_layers int, tail_cap int, num_kv_heads int, head_dim int) (u64, u64, u64, bool) {
+	if num_layers <= 0 {
+		return 0, 0, 0, false
+	}
+	if tail_cap <= 0 {
+		return 0, 0, 0, false
+	}
+	if num_kv_heads <= 0 {
+		return 0, 0, 0, false
+	}
+	if head_dim <= 0 {
+		return 0, 0, 0, false
+	}
+	th, ok_th := mul_u64_checked(u64(tail_cap), u64(num_kv_heads))
+	if !ok_th {
+		return 0, 0, 0, false
+	}
+	thd, ok_thd := mul_u64_checked(th, u64(head_dim))
+	if !ok_thd {
+		return 0, 0, 0, false
+	}
+	raw_layer_b, ok_lb := mul_u64_checked(thd, 2)
+	if !ok_lb {
+		return 0, 0, 0, false
+	}
+	layer_stride, ok_ls := align_up_256_checked(raw_layer_b)
+	if !ok_ls {
+		return 0, 0, 0, false
+	}
+	plane, ok_pl := mul_u64_checked(u64(num_layers), layer_stride)
+	if !ok_pl {
+		return 0, 0, 0, false
+	}
+	need, ok_need := mul_u64_checked(plane, 2)
+	if !ok_need {
+		return 0, 0, 0, false
+	}
+	return layer_stride, plane, need, true
+}
+
+fn photon_lse_total_layout(num_layers int, rows int, num_q_heads int) (u64, u64, bool) {
+	if num_layers <= 0 {
+		return 0, 0, false
+	}
+	if rows <= 0 {
+		return 0, 0, false
+	}
+	if num_q_heads <= 0 {
+		return 0, 0, false
+	}
+	row_elems, ok_re := mul_u64_checked(u64(rows), u64(num_q_heads))
+	if !ok_re {
+		return 0, 0, false
+	}
+	raw_layer_b, ok_lb := mul_u64_checked(row_elems, 4)
+	if !ok_lb {
+		return 0, 0, false
+	}
+	layer_stride, ok_ls := align_up_256_checked(raw_layer_b)
+	if !ok_ls {
+		return 0, 0, false
+	}
+	need, ok_need := mul_u64_checked(u64(num_layers), layer_stride)
+	if !ok_need {
+		return 0, 0, false
+	}
+	return layer_stride, need, true
+}
+
+fn photon_log_m_eff_layout(num_layers int, num_chunks int, num_kv_heads int, preserve_chunks int) (u64, u64, u64, bool) {
+	if num_layers <= 0 {
+		return 0, 0, 0, false
+	}
+	if num_chunks <= 0 {
+		return 0, 0, 0, false
+	}
+	if num_kv_heads <= 0 {
+		return 0, 0, 0, false
+	}
+	if preserve_chunks < 0 {
+		return 0, 0, 0, false
+	}
+	if preserve_chunks > num_chunks {
+		return 0, 0, 0, false
+	}
+	chunk_elems, ok_ce := mul_u64_checked(u64(num_chunks), u64(num_kv_heads))
+	if !ok_ce {
+		return 0, 0, 0, false
+	}
+	stride_b, ok_sb := mul_u64_checked(chunk_elems, 4)
+	if !ok_sb {
+		return 0, 0, 0, false
+	}
+	total_b, ok_tb := mul_u64_checked(u64(num_layers), stride_b)
+	if !ok_tb {
+		return 0, 0, 0, false
+	}
+	need, ok_need := align_up_256_checked(total_b)
+	if !ok_need {
+		return 0, 0, 0, false
+	}
+	p_elems, ok_pe := mul_u64_checked(u64(preserve_chunks), u64(num_kv_heads))
+	if !ok_pe {
+		return 0, 0, 0, false
+	}
+	copy_b, ok_cb := mul_u64_checked(p_elems, 4)
+	if !ok_cb {
+		return 0, 0, 0, false
+	}
+	return stride_b, need, copy_b, true
+}
+
+pub fn (mut m Qwen4Arenas) clear_photon_fine_rings() {
+	$if cuda ? {
+		if m.device_arena.dry_run || !cuda.is_cuda_enabled()
+			|| m.kv_bufs.photon_fine_k_ring == unsafe { nil } || m.kv_bufs.photon_fine_cap == 0 {
+			return
+		}
+		rc_s := m.sync_photon_streams()
+		if rc_s != 0 {
+			eprintln('[qwen4_arenas] WARN: clear_photon_fine_rings sync failed: rc=${rc_s}')
+			return
+		}
+		rc_z := cuda.memset_async(m.kv_bufs.photon_fine_k_ring, 0, m.kv_bufs.photon_fine_cap, m.streams.compute)
+		if rc_z != 0 {
+			eprintln('[qwen4_arenas] WARN: clear_photon_fine_rings memset_async failed: rc=${rc_z}')
+		}
+	} $else {
+		return
+	}
+}
+
+pub fn (mut m Qwen4Arenas) ensure_photon_fine_ring(tail_cap int, num_kv_heads int, head_dim int) bool {
+	$if cuda ? {
+		if m.device_arena.dry_run || !cuda.is_cuda_enabled() {
+			return false
+		}
+		num_layers := if m.kv_bufs.kv_num_layers > 0 { m.kv_bufs.kv_num_layers } else { 1 }
+		layer_stride, plane, need, ok_lay := photon_fine_ring_layout(num_layers, tail_cap, num_kv_heads, head_dim)
+		if !ok_lay {
+			return false
+		}
+		if m.kv_bufs.photon_fine_k_ring != unsafe { nil }
+			&& m.kv_bufs.photon_fine_v_ring != unsafe { nil }
+			&& m.kv_bufs.photon_fine_cap >= need
+			&& m.kv_bufs.photon_fine_layer_stride >= layer_stride
+			&& m.kv_bufs.photon_tail_cap >= tail_cap {
+			return true
+		}
+		if !m.has_optional_vram(need, 'photon_fine') {
+			return false
+		}
+		ptr := cuda.malloc_device(need) or {
+			eprintln('[qwen4_arenas] WARN: photon_fine malloc_device(${need}) failed: ${err}')
+			return false
+		}
+		rc_z := cuda.memset_async(ptr, 0, need, m.streams.compute)
+		if rc_z != 0 {
+			m.free_temp_photon_buf(ptr, 'photon_fine memset')
+			eprintln('[qwen4_arenas] WARN: photon_fine memset_async failed: rc=${rc_z}')
+			return false
+		}
+		if m.kv_bufs.photon_fine_k_ring != unsafe { nil } {
+			rc_s := m.sync_photon_streams()
+			if rc_s != 0 {
+				m.free_temp_photon_buf(ptr, 'photon_fine sync')
+				eprintln('[qwen4_arenas] WARN: photon_fine sync failed: rc=${rc_s}')
+				return false
+			}
+			m.graph_runner.invalidate_captured()
+			cuda.free_device(m.kv_bufs.photon_fine_k_ring)
+		} else {
+			m.graph_runner.invalidate_captured()
+		}
+		m.kv_bufs.photon_fine_k_ring = ptr
+		m.kv_bufs.photon_fine_v_ring = unsafe { voidptr(u64(ptr) + plane) }
+		m.kv_bufs.photon_fine_cap = need
+		m.kv_bufs.photon_fine_layer_stride = layer_stride
+		m.kv_bufs.photon_tail_cap = tail_cap
+		return true
+	} $else {
+		return false
+	}
+}
+
+pub fn (mut m Qwen4Arenas) ensure_photon_lse_total(num_layers int, rows int, num_q_heads int) bool {
+	$if cuda ? {
+		if m.device_arena.dry_run || !cuda.is_cuda_enabled() {
+			return false
+		}
+		layer_stride, need, ok_lay := photon_lse_total_layout(num_layers, rows, num_q_heads)
+		if !ok_lay {
+			return false
+		}
+		if m.kv_bufs.photon_lse_total != unsafe { nil } && m.kv_bufs.photon_lse_cap >= need
+			&& m.kv_bufs.photon_lse_layer_stride >= layer_stride {
+			return true
+		}
+		if !m.has_optional_vram(need, 'photon_lse_total') {
+			return false
+		}
+		ptr := cuda.malloc_device(need) or {
+			eprintln('[qwen4_arenas] WARN: photon_lse_total malloc_device(${need}) failed: ${err}')
+			return false
+		}
+		rc_z := cuda.memset_async(ptr, 0, need, m.streams.compute)
+		if rc_z != 0 {
+			m.free_temp_photon_buf(ptr, 'photon_lse_total memset')
+			eprintln('[qwen4_arenas] WARN: photon_lse_total memset_async failed: rc=${rc_z}')
+			return false
+		}
+		if m.kv_bufs.photon_lse_total != unsafe { nil } {
+			rc_s := m.sync_photon_streams()
+			if rc_s != 0 {
+				m.free_temp_photon_buf(ptr, 'photon_lse_total sync')
+				eprintln('[qwen4_arenas] WARN: photon_lse_total sync failed: rc=${rc_s}')
+				return false
+			}
+			m.graph_runner.invalidate_captured()
+			cuda.free_device(voidptr(m.kv_bufs.photon_lse_total))
+		} else {
+			m.graph_runner.invalidate_captured()
+		}
+		m.kv_bufs.photon_lse_total = unsafe { &f32(ptr) }
+		m.kv_bufs.photon_lse_cap = need
+		m.kv_bufs.photon_lse_layer_stride = layer_stride
+		return true
+	} $else {
+		return false
+	}
+}
+
+pub fn (mut m Qwen4Arenas) ensure_photon_log_m_eff(num_layers int, num_chunks int, num_kv_heads int, preserve_chunks int) bool {
+	$if cuda ? {
+		if m.device_arena.dry_run || !cuda.is_cuda_enabled() {
+			return false
+		}
+		stride_b, need, copy_b, ok_lay := photon_log_m_eff_layout(num_layers, num_chunks, num_kv_heads, preserve_chunks)
+		if !ok_lay {
+			return false
+		}
+		old_ptr := m.kv_bufs.photon_log_m_eff
+		old_stride := m.kv_bufs.photon_log_m_eff_stride
+		old_cap := m.kv_bufs.photon_log_m_eff_cap
+		if old_ptr != unsafe { nil } && old_cap >= need && old_stride >= stride_b {
+			return true
+		}
+		if preserve_chunks > 0 {
+			if old_ptr == unsafe { nil } || old_stride == 0 || copy_b > old_stride || copy_b > stride_b {
+				return false
+			}
+			for li := 0; li < num_layers; li++ {
+				src_off, ok_so := mul_u64_checked(u64(li), old_stride)
+				if !ok_so || old_cap < src_off || old_cap - src_off < copy_b {
+					return false
+				}
+			}
+		}
+		if !m.has_optional_vram(need, 'photon_log_m_eff') {
+			return false
+		}
+		ptr := cuda.malloc_device(need) or {
+			eprintln('[qwen4_arenas] WARN: photon_log_m_eff malloc_device(${need}) failed: ${err}')
+			return false
+		}
+		rc_z := cuda.memset_async(ptr, 0, need, m.streams.compute)
+		if rc_z != 0 {
+			m.free_temp_photon_buf(ptr, 'photon_log_m_eff memset')
+			eprintln('[qwen4_arenas] WARN: photon_log_m_eff memset_async failed: rc=${rc_z}')
+			return false
+		}
+		mut new_valid := []int{len: num_layers, init: 0}
+		if preserve_chunks > 0 && copy_b > 0 {
+			for li := 0; li < num_layers; li++ {
+				vc := if li < m.kv_bufs.photon_log_m_eff_valid_chunks.len {
+					m.kv_bufs.photon_log_m_eff_valid_chunks[li]
+				} else {
+					0
+				}
+				keep_c := if vc < preserve_chunks { vc } else { preserve_chunks }
+				if keep_c <= 0 {
+					continue
+				}
+				copy_li := u64(keep_c) * u64(num_kv_heads) * 4
+				src_p := unsafe { voidptr(u64(voidptr(old_ptr)) + u64(li) * old_stride) }
+				dst_p := unsafe { voidptr(u64(ptr) + u64(li) * stride_b) }
+				rc_c := cuda.memcpy_async(dst_p, src_p, copy_li, cuda.cuda_memcpy_device_to_device, m.streams.compute)
+				if rc_c != 0 {
+					m.free_temp_photon_buf(ptr, 'photon_log_m_eff memcpy')
+					eprintln('[qwen4_arenas] WARN: photon_log_m_eff memcpy_async failed: rc=${rc_c}')
+					return false
+				}
+				new_valid[li] = keep_c
+			}
+		}
+		if old_ptr != unsafe { nil } {
+			rc_s := m.sync_photon_streams()
+			if rc_s != 0 {
+				m.free_temp_photon_buf(ptr, 'photon_log_m_eff sync')
+				eprintln('[qwen4_arenas] WARN: photon_log_m_eff sync failed: rc=${rc_s}')
+				return false
+			}
+			m.graph_runner.invalidate_captured()
+			cuda.free_device(voidptr(old_ptr))
+		} else {
+			m.graph_runner.invalidate_captured()
+		}
+		m.kv_bufs.photon_log_m_eff = unsafe { &f32(ptr) }
+		m.kv_bufs.photon_log_m_eff_cap = need
+		m.kv_bufs.photon_log_m_eff_stride = stride_b
+		m.kv_bufs.photon_log_m_eff_valid_chunks = new_valid
+		return true
+	} $else {
+		return false
+	}
 }
 
 // ---- D4-13: Two-Pass Single-cudaMalloc VRAMArena (assert_exact_fill) & 64 MiB Chunked WeightArena ----

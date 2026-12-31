@@ -1,7 +1,7 @@
 // Bidirectional on-the-fly dynamic slot capacity controller.
-// Scales active slot capacity UP under concurrency demand (bounded only by live
-// free VRAM, host RAM, and KV page headroom — zero static ceiling) and scales
-// DOWN when slots sit idle past cooldown or when memory pressure rises.
+// Scales active slot capacity to the exact concurrency need (zero extra warm slots
+// unless explicitly configured), bounded by live free VRAM, KV page headroom, and
+// a lightweight host-RAM OOM scale-up guard. Host RAM pressure never shrinks GPU slots.
 module core
 
 import cuda
@@ -12,13 +12,13 @@ pub struct DynamicSlotConfig {
 pub mut:
 	enabled             bool
 	min_slots           int = 1
-	warm_baseline_slots int = 4
+	warm_baseline_slots int
 	idle_cooldown_steps u64 = 64
 	vram_reserve_bytes  u64 = u64(2) * 1024 * 1024 * 1024
-	ram_reserve_bytes   u64 = u64(4) * 1024 * 1024 * 1024
+	ram_reserve_bytes   u64 = u64(256) * 1024 * 1024 // scale-up OOM guard only (never shrinks GPU slots)
 	bytes_per_slot_vram u64 = u64(192) * 1024 * 1024
-	bytes_per_slot_ram  u64 = u64(32) * 1024 * 1024
-	pressure_high_water f64 = 0.85
+	bytes_per_slot_ram  u64 = u64(1) * 1024 * 1024
+	pressure_high_water f64
 }
 
 pub enum DynamicSlotAction {
@@ -151,10 +151,10 @@ pub type AuxSlotResizeFn = fn (target_slots int) !int
 fn new_dynamic_slot_controller(initial_slots int, cfg DynamicSlotConfig) DynamicSlotController {
 	min_s := if cfg.min_slots > 0 { cfg.min_slots } else { 1 }
 	init_s := if initial_slots >= min_s { initial_slots } else { min_s }
-	warm_s := if cfg.warm_baseline_slots >= min_s {
-		cfg.warm_baseline_slots
+	warm_s := if cfg.warm_baseline_slots > 0 {
+		if cfg.warm_baseline_slots >= min_s { cfg.warm_baseline_slots } else { min_s }
 	} else {
-		init_s
+		0
 	}
 	mut eff_cfg := cfg
 	eff_cfg.min_slots = min_s
@@ -165,9 +165,14 @@ fn new_dynamic_slot_controller(initial_slots int, cfg DynamicSlotConfig) Dynamic
 	}
 }
 
-// effective_dynamic_slot_ram returns matching (available_bytes, total_bytes) from
-// whichever pool is tighter (active cgroup ceiling vs host /proc/meminfo) so
-// cgroup-constrained services avoid false ram_pressure without masking real host pressure.
+// Crossing below 1 GiB host RAM switches pool monitoring from cgroup to host so the
+// 256 MiB ram_reserve_bytes guard halts further scale-up when machine RAM nears exhaustion
+// (without shrinking existing GPU slots).
+const dynamic_slot_host_ram_emergency_bytes = u64(1) * 1024 * 1024 * 1024
+
+// effective_dynamic_slot_ram returns matching (available_bytes, total_bytes) from the
+// active cgroup ceiling unless host-wide RAM drops below both cg_avail and the 1 GiB
+// emergency threshold, switching monitoring to host so scale-up halts at ram_reserve_bytes.
 fn effective_dynamic_slot_ram(hw cuda.HardwareResourceSnapshot) (u64, u64) {
 	cg_lim := if hw.cgroup_limit_bytes > 0 { hw.cgroup_limit_bytes } else { hw.cgroup_high_bytes }
 	if hw.cgroup_active && cg_lim > 0 {
@@ -178,7 +183,8 @@ fn effective_dynamic_slot_ram(hw cuda.HardwareResourceSnapshot) (u64, u64) {
 		} else {
 			u64(0)
 		}
-		if hw.meminfo_ok && hw.host_ram_available_bytes < cg_avail {
+		if hw.meminfo_ok && hw.host_ram_available_bytes < cg_avail
+			&& hw.host_ram_available_bytes < dynamic_slot_host_ram_emergency_bytes {
 			return hw.host_ram_available_bytes, hw.host_ram_total_bytes
 		}
 		return cg_avail, cg_lim
@@ -243,16 +249,13 @@ pub fn (mut c DynamicSlotController) evaluate(snap DynamicSlotSnapshot) DynamicS
 	demand := active + waiting
 	needed_demand := demand + res
 
-	eff_ram_reserve := effective_ram_reserve_bytes(snap.total_ram_bytes, c.cfg.ram_reserve_bytes)
 	vram_pressure := memory_under_pressure(snap.free_vram_bytes, snap.total_vram_bytes,
 		c.cfg.vram_reserve_bytes, c.cfg.pressure_high_water)
-	ram_pressure := memory_under_pressure(snap.free_ram_bytes, snap.total_ram_bytes,
-		eff_ram_reserve, c.cfg.pressure_high_water)
 
-	// 1. Memory pressure always wins: immediately reclaim idle slots down to
-	//    max(min_slots, active_jobs + reserved_slots) without evicting live running jobs.
-	//    Grow-failure cooldown never blocks emergency pressure scale-down.
-	if vram_pressure || ram_pressure {
+	// 1. Physical VRAM pressure releases ONLY unused surplus slots directly to
+	//    max(min_slots, active_jobs + reserved_slots) without halving or touching live jobs.
+	//    Host RAM pressure never shrinks GPU slots. Grow-failure cooldown never blocks this.
+	if vram_pressure {
 		c.idle_steps = 0
 		live_slots := active + res
 		floor_live := if live_slots > min_s { live_slots } else { min_s }
@@ -265,23 +268,14 @@ pub fn (mut c DynamicSlotController) evaluate(snap DynamicSlotSnapshot) DynamicS
 					reason:        'shrink_failure_cooldown'
 				}
 			}
-			surplus := prev - floor_live
-			drop := if surplus >= 2 { (surplus + 1) / 2 } else { 1 }
-			next_cap := if prev - drop >= floor_live { prev - drop } else { floor_live }
-			reason := if vram_pressure && ram_pressure {
-				'vram_and_ram_pressure'
-			} else if vram_pressure {
-				'vram_pressure'
-			} else {
-				'ram_pressure'
-			}
+			next_cap := floor_live
 			c.active_slot_capacity = next_cap
 			c.scale_down_events++
 			return DynamicSlotDecision{
 				action:        .scale_down_pressure
 				prev_capacity: prev
 				new_capacity:  next_cap
-				reason:        reason
+				reason:        'vram_pressure'
 			}
 		}
 		c.note_healthy_step()
@@ -293,8 +287,8 @@ pub fn (mut c DynamicSlotController) evaluate(snap DynamicSlotSnapshot) DynamicS
 		}
 	}
 
-	// 2. Scale UP on demand: no static ceiling — bounded strictly by live free
-	//    VRAM, free host RAM, and free KV pages above configured reserves.
+	// 2. Scale UP on exact demand (no extras): bounded by live free VRAM, KV pages,
+	//    and the lightweight extreme host-OOM RAM guard.
 	if needed_demand > prev {
 		c.idle_steps = 0
 		if c.in_direction_cooldown(false) {
@@ -312,20 +306,21 @@ pub fn (mut c DynamicSlotController) evaluate(snap DynamicSlotSnapshot) DynamicS
 			} else {
 				u64(0)
 			}
-			vram_add := int(avail_vram / c.cfg.bytes_per_slot_vram)
-			if vram_add < max_add {
-				max_add = vram_add
+			vram_q := avail_vram / c.cfg.bytes_per_slot_vram
+			if vram_q < u64(max_add) {
+				max_add = int(vram_q)
 			}
 		}
 		if snap.total_ram_bytes > 0 && c.cfg.bytes_per_slot_ram > 0 {
+			eff_ram_reserve := effective_ram_reserve_bytes(snap.total_ram_bytes, c.cfg.ram_reserve_bytes)
 			avail_ram := if snap.free_ram_bytes > eff_ram_reserve {
 				snap.free_ram_bytes - eff_ram_reserve
 			} else {
 				u64(0)
 			}
-			ram_add := int(avail_ram / c.cfg.bytes_per_slot_ram)
-			if ram_add < max_add {
-				max_add = ram_add
+			ram_q := avail_ram / c.cfg.bytes_per_slot_ram
+			if ram_q < u64(max_add) {
+				max_add = int(ram_q)
 			}
 		}
 		if snap.pages_per_slot > 0 && snap.free_kv_pages >= 0 {
@@ -354,7 +349,7 @@ pub fn (mut c DynamicSlotController) evaluate(snap DynamicSlotSnapshot) DynamicS
 		}
 	}
 
-	// 3. Scale DOWN when surplus slots sit idle past the cooldown window.
+	// 3. Scale DOWN directly to exact need (or explicit warm floor) past idle cooldown.
 	warm := if c.cfg.warm_baseline_slots > min_s { c.cfg.warm_baseline_slots } else { min_s }
 	idle_floor := if needed_demand > warm { needed_demand } else { warm }
 	if prev > idle_floor {
@@ -369,9 +364,7 @@ pub fn (mut c DynamicSlotController) evaluate(snap DynamicSlotSnapshot) DynamicS
 		c.idle_steps++
 		cooldown := if c.cfg.idle_cooldown_steps > 0 { c.cfg.idle_cooldown_steps } else { u64(1) }
 		if c.idle_steps >= cooldown {
-			surplus := prev - idle_floor
-			drop := if surplus >= 2 { (surplus + 1) / 2 } else { 1 }
-			next_cap := if prev - drop >= idle_floor { prev - drop } else { idle_floor }
+			next_cap := idle_floor
 			c.active_slot_capacity = next_cap
 			c.idle_steps = 0
 			c.scale_down_events++
@@ -603,6 +596,58 @@ pub fn (mut s Scheduler) evaluate_dynamic_slots(waiting_jobs int, free_kv_pages 
 		pages_per_slot:   1
 	}
 	return s.apply_dynamic_slot_snapshot(snap)
+}
+
+// reclaim_idle_dynamic_slots immediately releases surplus GPU slots down to the exact
+// idle floor before OwnerLoop blocks on <-o.inbox when no jobs are active or pending.
+fn (mut o OwnerLoop) reclaim_idle_dynamic_slots() {
+	if o.sched == unsafe { nil } || !unsafe { o.sched.dynamic_slots.cfg.enabled } {
+		return
+	}
+	if o.pending.len > 0 {
+		return
+	}
+	for j in unsafe { o.sched.jobs } {
+		if !j.finished && !j.cancelled && !j.faulted {
+			return
+		}
+	}
+	cs := unsafe { o.sched.cfg_store }
+	if cs != unsafe { nil } && !unsafe { cs.snapshot().swarm_dynamic_batch_enabled } {
+		return
+	}
+	min_s := if unsafe { o.sched.dynamic_slots.cfg.min_slots } > 0 {
+		unsafe { o.sched.dynamic_slots.cfg.min_slots }
+	} else {
+		1
+	}
+	eff_min := if unsafe { o.sched.gdn_mgr.bounded_resident } && min_s < 2 { 2 } else { min_s }
+	warm := unsafe { o.sched.dynamic_slots.cfg.warm_baseline_slots }
+	floor := if warm > eff_min { warm } else { eff_min }
+	if unsafe { o.sched.active_slot_capacity() } <= floor {
+		return
+	}
+	if unsafe { o.sched.dynamic_slots.in_direction_cooldown(true) } {
+		return
+	}
+	cooldown := if unsafe { o.sched.dynamic_slots.cfg.idle_cooldown_steps } > 0 {
+		unsafe { o.sched.dynamic_slots.cfg.idle_cooldown_steps }
+	} else {
+		u64(1)
+	}
+	unsafe {
+		o.sched.dynamic_slots.idle_steps = cooldown
+	}
+	nvml_samp := o.read_nvml_sample_cached()
+	ram_avail, ram_total := o.read_host_ram_cached()
+	page_budget := o.page_budget_snapshot()
+	waiting := o.waiting.len
+	dec := unsafe {
+		o.sched.evaluate_dynamic_slots(waiting, page_budget, nvml_samp, ram_avail, ram_total)
+	}
+	if dec.action == .hold && dec.reason == 'rollback_failed' {
+		eprintln('[scheduler] ERROR: idle dynamic slot reclaim rollback failed (${dec.prev_capacity} -> ${dec.new_capacity})')
+	}
 }
 
 // apply_dynamic_slot_snapshot runs DynamicSlotController.evaluate on an

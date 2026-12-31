@@ -37,6 +37,7 @@ tests/cuda/gdn/test_gr_mix_hc_ple.cu
 tests/cuda/gdn/test_log2_splitd_euler_gdn.cu
 tests/cuda/gdn/test_math_proofs_gdn_state.cu
 tests/cuda/gdn/test_math_proofs_norm_sampler_eg2.cu
+tests/cuda/gdn/test_ple_verify_stream_iso.cu
 tests/cuda/gdn/test_sku_pthfa_gdn.cu
 tests/cuda/gemv/test_binary_factor_qr_kron.cu
 tests/cuda/gemv/test_exl3_dual_qkv_decode.cu

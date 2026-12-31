@@ -42,16 +42,13 @@ import time
 import tokenizer
 
 // resolve_lean_boot_slot_cap keeps initial boot slot allocation lean
-// (requested warm baseline <= 8 unless explicitly requested higher) instead of
-// pre-allocating dozens of idle slots upfront; slots scale UP/DOWN on the fly.
+// (exact requested batch, defaulting to 1, capped at 8 unless explicitly requested
+// higher) instead of pre-allocating idle slots upfront; slots scale on the fly.
 fn resolve_lean_boot_slot_cap(requested_batch int, resolved_max int) int {
 	if resolved_max <= 0 {
-		return if requested_batch > 0 { requested_batch } else { 4 }
+		return if requested_batch > 0 { requested_batch } else { 1 }
 	}
-	mut base := if requested_batch > 0 { requested_batch } else { 4 }
-	if base < 4 {
-		base = 4
-	}
+	mut base := if requested_batch > 0 { requested_batch } else { 1 }
 	if requested_batch <= 8 && base > 8 {
 		base = 8
 	}
@@ -829,8 +826,8 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 				exit(1)
 			}
 			// Dynamic bidirectional auto-slots: keep initial boot slot allocation lean
-			// (requested warm baseline <= 8 instead of statically pre-allocating 98 idle
-			// slots upfront). Active slots scale UP on demand and DOWN on idle/pressure.
+			// (exact requested batch, defaulting to 1, capped at 8 unless requested higher).
+			// Active slots scale to exact need on demand, idle reclaim, and VRAM pressure.
 			if should_clamp_nemochonk_boot_slots(opts.dry_run, qm.active_arch.family == .nemochonk,
 				qm.cfg.max_batch_size) {
 				planned_ceil := qm.cfg.max_batch_size
@@ -1054,7 +1051,6 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 	if qmodel_ptr != unsafe { nil } {
 		if qmodel_ptr.active_arch.family == .nemochonk {
 			mut qptr := qmodel_ptr
-			warm_base := resolve_lean_boot_slot_cap(snap.max_batch_size, snap.max_batch_size)
 			vram_res := if snap.vram_reserve_gib > 0.0 {
 				u64(snap.vram_reserve_gib * 1024.0 * 1024.0 * 1024.0)
 			} else {
@@ -1063,7 +1059,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 			handler.sched.configure_dynamic_slots(sched_core.DynamicSlotConfig{
 				enabled:             snap.swarm_dynamic_batch_enabled
 				min_slots:           1
-				warm_baseline_slots: warm_base
+				warm_baseline_slots: 0
 				idle_cooldown_steps: 64
 				vram_reserve_bytes:  vram_res
 			})

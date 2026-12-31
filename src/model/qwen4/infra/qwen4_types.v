@@ -265,89 +265,97 @@ pub mut:
 
 pub struct KvRuntimeBuffers {
 pub mut:
-	k_nvfp4               voidptr
-	k_scales_e4m3         voidptr
-	k_mean_fp16           voidptr
-	v_nvfp4               voidptr
-	v_scales_e4m3         voidptr
-	sealkv_fp16           voidptr
-	qsa_k_pooled          voidptr
-	qsa_topk_indices      &i32 = unsafe { nil }
-	page_fp16_slot        &i32 = unsafe { nil }
-	fp16_ring             []i32
-	hydragen_active       bool
-	hydragen_shared_pages int
-	hydragen_shared_len   int
-	hydragen_seq_lens     []int
-	hydragen_scratch      voidptr
-	hydragen_scratch_cap  u64
-	fp16_slab             []i32
-	fp16_slab_pos         int
-	d_seal_ids            &i32 = unsafe { nil }
-	mirror_pending        bool
-	mirror_page           int = -1
-	mirror_phys           int = -1
-	mirror_slot           int = -1
-	mirror_pending_pages  []int
-	mirror_pending_phys   []int
-	mirror_pending_slots  []int
-	d_positions           &i32 = unsafe { nil }
-	d_rope_positions      &i32 = unsafe { nil }
-	d_seqlens             &i32 = unsafe { nil }
-	d_block_table         &i32 = unsafe { nil }
-	d_slots               &i32 = unsafe { nil }
-	last_md_bsz           int
-	last_bt_hash          u64
-	last_slot_hash        u64
-	last_bt_dst_ptr       u64
-	max_blocks            int = 4096
-	qsa_cr                int = 16
-	qsa_topk              int = 64
-	kv_num_layers         int = 1
-	layer_k_stride        u64
-	layer_ks_stride       u64
-	layer_km_stride       u64
-	layer_v_stride        u64
-	layer_vs_stride       u64
-	layer_qsa_stride      u64
-	layer_sk_stride       u64
-	photon_k_coarse       voidptr
-	photon_v_coarse       voidptr
-	photon_coarse_cap     u64
-	photon_coarse_stride  u64
-	photon_coarse_len     []int
-	photon_owner_slot     int = -1
-	flat_kv_k_buf         voidptr
-	flat_kv_v_buf         voidptr
-	flat_kv_cap           u64
-	d_uniprefill_scores   &f32 = unsafe { nil }
-	uniprefill_scores_cap u64
-	mrope_pos_t           &i32 = unsafe { nil }
-	mrope_pos_h           &i32 = unsafe { nil }
-	mrope_pos_w           &i32 = unsafe { nil }
-	mrope_cap             u64
-	mrope_active          bool
-	rope_pos_active       bool
-	qsa_pooled_valid      []bool
-	qsa_batch_valid       bool = true
-	qsa_idx_k_blocks      voidptr
-	qsa_idx_scores        &f32 = unsafe { nil }
-	qsa_idx_recency       &i32 = unsafe { nil }
-	qsa_idx_cap           u64
-	qsa_idx_max_blocks    int
-	specache_codes_2bit   &u8 = unsafe { nil }
-	specache_scale_zero   voidptr
-	specache_scores       &f32 = unsafe { nil }
-	specache_cap_pages    int
-	photon_fine_k_ring    voidptr
-	photon_fine_v_ring    voidptr
-	photon_fine_cap       u64
-	photon_tail_cap       int
-	pillar_ema_scores     &f32 = unsafe { nil }
-	pillar_topk_pages     &i32 = unsafe { nil }
-	pillar_cap_pages      int
-	srh_head_scores       &f32 = unsafe { nil }
-	srh_cap               int
+	k_nvfp4                       voidptr
+	k_scales_e4m3                 voidptr
+	k_mean_fp16                   voidptr
+	v_nvfp4                       voidptr
+	v_scales_e4m3                 voidptr
+	sealkv_fp16                   voidptr
+	qsa_k_pooled                  voidptr
+	qsa_topk_indices              &i32 = unsafe { nil }
+	page_fp16_slot                &i32 = unsafe { nil }
+	fp16_ring                     []i32
+	hydragen_active               bool
+	hydragen_shared_pages         int
+	hydragen_shared_len           int
+	hydragen_seq_lens             []int
+	hydragen_scratch              voidptr
+	hydragen_scratch_cap          u64
+	fp16_slab                     []i32
+	fp16_slab_pos                 int
+	d_seal_ids                    &i32 = unsafe { nil }
+	mirror_pending                bool
+	mirror_page                   int = -1
+	mirror_phys                   int = -1
+	mirror_slot                   int = -1
+	mirror_pending_pages          []int
+	mirror_pending_phys           []int
+	mirror_pending_slots          []int
+	d_positions                   &i32 = unsafe { nil }
+	d_rope_positions              &i32 = unsafe { nil }
+	d_seqlens                     &i32 = unsafe { nil }
+	d_block_table                 &i32 = unsafe { nil }
+	d_slots                       &i32 = unsafe { nil }
+	last_md_bsz                   int
+	last_bt_hash                  u64
+	last_slot_hash                u64
+	last_bt_dst_ptr               u64
+	max_blocks                    int = 4096
+	qsa_cr                        int = 16
+	qsa_topk                      int = 64
+	kv_num_layers                 int = 1
+	layer_k_stride                u64
+	layer_ks_stride               u64
+	layer_km_stride               u64
+	layer_v_stride                u64
+	layer_vs_stride               u64
+	layer_qsa_stride              u64
+	layer_sk_stride               u64
+	photon_k_coarse               voidptr
+	photon_v_coarse               voidptr
+	photon_coarse_cap             u64
+	photon_coarse_stride          u64
+	photon_coarse_len             []int
+	photon_owner_slot             int = -1
+	flat_kv_k_buf                 voidptr
+	flat_kv_v_buf                 voidptr
+	flat_kv_cap                   u64
+	d_uniprefill_scores           &f32 = unsafe { nil }
+	uniprefill_scores_cap         u64
+	mrope_pos_t                   &i32 = unsafe { nil }
+	mrope_pos_h                   &i32 = unsafe { nil }
+	mrope_pos_w                   &i32 = unsafe { nil }
+	mrope_cap                     u64
+	mrope_active                  bool
+	rope_pos_active               bool
+	qsa_pooled_valid              []bool
+	qsa_batch_valid               bool = true
+	qsa_idx_k_blocks              voidptr
+	qsa_idx_scores                &f32 = unsafe { nil }
+	qsa_idx_recency               &i32 = unsafe { nil }
+	qsa_idx_cap                   u64
+	qsa_idx_max_blocks            int
+	specache_codes_2bit           &u8 = unsafe { nil }
+	specache_scale_zero           voidptr
+	specache_scores               &f32 = unsafe { nil }
+	specache_cap_pages            int
+	photon_fine_k_ring            voidptr
+	photon_fine_v_ring            voidptr
+	photon_fine_cap               u64
+	photon_fine_layer_stride      u64
+	photon_tail_cap               int
+	photon_lse_total              &f32 = unsafe { nil }
+	photon_lse_cap                u64
+	photon_lse_layer_stride       u64
+	photon_log_m_eff              &f32 = unsafe { nil }
+	photon_log_m_eff_cap          u64
+	photon_log_m_eff_stride       u64
+	photon_log_m_eff_valid_chunks []int
+	pillar_ema_scores             &f32 = unsafe { nil }
+	pillar_topk_pages             &i32 = unsafe { nil }
+	pillar_cap_pages              int
+	srh_head_scores               &f32 = unsafe { nil }
+	srh_cap                       int
 }
 
 pub struct AsyncAttnState {
@@ -554,26 +562,26 @@ pub type ModelTopLogprob = contracts.ModelTopLogprob
 
 pub struct ForwardResult {
 pub:
-	next_tokens            []i32
-	logprobs               []f32
-	top_logprobs           [][]ModelTopLogprob
-	candidate_logits       []f32
-	batch_candidate_logits [][]f32
-	leviathan_used         bool
-	leviathan_accepted     int
-	leviathan_bonus        i32
-	layers_executed        int
-	gdn_steps              int
-	qsa_steps              int
-	moe_steps              int
-	gr_mix_steps           int
-	loop_passes_run        int
-	graph_bucket           int
-	graph_replayed         bool
-	ple_hits               u64
-	ple_reads              u64
+	next_tokens             []i32
+	logprobs                []f32
+	top_logprobs            [][]ModelTopLogprob
+	candidate_logits        []f32
+	batch_candidate_logits  [][]f32
+	leviathan_used          bool
+	leviathan_accepted      int
+	leviathan_bonus         i32
+	layers_executed         int
+	gdn_steps               int
+	qsa_steps               int
+	moe_steps               int
+	gr_mix_steps            int
+	loop_passes_run         int
+	graph_bucket            int
+	graph_replayed          bool
+	ple_hits                u64
+	ple_reads               u64
 	routed_experts_by_layer [][]int
-	trace_ops              []string
+	trace_ops               []string
 }
 
 pub struct MtpDraftResult {
@@ -752,10 +760,10 @@ pub:
 	mtp_fp8                bool = true
 	mtp_shortlist_disabled bool
 	mtp_subvocab_disabled  bool
-	mtp_subvocab_cap       int = 3072
+	mtp_subvocab_cap       int  = 3072
 	mtp_ring_enabled       bool = true
 	mtp_coprune_enabled    bool = true
-	mtp_coprune_k_min      int = 4
+	mtp_coprune_k_min      int  = 4
 	lmhead_pruned_disabled bool
 	treewy_enabled         bool = true
 	unwrite_enabled        bool = true
@@ -808,25 +816,25 @@ pub mut:
 // Callback bridges preventing model/qwen4/runtime from importing model/nemochonk.
 pub struct NcArenaHooks {
 pub mut:
-	is_loaded          fn () bool = unsafe { nil }
-	max_slots          fn () int = unsafe { nil }
-	set_max_slots      fn (n int) = unsafe { nil }
-	dsa_kv_cap         fn () int = unsafe { nil }
-	dsa_kv_lens        fn () []int = unsafe { nil }
-	set_dsa_kv_cap     fn (cap int) = unsafe { nil }
-	invalidate_graphs  fn () = unsafe { nil }
-	invalidate_mtp     fn () = unsafe { nil }
+	is_loaded         fn () bool   = unsafe { nil }
+	max_slots         fn () int    = unsafe { nil }
+	set_max_slots     fn (n int)   = unsafe { nil }
+	dsa_kv_cap        fn () int    = unsafe { nil }
+	dsa_kv_lens       fn () []int  = unsafe { nil }
+	set_dsa_kv_cap    fn (cap int) = unsafe { nil }
+	invalidate_graphs fn ()        = unsafe { nil }
+	invalidate_mtp    fn ()        = unsafe { nil }
 }
 
 pub struct NcSlotHooks {
 pub mut:
-	is_loaded           fn () bool = unsafe { nil }
-	max_slots           fn () int = unsafe { nil }
-	stage_valid_lens    fn () (int, int) = unsafe { nil }
-	is_slot_staged      fn (sid int) bool = unsafe { nil }
-	is_slot_strided     fn (sid int) bool = unsafe { nil }
-	saved_dsa_kv_len    fn (sid int) int = unsafe { nil }
-	commit_verify_slot  fn (sid int, keep_n int, base_pos int) ! = unsafe { nil }
+	is_loaded          fn () bool                               = unsafe { nil }
+	max_slots          fn () int                                = unsafe { nil }
+	stage_valid_lens   fn () (int, int)                         = unsafe { nil }
+	is_slot_staged     fn (sid int) bool                        = unsafe { nil }
+	is_slot_strided    fn (sid int) bool                        = unsafe { nil }
+	saved_dsa_kv_len   fn (sid int) int                         = unsafe { nil }
+	commit_verify_slot fn (sid int, keep_n int, base_pos int) ! = unsafe { nil }
 }
 
 pub const act_mib = u64(1024 * 1024)

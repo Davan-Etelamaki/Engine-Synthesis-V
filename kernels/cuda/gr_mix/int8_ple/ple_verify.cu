@@ -1,25 +1,75 @@
 #include "gr_mix/batch_fp16/gr_mix_common.cuh"
 #include "common/es_pdl.cuh"
+#include <climits>
+#include <cstdint>
 
 namespace {
 
-constexpr int PLE_VERIFY_STATIC_MAX_ELEMS = 64 * 16384;
-__device__ alignas(16) float g_ple_verify_gn[PLE_VERIFY_STATIC_MAX_ELEMS];
-
-struct PleVerifyBuf {
+struct PleVerifyPool {
     std::mutex mu;
-    float* dev_ptr = nullptr;
-    size_t cap_elems = 0;
-    bool active_dynamic = false;
+    es_internal::EsStreamBufSlot slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams] = {};
+    es_internal::EsRetiredBuf* retired[es_internal::kEsMaxDevices] = {};
 };
 
-static PleVerifyBuf& ple_verify_buf() {
-    static PleVerifyBuf* b = new PleVerifyBuf[16]();
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
-        dev = 0;
+// Intentionally leak-on-exit (no static destructor CUDA runtime calls) to avoid
+// static-destruction-order crashes after CUDA driver shutdown; per-(dev, stream)
+// allocations are reclaimed automatically via es_register_stream_buf_pool().
+static PleVerifyPool& ple_verify_pool() {
+    static PleVerifyPool* p = new PleVerifyPool();
+    return *p;
+}
+
+static bool ple_checked_mul_sz(size_t a, size_t b, size_t* out) {
+    if (a != 0 && b > SIZE_MAX / a) {
+        return false;
     }
-    return b[dev];
+    *out = a * b;
+    return true;
+}
+
+static bool ple_checked_add_sz(size_t a, size_t b, size_t* out) {
+    if (a > SIZE_MAX - b) {
+        return false;
+    }
+    *out = a + b;
+    return true;
+}
+
+static float* get_ple_verify_gn_buf(size_t need_elems, bool zero_on_alloc, cudaStream_t stream) {
+    PleVerifyPool& pool = ple_verify_pool();
+    return es_internal::es_get_stream_buf_slot<float>(
+        pool.slots, pool.retired, pool.mu, nullptr, 0u, need_elems, zero_on_alloc, stream);
+}
+
+static float* lookup_ple_verify_gn_buf(
+    size_t min_elems, cudaStream_t stream, size_t* out_cap_elems = nullptr)
+{
+    if (out_cap_elems) *out_cap_elems = 0;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= es_internal::kEsMaxDevices) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    bool capturing = false;
+    if (!es_internal::es_stream_capture_query(stream, &capturing)) {
+        return nullptr;
+    }
+    PleVerifyPool& pool = ple_verify_pool();
+    std::lock_guard<std::mutex> lock(pool.mu);
+    for (int i = 0; i < es_internal::kEsMaxStreams; ++i) {
+        es_internal::EsStreamBufSlot& sl = pool.slots[dev][i];
+        if (sl.valid && sl.stream == stream) {
+            if (sl.ptr != nullptr && sl.cap >= min_elems) {
+                if (capturing) {
+                    sl.pinned_by_graph = true;
+                }
+                if (out_cap_elems) *out_cap_elems = sl.cap;
+                return static_cast<float*>(sl.ptr);
+            }
+            return nullptr;
+        }
+    }
+    return nullptr;
 }
 
 template <bool TREE_MODE = false>
@@ -49,10 +99,16 @@ __global__ void ple_inject_verify_f32_kernel(
     __shared__ int32_t sh_tap_node[16];
     __shared__ int32_t sh_tap_hist[16];
     int h = (int)blockIdx.x;
-    if (h >= hc_mult) return;
+    if (h >= hc_mult) {
+        gr_pdl_trigger();
+        return;
+    }
     int r_start = (gridDim.y > 1) ? (int)blockIdx.y : 0;
     int r_end = (gridDim.y > 1) ? (r_start + 1) : rows;
-    if (r_start >= rows) return;
+    if (r_start >= rows) {
+        gr_pdl_trigger();
+        return;
+    }
 
     int tid = (int)threadIdx.x;
     int num_warps = (blockDim.x + 31) >> 5;
@@ -60,8 +116,11 @@ __global__ void ple_inject_verify_f32_kernel(
     int base = h * hidden_dim;
     int win = (conv_k > 1 && dilation > 0) ? (conv_k - 1) * dilation : 0;
     float gate_scale = rsqrtf((float)hidden_dim);
-    float* verify_gn = verify_gn_ext ? verify_gn_ext : g_ple_verify_gn;
-    gr_pdl_wait();
+    float* verify_gn = verify_gn_ext;
+    if (!verify_gn) {
+        gr_pdl_trigger();
+        return;
+    }
 
     const bool vec4_ok = ((hidden_dim & 3) == 0) &&
                          ((((uintptr_t)streams_f32) & 15) == 0) &&
@@ -278,13 +337,17 @@ __global__ __launch_bounds__(256) void ple_commit_verify_f32_kernel(
     int32_t conv_win,
     int32_t hc_hidden,
     int32_t row_offset,
-    const int32_t* __restrict__ d_accept_path = nullptr)
+    const int32_t* __restrict__ d_accept_path = nullptr,
+    int32_t verify_gn_rows = 0)
 {
     es_internal::es_pdl_wait();
     int tid = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
     int stride = (int)gridDim.x * (int)blockDim.x;
-    const float* verify_gn = verify_gn_ext ? verify_gn_ext : g_ple_verify_gn;
-    gr_pdl_wait();
+    const float* verify_gn = verify_gn_ext;
+    if (!verify_gn && keep_n > 0) {
+        gr_pdl_trigger();
+        return;
+    }
 
     bool vec4_ok = ((hc_hidden & 3) == 0) &&
                    ((reinterpret_cast<uintptr_t>(conv_state) & 15) == 0) &&
@@ -301,6 +364,11 @@ __global__ __launch_bounds__(256) void ple_commit_verify_f32_kernel(
                 } else {
                     int idx = src - conv_win;
                     int node = PATH_MODE ? d_accept_path[idx] : idx;
+                    if constexpr (PATH_MODE) {
+                        if (node < 0 || node >= verify_gn_rows) {
+                            continue;
+                        }
+                    }
                     v = reinterpret_cast<const float4*>(verify_gn + (int64_t)(row_offset + node) * hc_hidden)[c4];
                 }
                 reinterpret_cast<float4*>(conv_state + (int64_t)t * hc_hidden)[c4] = v;
@@ -316,6 +384,11 @@ __global__ __launch_bounds__(256) void ple_commit_verify_f32_kernel(
                 } else {
                     int idx = src - conv_win;
                     int node = PATH_MODE ? d_accept_path[idx] : idx;
+                    if constexpr (PATH_MODE) {
+                        if (node < 0 || node >= verify_gn_rows) {
+                            continue;
+                        }
+                    }
                     v = verify_gn[(int64_t)(row_offset + node) * hc_hidden + c];
                 }
                 conv_state[(int64_t)t * hc_hidden + c] = v;
@@ -335,33 +408,16 @@ es_status_t es_ple_prealloc_verify(
     if (max_rows <= 0 || hc_hidden <= 0) {
         return ES_ERR_INVALID_ARG;
     }
-    size_t need_elems = (size_t)max_rows * (size_t)hc_hidden;
-    if (need_elems <= (size_t)PLE_VERIFY_STATIC_MAX_ELEMS) {
-        return ES_OK;
+    size_t need_elems = 0;
+    size_t need_bytes = 0;
+    if (!ple_checked_mul_sz((size_t)max_rows, (size_t)hc_hidden, &need_elems) ||
+        !ple_checked_mul_sz(need_elems, sizeof(float), &need_bytes)) {
+        return ES_ERR_INVALID_ARG;
     }
+    (void)need_bytes;
     cudaStream_t cu_stream = (cudaStream_t)stream;
-    PleVerifyBuf& vb = ple_verify_buf();
-    std::lock_guard<std::mutex> lock(vb.mu);
-    if (vb.dev_ptr && vb.cap_elems >= need_elems) {
-        return ES_OK;
-    }
-    if (gr_stream_is_capturing(cu_stream)) {
-        return ES_ERR_CUDA;
-    }
-    if (vb.dev_ptr) {
-        cudaStreamSynchronize(cu_stream);
-        cudaFree(vb.dev_ptr);
-        vb.dev_ptr = nullptr;
-        vb.cap_elems = 0;
-    }
-    void* ptr = nullptr;
-    if (cudaMalloc(&ptr, need_elems * sizeof(float)) != cudaSuccess) {
-        cudaGetLastError();
-        return ES_ERR_CUDA;
-    }
-    vb.dev_ptr = reinterpret_cast<float*>(ptr);
-    vb.cap_elems = need_elems;
-    return ES_OK;
+    float* ptr = get_ple_verify_gn_buf(need_elems, true, cu_stream);
+    return ptr != nullptr ? ES_OK : ES_ERR_CUDA;
 }
 
 static es_status_t es_ple_inject_verify_impl(
@@ -373,51 +429,58 @@ static es_status_t es_ple_inject_verify_impl(
     const int32_t* d_parent_idx,
     es_stream_t stream)
 {
-    if (!streams_f32 || !key_f16 || !val_f16 || hidden_dim <= 0 || hc_mult <= 0 || max_slots <= 0 || bsz <= 0) {
+    if (!streams_f32 || !key_f16 || !val_f16 ||
+        hidden_dim <= 0 || hc_mult <= 0 || max_slots <= 0 || bsz <= 0 || rows < 0) {
         return ES_ERR_INVALID_ARG;
     }
-    if (rows <= 0) return ES_OK;
-    cudaStream_t cu_stream = (cudaStream_t)stream;
+    if (rows == 0) return ES_OK;
+    if (conv_k > 1 && dilation > 0 &&
+        (int64_t)(conv_k - 1) * (int64_t)dilation > (int64_t)INT32_MAX) {
+        return ES_ERR_INVALID_ARG;
+    }
 
-    size_t need_elems = (size_t)bsz * (size_t)rows * (size_t)hc_mult * (size_t)hidden_dim;
-    float* verify_gn_ext = nullptr;
-    {
-        PleVerifyBuf& vb = ple_verify_buf();
-        std::lock_guard<std::mutex> lock(vb.mu);
-        if (need_elems <= (size_t)PLE_VERIFY_STATIC_MAX_ELEMS) {
-            vb.active_dynamic = false;
-            verify_gn_ext = nullptr;
-        } else {
-            if (!vb.dev_ptr || vb.cap_elems < need_elems) {
-                if (gr_stream_is_capturing(cu_stream)) {
-                    return ES_ERR_CUDA;
-                }
-                if (vb.dev_ptr) {
-                    cudaStreamSynchronize(cu_stream);
-                    cudaFree(vb.dev_ptr);
-                    vb.dev_ptr = nullptr;
-                    vb.cap_elems = 0;
-                }
-                void* ptr = nullptr;
-                if (cudaMalloc(&ptr, need_elems * sizeof(float)) != cudaSuccess) {
-                    cudaGetLastError();
-                    return ES_ERR_CUDA;
-                }
-                vb.dev_ptr = reinterpret_cast<float*>(ptr);
-                vb.cap_elems = need_elems;
-            }
-            vb.active_dynamic = true;
-            verify_gn_ext = vb.dev_ptr;
+    size_t hc_hidden_sz = 0;
+    size_t total_rows_sz = 0;
+    size_t need_elems = 0;
+    size_t need_bytes = 0;
+    if (!ple_checked_mul_sz((size_t)hc_mult, (size_t)hidden_dim, &hc_hidden_sz) ||
+        hc_hidden_sz > (size_t)INT32_MAX ||
+        !ple_checked_mul_sz((size_t)bsz, (size_t)rows, &total_rows_sz) ||
+        total_rows_sz > (size_t)INT32_MAX ||
+        !ple_checked_mul_sz(total_rows_sz, hc_hidden_sz, &need_elems) ||
+        !ple_checked_mul_sz(need_elems, sizeof(float), &need_bytes)) {
+        return ES_ERR_INVALID_ARG;
+    }
+    (void)need_bytes;
+
+    int win = (conv_k > 1 && dilation > 0) ? (conv_k - 1) * dilation : 0;
+    if (conv_state != nullptr && win > 0) {
+        size_t slot_win_sz = 0;
+        size_t slot_st_sz = 0;
+        if (!ple_checked_mul_sz((size_t)max_slots, (size_t)win, &slot_win_sz) ||
+            !ple_checked_mul_sz(slot_win_sz, hc_hidden_sz, &slot_st_sz) ||
+            slot_st_sz > (size_t)INT64_MAX) {
+            return ES_ERR_INVALID_ARG;
         }
+    }
+    bool has_conv_state_dep = (conv1d_w != nullptr && conv_k > 0 && conv_state != nullptr && win > 0);
+    unsigned grid_y = has_conv_state_dep ? 1u : (unsigned)rows;
+    unsigned grid_z = (unsigned)bsz;
+    if (grid_y > 65535u || grid_z > 65535u) {
+        return ES_ERR_INVALID_ARG;
+    }
+
+    cudaStream_t cu_stream = (cudaStream_t)stream;
+    float* verify_gn_ext = get_ple_verify_gn_buf(need_elems, true, cu_stream);
+    if (!verify_gn_ext) {
+        return ES_ERR_CUDA;
     }
 
     int threads = 256;
     if (hidden_dim < threads) {
         threads = ((hidden_dim + 31) / 32) * 32;
     }
-    int win = (conv_k > 1 && dilation > 0) ? (conv_k - 1) * dilation : 0;
-    bool has_conv_state_dep = (conv1d_w != nullptr && conv_k > 0 && conv_state != nullptr && win > 0);
-    dim3 grid((unsigned)hc_mult, has_conv_state_dep ? 1u : (unsigned)rows, (unsigned)bsz);
+    dim3 grid((unsigned)hc_mult, grid_y, grid_z);
     cudaError_t err = cudaSuccess;
     if (d_parent_idx != nullptr) {
         err = launch_kernel_pdl(
@@ -504,22 +567,33 @@ es_status_t es_ple_commit_verify_offset_f32(
     }
     if (conv_win == 0) return ES_OK;
 
+    size_t keep_plus_win = 0;
+    size_t total_rows = 0;
+    size_t need_elems = 0;
+    size_t need_bytes = 0;
+    if (!ple_checked_add_sz((size_t)keep_n, (size_t)conv_win, &keep_plus_win) ||
+        keep_plus_win > (size_t)INT32_MAX ||
+        !ple_checked_add_sz((size_t)row_offset, (size_t)keep_n, &total_rows) ||
+        total_rows > (size_t)INT32_MAX ||
+        !ple_checked_mul_sz(total_rows, (size_t)hc_hidden, &need_elems) ||
+        !ple_checked_mul_sz(need_elems, sizeof(float), &need_bytes)) {
+        return ES_ERR_INVALID_ARG;
+    }
+    (void)need_bytes;
+
+    cudaStream_t cu_stream = (cudaStream_t)stream;
     const float* verify_gn_ext = nullptr;
-    {
-        PleVerifyBuf& vb = ple_verify_buf();
-        std::lock_guard<std::mutex> lock(vb.mu);
-        const bool use_static =
-            !vb.active_dynamic &&
-            ((size_t)(row_offset + keep_n) * (size_t)hc_hidden <= (size_t)PLE_VERIFY_STATIC_MAX_ELEMS);
-        if (!use_static && vb.dev_ptr != nullptr) {
-            verify_gn_ext = vb.dev_ptr;
+    if (keep_n > 0) {
+        verify_gn_ext = lookup_ple_verify_gn_buf(need_elems, cu_stream);
+        if (!verify_gn_ext) {
+            return ES_ERR_CUDA;
         }
     }
 
     return launch_kernel_pdl(
-               ple_commit_verify_f32_kernel<false>, dim3(4u), dim3(256u), 0, (cudaStream_t)stream,
+               ple_commit_verify_f32_kernel<false>, dim3(4u), dim3(256u), 0, cu_stream,
                (float*)conv_state_dev, (const float*)stage_conv_state_dev, verify_gn_ext,
-               keep_n, conv_win, hc_hidden, row_offset, (const int32_t*)nullptr) == cudaSuccess
+               keep_n, conv_win, hc_hidden, row_offset, (const int32_t*)nullptr, 0) == cudaSuccess
                ? ES_OK : ES_ERR_CUDA;
 }
 
@@ -545,19 +619,33 @@ es_status_t es_ple_commit_verify_path_f32(
     }
     if (conv_win == 0) return ES_OK;
 
+    size_t keep_plus_win = 0;
+    size_t min_elems = 0;
+    size_t min_bytes = 0;
+    if (!ple_checked_add_sz((size_t)keep_n, (size_t)conv_win, &keep_plus_win) ||
+        keep_plus_win > (size_t)INT32_MAX ||
+        !ple_checked_mul_sz((size_t)keep_n, (size_t)hc_hidden, &min_elems) ||
+        !ple_checked_mul_sz(min_elems, sizeof(float), &min_bytes)) {
+        return ES_ERR_INVALID_ARG;
+    }
+    (void)min_bytes;
+
+    cudaStream_t cu_stream = (cudaStream_t)stream;
     const float* verify_gn_ext = nullptr;
-    {
-        PleVerifyBuf& vb = ple_verify_buf();
-        std::lock_guard<std::mutex> lock(vb.mu);
-        if (vb.active_dynamic) {
-            verify_gn_ext = vb.dev_ptr;
+    size_t cap_elems = 0;
+    if (keep_n > 0) {
+        verify_gn_ext = lookup_ple_verify_gn_buf(min_elems, cu_stream, &cap_elems);
+        if (!verify_gn_ext) {
+            return ES_ERR_CUDA;
         }
     }
+    size_t cap_rows_sz = (keep_n > 0) ? (cap_elems / (size_t)hc_hidden) : 0u;
+    int32_t verify_gn_rows = (cap_rows_sz > (size_t)INT32_MAX) ? INT32_MAX : (int32_t)cap_rows_sz;
 
     return launch_kernel_pdl(
-               ple_commit_verify_f32_kernel<true>, dim3(4u), dim3(256u), 0, (cudaStream_t)stream,
+               ple_commit_verify_f32_kernel<true>, dim3(4u), dim3(256u), 0, cu_stream,
                (float*)conv_state_dev, (const float*)stage_conv_state_dev, verify_gn_ext,
-               keep_n, conv_win, hc_hidden, 0, d_accept_path) == cudaSuccess
+               keep_n, conv_win, hc_hidden, 0, d_accept_path, verify_gn_rows) == cudaSuccess
                ? ES_OK : ES_ERR_CUDA;
 }
 

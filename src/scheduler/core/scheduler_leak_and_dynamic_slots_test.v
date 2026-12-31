@@ -191,7 +191,7 @@ fn test_dynamic_slots_bidirectional_scale_up_and_down_idle_and_pressure() {
 	assert sched.gdn_mgr.max_slots == 120
 	assert sched.gdn_mgr.free_ids.len == 120
 
-	// 2. Scale DOWN immediately under VRAM pressure (respecting active_jobs floor).
+	// 2. Scale DOWN directly in 1 exact step under VRAM pressure (respecting active_jobs floor).
 	dec_vram_p := sched.apply_dynamic_slot_snapshot(DynamicSlotSnapshot{
 		active_jobs:      6
 		waiting_jobs:     0
@@ -203,10 +203,9 @@ fn test_dynamic_slots_bidirectional_scale_up_and_down_idle_and_pressure() {
 		pages_per_slot:   1
 	})
 	assert dec_vram_p.action == .scale_down_pressure
-	assert dec_vram_p.new_capacity < 120
-	assert dec_vram_p.new_capacity >= 6
+	assert dec_vram_p.new_capacity == 6
 
-	// 3. Scale DOWN immediately under host-RAM pressure (>85% used).
+	// 3. Host RAM tightness NEVER shrinks GPU slots.
 	prev_cap := sched.active_slot_capacity()
 	dec_ram_p := sched.apply_dynamic_slot_snapshot(DynamicSlotSnapshot{
 		active_jobs:      2
@@ -218,13 +217,26 @@ fn test_dynamic_slots_bidirectional_scale_up_and_down_idle_and_pressure() {
 		free_kv_pages:    200
 		pages_per_slot:   1
 	})
-	assert dec_ram_p.action == .scale_down_pressure
-	assert dec_ram_p.new_capacity < prev_cap
-	assert dec_ram_p.new_capacity >= 2
+	assert dec_ram_p.action == .hold
+	assert dec_ram_p.reason == 'steady'
+	assert dec_ram_p.new_capacity == prev_cap
+	dec_ram_p2 := sched.apply_dynamic_slot_snapshot(DynamicSlotSnapshot{
+		active_jobs:      2
+		waiting_jobs:     0
+		free_vram_bytes:  u64(48) * 1024 * 1024 * 1024
+		total_vram_bytes: u64(96) * 1024 * 1024 * 1024
+		free_ram_bytes:   u64(8) * 1024 * 1024 * 1024
+		total_ram_bytes:  u64(128) * 1024 * 1024 * 1024
+		free_kv_pages:    200
+		pages_per_slot:   1
+	})
+	assert dec_ram_p2.action == .hold
+	assert dec_ram_p2.reason == 'steady'
+	assert dec_ram_p2.new_capacity == prev_cap
 
-	// 4. Scale DOWN on idle cooldown all the way back to warm_baseline_slots (4).
+	// 4. Scale DOWN on idle cooldown directly to exact floor (warm_baseline_slots = 4) in 1 step.
 	mut idle_downs := 0
-	for _ in 0 .. 40 {
+	for _ in 0 .. 4 {
 		dec_idle := sched.apply_dynamic_slot_snapshot(DynamicSlotSnapshot{
 			active_jobs:      0
 			waiting_jobs:     0
@@ -242,7 +254,7 @@ fn test_dynamic_slots_bidirectional_scale_up_and_down_idle_and_pressure() {
 			break
 		}
 	}
-	assert idle_downs > 0
+	assert idle_downs == 1
 	assert sched.active_slot_capacity() == 4
 	assert sched.gdn_mgr.max_slots == 4
 	assert sched.gdn_mgr.free_ids.len == 4
@@ -266,13 +278,13 @@ fn test_dynamic_slots_bidirectional_scale_up_and_down_idle_and_pressure() {
 	dec_eval_down := sched.evaluate_dynamic_slots(0, 200, nvml_tight, u64(64) * 1024 * 1024 * 1024,
 		u64(128) * 1024 * 1024 * 1024)
 	assert dec_eval_down.action == .scale_down_pressure
-	assert dec_eval_down.new_capacity < 10
+	assert dec_eval_down.new_capacity == 1
 
 	// 6. Verify metrics & Prometheus telemetry reflect bidirectional scaling.
 	m := sched.metrics()
 	assert m.active_slot_capacity == dec_eval_down.new_capacity
 	assert m.dynamic_slot_scale_ups == 3
-	assert m.dynamic_slot_scale_downs >= 4
+	assert m.dynamic_slot_scale_downs == 3
 	assert sched.spec_ctrl.session_patterns.ingest_turn('prom_sess', [u32(10), 20, 30, 40], 1000)
 	draft := sched.spec_ctrl.session_patterns.query('prom_sess', [u32(10), 20], 2, 0.5, 1001, []u32{})
 	assert draft == [u32(30), 40]
@@ -282,7 +294,7 @@ fn test_dynamic_slots_bidirectional_scale_up_and_down_idle_and_pressure() {
 	assert prom.contains('es_session_pattern_ingest_tokens_total 4\n')
 	assert prom.contains('es_session_pattern_queries_total 1\n')
 	assert prom.contains('es_session_pattern_hits_total 1\n')
-	assert probe.history.len >= 7
+	assert probe.history.len == 6
 }
 
 fn test_scheduler_slot_release_and_aux_resize_hooks() {

@@ -1,6 +1,7 @@
 module openai
 
 import crypto.sha256
+import json2
 import math
 import strings
 import sync
@@ -382,8 +383,8 @@ fn s1_canonical_body_hash(canonical_body string) string {
 }
 
 fn s1_idem_entry_bytes(key string, e SystemOneIdemEntry) i64 {
-	return i64(key.len) + i64(e.body_hash.len) + i64(e.response_body.len) + i64(e.request_id.len)
-		+ i64(128)
+	return i64(key.len) + i64(e.body_hash.len) + i64(e.response_body.len) + i64(e.request_id.len) +
+		i64(128)
 }
 
 fn (mut st SystemOneIdemStore) evict_unlocked(now_sec i64) {
@@ -538,4 +539,104 @@ pub fn (mut st SystemOneIdemStore) release(key string) {
 		st.entries.delete(key)
 		st.order = st.order.filter(it != key)
 	}
+}
+
+// ===== Extraction Request Field Validators =====
+
+fn truncate_s1_key(k string) string {
+	if k.len <= 64 {
+		return k
+	}
+	mut cut := 64
+	for cut > 0 && (k[cut] & 0xc0) == 0x80 {
+		cut--
+	}
+	return '${k[..cut]}...'
+}
+
+fn ascii_uint(s string, start int, n int) int {
+	if start < 0 || start + n > s.len {
+		return -1
+	}
+	mut v := 0
+	for i := start; i < start + n; i++ {
+		if s[i] < `0` || s[i] > `9` {
+			return -1
+		}
+		v = v * 10 + int(s[i] - `0`)
+	}
+	return v
+}
+
+fn is_valid_s1_reference_date(rd string) bool {
+	if rd.len < 10 || rd.len > 35 || rd[4] != `-` || rd[7] != `-` {
+		return false
+	}
+	y := ascii_uint(rd, 0, 4)
+	m := ascii_uint(rd, 5, 2)
+	d := ascii_uint(rd, 8, 2)
+	leap := (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+	max_days := [0, 31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+	if y < 1 || m < 1 || m > 12 || d < 1 || d > max_days[m] {
+		return false
+	}
+	if rd.len == 10 {
+		return true
+	}
+	if rd.len < 19 || rd[10] != `T` || rd[13] != `:` || rd[16] != `:` {
+		return false
+	}
+	hh := ascii_uint(rd, 11, 2)
+	mm := ascii_uint(rd, 14, 2)
+	ss := ascii_uint(rd, 17, 2)
+	if hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59 {
+		return false
+	}
+	mut i := 19
+	if i < rd.len && rd[i] == `.` {
+		i++
+		f_start := i
+		for i < rd.len && rd[i] >= `0` && rd[i] <= `9` {
+			i++
+		}
+		if i == f_start || i - f_start > 9 {
+			return false
+		}
+	}
+	if i == rd.len {
+		return true
+	}
+	if rd[i] == `Z` {
+		return i + 1 == rd.len
+	}
+	if (rd[i] == `+` || rd[i] == `-`) && i + 6 == rd.len && rd[i + 3] == `:` {
+		oh := ascii_uint(rd, i + 1, 2)
+		om := ascii_uint(rd, i + 4, 2)
+		return oh >= 0 && oh <= 23 && om >= 0 && om <= 59
+	}
+	return false
+}
+
+fn validate_s1_options(opts_any json2.Any) ! {
+	if opts_any is json2.Null {
+		return
+	}
+	if opts_any is map[string]json2.Any {
+		mut keys := opts_any.keys()
+		keys.sort()
+		for k in keys {
+			if k !in ['include_quantiles', 'return_state_text'] {
+				return error('unsupported option `${truncate_s1_key(k)}`')
+			}
+			v := opts_any[k] or { continue }
+			if v !is bool {
+				return error('`options.${k}` must be a boolean')
+			}
+			if v.bool() {
+				return error('option `${k}` is not supported by this backend')
+			}
+		}
+		return
+	}
+	return error('`options` must be an object')
 }

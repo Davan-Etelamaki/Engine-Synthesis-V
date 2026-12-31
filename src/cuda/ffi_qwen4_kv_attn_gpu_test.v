@@ -388,27 +388,7 @@ fn test_gpu_fc_attn_qsa_ple_and_grmix_prefill() {
 		assert q4kv_fc_is_finite(h_pout[i]), 'gr_apply_and_norm_inject_prefill_f32 non-finite at ${i}'
 	}
 
-	// 38, 39: ple_commit_verify_offset_f32 & ple_inject_verify_batch_f32
-	conv_win := 4
-	hc_h := 64
-	d_pconv := q4kv_fc_alloc_copy_f32(q4kv_fc_poison_f32(conv_win * hc_h))
-	mut h_pstage := []f32{len: 8 * hc_h}
-	for i in 0 .. h_pstage.len {
-		h_pstage[i] = f32(i % 17) * 0.1 + 0.5
-	}
-	d_pstage := q4kv_fc_alloc_copy_f32(h_pstage)
-	defer {
-		free_device(voidptr(d_pconv))
-		free_device(voidptr(d_pstage))
-	}
-	assert ple_commit_verify_offset_f32(voidptr(d_pconv), voidptr(d_pstage), 2, i32(conv_win), i32(hc_h), 1, stream) == 0
-	assert stream_synchronize(stream) == 0
-	mut h_pconv_out := []f32{len: conv_win * hc_h}
-	assert memcpy_sync(h_pconv_out.data, voidptr(d_pconv), u64(h_pconv_out.len) * 4, 2) == 0
-	for i in 0 .. h_pconv_out.len {
-		assert q4kv_fc_is_finite(h_pconv_out[i]), 'ple_commit_verify_offset_f32 non-finite at ${i}'
-	}
-
+	// 38, 39: ple_inject_verify_batch_f32 followed by ple_commit_verify_offset_f32
 	ple_bsz := 2
 	ple_rps := 2
 	ple_h := 64
@@ -417,15 +397,23 @@ fn test_gpu_fc_attn_qsa_ple_and_grmix_prefill() {
 	ple_dil := 1
 	ple_mslots := 2
 	ple_tot := ple_bsz * ple_rps
-	d_ple_st := q4kv_fc_alloc_copy_f32([]f32{len: ple_tot * ple_m * ple_h, init: f32(0.5)})
-	d_ple_key := q4kv_fc_alloc_copy_u16([]u16{len: ple_tot * ple_h, init: q4kv_fc_f32_to_f16(0.2)})
+	hc_h := ple_m * ple_h
+	conv_win := 4
+	d_ple_st := q4kv_fc_alloc_copy_f32([]f32{len: ple_tot * hc_h, init: f32(0.5)})
+	d_ple_key := q4kv_fc_alloc_copy_u16([]u16{len: ple_tot * hc_h, init: q4kv_fc_f32_to_f16(0.2)})
 	d_ple_val := q4kv_fc_alloc_copy_u16([]u16{len: ple_tot * ple_h, init: q4kv_fc_f32_to_f16(0.3)})
-	d_ple_nk := q4kv_fc_alloc_copy_u16([]u16{len: ple_m * ple_h, init: q4kv_fc_f32_to_f16(1.0)})
-	d_ple_nq := q4kv_fc_alloc_copy_u16([]u16{len: ple_m * ple_h, init: q4kv_fc_f32_to_f16(1.0)})
-	d_ple_nc := q4kv_fc_alloc_copy_u16([]u16{len: ple_m * ple_h, init: q4kv_fc_f32_to_f16(1.0)})
-	d_ple_cw := q4kv_fc_alloc_copy_u16([]u16{len: ple_m * ple_h * ple_k, init: q4kv_fc_f32_to_f16(0.25)})
-	d_ple_cs := q4kv_fc_alloc_zero(u64(ple_mslots * (ple_k * ple_dil + 1) * ple_m * ple_h) * 4, stream)
+	d_ple_nk := q4kv_fc_alloc_copy_u16([]u16{len: hc_h, init: q4kv_fc_f32_to_f16(1.0)})
+	d_ple_nq := q4kv_fc_alloc_copy_u16([]u16{len: hc_h, init: q4kv_fc_f32_to_f16(1.0)})
+	d_ple_nc := q4kv_fc_alloc_copy_u16([]u16{len: hc_h, init: q4kv_fc_f32_to_f16(1.0)})
+	d_ple_cw := q4kv_fc_alloc_copy_u16([]u16{len: hc_h * ple_k, init: q4kv_fc_f32_to_f16(0.25)})
+	d_ple_cs := q4kv_fc_alloc_zero(u64(ple_mslots * (ple_k * ple_dil + 1) * hc_h) * 4, stream)
 	d_ple_sl := q4kv_fc_alloc_copy_i32([i32(0), i32(1)])
+	d_pconv := q4kv_fc_alloc_copy_f32(q4kv_fc_poison_f32(conv_win * hc_h))
+	mut h_pstage := []f32{len: conv_win * hc_h}
+	for i in 0 .. h_pstage.len {
+		h_pstage[i] = f32(i % 17) * 0.1 + 0.5
+	}
+	d_pstage := q4kv_fc_alloc_copy_f32(h_pstage)
 	defer {
 		free_device(voidptr(d_ple_st))
 		free_device(d_ple_key)
@@ -436,14 +424,46 @@ fn test_gpu_fc_attn_qsa_ple_and_grmix_prefill() {
 		free_device(d_ple_cw)
 		free_device(d_ple_cs)
 		free_device(voidptr(d_ple_sl))
+		free_device(voidptr(d_pconv))
+		free_device(voidptr(d_pstage))
 	}
+	// Cold unpopulated stream must fail closed.
+	cold_s := stream_create_non_blocking()
+	assert ple_commit_verify_offset_f32(voidptr(d_pconv), voidptr(d_pstage), 2, i32(conv_win), i32(hc_h), 1, cold_s) != 0
+	stream_destroy(cold_s)
+
 	assert ple_inject_verify_batch_f32(d_ple_st, d_ple_key, d_ple_val, d_ple_nk, d_ple_nq, d_ple_nc, d_ple_cw, unsafe { &f32(d_ple_cs) }, d_ple_sl, i32(ple_bsz), i32(ple_rps), i32(ple_h), i32(ple_m), i32(ple_k), i32(ple_dil), i32(ple_mslots), f32(1e-6), stream) == 0
 	assert stream_synchronize(stream) == 0
-	mut h_ple_st := []f32{len: ple_tot * ple_m * ple_h}
+	mut h_ple_st := []f32{len: ple_tot * hc_h}
 	assert memcpy_sync(h_ple_st.data, voidptr(d_ple_st), u64(h_ple_st.len) * 4, 2) == 0
+	mut ple_st_changed := false
 	for i in 0 .. h_ple_st.len {
 		assert q4kv_fc_is_finite(h_ple_st[i]), 'ple_inject_verify_batch_f32 non-finite at ${i}'
+		if math.abs(h_ple_st[i] - 0.5) > 1e-4 {
+			ple_st_changed = true
+		}
 	}
+	assert ple_st_changed, 'ple_inject_verify_batch_f32 output remained unchanged'
+
+	assert ple_commit_verify_offset_f32(voidptr(d_pconv), voidptr(d_pstage), 2, i32(conv_win), i32(hc_h), 1, stream) == 0
+	assert stream_synchronize(stream) == 0
+	mut h_pconv_out := []f32{len: conv_win * hc_h}
+	assert memcpy_sync(h_pconv_out.data, voidptr(d_pconv), u64(h_pconv_out.len) * 4, 2) == 0
+	mut gn_nonzero := 0
+	for t in 0 .. conv_win {
+		src := 2 + t
+		for c in 0 .. hc_h {
+			v := h_pconv_out[t * hc_h + c]
+			assert q4kv_fc_is_finite(v), 'ple_commit_verify_offset_f32 non-finite at (${t},${c})'
+			if src < conv_win {
+				exp := h_pstage[src * hc_h + c]
+				assert math.abs(v - exp) < 1e-6, 'ple_commit_verify_offset_f32 stage mismatch at (${t},${c}): ${v} vs ${exp}'
+			} else if math.abs(v) > 1e-4 {
+				gn_nonzero++
+			}
+		}
+	}
+	assert gn_nonzero > 0, 'ple_commit_verify_offset_f32 produced all-zero committed gn rows'
 
 	// 40, 41, 42: qsa_repool_nvfp4_f16, nvfp4_paged_attn_wide_verify, nvfp4_paged_attn_wide_verify_gated
 	page_sz := 16

@@ -1029,7 +1029,8 @@ int main(int argc, char** argv) {
             const size_t up_n = (size_t)k_dim * lr;
             const size_t down_sc_n = (size_t)lr * (k_dim / 128);
             const size_t up_sc_n = (size_t)k_dim * ((lr + 127) / 128);
-            const size_t up_sc64_n = (size_t)k_dim * (lr / 64);
+            const size_t down_sc4_n = (size_t)lr * (k_dim / 1280);
+            const size_t up_sc4_n = (size_t)k_dim;
 
             std::vector<float> h_str((size_t)rows * k_dim), h_pp((size_t)rows * hc);
             std::vector<half> h_sub((size_t)rows * H), h_nw(k_dim), h_inj((size_t)hc * k_dim);
@@ -1069,7 +1070,8 @@ int main(int argc, char** argv) {
             CUDA_CHECK(cudaMalloc(&d_di8, down_n)); CUDA_CHECK(cudaMalloc(&d_ui8, up_n));
             CUDA_CHECK(cudaMalloc(&d_dsc8, down_sc_n * sizeof(half))); CUDA_CHECK(cudaMalloc(&d_usc8, up_sc_n * sizeof(half)));
             CUDA_CHECK(cudaMalloc(&d_di4, down_n / 2)); CUDA_CHECK(cudaMalloc(&d_ui4, up_n / 2));
-            CUDA_CHECK(cudaMalloc(&d_dsc4, down_sc_n * sizeof(half))); CUDA_CHECK(cudaMalloc(&d_usc4, up_sc64_n * sizeof(half)));
+            CUDA_CHECK(cudaMalloc(&d_dsc4, down_sc4_n * sizeof(half)));
+            CUDA_CHECK(cudaMalloc(&d_usc4, up_sc4_n * sizeof(half)));
 
             CUDA_CHECK(cudaMemcpy(d_str1, h_str.data(), h_str.size() * sizeof(float), cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMemcpy(d_str2, h_str.data(), h_str.size() * sizeof(float), cudaMemcpyHostToDevice));
@@ -1090,12 +1092,14 @@ int main(int argc, char** argv) {
 
             ES_CHECK(es_quant_hc_int8_g128(d_down, d_di8, d_dsc8, lr, k_dim, nullptr));
             ES_CHECK(es_quantize_gr_up_repack_i8(d_up, d_ui8, d_usc8, hc, H, lr, nullptr));
+            CUDA_CHECK(cudaMemset(d_dsc4, 0x7E, down_sc4_n * sizeof(half)));
+            CUDA_CHECK(cudaMemset(d_usc4, 0x7E, up_sc4_n * sizeof(half)));
             ES_CHECK(es_quant_hc_int4_fwht128_down(d_down, d_di4, d_dsc4, lr, k_dim, nullptr));
             ES_CHECK(es_quantize_gr_up_fwht64_repack_i4(d_up, d_ui4, d_usc4, hc, H, lr, nullptr));
 
-            std::vector<half> h_d4sc(down_sc_n), h_u4sc(up_sc64_n);
-            CUDA_CHECK(cudaMemcpy(h_d4sc.data(), d_dsc4, down_sc_n * sizeof(half), cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaMemcpy(h_u4sc.data(), d_usc4, up_sc64_n * sizeof(half), cudaMemcpyDeviceToHost));
+            std::vector<half> h_d4sc(down_sc4_n), h_u4sc(up_sc4_n);
+            CUDA_CHECK(cudaMemcpy(h_d4sc.data(), d_dsc4, down_sc4_n * sizeof(half), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_u4sc.data(), d_usc4, up_sc4_n * sizeof(half), cudaMemcpyDeviceToHost));
             bool q4_ok = all_finite_f16(h_d4sc) && all_finite_f16(h_u4sc) &&
                          (es_quant_hc_int4_fwht128_down(nullptr, d_di4, d_dsc4, lr, k_dim, nullptr) == ES_ERR_INVALID_ARG) &&
                          (es_quantize_gr_up_fwht64_repack_i4(nullptr, d_ui4, d_usc4, hc, H, lr, nullptr) == ES_ERR_INVALID_ARG);

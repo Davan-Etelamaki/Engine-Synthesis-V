@@ -3,12 +3,36 @@
 # Sourced from scripts/lib/verify_cov/fast_verify_lanes.sh; no top-level side effects.
 
 _fv_overlap_budget_split() {
-    local max_tot="$1" cpu_j=2 cuda_j=0
-    [[ "${max_tot}" =~ ^[0-9]+$ ]] && (( max_tot >= 2 )) || return 1
-    (( max_tot >= 6 )) || cpu_j=1
+    local max_tot="$1" heavy_cuda="${2-0}" cpu_j=2 cuda_j=0
+    [[ "${max_tot}" =~ ^[1-9][0-9]*$ ]] && (( max_tot >= 2 )) || return 1
+    [[ "${heavy_cuda}" == "0" || "${heavy_cuda}" == "1" ]] || return 1
+    if (( heavy_cuda == 1 || max_tot < 6 )); then
+        cpu_j=1
+    fi
     cuda_j=$(( max_tot - cpu_j ))
     (( cuda_j >= 1 && cpu_j >= 1 && cuda_j + cpu_j <= max_tot )) || return 1
     printf '%d %d\n' "${cuda_j}" "${cpu_j}"
+}
+
+_fv_cuda_header_rebuild_heavy() {
+    local root="$1"
+    local so_path="${root}/bin/libes_kernels.so"
+    [[ -f "${so_path}" ]] || return 0
+    local -a hdr_dirs=()
+    [[ -d "${root}/kernels/cuda/common" ]] && hdr_dirs+=("${root}/kernels/cuda/common")
+    [[ -d "${root}/kernels/include" ]] && hdr_dirs+=("${root}/kernels/include")
+    (( ${#hdr_dirs[@]} > 0 )) || return 1
+    local hit="" f_rc=0
+    if hit="$(find -L "${hdr_dirs[@]}" -type f \( -name '*.h' -o -name '*.cuh' -o -name '*.hpp' \) -newer "${so_path}" -print -quit)"; then
+        f_rc=0
+    else
+        f_rc=$?
+    fi
+    if [[ "${f_rc}" -ne 0 ]]; then
+        return 0
+    fi
+    [[ -n "${hit}" ]] && return 0
+    return 1
 }
 
 _fv_overlap_wave_comp_jobs() {
@@ -228,8 +252,12 @@ _fv_run_deferred_cuda_build_phase() {
     fi
     if [[ "${tests_rc}" -eq 0 && "${cpu_count}" -gt 0 && -f "${comp_script}" ]]; then
         _fv_ensure_test_runner >/dev/null || echo "WARN [test_runner] pre-overlap _fv_ensure_test_runner failed" >&2
-        read -r cuda_pre_jobs cpu_pre_jobs <<< "$(_fv_overlap_budget_split "${max_total_jobs}")"
-        echo "[build] Overlapping CUDA .so build (-j${cuda_pre_jobs}) with CPU tests (-P${cpu_pre_jobs}, max_total=${max_total_jobs})"
+        local heavy_cuda=0
+        if _fv_cuda_header_rebuild_heavy "${root}"; then
+            heavy_cuda=1
+        fi
+        read -r cuda_pre_jobs cpu_pre_jobs <<< "$(_fv_overlap_budget_split "${max_total_jobs}" "${heavy_cuda}")"
+        echo "[build] Overlapping CUDA .so build (-j${cuda_pre_jobs}, heavy_cuda=${heavy_cuda}) with CPU tests (-P${cpu_pre_jobs}, max_total=${max_total_jobs})"
         t_tests0="$(now_ms)"
         cpu_pre_started=1
         set +e

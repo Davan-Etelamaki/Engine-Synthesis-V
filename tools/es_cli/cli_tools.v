@@ -11,6 +11,8 @@ import math
 import model.cpu
 import os
 import server.http as srv_http
+import server.protocols.openai as srv_openai
+import tokenizer
 
 pub fn maybe_run_cli_tool(args []string) bool {
 	if args.len == 0 {
@@ -196,7 +198,11 @@ fn run_cli_bench_suite(rest []string) {
 	]
 	mrig := evaluate_mrig_ab(rounds, ThermalGateConfig{})
 	interf := evaluate_serving_interference(10.0, 12.0, 1.5)
-	ledger_path := if rest.len > 0 { rest[0] } else { os.join_path(os.temp_dir(), 'esv_bench_ledger.jsonl') }
+	ledger_path := if rest.len > 0 {
+		rest[0]
+	} else {
+		os.join_path(os.temp_dir(), 'esv_bench_ledger.jsonl')
+	}
 	ledger_cnt := count_ledger_entries(ledger_path) or {
 		eprintln('[cli] count_ledger_entries(${ledger_path}) failed: ${err}')
 		0
@@ -205,9 +211,9 @@ fn run_cli_bench_suite(rest []string) {
 	println('{"abba_rounds":${sched.len},"mrig_passed":${mrig.valid},"interference_passed":${interf.passed},"ledger_entries":${ledger_cnt},"refusal_rate":${refusal.refusal_rate:.4f}}')
 }
 
-fn cli_decode_f64_vec(raw string, fallback []f64) ![]f64 {
+fn cli_decode_f64_vec(raw string) ![]f64 {
 	if raw.trim_space().len == 0 {
-		return fallback.clone()
+		return error('empty float vector')
 	}
 	arr := json2.decode[[]json2.Any](raw)!
 	if arr.len == 0 {
@@ -215,7 +221,21 @@ fn cli_decode_f64_vec(raw string, fallback []f64) ![]f64 {
 	}
 	mut out := []f64{cap: arr.len}
 	for v in arr {
-		out << v.f64()
+		num := match v {
+			f64 { v }
+			f32 { f64(v) }
+			i64 { f64(v) }
+			int { f64(v) }
+			i32 { f64(v) }
+			i16 { f64(v) }
+			i8 { f64(v) }
+			u64 { f64(v) }
+			u32 { f64(v) }
+			u16 { f64(v) }
+			u8 { f64(v) }
+			else { return error('non-numeric float vector entry') }
+		}
+		out << num
 	}
 	return out
 }
@@ -255,53 +275,154 @@ fn cli_decode_u64_vec(raw string, fallback []u64) ![]u64 {
 }
 
 fn run_cli_oracle_check(rest []string) (string, bool) {
-	mut lhs := [1.0, 2.0, 0.5]
-	mut rhs := [1.0, 2.0, 0.5]
-	if rest.len >= 2 {
-		lhs = cli_decode_f64_vec(os.read_file(rest[0]) or {
+	ln2 := math.log(2.0)
+	ln4 := math.log(4.0)
+	// Independent negative controls verifying logit parity catches real defects.
+	kl_analytic := compare_cross_engine_logits([ln4, ln2, ln2], [ln2, ln2, ln4], 10.0, 10.0)
+	kl_analytic_ok := math.abs(kl_analytic.kl_fwd - 0.25 * ln2) < 1e-12 && !kl_analytic.top1_match
+		&& !kl_analytic.passed && kl_analytic.reason == 'top1_mismatch'
+	shift_rep := compare_cross_engine_logits([2.0, 1.0, 0.0], [5.0, 4.0, 3.0], 1e-3, 1e-3)
+	shift_ok := shift_rep.top1_match && shift_rep.kl_fwd < 1e-12 && !shift_rep.passed
+		&& shift_rep.reason == 'max_abs_err_exceeded'
+	nan_rep := compare_cross_engine_logits([1.0, 2.0, 0.5], [1.0, math.nan(), 0.5], 1e-3, 1e-3)
+	pinf_rep := compare_cross_engine_logits([1.0, 2.0, 0.5], [1.0, math.inf(1), 0.5], 1e-3, 1e-3)
+	ninf_rep := compare_cross_engine_logits([1.0, 2.0, 0.5], [1.0, math.inf(-1), 0.5], 1e-3, 1e-3)
+	kl_exceed_rep := compare_cross_engine_logits([ln4, ln2, ln2], [ln4 - 0.5, ln2, ln2], 1.0, 1e-4)
+	dim_rep := compare_cross_engine_logits([1.0, 2.0], [1.0, 2.0, 0.5], 1e-3, 1e-3)
+	logit_neg_ok := kl_analytic_ok && shift_ok && !nan_rep.passed
+		&& nan_rep.reason == 'non_finite_logit' && !pinf_rep.passed
+		&& pinf_rep.reason == 'non_finite_logit' && !ninf_rep.passed
+		&& ninf_rep.reason == 'non_finite_logit' && !kl_exceed_rep.passed
+		&& kl_exceed_rep.reason == 'kl_exceeded' && !dim_rep.passed
+		&& dim_rep.reason == 'dimension_mismatch'
+	mut mode := 'self_oracle'
+	mut logit_ok := false
+	if rest.len == 1 {
+		return '{"ok":false,"error":"missing_rhs_path"}', false
+	}
+	if rest.len > 2 {
+		return '{"ok":false,"error":"too_many_args"}', false
+	}
+	if rest.len == 2 {
+		mode = 'file_pair'
+		lhs := cli_decode_f64_vec(os.read_file(rest[0]) or {
 			return '{"ok":false,"error":"read_lhs_failed"}', false
-		}, lhs) or {
+		}) or {
 			return '{"ok":false,"error":"invalid_lhs_json"}', false
 		}
-		rhs = cli_decode_f64_vec(os.read_file(rest[1]) or {
+		rhs := cli_decode_f64_vec(os.read_file(rest[1]) or {
 			return '{"ok":false,"error":"read_rhs_failed"}', false
-		}, rhs) or {
+		}) or {
 			return '{"ok":false,"error":"invalid_rhs_json"}', false
 		}
+		file_rep := compare_cross_engine_logits(lhs, rhs, 1e-3, 1e-3)
+		logit_ok = file_rep.passed && logit_neg_ok
+	} else {
+		pos_rep := compare_cross_engine_logits([2.0, 1.0, 0.0], [2.0002, 1.0001, -0.0001], 1e-3,
+			1e-3)
+		logit_ok = pos_rep.passed && pos_rep.max_abs_err > 1e-5 && logit_neg_ok
 	}
-	logit_rep := compare_cross_engine_logits(lhs, rhs, 1e-3, 1e-3)
-	tmpl_rep := check_chat_template_parity('<|im_start|>user\nhi<|im_end|>',
-		'<|im_start|>user\nhi<|im_end|>')
-	contract := verify_api_contract(ContractSchemaSpec{
-		route:         '/v1/models'
-		expected_code: 200
-		required_keys: ['data']
-	}, 200, '{"data":[]}')
-	quant_ok := check_quant_ablation_budget(5.0, 5.05, 2.0)
-	lora_ok := check_lora_forgetting(75.0, 74.5, 1.0)
-	probs := [0.5, 0.3, 0.2]
-	direct := simulate_direct_sample(probs, 42, 1000)
-	levi := simulate_leviathan_sample(probs, probs, 42, 1000, false)
-	spec_verdict := evaluate_spec_dist_gate(direct, levi, 0.05, 3.0)
-	regrade_rep := evaluate_regrade_suite('cli_smoke', [
-		TaskRegradeItem{
-			task_id:      'smoke_1'
-			suite:        'cli_smoke'
-			baseline_ok:  true
-			candidate_ok: true
+	// Production chat template renderer vs independent ChatML specification + single-byte mutation check.
+	rendered := tokenizer.render_chat_prompt([
+		tokenizer.ChatMessage{
+			role:    'user'
+			content: 'hi'
 		},
-	], 0)
-	ui_verdict := validate_ui_test_manifest([
+	], [], false, false, '')
+	expected_tmpl := '<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
+	tmpl_pos := check_chat_template_parity(expected_tmpl, rendered)
+	tmpl_neg := check_chat_template_parity(expected_tmpl, rendered.replace_once('hi', 'ho'))
+	tmpl_diff_ok := if hi_idx := expected_tmpl.index('hi') {
+		tmpl_neg.first_diff_byte == hi_idx + 1
+	} else {
+		false
+	}
+	tmpl_ok := tmpl_pos.exact_match && !tmpl_neg.exact_match && tmpl_diff_ok
+	// Production model catalog serializer vs API contract schema + negative controls.
+	oracle_cfg := config.RuntimeConfig{
+		served_name: 'oracle-test-model'
+		max_seq_len: 8192
+	}
+	catalog_json := srv_openai.system_one_models_catalog_json_with_vision(&oracle_cfg, false)
+	api_spec := ContractSchemaSpec{
+		route:          '/api/system-one/config'
+		expected_code:  200
+		required_keys:  ['name', 'displayName', 'capabilities', 'limits', 'maxContextTokens']
+		forbidden_keys: ['api_key', 'secret', 'password']
+	}
+	c_pos := verify_api_contract(api_spec, 200, catalog_json)
+	c_miss := verify_api_contract(api_spec, 200, '{"name":"only_name"}')
+	catalog_shape_ok := catalog_json.ends_with('}]')
+	leaked_json := if catalog_shape_ok {
+		catalog_json[..catalog_json.len - 2] + ',"secret":"leak"}]'
+	} else {
+		''
+	}
+	c_leak := verify_api_contract(api_spec, 200, leaked_json)
+	c_stat := verify_api_contract(api_spec, 500, catalog_json)
+	contract_ok := catalog_shape_ok && c_pos.passed && catalog_json.contains('"oracle-test-model"')
+		&& catalog_json.contains('8192') && !c_miss.passed
+		&& c_miss.missing == ['displayName', 'capabilities', 'limits', 'maxContextTokens']
+		&& !c_leak.passed && c_leak.leaked == ['secret'] && !c_stat.passed && !c_stat.status_ok
+	// Budget & forgetting boundary checks (positive, exceeded, and invalid inputs).
+	quant_ok := check_quant_ablation_budget(5.0, 5.08, 2.0)
+		&& !check_quant_ablation_budget(5.0, 5.11, 2.0)
+		&& !check_quant_ablation_budget(0.0, 1.0, 2.0)
+		&& !check_quant_ablation_budget(5.0, 5.0, -0.1)
+	lora_ok := check_lora_forgetting(75.0, 74.25, 1.0)
+		&& !check_lora_forgetting(75.0, 73.75, 1.0)
+		&& !check_lora_forgetting(-1.0, 0.0, 1.0)
+		&& !check_lora_forgetting(75.0, 75.0, -0.5)
+	// Speculative sampling equivalence with distinct proposal q != p where p > q on
+	// multiple tokens (so Dirac-residual collapse at argmax_p strictly biases output),
+	// distinct seeds, orthogonal analytical TVD/JSD ground truths, and sabotage negative control.
+	p_dist := [0.35, 0.25, 0.18, 0.12, 0.06, 0.04]
+	q_dist := [0.15, 0.40, 0.10, 0.20, 0.10, 0.05]
+	direct := simulate_direct_sample(p_dist, u64(0x13579bdf), 20000)
+	levi_ok := simulate_leviathan_sample(p_dist, q_dist, u64(0x2468ace0), 20000, false)
+	levi_bad := simulate_leviathan_sample(p_dist, q_dist, u64(0x2468ace0), 20000, true)
+	spec_pos := evaluate_spec_dist_gate(direct, levi_ok, 0.025, 3.5)
+	spec_neg := evaluate_spec_dist_gate(direct, levi_bad, 0.025, 3.5)
+	tvd_orth := tvd_distance([1.0, 0.0], [0.0, 1.0])
+	jsd_orth := jsd_divergence([1.0, 0.0], [0.0, 1.0])
+	spec_dist_ok := spec_pos.passed && !spec_neg.passed
+		&& math.abs(tvd_orth - 1.0) < 1e-12 && math.abs(jsd_orth - ln2) < 1e-12
+	// Mixed regrade accounting + empty-suite rejection.
+	mixed_items := [
+		TaskRegradeItem{ task_id: 't1', suite: 'oracle', baseline_ok: true, candidate_ok: true },
+		TaskRegradeItem{ task_id: 't2', suite: 'oracle', baseline_ok: true, candidate_ok: false },
+		TaskRegradeItem{ task_id: 't3', suite: 'oracle', baseline_ok: false, candidate_ok: true },
+		TaskRegradeItem{ task_id: 't4', suite: 'oracle', baseline_ok: false, candidate_ok: false },
+	]
+	rg_strict := evaluate_regrade_suite('oracle_mixed', mixed_items, 0)
+	rg_allow := evaluate_regrade_suite('oracle_mixed', mixed_items, 1)
+	rg_empty := evaluate_regrade_suite('oracle_empty', [], 0)
+	regrade_ok := !rg_strict.gate_passed && rg_strict.regressions == 1
+		&& rg_strict.improvements == 1 && math.abs(rg_strict.pass_rate_pct - 50.0) < 1e-9
+		&& rg_allow.gate_passed && !rg_empty.gate_passed
+	// UI manifest validation positive + negative controls.
+	ui_pos := validate_ui_test_manifest([
 		PlaywrightScenario{
-			name:               'admin_smoke'
+			name:               'admin_edit_surface'
 			route:              '/admin'
-			selectors:          ['#root']
+			selectors:          ['#img_ai_edit_input']
 			allow_external_net: false
 		},
 	])
-	all_ok := logit_rep.passed && tmpl_rep.exact_match && contract.passed && quant_ok
-		&& lora_ok && spec_verdict.passed && regrade_rep.gate_passed && ui_verdict.valid
-	return '{"ok":${all_ok},"logit_ok":${logit_rep.passed},"tmpl_ok":${tmpl_rep.exact_match},"contract_ok":${contract.passed},"quant_ok":${quant_ok},"lora_ok":${lora_ok},"spec_dist_ok":${spec_verdict.passed},"regrade_ok":${regrade_rep.gate_passed},"ui_manifest_ok":${ui_verdict.valid}}', all_ok
+	ui_empty := validate_ui_test_manifest([])
+	ui_route := validate_ui_test_manifest([
+		PlaywrightScenario{ name: 'bad_route', route: 'http://example.invalid/admin', selectors: ['#a'] },
+	])
+	ui_sel := validate_ui_test_manifest([
+		PlaywrightScenario{ name: 'no_sel', route: '/admin', selectors: [] },
+	])
+	ui_net := validate_ui_test_manifest([
+		PlaywrightScenario{ name: 'net_leak', route: '/admin', selectors: ['#a'], allow_external_net: true },
+	])
+	ui_ok := ui_pos.valid && !ui_empty.valid && !ui_route.valid && !ui_sel.valid && !ui_net.valid
+	all_ok := logit_ok && tmpl_ok && contract_ok && quant_ok && lora_ok && spec_dist_ok
+		&& regrade_ok && ui_ok
+	return '{"ok":${all_ok},"mode":"${mode}","logit_ok":${logit_ok},"logit_neg_ok":${logit_neg_ok},"tmpl_ok":${tmpl_ok},"contract_ok":${contract_ok},"quant_ok":${quant_ok},"lora_ok":${lora_ok},"spec_dist_ok":${spec_dist_ok},"regrade_ok":${regrade_ok},"ui_manifest_ok":${ui_ok}}', all_ok
 }
 
 fn run_cli_calibrate_offline(rest []string) (string, bool) {

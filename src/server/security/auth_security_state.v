@@ -100,6 +100,7 @@ fn allowed_methods_for_path(path string) string {
 		'/v1/responses/input_tokens', '/v1/responses/compact', '/v1/messages',
 		'/v1/messages/count_tokens', '/v1/v1/messages', '/v1/v1/messages/count_tokens',
 		'/v1/embeddings', '/v1/rerank', '/v1/systemone', '/evaluate', '/v1/decisions',
+		'/v1/extraction', '/extraction',
 		'/tokenize', '/v1/tokenize', '/detokenize', '/v1/detokenize', '/apply-template',
 		'/v1/apply-template', '/v1/kv/export', '/v1/kv/import', '/v1/kv/pivot', '/v1/prewarm',
 		'/sleep', '/wake', '/compact', '/v1/compact', '/v1/cache/peek', '/v1/cache/release',

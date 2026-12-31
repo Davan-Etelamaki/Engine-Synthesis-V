@@ -21,9 +21,22 @@
 module main
 
 import os
+import io
 import time
 import db.sqlite
 import crypto.sha256
+
+#flag linux -D_GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+fn C.open(pathname &char, flags int, mode u32) int
+fn C.fstat(fd int, buf &C.stat) int
+fn C.read(fd int, buf voidptr, count u64) i64
+fn C.close(fd int) int
+fn C.mkfifo(pathname &char, mode u32) int
 
 fn to_hex(b []u8) string {
 	mut out := ''
@@ -183,24 +196,86 @@ CREATE TABLE IF NOT EXISTS config_audit(
 );
 '
 
-fn sha256_file(path string) !string {
-	// Chunked hash: handles multi-MB artifacts without loading whole file.
-	mut f := os.open(path) or { return error('open ${path}') }
-	defer {
-		f.close()
-	}
+fn sha256_reader(path string, expected_size u64, mut r io.Reader) !string {
 	mut h := sha256.new()
 	mut buf := []u8{len: 262144}
+	mut total := u64(0)
 	for {
-		n := f.read(mut buf) or { break }
-		if n <= 0 {
-			break
+		n := r.read(mut buf) or {
+			if err is os.Eof || err is io.Eof {
+				break
+			}
+			return error('read ${path}: ${err}')
 		}
-		h.write(buf[..n]) or { break }
+		if n < 0 || n > buf.len {
+			return error('invalid read length ${n} for ${path}')
+		}
+		if n == 0 {
+			return error('unexpected zero-byte read without EOF: ${path}')
+		}
+		got := u64(n)
+		if got > expected_size || total > expected_size - got {
+			return error('size mismatch reading ${path}: grew beyond ${expected_size} bytes')
+		}
+		written := h.write(buf[..n]) or { return error('hash write ${path}: ${err}') }
+		if written != n {
+			return error('short hash write ${path}: wrote ${written} of ${n}')
+		}
+		total += got
+	}
+	if total != expected_size {
+		return error('size mismatch reading ${path}: read ${total}, expected ${expected_size}')
 	}
 	mut out := []u8{len: 32}
 	h.checksum_into(mut out)
 	return to_hex(out)
+}
+
+struct FdReader {
+	fd int
+}
+
+fn (mut r FdReader) read(mut buf []u8) !int {
+	for {
+		n := C.read(r.fd, buf.data, u64(buf.len))
+		if n == 0 {
+			return io.Eof{}
+		}
+		if n < 0 {
+			e := C.errno
+			if e == C.EINTR {
+				continue
+			}
+			return error('fd read failed (errno=${e}: ${os.posix_get_error_msg(e)})')
+		}
+		return int(n)
+	}
+	return io.Eof{}
+}
+
+fn sha256_file(path string) !string {
+	// Chunked hash opened without following symlinks and without blocking on FIFOs/devices.
+	fd := C.open(&char(path.str), C.O_RDONLY | C.O_NOFOLLOW | C.O_NONBLOCK | C.O_CLOEXEC,
+		u32(0))
+	if fd < 0 {
+		e := C.errno
+		return error('open ${path} failed (errno=${e}: ${os.posix_get_error_msg(e)})')
+	}
+	defer {
+		C.close(fd)
+	}
+	mut st := C.stat{}
+	if C.fstat(fd, &st) != 0 {
+		e := C.errno
+		return error('fstat ${path} failed (errno=${e}: ${os.posix_get_error_msg(e)})')
+	}
+	if (u32(st.st_mode) & u32(0o170000)) != u32(0o100000) || st.st_size < 0 {
+		return error('not a regular file ${path}')
+	}
+	mut r := FdReader{
+		fd: fd
+	}
+	return sha256_reader(path, u64(st.st_size), mut r)
 }
 
 fn kind_of(path string) string {
@@ -447,6 +522,48 @@ fn cmd_artifacts(db_path string, key string) {
 	db.close() or {}
 }
 
+struct FaultyChunkReader {
+	data             []u8
+	err_after        bool
+	err_msg          string
+	use_os_eof       bool
+	zero_no_eof      bool
+	has_override_len bool
+	override_len     int
+mut:
+	pos    int
+	failed bool
+}
+
+fn (mut r FaultyChunkReader) read(mut buf []u8) !int {
+	if r.has_override_len {
+		return r.override_len
+	}
+	if r.zero_no_eof {
+		return 0
+	}
+	if r.pos < r.data.len {
+		mut take := r.data.len - r.pos
+		if take > buf.len {
+			take = buf.len
+		}
+		if r.err_after && take > 2 && r.pos == 0 {
+			take = 2
+		}
+		copy(mut buf[..take], r.data[r.pos..r.pos + take])
+		r.pos += take
+		return take
+	}
+	if r.err_after && !r.failed {
+		r.failed = true
+		return error(r.err_msg)
+	}
+	if r.use_os_eof {
+		return os.Eof{}
+	}
+	return io.Eof{}
+}
+
 fn selftest() {
 	root := '/tmp/esv_evidb_selftest'
 	os.rmdir_all(root) or {}
@@ -459,7 +576,7 @@ fn selftest() {
 	os.write_file(os.join_path(corpus, 'gateX/20260101T0000Z_demo/manifest.json'), '{"ok": true}\n') or {}
 	os.write_file(os.join_path(corpus, 'gateX/20260101T0000Z_demo2.txt'), 'loose\n') or {}
 	mut ok := 0
-	let_checks := 15
+	let_checks := 28
 	cmd_init(db_path)
 	ok++ // init survivable = check 1 (file exists)
 	if !os.is_file(db_path) {
@@ -571,6 +688,147 @@ fn selftest() {
 		ok++
 	} // check 15: symlinked -wal file rejected fail-closed with WAL_VALVE_ABORT
 	sdb.close() or {}
+	// checks 16-24: sha256_file / sha256_reader known vectors & fail-closed error handling
+	empty_path := os.join_path(root, 'empty.bin')
+	os.write_file(empty_path, '') or { die('write empty: ${err}') }
+	empty_sum := sha256_file(empty_path) or { '' }
+	if empty_sum == 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' {
+		ok++
+	} // check 16: empty file SHA-256 exact known vector
+	abc_path := os.join_path(root, 'abc.txt')
+	os.write_file(abc_path, 'abc') or { die('write abc: ${err}') }
+	abc_sum := sha256_file(abc_path) or { '' }
+	if abc_sum == 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad' {
+		ok++
+	} // check 17: "abc" SHA-256 exact known vector
+	mut multi_buf := []u8{len: 300000}
+	for idx := 0; idx < multi_buf.len; idx++ {
+		multi_buf[idx] = u8((idx * 37 + 13) & 0xff)
+	}
+	multi_path := os.join_path(root, 'multi.bin')
+	os.write_file_array(multi_path, multi_buf) or { die('write multi: ${err}') }
+	multi_sum := sha256_file(multi_path) or { '' }
+	if multi_sum == digest_hex(multi_buf) {
+		ok++
+	} // check 18: multi-chunk (>262144B) file SHA-256 matches single-shot digest
+	mut dir_failed := false
+	_ = sha256_file(dir) or {
+		dir_failed = true
+		''
+	}
+	if dir_failed {
+		ok++
+	} // check 19: directory path rejected fail-closed (never returns empty hash)
+	mut miss_failed := false
+	_ = sha256_file(os.join_path(root, 'does_not_exist.bin')) or {
+		miss_failed = true
+		''
+	}
+	if miss_failed {
+		ok++
+	} // check 20: missing path rejected fail-closed
+	mut io_eof_r := FaultyChunkReader{
+		data: 'abc'.bytes()
+	}
+	io_eof_sum := sha256_reader('mem_io_eof', 3, mut io_eof_r) or { '' }
+	if io_eof_sum == 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad' {
+		ok++
+	} // check 21: io.Eof cleanly terminates exact-size read
+	mut os_eof_r := FaultyChunkReader{
+		data:       'abc'.bytes()
+		use_os_eof: true
+	}
+	os_eof_sum := sha256_reader('mem_os_eof', 3, mut os_eof_r) or { '' }
+	if os_eof_sum == 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad' {
+		ok++
+	} // check 22: os.Eof cleanly terminates exact-size read
+	mut part_err_r := FaultyChunkReader{
+		data:      'abcdef'.bytes()
+		err_after: true
+		err_msg:   'simulated EIO'
+	}
+	mut part_err_caught := false
+	_ = sha256_reader('mem_eio', 6, mut part_err_r) or {
+		part_err_caught = err.msg().contains('simulated EIO')
+		''
+	}
+	if part_err_caught {
+		ok++
+	} // check 23: non-EOF read error propagates instead of returning truncated hash
+	mut short_r := FaultyChunkReader{
+		data: 'ab'.bytes()
+	}
+	mut short_caught := false
+	_ = sha256_reader('mem_short', 6, mut short_r) or {
+		short_caught = err.msg().contains('size mismatch')
+		''
+	}
+	mut zero_r := FaultyChunkReader{
+		zero_no_eof: true
+	}
+	mut zero_caught := false
+	_ = sha256_reader('mem_zero', 0, mut zero_r) or {
+		zero_caught = err.msg().contains('zero-byte')
+		''
+	}
+	if short_caught && zero_caught {
+		ok++
+	} // check 24: truncated EOF and zero-byte non-EOF read rejected fail-closed
+	// checks 25-28: O_NOFOLLOW symlink, non-blocking FIFO, grew-beyond, invalid read length
+	sym_file := os.join_path(root, 'abc_link.txt')
+	os.symlink(abc_path, sym_file) or { die('symlink file: ${err}') }
+	mut sym_file_failed := false
+	_ = sha256_file(sym_file) or {
+		sym_file_failed = true
+		''
+	}
+	if sym_file_failed {
+		ok++
+	} // check 25: symlink to regular file rejected fail-closed by O_NOFOLLOW
+	fifo_path := os.join_path(root, 'test.fifo')
+	if C.mkfifo(&char(fifo_path.str), u32(0o600)) != 0 {
+		die('mkfifo failed (errno=${C.errno})')
+	}
+	mut fifo_failed := false
+	_ = sha256_file(fifo_path) or {
+		fifo_failed = err.msg().contains('not a regular file')
+		''
+	}
+	if fifo_failed {
+		ok++
+	} // check 26: FIFO rejected fail-closed without blocking via O_NONBLOCK + fstat
+	mut grow_r := FaultyChunkReader{
+		data: 'abcdef'.bytes()
+	}
+	mut grow_caught := false
+	_ = sha256_reader('mem_grow', 3, mut grow_r) or {
+		grow_caught = err.msg().contains('grew beyond')
+		''
+	}
+	if grow_caught {
+		ok++
+	} // check 27: read exceeding expected_size rejected with 'grew beyond'
+	mut neg_len_r := FaultyChunkReader{
+		has_override_len: true
+		override_len:     -1
+	}
+	mut neg_len_caught := false
+	_ = sha256_reader('mem_neg_len', 4, mut neg_len_r) or {
+		neg_len_caught = err.msg().contains('invalid read length')
+		''
+	}
+	mut over_len_r := FaultyChunkReader{
+		has_override_len: true
+		override_len:     262145
+	}
+	mut over_len_caught := false
+	_ = sha256_reader('mem_over_len', 4, mut over_len_r) or {
+		over_len_caught = err.msg().contains('invalid read length')
+		''
+	}
+	if neg_len_caught && over_len_caught {
+		ok++
+	} // check 28: invalid read lengths (< 0 and > buf.len) rejected fail-closed
 	println('SELFTEST_RESULT ok=${ok}/${let_checks} ' + (if ok == let_checks {
 		'PASS'
 	} else {

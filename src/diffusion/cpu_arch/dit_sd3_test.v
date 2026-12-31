@@ -5,6 +5,7 @@ module cpu_arch
 
 import math
 import diffusion.core
+import diffusion.guidance
 
 fn ref64_silu(x f64) f64 {
 	return x / (1.0 + math.exp(-x))
@@ -565,6 +566,431 @@ fn test_sd35_denoising_and_nan_rejection() {
 		caught_nan = true
 	}
 	assert caught_nan
+}
+
+fn ref_sd35_guided_vel(pipe &Sd35Pipeline, lat []f32, sigma f32, cfg_scale f32, rescale_phi f32, pos_ctx []f32, pos_p []f32, neg_ctx []f32, neg_p []f32, step_frac f32) []f64 {
+	eval_raw := fn [pipe, cfg_scale, rescale_phi, pos_ctx, pos_p, neg_ctx, neg_p, step_frac] (in64 []f64, sig f64) ![]f64 {
+		mut in32 := []f32{len: in64.len}
+		for j, v in in64 {
+			in32[j] = f32(v)
+		}
+		c := sd35_forward(pipe, in32, 4, 4, f32(sig), pos_ctx, 2, pos_p, [], [], [], step_frac)!
+		if cfg_scale == 1.0 {
+			return core.f32_slice_to_f64(c)
+		}
+		u := sd35_forward(pipe, in32, 4, 4, f32(sig), neg_ctx, 2, neg_p, [], [], [], step_frac)!
+		if rescale_phi != 0.0 {
+			return core.cfg_combine_f64(core.f32_slice_to_f64(u), core.f32_slice_to_f64(c),
+				f64(cfg_scale), f64(rescale_phi))
+		}
+		mut out := []f64{len: c.len}
+		for j := 0; j < c.len; j++ {
+			uv := f64(u[j])
+			cv := f64(c[j])
+			out[j] = uv + f64(cfg_scale) * (cv - uv)
+		}
+		return out
+	}
+	in64 := core.f32_slice_to_f64(lat)
+	if pipe.edm_precond && sigma > 0.0 {
+		return guidance.apply_precond_denoiser_f64(in64, f64(sigma), 0.5, eval_raw) or {
+			panic(err)
+		}
+	}
+	return eval_raw(in64, f64(sigma)) or { panic(err) }
+}
+
+fn ref_sd35_run_heun(pipe &Sd35Pipeline, seed u64, n_elems int, sigmas []f64, cfg_scale f32, s1_phi f32, s2_phi f32, s2_cond_only bool, pos_ctx []f32, pos_p []f32, neg_ctx []f32, neg_p []f32) []f32 {
+	mut lat := core.philox_randn_f32(seed, n_elems)
+	for i := 0; i < sigmas.len - 1; i++ {
+		sf := if sigmas.len > 2 { f32(i) / f32(sigmas.len - 2) } else { f32(0.0) }
+		s0 := sigmas[i]
+		s1 := sigmas[i + 1]
+		s64 := core.f32_slice_to_f64(lat)
+		g1 := ref_sd35_guided_vel(pipe, lat, f32(s0), cfg_scale, s1_phi, pos_ctx, pos_p, neg_ctx,
+			neg_p, sf)
+		p64 := core.flow_euler_step_f64(s64, g1, s0, s1) or { panic(err) }
+		mut p32 := []f32{len: p64.len}
+		for j, pv in p64 {
+			p32[j] = f32(pv)
+		}
+		inv_dt := 1.0 / (s1 - s0)
+		mut v1 := []f64{len: s64.len}
+		for j := 0; j < s64.len; j++ {
+			v1[j] = (f64(p32[j]) - s64[j]) * inv_dt
+		}
+		v2 := if s1 > 0.0 {
+			if s2_cond_only {
+				core.f32_slice_to_f64(sd35_forward(pipe, p32, 4, 4, f32(s1), pos_ctx, 2, pos_p,
+					[], [], [], sf) or { panic(err) })
+			} else {
+				ref_sd35_guided_vel(pipe, p32, f32(s1), cfg_scale, s2_phi, pos_ctx, pos_p,
+					neg_ctx, neg_p, sf)
+			}
+		} else {
+			v1.clone()
+		}
+		n64 := core.heun_predictor_corrector_step_f64(s64, v1, v2, s0, s1) or { panic(err) }
+		for j, nv in n64 {
+			lat[j] = f32(nv)
+		}
+	}
+	return lat
+}
+
+fn ref_sd35_run_unipc(pipe &Sd35Pipeline, seed u64, n_elems int, sigmas []f64, cfg_scale f32, s1_phi f32, s2_phi f32, s2_cond_only bool, pos_ctx []f32, pos_p []f32, neg_ctx []f32, neg_p []f32) []f32 {
+	mut lat := core.philox_randn_f32(seed, n_elems)
+	mut prev_d := []f64{}
+	mut prev_s := 0.0
+	for i := 0; i < sigmas.len - 1; i++ {
+		sf := if sigmas.len > 2 { f32(i) / f32(sigmas.len - 2) } else { f32(0.0) }
+		s0 := sigmas[i]
+		s1 := sigmas[i + 1]
+		s64 := core.f32_slice_to_f64(lat)
+		g1 := ref_sd35_guided_vel(pipe, lat, f32(s0), cfg_scale, s1_phi, pos_ctx, pos_p, neg_ctx,
+			neg_p, sf)
+		p64 := core.flow_euler_step_f64(s64, g1, s0, s1) or { panic(err) }
+		mut p32 := []f32{len: p64.len}
+		for j, pv in p64 {
+			p32[j] = f32(pv)
+		}
+		inv_dt := 1.0 / (s1 - s0)
+		mut v1 := []f64{len: s64.len}
+		for j := 0; j < s64.len; j++ {
+			v1[j] = (f64(p32[j]) - s64[j]) * inv_dt
+		}
+		d0 := core.convert_pred_to_x0_f64(s64, v1, s0, .flow) or { panic(err) }
+		dn := if s1 > 0.0 {
+			v2 := if s2_cond_only {
+				core.f32_slice_to_f64(sd35_forward(pipe, p32, 4, 4, f32(s1), pos_ctx, 2, pos_p,
+					[], [], [], sf) or { panic(err) })
+			} else {
+				ref_sd35_guided_vel(pipe, p32, f32(s1), cfg_scale, s2_phi, pos_ctx, pos_p,
+					neg_ctx, neg_p, sf)
+			}
+			core.convert_pred_to_x0_f64(core.f32_slice_to_f64(p32), v2, s1, .flow) or { panic(err) }
+		} else {
+			d0.clone()
+		}
+		n64 := core.unipc_corrector_step_f64(s64, d0, prev_d, dn, s0, s1, prev_s) or {
+			panic(err)
+		}
+		prev_d = d0.clone()
+		prev_s = s0
+		for j, nv in n64 {
+			lat[j] = f32(nv)
+		}
+	}
+	return lat
+}
+
+fn test_sd35_heun_and_unipc_stage2_apply_cfg() {
+	cfg := tiny_sd35_cfg()
+	weights := init_sd35_deterministic_weights(cfg, 8101) or { panic(err) }
+	pipe := Sd35Pipeline{
+		cfg:     cfg
+		weights: weights
+	}
+	precond_pipe := Sd35Pipeline{
+		cfg:         cfg
+		weights:     weights
+		edm_precond: true
+	}
+	pos_ctx := core.philox_randn_f32(8200, 2 * cfg.joint_attention_dim)
+	neg_ctx := core.philox_randn_f32(8201, 2 * cfg.joint_attention_dim)
+	pos_p := core.philox_randn_f32(8202, cfg.pooled_projection_dim)
+	neg_p := core.philox_randn_f32(8203, cfg.pooled_projection_dim)
+	seed := u64(777)
+	n_elems := cfg.in_channels * 4 * 4
+	sigmas_2 := core.build_sigmas(.flow_match, 2, 4) or { panic(err) }
+	sigmas_3 := core.build_sigmas(.flow_match, 3, 4) or { panic(err) }
+	assert sigmas_2[1] > 0.0
+	assert sigmas_2[2] == 0.0
+
+	// Heun: cfg_scale=5.0, isolated Stage-2 rescale_phi=0.7, cfg_scale=0.0, and edm_precond=true.
+	heun_c0 := run_sd35_denoising(&pipe, &Sd35DenoiseParams{
+		width:       4
+		height:      4
+		steps:       2
+		cfg_scale:   0.0
+		denoise:     1.0
+		scheduler:   .flow_match
+		sampler:     .heun
+		seed:        seed
+		pos_context: pos_ctx
+		pos_txt_len: 2
+		pos_pooled:  pos_p
+		neg_context: neg_ctx
+		neg_txt_len: 2
+		neg_pooled:  neg_p
+	}) or { panic(err) }
+	heun_c1 := run_sd35_denoising(&pipe, &Sd35DenoiseParams{
+		width:       4
+		height:      4
+		steps:       2
+		cfg_scale:   1.0
+		denoise:     1.0
+		scheduler:   .flow_match
+		sampler:     .heun
+		seed:        seed
+		pos_context: pos_ctx
+		pos_txt_len: 2
+		pos_pooled:  pos_p
+		neg_context: neg_ctx
+		neg_txt_len: 2
+		neg_pooled:  neg_p
+	}) or { panic(err) }
+	heun_c5 := run_sd35_denoising(&pipe, &Sd35DenoiseParams{
+		width:       4
+		height:      4
+		steps:       2
+		cfg_scale:   5.0
+		denoise:     1.0
+		scheduler:   .flow_match
+		sampler:     .heun
+		seed:        seed
+		pos_context: pos_ctx
+		pos_txt_len: 2
+		pos_pooled:  pos_p
+		neg_context: neg_ctx
+		neg_txt_len: 2
+		neg_pooled:  neg_p
+	}) or { panic(err) }
+	heun_c5_phi := run_sd35_denoising(&pipe, &Sd35DenoiseParams{
+		width:       4
+		height:      4
+		steps:       2
+		cfg_scale:   5.0
+		rescale_phi: 0.7
+		denoise:     1.0
+		scheduler:   .flow_match
+		sampler:     .heun
+		seed:        seed
+		pos_context: pos_ctx
+		pos_txt_len: 2
+		pos_pooled:  pos_p
+		neg_context: neg_ctx
+		neg_txt_len: 2
+		neg_pooled:  neg_p
+	}) or { panic(err) }
+	heun_pre := run_sd35_denoising(&precond_pipe, &Sd35DenoiseParams{
+		width:       4
+		height:      4
+		steps:       2
+		cfg_scale:   5.0
+		denoise:     1.0
+		scheduler:   .flow_match
+		sampler:     .heun
+		seed:        seed
+		pos_context: pos_ctx
+		pos_txt_len: 2
+		pos_pooled:  pos_p
+		neg_context: neg_ctx
+		neg_txt_len: 2
+		neg_pooled:  neg_p
+	}) or { panic(err) }
+	assert max_abs_diff_32(heun_c5.latent, heun_c1.latent) > 1e-3
+	assert max_abs_diff_32(heun_c0.latent, heun_c1.latent) > 1e-3
+	assert max_abs_diff_32(heun_c5_phi.latent, heun_c5.latent) > 1e-4
+	assert max_abs_diff_32(heun_pre.latent, heun_c5.latent) > 1e-3
+
+	ref_h := ref_sd35_run_heun(&pipe, seed, n_elems, sigmas_2, 5.0, 0.0, 0.0, false, pos_ctx,
+		pos_p, neg_ctx, neg_p)
+	buggy_h := ref_sd35_run_heun(&pipe, seed, n_elems, sigmas_2, 5.0, 0.0, 0.0, true, pos_ctx,
+		pos_p, neg_ctx, neg_p)
+	ref_h_phi := ref_sd35_run_heun(&pipe, seed, n_elems, sigmas_2, 5.0, 0.7, 0.7, false, pos_ctx,
+		pos_p, neg_ctx, neg_p)
+	buggy_h_s2_nophi := ref_sd35_run_heun(&pipe, seed, n_elems, sigmas_2, 5.0, 0.7, 0.0, false,
+		pos_ctx, pos_p, neg_ctx, neg_p)
+	ref_h_c0 := ref_sd35_run_heun(&pipe, seed, n_elems, sigmas_2, 0.0, 0.0, 0.0, false, pos_ctx,
+		pos_p, neg_ctx, neg_p)
+	ref_h_pre := ref_sd35_run_heun(&precond_pipe, seed, n_elems, sigmas_2, 5.0, 0.0, 0.0, false,
+		pos_ctx, pos_p, neg_ctx, neg_p)
+	assert max_abs_diff_32(heun_c5.latent, ref_h) < 1e-4
+	assert max_abs_diff_32(heun_c5.latent, buggy_h) > 1e-3
+	assert max_abs_diff_32(heun_c5_phi.latent, ref_h_phi) < 1e-4
+	assert max_abs_diff_32(heun_c5_phi.latent, buggy_h_s2_nophi) > 1e-4
+	assert max_abs_diff_32(heun_c0.latent, ref_h_c0) < 1e-4
+	assert max_abs_diff_32(heun_pre.latent, ref_h_pre) < 1e-4
+
+	// UniPC (3 steps exercises both order-1 and order-2 corrector with sigma_next > 0).
+	unipc_c0 := run_sd35_denoising(&pipe, &Sd35DenoiseParams{
+		width:       4
+		height:      4
+		steps:       3
+		cfg_scale:   0.0
+		denoise:     1.0
+		scheduler:   .flow_match
+		sampler:     .unipc
+		seed:        seed
+		pos_context: pos_ctx
+		pos_txt_len: 2
+		pos_pooled:  pos_p
+		neg_context: neg_ctx
+		neg_txt_len: 2
+		neg_pooled:  neg_p
+	}) or { panic(err) }
+	unipc_c1 := run_sd35_denoising(&pipe, &Sd35DenoiseParams{
+		width:       4
+		height:      4
+		steps:       3
+		cfg_scale:   1.0
+		denoise:     1.0
+		scheduler:   .flow_match
+		sampler:     .unipc
+		seed:        seed
+		pos_context: pos_ctx
+		pos_txt_len: 2
+		pos_pooled:  pos_p
+		neg_context: neg_ctx
+		neg_txt_len: 2
+		neg_pooled:  neg_p
+	}) or { panic(err) }
+	unipc_c5 := run_sd35_denoising(&pipe, &Sd35DenoiseParams{
+		width:       4
+		height:      4
+		steps:       3
+		cfg_scale:   5.0
+		denoise:     1.0
+		scheduler:   .flow_match
+		sampler:     .unipc
+		seed:        seed
+		pos_context: pos_ctx
+		pos_txt_len: 2
+		pos_pooled:  pos_p
+		neg_context: neg_ctx
+		neg_txt_len: 2
+		neg_pooled:  neg_p
+	}) or { panic(err) }
+	unipc_c5_phi := run_sd35_denoising(&pipe, &Sd35DenoiseParams{
+		width:       4
+		height:      4
+		steps:       3
+		cfg_scale:   5.0
+		rescale_phi: 0.7
+		denoise:     1.0
+		scheduler:   .flow_match
+		sampler:     .unipc
+		seed:        seed
+		pos_context: pos_ctx
+		pos_txt_len: 2
+		pos_pooled:  pos_p
+		neg_context: neg_ctx
+		neg_txt_len: 2
+		neg_pooled:  neg_p
+	}) or { panic(err) }
+	unipc_pre := run_sd35_denoising(&precond_pipe, &Sd35DenoiseParams{
+		width:       4
+		height:      4
+		steps:       3
+		cfg_scale:   5.0
+		denoise:     1.0
+		scheduler:   .flow_match
+		sampler:     .unipc
+		seed:        seed
+		pos_context: pos_ctx
+		pos_txt_len: 2
+		pos_pooled:  pos_p
+		neg_context: neg_ctx
+		neg_txt_len: 2
+		neg_pooled:  neg_p
+	}) or { panic(err) }
+	assert max_abs_diff_32(unipc_c5.latent, unipc_c1.latent) > 1e-3
+	assert max_abs_diff_32(unipc_c0.latent, unipc_c1.latent) > 1e-3
+	assert max_abs_diff_32(unipc_c5_phi.latent, unipc_c5.latent) > 1e-4
+	assert max_abs_diff_32(unipc_pre.latent, unipc_c5.latent) > 1e-3
+
+	ref_u := ref_sd35_run_unipc(&pipe, seed, n_elems, sigmas_3, 5.0, 0.0, 0.0, false, pos_ctx,
+		pos_p, neg_ctx, neg_p)
+	buggy_u := ref_sd35_run_unipc(&pipe, seed, n_elems, sigmas_3, 5.0, 0.0, 0.0, true, pos_ctx,
+		pos_p, neg_ctx, neg_p)
+	ref_u_phi := ref_sd35_run_unipc(&pipe, seed, n_elems, sigmas_3, 5.0, 0.7, 0.7, false, pos_ctx,
+		pos_p, neg_ctx, neg_p)
+	buggy_u_s2_nophi := ref_sd35_run_unipc(&pipe, seed, n_elems, sigmas_3, 5.0, 0.7, 0.0, false,
+		pos_ctx, pos_p, neg_ctx, neg_p)
+	ref_u_c0 := ref_sd35_run_unipc(&pipe, seed, n_elems, sigmas_3, 0.0, 0.0, 0.0, false, pos_ctx,
+		pos_p, neg_ctx, neg_p)
+	ref_u_pre := ref_sd35_run_unipc(&precond_pipe, seed, n_elems, sigmas_3, 5.0, 0.0, 0.0, false,
+		pos_ctx, pos_p, neg_ctx, neg_p)
+	assert max_abs_diff_32(unipc_c5.latent, ref_u) < 1e-4
+	assert max_abs_diff_32(unipc_c5.latent, buggy_u) > 1e-3
+	assert max_abs_diff_32(unipc_c5_phi.latent, ref_u_phi) < 1e-4
+	assert max_abs_diff_32(unipc_c5_phi.latent, buggy_u_s2_nophi) > 1e-4
+	assert max_abs_diff_32(unipc_c0.latent, ref_u_c0) < 1e-4
+	assert max_abs_diff_32(unipc_pre.latent, ref_u_pre) < 1e-4
+}
+
+fn test_sd35_eval_guided_f64_guards_and_edm_zero_sigma() {
+	cfg := tiny_sd35_cfg()
+	weights := init_sd35_deterministic_weights(cfg, 9101) or { panic(err) }
+	pipe := Sd35Pipeline{
+		cfg:     cfg
+		weights: weights
+	}
+	precond_pipe := Sd35Pipeline{
+		cfg:         cfg
+		weights:     weights
+		edm_precond: true
+	}
+	lat := core.philox_randn_f32(9200, cfg.in_channels * 4 * 4)
+	lat64 := core.f32_slice_to_f64(lat)
+	pos_ctx := core.philox_randn_f32(9201, 2 * cfg.joint_attention_dim)
+	neg_ctx := core.philox_randn_f32(9202, 2 * cfg.joint_attention_dim)
+	pos_p := core.philox_randn_f32(9203, cfg.pooled_projection_dim)
+	neg_p := core.philox_randn_f32(9204, cfg.pooled_projection_dim)
+
+	// Asymmetric non-finite inputs kill `|| -> &&` on line 959 of dit_sd3.v.
+	bad_cases := [
+		[math.nan(), 2.0],
+		[0.5, math.nan()],
+		[math.inf(1), 1.0],
+		[0.5, math.inf(-1)],
+	]
+	for bc in bad_cases {
+		mut err_msg := ''
+		_ = sd35_eval_guided_f64(&pipe, lat64, 4, 4, bc[0], f32(bc[1]), 0.0, pos_ctx, 2, pos_p,
+			neg_ctx, 2, neg_p, [], [], [], 0.25) or {
+			err_msg = err.msg()
+			[]f64{}
+		}
+		assert err_msg == 'sd35_eval_guided_f64: non-finite sigma or cfg_scale', 'sigma=${bc[0]} cfg=${bc[1]} got=${err_msg}'
+	}
+
+	// edm_precond=true at sigma == 0.0 must bypass preconditioning (kills `> -> >=` on line 987).
+	got_zero := sd35_eval_guided_f64(&precond_pipe, lat64, 4, 4, 0.0, 3.0, 0.0, pos_ctx, 2, pos_p,
+		neg_ctx, 2, neg_p, [], [], [], 0.25) or { panic(err) }
+	ref_zero := ref_sd35_guided_vel(&pipe, lat, 0.0, 3.0, 0.0, pos_ctx, pos_p, neg_ctx, neg_p,
+		0.25)
+	assert got_zero.len == ref_zero.len
+	mut max_zero_diff := 0.0
+	for i := 0; i < got_zero.len; i++ {
+		d := math.abs(got_zero[i] - ref_zero[i])
+		if d > max_zero_diff {
+			max_zero_diff = d
+		}
+	}
+	assert max_zero_diff < 1e-12
+
+	// edm_precond=true at sigma > 0.0 must apply preconditioning and differ from raw guided vel.
+	got_pos := sd35_eval_guided_f64(&precond_pipe, lat64, 4, 4, 0.5, 3.0, 0.0, pos_ctx, 2, pos_p,
+		neg_ctx, 2, neg_p, [], [], [], 0.25) or { panic(err) }
+	raw_pos := ref_sd35_guided_vel(&pipe, lat, 0.5, 3.0, 0.0, pos_ctx, pos_p, neg_ctx, neg_p, 0.25)
+	ref_pos := ref_sd35_guided_vel(&precond_pipe, lat, 0.5, 3.0, 0.0, pos_ctx, pos_p, neg_ctx,
+		neg_p, 0.25)
+	mut max_pos_diff := 0.0
+	mut max_raw_diff := 0.0
+	for i := 0; i < got_pos.len; i++ {
+		dp := math.abs(got_pos[i] - ref_pos[i])
+		dr := math.abs(got_pos[i] - raw_pos[i])
+		if dp > max_pos_diff {
+			max_pos_diff = dp
+		}
+		if dr > max_raw_diff {
+			max_raw_diff = dr
+		}
+	}
+	assert max_pos_diff < 1e-12
+	assert max_raw_diff > 1e-3
 }
 
 // init_sd35_deterministic_weights constructs deterministic seeded FP32 weights matching cfg.

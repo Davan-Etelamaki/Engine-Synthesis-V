@@ -238,7 +238,7 @@ pub:
 	steps                int
 	cfg_scale            f32 = 1.0
 	rescale_phi          f32
-	denoise              f32           = 1.0
+	denoise              f32                = 1.0
 	scheduler            core.SchedulerKind = .flow_match
 	sampler              core.SamplerKind   = .euler
 	seed                 u64
@@ -257,7 +257,7 @@ pub:
 	t2i_hint_h           int
 	t2i_hint_w           int
 	t2i_features         [][]f32
-	t2i_scale            f32                     = 1.0
+	t2i_scale            f32 = 1.0
 	ip_encoder           &cpu_arch_te.VisualEncoderWeights   = unsafe { nil }
 	ip_adapter           &cpu_arch_te.VisualConditionAdapter = unsafe { nil }
 	ip_image             []f32
@@ -955,16 +955,11 @@ pub fn sd35_forward(pipe &Sd35Pipeline, latent []f32, width int, height int, sig
 	return vel
 }
 
-// sd35_denoise_step_rescaled executes one CFG-guided Flow-Match Euler step with variance rescaling phi.
-pub fn sd35_denoise_step_rescaled(pipe &Sd35Pipeline, latent []f32, width int, height int, sigma f32, sigma_next f32, cfg_scale f32, rescale_phi f32, pos_context []f32, pos_txt_len int, pos_pooled []f32, neg_context []f32, neg_txt_len int, neg_pooled []f32, lora_units []core.LoraUnit, control_units []core.ControlNetUnit, control_maps [][]f32, step_frac f32) ![]f32 {
-	if !core.is_finite_f32(sigma) || !core.is_finite_f32(sigma_next) || !core.is_finite_f32(cfg_scale) {
-		return error('sd35_denoise_step: non-finite sigma or cfg_scale')
+fn sd35_eval_guided_f64(pipe &Sd35Pipeline, sample64 []f64, width int, height int, sigma f64, cfg_scale f32, rescale_phi f32, pos_context []f32, pos_txt_len int, pos_pooled []f32, neg_context []f32, neg_txt_len int, neg_pooled []f32, lora_units []core.LoraUnit, control_units []core.ControlNetUnit, control_maps [][]f32, step_frac f32) ![]f64 {
+	if !core.is_finite_f32(f32(sigma)) || !core.is_finite_f32(cfg_scale) {
+		return error('sd35_eval_guided_f64: non-finite sigma or cfg_scale')
 	}
 	core.validate_rescale_phi(rescale_phi)!
-	mut sample64 := []f64{len: latent.len}
-	for i, v in latent {
-		sample64[i] = f64(v)
-	}
 	eval_guided := fn [pipe, width, height, cfg_scale, rescale_phi, pos_context, pos_txt_len, pos_pooled, neg_context, neg_txt_len, neg_pooled, lora_units, control_units, control_maps, step_frac] (in64 []f64, sig f64) ![]f64 {
 		mut lat32 := []f32{len: in64.len}
 		for i, v in in64 {
@@ -989,11 +984,25 @@ pub fn sd35_denoise_step_rescaled(pipe &Sd35Pipeline, latent []f32, width int, h
 		}
 		return core.cfg_combine_f64(uncond64, cond64, f64(cfg_scale), f64(rescale_phi))
 	}
-	guided := if pipe.edm_precond && sigma > 0.0 {
-		guidance.apply_precond_denoiser_f64(sample64, f64(sigma), 0.5, eval_guided)!
+	return if pipe.edm_precond && sigma > 0.0 {
+		guidance.apply_precond_denoiser_f64(sample64, sigma, 0.5, eval_guided)!
 	} else {
-		eval_guided(sample64, f64(sigma))!
+		eval_guided(sample64, sigma)!
 	}
+}
+
+// sd35_denoise_step_rescaled executes one CFG-guided Flow-Match Euler step with variance rescaling phi.
+pub fn sd35_denoise_step_rescaled(pipe &Sd35Pipeline, latent []f32, width int, height int, sigma f32, sigma_next f32, cfg_scale f32, rescale_phi f32, pos_context []f32, pos_txt_len int, pos_pooled []f32, neg_context []f32, neg_txt_len int, neg_pooled []f32, lora_units []core.LoraUnit, control_units []core.ControlNetUnit, control_maps [][]f32, step_frac f32) ![]f32 {
+	if !core.is_finite_f32(sigma) || !core.is_finite_f32(sigma_next) || !core.is_finite_f32(cfg_scale) {
+		return error('sd35_denoise_step: non-finite sigma or cfg_scale')
+	}
+	mut sample64 := []f64{len: latent.len}
+	for i, v in latent {
+		sample64[i] = f64(v)
+	}
+	guided := sd35_eval_guided_f64(pipe, sample64, width, height, f64(sigma), cfg_scale,
+		rescale_phi, pos_context, pos_txt_len, pos_pooled, neg_context, neg_txt_len, neg_pooled,
+		lora_units, control_units, control_maps, step_frac)!
 	next64 := core.flow_euler_step_f64(sample64, guided, f64(sigma), f64(sigma_next))!
 	mut out := []f32{len: next64.len}
 	for i, v in next64 {
@@ -1094,15 +1103,17 @@ pub fn run_sd35_denoising(pipe &Sd35Pipeline, params &Sd35DenoiseParams) !Sd35De
 			copy(mut next64, s64)
 			match params.sampler {
 				.heun {
-					copy(mut v2, v1)
 					if sigma_next > 0.0 {
-						c2 := sd35_forward(pipe, pred_next32, params.width, params.height,
-							f32(sigma_next), params.pos_context, params.pos_txt_len,
-							params.pos_pooled, params.lora_units, params.control_units,
-							params.control_maps, step_frac)!
-						for j, vv in c2 {
-							v2[j] = f64(vv)
+						for j, pv in pred_next32 {
+							p64[j] = f64(pv)
 						}
+						v2 = sd35_eval_guided_f64(pipe, p64, params.width, params.height,
+							f64(f32(sigma_next)), params.cfg_scale, params.rescale_phi,
+							params.pos_context, params.pos_txt_len, params.pos_pooled,
+							params.neg_context, params.neg_txt_len, params.neg_pooled,
+							params.lora_units, params.control_units, params.control_maps, step_frac)!
+					} else {
+						copy(mut v2, v1)
 					}
 					next64 = core.heun_predictor_corrector_step_f64(s64, v1, v2, sigma, sigma_next)!
 				}
@@ -1114,19 +1125,18 @@ pub fn run_sd35_denoising(pipe &Sd35Pipeline, params &Sd35DenoiseParams) !Sd35De
 				}
 				.unipc {
 					d0 := core.convert_pred_to_x0_f64(s64, v1, sigma, .flow)!
-					copy(mut dn, d0)
 					if sigma_next > 0.0 {
-						c2 := sd35_forward(pipe, pred_next32, params.width, params.height,
-							f32(sigma_next), params.pos_context, params.pos_txt_len,
-							params.pos_pooled, params.lora_units, params.control_units,
-							params.control_maps, step_frac)!
-						for j, vv in c2 {
-							v2[j] = f64(vv)
-						}
 						for j, pv in pred_next32 {
 							p64[j] = f64(pv)
 						}
+						v2 = sd35_eval_guided_f64(pipe, p64, params.width, params.height,
+							f64(f32(sigma_next)), params.cfg_scale, params.rescale_phi,
+							params.pos_context, params.pos_txt_len, params.pos_pooled,
+							params.neg_context, params.neg_txt_len, params.neg_pooled,
+							params.lora_units, params.control_units, params.control_maps, step_frac)!
 						dn = core.convert_pred_to_x0_f64(p64, v2, sigma_next, .flow)!
+					} else {
+						copy(mut dn, d0)
 					}
 					prev_arg := if has_prev_d { prev_d } else { empty_f64 }
 					next64 = core.unipc_corrector_step_f64(s64, d0, prev_arg, dn, sigma, sigma_next,

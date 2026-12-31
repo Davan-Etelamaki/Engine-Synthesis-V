@@ -954,6 +954,12 @@ void run_gr_mix_law33_sabotage_and_roofline(int& fails) {
 int main(int argc, char** argv) {
     TestArgs args = parse_test_args(argc, argv);
     std::printf("=== test_gr_mix_hc_ple (%s) ===\n", args.bench ? "bench" : "quick");
+    int dev_count = 0;
+    CUDA_CHECK(cudaGetDeviceCount(&dev_count));
+    if (dev_count <= 0) {
+        std::fprintf(stderr, "FAIL: no CUDA device available\n");
+        return 1;
+    }
     int fails = 0;
 
     run_ple_inject_and_verify_tests(fails);

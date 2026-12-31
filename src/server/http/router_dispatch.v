@@ -356,8 +356,9 @@ fn (mut h Handler) handle_with_peer_admitted(req nhttp.Request, peer_ip string, 
 		released: true
 	}
 	if h.infra_st.lane_admission != unsafe { nil }
-		&& path in ['/v1/chat/completions', '/v1/completions', '/v1/responses', '/v1/messages',
-			'/v1/v1/messages', '/v1/decisions'] {
+		&& (path in ['/v1/chat/completions', '/v1/completions', '/v1/responses', '/v1/messages',
+			'/v1/v1/messages', '/v1/decisions']
+			|| (req.method == .post && path in ['/v1/extraction', '/extraction'])) {
 		if res := h.infra_st.lane_admission.admit('inference', 1) {
 			lane_res = res
 			if lane_res.outcome == .shed_enforced {
@@ -371,8 +372,9 @@ fn (mut h Handler) handle_with_peer_admitted(req nhttp.Request, peer_ip string, 
 		}
 	}
 	if h.guest_guard_active_fn != unsafe { nil }
-		&& path in ['/v1/chat/completions', '/v1/completions', '/v1/responses', '/v1/messages',
-			'/v1/v1/messages', '/v1/embeddings', '/v1/rerank', '/v1/decisions'] {
+		&& (path in ['/v1/chat/completions', '/v1/completions', '/v1/responses', '/v1/messages',
+			'/v1/v1/messages', '/v1/embeddings', '/v1/rerank', '/v1/decisions']
+			|| (req.method == .post && path in ['/v1/extraction', '/extraction'])) {
 		if h.guest_guard_active_fn() {
 			return h.apply_cors(infra.err_resp(.service_unavailable, 'Server is sleeping; call POST /wake to resume inference', 'server_sleeping'), req, path)
 		}
@@ -385,7 +387,8 @@ fn (mut h Handler) handle_with_peer_admitted(req nhttp.Request, peer_ip string, 
 	t0 := time.sys_mono_now()
 	req_id := infra.resolve_request_id(h.infra_st.req_id_state, req)
 	mut routed_req := req
-	if path != '/v1/systemone' && path != '/evaluate'
+	if path != '/v1/systemone' && path != '/evaluate' && path != '/v1/extraction'
+		&& path != '/extraction'
 		&& !admin.is_readonly_poll_path(req.method, path)
 		&& infra.header_get_custom_opt(routed_req.header, 'X-Request-Id').trim_space().len == 0 {
 		infra.header_add_custom_logged(mut routed_req.header, 'X-Request-Id', req_id)
@@ -401,27 +404,38 @@ fn (mut h Handler) handle_with_peer_admitted(req nhttp.Request, peer_ip string, 
 	}
 	infra.live_trace_span_exit(mut h.infra_st, span_id, span_tid, span_start_ns)
 	h.apply_cors_inplace(mut resp, req, path)
-	if req_id.len > 0 {
-		if existing_rid := resp.header.get_custom('X-Request-Id') {
-			if existing_rid.trim_space().len == 0 {
-				resp.header.delete_custom('X-Request-Id')
-				infra.header_add_custom_logged(mut resp.header, 'X-Request-Id', req_id)
+	mut logged_req_id := req_id
+	if existing_rid := resp.header.get_custom('X-Request-Id') {
+		trimmed_rid := existing_rid.trim_space()
+		mut valid_rid := trimmed_rid.len > 0 && trimmed_rid.len <= 128
+		if valid_rid {
+			for b in trimmed_rid.bytes() {
+				if b <= 0x20 || b > 0x7e {
+					valid_rid = false
+					break
+				}
 			}
-		} else {
+		}
+		if valid_rid {
+			logged_req_id = trimmed_rid
+		} else if trimmed_rid.len == 0 && req_id.len > 0 {
+			resp.header.delete_custom('X-Request-Id')
 			infra.header_add_custom_logged(mut resp.header, 'X-Request-Id', req_id)
 		}
+	} else if req_id.len > 0 {
+		infra.header_add_custom_logged(mut resp.header, 'X-Request-Id', req_id)
 	}
 	elapsed_ms := f64(time.sys_mono_now() - t0) / 1_000_000.0
 	p3_st.record_live_request(req.method.str(), path, resp.status_code, elapsed_ms)
 	h.infra_st.record_api_monitor(telemetry.ApiMonitorRecord{
-		request_id: req_id
+		request_id: logged_req_id
 		method:     req.method.str()
 		path:       path
 		status:     resp.status_code
 		latency_ms: elapsed_ms
 		ts_unix:    time.now().unix()
 	})
-	return infra.log_http_completion(h.infra_st.req_id_state, req, path, req_id, resp, t0)
+	return infra.log_http_completion(h.infra_st.req_id_state, req, path, logged_req_id, resp, t0)
 }
 
 fn is_strict_port(p string) bool {
@@ -670,6 +684,12 @@ pub fn (mut h Handler) handle_route(req nhttp.Request, path string, query map[st
 		}
 		'/v1/systemone', '/evaluate' {
 			return h.handle_system_one(req)
+		}
+		'/v1/extraction', '/extraction' {
+			if req.method == .post && !h.has_llm_backend() {
+				return infra.err_resp(.service_unavailable, 'LLM inference backend is not enabled on this server', 'llm_backend_unavailable')
+			}
+			return h.handle_system_one_extraction(req)
 		}
 		'/api/system-one/config' {
 			return h.handle_system_one_config(req)

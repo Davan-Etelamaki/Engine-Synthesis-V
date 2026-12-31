@@ -4,14 +4,52 @@
 
 _fv_run_overlap_selftests() {
     local base_tmp="$1" bld_dir="$2" mock_fastv="$3" script_dir="$4"
-    local ov_split="" ov_split4="" ov_bad_rc=0
+    local ov_split="" ov_split4="" ov_split60="" ov_split61="" ov_bad_rc=0 ov_bad_heavy_rc=0 ov_empty_heavy_rc=0 ov_octal_rc=0
     ov_split="$(_fv_overlap_budget_split 6)"
     ov_split4="$(_fv_overlap_budget_split 4)"
+    ov_split60="$(_fv_overlap_budget_split 6 0)"
+    ov_split61="$(_fv_overlap_budget_split 6 1)"
     _fv_overlap_budget_split 1 >/dev/null 2>&1 || ov_bad_rc=$?
-    if [[ "${ov_split}" != "4 2" || "${ov_split4}" != "3 1" || "${ov_bad_rc}" -eq 0 ]]; then
-        echo "SELF-TEST FAIL [overlap-budget-split]: expected '4 2', '3 1', and rc!=0 for 1 (got '${ov_split}', '${ov_split4}', bad_rc=${ov_bad_rc})" >&2
+    _fv_overlap_budget_split 6 2 >/dev/null 2>&1 || ov_bad_heavy_rc=$?
+    _fv_overlap_budget_split 6 "" >/dev/null 2>&1 || ov_empty_heavy_rc=$?
+    _fv_overlap_budget_split 010 >/dev/null 2>&1 || ov_octal_rc=$?
+    if [[ "${ov_split}" != "4 2" || "${ov_split4}" != "3 1" || "${ov_split60}" != "4 2" || "${ov_split61}" != "5 1" || "${ov_bad_rc}" -eq 0 || "${ov_bad_heavy_rc}" -eq 0 || "${ov_empty_heavy_rc}" -eq 0 || "${ov_octal_rc}" -eq 0 ]]; then
+        echo "SELF-TEST FAIL [overlap-budget-split]: expected '4 2', '3 1', '4 2', '5 1', and rc!=0 for 1/'6 2'/'6 \"\"'/010 (got '${ov_split}', '${ov_split4}', '${ov_split60}', '${ov_split61}', bad_rc=${ov_bad_rc}, bad_heavy_rc=${ov_bad_heavy_rc}, empty_heavy_rc=${ov_empty_heavy_rc}, octal_rc=${ov_octal_rc})" >&2
         return 1
     fi
+    local hh_root="${base_tmp}/heavy_cuda_root" hh_miss_rc=0 hh_old_rc=0 hh_cuh_rc=0 hh_h_rc=0 hh_hpp_rc=0 hh_unr_rc=0
+    mkdir -p "${hh_root}/bin" "${hh_root}/kernels/cuda/common" "${hh_root}/kernels/include"
+    _fv_cuda_header_rebuild_heavy "${hh_root}" || hh_miss_rc=$?
+    touch -d '2026-01-01 00:00:00 UTC' "${hh_root}/kernels/cuda/common/a.cuh" "${hh_root}/kernels/include/b.h" "${hh_root}/kernels/include/c.hpp"
+    touch -d '2026-01-02 00:00:00 UTC' "${hh_root}/bin/libes_kernels.so"
+    _fv_cuda_header_rebuild_heavy "${hh_root}" || hh_old_rc=$?
+    touch -d '2026-01-03 00:00:00 UTC' "${hh_root}/kernels/cuda/common/a.cuh"
+    _fv_cuda_header_rebuild_heavy "${hh_root}" || hh_cuh_rc=$?
+    touch -d '2026-01-01 00:00:00 UTC' "${hh_root}/kernels/cuda/common/a.cuh"
+    touch -d '2026-01-03 00:00:00 UTC' "${hh_root}/kernels/include/b.h"
+    _fv_cuda_header_rebuild_heavy "${hh_root}" || hh_h_rc=$?
+    touch -d '2026-01-01 00:00:00 UTC' "${hh_root}/kernels/include/b.h"
+    touch -d '2026-01-03 00:00:00 UTC' "${hh_root}/kernels/include/c.hpp"
+    _fv_cuda_header_rebuild_heavy "${hh_root}" || hh_hpp_rc=$?
+    touch -d '2026-01-01 00:00:00 UTC' "${hh_root}/kernels/include/c.hpp"
+    if [[ "$(id -u)" -ne 0 ]]; then
+        chmod 000 "${hh_root}/kernels/include"
+        _fv_cuda_header_rebuild_heavy "${hh_root}" 2>/dev/null || hh_unr_rc=$?
+        chmod 755 "${hh_root}/kernels/include"
+    fi
+    if [[ "${hh_miss_rc}" -ne 0 || "${hh_old_rc}" -ne 1 || "${hh_cuh_rc}" -ne 0 || "${hh_h_rc}" -ne 0 || "${hh_hpp_rc}" -ne 0 || "${hh_unr_rc}" -ne 0 ]]; then
+        echo "SELF-TEST FAIL [cuda-header-rebuild-heavy]: expected miss=0 old=1 cuh=0 h=0 hpp=0 unr=0 (got miss=${hh_miss_rc} old=${hh_old_rc} cuh=${hh_cuh_rc} h=${hh_h_rc} hpp=${hh_hpp_rc} unr=${hh_unr_rc})" >&2
+        return 1
+    fi
+    local hh_phase_body="" hh_split_wire_rc=0 hh_log_wire_rc=0
+    hh_phase_body="$(sed -n '/^_fv_run_deferred_cuda_build_phase()/,/^}/p' "${script_dir}/lib/fast_verify_overlap/fast_verify_overlap.sh")"
+    printf '%s\n' "${hh_phase_body}" | grep -Eq '^[[:space:]]*[^#]*_fv_overlap_budget_split[[:space:]]+"\$\{max_total_jobs\}"[[:space:]]+"\$\{heavy_cuda\}"' || hh_split_wire_rc=$?
+    printf '%s\n' "${hh_phase_body}" | grep -Eq '^[[:space:]]*echo[[:space:]]+"\[build\] Overlapping CUDA \.so build .*heavy_cuda=\$\{heavy_cuda\}' || hh_log_wire_rc=$?
+    if [[ "${hh_split_wire_rc}" -ne 0 || "${hh_log_wire_rc}" -ne 0 ]]; then
+        echo "SELF-TEST FAIL [cuda-header-rebuild-heavy-wiring]: split_rc=${hh_split_wire_rc} log_rc=${hh_log_wire_rc}" >&2
+        return 1
+    fi
+    echo "SELF-TEST PASS [cuda-header-rebuild-heavy]: split 6/0='4 2', 6/1='5 1', 6/2+'6 \"\"'+010 rc!=0, missing=.so/newer .cuh/.h/.hpp/unreadable=0, older=1, deferred phase wiring ok"
     local wcj_trim="" wcj_nobld="" wcj_nopre="" wcj_done="" wcj_big="" wcj_floor="" wcj_part="" wcj_one=""
     wcj_trim="$(_fv_overlap_wave_comp_jobs 6 1 2 1 1 0 2 1)"
     wcj_nobld="$(_fv_overlap_wave_comp_jobs 6 0 2 1 1 0 2 1)"

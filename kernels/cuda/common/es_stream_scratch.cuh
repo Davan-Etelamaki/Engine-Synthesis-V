@@ -14,7 +14,19 @@ inline constexpr int kEsMaxStreams = 32;
 struct EsRetiredBuf {
     void* ptr = nullptr;
     EsRetiredBuf* next = nullptr;
+    bool pinned_by_graph = false;
+    cudaStream_t owner_stream = nullptr;
+    bool tracked_pin = false;
 };
+
+inline bool es_retired_node_drainable(
+    const EsRetiredBuf* node, bool drain_pinned, cudaStream_t unpin_stream, bool match_stream)
+{
+    if (!node->pinned_by_graph) return true;
+    if (!drain_pinned) return false;
+    if (!match_stream) return true;
+    return node->tracked_pin || (node->owner_stream == unpin_stream);
+}
 
 struct EsStreamBufSlot {
     bool valid = false;
@@ -147,9 +159,8 @@ inline bool es_pin_cur_device(int& out_dev) {
     return true;
 }
 
-inline int32_t es_get_stream_graph_pin_count(cudaStream_t s) {
-    int dev = 0;
-    if (!es_pin_cur_device(dev)) return 0;
+inline int32_t es_get_stream_graph_pin_count_dev(int dev, cudaStream_t s) {
+    if (dev < 0 || dev >= kEsMaxDevices) return 0;
     auto& reg = es_stream_cleanup_registry();
     std::lock_guard<std::mutex> lock(reg.mu);
     for (int i = 0; i < EsStreamCleanupRegistry::kMaxPinEntries; ++i) {
@@ -159,6 +170,12 @@ inline int32_t es_get_stream_graph_pin_count(cudaStream_t s) {
         }
     }
     return 0;
+}
+
+inline int32_t es_get_stream_graph_pin_count(cudaStream_t s) {
+    int dev = 0;
+    if (!es_pin_cur_device(dev)) return 0;
+    return es_get_stream_graph_pin_count_dev(dev, s);
 }
 
 inline int32_t es_dev_active_captured_graphs(int dev) {
@@ -231,15 +248,30 @@ inline void es_free_buf_on_dev(int dev, void* ptr) {
 
 // Safely frees all retired buffers for `dev` once the caller guarantees `dev` is idle
 // (e.g., after graph teardown or explicit stream/device synchronization).
-inline size_t es_drain_retired_bufs(EsRetiredBuf** retired, std::mutex& mu, int dev) {
+inline size_t es_drain_retired_bufs(
+    EsRetiredBuf** retired, std::mutex& mu, int dev,
+    bool drain_pinned = false, cudaStream_t unpin_stream = nullptr, bool match_stream = false)
+{
     if (retired == nullptr || dev < 0 || dev >= kEsMaxDevices) {
         return 0;
     }
     EsRetiredBuf* head = nullptr;
+    EsRetiredBuf* keep = nullptr;
     {
         std::lock_guard<std::mutex> lock(mu);
-        head = retired[dev];
-        retired[dev] = nullptr;
+        EsRetiredBuf* cur = retired[dev];
+        while (cur != nullptr) {
+            EsRetiredBuf* next = cur->next;
+            if (es_retired_node_drainable(cur, drain_pinned, unpin_stream, match_stream)) {
+                cur->next = head;
+                head = cur;
+            } else {
+                cur->next = keep;
+                keep = cur;
+            }
+            cur = next;
+        }
+        retired[dev] = keep;
     }
     size_t freed = 0;
     while (head != nullptr) {
@@ -261,19 +293,34 @@ inline size_t es_drain_retired_bufs(EsRetiredBuf** retired, std::mutex& mu, int 
 
 // Device-wide safe reclaim for buffers owned by device-global caches that can be in
 // flight on ANY stream/graph of `dev`. A single-stream sync is never sufficient:
-// detach the retired list first (so buffers retired afterwards stay queued), then
-// synchronize the whole device, and only free the detached list if the device is
-// confirmed idle. On sync failure the list is restored untouched -- live buffers are
-// never freed.
-inline size_t es_drain_retired_bufs_device_wide(EsRetiredBuf** retired, std::mutex& mu, int dev) {
+// detach eligible retired nodes first (retaining pinned_by_graph nodes unless
+// drain_pinned=true from explicit es_unpin_stream_graphs), synchronize the whole
+// device, and only free the detached list if the device is confirmed idle. On sync
+// failure the detached list is restored untouched with pinned flags preserved.
+inline size_t es_drain_retired_bufs_device_wide(
+    EsRetiredBuf** retired, std::mutex& mu, int dev,
+    bool drain_pinned = false, cudaStream_t unpin_stream = nullptr, bool match_stream = false)
+{
     if (retired == nullptr || dev < 0 || dev >= kEsMaxDevices) {
         return 0;
     }
     EsRetiredBuf* head = nullptr;
+    EsRetiredBuf* keep = nullptr;
     {
         std::lock_guard<std::mutex> lock(mu);
-        head = retired[dev];
-        retired[dev] = nullptr;
+        EsRetiredBuf* cur = retired[dev];
+        while (cur != nullptr) {
+            EsRetiredBuf* next = cur->next;
+            if (es_retired_node_drainable(cur, drain_pinned, unpin_stream, match_stream)) {
+                cur->next = head;
+                head = cur;
+            } else {
+                cur->next = keep;
+                keep = cur;
+            }
+            cur = next;
+        }
+        retired[dev] = keep;
     }
     if (head == nullptr) {
         return 0;
@@ -348,9 +395,11 @@ inline void es_release_stream_buf_pool(cudaStream_t s, int cur_dev, bool have_de
     int n_free = 0;
     bool drain_dev[kEsMaxDevices] = {};
     int32_t dev_active_graphs[kEsMaxDevices] = {};
+    bool stream_explicit_pin[kEsMaxDevices] = {};
     for (int dev = 0; dev < kEsMaxDevices; ++dev) {
         if (s != nullptr && have_dev && dev != cur_dev) continue;
         dev_active_graphs[dev] = es_dev_active_captured_graphs(dev);
+        stream_explicit_pin[dev] = (es_get_stream_graph_pin_count_dev(dev, s) > 0);
     }
     {
         std::lock_guard<std::mutex> lock(*pool.mu);
@@ -368,7 +417,9 @@ inline void es_release_stream_buf_pool(cudaStream_t s, int cur_dev, bool have_de
                     if (sl.pinned_by_graph) released_pinned = true;
                     if (!sl.is_symbol && sl.ptr != nullptr) {
                         if (sl.pinned_by_graph || dev_active_graphs[dev] > 0) {
-                            pool.retired[dev] = new EsRetiredBuf{sl.ptr, pool.retired[dev]};
+                            pool.retired[dev] = new EsRetiredBuf{
+                                sl.ptr, pool.retired[dev], sl.pinned_by_graph, sl.stream,
+                                sl.pinned_by_graph && stream_explicit_pin[dev]};
                         } else if (n_free < kEsMaxDevices * kEsMaxStreams) {
                             to_free[n_free++] = {dev, sl.ptr};
                         }
@@ -500,7 +551,7 @@ inline bool es_unpin_stream_graphs(cudaStream_t s) {
             }
         }
         if (should_drain) {
-            (void)es_drain_retired_bufs_device_wide(pool.retired, *pool.mu, dev);
+            (void)es_drain_retired_bufs_device_wide(pool.retired, *pool.mu, dev, true, s, true);
         }
     }
     for (int i = 0; i < n_cb; ++i) {
@@ -592,6 +643,8 @@ inline T* es_get_stream_buf_slot(
     void* result_ptr = nullptr;
     int target_idx = -1;
     bool replacing_match = false;
+    // Query explicit pin status before taking mu to preserve lock order (reg.mu before pool.mu).
+    const bool stream_explicit_pin = (es_get_stream_graph_pin_count_dev(dev, stream) > 0);
     std::unique_lock<std::mutex> lock(mu);
     int match = -1;
     int free_idx = -1;
@@ -699,7 +752,9 @@ inline T* es_get_stream_buf_slot(
         // Always retire replaced non-symbol buffers under mu so another thread
         // holding the previous pointer on the same stream cannot hit a UAF.
         if (sl.ptr != nullptr && !sl.is_symbol) {
-            retired[dev] = new EsRetiredBuf{sl.ptr, retired[dev]};
+            retired[dev] = new EsRetiredBuf{
+                sl.ptr, retired[dev], sl.pinned_by_graph, sl.stream,
+                sl.pinned_by_graph && stream_explicit_pin};
         }
     } else {
         sl.valid = true;

@@ -2,6 +2,7 @@ module core
 
 import config
 import cuda
+import math
 import scheduler.infra
 import sync
 import sync.stdatomic
@@ -17,7 +18,6 @@ const idle_burst_coalesce_ns = i64(150_000)
 // I3: out-channels are created on submit-ack and closed only on owner retire.
 // I8: sched_mode serial|continuous gate (toggle-off default via ESV_SCHED_OWNER).
 // Ownership: `@[heap]` &OwnerLoop (chan fields; I1 protects unsafe &Scheduler).
-
 pub enum SchedMode {
 	off        // spine not engaged — today's handler-driven path stays in charge
 	serial     // owner thread drives steps, one forward per active row (today's forward semantics)
@@ -901,6 +901,7 @@ fn (mut o OwnerLoop) run() {
 				o.alive = false
 				break
 			}
+			o.reclaim_idle_dynamic_slots()
 			// Idle: block on inbox receive, waking early for the nearest timeout_tree deadline.
 			wait_start_ns := time.sys_mono_now()
 			next_dl := o.timeout_tree.next_deadline_ns()
@@ -1443,7 +1444,7 @@ fn (mut o OwnerLoop) build_step_ctx_with_cfg(cfg &config.RuntimeConfig, has_cfg 
 		}
 	} else if has_cfg && cfg.swarm_dynamic_batch_enabled && o.waiting.len > 0 && page_budget > 0 {
 		gdn_cap := unsafe { o.sched.gdn_mgr.max_slots }
-		phys_cap := if gdn_cap > max_b { gdn_cap } else { max_b }
+		phys_cap := math.max(gdn_cap, max_b)
 		ps := if cfg.page_size > 0 { cfg.page_size } else { 256 }
 		mut rem_pages := page_budget
 		mut fit_waiting := 0
