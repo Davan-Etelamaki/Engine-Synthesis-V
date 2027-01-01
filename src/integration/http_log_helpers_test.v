@@ -253,6 +253,50 @@ fn test_area9_head_omits_body_and_sse_cors_and_outcome() {
 	st_ok, det_ok := infra.get_conn_sse_outcome(req_id_box, srv.handle)
 	assert st_ok == 200 && det_ok == ''
 
+	// Empty req.url with matching Origin must fail closed (no ACAO).
+	req_empty := http.Request{
+		method: .post
+		url:    ''
+		header: http.new_header(key: .origin, value: 'https://allowed.example')
+	}
+	infra.set_conn_request_context(req_id_box, srv.handle, 'sse-cors-empty', req_empty)
+	infra.write_sse_headers(req_id_box, mut srv) or { panic(err) }
+	n_empty := cli.read(mut buf) or { 0 }
+	empty_wire := buf[..n_empty].bytestr()
+	assert !empty_wire.contains('Access-Control-Allow-Origin:')
+
+	// Sensitive path (/admin) with matching Origin must suppress ACAO.
+	req_admin := http.Request{
+		method: .get
+		url:    '/admin'
+		header: http.new_header(key: .origin, value: 'https://allowed.example')
+	}
+	infra.set_conn_request_context(req_id_box, srv.handle, 'sse-cors-admin', req_admin)
+	infra.write_sse_headers(req_id_box, mut srv) or { panic(err) }
+	n_admin := cli.read(mut buf) or { 0 }
+	admin_wire := buf[..n_admin].bytestr()
+	assert !admin_wire.contains('Access-Control-Allow-Origin:')
+
+	// Configured transport_cfg.cors_origin applies even when ESV_CORS_ORIGIN is unset.
+	os.unsetenv('ESV_CORS_ORIGIN')
+	mut st_cfg := infra.new_server_infra_state(infra.LogConfig{}, infra.TransportConfig{
+		cors_origin: 'https://cfg.example'
+	}, infra.ServerToolConfig{}, unsafe { nil })
+	defer {
+		st_cfg.close_all()
+	}
+	req_cfg := http.Request{
+		method: .post
+		url:    '/v1/chat/completions'
+		header: http.new_header(key: .origin, value: 'https://cfg.example')
+	}
+	infra.set_conn_request_context(st_cfg.req_id_state, srv.handle, 'sse-cors-cfg', req_cfg)
+	infra.write_sse_headers(st_cfg.req_id_state, mut srv) or { panic(err) }
+	n_cfg := cli.read(mut buf) or { 0 }
+	cfg_wire := buf[..n_cfg].bytestr()
+	assert cfg_wire.contains('Access-Control-Allow-Origin: https://cfg.example\r\n')
+	assert cfg_wire.contains('Vary: Origin\r\n')
+
 	// Pre-stream HTTP error overrides SSE outcome.
 	infra.write_http_response_pooled(req_id_box, mut srv, mut nil_pool, infra.err_resp(.bad_request, 'bad', 'bad_req'), false) or {
 		panic(err)

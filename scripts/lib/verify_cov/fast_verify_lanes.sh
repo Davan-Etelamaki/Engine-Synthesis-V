@@ -17,25 +17,6 @@ _fv_read_pgid() {
     return 1
 }
 
-_fv_list_children() {
-    local target_pid="$1" c="" cfile=""
-    if command -v pgrep >/dev/null 2>&1; then
-        pgrep -P "${target_pid}" 2>/dev/null || return 0
-        return 0
-    fi
-    local -a task_children=()
-    shopt -s nullglob
-    task_children=(/proc/"${target_pid}"/task/*/children)
-    shopt -u nullglob
-    for cfile in "${task_children[@]}"; do
-        [[ -r "${cfile}" ]] || continue
-        for c in $(<"${cfile}"); do
-            [[ "${c}" =~ ^[0-9]+$ ]] && printf '%s\n' "${c}"
-        done
-    done
-    return 0
-}
-
 _fv_kill_tree_sig() {
     local target_pid="$1" sig="$2"
     [[ -n "${target_pid}" && "${target_pid}" =~ ^[0-9]+$ ]] || return 0
@@ -54,14 +35,6 @@ _fv_kill_tree_sig() {
     fi
     kill -"${sig}" "${target_pid}" >/dev/null 2>&1
     set -e
-    return 0
-}
-
-_fv_kill_tree() {
-    local target_pid="$1"
-    [[ -n "${target_pid}" && "${target_pid}" =~ ^[0-9]+$ ]] || return 0
-    _fv_kill_tree_sig "${target_pid}" TERM
-    _fv_kill_tree_sig "${target_pid}" KILL
     return 0
 }
 

@@ -506,6 +506,43 @@ discover_mutants() {
                 return off
             }
 
+            function count_log_ops(s,    n, tmp) {
+                tmp = s
+                n = 0
+                n += gsub(/&&/, "XX", tmp)
+                n += gsub(/\|\|/, "XX", tmp)
+                return n
+            }
+
+            function is_single_log_op_line(idx, nlines, cur_clean,    tc, k, pt, nt) {
+                if (count_log_ops(cur_clean) != 1) {
+                    return 0
+                }
+                tc = trim_ws(cur_clean)
+                if (tc ~ /^(&&|\|\|)/ || tc ~ /(&&|\|\|)$/) {
+                    return 0
+                }
+                for (k = idx - 1; k >= 1; k--) {
+                    pt = trim_ws(clean_lines[k])
+                    if (pt != "") {
+                        if (pt ~ /(&&|\|\|)$/) {
+                            return 0
+                        }
+                        break
+                    }
+                }
+                for (k = idx + 1; k <= nlines; k++) {
+                    nt = trim_ws(clean_lines[k])
+                    if (nt != "") {
+                        if (nt ~ /^(&&|\|\|)/) {
+                            return 0
+                        }
+                        break
+                    }
+                }
+                return 1
+            }
+
             function emit_at(fname, lnum, kind, btok, atok) {
                 # Skip anything containing tabs/newlines to preserve TSV framing.
                 if (index(btok, "\t") > 0 || index(atok, "\t") > 0) {
@@ -859,12 +896,14 @@ discover_mutants() {
                         emit_at(cur_file, i, "rel_lt", " < ", " <= ")
                     }
 
-                    # 2. Logical flips.
-                    if (index(clean_emit, " && ") > 0) {
-                        emit_at(cur_file, i, "log_and", " && ", " || ")
-                    }
-                    if (index(clean_emit, " || ") > 0) {
-                        emit_at(cur_file, i, "log_or", " || ", " && ")
+                    # 2. Logical flips (only standalone single-operator expressions).
+                    if (is_single_log_op_line(i, nlines, clean_emit)) {
+                        if (index(clean_emit, " && ") > 0) {
+                            emit_at(cur_file, i, "log_and", " && ", " || ")
+                        }
+                        if (index(clean_emit, " || ") > 0) {
+                            emit_at(cur_file, i, "log_or", " || ", " && ")
+                        }
                     }
 
                     # 3. Guard / NaN drops.

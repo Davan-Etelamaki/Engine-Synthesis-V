@@ -955,13 +955,7 @@ run_runtime_config_knob_verification() {
     v_dir="$(dirname "${v_real}")"
     [[ -x "${v_dir}/thirdparty/tcc/tcc.exe" ]] && cc_mode="tcc"
 
-    local cache_base="/tmp"
-    if [[ -w /dev/shm ]]; then
-        cache_base="/dev/shm"
-    elif [[ -n "${TMPDIR:-}" ]]; then
-        cache_base="${TMPDIR}"
-    fi
-    local vcache="${V3CACHE:-${cache_base}/es_vcache_$(id -u)}"
+    local vcache="${V3CACHE:-/tmp/es_vcache_$(id -u)}"
     local receipt_dir="${work_tmp}/knob_receipts"
     local run_out="${work_tmp}/knob_run.out"
     local payload="${work_tmp}/knob_payload.out"

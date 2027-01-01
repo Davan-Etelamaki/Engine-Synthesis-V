@@ -327,10 +327,10 @@ fn (mut st RunnerState) compile_cuda_proof(job TestJob, worker_id int) (bool, i6
 	tmp_obj := os.join_path(st.cfg.work_tmp, 'cp_${worker_id}_${job.idx}.o')
 	tmp_bin := os.join_path(st.cfg.cache_dir, '.tmp.${slug}.${os.getpid()}.${job.idx}')
 	mut env := st.base_env.clone()
-	if os.is_writable('/dev/shm') {
-		shm_tmp := '/dev/shm/es_nvcc_tmp_${os.getuid()}'
-		os.mkdir_all(shm_tmp) or {}
-		env['TMPDIR'] = shm_tmp
+	if os.is_writable('/tmp') {
+		nvcc_tmp := '/tmp/es_nvcc_tmp_${os.getuid()}'
+		os.mkdir_all(nvcc_tmp) or {}
+		env['TMPDIR'] = nvcc_tmp
 	}
 	gencode := cuda_gencode_arg(st.cfg.cuda_arch)
 	mut c_exe := st.nvcc_bin
@@ -381,10 +381,10 @@ fn (mut st RunnerState) compile_cuda_proof_bundle(job TestJob, worker_id int) (b
 	}
 
 	mut env := st.base_env.clone()
-	if os.is_writable('/dev/shm') {
-		shm_tmp := '/dev/shm/es_nvcc_tmp_${os.getuid()}'
-		os.mkdir_all(shm_tmp) or {}
-		env['TMPDIR'] = shm_tmp
+	if os.is_writable('/tmp') {
+		nvcc_tmp := '/tmp/es_nvcc_tmp_${os.getuid()}'
+		os.mkdir_all(nvcc_tmp) or {}
+		env['TMPDIR'] = nvcc_tmp
 	}
 	gencode := cuda_gencode_arg(st.cfg.cuda_arch)
 

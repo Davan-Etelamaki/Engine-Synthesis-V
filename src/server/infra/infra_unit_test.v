@@ -17,6 +17,7 @@ import math
 import net
 import net.http
 import os
+import server.security
 import server.wire
 import strings
 import sync
@@ -1404,4 +1405,85 @@ fn test_validate_decisions_optional_top_fields_edge_cases() {
 	}) or { panic('expected type rejection for prompt_cache_options array') }
 	assert verr_opts_arr.status == 400 && verr_opts_arr.code == 'invalid_type'
 	assert verr_opts_arr.param == 'prompt_cache_options'
+}
+
+fn test_post_auth_guards_ws_and_sse_deny() {
+	mut st := new_server_infra_state(LogConfig{}, TransportConfig{
+		read_deadline_sec: 2
+		write_timeout_sec: 2
+	}, ServerToolConfig{}, unsafe { nil })
+	defer {
+		st.close_all()
+	}
+	st.check_loopback_fn = fn (_req http.Request, _path string) bool {
+		return true
+	}
+	st.check_scoped_auth_fn = fn (_req http.Request, _path string) (bool, http.Status, string) {
+		return true, .ok, ''
+	}
+	st.tenant_quotas.register_key(security.TenantKeyQuota{
+		api_key:         'guard-k'
+		tenant_id:       't1'
+		max_concurrency: 1
+		rps_limit:       100.0
+	})
+	st.lane_admission.configure_lane('inference', 1, true)
+	mut listener := net.listen_tcp(.ip, '127.0.0.1:0')!
+	defer {
+		listener.close() or {}
+	}
+	addr := '127.0.0.1:${listener.addr()!.port()!}'
+	ws_raw := 'GET /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer guard-k\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n'
+	sse_raw := 'POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer guard-k\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{"stream":true}'
+	cases := [
+		['nil', 'post_auth_guards_unwired'],
+		['403', 'guard_forbidden'],
+		['409', 'guard_conflict'],
+		['503', 'guard_unavailable'],
+	]
+	for raw in [ws_raw, sse_raw] {
+		for tc in cases {
+			code := tc[1]
+			exp_st := match tc[0] {
+				'403' { 403 }
+				'409' { 409 }
+				else { 503 }
+			}
+			if tc[0] == 'nil' {
+				st.check_post_auth_guards_fn = unsafe { nil }
+			} else {
+				status := match exp_st {
+					403 { http.Status.forbidden }
+					409 { http.Status.conflict }
+					else { http.Status.service_unavailable }
+				}
+				st.check_post_auth_guards_fn = fn [status, code] (_req http.Request, _path string) ?http.Response {
+					return err_resp(status, 'blocked', code)
+				}
+			}
+			mut cli := net.dial_tcp(addr)!
+			mut srv := listener.accept()!
+			cli.write_string(raw)!
+			got_st := serve_tcp_conn_status(mut st, mut srv)
+			assert got_st == exp_st
+			mut wire_sb := strings.new_builder(512)
+			mut buf := []u8{len: 1024}
+			for {
+				n := cli.read(mut buf) or { break }
+				if n <= 0 {
+					break
+				}
+				wire_sb.write(buf[..n]) or { break }
+			}
+			cli.close() or {}
+			wire_resp := wire_sb.str()
+			assert wire_resp.starts_with('HTTP/1.1 ${exp_st} ')
+			assert wire_resp.contains(code)
+			dec := st.tenant_quotas.authenticate_and_acquire_at('guard-k', '', 1)
+			assert dec.allowed && dec.in_flight == 1
+			st.tenant_quotas.release_slot('guard-k')
+			snap := st.lane_admission.lane_snapshot('inference')!
+			assert snap.admitted_count == 0 && snap.in_flight_items == 0
+		}
+	}
 }

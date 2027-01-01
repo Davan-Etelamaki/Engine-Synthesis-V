@@ -601,4 +601,5 @@ fn test_tile_axis_starts_checked_rejects_invalid_tile_and_overlap() {
 		}
 		assert rejected, 'expected tile_axis_starts_checked(${bad[0]}, ${bad[1]}, ${bad[2]}) to fail'
 	}
+	assert blend_weight_1d(-1, 8, 0, 0, .linear) == f32(1.0)
 }

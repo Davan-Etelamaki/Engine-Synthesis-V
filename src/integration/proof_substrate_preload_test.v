@@ -574,9 +574,9 @@ fn test_parallel_preload_and_weight_keeper() {
 	assert pre_n == 0
 
 	// 4. compute_model_weight_fingerprint determinism & sensitivity
-	fp_a := runtime.compute_model_weight_fingerprint(manifest, false)
-	fp_b := runtime.compute_model_weight_fingerprint(manifest, false)
-	fp_c := runtime.compute_model_weight_fingerprint(manifest, true)
+	fp_a := runtime.compute_model_weight_fingerprint(manifest, false) or { panic(err) }
+	fp_b := runtime.compute_model_weight_fingerprint(manifest, false) or { panic(err) }
+	fp_c := runtime.compute_model_weight_fingerprint(manifest, true) or { panic(err) }
 	assert fp_a.len == 64 && fp_a == fp_b && fp_a != fp_c
 
 	// 5. Real Unix domain socket SCM_RIGHTS FD passing roundtrip

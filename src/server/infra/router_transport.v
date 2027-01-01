@@ -351,6 +351,13 @@ fn (infra_st &ServerInfraState) check_supervisor_inference_gate(path string) ?ht
 	return infra_st.check_supervisor_inference_gate_fn(path)
 }
 
+fn (infra_st &ServerInfraState) check_post_auth_guards(req http.Request, path string) ?http.Response {
+	if infra_st.check_post_auth_guards_fn == unsafe { nil } {
+		return err_resp(.service_unavailable, 'Post-auth guard callback unavailable', 'post_auth_guards_unwired')
+	}
+	return infra_st.check_post_auth_guards_fn(req, path)
+}
+
 fn (mut infra_st ServerInfraState) live_cidr_rules() []security.CidrRule {
 	if infra_st.live_cidr_rules_fn != unsafe { nil } {
 		return infra_st.live_cidr_rules_fn()
@@ -410,20 +417,29 @@ fn sec_err_resp(status http.Status, msg string, code string) http.Response {
 	return r
 }
 
-fn sse_headers_string_for_req(req http.Request) string {
+fn sse_headers_string_for_req_cors(req http.Request, cors_allow string) string {
 	raw_path := req.url.all_before('?')
 	path := if raw_path.len > 1 { raw_path.trim_right('/') } else { raw_path }
-	cors_hdr := if path.len > 0 && wire.is_sensitive_cors_path(path) {
+	cors_hdr := if path.len == 0 || wire.is_sensitive_cors_path(path) {
 		''
 	} else {
-		orig := wire.resolve_cors_origin(req)
-		if orig.len > 0 && orig != '*' {
+		trimmed_allow := cors_allow.trim_space()
+		orig := if trimmed_allow.len > 0 {
+			wire.resolve_cors_origin_with_allowlist(req, trimmed_allow)
+		} else {
+			wire.resolve_cors_origin(req)
+		}
+		if orig.len > 0 && orig != '*' && !orig.contains('\r') && !orig.contains('\n') {
 			'Access-Control-Allow-Origin: ${orig}\r\nVary: Origin\r\n'
 		} else {
 			''
 		}
 	}
 	return "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'; base-uri 'none'\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n${cors_hdr}\r\n"
+}
+
+fn sse_headers_string_for_req(req http.Request) string {
+	return sse_headers_string_for_req_cors(req, '')
 }
 
 pub fn sse_headers_string() string {
@@ -433,7 +449,8 @@ pub fn sse_headers_string() string {
 pub fn write_sse_headers(box &RequestIdStateBox, mut conn net.TcpConn) ! {
 	enable_tcp_nodelay(&conn)
 	req_id, req := get_conn_request_context(box, conn.handle)
-	hdr := sse_headers_string_for_req_with_id(req, req_id)
+	cors_allow := get_box_cors_origin(box)
+	hdr := sse_headers_string_for_req_with_id(req, req_id, cors_allow)
 	conn.write_string(hdr) or {
 		set_conn_sse_outcome(box, conn.handle, 499, 'sse_header_write_failed')
 		return err
@@ -1198,6 +1215,13 @@ pub fn serve_tcp_conn_status(mut infra_st ServerInfraState, mut conn net.TcpConn
 				drain_before_close_checked(infra_st, mut conn, 65536)
 				return int(ws_auth_status)
 			}
+			if guard_resp := infra_st.check_post_auth_guards(req, path) {
+				mut sec_g := guard_resp
+				security.apply_http_security_headers(mut sec_g, path, '')
+				write_http_response_logged(mut conn, sec_g, false, 'ws_post_auth_guard')
+				drain_before_close_checked(infra_st, mut conn, 65536)
+				return sec_g.status_code
+			}
 			mut ws_tenant_key := ''
 			defer {
 				if ws_tenant_key.len > 0 {
@@ -1279,6 +1303,13 @@ pub fn serve_tcp_conn_status(mut infra_st ServerInfraState, mut conn net.TcpConn
 					drain_before_close_checked(infra_st, mut conn, 65536)
 					return 400
 				}
+			}
+			if guard_resp := infra_st.check_post_auth_guards(req, path) {
+				mut sec_g := guard_resp
+				security.apply_http_security_headers(mut sec_g, path, '')
+				write_http_response_pooled_logged(infra_st, mut conn, mut infra_st.buf_pool, sec_g, false, 'sse_post_auth_guard')
+				drain_before_close_checked(infra_st, mut conn, 65536)
+				return sec_g.status_code
 			}
 			mut sse_tenant_key := ''
 			if infra_st.tenant_quotas.tenants.len > 0 {

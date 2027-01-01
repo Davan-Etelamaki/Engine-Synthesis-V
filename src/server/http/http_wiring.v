@@ -649,43 +649,42 @@ pub fn (mut h Handler) bind_handler_callbacks() {
 	h.infra_st.check_supervisor_inference_gate_fn = fn [mut h_ref] (path string) ?nhttp.Response {
 		return admin.p3_compat_state(mut h_ref.admin_st).check_supervisor_inference_gate(path)
 	}
+	h.infra_st.check_post_auth_guards_fn = fn [mut h_ref] (req nhttp.Request, path string) ?nhttp.Response {
+		return h_ref.check_post_auth_guards(req, path)
+	}
 	h.infra_st.dispatch_sse_fn = fn [mut h_ref] (req nhttp.Request, path string, req_map map[string]json2.Any, mut conn net.TcpConn) {
 		if admin.is_memory_shed_route(path) && h_ref.has_llm_backend() {
 			if shed_resp := h_ref.check_memory_pressure_admission(path) {
-				if h_ref.infra_st.req_id_state != unsafe { nil } {
-					infra.set_conn_sse_outcome_box(h_ref.infra_st.req_id_state, conn.handle, 503,
-						'memory_pressure_high')
-				}
-				out_resp := h_ref.apply_cors(shed_resp, req, path)
-				infra.write_http_response_logged(mut conn, out_resp, false, 'dispatch_sse_mem_shed')
+				h_ref.write_sse_dispatch_error(mut conn, req, path, shed_resp, 503,
+					'memory_pressure_high', 'dispatch_sse_mem_shed')
 				return
 			}
 		}
 		match path {
 			'/v1/responses' {
 				if !h_ref.has_llm_backend() {
-					infra.write_http_response_logged(mut conn, infra.responses_err(.service_unavailable, 'LLM inference backend is not enabled on this server', 'api_error', '', 'llm_backend_unavailable'), false, 'dispatch_sse_no_llm')
+					h_ref.write_sse_dispatch_error(mut conn, req, path, infra.responses_err(.service_unavailable, 'LLM inference backend is not enabled on this server', 'api_error', '', 'llm_backend_unavailable'), 503, 'llm_backend_unavailable', 'dispatch_sse_no_llm')
 					return
 				}
 				openai.stream_responses_map(mut h_ref.openai_st, req_map, mut conn)
 			}
 			'/v1/chat/completions' {
 				if !h_ref.has_llm_backend() {
-					infra.write_http_response_logged(mut conn, infra.err_resp(.service_unavailable, 'LLM inference backend is not enabled on this server', 'llm_backend_unavailable'), false, 'dispatch_sse_no_llm')
+					h_ref.write_sse_dispatch_error(mut conn, req, path, infra.err_resp(.service_unavailable, 'LLM inference backend is not enabled on this server', 'llm_backend_unavailable'), 503, 'llm_backend_unavailable', 'dispatch_sse_no_llm')
 					return
 				}
 				openai.stream_chat_completions_map(mut h_ref.openai_st, req_map, mut conn)
 			}
 			'/v1/completions' {
 				if !h_ref.has_llm_backend() {
-					infra.write_http_response_logged(mut conn, infra.err_resp(.service_unavailable, 'LLM inference backend is not enabled on this server', 'llm_backend_unavailable'), false, 'dispatch_sse_no_llm')
+					h_ref.write_sse_dispatch_error(mut conn, req, path, infra.err_resp(.service_unavailable, 'LLM inference backend is not enabled on this server', 'llm_backend_unavailable'), 503, 'llm_backend_unavailable', 'dispatch_sse_no_llm')
 					return
 				}
 				openai.stream_completions_map(mut h_ref.openai_st, req_map, mut conn)
 			}
 			'/v1/messages', '/v1/messages/', '/v1/v1/messages', '/v1/v1/messages/' {
 				if !h_ref.has_llm_backend() {
-					infra.write_http_response_logged(mut conn, anthropic.anthropic_err_resp(.service_unavailable, 'api_error', 'LLM inference backend is not enabled on this server'), false, 'dispatch_sse_no_llm')
+					h_ref.write_sse_dispatch_error(mut conn, req, path, anthropic.anthropic_err_resp(.service_unavailable, 'api_error', 'LLM inference backend is not enabled on this server'), 503, 'llm_backend_unavailable', 'dispatch_sse_no_llm')
 					return
 				}
 				anthropic.stream_anthropic_messages_map(mut h_ref.anthropic_st, req_map, mut conn)
@@ -694,9 +693,13 @@ pub fn (mut h Handler) bind_handler_callbacks() {
 				if h_ref.image_agent_st != unsafe { nil } {
 					req_id := infra.resolve_request_id(h_ref.infra_st.req_id_state, req)
 					h_ref.image_agent_st.stream_image_agent_edit_map(req_map, req_id, mut conn)
+					return
 				}
+				h_ref.write_sse_dispatch_error(mut conn, req, path, infra.err_resp(.service_unavailable, 'Image agent backend is not enabled on this server', 'image_agent_unavailable'), 503, 'image_agent_unavailable', 'dispatch_sse_no_image_agent')
 			}
-			else {}
+			else {
+				h_ref.write_sse_dispatch_error(mut conn, req, path, infra.err_resp(.not_found, 'Unknown SSE route', 'unknown_sse_route'), 404, 'unknown_sse_route', 'dispatch_sse_unknown_route')
+			}
 		}
 	}
 	h.infra_st.handle_request_fn = fn [mut h_ref] (req nhttp.Request, peer_ip string, already_admitted bool) nhttp.Response {
@@ -895,7 +898,22 @@ pub fn (mut h Handler) bind_handler_callbacks() {
 	}
 	h.mcp_ctx_tmpl = mcp.McpCtx{
 		authorize_scope:   fn [mut h_ref] (r nhttp.Request, scope string) (bool, string) {
-			ok, _, err_msg := h_ref.check_scoped_auth(r, scope)
+			mut parsed_scope := security.ApiKeyScope.read
+			match scope {
+				'read' {
+					parsed_scope = .read
+				}
+				'inference' {
+					parsed_scope = .inference
+				}
+				'admin' {
+					parsed_scope = .admin
+				}
+				else {
+					return false, 'unknown_scope'
+				}
+			}
+			ok, _, err_msg := h_ref.check_auth_for_scope(r, '/mcp', parsed_scope)
 			return ok, err_msg
 		}
 		props_status:      fn [mut h_ref] (r nhttp.Request) nhttp.Response {
@@ -953,4 +971,12 @@ pub fn (mut h Handler) bind_handler_callbacks() {
 	}
 	// Publish bound pointer only after all closures and mcp_ctx_tmpl are populated.
 	stdatomic.store_u64(unsafe { &u64(&h.callbacks_bound_ptr) }, u64(cur))
+}
+
+fn (mut h Handler) write_sse_dispatch_error(mut conn net.TcpConn, req nhttp.Request, path string, resp nhttp.Response, status int, code string, ctx string) {
+	if h.infra_st.req_id_state != unsafe { nil } {
+		infra.set_conn_sse_outcome_box(h.infra_st.req_id_state, conn.handle, status, code)
+	}
+	out_resp := h.apply_cors(resp, req, path)
+	infra.write_http_response_logged(mut conn, out_resp, false, ctx)
 }

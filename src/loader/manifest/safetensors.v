@@ -4,6 +4,7 @@ import encoding.binary
 import json2
 import math
 import os
+import sys
 
 pub struct TensorMeta {
 pub:
@@ -408,16 +409,55 @@ fn safetensors_dtype_width(dtype string) !u64 {
 	}
 }
 
-pub fn open_safetensors_header(path string) !SafetensorsFile {
-	file_size := os.file_size(path)
-	mut f := os.open(path)!
-	defer {
-		f.close()
+struct TensorByteSpan {
+	name  string
+	start u64
+	end   u64
+}
+
+fn read_exact_fd(fd int, mut buf []u8) ! {
+	mut done := 0
+	for done < buf.len {
+		n := sys.read(fd, unsafe { voidptr(u64(buf.data) + u64(done)) }, u64(buf.len - done))
+		if n < 0 {
+			err_no := sys.last_errno()
+			if err_no == sys.eintr {
+				continue
+			}
+			return error('read failed (errno=${err_no})')
+		}
+		if n == 0 {
+			return error('unexpected EOF (${done}/${buf.len})')
+		}
+		done += int(n)
 	}
+}
+
+pub fn open_safetensors_header(path string) !SafetensorsFile {
+	flags := sys.o_rdonly | sys.o_nofollow | sys.o_nonblock | sys.o_cloexec
+	fd := sys.open_mode(path, flags, u32(0))
+	if fd < 0 {
+		return error('safe open failed for safetensors ${path} (errno=${sys.last_errno()})')
+	}
+	defer {
+		if sys.close(fd) != 0 {
+			eprintln('[safetensors] WARN: close failed on ${path} (errno=${sys.last_errno()})')
+		}
+	}
+	rc_st, st := sys.fstat(fd)
+	if rc_st != 0 {
+		return error('fstat failed for safetensors ${path} (errno=${sys.last_errno()})')
+	}
+	if !st.is_reg() {
+		return error('safetensors path is not a regular file: ${path}')
+	}
+	if st.size < 0 {
+		return error('safetensors path has negative size ${st.size}: ${path}')
+	}
+	file_size := u64(st.size)
 	mut hdr_len_buf := []u8{len: 8}
-	n := f.read(mut hdr_len_buf)!
-	if n < 8 {
-		return error('truncated safetensors header: ${path}')
+	read_exact_fd(fd, mut hdr_len_buf) or {
+		return error('truncated safetensors header (${err}): ${path}')
 	}
 	hdr_len := binary.little_endian_u64(hdr_len_buf)
 	if hdr_len == 0 || hdr_len > 128 * 1024 * 1024 {
@@ -428,9 +468,8 @@ pub fn open_safetensors_header(path string) !SafetensorsFile {
 	}
 	data_base := 8 + hdr_len
 	mut json_buf := []u8{len: int(hdr_len)}
-	read_n := f.read(mut json_buf)!
-	if read_n < int(hdr_len) {
-		return error('incomplete safetensors header json: ${path}')
+	read_exact_fd(fd, mut json_buf) or {
+		return error('incomplete safetensors header json (${err}): ${path}')
 	}
 	raw := json2.decode[json2.Any](json_buf.bytestr())!
 	if raw !is map[string]json2.Any {
@@ -514,6 +553,38 @@ pub fn open_safetensors_header(path string) !SafetensorsFile {
 			shape:  shape
 			offset: start
 			length: span
+		}
+	}
+	mut spans := []TensorByteSpan{cap: tensors.len}
+	for k, tm in tensors {
+		if tm.length > 0 {
+			spans << TensorByteSpan{
+				name:  k
+				start: tm.offset
+				end:   tm.offset + tm.length
+			}
+		}
+	}
+	spans.sort_with_compare(fn (a &TensorByteSpan, b &TensorByteSpan) int {
+		if a.start < b.start {
+			return -1
+		}
+		if a.start > b.start {
+			return 1
+		}
+		if a.end < b.end {
+			return -1
+		}
+		if a.end > b.end {
+			return 1
+		}
+		return 0
+	})
+	for i := 1; i < spans.len; i++ {
+		prev := spans[i - 1]
+		cur := spans[i]
+		if prev.end > cur.start {
+			return error('safetensors overlapping data_offsets between ${prev.name} [${prev.start}, ${prev.end}) and ${cur.name} [${cur.start}, ${cur.end}): ${path}')
 		}
 	}
 	return SafetensorsFile{

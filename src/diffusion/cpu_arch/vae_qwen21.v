@@ -959,13 +959,6 @@ pub fn tile_axis_starts_checked(total int, tile int, overlap int) ![]int {
 	return starts
 }
 
-pub fn tile_axis_starts(total int, tile int, overlap int) []int {
-	if tile <= 0 {
-		return [0]
-	}
-	return tile_axis_starts_checked(total, tile, overlap) or { panic(err.msg()) }
-}
-
 pub fn tile_overlaps_for_index(idx int, starts []int, tile_len int) (int, int) {
 	ov_left := if idx > 0 {
 		ov := starts[idx - 1] + tile_len - starts[idx]

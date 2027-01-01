@@ -433,13 +433,7 @@ rbg_run_behavioral_suites() {
     cc_mode="$(rbg_resolve_cc_mode "${v_bin}")"
     local jobs
     jobs="$(rbg_resolve_jobs)"
-    local cache_base="/tmp"
-    if [[ -w /dev/shm ]]; then
-        cache_base="/dev/shm"
-    elif [[ -n "${TMPDIR:-}" ]]; then
-        cache_base="${TMPDIR}"
-    fi
-    local vcache="${V3CACHE:-${cache_base}/es_vcache_$(id -u)}"
+    local vcache="${V3CACHE:-/tmp/es_vcache_$(id -u)}"
     mkdir -p "${vcache}" "${receipt_dir}" "${work_dir}/logs"
 
     local gate_meta=""

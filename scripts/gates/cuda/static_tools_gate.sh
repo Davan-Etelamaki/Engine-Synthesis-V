@@ -66,7 +66,7 @@ ensure_mem_torture_bin() {
     fi
     tmp_bin="$(mktemp "${cache_dir}/es_mem_torture.tmp.XXXXXX")"
     tmp_stamp="$(mktemp "${cache_dir}/es_mem_torture.sha.XXXXXX")"
-    esv_run_lowprio timeout --foreground -k 5 30 env V3CACHE="${V3CACHE:-/dev/shm/es_vcache_$(id -u)}" \
+    esv_run_lowprio timeout --foreground -k 5 30 env V3CACHE="${V3CACHE:-/tmp/es_vcache_$(id -u)}" \
         "${v_bin}" -cc "${cc_bin}" -enable-globals -o "${tmp_bin}" "${src}" >/dev/null
     chmod 755 "${tmp_bin}"
     mv -Tf "${tmp_bin}" "${bin}"

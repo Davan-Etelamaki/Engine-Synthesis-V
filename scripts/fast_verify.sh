@@ -11,6 +11,7 @@ export SCRIPT_DIR DEFAULT_REPO_ROOT
 REPO_ROOT="${DEFAULT_REPO_ROOT}"
 source "${SCRIPT_DIR}/lib/verify_cov/process_bench.sh"
 source "${SCRIPT_DIR}/lib/verify_cov/cpu_budget.sh"
+esv_check_mem_headroom || exit 1
 FAST_VERIFY_HELPERS="${SCRIPT_DIR}/lib/verify_cov/fast_verify_helpers.sh"
 if [[ ! -f "${FAST_VERIFY_HELPERS}" ]]; then
     echo "FATAL: missing ${FAST_VERIFY_HELPERS}" >&2
@@ -524,9 +525,7 @@ run_verify() {
             local cache_base="/tmp"
             v_bin="$(resolve_v_bin)"
             export ESV_V_BIN="${v_bin}"
-            if [[ -w /dev/shm ]]; then
-                cache_base="/dev/shm"
-            elif [[ -n "${TMPDIR:-}" ]]; then
+            if [[ ! -w /tmp && -n "${TMPDIR:-}" && -w "${TMPDIR}" ]]; then
                 cache_base="${TMPDIR}"
             fi
             vcache="${V3CACHE:-${cache_base}/es_vcache_$(id -u)}"

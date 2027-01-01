@@ -113,3 +113,73 @@ fn test_load_model_config_rejects_mtp_dedicated_embeddings() {
 	}
 	assert err_msg.contains('unsupported ModelConfig.mtp_use_dedicated_embeddings=true (runtime shares embed_w)')
 }
+
+fn write_raw_st_file(path string, hdr_json string, payload_len int) ! {
+	hdr := hdr_json.bytes()
+	mut buf := []u8{len: 8 + hdr.len + payload_len}
+	binary.little_endian_put_u64(mut buf[..8], u64(hdr.len))
+	for i, b in hdr {
+		buf[8 + i] = b
+	}
+	os.write_file_array(path, buf)!
+}
+
+fn test_open_safetensors_header_nofollow_and_overlap_checks() {
+	pid := os.getpid()
+	p_adj := os.join_path(os.temp_dir(), 'es_st_adj_${pid}.safetensors')
+	p_sym := os.join_path(os.temp_dir(), 'es_st_sym_${pid}.safetensors')
+	p_ov := os.join_path(os.temp_dir(), 'es_st_ov_${pid}.safetensors')
+	p_tie := os.join_path(os.temp_dir(), 'es_st_tie_${pid}.safetensors')
+	defer {
+		os.rm(p_adj) or {}
+		os.rm(p_sym) or {}
+		os.rm(p_ov) or {}
+		os.rm(p_tie) or {}
+	}
+	// Adjacent non-overlapping intervals [0, 8) and [8, 16) plus a zero-length tensor at [4, 4) succeed
+	// (kills safetensors.v:560 length > 0 -> >= 0, which would falsely overlap [0, 8) with [4, 4)).
+	write_raw_st_file(p_adj, '{"t1":{"dtype":"F32","shape":[2],"data_offsets":[8,16]},"empty_mid":{"dtype":"F32","shape":[0],"data_offsets":[4,4]},"t0":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}',
+		16) or { panic(err) }
+	sf := open_safetensors_header(p_adj) or { panic('adjacent non-overlapping must succeed: ${err}') }
+	assert sf.tensors.len == 3
+
+	// Symlink must be rejected by O_NOFOLLOW.
+	os.symlink(p_adj, p_sym) or { panic(err) }
+	mut sym_failed := false
+	_ = open_safetensors_header(p_sym) or {
+		sym_failed = true
+		SafetensorsFile{}
+	}
+	assert sym_failed, 'expected O_NOFOLLOW to reject symlink in open_safetensors_header'
+
+	// Overlapping intervals [0, 8) and [4, 12) must fail naming both tensors.
+	write_raw_st_file(p_ov, '{"t0":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},"t1":{"dtype":"F32","shape":[2],"data_offsets":[4,12]}}',
+		12) or { panic(err) }
+	mut ov_err := ''
+	_ = open_safetensors_header(p_ov) or {
+		ov_err = err.msg()
+		SafetensorsFile{}
+	}
+	assert ov_err.contains('overlapping data_offsets') && ov_err.contains('t0')
+		&& ov_err.contains('t1'), 'unexpected overlap error: ${ov_err}'
+
+	// Same-start tie-break ordering (kills safetensors.v:569 a.start < b.start -> <=):
+	// t0 [0, 8) precedes t1 [0, 4) in insertion order; stable merge sort compares (t0, t1)
+	// and swaps to [t1, t0] on end tie-break (8 > 4 -> 1), whereas <= returns -1 and keeps [t0, t1].
+	write_raw_st_file(p_tie, '{"t0":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},"t1":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}',
+		8) or { panic(err) }
+	mut tie_err := ''
+	_ = open_safetensors_header(p_tie) or {
+		tie_err = err.msg()
+		SafetensorsFile{}
+	}
+	assert tie_err.contains('between t1 [0, 4) and t0 [0, 8)'), 'unexpected tie-break error: ${tie_err}'
+	write_raw_st_file(p_tie, '{"t0":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"t1":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}',
+		8) or { panic(err) }
+	mut tie2_err := ''
+	_ = open_safetensors_header(p_tie) or {
+		tie2_err = err.msg()
+		SafetensorsFile{}
+	}
+	assert tie2_err.contains('between t0 [0, 4) and t1 [0, 8)'), 'unexpected tie2-break error: ${tie2_err}'
+}

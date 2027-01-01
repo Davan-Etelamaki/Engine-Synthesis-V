@@ -82,9 +82,9 @@ fn (mut h Handler) has_valid_scoped_or_master_key(req nhttp.Request, path string
 	return h.security_st.scoped_auth.is_configured() && h.security_st.scoped_auth.authorize(presented, req_scope)
 }
 
-// check_scoped_auth enforces opt-in scoped API keys (read / inference / admin) when
-// Handler.scoped_auth is configured. Has zero impact when scoped_auth is empty.
-fn (mut h Handler) check_scoped_auth(req nhttp.Request, path string) (bool, nhttp.Status, string) {
+// check_auth_for_scope enforces opt-in scoped API keys (read / inference / admin)
+// for an explicit required scope, failing closed when named admin keys are set.
+fn (mut h Handler) check_auth_for_scope(req nhttp.Request, path string, req_scope security.ApiKeyScope) (bool, nhttp.Status, string) {
 	norm_path := if path.len > 1 { path.trim_right('/') } else { path }
 	if req.method != .options && norm_path == '/metrics' && h.has_metrics_token() {
 		presented := extract_presented_api_key(req)
@@ -104,8 +104,21 @@ fn (mut h Handler) check_scoped_auth(req nhttp.Request, path string) (bool, nhtt
 	}
 	if !h.security_st.scoped_auth.is_configured() {
 		if h.has_named_admin_keys() {
+			if req.method == .get && (norm_path == '/admin' || norm_path == '/admin/app.js'
+				|| norm_path.starts_with('/admin/assets/')) {
+				return true, .ok, ''
+			}
+			if (req.method == .get || req.method == .head) && norm_path == '/favicon.ico' {
+				return true, .ok, ''
+			}
 			presented := extract_presented_api_key(req)
-			req_scope := security.required_scope_for_route(req.method.str(), norm_path)
+			if presented.len == 0 {
+				return false, .unauthorized, 'unauthorized'
+			}
+			master_key := h.active_api_key()
+			if master_key.len > 0 && security.constant_time_eq(presented, master_key) {
+				return true, .ok, ''
+			}
 			adm_rec, _, adm_ok := h.verify_named_admin_key(presented, req_scope == .admin)
 			if adm_rec {
 				return adm_ok, if adm_ok { .ok } else { .forbidden }, if adm_ok {
@@ -114,6 +127,7 @@ fn (mut h Handler) check_scoped_auth(req nhttp.Request, path string) (bool, nhtt
 					'insufficient_scope'
 				}
 			}
+			return false, .unauthorized, 'unauthorized'
 		}
 		if h.check_auth(req, path) {
 			return true, .ok, ''
@@ -135,7 +149,6 @@ fn (mut h Handler) check_scoped_auth(req nhttp.Request, path string) (bool, nhtt
 	if master_key.len > 0 && security.constant_time_eq(presented, master_key) {
 		return true, .ok, ''
 	}
-	req_scope := security.required_scope_for_route(req.method.str(), norm_path)
 	adm_rec, _, adm_ok := h.verify_named_admin_key(presented, req_scope == .admin)
 	if adm_rec {
 		return adm_ok, if adm_ok { .ok } else { .forbidden }, if adm_ok {
@@ -153,6 +166,48 @@ fn (mut h Handler) check_scoped_auth(req nhttp.Request, path string) (bool, nhtt
 	} else {
 		'insufficient_scope'
 	}
+}
+
+// check_scoped_auth enforces route-derived scoped API keys (read / inference / admin)
+// when Handler.scoped_auth or named admin keys are configured.
+fn (mut h Handler) check_scoped_auth(req nhttp.Request, path string) (bool, nhttp.Status, string) {
+	norm_path := if path.len > 1 { path.trim_right('/') } else { path }
+	req_scope := security.required_scope_for_route(req.method.str(), norm_path)
+	return h.check_auth_for_scope(req, path, req_scope)
+}
+
+// check_post_auth_guards enforces cookie CSRF, nonce anti-replay, and sleeping guest
+// rejection canonically across HTTP, SSE, and WebSocket ingress paths.
+fn (mut h Handler) check_post_auth_guards(req nhttp.Request, path string) ?nhttp.Response {
+	if req.method in [.post, .put, .patch, .delete] && h.has_valid_session_cookie(req)
+		&& !h.has_valid_scoped_or_master_key(req, path) {
+		write_hdr := infra.header_get_custom_opt(req.header, 'X-ESV-Write').trim_space()
+		if write_hdr != '1' {
+			return h.apply_cors(infra.err_resp(.forbidden, 'Forbidden: X-ESV-Write: 1 header required for cookie-authenticated writes', 'csrf_header_required'), req, path)
+		}
+	}
+	if req.method in [.post, .put, .patch, .delete] {
+		req_nonce := infra.header_get_custom_opt(req.header, 'X-ESV-Nonce').trim_space()
+		if req_nonce.len > 0 {
+			req_ts := infra.header_get_custom_opt(req.header, 'X-ESV-Timestamp').trim_space()
+			if req_ts.len == 0 {
+				return h.apply_cors(infra.err_resp(.bad_request, 'X-ESV-Timestamp header is required with X-ESV-Nonce', 'missing_nonce_timestamp'), req, path)
+			}
+			if !security.check_http_nonce_replay_with_ts(mut h.security_st.nonce_replay, req_nonce, req_ts, time.now().unix(), security.default_anti_replay_ttl_s) {
+				return h.apply_cors(infra.err_resp(.conflict, 'Duplicate or expired X-ESV-Nonce detected', 'replay_detected'), req, path)
+			}
+		}
+	}
+	if h.guest_guard_active_fn != unsafe { nil }
+		&& (path in ['/v1/chat/completions', '/v1/completions', '/v1/responses', '/v1/messages',
+			'/v1/messages/', '/v1/v1/messages', '/v1/v1/messages/', '/v1/embeddings', '/v1/rerank',
+			'/v1/decisions']
+			|| (req.method == .post && path in ['/v1/extraction', '/extraction'])) {
+		if h.guest_guard_active_fn() {
+			return h.apply_cors(infra.err_resp(.service_unavailable, 'Server is sleeping; call POST /wake to resume inference', 'server_sleeping'), req, path)
+		}
+	}
+	return none
 }
 
 pub fn (mut h Handler) handle(req nhttp.Request) nhttp.Response {
@@ -309,24 +364,8 @@ fn (mut h Handler) handle_with_peer_admitted(req nhttp.Request, peer_ip string, 
 			return h.apply_cors(live_resp, req, path)
 		}
 	}
-	if req.method in [.post, .put, .patch, .delete] && h.has_valid_session_cookie(req)
-		&& !h.has_valid_scoped_or_master_key(req, path) {
-		write_hdr := infra.header_get_custom_opt(req.header, 'X-ESV-Write').trim_space()
-		if write_hdr != '1' {
-			return h.apply_cors(infra.err_resp(.forbidden, 'Forbidden: X-ESV-Write: 1 header required for cookie-authenticated writes', 'csrf_header_required'), req, path)
-		}
-	}
-	if req.method in [.post, .put, .patch, .delete] {
-		req_nonce := infra.header_get_custom_opt(req.header, 'X-ESV-Nonce').trim_space()
-		if req_nonce.len > 0 {
-			req_ts := infra.header_get_custom_opt(req.header, 'X-ESV-Timestamp').trim_space()
-			if req_ts.len == 0 {
-				return h.apply_cors(infra.err_resp(.bad_request, 'X-ESV-Timestamp header is required with X-ESV-Nonce', 'missing_nonce_timestamp'), req, path)
-			}
-			if !security.check_http_nonce_replay_with_ts(mut h.security_st.nonce_replay, req_nonce, req_ts, time.now().unix(), security.default_anti_replay_ttl_s) {
-				return h.apply_cors(infra.err_resp(.conflict, 'Duplicate or expired X-ESV-Nonce detected', 'replay_detected'), req, path)
-			}
-		}
+	if guard_resp := h.check_post_auth_guards(req, path) {
+		return guard_resp
 	}
 	mut acquired_tenant_key := ''
 	if h.security_st.tenant_quotas.tenants.len > 0
@@ -369,14 +408,6 @@ fn (mut h Handler) handle_with_peer_admitted(req nhttp.Request, peer_ip string, 
 	defer {
 		if h.infra_st.lane_admission != unsafe { nil } && !lane_res.released {
 			h.infra_st.lane_admission.release(mut lane_res)
-		}
-	}
-	if h.guest_guard_active_fn != unsafe { nil }
-		&& (path in ['/v1/chat/completions', '/v1/completions', '/v1/responses', '/v1/messages',
-			'/v1/v1/messages', '/v1/embeddings', '/v1/rerank', '/v1/decisions']
-			|| (req.method == .post && path in ['/v1/extraction', '/extraction'])) {
-		if h.guest_guard_active_fn() {
-			return h.apply_cors(infra.err_resp(.service_unavailable, 'Server is sleeping; call POST /wake to resume inference', 'server_sleeping'), req, path)
 		}
 	}
 	mut p3_st := admin.p3_compat_state(mut h.admin_st)

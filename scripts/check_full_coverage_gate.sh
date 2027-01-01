@@ -568,11 +568,6 @@ _fc_v_cfg() {
     _fc_cc_mode="gcc_o0"
     [[ -x "$(dirname "${_fc_v_real}")/thirdparty/tcc/tcc.exe" ]] && _fc_cc_mode="tcc"
     _fc_cache_base="/tmp"
-    if [[ -w /dev/shm ]]; then
-        _fc_cache_base="/dev/shm"
-    elif [[ -n "${TMPDIR:-}" ]]; then
-        _fc_cache_base="${TMPDIR}"
-    fi
 }
 if [[ "${SELF_TEST}" -eq 0 && -f "${_fc_root_abs}/scripts/lib/gate_helpers/gate_cache.sh" ]]; then
     # shellcheck source=lib/gate_helpers/gate_cache.sh

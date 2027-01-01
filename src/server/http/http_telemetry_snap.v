@@ -603,6 +603,11 @@ pub fn (mut h Handler) close_resources() {
 	if h.security_st.rate_limiter != unsafe { nil } {
 		rate_limit_reset_state(mut h.security_st.rate_limiter)
 	}
+	if h.security_st.ephemeral_cache != unsafe { nil } {
+		mut eph := h.security_st.ephemeral_cache
+		eph.close()
+		h.security_st.ephemeral_cache = unsafe { nil }
+	}
 }
 
 fn serve_http_conn_bounded_wg(mut h Handler, mut conn net.TcpConn, sem chan bool, mut wg sync.WaitGroup) {

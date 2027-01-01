@@ -1240,9 +1240,7 @@ run_gate_25f_runtime_diffusion_tests() {
     v_dir="$(dirname "${v_real}")"
     [[ -x "${v_dir}/thirdparty/tcc/tcc.exe" ]] && cc_mode="tcc"
 
-    local cache_base="/tmp"
-    if [[ -w /dev/shm ]]; then cache_base="/dev/shm"; elif [[ -n "${TMPDIR:-}" ]]; then cache_base="${TMPDIR}"; fi
-    local vcache="${V3CACHE:-${cache_base}/es_vcache_$(id -u)}"
+    local vcache="${V3CACHE:-/tmp/es_vcache_$(id -u)}"
     local run_out="${work_tmp}/g25f.out"
     mkdir -p "${vcache}" "${work_tmp}/g25f_logs"
 

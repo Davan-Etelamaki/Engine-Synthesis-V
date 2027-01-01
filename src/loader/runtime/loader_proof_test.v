@@ -9,6 +9,7 @@ import loader.manifest
 import loader.ple
 import math
 import os
+import sys
 
 fn write_minimal_safetensors(path string, name string, vals []f32) ! {
 	byte_len := u64(vals.len * 4)
@@ -343,13 +344,13 @@ fn test_weight_keeper_fingerprint_v2_and_layout_sensitivity() {
 	], [128]) or { panic(err) }
 
 	mm := load_model_manifest(tmp_dir) or { panic(err) }
-	fp_base := compute_model_weight_fingerprint(mm, false)
+	fp_base := compute_model_weight_fingerprint(mm, false) or { panic(err) }
 	assert fp_base.len == 64
-	assert fp_base == compute_model_weight_fingerprint(mm, false)
+	assert fp_base == (compute_model_weight_fingerprint(mm, false) or { panic(err) })
 	// Must differ from legacy v1 fingerprint prefix/format.
 	assert fp_base != legacy_wk_v1_fingerprint(mm, false)
 	// Must differ when skip_embed_tokens flips.
-	assert fp_base != compute_model_weight_fingerprint(mm, true)
+	assert fp_base != (compute_model_weight_fingerprint(mm, true) or { panic(err) })
 
 	// Sabotage 1: swap offsets of two equal-sized tensors in the same shard.
 	// Legacy v1 fingerprint stays IDENTICAL; v2 MUST change!
@@ -378,7 +379,7 @@ fn test_weight_keeper_fingerprint_v2_and_layout_sensitivity() {
 		shards: shards_swapped
 	}
 	assert legacy_wk_v1_fingerprint(mm, false) == legacy_wk_v1_fingerprint(manifest_swapped, false)
-	assert fp_base != compute_model_weight_fingerprint(manifest_swapped, false)
+	assert fp_base != (compute_model_weight_fingerprint(manifest_swapped, false) or { panic(err) })
 
 	// Sabotage 2: change shard filename so alphabetical shard order flips.
 	mut shards_renamed := mm.shards.clone()
@@ -390,7 +391,7 @@ fn test_weight_keeper_fingerprint_v2_and_layout_sensitivity() {
 		...mm
 		shards: shards_renamed
 	}
-	assert fp_base != compute_model_weight_fingerprint(manifest_renamed, false)
+	assert fp_base != (compute_model_weight_fingerprint(manifest_renamed, false) or { panic(err) })
 
 	// Sabotage 3: change tensor length.
 	mut shards_len := mm.shards.clone()
@@ -409,7 +410,7 @@ fn test_weight_keeper_fingerprint_v2_and_layout_sensitivity() {
 		...mm
 		shards: shards_len
 	}
-	assert fp_base != compute_model_weight_fingerprint(manifest_len, false)
+	assert fp_base != (compute_model_weight_fingerprint(manifest_len, false) or { panic(err) })
 
 	// Sabotage 4: flip tensor_index winner for shared.weight back to a_base.
 	mut idx_alt := mm.tensor_index.clone()
@@ -423,7 +424,7 @@ fn test_weight_keeper_fingerprint_v2_and_layout_sensitivity() {
 		...mm
 		tensor_index: idx_alt
 	}
-	assert fp_base != compute_model_weight_fingerprint(manifest_alt_winner, false)
+	assert fp_base != (compute_model_weight_fingerprint(manifest_alt_winner, false) or { panic(err) })
 }
 
 fn test_resolve_quant_tensor_rejects_non_float_and_labels_f32() {
@@ -1141,14 +1142,14 @@ fn test_compute_model_weight_fingerprint_v2_detects_content_change() {
 			},
 		]
 	}
-	fp1 := compute_model_weight_fingerprint_v2(mm, false)
-	fp1_skip := compute_model_weight_fingerprint_v2(mm, true)
+	fp1 := compute_model_weight_fingerprint_v2(mm, false) or { panic(err) }
+	fp1_skip := compute_model_weight_fingerprint_v2(mm, true) or { panic(err) }
 	assert fp1.len == 64
-	assert fp1 == compute_model_weight_fingerprint_v2(mm, false)
+	assert fp1 == (compute_model_weight_fingerprint_v2(mm, false) or { panic(err) })
 	assert fp1 != fp1_skip
 	// Mutating bytes inside the 64 KiB sample window must change v2 fingerprint.
 	os.write_file_array(shard, []u8{len: 128, init: u8(0x22)}) or { panic(err) }
-	fp2 := compute_model_weight_fingerprint_v2(mm, false)
+	fp2 := compute_model_weight_fingerprint_v2(mm, false) or { panic(err) }
 	assert fp2 != fp1
 }
 
@@ -1373,4 +1374,71 @@ fn test_dynamic_layout_matches_accounting_and_prefetch_drain_guards() {
 	mut drain_over := false
 	moe_prefetch_verify_drain(3, 4) or { drain_over = true }
 	assert drain_over, 'excess drain count must fail closed'
+}
+
+fn test_loader_overflow_q4bin_fp_err_and_peer_uid() {
+	assert (checked_add_u64(5, 7) or { panic(err) }) == 12
+	if _ := checked_add_u64(~u64(0), 1) {
+		assert false, 'checked_add_u64 must fail on overflow'
+	}
+	assert (checked_mul_u64(6, 7) or { panic(err) }) == 42
+	if _ := checked_mul_u64(~u64(0), 2) {
+		assert false, 'checked_mul_u64 must fail on overflow'
+	}
+	assert (checked_align_up_u64(257, 256) or { panic(err) }) == 512
+	assert (checked_align_up_u64(~u64(0) - 255, 256) or { panic(err) }) == ~u64(0) - 255
+	for bad in [[u64(0), u64(0)], [u64(10), u64(3)], [~u64(0), u64(256)]] {
+		if _ := checked_align_up_u64(bad[0], bad[1]) {
+			assert false, 'checked_align_up_u64(${bad[0]}, ${bad[1]}) must fail'
+		}
+	}
+	hc_ok := compute_hc_int8_headroom(2560, 4, 320, 1, 0) or { panic(err) }
+	assert hc_ok == u64(26564096)
+	hc_non_i4 := compute_hc_int8_headroom(2048, 4, 320, 1, 0) or { panic(err) }
+	assert hc_non_i4 == u64(15967232)
+	if _ := compute_hc_int8_headroom(2048, 4, 320, ~u64(0), 0) {
+		assert false, 'compute_hc_int8_headroom must fail on overflow'
+	}
+
+	mut aa := new_arena_allocator(0)
+	aa.cursor = ~u64(0) - 10
+	if _ := aa.reserve('overflow', 20) {
+		assert false, 'ArenaAllocator.reserve must fail on u64 overflow'
+	}
+	mut da := DeviceArena{
+		dry_run: true
+	}
+	if _ := da.reallocate_dynamic(~u64(0), 1, 0) {
+		assert false, 'DeviceArena.reallocate_dynamic must fail on u64 overflow'
+	}
+
+	mut sl := ShardLoader{
+		q4bin_error: 'corrupt q4bin boom'
+	}
+	mut q4_err := ''
+	_ = sl.read_loc_bytes_cached(manifest.TensorLoc{
+		shard_path: '/nonexistent_esv_shard.safetensors'
+		meta:       manifest.TensorMeta{
+			name:   'w'
+			dtype:  'F32'
+			length: 4
+		}
+	}) or {
+		q4_err = err.msg()
+		[]u8{}
+	}
+	assert q4_err == 'corrupt q4bin boom'
+
+	missing_mm := manifest.ModelManifest{
+		dir:    os.temp_dir()
+		shards: [
+			manifest.SafetensorsFile{
+				path: os.join_path(os.temp_dir(), 'no_such_wk_shard_${os.getpid()}.safetensors')
+			},
+		]
+	}
+	if _ := compute_model_weight_fingerprint_v2(missing_mm, false) {
+		assert false, 'compute_model_weight_fingerprint_v2 must fail closed on missing shard'
+	}
+	assert sys.check_peer_uid(-1) < 0
 }

@@ -764,3 +764,59 @@ fn test_parse_gdn_deltalog_window_env_and_gdn_config_validation() {
 		assert false, 'expected validate_config to reject gdn_deltalog_window=12'
 	}
 }
+
+fn test_hot_secret_knob_validation_guards() {
+	// Empty/whitespace/control-char api_key must fail preserving prior value.
+	mut s1 := new_config_store(RuntimeConfig{
+		api_key:       'orig-api-key'
+		metrics_token: 'orig-metrics-tok'
+	})
+	for bad_key in ['', '   ', 'bad\r\nkey', 'bad\nkey', 'badkey\r\n', 'bad\x00key', 'bad\x7fkey'] {
+		mut rejected := false
+		mut code := ''
+		s1.set_knob('api_key', bad_key) or {
+			rejected = true
+			_, has_v, v := split_violation('${err}')
+			assert has_v
+			code = v.code
+		}
+		assert rejected, 'expected api_key rejection for ${bad_key.bytes()}'
+		assert code in ['not_empty', 'no_ctrl_chars']
+		assert s1.snapshot().api_key == 'orig-api-key'
+	}
+	// Control-char metrics_token fails preserving prior value even when api_key is set.
+	for bad_tok in ['tok\r\n', 'tok\nval', 'tok\x00', 'tok\x7f'] {
+		mut rejected := false
+		s1.set_knob('metrics_token', bad_tok) or {
+			rejected = true
+			_, has_v, v := split_violation('${err}')
+			assert has_v && v.code == 'no_ctrl_chars'
+		}
+		assert rejected, 'expected metrics_token ctrl rejection for ${bad_tok.bytes()}'
+		assert s1.snapshot().metrics_token == 'orig-metrics-tok'
+	}
+	// Clearing metrics_token succeeds when api_key is set (falls back to master api_key).
+	s1.set_knob('metrics_token', '') or { panic('clearing metrics_token with api_key set failed: ${err}') }
+	assert s1.snapshot().metrics_token == ''
+	// Valid rotation trims surrounding ASCII spaces and commits cleanly.
+	s1.set_knob('api_key', '  rotated-api-key  ') or { panic(err) }
+	s1.set_knob('metrics_token', '  rotated-metrics-tok  ') or { panic(err) }
+	assert s1.snapshot().api_key == 'rotated-api-key'
+	assert s1.snapshot().metrics_token == 'rotated-metrics-tok'
+
+	// Clearing metrics_token when api_key is empty must fail closed preserving old token.
+	mut s2 := new_config_store(RuntimeConfig{
+		api_key:       ''
+		metrics_token: 'keep-metrics-tok'
+	})
+	for empty_tok in ['', '   '] {
+		mut rejected := false
+		s2.set_knob('metrics_token', empty_tok) or {
+			rejected = true
+			_, has_v, v := split_violation('${err}')
+			assert has_v && v.code == 'not_empty'
+		}
+		assert rejected
+		assert s2.snapshot().metrics_token == 'keep-metrics-tok'
+	}
+}

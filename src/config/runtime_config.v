@@ -919,6 +919,15 @@ pub fn (mut s ConfigStore) update_knobs(updates map[string]string) !u64 {
 	return s.cfg.epoch
 }
 
+fn has_ctrl_chars(s string) bool {
+	for b in s.bytes() {
+		if b < 0x20 || b == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string, cidr_validator ?CidrValidatorFn, prefill_fp4_disabled bool) ! {
 	match key {
 		'served_name' {
@@ -929,7 +938,16 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string, cidr_validat
 			cfg.served_name = clean
 		}
 		'api_key' {
-			cfg.api_key = val
+			if has_ctrl_chars(val) {
+				return error(tag_violation('api_key must not contain control characters',
+					'api_key', 'no_ctrl_chars', '{"type":"string"}'))
+			}
+			clean := val.trim_space()
+			if clean.len == 0 {
+				return error(tag_violation('api_key must not be empty', 'api_key', 'not_empty',
+					'{"min_len":1}'))
+			}
+			cfg.api_key = clean
 		}
 		'chunk_size' {
 			v := parse_int_range(val, int(knob_descriptors()['chunk_size']!.min_v), cfg.max_seq_len, key)!
@@ -1248,7 +1266,16 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string, cidr_validat
 			cfg.cluster_hosts = val.trim_space()
 		}
 		'metrics_token' {
-			cfg.metrics_token = val.trim_space()
+			if has_ctrl_chars(val) {
+				return error(tag_violation('metrics_token must not contain control characters',
+					'metrics_token', 'no_ctrl_chars', '{"type":"string"}'))
+			}
+			clean := val.trim_space()
+			if clean.len == 0 && cfg.api_key.trim_space().len == 0 {
+				return error(tag_violation('metrics_token must not be empty when api_key is unset',
+					'metrics_token', 'not_empty', '{"min_len":1}'))
+			}
+			cfg.metrics_token = clean
 		}
 		'allowed_cidrs' {
 			trimmed := val.trim_space()

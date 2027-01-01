@@ -40,7 +40,7 @@ static inline int es_check_peer_uid(int fd) {
     return (cred.uid == geteuid()) ? 0 : -EACCES;
 #else
     (void)fd;
-    return 0;
+    return -ENOSYS;
 #endif
 }
 

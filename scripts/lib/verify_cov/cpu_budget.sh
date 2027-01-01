@@ -67,6 +67,158 @@ esv_hard_cpu_cap() {
     printf '%d\n' "${cap}"
 }
 
+# Live host memory/swap telemetry in MiB from /proc/meminfo (0 if unavailable).
+esv_mem_available_mb() {
+    local kb=0
+    if [[ -r /proc/meminfo ]]; then
+        kb="$(awk '/^MemAvailable:[[:space:]]/ { print $2; exit }' /proc/meminfo 2>/dev/null)" || kb=0
+    fi
+    if [[ "${kb}" =~ ^[0-9]+$ ]]; then
+        printf '%d\n' $(( kb / 1024 ))
+    else
+        printf '0\n'
+    fi
+}
+
+esv_swap_total_mb() {
+    local kb=0
+    if [[ -r /proc/meminfo ]]; then
+        kb="$(awk '/^SwapTotal:[[:space:]]/ { print $2; exit }' /proc/meminfo 2>/dev/null)" || kb=0
+    fi
+    if [[ "${kb}" =~ ^[0-9]+$ ]]; then
+        printf '%d\n' $(( kb / 1024 ))
+    else
+        printf '0\n'
+    fi
+}
+
+esv_swap_free_mb() {
+    local kb=0
+    if [[ -r /proc/meminfo ]]; then
+        kb="$(awk '/^SwapFree:[[:space:]]/ { print $2; exit }' /proc/meminfo 2>/dev/null)" || kb=0
+    fi
+    if [[ "${kb}" =~ ^[0-9]+$ ]]; then
+        printf '%d\n' $(( kb / 1024 ))
+    else
+        printf '0\n'
+    fi
+}
+
+# Throttle worker count downward under live RAM/swap pressure (never raises above $1).
+_esv_apply_mem_cap() {
+    local j="$1" ma="" st="" sf=""
+    [[ -r /proc/meminfo ]] || { printf '%d\n' "${j}"; return 0; }
+    read -r ma st sf < <(awk '
+        /^MemAvailable:[[:space:]]/ { ma=$2 }
+        /^SwapTotal:[[:space:]]/    { st=$2 }
+        /^SwapFree:[[:space:]]/     { sf=$2 }
+        END {
+            printf "%s %s %s\n", (ma=="" ? "-" : int(ma/1024)), (st=="" ? "-" : int(st/1024)), (sf=="" ? "-" : int(sf/1024))
+        }
+    ' /proc/meminfo 2>/dev/null) || { printf '%d\n' "${j}"; return 0; }
+    if [[ "${ma}" =~ ^[0-9]+$ ]]; then
+        if (( ma < 12288 && j > 4 )); then j=4; fi
+        if (( ma < 8192 && j > 2 )); then j=2; fi
+        if (( ma < 3072 && j > 1 )); then j=1; fi
+    fi
+    if [[ "${ma}" =~ ^[0-9]+$ && "${st}" =~ ^[0-9]+$ && "${sf}" =~ ^[0-9]+$ ]] && (( ma < 16384 && st > 0 && sf < 1024 && j > 2 )); then
+        j=2
+    fi
+    if (( j < 1 )); then j=1; fi
+    printf '%d\n' "${j}"
+}
+
+# Refuse to launch parallel compilers when both RAM and swap headroom are critically low.
+esv_check_mem_headroom() {
+    local ma_mb=0 st_mb=0 sf_mb=0 has_ma=0
+    [[ -r /proc/meminfo ]] || return 0
+    ma_mb="$(esv_mem_available_mb)"
+    st_mb="$(esv_swap_total_mb)"
+    sf_mb="$(esv_swap_free_mb)"
+    if (( ma_mb < 2048 && st_mb > 0 && sf_mb < 512 )); then
+        if awk '/^MemAvailable:[[:space:]]/ { found=1; exit } END { exit (found ? 0 : 1) }' /proc/meminfo 2>/dev/null; then
+            has_ma=1
+        fi
+        if (( has_ma == 1 )); then
+            echo "FAIL [mem-guard] low RAM/swap (MemAvailable=${ma_mb}MiB SwapFree=${sf_mb}MiB/${st_mb}MiB) — refusing to launch parallel compilers" >&2
+            return 1
+        fi
+    fi
+    return 0
+}
+
+_fv_list_children() {
+    local target_pid="$1" c="" cfile=""
+    if command -v pgrep >/dev/null 2>&1; then
+        pgrep -P "${target_pid}" 2>/dev/null || return 0
+        return 0
+    fi
+    local -a task_children=()
+    shopt -s nullglob
+    task_children=(/proc/"${target_pid}"/task/*/children)
+    shopt -u nullglob
+    for cfile in "${task_children[@]}"; do
+        [[ -r "${cfile}" ]] || continue
+        for c in $(<"${cfile}"); do
+            [[ "${c}" =~ ^[0-9]+$ ]] && printf '%s\n' "${c}"
+        done
+    done
+    return 0
+}
+
+_fv_kill_tree() {
+    local target_pid="$1"
+    [[ -n "${target_pid}" && "${target_pid}" =~ ^[0-9]+$ ]] || return 0
+    _fv_kill_tree_sig "${target_pid}" TERM
+    local fifo="" wfd="" r_rc=0 i=0 alive=0 child="" children=""
+    fifo="$(mktemp -u /tmp/esv_fv_tick_XXXXXX)" || fifo=""
+    if [[ -n "${fifo}" ]] && mkfifo "${fifo}" 2>/dev/null; then
+        exec {wfd}<>"${fifo}"
+        rm -f "${fifo}"
+    fi
+    while (( i < 3 )); do
+        alive=0
+        if kill -0 "${target_pid}" >/dev/null 2>&1; then
+            alive=1
+        else
+            children="$(_fv_list_children "${target_pid}")"
+            for child in ${children}; do
+                if kill -0 "${child}" >/dev/null 2>&1; then
+                    alive=1
+                    break
+                fi
+            done
+        fi
+        if (( alive == 0 )); then
+            break
+        fi
+        if [[ -n "${wfd}" ]]; then
+            read -r -t 0.1 -u "${wfd}" _ >/dev/null 2>&1 || r_rc=$?
+            : "${r_rc}"
+        fi
+        i=$((i + 1))
+    done
+    if [[ -n "${wfd}" ]]; then
+        exec {wfd}>&-
+    fi
+    alive=0
+    if kill -0 "${target_pid}" >/dev/null 2>&1; then
+        alive=1
+    else
+        children="$(_fv_list_children "${target_pid}")"
+        for child in ${children}; do
+            if kill -0 "${child}" >/dev/null 2>&1; then
+                alive=1
+                break
+            fi
+        done
+    fi
+    if (( alive == 1 )); then
+        _fv_kill_tree_sig "${target_pid}" KILL
+    fi
+    return 0
+}
+
 # Total concurrent worker ceiling: default min(6, max(2, nproc / 4)).
 # On a 32-thread host: 6 workers (18.75% CPU, strictly < 50% cap 15).
 # Honors ESV_MAX_TOTAL_JOBS only if it is a positive integer, and ALWAYS
@@ -86,6 +238,7 @@ esv_max_cpu_jobs() {
         j="${cap}"
     fi
     if (( j < 1 )); then j=1; fi
+    j="$(_esv_apply_mem_cap "${j}")"
     printf '%d\n' "${j}"
 }
 
@@ -106,6 +259,7 @@ esv_make_jobs() {
         j="${cap}"
     fi
     if (( j < 1 )); then j=1; fi
+    j="$(_esv_apply_mem_cap "${j}")"
     printf '%d\n' "${j}"
 }
 

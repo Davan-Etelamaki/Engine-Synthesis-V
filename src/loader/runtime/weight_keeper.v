@@ -161,7 +161,7 @@ pub:
 	num_tensors int
 }
 
-pub fn compute_model_weight_fingerprint(m manifest.ModelManifest, skip_embed_tokens bool) string {
+pub fn compute_model_weight_fingerprint(m manifest.ModelManifest, skip_embed_tokens bool) !string {
 	mut shard_idxs := []int{cap: m.shards.len}
 	for si, s in m.shards {
 		if s.path != m.ple_path {
@@ -180,7 +180,7 @@ pub fn compute_model_weight_fingerprint(m manifest.ModelManifest, skip_embed_tok
 		return 0
 	})
 	mut h := sha256.new()
-	wk_sha256_write(mut h, 'esv-wk-v2|layout_ver=2|skip_embed=${skip_embed_tokens}|'.bytes())
+	wk_sha256_write(mut h, 'esv-wk-v2|layout_ver=2|skip_embed=${skip_embed_tokens}|'.bytes())!
 	for si in shard_idxs {
 		s := m.shards[si]
 		fsize := os.file_size(s.path)
@@ -204,56 +204,53 @@ pub fn compute_model_weight_fingerprint(m manifest.ModelManifest, skip_embed_tok
 			tcount++
 		}
 		line := '${os.file_name(s.path)}:${fsize}:${s.data_offset}:${tcount}:${aligned_sum}\n'
-		wk_sha256_write(mut h, line.bytes())
+		wk_sha256_write(mut h, line.bytes())!
 	}
-	plan := plan_parallel_shard_preload(m, unsafe { nil }, 0, skip_embed_tokens, preload_chunk_bytes) or {
-		wk_sha256_write(mut h, 'plan_err:${err.msg()}\n'.bytes())
-		return h.sum([]).hex()
-	}
+	plan := plan_parallel_shard_preload(m, unsafe { nil }, 0, skip_embed_tokens, preload_chunk_bytes)!
 	mut u64_buf := []u8{len: 8}
 	binary.little_endian_put_u64(mut u64_buf, plan.total_bytes)
-	wk_sha256_write(mut h, u64_buf)
+	wk_sha256_write(mut h, u64_buf)!
 	binary.little_endian_put_u64(mut u64_buf, plan.total_aligned)
-	wk_sha256_write(mut h, u64_buf)
+	wk_sha256_write(mut h, u64_buf)!
 	binary.little_endian_put_u64(mut u64_buf, u64(plan.tensor_count))
-	wk_sha256_write(mut h, u64_buf)
+	wk_sha256_write(mut h, u64_buf)!
 	binary.little_endian_put_u64(mut u64_buf, u64(plan.chunks.len))
-	wk_sha256_write(mut h, u64_buf)
+	wk_sha256_write(mut h, u64_buf)!
 	for ch in plan.chunks {
 		fname := os.file_name(ch.shard_path).bytes()
 		binary.little_endian_put_u64(mut u64_buf, u64(fname.len))
-		wk_sha256_write(mut h, u64_buf)
-		wk_sha256_write(mut h, fname)
+		wk_sha256_write(mut h, u64_buf)!
+		wk_sha256_write(mut h, fname)!
 		binary.little_endian_put_u64(mut u64_buf, ch.file_start)
-		wk_sha256_write(mut h, u64_buf)
+		wk_sha256_write(mut h, u64_buf)!
 		binary.little_endian_put_u64(mut u64_buf, ch.file_len)
-		wk_sha256_write(mut h, u64_buf)
+		wk_sha256_write(mut h, u64_buf)!
 		binary.little_endian_put_u64(mut u64_buf, u64(ch.gpu_dst))
-		wk_sha256_write(mut h, u64_buf)
+		wk_sha256_write(mut h, u64_buf)!
 		binary.little_endian_put_u64(mut u64_buf, ch.gpu_len)
-		wk_sha256_write(mut h, u64_buf)
+		wk_sha256_write(mut h, u64_buf)!
 		binary.little_endian_put_u64(mut u64_buf, u64(ch.slices.len))
-		wk_sha256_write(mut h, u64_buf)
+		wk_sha256_write(mut h, u64_buf)!
 		for sl in ch.slices {
 			sname := sl.name.bytes()
 			binary.little_endian_put_u64(mut u64_buf, u64(sname.len))
-			wk_sha256_write(mut h, u64_buf)
-			wk_sha256_write(mut h, sname)
+			wk_sha256_write(mut h, u64_buf)!
+			wk_sha256_write(mut h, sname)!
 			binary.little_endian_put_u64(mut u64_buf, sl.file_off)
-			wk_sha256_write(mut h, u64_buf)
+			wk_sha256_write(mut h, u64_buf)!
 			binary.little_endian_put_u64(mut u64_buf, sl.length)
-			wk_sha256_write(mut h, u64_buf)
+			wk_sha256_write(mut h, u64_buf)!
 			binary.little_endian_put_u64(mut u64_buf, sl.rel_dst_off)
-			wk_sha256_write(mut h, u64_buf)
-			wk_sha256_write(mut h, [if sl.is_bf16 { u8(1) } else { u8(0) }])
+			wk_sha256_write(mut h, u64_buf)!
+			wk_sha256_write(mut h, [if sl.is_bf16 { u8(1) } else { u8(0) }])!
 		}
 	}
 	return h.sum([]).hex()
 }
 
-fn wk_sha256_write(mut h sha256.Digest, data []u8) {
+fn wk_sha256_write(mut h sha256.Digest, data []u8) ! {
 	h.write(data) or {
-		eprintln('[weight_keeper] WARN: sha256.write failed: ${err}')
+		return error('weight-keeper: sha256.write failed: ${err}')
 	}
 }
 
@@ -311,10 +308,10 @@ fn write_exact_fd(fd int, data []u8) ! {
 // compute_model_weight_fingerprint_v2 computes a SHA-256 fingerprint binding
 // layout metadata, per-shard stat signature (dev, ino, size, mtime_sec, ctime_sec),
 // and a bounded 64 KiB prefix sample from each shard's tensor data region.
-pub fn compute_model_weight_fingerprint_v2(m manifest.ModelManifest, skip_embed_tokens bool) string {
-	base_fp := compute_model_weight_fingerprint(m, skip_embed_tokens)
+pub fn compute_model_weight_fingerprint_v2(m manifest.ModelManifest, skip_embed_tokens bool) !string {
+	base_fp := compute_model_weight_fingerprint(m, skip_embed_tokens)!
 	mut h := sha256.new()
-	wk_sha256_write(mut h, 'WK02|base=${base_fp}|dir=${os.real_path(m.dir)}|'.bytes())
+	wk_sha256_write(mut h, 'WK02|base=${base_fp}|dir=${os.real_path(m.dir)}|'.bytes())!
 	mut shard_idxs := []int{cap: m.shards.len}
 	for si, s in m.shards {
 		if s.path != m.ple_path {
@@ -337,25 +334,35 @@ pub fn compute_model_weight_fingerprint_v2(m manifest.ModelManifest, skip_embed_
 		rpath := os.real_path(s.path)
 		fd := sys.open_mode(rpath, wk_file_safe_flags(), u32(0))
 		if fd < 0 {
-			wk_sha256_write(mut h, '${rpath}:open_err=${sys.last_errno()}|'.bytes())
-			continue
+			return error('weight-keeper: safe open failed for ${rpath} (errno=${sys.last_errno()})')
 		}
 		sig := weight_shard_stat_sig_fd(fd) or {
 			if sys.close(fd) != 0 {
 				eprintln('[weight-keeper] WARN: close failed on ${rpath} (errno=${sys.last_errno()})')
 			}
-			wk_sha256_write(mut h, '${rpath}:stat_err=${err.msg()}|'.bytes())
-			continue
+			return error('weight-keeper: stat failed for ${rpath}: ${err.msg()}')
 		}
-		wk_sha256_write(mut h, '${rpath}:${sig.dev}:${sig.ino}:${sig.size}:${sig.mtime_sec}:${sig.ctime_sec}:${s.data_offset}|'.bytes())
+		wk_sha256_write(mut h, '${rpath}:${sig.dev}:${sig.ino}:${sig.size}:${sig.mtime_sec}:${sig.ctime_sec}:${s.data_offset}|'.bytes()) or {
+			if sys.close(fd) != 0 {
+				eprintln('[weight-keeper] WARN: close failed on ${rpath} (errno=${sys.last_errno()})')
+			}
+			return err
+		}
 		// Include a bounded 64 KiB sample from the start of tensor data via pread.
 		if s.data_offset < sig.size {
 			avail := sig.size - s.data_offset
 			sample_len := if avail > u64(65536) { u64(65536) } else { avail }
-			if sample := pread_shard_bounded_parallel(rpath, s.data_offset, sample_len, 2) {
-				wk_sha256_write(mut h, sample)
-			} else {
-				wk_sha256_write(mut h, 'sample_err:${err.msg()}|'.bytes())
+			sample := pread_shard_bounded_parallel(rpath, s.data_offset, sample_len, 2) or {
+				if sys.close(fd) != 0 {
+					eprintln('[weight-keeper] WARN: close failed on ${rpath} (errno=${sys.last_errno()})')
+				}
+				return error('weight-keeper: sample read failed for ${rpath}: ${err.msg()}')
+			}
+			wk_sha256_write(mut h, sample) or {
+				if sys.close(fd) != 0 {
+					eprintln('[weight-keeper] WARN: close failed on ${rpath} (errno=${sys.last_errno()})')
+				}
+				return err
 			}
 		}
 		if sys.close(fd) != 0 {
@@ -379,7 +386,7 @@ pub fn try_attach_weight_keeper(sock_path string, m manifest.ModelManifest, skip
 	if total_b == 0 || free_b > total_b {
 		return error('weight_keeper: mem_info_bytes returned invalid memory range (free=${free_b} total=${total_b})')
 	}
-	fp := compute_model_weight_fingerprint_v2(m, skip_embed_tokens)
+	fp := compute_model_weight_fingerprint_v2(m, skip_embed_tokens)!
 	// Fail closed on WK02 fingerprint (stat signature + 64 KiB prefix sample); never downgrade to v1.
 	cfd := sys.unix_connect(sock_path)
 	if cfd < 0 {
@@ -462,7 +469,7 @@ struct WeightKeeperPreloadResult {
 // long-lived accept loop.
 fn preload_weight_keeper_vmm(model_dir string, skip_embed_tokens bool) !WeightKeeperPreloadResult {
 	wk_m := load_model_manifest(model_dir)!
-	fp := compute_model_weight_fingerprint_v2(wk_m, skip_embed_tokens)
+	fp := compute_model_weight_fingerprint_v2(wk_m, skip_embed_tokens)!
 
 	// Plan exact aligned GPU weight bytes needed (deterministic layout).
 	dry_plan := plan_parallel_shard_preload(wk_m, unsafe { nil }, 0, skip_embed_tokens, preload_chunk_bytes)!

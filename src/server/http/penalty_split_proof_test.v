@@ -1,6 +1,6 @@
-// Scope: Prompt-vs-output token penalty history splitting and application semantics.
-// Targets: split history slicing, two-pass penalty scoring, duplicate Host/Origin DNS-rebinding rejection, fast_trace_route_label, empty live_cidr_rules, check_memory_pressure_admission_at, hw_snapshot_fn, HTTP/SSE 503 wire contract, and emergency under-load watchdog.
-// Invariants: prompt-only tokens receive repetition penalty only while output tokens receive all three.
+// Scope: Prompt-vs-output token penalty history splitting, HTTP/SSE auth/security guards, and resource lifecycle.
+// Targets: split history slicing, two-pass penalty scoring, duplicate Host/Origin DNS-rebinding rejection, fast_trace_route_label, empty live_cidr_rules, check_memory_pressure_admission_at, hw_snapshot_fn, HTTP/SSE 503 wire contract, emergency under-load watchdog, Handler.close_resources ephemeral_cache teardown, and MCP per-tool scope enforcement.
+// Invariants: prompt-only tokens receive repetition penalty only while output tokens receive all three; closed EphemeralRunCache rejects put_at/get_at; /mcp tools enforce exact per-tool scopes and deny unknown scopes.
 module http
 
 import config
@@ -17,6 +17,7 @@ import server.infra
 import server.security
 import server.web_tools
 import sys
+import time
 
 fn apply_penalties_ref(mut logits []f32, history []u32, rep_pen f32, freq_pen f32, pres_pen f32) {
 	mut counts := map[u32]int{}
@@ -1275,4 +1276,104 @@ fn test_memory_pressure_live_wire_contract_http_and_sse() {
 	assert hc.get('https://psi-em.example/item') == none
 	assert u64(456) in h.pt.response_cache.entries
 	assert h.rss_emergency_streak == 1
+}
+
+fn test_handler_close_resources_closes_ephemeral_cache() {
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		served_name: 'eph-close-test'
+		max_seq_len: 1024
+	})
+	mut pt := kv_core.new_page_table(8, 16, false, false)
+	mut h := new_handler(mut cs, mut pt, ServerOptions{
+		dry_run: true
+	})
+	assert h.security_st.ephemeral_cache != unsafe { nil }
+	mut eph := h.security_st.ephemeral_cache
+	secret := []u8{len: 32, init: u8(index + 1)}
+	now_ns := i64(time.sys_mono_now())
+	stored := eph.put_at('run-close-1', secret, 'tenant-a', 'ephemeral-body'.bytes(), 60, false,
+		now_ns) or { panic('expected put_at to succeed before close: ${err}') }
+	assert stored
+	h.close_resources()
+	assert h.security_st.ephemeral_cache == unsafe { nil }
+	if _ := eph.put_at('run-close-2', secret, 'tenant-a', 'after-close'.bytes(), 60, false,
+		now_ns + 1)
+	{
+		assert false, 'put_at must fail after close_resources'
+	} else {
+		assert err.msg().contains('closed')
+	}
+	if _ := eph.get_at('run-close-1', secret, 'tenant-a', now_ns + 1) {
+		assert false, 'get_at must fail after close_resources'
+	} else {
+		assert err.msg().contains('closed')
+	}
+	h.close_resources()
+	assert h.security_st.ephemeral_cache == unsafe { nil }
+}
+
+fn test_mcp_tools_call_per_tool_scope_and_unknown_scope() {
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		served_name: 'mcp-scope-test'
+		max_seq_len: 16384
+		loop_passes: 1
+	})
+	mut pt := kv_core.new_page_table(8, 16, false, false)
+	mut h := new_handler(mut cs, mut pt, ServerOptions{
+		dry_run: true
+	})
+	defer {
+		h.close_resources()
+	}
+	read_key := 'rk-mcp-0123456789abcdef0123456789'
+	inf_key := 'ik-mcp-0123456789abcdef0123456789'
+	adm_key := 'ak-mcp-0123456789abcdef0123456789'
+	h.security_st.scoped_auth.register_key(read_key, [.read], 'ro')
+	h.security_st.scoped_auth.register_key(inf_key, [.inference], 'inf')
+	h.security_st.scoped_auth.register_key(adm_key, [.admin], 'adm')
+	make_mcp_req := fn (key string, body string) nhttp.Request {
+		mut hdr := nhttp.new_header()
+		hdr.set(.content_type, 'application/json')
+		hdr.set_custom('X-API-Key', key) or { panic(err) }
+		return nhttp.Request{
+			method: .post
+			url:    '/mcp'
+			header: hdr
+			data:   body
+		}
+	}
+	status_body := '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"esv_status","arguments":{}}}'
+	prewarm_body := '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"esv_prewarm","arguments":{"prompt":"hello"}}}'
+	knobs_body := '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"esv_knobs_set","arguments":{"knobs":{"loop_passes":"1"}}}}'
+
+	// .read key allows esv_status and denies esv_prewarm and esv_knobs_set.
+	r_ro_status := h.handle(make_mcp_req(read_key, status_body))
+	assert r_ro_status.status_code == 200 && r_ro_status.body.contains('"result"')
+		&& !r_ro_status.body.contains('-32001')
+	r_ro_prewarm := h.handle(make_mcp_req(read_key, prewarm_body))
+	assert r_ro_prewarm.status_code == 200 && r_ro_prewarm.body.contains('-32001')
+		&& r_ro_prewarm.body.contains('insufficient_scope')
+	r_ro_knobs := h.handle(make_mcp_req(read_key, knobs_body))
+	assert r_ro_knobs.status_code == 200 && r_ro_knobs.body.contains('-32001')
+		&& r_ro_knobs.body.contains('insufficient_scope')
+
+	// .inference key allows esv_prewarm and denies esv_knobs_set.
+	r_inf_prewarm := h.handle(make_mcp_req(inf_key, prewarm_body))
+	assert r_inf_prewarm.status_code == 200 && r_inf_prewarm.body.contains('"result"')
+		&& !r_inf_prewarm.body.contains('-32001')
+	r_inf_knobs := h.handle(make_mcp_req(inf_key, knobs_body))
+	assert r_inf_knobs.status_code == 200 && r_inf_knobs.body.contains('-32001')
+		&& r_inf_knobs.body.contains('insufficient_scope')
+
+	// .admin key allows esv_knobs_set.
+	r_adm_knobs := h.handle(make_mcp_req(adm_key, knobs_body))
+	assert r_adm_knobs.status_code == 200 && r_adm_knobs.body.contains('"result"')
+		&& !r_adm_knobs.body.contains('-32001')
+
+	// Unknown or empty scope strings fail closed with unknown_scope.
+	adm_req := make_mcp_req(adm_key, knobs_body)
+	ok_unk, msg_unk := h.mcp_ctx_tmpl.authorize_scope(adm_req, 'bogus_scope')
+	assert !ok_unk && msg_unk == 'unknown_scope'
+	ok_empty, msg_empty := h.mcp_ctx_tmpl.authorize_scope(adm_req, '')
+	assert !ok_empty && msg_empty == 'unknown_scope'
 }

@@ -3,6 +3,7 @@ import contracts
 
 import net.http
 import server.security
+import server.wire
 import sys
 import sys.telemetry
 import time
@@ -100,7 +101,7 @@ fn (mut infra_st ServerInfraState) handle_runtime_observability(req http.Request
 
 	scoped_configured := infra_st.scoped_auth.is_configured()
 	scoped_ok := if scoped_configured {
-		infra_st.scoped_auth.authorize(query['api_key'] or { '' }, .read)
+		infra_st.scoped_auth.authorize(wire.extract_presented_api_key(req), .read)
 	} else {
 		false
 	}

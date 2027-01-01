@@ -54,8 +54,8 @@ pub fn (mut a ArenaAllocator) reserve(name string, bytes u64) !ArenaRegion {
 	if a.regions.len >= max_arena_regions {
 		return error('arena region limit exceeded reserving ${name}: ${a.regions.len} >= ${max_arena_regions}')
 	}
-	off := manifest.align_up(a.cursor, arena_align)
-	end := off + bytes
+	off := checked_align_up_u64(a.cursor, arena_align)!
+	end := checked_add_u64(off, bytes)!
 	if a.total_budget > 0 && end > a.total_budget {
 		return error('arena OOM reserving ${name} (${bytes} B): ${end} > ${a.total_budget}')
 	}
@@ -208,33 +208,9 @@ pub fn plan_model_arenas_with_gdn_opts(m manifest.ModelManifest, max_batch int, 
 		hidden_dim := if m.cfg.hidden_size > 0 { m.cfg.hidden_size } else { 2048 }
 		hc_mult := if m.cfg.hc_count > 0 { m.cfg.hc_count } else { 4 }
 		hc_lowrank := if m.cfg.hc_lowrank > 0 { m.cfg.hc_lowrank } else { 320 }
-		k_hc := u64(hc_mult) * u64(hidden_dim)
-		num_groups := (k_hc + 127) / 128
-		down_i8_sz := manifest.align_up(u64(hc_lowrank) * k_hc, 256)
-		down_sc_sz := manifest.align_up(u64(hc_lowrank) * num_groups * 2, 256)
-		up_i8_sz := manifest.align_up(k_hc * u64(hc_lowrank), 256)
-		up_sc_sz := manifest.align_up(k_hc * 2, 256)
-		inj_i8_sz := manifest.align_up(u64(hc_mult) * k_hc, 256)
-		inj_sc_sz := manifest.align_up(u64(hc_mult) * num_groups * 2, 256)
-		i4_extra_sz := if hidden_dim == 2560 && hc_mult == 4 && hc_lowrank == 320 {
-			manifest.align_up(u64(hc_lowrank) * (k_hc / 2), 256) + manifest.align_up(u64(hc_lowrank) * 8 * 2, 256) +
-				manifest.align_up(k_hc * u64(hc_lowrank) / 2, 256) + manifest.align_up(k_hc * 2, 256)
-		} else {
-			u64(0)
-		}
-		full_blk_sz := down_i8_sz + down_sc_sz + up_i8_sz + up_sc_sz + inj_i8_sz + inj_sc_sz + i4_extra_sz
-		collapse_sz := down_i8_sz + down_sc_sz + up_i8_sz + up_sc_sz
-		n_hc_layers := u64(if m.cfg.num_hidden_layers > 0 {
-			m.cfg.num_hidden_layers
-		} else {
-			0
-		})
-		n_mtp := u64(if m.cfg.mtp_num_hidden_layers > 0 {
-			m.cfg.mtp_num_hidden_layers
-		} else {
-			0
-		})
-		hc_int8_headroom = (n_hc_layers + n_mtp) * 2 * full_blk_sz + (n_mtp + 1) * collapse_sz
+		n_hc_layers := u64(if m.cfg.num_hidden_layers > 0 { m.cfg.num_hidden_layers } else { 0 })
+		n_mtp := u64(if m.cfg.mtp_num_hidden_layers > 0 { m.cfg.mtp_num_hidden_layers } else { 0 })
+		hc_int8_headroom = compute_hc_int8_headroom(hidden_dim, hc_mult, hc_lowrank, n_hc_layers, n_mtp)!
 	}
 	reserve_gib := default_vram_reserve_gib(vram_reserve_gib, card_gib)
 	base_kernel_headroom := u64(1280) * 1024 * 1024
@@ -245,7 +221,7 @@ pub fn plan_model_arenas_with_gdn_opts(m manifest.ModelManifest, max_batch int, 
 		base_kernel_headroom
 	}
 	budget := u64(card_gib * f64(u64(1) << 30))
-	reserved_headroom := hc_int8_headroom + kernel_workspace_headroom
+	reserved_headroom := checked_add_u64(hc_int8_headroom, kernel_workspace_headroom)!
 	if budget <= reserved_headroom {
 		return error('VRAM budget (${budget} B) does not exceed required reserved headroom (${reserved_headroom} B)')
 	}
@@ -686,15 +662,21 @@ pub fn allocate_device_arena_with_external_weights(plan ArenaAllocator, ext_va u
 
 pub fn (mut a DeviceArena) reallocate_dynamic(kv_bytes u64, sealkv_bytes u64, gdn_bytes u64) ! {
 	mut cur := u64(0)
-	kv_off := manifest.align_up(cur, arena_align)
-	cur = kv_off + kv_bytes
-	sk_off := manifest.align_up(cur, arena_align)
-	cur = sk_off + sealkv_bytes
-	gdn_off := manifest.align_up(cur, arena_align)
-	cur = gdn_off + gdn_bytes
+	kv_off := checked_align_up_u64(cur, arena_align)!
+	cur = checked_add_u64(kv_off, kv_bytes)!
+	sk_off := checked_align_up_u64(cur, arena_align)!
+	cur = checked_add_u64(sk_off, sealkv_bytes)!
+	gdn_off := checked_align_up_u64(cur, arena_align)!
+	cur = checked_add_u64(gdn_off, gdn_bytes)!
 
 	if a.dry_run || !cuda.is_cuda_enabled() || cur == 0 {
 		if a.dynamic_allocated && a.dynamic_base_ptr != unsafe { nil } {
+			if !a.dry_run && cuda.is_cuda_enabled() {
+				rc := cuda.device_synchronize()
+				if rc != 0 {
+					return error('reallocate_dynamic: device_synchronize failed (rc=${rc}) — preserving live ${a.dynamic_size} B dynamic arena')
+				}
+			}
 			cuda.free_device(a.dynamic_base_ptr)
 			a.dynamic_base_ptr = unsafe { nil }
 			a.dynamic_allocated = false
@@ -722,6 +704,11 @@ pub fn (mut a DeviceArena) reallocate_dynamic(kv_bytes u64, sealkv_bytes u64, gd
 		return error('reallocate_dynamic(${cur} B) failed (${err}) — preserving live ${prev_size} B dynamic arena')
 	}
 	if a.dynamic_allocated && a.dynamic_base_ptr != unsafe { nil } {
+		rc := cuda.device_synchronize()
+		if rc != 0 {
+			cuda.free_device(new_base)
+			return error('reallocate_dynamic: device_synchronize failed (rc=${rc}) — preserving live ${prev_size} B dynamic arena')
+		}
 		cuda.free_device(a.dynamic_base_ptr)
 	}
 	a.dynamic_base_ptr = new_base
@@ -1119,6 +1106,9 @@ fn (mut l ShardLoader) read_loc_bytes_cached(loc manifest.TensorLoc) ![]u8 {
 	}
 	if loc.meta.length == 0 {
 		return []u8{}
+	}
+	if l.q4bin_error.len > 0 {
+		return error(l.q4bin_error)
 	}
 	if q4m := l.q4bin_manifest {
 		if loc.meta.name in q4m.entries {

@@ -4,7 +4,7 @@
 # zero_range_grants: true
 # schema: src_pkg<TAB>dst_pkg (exact single-edge grants only; no wildcards, braces, or ranges)
 #
-# Exact live acyclic production DAG (77 packages, 440 edges, 0 SCC cycles).
+# Exact live acyclic production DAG (77 packages, 441 edges, 0 SCC cycles).
 # All legacy substrate entries and TEMP_PRESPLIT_COMPAT sections retired.
 # Known live cross-edges retained verbatim to match current src/ without illegal edges:
 #   - config -> contracts (L0 -> L0 DTO types; src/config/runtime_config*.v)
@@ -569,9 +569,10 @@ loader/exlr8	loader/manifest
 
 # L2: loader/fitq (0 internal package imports)
 
-# L2: loader/manifest (2 edges)
+# L2: loader/manifest (3 edges)
 loader/manifest	contracts
 loader/manifest	loader/fitq
+loader/manifest	sys
 
 # L2: loader/ple (4 edges)
 loader/ple	cuda

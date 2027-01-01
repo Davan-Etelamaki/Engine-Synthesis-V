@@ -1174,8 +1174,16 @@ pub fn gpu_qwen_vae_decode(mut vae_weights gpu_weights.GpuModelWeights, cfg &cpu
 		stream)!
 	ltw := if qvae_default_tile_lat < lat_w { qvae_default_tile_lat } else { lat_w }
 	lth := if qvae_default_tile_lat < lat_h { qvae_default_tile_lat } else { lat_h }
-	xs := cpu_arch.tile_axis_starts(lat_w, ltw, qvae_default_overlap_lat)
-	ys := cpu_arch.tile_axis_starts(lat_h, lth, qvae_default_overlap_lat)
+	xs := if lat_w <= ltw {
+		[0]
+	} else {
+		cpu_arch.tile_axis_starts_checked(lat_w, ltw, qvae_default_overlap_lat)!
+	}
+	ys := if lat_h <= lth {
+		[0]
+	} else {
+		cpu_arch.tile_axis_starts_checked(lat_h, lth, qvae_default_overlap_lat)!
+	}
 	h_out := lat_h * sf
 	w_out := lat_w * sf
 	mut c_out := cfg.out_channels

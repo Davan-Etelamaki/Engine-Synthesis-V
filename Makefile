@@ -40,10 +40,15 @@ ifeq ($(origin CUOBJDUMP),undefined)
 CUOBJDUMP := $(shell nvcc_dir=$$(dirname "$$(command -v $(NVCC) 2>/dev/null || echo $(NVCC))"); if [ -x "$$nvcc_dir/cuobjdump" ]; then echo "$$nvcc_dir/cuobjdump"; else command -v cuobjdump; fi)
 endif
 
-SHM_WRITABLE := $(shell [ -w /dev/shm ] && echo 1)
-ifeq ($(SHM_WRITABLE),1)
-export TMPDIR := /dev/shm/es_nvcc_tmp_$(USER)
-export CCACHE_TEMPDIR := /dev/shm/es_ccache_tmp_$(USER)
+USER_ID := $(shell id -u)
+TMP_WRITABLE := $(shell [ -w /tmp ] && echo 1)
+ifeq ($(TMP_WRITABLE),1)
+ifeq ($(strip $(TMPDIR)),)
+export TMPDIR := /tmp/es_nvcc_tmp_$(USER_ID)
+endif
+ifeq ($(strip $(CCACHE_TEMPDIR)),)
+export CCACHE_TEMPDIR := /tmp/es_ccache_tmp_$(USER_ID)
+endif
 endif
 
 DETECTED_GPU_ARCH := $(shell \
@@ -180,8 +185,8 @@ all: build
 src/server/admin/admin_assets.v: web/admin.html web/admin.js $(shell find web/admin -type f | LC_ALL=C sort) tools/admin-ui/gen_assets.sh
 	./tools/admin-ui/gen_assets.sh
 
-V_CACHE_BASE := $(if $(filter 1,$(SHM_WRITABLE)),/dev/shm,$(if $(TMPDIR),$(TMPDIR),/tmp))
-V_CACHE_DIR ?= $(V_CACHE_BASE)/es_vcache_$(USER)
+V_CACHE_BASE := $(if $(filter 1,$(TMP_WRITABLE)),/tmp,$(if $(TMPDIR),$(TMPDIR),/tmp))
+V_CACHE_DIR ?= $(V_CACHE_BASE)/es_vcache_$(USER_ID)
 ENABLE_LTO ?= 0
 V_PROD_INLINE_FLAG := $(if $(filter clang clang-23 aoc,$(notdir $(V_PROD_CC))),-mllvm -inline-threshold=75,)
 V_PROD_WARN_FLAG := $(if $(filter clang clang-23 aoc,$(notdir $(V_PROD_CC))),-Wno-incompatible-pointer-types,)
@@ -209,6 +214,18 @@ bin/prod-pcc: tools/prod_pcc/*.v $(V_FLAGS_STAMP)
 
 $(OUT_BIN): $(V_SRCS) $(ES_KERNEL_HDRS) $(CPU_KERNEL_SRCS) $(CPU_KERNEL_HDRS) v.mod $(SRC_C_HDRS) $(REF_CUDA_HDRS) $(V_FLAGS_STAMP) src/server/admin/admin_assets.v bin/prod-pcc | bin/libes_kernels.so
 	@mkdir -p bin "$(V_CACHE_DIR)" "$(V_CACHE_DIR)/cproj_cache"
+	@if [ -d "$(V_CACHE_DIR)" ]; then \
+		find "$(V_CACHE_DIR)" -maxdepth 1 -type d -name 'cproj.*' -mmin +60 -exec rm -rf {} + 2>/dev/null || :; \
+	fi; \
+	if [ -d "$(V_CACHE_DIR)/cproj_cache" ]; then \
+		find "$(V_CACHE_DIR)/cproj_cache" -mindepth 1 -maxdepth 1 -type d ! -name '.tmp.*' -printf '%T@ %p\n' 2>/dev/null | LC_ALL=C sort -rn | tail -n +9 | cut -d' ' -f2- | xargs -d '\n' -r rm -rf -- 2>/dev/null || :; \
+	fi; \
+	if [ -d "$(V_CACHE_DIR)/prod_pcc/units" ]; then \
+		_pu_cnt=$$(find "$(V_CACHE_DIR)/prod_pcc/units" -maxdepth 1 -type f 2>/dev/null | wc -l); \
+		if [ "$${_pu_cnt:-0}" -gt 3000 ]; then \
+			find "$(V_CACHE_DIR)/prod_pcc/units" -maxdepth 1 -type f -printf '%T@ %p\n' 2>/dev/null | LC_ALL=C sort -rn | tail -n +2001 | cut -d' ' -f2- | xargs -d '\n' -r rm -f -- 2>/dev/null || :; \
+		fi; \
+	fi
 	@tmp="$@.tmp.$$$$"; cproj=$$(mktemp -d "$(V_CACHE_DIR)/cproj.XXXXXX"); trap 'rm -rf "$$tmp" "$$cproj"' EXIT INT TERM; \
 	abs_cproj=$$(readlink -f "$$cproj"); \
 	{ \
@@ -907,12 +924,8 @@ verify-v:
 	bash scripts/lib/verify_cov/process_bench.sh --run verify_v 30 -- $(V) -path "src:tools:@vlib:@vmodules" verify src/contracts
 
 test-v:
-	@if [ -w /dev/shm ]; then \
-		vbase="/dev/shm"; \
-	else \
-		vbase="$${TMPDIR:-/tmp}"; \
-	fi; \
-	vcache="$$vbase/es_vcache_$(USER)"; \
+	@vbase="$(V_CACHE_BASE)"; \
+	vcache="$(V_CACHE_DIR)"; \
 	mkdir -p "$$vcache"; \
 	d=$$(mktemp -d "$$vbase/vtest.XXXXXX"); \
 	trap 'rm -rf "$$d"' EXIT; \
@@ -1023,12 +1036,8 @@ check-scripts: build check-contracts
 		if [ -n "$$untested_v" ]; then echo "FAIL: V source modules with zero test hits:"; printf '%s\n' "$$untested_v"; exit 1; fi; echo "[check-scripts] 100% V source module coverage verified"
 
 test-model-gpu: bin/libes_kernels.so
-	@if [ -w /dev/shm ]; then \
-		vbase="/dev/shm"; \
-	else \
-		vbase="$${TMPDIR:-/tmp}"; \
-	fi; \
-	vcache="$$vbase/es_vcache_$(USER)"; \
+	@vbase="$(V_CACHE_BASE)"; \
+	vcache="$(V_CACHE_DIR)"; \
 	mkdir -p "$$vcache"; \
 	printf '%s\n' $(V_GPU_TEST_SRCS) | xargs -P $(V_GPU_TEST_JOBS) -I{} sh -c 'd=$$(mktemp -d "$$1/vgputest.XXXXXX"); trap "rm -rf \"$$d\"" EXIT; VTMP="$$d" V3CACHE="$$2" LD_LIBRARY_PATH=$(CURDIR)/bin $(V) -path "src:tools:@vlib:@vmodules" -d cuda -cc gcc -cflags -O0 test "$$3" || { echo "FAIL [test-model-gpu]: $$3" >&2; exit 255; }' _ "$$vbase" "$$vcache" {}
 
@@ -1037,11 +1046,7 @@ verify-fast:
 
 _verify-fast-run:
 	@t0=$$(date +%s); \
-	if [ -w /dev/shm ]; then \
-		vbase="/dev/shm"; \
-	else \
-		vbase="$${TMPDIR:-/tmp}"; \
-	fi; \
+	vbase="$(V_CACHE_BASE)"; \
 	logd=$$(mktemp -d "$$vbase/es_verify_fast.XXXXXX"); \
 	trap 'rm -rf "$$logd"' EXIT; \
 	set +e; \
@@ -1174,7 +1179,7 @@ _verify-fast-run:
 			printf \"%s\n\" $$v_gpu_tests | xargs -P 1 -I{} env V3CACHE=\"$$vcache\" \"$$vbin\" -path \"src:tools:@vlib:@vmodules\" -d cuda -check {} \
 		"; \
 		wait "$${vf_pids[@]}"; \
-	' _ "$$logd" "$(CURDIR)" "$(JOBS)" "$(CUDA_ARCH)" "$(ARCH_SO)" "$(NVCC)" "$(NVCC_THREADS)" "$(CCACHE)" "$(CUDA_GENCODE)" "$(LLD_FLAG) $(NVCC_HARDEN_LDFLAGS)" "$(V)" "$(CUDA_TEST_DIR)" "$(V_GPU_TEST_SRCS)" "$$vbase/es_vcache_$(USER)"; \
+	' _ "$$logd" "$(CURDIR)" "$(JOBS)" "$(CUDA_ARCH)" "$(ARCH_SO)" "$(NVCC)" "$(NVCC_THREADS)" "$(CCACHE)" "$(CUDA_GENCODE)" "$(LLD_FLAG) $(NVCC_HARDEN_LDFLAGS)" "$(V)" "$(CUDA_TEST_DIR)" "$(V_GPU_TEST_SRCS)" "$(V_CACHE_DIR)"; \
 	outer_rc=$$?; \
 	set -e; \
 	t1=$$(date +%s); \

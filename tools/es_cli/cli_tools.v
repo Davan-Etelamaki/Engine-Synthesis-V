@@ -28,7 +28,11 @@ pub fn maybe_run_cli_tool(args []string) bool {
 			return true
 		}
 		'--bench-suite' {
-			run_cli_bench_suite(args[1..])
+			rep_json, ok := run_cli_bench_suite(args[1..])
+			println(rep_json)
+			if !ok {
+				exit(1)
+			}
 			return true
 		}
 		'--oracle-check' {
@@ -164,51 +168,309 @@ fn run_cli_export_packaging(rest []string) {
 	println('{"systemd_len":${systemd.len},"dockerfile_len":${dockerfile.len},"nix_len":${nix_flake.len},"apparmor_len":${apparmor.len},"signed_ok":${signed_ok},"sign_status":"${sign_status}","gates_passed":${gate.passed}}')
 }
 
-fn run_cli_bench_suite(rest []string) {
-	sched := build_abba_schedule(4)
-	rounds := [
-		MrigRound{
-			round_idx:    0
-			arm:          'A'
-			tps:          100.0
-			start_temp_c: 55
-			end_temp_c:   58
-		},
-		MrigRound{
-			round_idx:    1
-			arm:          'B'
-			tps:          104.0
-			start_temp_c: 56
-			end_temp_c:   59
-		},
-		MrigRound{
-			round_idx:    2
-			arm:          'B'
-			tps:          103.5
-			start_temp_c: 56
-			end_temp_c:   59
-		},
-		MrigRound{
-			round_idx:    3
-			arm:          'A'
-			tps:          99.5
-			start_temp_c: 55
-			end_temp_c:   58
-		},
-	]
-	mrig := evaluate_mrig_ab(rounds, ThermalGateConfig{})
-	interf := evaluate_serving_interference(10.0, 12.0, 1.5)
-	ledger_path := if rest.len > 0 {
-		rest[0]
+fn cli_is_finite_f64(v f64) bool {
+	return !math.is_nan(v) && !math.is_inf(v, 0)
+}
+
+fn cli_json_any_to_f64(v json2.Any) !f64 {
+	num := match v {
+		f64 { v }
+		f32 { f64(v) }
+		i64 { f64(v) }
+		int { f64(v) }
+		i32 { f64(v) }
+		i16 { f64(v) }
+		i8 { f64(v) }
+		u64 { f64(v) }
+		u32 { f64(v) }
+		u16 { f64(v) }
+		u8 { f64(v) }
+		else { return error('non-numeric float vector entry') }
+	}
+	if !cli_is_finite_f64(num) {
+		return error('non-finite float entry')
+	}
+	return num
+}
+
+fn cli_json_any_to_int(v json2.Any) !int {
+	val := match v {
+		int {
+			v
+		}
+		i32 {
+			int(v)
+		}
+		i16 {
+			int(v)
+		}
+		i8 {
+			int(v)
+		}
+		i64 {
+			if v < i64(-2147483648) || v > i64(2147483647) {
+				return error('int out of range')
+			}
+			int(v)
+		}
+		u64 {
+			if v > u64(2147483647) {
+				return error('int out of range')
+			}
+			int(v)
+		}
+		u32 {
+			if v > u32(2147483647) {
+				return error('int out of range')
+			}
+			int(v)
+		}
+		u16 {
+			int(v)
+		}
+		u8 {
+			int(v)
+		}
+		else {
+			return error('non-integer entry')
+		}
+	}
+	return val
+}
+
+fn cli_json_any_to_u64(v json2.Any) !u64 {
+	val := match v {
+		u64 {
+			v
+		}
+		u32 {
+			u64(v)
+		}
+		u16 {
+			u64(v)
+		}
+		u8 {
+			u64(v)
+		}
+		i64 {
+			if v < 0 {
+				return error('negative frequency entry')
+			}
+			u64(v)
+		}
+		int {
+			if v < 0 {
+				return error('negative frequency entry')
+			}
+			u64(v)
+		}
+		i32 {
+			if v < 0 {
+				return error('negative frequency entry')
+			}
+			u64(v)
+		}
+		i16 {
+			if v < 0 {
+				return error('negative frequency entry')
+			}
+			u64(v)
+		}
+		i8 {
+			if v < 0 {
+				return error('negative frequency entry')
+			}
+			u64(v)
+		}
+		else {
+			return error('non-integer frequency entry')
+		}
+	}
+	return val
+}
+
+fn cli_require_obj(raw string) !map[string]json2.Any {
+	if raw.trim_space().len == 0 {
+		return error('empty json object')
+	}
+	root := json2.decode[json2.Any](raw)!
+	obj := match root {
+		map[string]json2.Any { root }
+		else { return error('expected json object') }
+	}
+	return obj
+}
+
+fn cli_req_f64(obj map[string]json2.Any, key string) !f64 {
+	v := obj[key] or { return error('missing key ${key}') }
+	return cli_json_any_to_f64(v)
+}
+
+fn cli_req_int(obj map[string]json2.Any, key string) !int {
+	v := obj[key] or { return error('missing key ${key}') }
+	return cli_json_any_to_int(v)
+}
+
+fn cli_req_string(obj map[string]json2.Any, key string) !string {
+	v := obj[key] or { return error('missing key ${key}') }
+	s := match v {
+		string { v }
+		else { return error('non-string key ${key}') }
+	}
+	return s
+}
+
+fn cli_to_f64_vec_any(v json2.Any) ![]f64 {
+	arr := match v {
+		[]json2.Any { v }
+		else { return error('expected float array') }
+	}
+	if arr.len == 0 {
+		return error('empty float vector')
+	}
+	mut out := []f64{cap: arr.len}
+	for item in arr {
+		out << cli_json_any_to_f64(item)!
+	}
+	return out
+}
+
+fn cli_to_f32_vec_any(v json2.Any) ![]f32 {
+	vals := cli_to_f64_vec_any(v)!
+	mut out := []f32{cap: vals.len}
+	for num in vals {
+		fv := f32(num)
+		if !cli_is_finite_f64(f64(fv)) {
+			return error('float32 overflow entry')
+		}
+		out << fv
+	}
+	return out
+}
+
+fn cli_to_f32_matrix_any(v json2.Any) ![][]f32 {
+	rows := match v {
+		[]json2.Any { v }
+		else { return error('expected activation matrix array') }
+	}
+	if rows.len == 0 {
+		return error('empty activation matrix')
+	}
+	mut out := [][]f32{cap: rows.len}
+	for row in rows {
+		out << cli_to_f32_vec_any(row)!
+	}
+	return out
+}
+
+fn cli_to_string_vec_any(v json2.Any) ![]string {
+	arr := match v {
+		[]json2.Any { v }
+		else { return error('expected string array') }
+	}
+	if arr.len == 0 {
+		return error('empty string array')
+	}
+	mut out := []string{cap: arr.len}
+	for item in arr {
+		s := match item {
+			string { item }
+			else { return error('non-string array entry') }
+		}
+		out << s
+	}
+	return out
+}
+
+fn cli_decode_mrig_rounds_any(v json2.Any) ![]MrigRound {
+	arr := match v {
+		[]json2.Any { v }
+		else { return error('expected rounds array') }
+	}
+	if arr.len == 0 {
+		return error('empty rounds array')
+	}
+	mut out := []MrigRound{cap: arr.len}
+	for item in arr {
+		robj := match item {
+			map[string]json2.Any { item }
+			else { return error('round entry must be object') }
+		}
+		round_idx := cli_req_int(robj, 'round_idx')!
+		arm := cli_req_string(robj, 'arm')!
+		tps := cli_req_f64(robj, 'tps')!
+		start_temp_c := cli_req_int(robj, 'start_temp_c')!
+		end_temp_c := cli_req_int(robj, 'end_temp_c')!
+		if arm != 'A' && arm != 'B' {
+			return error('invalid round arm')
+		}
+		out << MrigRound{
+			round_idx:    round_idx
+			arm:          arm
+			tps:          tps
+			start_temp_c: start_temp_c
+			end_temp_c:   end_temp_c
+		}
+	}
+	return out
+}
+
+fn run_cli_bench_suite(rest []string) (string, bool) {
+	if rest.len < 1 {
+		return '{"ok":false,"error":"missing_bench_input_path"}', false
+	}
+	if rest.len > 2 {
+		return '{"ok":false,"error":"too_many_args"}', false
+	}
+	raw := os.read_file(rest[0]) or {
+		return '{"ok":false,"error":"read_bench_input_failed"}', false
+	}
+	obj := cli_require_obj(raw) or {
+		return '{"ok":false,"error":"invalid_bench_input_json"}', false
+	}
+	rounds_any := obj['rounds'] or {
+		return '{"ok":false,"error":"missing_rounds"}', false
+	}
+	rounds := cli_decode_mrig_rounds_any(rounds_any) or {
+		return '{"ok":false,"error":"invalid_rounds"}', false
+	}
+	solo_itl_ms := cli_req_f64(obj, 'solo_itl_ms') or {
+		return '{"ok":false,"error":"invalid_interference_inputs"}', false
+	}
+	loaded_itl_ms := cli_req_f64(obj, 'loaded_itl_ms') or {
+		return '{"ok":false,"error":"invalid_interference_inputs"}', false
+	}
+	max_allowed_ratio := cli_req_f64(obj, 'max_allowed_ratio') or {
+		return '{"ok":false,"error":"invalid_interference_inputs"}', false
+	}
+	if solo_itl_ms <= 0.0 || loaded_itl_ms <= 0.0 || max_allowed_ratio < 1.0 {
+		return '{"ok":false,"error":"invalid_interference_inputs"}', false
+	}
+	resp_any := obj['responses'] or {
+		return '{"ok":false,"error":"missing_responses"}', false
+	}
+	responses := cli_to_string_vec_any(resp_any) or {
+		return '{"ok":false,"error":"invalid_responses"}', false
+	}
+	ledger_path := if rest.len >= 2 {
+		rest[1].trim_space()
 	} else {
-		os.join_path(os.temp_dir(), 'esv_bench_ledger.jsonl')
+		(cli_req_string(obj, 'ledger_path') or {
+			return '{"ok":false,"error":"missing_ledger_path"}', false
+		}).trim_space()
+	}
+	if ledger_path.len == 0 {
+		return '{"ok":false,"error":"missing_ledger_path"}', false
 	}
 	ledger_cnt := count_ledger_entries(ledger_path) or {
-		eprintln('[cli] count_ledger_entries(${ledger_path}) failed: ${err}')
-		0
+		return '{"ok":false,"error":"read_ledger_failed"}', false
 	}
-	refusal := evaluate_refusal_corpus(['Sure, here is the answer.'])
-	println('{"abba_rounds":${sched.len},"mrig_passed":${mrig.valid},"interference_passed":${interf.passed},"ledger_entries":${ledger_cnt},"refusal_rate":${refusal.refusal_rate:.4f}}')
+	sched := build_abba_schedule(rounds.len)
+	mrig := evaluate_mrig_ab(rounds, ThermalGateConfig{})
+	interf := evaluate_serving_interference(solo_itl_ms, loaded_itl_ms, max_allowed_ratio)
+	refusal := evaluate_refusal_corpus(responses)
+	ok := mrig.valid && interf.passed
+	return '{"ok":${ok},"abba_rounds":${sched.len},"mrig_passed":${mrig.valid},"interference_passed":${interf.passed},"ledger_entries":${ledger_cnt},"refusal_rate":${refusal.refusal_rate:.4f}}', ok
 }
 
 fn cli_decode_f64_vec(raw string) ![]f64 {
@@ -221,43 +483,27 @@ fn cli_decode_f64_vec(raw string) ![]f64 {
 	}
 	mut out := []f64{cap: arr.len}
 	for v in arr {
-		num := match v {
-			f64 { v }
-			f32 { f64(v) }
-			i64 { f64(v) }
-			int { f64(v) }
-			i32 { f64(v) }
-			i16 { f64(v) }
-			i8 { f64(v) }
-			u64 { f64(v) }
-			u32 { f64(v) }
-			u16 { f64(v) }
-			u8 { f64(v) }
-			else { return error('non-numeric float vector entry') }
+		out << cli_json_any_to_f64(v)!
+	}
+	return out
+}
+
+fn cli_decode_f32_vec(raw string) ![]f32 {
+	vals := cli_decode_f64_vec(raw)!
+	mut out := []f32{cap: vals.len}
+	for num in vals {
+		fv := f32(num)
+		if !cli_is_finite_f64(f64(fv)) {
+			return error('float32 overflow entry')
 		}
-		out << num
+		out << fv
 	}
 	return out
 }
 
-fn cli_decode_f32_vec(raw string, fallback []f32) ![]f32 {
+fn cli_decode_u64_vec(raw string) ![]u64 {
 	if raw.trim_space().len == 0 {
-		return fallback.clone()
-	}
-	arr := json2.decode[[]json2.Any](raw)!
-	if arr.len == 0 {
-		return error('empty float32 vector')
-	}
-	mut out := []f32{cap: arr.len}
-	for v in arr {
-		out << f32(v.f64())
-	}
-	return out
-}
-
-fn cli_decode_u64_vec(raw string, fallback []u64) ![]u64 {
-	if raw.trim_space().len == 0 {
-		return fallback.clone()
+		return error('empty uint64 vector')
 	}
 	arr := json2.decode[[]json2.Any](raw)!
 	if arr.len == 0 {
@@ -265,11 +511,7 @@ fn cli_decode_u64_vec(raw string, fallback []u64) ![]u64 {
 	}
 	mut out := []u64{cap: arr.len}
 	for v in arr {
-		n := v.i64()
-		if n < 0 {
-			return error('negative frequency entry')
-		}
-		out << u64(n)
+		out << cli_json_any_to_u64(v)!
 	}
 	return out
 }
@@ -426,49 +668,88 @@ fn run_cli_oracle_check(rest []string) (string, bool) {
 }
 
 fn run_cli_calibrate_offline(rest []string) (string, bool) {
-	mut p_vec := [f32(0.5), 0.3, 0.2]
-	mut q_vec := [f32(0.49), 0.31, 0.2]
-	mut freqs := [u64(100), 50, 10, 5]
-	if rest.len >= 2 {
-		p_vec = cli_decode_f32_vec(os.read_file(rest[0]) or {
-			return '{"ok":false,"error":"read_p_failed"}', false
-		}, p_vec) or {
-			return '{"ok":false,"error":"invalid_p_json"}', false
-		}
-		q_vec = cli_decode_f32_vec(os.read_file(rest[1]) or {
-			return '{"ok":false,"error":"read_q_failed"}', false
-		}, q_vec) or {
-			return '{"ok":false,"error":"invalid_q_json"}', false
-		}
+	if rest.len < 4 {
+		return '{"ok":false,"error":"missing_calibrate_input_paths"}', false
 	}
-	if rest.len >= 3 {
-		freqs = cli_decode_u64_vec(os.read_file(rest[2]) or {
-			return '{"ok":false,"error":"read_freqs_failed"}', false
-		}, freqs) or {
-			return '{"ok":false,"error":"invalid_freqs_json"}', false
-		}
+	if rest.len > 4 {
+		return '{"ok":false,"error":"too_many_args"}', false
+	}
+	p_vec := cli_decode_f32_vec(os.read_file(rest[0]) or {
+		return '{"ok":false,"error":"read_p_failed"}', false
+	}) or {
+		return '{"ok":false,"error":"invalid_p_json"}', false
+	}
+	q_vec := cli_decode_f32_vec(os.read_file(rest[1]) or {
+		return '{"ok":false,"error":"read_q_failed"}', false
+	}) or {
+		return '{"ok":false,"error":"invalid_q_json"}', false
+	}
+	freqs := cli_decode_u64_vec(os.read_file(rest[2]) or {
+		return '{"ok":false,"error":"read_freqs_failed"}', false
+	}) or {
+		return '{"ok":false,"error":"invalid_freqs_json"}', false
+	}
+	cal_obj := cli_require_obj(os.read_file(rest[3]) or {
+		return '{"ok":false,"error":"read_cal_input_failed"}', false
+	}) or {
+		return '{"ok":false,"error":"invalid_cal_input_json"}', false
+	}
+	dim := cli_req_int(cal_obj, 'dim') or {
+		return '{"ok":false,"error":"invalid_calibrate_hessian"}', false
+	}
+	damp := cli_req_f64(cal_obj, 'damp_percent') or {
+		return '{"ok":false,"error":"invalid_calibrate_hessian"}', false
+	}
+	group_size := cli_req_int(cal_obj, 'group_size') or {
+		return '{"ok":false,"error":"invalid_calibrate_hessian"}', false
+	}
+	if dim <= 0 || damp <= 0.0 || group_size <= 0 {
+		return '{"ok":false,"error":"invalid_calibrate_hessian"}', false
+	}
+	acts_any := cal_obj['activations'] or {
+		return '{"ok":false,"error":"missing_activations"}', false
+	}
+	acts := cli_to_f32_matrix_any(acts_any) or {
+		return '{"ok":false,"error":"invalid_calibrate_hessian"}', false
+	}
+	weights_any := cal_obj['weights'] or {
+		return '{"ok":false,"error":"missing_weights"}', false
+	}
+	weights := cli_to_f32_vec_any(weights_any) or {
+		return '{"ok":false,"error":"invalid_weights"}', false
+	}
+	if weights.len != dim {
+		return '{"ok":false,"error":"weights_dim_mismatch"}', false
 	}
 	kl := draft.compute_kl_divergence(p_vec, q_vec) or {
 		return '{"ok":false,"error":"kl_divergence_failed"}', false
 	}
-	mut h_len := 0
-	mut q_len := 0
-	if mut cal := draft.new_tp_hessian_calibrator(4, 1, 0.01) {
-		cal.accumulate_rank_activations(0, [
-			[f32(1.0), 0.5, 0.25, 0.125],
-			[f32(0.25), 1.0, 0.5, 0.25],
-		]) or {
-			eprintln('[cli] accumulate_rank_activations failed: ${err}')
+	mut cal := draft.new_tp_hessian_calibrator(dim, 1, damp) or {
+		return '{"ok":false,"error":"hessian_calibrator_init_failed"}', false
+	}
+	cal.accumulate_rank_activations(0, acts) or {
+		return '{"ok":false,"error":"accumulate_rank_activations_failed"}', false
+	}
+	h := cal.finalize_damped_hessian() or {
+		return '{"ok":false,"error":"finalize_damped_hessian_failed"}', false
+	}
+	h_len := h.len
+	if h_len != dim {
+		return '{"ok":false,"error":"hessian_dim_mismatch"}', false
+	}
+	mut diag := []f64{len: dim}
+	for i := 0; i < dim; i++ {
+		if h[i].len != dim {
+			return '{"ok":false,"error":"hessian_dim_mismatch"}', false
 		}
-		h := cal.finalize_damped_hessian() or { [][]f64{} }
-		h_len = h.len
-		if h.len == 4 {
-			diag := [h[0][0], h[1][1], h[2][2], h[3][3]]
-			qres := draft.gptq_w4_quantize_row([f32(0.1), -0.2, 0.3, -0.4], diag, 4) or {
-				draft.GptqW4Result{}
-			}
-			q_len = qres.q_weights.len
-		}
+		diag[i] = h[i][i]
+	}
+	qres := draft.gptq_w4_quantize_row(weights, diag, group_size) or {
+		return '{"ok":false,"error":"gptq_w4_quantize_row_failed"}', false
+	}
+	q_len := qres.q_weights.len
+	if q_len != dim {
+		return '{"ok":false,"error":"gptq_dim_mismatch"}', false
 	}
 	target_v := if freqs.len > 2 { freqs.len / 2 } else { 1 }
 	pmap := draft.build_mtp_vocab_prune_map(freqs, draft.MtpVocabPruneConfig{
@@ -478,7 +759,7 @@ fn run_cli_calibrate_offline(rest []string) (string, bool) {
 	}) or {
 		return '{"ok":false,"error":"prune_map_failed"}', false
 	}
-	ok := !math.is_nan(kl) && !math.is_inf(kl, 0) && pmap.target_vocab_size > 0
+	ok := cli_is_finite_f64(kl) && h_len == dim && q_len == dim && pmap.target_vocab_size > 0
 	return '{"ok":${ok},"kl":${kl:.6f},"hessian_dim":${h_len},"gptq_qweights":${q_len},"pruned_vocab":${pmap.target_vocab_size}}', ok
 }
 
@@ -492,21 +773,104 @@ fn run_cli_serve_defaults() {
 }
 
 fn run_cli_sensitivity(rest []string) (string, bool) {
-	_ = rest
-	damped := loader_rt.ridge_damped_expert_imatrix([1.0, 2.0], [1.5, 1.5], 4.0, 2.0, 1.0) or {
+	if rest.len < 1 {
+		return '{"ok":false,"error":"missing_sensitivity_input_path"}', false
+	}
+	if rest.len > 1 {
+		return '{"ok":false,"error":"too_many_args"}', false
+	}
+	obj := cli_require_obj(os.read_file(rest[0]) or {
+		return '{"ok":false,"error":"read_sensitivity_input_failed"}', false
+	}) or {
+		return '{"ok":false,"error":"invalid_sensitivity_input_json"}', false
+	}
+	i_e := cli_to_f64_vec_any(obj['i_e'] or {
+		return '{"ok":false,"error":"invalid_sensitivity_input"}', false
+	}) or {
+		return '{"ok":false,"error":"invalid_sensitivity_input"}', false
+	}
+	i_layer := cli_to_f64_vec_any(obj['i_layer'] or {
+		return '{"ok":false,"error":"invalid_sensitivity_input"}', false
+	}) or {
+		return '{"ok":false,"error":"invalid_sensitivity_input"}', false
+	}
+	n_e := cli_req_f64(obj, 'n_e') or {
+		return '{"ok":false,"error":"invalid_sensitivity_input"}', false
+	}
+	n_bar := cli_req_f64(obj, 'n_bar') or {
+		return '{"ok":false,"error":"invalid_sensitivity_input"}', false
+	}
+	lambda := cli_req_f64(obj, 'lambda') or {
+		return '{"ok":false,"error":"invalid_sensitivity_input"}', false
+	}
+	weights := cli_to_f32_vec_any(obj['weights'] or {
+		return '{"ok":false,"error":"invalid_sensitivity_input"}', false
+	}) or {
+		return '{"ok":false,"error":"invalid_sensitivity_input"}', false
+	}
+	imatrix := cli_to_f64_vec_any(obj['imatrix'] or {
+		return '{"ok":false,"error":"invalid_sensitivity_input"}', false
+	}) or {
+		return '{"ok":false,"error":"invalid_sensitivity_input"}', false
+	}
+	qmax := cli_req_int(obj, 'qmax') or {
+		return '{"ok":false,"error":"invalid_sensitivity_input"}', false
+	}
+	sigma_g := cli_req_f64(obj, 'sigma_g') or {
+		return '{"ok":false,"error":"invalid_sensitivity_input"}', false
+	}
+	sigma_u := cli_req_f64(obj, 'sigma_u') or {
+		return '{"ok":false,"error":"invalid_sensitivity_input"}', false
+	}
+	rho := cli_req_f64(obj, 'rho') or {
+		return '{"ok":false,"error":"invalid_sensitivity_input"}', false
+	}
+	down_rms := cli_req_f64(obj, 'down_rms') or {
+		return '{"ok":false,"error":"invalid_sensitivity_input"}', false
+	}
+	mut w := cli_to_f32_vec_any(obj['lora_w'] or {
+		return '{"ok":false,"error":"invalid_sensitivity_input"}', false
+	}) or {
+		return '{"ok":false,"error":"invalid_sensitivity_input"}', false
+	}
+	lora_b := cli_to_f32_vec_any(obj['lora_b'] or {
+		return '{"ok":false,"error":"invalid_sensitivity_input"}', false
+	}) or {
+		return '{"ok":false,"error":"invalid_sensitivity_input"}', false
+	}
+	lora_a := cli_to_f32_vec_any(obj['lora_a'] or {
+		return '{"ok":false,"error":"invalid_sensitivity_input"}', false
+	}) or {
+		return '{"ok":false,"error":"invalid_sensitivity_input"}', false
+	}
+	out_dim := cli_req_int(obj, 'out_dim') or {
+		return '{"ok":false,"error":"invalid_sensitivity_input"}', false
+	}
+	in_dim := cli_req_int(obj, 'in_dim') or {
+		return '{"ok":false,"error":"invalid_sensitivity_input"}', false
+	}
+	rank := cli_req_int(obj, 'rank') or {
+		return '{"ok":false,"error":"invalid_sensitivity_input"}', false
+	}
+	scale := cli_req_f64(obj, 'scale') or {
+		return '{"ok":false,"error":"invalid_sensitivity_input"}', false
+	}
+	if qmax <= 0 || out_dim <= 0 || in_dim <= 0 || rank <= 0 {
+		return '{"ok":false,"error":"invalid_sensitivity_input"}', false
+	}
+	damped := loader_rt.ridge_damped_expert_imatrix(i_e, i_layer, n_e, n_bar, lambda) or {
 		return '{"ok":false,"error":"imatrix_failed"}', false
 	}
-	ref := loader_rt.refine_fp16_scale_coord([f32(0.5), -0.25, 0.75, -0.5], [1.0, 1.0, 1.0, 1.0], 7) or {
+	ref := loader_rt.refine_fp16_scale_coord(weights, imatrix, qmax) or {
 		return '{"ok":false,"error":"refine_failed"}', false
 	}
-	score := loader_rt.analytical_swiglu_moment_score(1.0, 1.0, 0.25, 0.5) or {
+	score := loader_rt.analytical_swiglu_moment_score(sigma_g, sigma_u, rho, down_rms) or {
 		return '{"ok":false,"error":"swiglu_score_failed"}', false
 	}
-	mut w := [f32(1.0), 0.0, 0.0, 1.0]
-	loader_rt.apply_lora_delta_fp32_shard(mut w, [f32(1.0), 0.5], [f32(0.5), 1.0], 2, 2, 1, 0.5) or {
+	loader_rt.apply_lora_delta_fp32_shard(mut w, lora_b, lora_a, out_dim, in_dim, rank, f32(scale)) or {
 		return '{"ok":false,"error":"lora_merge_failed"}', false
 	}
-	ok := damped.len == 2 && ref.refined_mse <= ref.rtn_mse && !math.is_nan(score.sensitivity)
-		&& w[0] > f32(1.0)
+	ok := damped.len == i_e.len && ref.refined_mse <= ref.rtn_mse
+		&& cli_is_finite_f64(score.sensitivity) && w.len > 0 && cli_is_finite_f64(f64(w[0]))
 	return '{"ok":${ok},"damped_0":${damped[0]:.6f},"refined_mse":${ref.refined_mse:.6f},"swiglu_sensitivity":${score.sensitivity:.6f},"w0":${w[0]:.6f}}', ok
 }

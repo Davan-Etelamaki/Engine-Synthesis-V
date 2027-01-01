@@ -182,7 +182,7 @@ fn test_qwen_gpu_pipeline_pure_helpers() {
 
 fn test_qwen_fixes_cpu_invariants() {
 	// 1. tile_overlaps_for_index computes exact overlap for clamped final tile.
-	starts := cpu_arch.tile_axis_starts(100, 64, 8)
+	starts := cpu_arch.tile_axis_starts_checked(100, 64, 8) or { panic(err) }
 	assert starts == [0, 36]
 	ov_l0, ov_r0 := cpu_arch.tile_overlaps_for_index(0, starts, 64)
 	ov_l1, ov_r1 := cpu_arch.tile_overlaps_for_index(1, starts, 64)
@@ -1459,4 +1459,32 @@ fn test_qp_effective_guidance_mode_pag_zero_falls_back_to_cfg() {
 		assert gpu_pipeline.qp_effective_guidance_mode(mode, 0.0) == mode
 		assert gpu_pipeline.qp_effective_guidance_mode(mode, 1.5) == mode
 	}
+}
+
+fn test_qwen_vae_banner_8x513_tile_starts() {
+	// Mirrors gpu_qwen_vae.v clamping (tile_lat=64, overlap_lat=8) for extreme aspect ratios.
+	lat_w := 513
+	lat_h := 8
+	tile_lat := 64
+	overlap_lat := 8
+	ltw := if tile_lat < lat_w { tile_lat } else { lat_w }
+	lth := if tile_lat < lat_h { tile_lat } else { lat_h }
+	xs := if lat_w <= ltw {
+		[0]
+	} else {
+		cpu_arch.tile_axis_starts_checked(lat_w, ltw, overlap_lat) or { panic(err) }
+	}
+	ys := if lat_h <= lth {
+		[0]
+	} else {
+		cpu_arch.tile_axis_starts_checked(lat_h, lth, overlap_lat) or { panic(err) }
+	}
+	assert ys == [0]
+	assert xs == [0, 56, 112, 168, 224, 280, 336, 392, 448, 449]
+	mut rejected := false
+	_ = cpu_arch.tile_axis_starts_checked(lat_h, lth, overlap_lat) or {
+		rejected = true
+		[]int{}
+	}
+	assert rejected
 }

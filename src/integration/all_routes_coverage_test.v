@@ -13,6 +13,7 @@ import net
 import net.http
 import server.http as shttp
 import server.infra
+import server.security
 
 fn arc_new_handler(infer ?shttp.InferenceHook) (&config.ConfigStore, shttp.Handler) {
 	mut cs := config.new_config_store(config.RuntimeConfig{
@@ -719,6 +720,24 @@ fn test_group_c_runtime_observability() {
 	h_unavail.infra_st.metrics = orig_met
 	assert r_unavail.status_code == 503
 	assert arc_json(r_unavail)['error'] or { json2.Any('') } is map[string]json2.Any
+
+	_, mut h_auth := arc_new_handler(arc_mock_infer)
+	mut obs_store := security.new_scoped_api_key_store()
+	obs_store.register_key('arc-obs-key', [.read], 'obs')
+	h_auth.infra_st.scoped_auth = obs_store
+	r_qkey := h_auth.handle(arc_req(.get, '/v1/runtime/observability?api_key=arc-obs-key', ''))
+	assert r_qkey.status_code == 200
+	m_qkey := arc_json(r_qkey)
+	assert (m_qkey['scoped_configured'] or { json2.Any(false) }).bool() == true
+	assert (m_qkey['scoped_ok'] or { json2.Any(true) }).bool() == false
+	mut xkey_req := arc_req(.get, '/v1/runtime/observability', '')
+	xkey_req.header.add_custom('X-API-Key', 'arc-obs-key') or { panic(err) }
+	r_xkey := h_auth.handle(xkey_req)
+	assert r_xkey.status_code == 200
+	assert (arc_json(r_xkey)['scoped_ok'] or { json2.Any(false) }).bool() == true
+	r_bkey := h_auth.handle(arc_req_key(.get, '/v1/runtime/observability', 'arc-obs-key', ''))
+	assert r_bkey.status_code == 200
+	assert (arc_json(r_bkey)['scoped_ok'] or { json2.Any(false) }).bool() == true
 }
 
 fn test_group_c_runtime_stream_draft() {

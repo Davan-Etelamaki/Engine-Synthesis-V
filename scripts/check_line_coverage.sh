@@ -347,8 +347,8 @@ V_GPU_MAPPED=()
 resolve_c_vcache() {
     if [[ -n "${V3CACHE:-}" ]]; then
         printf '%s\n' "${V3CACHE}"
-    elif [[ -w /dev/shm ]]; then
-        printf '/dev/shm/es_vcache_%s\n' "$(id -u)"
+    elif [[ -w /tmp ]]; then
+        printf '/tmp/es_vcache_%s\n' "$(id -u)"
     else
         printf '%s/.v3cache/v3_ccov_modcache\n' "${REPO_ROOT}"
     fi
@@ -839,6 +839,8 @@ print_coverage_scope_gaps() {
     if [[ "${#V_TARGET_REQS[@]}" -gt 0 ]]; then
         if [[ "${V_COVERAGE_MEASURED:-0}" -eq 1 && -n "${V_COVERAGE_PCT:-}" ]]; then
             echo "COVERAGE_SCOPE: v_line=measured(scope=${V_SCOPE_LABEL},tests=${#V_TARGETS[@]},pct=${V_COVERAGE_PCT},threshold=${MIN_V_PCT:-none})"
+        elif [[ "${OVERALL_RC}" -ne 0 && "${_clc_vcov_started:-0}" -eq 0 ]]; then
+            echo "COVERAGE_SCOPE: v_line=UNMEASURED(skipped after C coverage failure)"
         else
             echo "COVERAGE_SCOPE: v_line=FAILED(scope=${V_SCOPE_LABEL}; no V_COVERAGE_PCT emitted)"
         fi
@@ -949,7 +951,7 @@ elif [[ "${#TARGET_RELS[@]}" -gt 1 ]]; then
     fi
 fi
 
-if [[ "${#V_TARGET_REQS[@]}" -gt 0 ]]; then
+if [[ "${OVERALL_RC}" -eq 0 && "${#V_TARGET_REQS[@]}" -gt 0 ]]; then
     if ! resolve_v_targets; then
         OVERALL_RC=1
     elif [[ "${#V_TARGETS[@]}" -eq 0 ]]; then
@@ -960,7 +962,7 @@ if [[ "${#V_TARGET_REQS[@]}" -gt 0 ]]; then
     fi
 fi
 
-if [[ "${_clc_vcov_started}" -eq 1 ]]; then
+if [[ "${OVERALL_RC}" -eq 0 && "${_clc_vcov_started}" -eq 1 ]]; then
     if ! ESV_COV_JOBS="${_clc_v_budget}" measure_v_targets "${V_TARGETS[@]}"; then
         OVERALL_RC=1
     elif [[ "${V_COVERAGE_MEASURED:-0}" -ne 1 || -z "${V_COVERAGE_PCT:-}" ]]; then

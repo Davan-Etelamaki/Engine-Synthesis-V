@@ -970,6 +970,7 @@ pub mut:
 	check_loopback_fn                  fn (http.Request, string) bool                        = unsafe { nil }
 	check_scoped_auth_fn               fn (http.Request, string) (bool, http.Status, string) = unsafe { nil }
 	check_supervisor_inference_gate_fn fn (string) ?http.Response                                       = unsafe { nil }
+	check_post_auth_guards_fn          fn (http.Request, string) ?http.Response                         = unsafe { nil }
 	live_cidr_rules_fn                 fn () []security.CidrRule                                        = unsafe { nil }
 	serve_prefill_ws_fn                fn (http.Request, voidptr, mut net.TcpConn)                      = unsafe { nil }
 	serve_responses_ws_fn              fn (http.Request, voidptr, mut net.TcpConn)                      = unsafe { nil }
@@ -1029,6 +1030,9 @@ pub fn new_server_infra_state(log_cfg LogConfig, transport_cfg TransportConfig, 
 		tool_cfg:              tool_cfg
 	}
 	st.configure_log(log_cfg)
+	st.req_id_state.st.mu.@lock()
+	st.req_id_state.st.cors_origin = transport_cfg.cors_origin.trim_space()
+	st.req_id_state.st.mu.unlock()
 	return st
 }
 

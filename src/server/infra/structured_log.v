@@ -47,6 +47,7 @@ pub mut:
 	log_configured bool
 mut:
 	seq             u64
+	cors_origin     string
 	conn_ids        map[int]string
 	conn_reqs       map[int]http.Request
 	conn_sse_status map[int]int
@@ -213,12 +214,23 @@ pub fn get_conn_sse_outcome(box &RequestIdStateBox, fd int) (int, string) {
 	return status, detail
 }
 
-fn sse_headers_string_for_req_with_id(req http.Request, req_id string) string {
+fn get_box_cors_origin(box &RequestIdStateBox) string {
+	if box == unsafe { nil } {
+		return ''
+	}
+	mut b := unsafe { box }
+	b.st.mu.@lock()
+	origin := b.st.cors_origin
+	b.st.mu.unlock()
+	return origin
+}
+
+fn sse_headers_string_for_req_with_id(req http.Request, req_id string, cors_allow string) string {
 	orig := header_get_opt(req.header, .origin).trim_space()
 	if req.url.len == 0 && orig.len == 0 {
 		return sse_headers_string_with_req_id(req_id)
 	}
-	base := sse_headers_string_for_req(req)
+	base := sse_headers_string_for_req_cors(req, cors_allow)
 	if req_id.len == 0 {
 		return base
 	}

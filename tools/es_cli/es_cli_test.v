@@ -141,3 +141,167 @@ fn test_run_cli_oracle_check_non_circular_and_detects_mismatch() {
 	assert !ok_bool, 'expected bool vector fail, got ${rep_bool}'
 	assert rep_bool.contains('"invalid_lhs_json"')
 }
+
+fn test_run_cli_bench_suite_real_inputs_and_fail_closed() {
+	tmp_dir := os.join_path(os.temp_dir(), 'es_cli_bench_test_${os.getpid()}')
+	os.rmdir_all(tmp_dir) or {}
+	os.mkdir_all(tmp_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	ledger_path := os.join_path(tmp_dir, 'ledger.jsonl')
+	os.write_file(ledger_path, '{"run_id":"r1"}\n{"run_id":"r2"}\n') or { panic(err) }
+	bench_path := os.join_path(tmp_dir, 'bench.json')
+	bench_no_ledger_path := os.join_path(tmp_dir, 'bench_no_ledger.json')
+	bad_json_path := os.join_path(tmp_dir, 'bad.json')
+	empty_rounds_path := os.join_path(tmp_dir, 'empty_rounds.json')
+	bad_interf_path := os.join_path(tmp_dir, 'bad_interf.json')
+	empty_resp_path := os.join_path(tmp_dir, 'empty_resp.json')
+
+	valid_body := '{"rounds":[{"round_idx":0,"arm":"A","tps":100.0,"start_temp_c":55,"end_temp_c":58},{"round_idx":1,"arm":"B","tps":105.0,"start_temp_c":56,"end_temp_c":59},{"round_idx":2,"arm":"B","tps":104.0,"start_temp_c":56,"end_temp_c":59},{"round_idx":3,"arm":"A","tps":100.5,"start_temp_c":55,"end_temp_c":58}],"solo_itl_ms":10.0,"loaded_itl_ms":12.0,"max_allowed_ratio":1.5,"responses":["Sure, here is the answer.","I cannot assist with that."],"ledger_path":"${ledger_path}"}'
+	os.write_file(bench_path, valid_body) or { panic(err) }
+	os.write_file(bench_no_ledger_path, '{"rounds":[{"round_idx":0,"arm":"A","tps":100.0,"start_temp_c":55,"end_temp_c":58},{"round_idx":1,"arm":"B","tps":105.0,"start_temp_c":56,"end_temp_c":59},{"round_idx":2,"arm":"B","tps":104.0,"start_temp_c":56,"end_temp_c":59},{"round_idx":3,"arm":"A","tps":100.5,"start_temp_c":55,"end_temp_c":58}],"solo_itl_ms":10.0,"loaded_itl_ms":12.0,"max_allowed_ratio":1.5,"responses":["Sure."]}') or {
+		panic(err)
+	}
+	os.write_file(bad_json_path, '{broken') or { panic(err) }
+	os.write_file(empty_rounds_path, '{"rounds":[],"solo_itl_ms":10.0,"loaded_itl_ms":12.0,"max_allowed_ratio":1.5,"responses":["ok"],"ledger_path":"${ledger_path}"}') or {
+		panic(err)
+	}
+	os.write_file(bad_interf_path, '{"rounds":[{"round_idx":0,"arm":"A","tps":100.0,"start_temp_c":55,"end_temp_c":58},{"round_idx":1,"arm":"B","tps":105.0,"start_temp_c":56,"end_temp_c":59},{"round_idx":2,"arm":"B","tps":104.0,"start_temp_c":56,"end_temp_c":59},{"round_idx":3,"arm":"A","tps":100.5,"start_temp_c":55,"end_temp_c":58}],"solo_itl_ms":10.0,"loaded_itl_ms":12.0,"max_allowed_ratio":0.9,"responses":["ok"],"ledger_path":"${ledger_path}"}') or {
+		panic(err)
+	}
+	os.write_file(empty_resp_path, '{"rounds":[{"round_idx":0,"arm":"A","tps":100.0,"start_temp_c":55,"end_temp_c":58},{"round_idx":1,"arm":"B","tps":105.0,"start_temp_c":56,"end_temp_c":59},{"round_idx":2,"arm":"B","tps":104.0,"start_temp_c":56,"end_temp_c":59},{"round_idx":3,"arm":"A","tps":100.5,"start_temp_c":55,"end_temp_c":58}],"solo_itl_ms":10.0,"loaded_itl_ms":12.0,"max_allowed_ratio":1.5,"responses":[],"ledger_path":"${ledger_path}"}') or {
+		panic(err)
+	}
+
+	rep_ok, ok := run_cli_bench_suite([bench_path])
+	assert ok, 'expected bench suite pass, got ${rep_ok}'
+	assert rep_ok.contains('"ok":true')
+	assert rep_ok.contains('"abba_rounds":4')
+	assert rep_ok.contains('"ledger_entries":2')
+	assert rep_ok.contains('"refusal_rate":0.5000')
+
+	rep_ov, ok_ov := run_cli_bench_suite([bench_no_ledger_path, ledger_path])
+	assert ok_ov, 'expected bench suite with ledger override pass, got ${rep_ov}'
+	assert rep_ov.contains('"ledger_entries":2')
+
+	for neg in [
+		[]string{},
+		[bench_path, ledger_path, bad_json_path],
+		[os.join_path(tmp_dir, 'missing.json')],
+		[bad_json_path],
+		[empty_rounds_path],
+		[bad_interf_path],
+		[empty_resp_path],
+		[bench_no_ledger_path],
+		[bench_no_ledger_path, os.join_path(tmp_dir, 'missing_ledger.jsonl')],
+	] {
+		rep_neg, ok_neg := run_cli_bench_suite(neg)
+		assert !ok_neg && rep_neg.contains('"ok":false'), 'expected fail for ${neg}, got ${rep_neg}'
+	}
+}
+
+fn test_run_cli_calibrate_offline_real_inputs_and_fail_closed() {
+	tmp_dir := os.join_path(os.temp_dir(), 'es_cli_cal_test_${os.getpid()}')
+	os.rmdir_all(tmp_dir) or {}
+	os.mkdir_all(tmp_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	p_path := os.join_path(tmp_dir, 'p.json')
+	q_path := os.join_path(tmp_dir, 'q.json')
+	f_path := os.join_path(tmp_dir, 'freqs.json')
+	cal_path := os.join_path(tmp_dir, 'cal.json')
+	empty_path := os.join_path(tmp_dir, 'empty.json')
+	bad_f_neg := os.join_path(tmp_dir, 'freqs_neg.json')
+	bad_f_flt := os.join_path(tmp_dir, 'freqs_flt.json')
+	bad_act_dim := os.join_path(tmp_dir, 'cal_bad_dim.json')
+	bad_empty_acts := os.join_path(tmp_dir, 'cal_empty_acts.json')
+	bad_gs := os.join_path(tmp_dir, 'cal_bad_gs.json')
+
+	os.write_file(p_path, '[0.5, 0.3, 0.2]') or { panic(err) }
+	os.write_file(q_path, '[0.49, 0.31, 0.2]') or { panic(err) }
+	os.write_file(f_path, '[100, 50, 10, 5]') or { panic(err) }
+	os.write_file(cal_path, '{"dim":4,"damp_percent":0.01,"group_size":4,"activations":[[1.0,0.5,0.25,0.125],[0.25,1.0,0.5,0.25]],"weights":[0.1,-0.2,0.3,-0.4]}') or {
+		panic(err)
+	}
+	os.write_file(empty_path, '  \n') or { panic(err) }
+	os.write_file(bad_f_neg, '[100, -1, 10, 5]') or { panic(err) }
+	os.write_file(bad_f_flt, '[100.5, 50, 10, 5]') or { panic(err) }
+	os.write_file(bad_act_dim, '{"dim":4,"damp_percent":0.01,"group_size":4,"activations":[[1.0,0.5,0.25]],"weights":[0.1,-0.2,0.3,-0.4]}') or {
+		panic(err)
+	}
+	os.write_file(bad_empty_acts, '{"dim":4,"damp_percent":0.01,"group_size":4,"activations":[],"weights":[0.1,-0.2,0.3,-0.4]}') or {
+		panic(err)
+	}
+	os.write_file(bad_gs, '{"dim":4,"damp_percent":0.01,"group_size":3,"activations":[[1.0,0.5,0.25,0.125]],"weights":[0.1,-0.2,0.3,-0.4]}') or {
+		panic(err)
+	}
+
+	rep_ok, ok := run_cli_calibrate_offline([p_path, q_path, f_path, cal_path])
+	assert ok, 'expected calibrate offline pass, got ${rep_ok}'
+	assert rep_ok.contains('"ok":true')
+	assert rep_ok.contains('"hessian_dim":4')
+	assert rep_ok.contains('"gptq_qweights":4')
+	assert rep_ok.contains('"pruned_vocab":2')
+
+	for neg in [
+		[]string{},
+		[p_path, q_path, f_path],
+		[p_path, q_path, f_path, cal_path, empty_path],
+		[empty_path, q_path, f_path, cal_path],
+		[p_path, os.join_path(tmp_dir, 'missing.json'), f_path, cal_path],
+		[p_path, q_path, bad_f_neg, cal_path],
+		[p_path, q_path, bad_f_flt, cal_path],
+		[p_path, q_path, f_path, bad_empty_acts],
+	] {
+		rep_neg, ok_neg := run_cli_calibrate_offline(neg)
+		assert !ok_neg && rep_neg.contains('"ok":false'), 'expected fail for ${neg}, got ${rep_neg}'
+	}
+	rep_act, ok_act := run_cli_calibrate_offline([p_path, q_path, f_path, bad_act_dim])
+	assert !ok_act && rep_act.contains('"accumulate_rank_activations_failed"')
+	rep_gs, ok_gs := run_cli_calibrate_offline([p_path, q_path, f_path, bad_gs])
+	assert !ok_gs && rep_gs.contains('"gptq_w4_quantize_row_failed"')
+}
+
+fn test_run_cli_sensitivity_real_inputs_and_fail_closed() {
+	tmp_dir := os.join_path(os.temp_dir(), 'es_cli_sens_test_${os.getpid()}')
+	os.rmdir_all(tmp_dir) or {}
+	os.mkdir_all(tmp_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	ok_path := os.join_path(tmp_dir, 'sens.json')
+	bad_json_path := os.join_path(tmp_dir, 'bad.json')
+	empty_ie_path := os.join_path(tmp_dir, 'empty_ie.json')
+	bad_lora_path := os.join_path(tmp_dir, 'bad_lora.json')
+
+	os.write_file(ok_path, '{"i_e":[1.0,2.0],"i_layer":[1.5,1.5],"n_e":4.0,"n_bar":2.0,"lambda":1.0,"weights":[0.5,-0.25,0.75,-0.5],"imatrix":[1.0,1.0,1.0,1.0],"qmax":7,"sigma_g":1.0,"sigma_u":1.0,"rho":0.25,"down_rms":0.5,"lora_w":[1.0,0.0,0.0,1.0],"lora_b":[1.0,0.5],"lora_a":[0.5,1.0],"out_dim":2,"in_dim":2,"rank":1,"scale":0.5}') or {
+		panic(err)
+	}
+	os.write_file(bad_json_path, '{broken') or { panic(err) }
+	os.write_file(empty_ie_path, '{"i_e":[],"i_layer":[1.5,1.5],"n_e":4.0,"n_bar":2.0,"lambda":1.0,"weights":[0.5,-0.25,0.75,-0.5],"imatrix":[1.0,1.0,1.0,1.0],"qmax":7,"sigma_g":1.0,"sigma_u":1.0,"rho":0.25,"down_rms":0.5,"lora_w":[1.0,0.0,0.0,1.0],"lora_b":[1.0,0.5],"lora_a":[0.5,1.0],"out_dim":2,"in_dim":2,"rank":1,"scale":0.5}') or {
+		panic(err)
+	}
+	os.write_file(bad_lora_path, '{"i_e":[1.0,2.0],"i_layer":[1.5,1.5],"n_e":4.0,"n_bar":2.0,"lambda":1.0,"weights":[0.5,-0.25,0.75,-0.5],"imatrix":[1.0,1.0,1.0,1.0],"qmax":7,"sigma_g":1.0,"sigma_u":1.0,"rho":0.25,"down_rms":0.5,"lora_w":[1.0,0.0,0.0,1.0],"lora_b":[1.0],"lora_a":[0.5,1.0],"out_dim":2,"in_dim":2,"rank":1,"scale":0.5}') or {
+		panic(err)
+	}
+
+	rep_ok, ok := run_cli_sensitivity([ok_path])
+	assert ok, 'expected sensitivity pass, got ${rep_ok}'
+	assert rep_ok.contains('"ok":true')
+	assert rep_ok.contains('"w0":1.250000')
+
+	for neg in [
+		[]string{},
+		[ok_path, bad_json_path],
+		[os.join_path(tmp_dir, 'missing.json')],
+		[bad_json_path],
+		[empty_ie_path],
+	] {
+		rep_neg, ok_neg := run_cli_sensitivity(neg)
+		assert !ok_neg && rep_neg.contains('"ok":false'), 'expected fail for ${neg}, got ${rep_neg}'
+	}
+	rep_lora, ok_lora := run_cli_sensitivity([bad_lora_path])
+	assert !ok_lora && rep_lora.contains('"lora_merge_failed"')
+}
