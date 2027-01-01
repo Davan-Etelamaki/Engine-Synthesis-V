@@ -28,6 +28,16 @@ pub mut:
 	finite_checks u64
 }
 
+// format_summary returns structured execution counters without payload data.
+pub fn (s GpuRunStats) format_summary() string {
+	return 'steps=${s.steps} linear_calls=${s.linear_calls} lora_calls=${s.lora_calls} finite_checks=${s.finite_checks}'
+}
+
+// has_lora_activity reports whether any LoRA adapter invocations were recorded.
+pub fn (s GpuRunStats) has_lora_activity() bool {
+	return s.lora_calls > 0
+}
+
 pub struct LycorisGpuOverlay {
 pub mut:
 	key             string

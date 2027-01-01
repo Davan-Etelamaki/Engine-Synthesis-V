@@ -418,3 +418,29 @@ fn test_expert_offload_runtime_lifecycle_and_disabled_paths() {
 	assert rt.moe_reorder_steps.len == 0 && rt.moe_reorder_applied.len == 0
 	assert rt.moe_reorder_counts.len == 0 && rt.reordered_experts.len == 0
 }
+
+fn test_host_embed_table_gather_rows_and_lookups() {
+	mut tbl := new_host_embed_table(4, 2, 2, true) or { panic(err) }
+	defer {
+		tbl.free()
+	}
+	r0 := [u8(1), 2, 3, 4]
+	r1 := [u8(5), 6, 7, 8]
+	r3 := [u8(9), 10, 11, 12]
+	tbl.write_row(0, r0) or { panic(err) }
+	tbl.write_row(1, r1) or { panic(err) }
+	tbl.write_row(3, r3) or { panic(err) }
+	assert tbl.lookups == 0
+	assert !tbl.has_lookups()
+	g1 := tbl.gather_rows([3, 1]) or { panic(err) }
+	assert g1 == [u8(9), 10, 11, 12, 5, 6, 7, 8]
+	assert tbl.lookups == 2
+	assert tbl.has_lookups()
+	g2 := tbl.gather_rows([0]) or { panic(err) }
+	assert g2 == r0
+	assert tbl.lookups == 3
+	if _ := tbl.gather_rows([4]) {
+		assert false, 'out-of-range token_id must fail'
+	}
+	assert tbl.lookups == 3
+}

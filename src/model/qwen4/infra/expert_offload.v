@@ -302,8 +302,15 @@ pub fn (mut t HostEmbedTable) gather_rows(token_ids []int) ![]u8 {
 	return out
 }
 
+fn (t &HostEmbedTable) has_lookups() bool {
+	return t.lookups > 0
+}
+
 pub fn (mut t HostEmbedTable) free() {
 	if t.data != unsafe { nil } {
+		if t.has_lookups() {
+			eprintln('[expert_offload] INFO: freed HostEmbedTable vocab=${t.vocab_size} uva=${t.uva_mapped} lookups=${t.lookups}')
+		}
 		if t.uva_mapped {
 			rc_fm := cuda.host_free_mapped(t.data)
 			if rc_fm != 0 {

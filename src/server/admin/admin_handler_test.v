@@ -477,12 +477,29 @@ fn test_h54_alert_hysteresis_noise_suppression_clock_skew_and_bounds() {
 	assert m_prom.status_code == 200
 	assert m_prom.body.contains('es_wiring_alarms_total 0\n')
 	assert m_prom.body.contains('es_wiring_alarms_pending_total 1\n')
+	assert m_prom.body.contains('es_recovery_watchdog_rollbacks_total 0\n')
 	m_json := ah.handle_metrics(http.Request{ method: .get }, {
 		'format': 'json'
 	})
 	assert m_json.status_code == 200
 	assert m_json.body.contains('"wiring_alarms_total":0')
 	assert m_json.body.contains('"wiring_alarms_pending_total":1')
+	assert m_json.body.contains('"watchdog_rollbacks":0')
+
+	ah.get_telemetry_snapshot_fn = fn () infra.TelemetrySnapshot {
+		return infra.TelemetrySnapshot{
+			watchdog_rollbacks: 3
+		}
+	}
+	m_prom_rb := ah.handle_metrics(http.Request{ method: .get }, map[string]string{})
+	m_json_rb := ah.handle_metrics(http.Request{ method: .get }, {
+		'format': 'json'
+	})
+	ah.get_telemetry_snapshot_fn = unsafe { nil }
+	assert m_prom_rb.status_code == 200
+	assert m_prom_rb.body.contains('es_recovery_watchdog_rollbacks_total 3\n')
+	assert m_json_rb.status_code == 200
+	assert m_json_rb.body.contains('"watchdog_rollbacks":3')
 }
 
 fn test_h56_decoupled_three_phase_health_probes_and_lockfree_live() {

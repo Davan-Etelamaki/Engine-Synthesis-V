@@ -300,3 +300,28 @@ fn test_gpu_preprocess_control_fallback_and_validation() {
 	}
 	runner_expect_err(ok, 'preprocess length mismatch')
 }
+
+fn test_format_gpu_lora_diag() {
+	s_zero := gpu_weights.GpuRunStats{
+		steps:         1
+		linear_calls:  2
+		finite_checks: 3
+	}
+	s_lora := gpu_weights.GpuRunStats{
+		steps:         1
+		linear_calls:  2
+		lora_calls:    1
+		finite_checks: 3
+	}
+	if _ := format_gpu_lora_diag(s_zero, 1) {
+		assert false, 'expected none when lora_calls == 0'
+	}
+	if _ := format_gpu_lora_diag(s_lora, 0) {
+		assert false, 'expected none when added == 0'
+	}
+	got := format_gpu_lora_diag(s_lora, 1) or {
+		assert false, 'expected diagnostic string when added > 0 and lora_calls > 0'
+		return
+	}
+	assert got == '[diffusion] gpu_linear_and_denoise steps=1 linear_calls=2 lora_calls=1 finite_checks=3'
+}

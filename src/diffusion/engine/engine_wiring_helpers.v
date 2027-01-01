@@ -93,6 +93,13 @@ pub fn (mut e DiffusionEngine) run_gpu_stage_step(x_bf16 voidptr, norm_out voidp
 	return error('run_gpu_stage_step: no active GPU weights loaded')
 }
 
+fn format_gpu_lora_diag(s gpu_weights.GpuRunStats, added int) ?string {
+	if added <= 0 || !s.has_lora_activity() {
+		return none
+	}
+	return '[diffusion] gpu_linear_and_denoise ${s.format_summary()}'
+}
+
 // run_gpu_linear_and_denoise invokes gpu_linear_bf16 on a named EXL3 or dense
 // layer from active_gpu_weights and optionally runs a single FP32 denoise step.
 pub fn (mut e DiffusionEngine) run_gpu_linear_and_denoise(layer_name string, x_bf16 voidptr, out_bf16 voidptr, rows int, k_dim int, n_dim int, loras []gpu_weights.GpuLoraAdapter, x_f32 &f32, uncond_f32 &f32, cond_f32 &f32, cfg_out_f32 &f32, d_prev_f32 &f32, next_x_f32 &f32, lat_n i64, guidance_scale f32, dt f32, use_dpmpp bool, stream cuda.Stream) ! {
@@ -122,6 +129,9 @@ pub fn (mut e DiffusionEngine) run_gpu_linear_and_denoise(layer_name string, x_b
 			gpu_weights.gpu_denoise_step_f32(x_f32, uncond_f32, cond_f32, cfg_out_f32, d_prev_f32, next_x_f32,
 				lat_n, guidance_scale, e.default_rescale_phi, dt, use_dpmpp, 1.0, c_cur, c_prev, stream)!
 			e.gpu_run_stats.steps++
+		}
+		if diag := format_gpu_lora_diag(e.gpu_run_stats, loras.len) {
+			eprintln(diag)
 		}
 		return
 	}

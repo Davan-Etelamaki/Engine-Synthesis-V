@@ -815,7 +815,9 @@ cmd_verify() {
             return 1
         fi
     fi
-    echo "PASS [review_receipt] verified (phase=${phase}, sha256=${live_hash:0:12}, verify=${live_verify_sha:0:12}, e2e=${live_e2e_sha:0:12}, checklist=${live_checklist_hash:0:12}, domains=${domain_count}, reviewer=${reviewer}, age=${age_sec}s)"
+    local _live_e2e_short="none"
+    [[ -n "${live_e2e_sha}" ]] && _live_e2e_short="${live_e2e_sha:0:12}"
+    echo "PASS [review_receipt] verified (phase=${phase}, sha256=${live_hash:0:12}, verify=${live_verify_sha:0:12}, e2e=${_live_e2e_short}, checklist=${live_checklist_hash:0:12}, domains=${domain_count}, reviewer=${reviewer}, age=${age_sec}s)"
 }
 
 case "${ACTION}" in

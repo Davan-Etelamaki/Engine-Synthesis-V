@@ -97,3 +97,44 @@ fn test_cpu_kv_options_and_chat_fail_closed() {
 		assert false, 'run_cpu_chat_with_cfg must fail closed on missing model dir'
 	}
 }
+
+fn test_cpu_kv_telemetry_and_chat_summary() {
+	empty_rt := CpuKvRuntime{}
+	assert empty_rt.kv_telemetry_line() == ''
+
+	rt_loop := CpuKvRuntime{
+		loop_touched: 3
+	}
+	assert rt_loop.kv_telemetry_line() == 'loop_touched=3 sgf_stored=0 sgf_rehydrated=0 sgf_rerotated=0 sgf_offloaded=0'
+
+	rt_stored := CpuKvRuntime{
+		sgf_stored: 2
+	}
+	assert rt_stored.kv_telemetry_line() == 'loop_touched=0 sgf_stored=2 sgf_rehydrated=0 sgf_rerotated=0 sgf_offloaded=0'
+
+	rt_rehyd := CpuKvRuntime{
+		sgf_rehydrated: 4
+	}
+	assert rt_rehyd.kv_telemetry_line() == 'loop_touched=0 sgf_stored=0 sgf_rehydrated=4 sgf_rerotated=0 sgf_offloaded=0'
+
+	rt_rerot := CpuKvRuntime{
+		sgf_rerotated: 5
+	}
+	assert rt_rerot.kv_telemetry_line() == 'loop_touched=0 sgf_stored=0 sgf_rehydrated=0 sgf_rerotated=5 sgf_offloaded=0'
+
+	rt_off := CpuKvRuntime{
+		sgf_offloaded: 6
+	}
+	assert rt_off.kv_telemetry_line() == 'loop_touched=0 sgf_stored=0 sgf_rehydrated=0 sgf_rerotated=0 sgf_offloaded=6'
+
+	res_zero := CpuGenResult{}
+	assert format_cpu_chat_summary(res_zero, false) == 'ENGINE_SYNTHESIS_CPU_CHAT tokens=0 hit_eos=false ms=0 tok_s=0.00 patched=false'
+
+	res_kv := CpuGenResult{
+		tokens:       [1, 2]
+		hit_eos:      true
+		ms:           1000
+		kv_telemetry: rt_loop.kv_telemetry_line()
+	}
+	assert format_cpu_chat_summary(res_kv, true) == 'ENGINE_SYNTHESIS_CPU_CHAT tokens=2 hit_eos=true ms=1000 tok_s=2.00 patched=true loop_touched=3 sgf_stored=0 sgf_rehydrated=0 sgf_rerotated=0 sgf_offloaded=0'
+}

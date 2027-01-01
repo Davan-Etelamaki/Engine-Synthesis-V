@@ -589,7 +589,7 @@ run_scorecard() {
         local _zw_w=1
         if (( max_total_jobs >= 4 )); then
             _zw_w=3
-        elif (( max_total_jobs >= 2 )); then
+        elif (( max_total_jobs >= 3 )); then
             _zw_w=2
         fi
         _throttle_sc "${_zw_w}"
@@ -629,6 +629,7 @@ run_scorecard() {
     # so concurrent cpu_src has maximal time to publish rbg_pkg_* + rbg_knob_shared_*.
     local sib_specs=(
         "sib13:mutation_gate:scripts/gates/release_integrity/mutation_gate.sh"
+        "sib18:static_tools_gate:scripts/gates/cuda/static_tools_gate.sh"
         "sib10:escape_rca_gate:scripts/gates/release_integrity/escape_rca_gates.sh"
         "sib12:anti_facade_gate:scripts/gates/safety/anti_facade_gate.sh"
         "sib11:test_integrity_gate:scripts/gates/parity_runtime/test_integrity_gate.sh"
@@ -640,7 +641,6 @@ run_scorecard() {
         "sib8:agentic_safety_gate:scripts/gates/safety/agentic_safety_gates.sh"
         "sib14:fitq_exlr8_format_gate:scripts/gates/parity_runtime/fitq_exlr8_format_gate.sh"
         "sib17:admin_ui_runtime_gate:scripts/gates/parity_runtime/admin_ui_runtime_gate.sh"
-        "sib18:static_tools_gate:scripts/gates/cuda/static_tools_gate.sh"
         "sib19:make_autodep_gate:scripts/gates/cuda/make_autodep_gate.sh"
         "sib20:kernel_include_boundary_gate:scripts/gates/cuda/kernel_include_boundary_gate.sh"
         "sib21:test_manifest_partition_gate:scripts/gates/release_integrity/test_manifest_partition_gate.sh"

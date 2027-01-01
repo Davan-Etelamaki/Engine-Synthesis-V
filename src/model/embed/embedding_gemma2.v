@@ -299,6 +299,10 @@ fn eg2_align256(n u64) u64 {
 	return (n + 255) & ~u64(255)
 }
 
+fn eg2_slab_within_budget(used u64, alloc u64) bool {
+	return used <= alloc
+}
+
 fn eg2_ptr_offset(base voidptr, offset u64) voidptr {
 	if base == unsafe { nil } {
 		return unsafe { nil }
@@ -833,6 +837,10 @@ pub fn eg2_upload_weights_gpu(mut eng EmbeddingGemma2Engine) {
 			return
 		}
 	}
+	if !eg2_slab_within_budget(off, eng.d_weight_slab_bytes) {
+		eg2_fail_gpu_upload(mut eng, 'weight_slab_bounds', 'used=${off} alloc=${eng.d_weight_slab_bytes}')
+		return
+	}
 	if eng.gpu_rt == unsafe { nil } {
 		eng.gpu_rt = &Eg2GpuRuntime{
 			streams:      cuda.new_stream_pair()
@@ -841,7 +849,7 @@ pub fn eg2_upload_weights_gpu(mut eng EmbeddingGemma2Engine) {
 	}
 	eng.gpu_ready = true
 	eg2_release_cpu_layer_weights(mut eng)
-	eprintln('[embedding_gemma2] GPU slab uploaded bytes=${total} mapped=${h_mapped != unsafe { nil }} unified=${eng.gpu_unified_mem} gpu_ready=true')
+	eprintln('[embedding_gemma2] GPU slab uploaded bytes=${eng.d_weight_slab_bytes} used=${off} mapped=${h_mapped != unsafe { nil }} unified=${eng.gpu_unified_mem} gpu_ready=true')
 }
 
 pub fn eg2_bf16_to_f32(b u16) f32 {

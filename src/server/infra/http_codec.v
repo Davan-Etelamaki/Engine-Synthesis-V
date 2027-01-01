@@ -788,6 +788,7 @@ pub:
 	disk_pages            int
 	disk_bytes            u64
 	eager_fallback        bool
+	watchdog_rollbacks    int
 	mtp_desync_skips      u64
 	stage_breakdown       contracts.StageBreakdownDto
 	active_slots          []ActiveSlotTelemetry

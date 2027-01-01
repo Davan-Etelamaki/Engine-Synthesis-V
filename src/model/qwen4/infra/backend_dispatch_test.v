@@ -509,6 +509,46 @@ fn test_infra_arch_backend_and_kv_coverage() {
 	st := mhc.apply_stream_projection(mut mixer, &hc, cuda.StreamPair{}, 0, 0, 0) or { panic(err) }
 	assert !st.applied
 
+	// Converged Sinkhorn projection (iters=20, rows=0) verifies max_row_dev/max_col_dev without CUDA DMA.
+	mut hc_dummy := f32(0.0)
+	hc_live := HyperConnectionSlots{
+		streams_f32: &hc_dummy
+	}
+	mut mhc_ok := MhcState{
+		sinkhorn_iters: 20
+	}
+	mut mixer_ok := adapters.CrossPassMixer{
+		mix_weights: [
+			[f32(1.0), 0.1, -0.2, 0.3]!,
+			[f32(-0.2), 1.0, 0.2, 0.0]!,
+			[f32(0.1), -0.1, 1.0, 0.2]!,
+			[f32(0.0), 0.2, -0.1, 1.0]!,
+		]!
+	}
+	st_ok := mhc_ok.apply_stream_projection(mut mixer_ok, &hc_live, cuda.StreamPair{}, 0, 0, 4) or {
+		panic(err)
+	}
+	assert !st_ok.applied && st_ok.max_row_dev <= 1e-3 && st_ok.max_col_dev <= 1e-3
+
+	// 1-step Sinkhorn on skewed matrix keeps col_dev~0 while row_dev>>1e-3 (kills || -> &&).
+	mut mhc_bad := MhcState{
+		sinkhorn_iters: 1
+	}
+	mut mixer_bad := adapters.CrossPassMixer{
+		mix_weights: [
+			[f32(10.0), 0.0, 0.0, 0.0]!,
+			[f32(10.0), 0.0, 0.0, 0.0]!,
+			[f32(0.0), 0.0, 0.0, 0.0]!,
+			[f32(0.0), 0.0, 0.0, 0.0]!,
+		]!
+	}
+	mut bad_err := ''
+	_ = mhc_bad.apply_stream_projection(mut mixer_bad, &hc_live, cuda.StreamPair{}, 0, 0, 4) or {
+		bad_err = err.msg()
+		MhcStreamProjectionStats{}
+	}
+	assert bad_err.contains('not doubly-stochastic')
+
 	env := HostGpuEnvProbe{}
 	assert backend_runtime_present_with_env(.rocm_hip, env) == (os.exists('/dev/kfd') || os.exists('/opt/rocm/bin/hipcc'))
 	caps := detect_backend_capabilities_with_env(env)

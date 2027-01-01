@@ -16,6 +16,16 @@ fn (m &Qwen4Arenas) optional_vram_floor_bytes() u64 {
 	return u64(1536) * 1024 * 1024
 }
 
+fn arena_buf_reusable(base voidptr, cur_bytes u64, req_bytes u64, cur_dim1 int, req_dim1 int, cur_dim2 u64, req_dim2 u64, exact_dims bool) bool {
+	if base == unsafe { nil } || cur_bytes < req_bytes {
+		return false
+	}
+	if exact_dims {
+		return cur_dim1 == req_dim1 && cur_dim2 == req_dim2
+	}
+	return cur_dim1 >= req_dim1 && cur_dim2 >= req_dim2
+}
+
 // Allocate mandatory runtime device memory; on OOM, reclaim optional caches
 // (flat KV, PHOTON coarse buffers, captured CUDA graphs, deltalog) and retry.
 pub fn (mut m Qwen4Arenas) malloc_device_reclaim(bytes u64) !voidptr {
@@ -196,10 +206,6 @@ pub fn (mut m Qwen4Arenas) ensure_proj_keep_arena(req_rows int) {
 		u64(1)
 	}
 	conv_stride := align_up_256(conv_lanes * conv_dim * 6)
-	if m.gdn_bufs.proj_keep_base != unsafe { nil } && m.gdn_bufs.proj_keep_cap_rows >= req_rows
-		&& m.gdn_bufs.proj_keep_conv_stride >= conv_stride {
-		return
-	}
 	n_gdn := u64(m.manifest.cfg.gdn_layer_count())
 	if n_gdn == 0 {
 		return
@@ -225,6 +231,11 @@ pub fn (mut m Qwen4Arenas) ensure_proj_keep_arena(req_rows int) {
 	conv_total := align_up_256(n_gdn * conv_stride)
 	total_sz := qkv_total + a_total + b_total + conv_total
 	if total_sz == 0 {
+		return
+	}
+	if arena_buf_reusable(m.gdn_bufs.proj_keep_base, m.gdn_bufs.proj_keep_bytes, total_sz,
+		m.gdn_bufs.proj_keep_cap_rows, req_rows, m.gdn_bufs.proj_keep_conv_stride, conv_stride,
+		false) {
 		return
 	}
 	free_b, _ := cuda.mem_info_bytes() or {
@@ -281,8 +292,37 @@ pub fn (mut m Qwen4Arenas) ensure_deltalog_buffers(window_w int) {
 		return
 	}
 	slots := if m.cfg.max_batch_size > 0 { m.cfg.max_batch_size } else { 1 }
-	if m.gdn_bufs.deltalog_base != unsafe { nil } && m.gdn_bufs.deltalog_window == window_w
-		&& m.gdn_bufs.deltalog_slots == slots {
+	kh := if m.manifest.cfg.linear_num_key_heads > 0 {
+		m.manifest.cfg.linear_num_key_heads
+	} else {
+		16
+	}
+	vh := if m.manifest.cfg.linear_num_value_heads > 0 {
+		m.manifest.cfg.linear_num_value_heads
+	} else {
+		48
+	}
+	dk := if m.manifest.cfg.linear_key_head_dim > 0 {
+		m.manifest.cfg.linear_key_head_dim
+	} else {
+		128
+	}
+	dv := if m.manifest.cfg.linear_value_head_dim > 0 {
+		m.manifest.cfg.linear_value_head_dim
+	} else {
+		128
+	}
+	cs, _ := m.gdn_strides()
+	total_ls := n_gdn * u64(slots)
+	w := u64(window_w)
+	k_sz := align_up_256(total_ls * w * u64(kh) * u64(dk) * 2)
+	d_sz := align_up_256(total_ls * w * u64(vh) * u64(dv) * 4)
+	g_sz := align_up_256(total_ls * w * u64(vh) * 4)
+	c_sz := align_up_256(total_ls * w * cs)
+	l_sz := align_up_256(u64(slots) * 4)
+	total_sz := k_sz + d_sz + g_sz + c_sz + l_sz
+	if arena_buf_reusable(m.gdn_bufs.deltalog_base, m.gdn_bufs.deltalog_bytes, total_sz,
+		m.gdn_bufs.deltalog_slots, slots, u64(m.gdn_bufs.deltalog_window), u64(window_w), true) {
 		if m.gdn_bufs.host_log_len.len < slots {
 			for m.gdn_bufs.host_log_len.len < slots {
 				m.gdn_bufs.host_log_len << 0
@@ -313,35 +353,6 @@ pub fn (mut m Qwen4Arenas) ensure_deltalog_buffers(window_w int) {
 		m.gdn_bufs.deltalog_conv_ring = unsafe { nil }
 		m.gdn_bufs.d_log_len = unsafe { nil }
 	}
-	kh := if m.manifest.cfg.linear_num_key_heads > 0 {
-		m.manifest.cfg.linear_num_key_heads
-	} else {
-		16
-	}
-	vh := if m.manifest.cfg.linear_num_value_heads > 0 {
-		m.manifest.cfg.linear_num_value_heads
-	} else {
-		48
-	}
-	dk := if m.manifest.cfg.linear_key_head_dim > 0 {
-		m.manifest.cfg.linear_key_head_dim
-	} else {
-		128
-	}
-	dv := if m.manifest.cfg.linear_value_head_dim > 0 {
-		m.manifest.cfg.linear_value_head_dim
-	} else {
-		128
-	}
-	cs, _ := m.gdn_strides()
-	total_ls := n_gdn * u64(slots)
-	w := u64(window_w)
-	k_sz := align_up_256(total_ls * w * u64(kh) * u64(dk) * 2)
-	d_sz := align_up_256(total_ls * w * u64(vh) * u64(dv) * 4)
-	g_sz := align_up_256(total_ls * w * u64(vh) * 4)
-	c_sz := align_up_256(total_ls * w * cs)
-	l_sz := align_up_256(u64(slots) * 4)
-	total_sz := k_sz + d_sz + g_sz + c_sz + l_sz
 	if total_sz > 0 {
 		free_b, _ := cuda.mem_info_bytes() or {
 			eprintln('[gdn] WARN: ensure_deltalog_buffers mem_info_bytes failed: ${err}')
@@ -421,15 +432,6 @@ fn (mut m Qwen4Arenas) ensure_gdn_i8_buffers() bool {
 		return false
 	}
 	slots := if m.cfg.max_batch_size > 0 { m.cfg.max_batch_size } else { 1 }
-	if m.gdn_bufs.ssm_i8_base != unsafe { nil } && m.gdn_bufs.ssm_i8_slots == slots {
-		for m.gdn_bufs.slot_gdn_is_i8.len < slots {
-			m.gdn_bufs.slot_gdn_is_i8 << false
-		}
-		for m.gdn_bufs.slot_gdn_is_ef.len < slots {
-			m.gdn_bufs.slot_gdn_is_ef << false
-		}
-		return true
-	}
 	vh := if m.manifest.cfg.linear_num_value_heads > 0 {
 		m.manifest.cfg.linear_num_value_heads
 	} else {
@@ -463,6 +465,16 @@ fn (mut m Qwen4Arenas) ensure_gdn_i8_buffers() bool {
 	total_sz := half_sz * 2
 	if total_sz == 0 {
 		return false
+	}
+	if arena_buf_reusable(m.gdn_bufs.ssm_i8_base, m.gdn_bufs.ssm_i8_bytes, total_sz,
+		m.gdn_bufs.ssm_i8_slots, slots, 0, 0, true) {
+		for m.gdn_bufs.slot_gdn_is_i8.len < slots {
+			m.gdn_bufs.slot_gdn_is_i8 << false
+		}
+		for m.gdn_bufs.slot_gdn_is_ef.len < slots {
+			m.gdn_bufs.slot_gdn_is_ef << false
+		}
+		return true
 	}
 	if m.gdn_bufs.ssm_i8_base != unsafe { nil } {
 		cuda.stream_synchronize(m.streams.compute)
@@ -525,12 +537,6 @@ pub fn (mut m Qwen4Arenas) ensure_gdn_fp8s_buffers() bool {
 		return false
 	}
 	slots := if m.cfg.max_batch_size > 0 { m.cfg.max_batch_size } else { 1 }
-	if m.gdn_bufs.ssm_fp8s_base != unsafe { nil } && m.gdn_bufs.ssm_fp8s_slots == slots {
-		for m.gdn_bufs.slot_gdn_is_fp8s.len < slots {
-			m.gdn_bufs.slot_gdn_is_fp8s << false
-		}
-		return true
-	}
 	vh := if m.manifest.cfg.linear_num_value_heads > 0 {
 		m.manifest.cfg.linear_num_value_heads
 	} else {
@@ -555,6 +561,13 @@ pub fn (mut m Qwen4Arenas) ensure_gdn_fp8s_buffers() bool {
 	total_sz := half_sz * 2
 	if total_sz == 0 {
 		return false
+	}
+	if arena_buf_reusable(m.gdn_bufs.ssm_fp8s_base, m.gdn_bufs.ssm_fp8s_bytes, total_sz,
+		m.gdn_bufs.ssm_fp8s_slots, slots, 0, 0, true) {
+		for m.gdn_bufs.slot_gdn_is_fp8s.len < slots {
+			m.gdn_bufs.slot_gdn_is_fp8s << false
+		}
+		return true
 	}
 	if m.gdn_bufs.ssm_fp8s_base != unsafe { nil } {
 		cuda.stream_synchronize(m.streams.compute)
@@ -680,8 +693,17 @@ pub fn (mut m Qwen4Arenas) ensure_async_attn_state(hidden_dim int) bool {
 }
 
 pub fn (m &Qwen4Arenas) async_attn_y_buf(slot int, qsa_idx int, p int) voidptr {
+	if m.async_attn.buf_base == unsafe { nil } || m.async_attn.hidden_dim <= 0 || slot < 0
+		|| slot >= m.async_attn.max_slots || qsa_idx < 0 || qsa_idx >= m.async_attn.num_qsa {
+		return unsafe { nil }
+	}
+	slot_bytes := u64(m.async_attn.hidden_dim) * 2
 	buf_idx := (slot * m.async_attn.num_qsa + qsa_idx) * 2 + (p & 1)
-	return unsafe { voidptr(u64(m.async_attn.buf_base) + u64(buf_idx) * u64(m.async_attn.hidden_dim) * 2) }
+	off := u64(buf_idx) * slot_bytes
+	if m.async_attn.buf_bytes < slot_bytes || off > m.async_attn.buf_bytes - slot_bytes {
+		return unsafe { nil }
+	}
+	return unsafe { voidptr(u64(m.async_attn.buf_base) + off) }
 }
 
 pub fn (mut m Qwen4Arenas) reset_async_attn_slot(slot int) {
@@ -867,13 +889,14 @@ pub fn (mut m Qwen4Arenas) ensure_qsa_indexer_buffers(num_blocks int, idx_heads 
 	if m.device_arena.dry_run || !cuda.is_cuda_enabled() || num_blocks <= 0 || idx_heads <= 0 || idx_dim <= 0 {
 		return false
 	}
-	if m.kv_bufs.qsa_idx_k_blocks != unsafe { nil } && m.kv_bufs.qsa_idx_max_blocks >= num_blocks {
-		return true
-	}
 	blk_bytes := align_up_256(u64(num_blocks) * u64(idx_heads) * u64(idx_dim) * 2)
 	sc_bytes := align_up_256(u64(num_blocks) * 4)
 	rec_bytes := align_up_256(u64(num_blocks) * 4)
 	need := blk_bytes + sc_bytes + rec_bytes
+	if arena_buf_reusable(m.kv_bufs.qsa_idx_k_blocks, m.kv_bufs.qsa_idx_cap, need,
+		m.kv_bufs.qsa_idx_max_blocks, num_blocks, 0, 0, false) {
+		return true
+	}
 	free_b, _ := cuda.mem_info_bytes() or {
 		eprintln('[qwen4_arenas] WARN: qsa_idx mem_info_bytes failed: ${err}')
 		return false

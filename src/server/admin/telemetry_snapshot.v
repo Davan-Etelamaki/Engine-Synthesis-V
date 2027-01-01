@@ -73,6 +73,7 @@ pub fn collect_telemetry_snapshot_from_refs_ex(sched &scheduler.Scheduler, cfg_s
 	mut sm := scheduler.SchedulerMetrics{}
 	mut r_prom := ''
 	mut eager_fb := false
+	mut watchdog_rollbacks := 0
 	mut mtp_skips := u64(0)
 	mut sb := contracts.StageBreakdownDto{}
 	mut expert_mode := 'unavailable'
@@ -83,6 +84,7 @@ pub fn collect_telemetry_snapshot_from_refs_ex(sched &scheduler.Scheduler, cfg_s
 		sm = sched.metrics()
 		r_prom = sched.export_prometheus()
 		eager_fb = sched.recovery.is_eager_fallback()
+		watchdog_rollbacks = sched.recovery.stats().watchdog_rollbacks
 		tier := sched.kv_tier_telemetry_snapshot()
 		up = tier.used_pages
 		tp = tier.total_pages
@@ -153,6 +155,7 @@ pub fn collect_telemetry_snapshot_from_refs_ex(sched &scheduler.Scheduler, cfg_s
 		disk_pages:            dp
 		disk_bytes:            db
 		eager_fallback:        eager_fb
+		watchdog_rollbacks:    watchdog_rollbacks
 		mtp_desync_skips:      mtp_skips
 		stage_breakdown:       sb
 		active_slots:          slots

@@ -9,6 +9,7 @@ module runtime
 import cuda
 import loader.runtime as loader_rt
 import math
+import model.qwen4.infra
 
 fn wa_alloc_fails(mut wa ChunkedWeightArena) bool {
 	_, _, _ := wa.alloc(0) or { return true }
@@ -383,4 +384,59 @@ fn test_photon_layout_helpers_boundaries_and_overflow() {
 	// Overflow case.
 	_, _, _, ok_mov := photon_log_m_eff_layout(max_i, max_i, max_i, 0)
 	assert !ok_mov
+}
+
+fn test_arena_buf_reusable_and_async_attn_y_buf_bounds() {
+	base := unsafe { voidptr(u64(0x10000)) }
+	// exact_dims == true: requires non-nil base, cur_bytes >= req_bytes, and exact dim1/dim2 match.
+	assert !arena_buf_reusable(unsafe { nil }, 100, 100, 4, 4, 8, 8, true)
+	assert !arena_buf_reusable(base, 99, 100, 4, 4, 8, 8, true)
+	assert arena_buf_reusable(base, 100, 100, 4, 4, 8, 8, true)
+	assert !arena_buf_reusable(base, 100, 100, 3, 4, 8, 8, true)
+	assert !arena_buf_reusable(base, 100, 100, 5, 4, 8, 8, true)
+	assert !arena_buf_reusable(base, 100, 100, 4, 4, 7, 8, true)
+	assert !arena_buf_reusable(base, 100, 100, 4, 4, 9, 8, true)
+	// exact_dims == false: allows >= for both dims, rejects < on either dim.
+	assert arena_buf_reusable(base, 100, 100, 4, 4, 8, 8, false)
+	assert arena_buf_reusable(base, 128, 100, 5, 4, 9, 8, false)
+	assert !arena_buf_reusable(base, 100, 100, 3, 4, 8, 8, false)
+	assert !arena_buf_reusable(base, 100, 100, 4, 4, 7, 8, false)
+	assert !arena_buf_reusable(unsafe { nil }, 128, 100, 5, 4, 9, 8, false)
+	assert !arena_buf_reusable(base, 99, 100, 5, 4, 9, 8, false)
+
+	// async_attn_y_buf: valid 2x3x2 ping-pong buffer (hidden_dim=16 -> slot_bytes=32, total=384).
+	slot_b := u64(16) * 2
+	total_b := u64(2 * 3 * 2) * slot_b
+	mut a := &Qwen4Arenas{
+		async_attn: infra.AsyncAttnState{
+			buf_base:   base
+			buf_bytes:  total_b
+			max_slots:  2
+			num_qsa:    3
+			hidden_dim: 16
+		}
+	}
+	assert a.async_attn_y_buf(0, 0, 0) == base
+	last_off := u64((1 * 3 + 2) * 2 + 1) * slot_b
+	assert a.async_attn_y_buf(1, 2, 1) == unsafe { voidptr(u64(base) + last_off) }
+	// Out-of-range indices and invalid state return nil.
+	assert a.async_attn_y_buf(-1, 0, 0) == unsafe { nil }
+	assert a.async_attn_y_buf(2, 0, 0) == unsafe { nil }
+	assert a.async_attn_y_buf(0, -1, 0) == unsafe { nil }
+	assert a.async_attn_y_buf(0, 3, 0) == unsafe { nil }
+	// Truncated buf_bytes: 1 byte shorter than full last slot, and 1 byte shorter than 1 slot.
+	a.async_attn.buf_bytes = last_off + slot_b - 1
+	assert a.async_attn_y_buf(1, 2, 1) == unsafe { nil }
+	assert a.async_attn_y_buf(0, 0, 0) == base
+	a.async_attn.buf_bytes = slot_b - 1
+	assert a.async_attn_y_buf(0, 0, 0) == unsafe { nil }
+	a.async_attn.buf_bytes = slot_b
+	assert a.async_attn_y_buf(0, 0, 0) == base
+	// Zero hidden_dim and nil base return nil.
+	a.async_attn.buf_bytes = total_b
+	a.async_attn.hidden_dim = 0
+	assert a.async_attn_y_buf(0, 0, 0) == unsafe { nil }
+	a.async_attn.hidden_dim = 16
+	a.async_attn.buf_base = unsafe { nil }
+	assert a.async_attn_y_buf(0, 0, 0) == unsafe { nil }
 }

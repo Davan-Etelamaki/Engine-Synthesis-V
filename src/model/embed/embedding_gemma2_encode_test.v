@@ -290,3 +290,10 @@ fn test_eg2_bf16_bytes_to_f32_and_embed_load_fallbacks() {
 	}
 	assert embed_bad_err.contains('unsupported embedding_gemma2 tensor dtype: Q99'), 'got: ${embed_bad_err}'
 }
+
+fn test_eg2_slab_within_budget_bounds() {
+	assert eg2_slab_within_budget(u64(0), u64(0))
+	assert eg2_slab_within_budget(u64(255), u64(256))
+	assert eg2_slab_within_budget(u64(256), u64(256))
+	assert !eg2_slab_within_budget(u64(257), u64(256))
+}

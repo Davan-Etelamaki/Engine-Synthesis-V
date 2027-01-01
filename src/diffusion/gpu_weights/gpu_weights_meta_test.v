@@ -684,3 +684,18 @@ fn test_svdquant_validate_and_resolve_meta() {
 		assert false, 'empty base tensor name must fail'
 	}
 }
+
+fn test_gpu_run_stats_summary_and_lora_activity() {
+	s_zero := GpuRunStats{}
+	assert !s_zero.has_lora_activity()
+	assert s_zero.format_summary() == 'steps=0 linear_calls=0 lora_calls=0 finite_checks=0'
+
+	s_lora := GpuRunStats{
+		steps:         2
+		linear_calls:  5
+		lora_calls:    1
+		finite_checks: 3
+	}
+	assert s_lora.has_lora_activity()
+	assert s_lora.format_summary() == 'steps=2 linear_calls=5 lora_calls=1 finite_checks=3'
+}

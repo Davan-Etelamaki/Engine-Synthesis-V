@@ -568,11 +568,11 @@ pub fn (mut st MhcState) apply_stream_projection(mut mixer adapters.CrossPassMix
 			col_dev = d2
 		}
 	}
-	if row_dev > 1e-3 || col_dev > 1e-3 {
-		return error('mHC Sinkhorn projection is not doubly-stochastic: row_dev=${row_dev} col_dev=${col_dev}')
-	}
 	stats.max_row_dev = row_dev
 	stats.max_col_dev = col_dev
+	if stats.max_row_dev > 1e-3 || stats.max_col_dev > 1e-3 {
+		return error('mHC Sinkhorn projection is not doubly-stochastic: row_dev=${stats.max_row_dev} col_dev=${stats.max_col_dev}')
+	}
 	if rows <= 0 || hidden_dim <= 0 {
 		return stats
 	}

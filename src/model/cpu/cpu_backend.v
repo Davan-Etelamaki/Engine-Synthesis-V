@@ -1147,10 +1147,28 @@ fn (m &CpuQwen35Model) forward_token(tok_id int, pos int, mut st CpuQwen35State,
 
 pub struct CpuGenResult {
 pub:
-	tokens  []int
-	text    string
-	hit_eos bool
-	ms      i64
+	tokens       []int
+	text         string
+	hit_eos      bool
+	ms           i64
+	kv_telemetry string
+}
+
+fn (rt &CpuKvRuntime) kv_telemetry_line() string {
+	if rt.loop_touched == 0 && rt.sgf_stored == 0 && rt.sgf_rehydrated == 0
+		&& rt.sgf_rerotated == 0 && rt.sgf_offloaded == 0 {
+		return ''
+	}
+	return 'loop_touched=${rt.loop_touched} sgf_stored=${rt.sgf_stored} sgf_rehydrated=${rt.sgf_rehydrated} sgf_rerotated=${rt.sgf_rerotated} sgf_offloaded=${rt.sgf_offloaded}'
+}
+
+fn format_cpu_chat_summary(res CpuGenResult, has_p bool) string {
+	tps := if res.ms > 0 { f64(res.tokens.len) * 1000.0 / f64(res.ms) } else { 0.0 }
+	base := 'ENGINE_SYNTHESIS_CPU_CHAT tokens=${res.tokens.len} hit_eos=${res.hit_eos} ms=${res.ms} tok_s=${tps:.2f} patched=${has_p}'
+	if res.kv_telemetry.len > 0 {
+		return '${base} ${res.kv_telemetry}'
+	}
+	return base
 }
 
 fn (m &CpuQwen35Model) generate_greedy_with_cfg(tok &BPETokenizer, prompt string, max_tokens int, patch ?&adapters.EphemeralWeightPatch, kv_env CpuKvEnvConfig) !CpuGenResult {
@@ -1202,10 +1220,11 @@ fn (m &CpuQwen35Model) generate_greedy_with_cfg(tok &BPETokenizer, prompt string
 		}
 	}
 	return CpuGenResult{
-		tokens:  gen
-		text:    tok.decode(gen)
-		hit_eos: hit_eos
-		ms:      sw.elapsed().milliseconds()
+		tokens:       gen
+		text:         tok.decode(gen)
+		hit_eos:      hit_eos
+		ms:           sw.elapsed().milliseconds()
+		kv_telemetry: st.kv_rt.kv_telemetry_line()
 	}
 }
 
@@ -1330,10 +1349,11 @@ fn (m &CpuQwen35Model) generate_sampled_with_cfg(tok &BPETokenizer, prompt strin
 		next_tok = cpu_validate_sample_id(sampled_id, m.vocab_size, 'decode sampling')!
 	}
 	return CpuGenResult{
-		tokens:  gen
-		text:    tok.decode(gen)
-		hit_eos: hit_eos
-		ms:      sw.elapsed().milliseconds()
+		tokens:       gen
+		text:         tok.decode(gen)
+		hit_eos:      hit_eos
+		ms:           sw.elapsed().milliseconds()
+		kv_telemetry: st.kv_rt.kv_telemetry_line()
 	}
 }
 
@@ -1391,8 +1411,7 @@ pub fn run_cpu_chat_with_cfg(model_dir string, plain_weights string, user_prompt
 	} else {
 		model_ptr.generate_greedy_with_cfg(&tok, prompt, max_tokens, p_opt, kv_env)!
 	}
-	tps := if res.ms > 0 { f64(res.tokens.len) * 1000.0 / f64(res.ms) } else { 0.0 }
-	println('ENGINE_SYNTHESIS_CPU_CHAT tokens=${res.tokens.len} hit_eos=${res.hit_eos} ms=${res.ms} tok_s=${tps:.2f} patched=${has_p}')
+	println(format_cpu_chat_summary(res, has_p))
 	println('RESPONSE: ${res.text}')
 }
 
