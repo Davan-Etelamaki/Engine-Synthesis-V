@@ -984,3 +984,33 @@ fn test_bpe_word_cache_shard_eviction_and_overwrite_accounting() {
 	assert wc.get_word_sharded(shard_keys[0]) == none
 	assert wc.get_word_sharded(shard_keys[shard_keys.len - 1]) != none
 }
+
+fn test_bpe_worker_pool_n_work_added_specs_and_tekken_pattern() {
+	// BpeWorkerPool.ensure_started returns clamped n_work and keeps it fixed on subsequent calls.
+	mut pool := BpeWorkerPool{}
+	assert pool.ensure_started(1) == 1
+	defer {
+		pool.task_ch.close()
+	}
+	assert pool.n_work == 1
+	assert pool.ensure_started(8) == 1
+
+	// BpeTokenizer.is_tekken honors tekken_v15_pattern when <|im_start|> is absent.
+	mut tek := new_bpe_tokenizer(map[string]u32{}, []string{}, map[string]u32{})
+	tek.pretokenize_pattern = tekken_v15_pattern
+	assert tek.is_tekken()
+	tek.added_tokens['<|im_start|>'] = u32(1)
+	assert !tek.is_tekken()
+
+	// load_bpe_tokenizer populates added_specs and derives added_strip_by_id from it.
+	tok_path := os.join_path(os.temp_dir(), 'esv_w2c4_added_specs_${os.getpid()}.json')
+	tok_json := '{"added_tokens":[{"id":2,"content":"<SEP>","lstrip":true,"rstrip":true}],"model":{"vocab":{"a":0,"b":1},"merges":[]}}'
+	os.write_file(tok_path, tok_json) or { panic(err) }
+	defer {
+		os.rm(tok_path) or {}
+	}
+	loaded := load_bpe_tokenizer(tok_path) or { panic(err) }
+	assert loaded.added_specs.len == 1
+	assert loaded.added_specs[0].id == u32(2)
+	assert loaded.added_strip_by_id[u32(2)] == u8(3)
+}

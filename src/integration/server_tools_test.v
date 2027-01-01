@@ -317,6 +317,30 @@ fn test_run_request_and_stream_guards() {
 	})
 	assert res.audit_passed
 	assert !res.spiral_suspect
+	assert !res.image_ok
+	assert res.image_note.len > 0
+	assert res.receipts.any(it.contains('"guard":"image_guard"'))
+
+	// Reject mode must fail audit_passed and propagate image_note into audit_reasons.
+	mut rej_cfg := make_test_tool_cfg()
+	rej_cfg.image_guard_mode = 'reject'
+	mut rej_ctx := web_tools.new_server_tool_context_with_cfg(&rej_cfg, &web_tools.WebToolsConfig{})
+	rej_res := web_tools.run_request_and_stream_guards(mut rej_ctx, &web_tools.ServerGuardInput{
+		session_id:     'sess-guard-rej'
+		response_text:  'Valid answer'
+		finish_reason:  'stop'
+		shell_arg_key:  'command'
+		shell_arg_val:  'grep foo(bar file.txt'
+		shell_repeated: true
+		image_bytes:    []u8{len: 16, init: 0}
+	})
+	assert !rej_res.audit_passed
+	assert !rej_res.image_ok
+	assert rej_res.audit_reasons.any(it == rej_res.image_note)
+	assert rej_res.receipts.any(it.contains('"guard":"image_guard"'))
+	assert rej_res.shell_healed
+	assert rej_res.healed_shell_val == 'grep foo(bar file.txt)'
+	assert rej_res.receipts.any(it.contains('"guard":"shell_regex_heal"'))
 }
 
 fn test_server_tool_regressions_schema_errors_env_and_followup_extras() {

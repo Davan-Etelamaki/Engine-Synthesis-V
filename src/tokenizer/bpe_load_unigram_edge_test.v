@@ -331,9 +331,11 @@ fn test_bpe_load_added_tokens_bounds_and_collisions() {
 	assert tok.vocab['<eos>'] == u32(1)
 
 	cases := [
-		['neg_id.json', '{"added_tokens":[{"content":"<x>","id":-1}],"model":{"vocab":{"a":0},"merges":[]}}',
+		['neg_id.json',
+			'{"added_tokens":[{"content":"<x>","id":-1}],"model":{"vocab":{"a":0},"merges":[]}}',
 			'added_token id -1 out of bounds'],
-		['huge_id.json', '{"added_tokens":[{"content":"<x>","id":1000001}],"model":{"vocab":{"a":0},"merges":[]}}',
+		['huge_id.json',
+			'{"added_tokens":[{"content":"<x>","id":1000001}],"model":{"vocab":{"a":0},"merges":[]}}',
 			'added_token id 1000001 out of bounds'],
 		['dup_added_id.json',
 			'{"added_tokens":[{"content":"<x>","id":5},{"content":"<y>","id":5}],"model":{"vocab":{"a":0},"merges":[]}}',
@@ -373,11 +375,11 @@ fn test_unigram_viterbi_fallback_relaxes_when_score_improves() {
 			'c':     u32(4)
 		}
 		pieces:        [
-			UnigramPiece{token: '<unk>', score: -10.0},
-			UnigramPiece{token: 'a', score: -1.0},
-			UnigramPiece{token: 'ab', score: -500.0},
-			UnigramPiece{token: 'bc', score: -1000.0},
-			UnigramPiece{token: 'c', score: -1.0},
+			UnigramPiece{ token: '<unk>', score: -10.0 },
+			UnigramPiece{ token: 'a', score: -1.0 },
+			UnigramPiece{ token: 'ab', score: -500.0 },
+			UnigramPiece{ token: 'bc', score: -1000.0 },
+			UnigramPiece{ token: 'c', score: -1.0 },
 		]
 		unk_id:        0
 		max_piece_len: 8
@@ -417,4 +419,19 @@ fn test_unigram_load_non_bpe_round_trip_and_bpe_lazy_merges() {
 	assert btok.is_bpe
 	assert btok.pair_merges.len == 1
 	assert btok.encode('ab') == [u32(6)], 'got ${btok.encode('ab')}'
+}
+
+fn test_bpe_load_max_added_id_and_nested_unknown_metadata() {
+	dir := make_tok_edge_tmp_dir('max_id_skip_nested')
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	// Exact id == max_tokenizer_id succeeds (kills bpe_load.v:392 > -> >=) and nested
+	// unknown metadata with quoted closing brace skips cleanly (kills bpe_load.v:202 == -> !=).
+	tok_json := '{"extra":{"nested":{"inner":[1,2,3]},"k":"}"},"added_tokens":[{"id":${max_tokenizer_id},"content":"<MAX>"}],"model":{"vocab":{"a":0},"merges":[]}}'
+	path := write_tok_edge_file(dir, 'max_id_nested.json', tok_json)
+	tok := load_bpe_tokenizer(path) or {
+		panic('expected max_tokenizer_id and nested metadata to load: ${err}')
+	}
+	assert tok.added_tokens['<MAX>'] == u32(max_tokenizer_id)
 }

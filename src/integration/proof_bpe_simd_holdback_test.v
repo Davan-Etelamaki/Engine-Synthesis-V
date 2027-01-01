@@ -490,12 +490,15 @@ fn test_proof_bounded_stream_holdback_and_utf8_guard() {
 	]
 	mut mgr := infra.new_stream_detokenize_manager()
 	assert mgr.feed_token('req-1', 0, vocab) == 'hi '
+	assert mgr.slots['req-1'].read_offset == 1 && mgr.slots['req-1'].surr_offset == 1
 	part1 := mgr.feed_token('req-1', 1, vocab)
 	assert part1 == '' // held back, 0 replacement chars
 	assert !part1.contains('\uFFFD')
+	assert mgr.slots['req-1'].read_offset == 2 && mgr.slots['req-1'].surr_offset == 1
 	part2 := mgr.feed_token('req-1', 2, vocab)
 	assert part2 == '😀'
 	assert !part2.contains('\uFFFD')
+	assert mgr.slots['req-1'].read_offset == 3 && mgr.slots['req-1'].surr_offset == 3
 	assert mgr.active_count() == 1
 	assert mgr.discard('req-1')
 	assert !mgr.discard('req-1')
@@ -529,6 +532,23 @@ fn test_proof_detokenize_eos_flush_trailing_replacement_and_discard() {
 	assert !mgr2.discard('eos-2')
 	assert mgr.discard('eos-1')
 	assert mgr.active_count() == 0
+
+	// Mixed emit + trailing incomplete UTF-8 keeps surr_offset < read_offset until
+	// completion or flush() clears the trailing partial sequence.
+	mix_vocab := [
+		'a' + [u8(0xF0), 0x9F].bytestr(),
+		[u8(0x98), 0x80].bytestr(),
+	]
+	assert mgr.feed_token('mix-1', 0, mix_vocab) == 'a'
+	assert mgr.slots['mix-1'].read_offset == 1 && mgr.slots['mix-1'].surr_offset == 0
+	assert mgr.flush('mix-1') == ''
+	assert mgr.slots['mix-1'].read_offset == 1 && mgr.slots['mix-1'].surr_offset == 1
+	assert mgr.discard('mix-1')
+	assert mgr.feed_token('mix-2', 0, mix_vocab) == 'a'
+	assert mgr.slots['mix-2'].read_offset == 1 && mgr.slots['mix-2'].surr_offset == 0
+	assert mgr.feed_token('mix-2', 1, mix_vocab) == '😀'
+	assert mgr.slots['mix-2'].read_offset == 2 && mgr.slots['mix-2'].surr_offset == 2
+	assert mgr.discard('mix-2')
 }
 
 // ============================================================================

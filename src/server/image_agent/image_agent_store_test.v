@@ -334,3 +334,11 @@ fn test_h441_length_streak_breaker_unknown_finish_and_tool_choice_none() {
 	sse := buf[..n].bytestr()
 	assert sse.contains('"code":"incomplete-stream"')
 }
+
+fn test_format_pending_question_reply_preserves_question_and_options() {
+	assert format_pending_question_reply('', []string{}, '  hello  ') == 'hello'
+	with_q := format_pending_question_reply('Which crop?', []string{}, 'tight')
+	assert with_q == '[Answer to pending question: Which crop?]\ntight'
+	with_opts := format_pending_question_reply('Which background?', ['Studio', 'Outdoor'], '2')
+	assert with_opts == '[Answer to pending question: Which background? | Options: Studio, Outdoor]\n2'
+}

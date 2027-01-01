@@ -206,6 +206,17 @@ pub mut:
 
 pub type StreamServerToolBuf = infra.StreamServerToolBuf
 
+fn finalize_server_tool_loop_output(req_id string, protocol string, out &ServerToolLoopOutput) string {
+	has_hard_stop := out.notices.any(it.contains('hard stop'))
+	if out.executed_tools.len > 0 || out.notices.len > 0 {
+		eprintln('[web_tools] tool_loop protocol=${protocol} req_id=${req_id} rounds=${out.rounds} executed=${out.executed_tools.len} tools=${out.executed_tools.join(',')} notices=${out.notices.len} loop_hard=${has_hard_stop}')
+	}
+	if out.text.trim_space().len == 0 && has_hard_stop {
+		return '[tool-loop] stopped after repeated tool call'
+	}
+	return out.text
+}
+
 pub fn (mut wt_st WebToolsState) maybe_run_chat_server_tools(msgs []tokenizer.ChatMessage, tools []tokenizer.ChatTool, enable_think bool, preserve_think bool, custom_tpl string, params &contracts.SamplerParams, loop_dec contracts.LoopDecision, ban_eos bool, tools_json string, response_format_json string, fwd_extras &infra.RequestForwardExtras, req_id string, content_str string, reasoning_str string, mut parsed_tcs []contracts.ParsedToolCall, mut tc_json_list []string, finish_reason string, prompt_toks int, comp_toks int) (string, string, string, int, int) {
 	cfg := wt_st.cfg_store.snapshot()
 	if !cfg.server_tools_enabled || finish_reason != 'tool_calls'
@@ -263,7 +274,7 @@ pub fn (mut wt_st WebToolsState) maybe_run_chat_server_tools(msgs []tokenizer.Ch
 			tc_json_list << infra.encode_tool_call_json_with_schema_hooks(wt_st.tool_parser_hooks, tc, idx, 'call_${req_id}_f${idx}',
 				infra.find_tool_schema_json(tools, tc.name))
 		}
-		return out.text, st.last_reasoning, out.finish_reason, out.prompt_tokens, out.completion_tokens
+		return finalize_server_tool_loop_output(req_id, 'chat', &out), st.last_reasoning, out.finish_reason, out.prompt_tokens, out.completion_tokens
 	}
 	return content_str, reasoning_str, finish_reason, prompt_toks, comp_toks
 }
@@ -318,7 +329,7 @@ pub fn (mut wt_st WebToolsState) maybe_run_responses_server_tools(prep &openai.P
 	})
 	if out.rounds > 1 {
 		parsed_tcs = st.last_tcs.clone()
-		return out.text, st.last_reasoning, out.finish_reason, out.prompt_tokens, out.completion_tokens
+		return finalize_server_tool_loop_output(resp_id, 'responses', &out), st.last_reasoning, out.finish_reason, out.prompt_tokens, out.completion_tokens
 	}
 	return text, reasoning_txt, finish_reason, prompt_toks, comp_toks
 }
@@ -380,7 +391,7 @@ pub fn (mut wt_st WebToolsState) maybe_run_anthropic_server_tools(msgs []tokeniz
 	})
 	if out.rounds > 1 {
 		anth_parsed_tcs = st.last_tcs.clone()
-		return out.text, st.last_reasoning, out.finish_reason, out.prompt_tokens, out.completion_tokens
+		return finalize_server_tool_loop_output(msg_id, 'anthropic', &out), st.last_reasoning, out.finish_reason, out.prompt_tokens, out.completion_tokens
 	}
 	return anth_text, anth_reason, stop_reason, prompt_toks, comp_toks
 }

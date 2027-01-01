@@ -720,3 +720,23 @@ fn test_w9c2_01_obscura_cap_lifecycle_race_and_sigterm_escalation() {
 	assert res_ign == none
 	assert ign_ms >= 200 && ign_ms < 4000, 'expected SIGTERM grace + SIGKILL escalation window, got ${ign_ms}ms'
 }
+
+fn test_finalize_server_tool_loop_output_surfaces_hard_stop_notice() {
+	hard_out := ServerToolLoopOutput{
+		rounds:         2
+		text:           ''
+		finish_reason:  'stop'
+		executed_tools: ['get_current_datetime']
+		notices:        ['[tool-loop] repeated get_current_datetime call (hard stop)']
+	}
+	assert finalize_server_tool_loop_output('req-hard', 'chat', &hard_out) == '[tool-loop] stopped after repeated tool call'
+
+	soft_out := ServerToolLoopOutput{
+		rounds:         2
+		text:           'Done.'
+		finish_reason:  'stop'
+		executed_tools: ['web_search']
+		notices:        ['[tool-loop] repeated web_search call (soft limit)']
+	}
+	assert finalize_server_tool_loop_output('req-soft', 'responses', &soft_out) == 'Done.'
+}

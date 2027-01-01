@@ -1272,9 +1272,10 @@ fn test_owner_loop_admission_preemption_and_typed_submit_rejections() {
 	mut sched_ref := &sched
 	j1_id := ack1.job_id
 	j2_id := ack2.job_id
-	for _ in 0 .. 20 {
-		mut both_admitted := false
-		both_ptr := &both_admitted
+	mut both_admitted := false
+	both_ptr := &both_admitted
+	admit_deadline := time.sys_mono_now() + 2 * i64(time.second)
+	for time.sys_mono_now() < admit_deadline && !both_admitted {
 		ol.run_barrier(fn [sched_ref, j1_id, j2_id, both_ptr] () {
 			if sched_ref.find_job_idx(j1_id) >= 0 && sched_ref.find_job_idx(j2_id) >= 0 {
 				unsafe {
@@ -1287,16 +1288,28 @@ fn test_owner_loop_admission_preemption_and_typed_submit_rejections() {
 		}
 		time.sleep(1 * time.millisecond)
 	}
-	ol.run_barrier(fn [mut pt_ref, mut sched_ref, j1_id] () {
+	assert both_admitted, 'both seed jobs must admit before saturating KV pages'
+	mut filled_pages := false
+	filled_ptr := &filled_pages
+	ol.run_barrier(fn [mut pt_ref, mut sched_ref, j1_id, j2_id, filled_ptr] () {
 		idx := sched_ref.find_job_idx(j1_id)
 		if idx >= 0 && pt_ref.free_list.len > 0 {
 			extra := []u32{len: pt_ref.free_list.len * 4, init: u32(7)}
 			sched_ref.jobs[idx].page_ids = pt_ref.append_tokens_kv(j1_id, extra) or { panic(err) }
-			sched_ref.jobs[idx].kv_noop_limit = sched_ref.jobs[idx].page_ids.len * 4
-			// Keep seq_len well below page-table capacity so decode steps don't fault before job 3 admits.
-			sched_ref.jobs[idx].seq_len = 0
+		}
+		// Keep seq_len well below page-table capacity on both seed jobs so decode steps don't fault before job 3 admits.
+		for jid_r in [j1_id, j2_id] {
+			rj := sched_ref.find_job_idx(jid_r)
+			if rj >= 0 {
+				sched_ref.jobs[rj].kv_noop_limit = sched_ref.jobs[rj].page_ids.len * 4
+				sched_ref.jobs[rj].seq_len = 0
+			}
+		}
+		unsafe {
+			*filled_ptr = pt_ref.free_list.len == 0
 		}
 	})
+	assert filled_pages, 'expected all KV pages occupied before submitting job 3'
 	ack3 := ol.submit_ack(SubmitReq{
 		prompt_tokens:  [u32(9), 10, 11, 12]
 		max_new_tokens: 2

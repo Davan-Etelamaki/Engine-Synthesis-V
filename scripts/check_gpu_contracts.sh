@@ -286,21 +286,14 @@ _gc_scan_26d_cuda_part() {
     fi
     local sync_base="" launch_base=""
     if [[ "${strict_zero}" -eq 0 ]]; then
-        local sync_entries=(
-            "kernels/cuda/diffusion/conv_vae.cu=2"
-            "kernels/cuda/diffusion/graph_ops.cu=1"
-            "kernels/cuda/kv/qsa_fused_prepare.cu=1"
-        )
-        local launch_entries=(
-            "kernels/cuda/common/es_graph_switch_dma.cu=1"
-            "kernels/cuda/ops/sampling/ops_fused_norm_lora_gumbel.cu=1"
-            "kernels/cuda/gr_mix/gr_mix_fp16_prefill.cu=4"
-            "kernels/cuda/gemv/gemv_had128_exl3_unembed.cu=2"
-            "kernels/cuda/moe/moe_routing_fused.cu=1"
-            "kernels/cuda/gdn/core/gdn_reap_quant_audit.cu=1"
-        )
-        sync_base="$(IFS=,; echo "${sync_entries[*]}")"
-        launch_base="$(IFS=,; echo "${launch_entries[*]}")"
+        local -a sync_entries=()
+        local -a launch_entries=()
+        if (( ${#sync_entries[@]} > 0 )); then
+            sync_base="$(IFS=,; echo "${sync_entries[*]}")"
+        fi
+        if (( ${#launch_entries[@]} > 0 )); then
+            launch_base="$(IFS=,; echo "${launch_entries[*]}")"
+        fi
     fi
     _es_rg_prefilter 'cudaStreamSynchronize|<<<' cu_cands "${cu_files[@]}" || return 1
     if [[ "${#cu_cands[@]}" -gt 0 ]]; then

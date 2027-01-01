@@ -263,6 +263,15 @@ pub fn (mut st EchoLockState) observe_pass(df []f64, pf []f64, exit_cos f64, out
 	if outlier_mult <= 0.0 {
 		return error('outlier_mult must be positive, got ${outlier_mult}')
 	}
+	if st.halted {
+		return EchoLockStepResult{
+			should_halt: true
+			sr_clean:    0.0
+			exit_cos:    exit_cos
+			innov_ema:   st.innov_ema
+			burst_lock:  st.burst_lock
+		}
+	}
 	mut pf_sq := f64(0.0)
 	for v in pf {
 		pf_sq += v * v

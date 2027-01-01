@@ -419,9 +419,17 @@ fn (t &BpeTokenizer) encode_plain_parallel_normalized(norm string) []u32 {
 		return t.encode_plain_serial_normalized(norm)
 	}
 	mut pool := global_bpe_pool()
-	pool.ensure_started(n_workers)
-	out_ch := chan BpeChunkDone{cap: chunks.len}
-	for i, ch in chunks {
+	eff_workers := pool.ensure_started(n_workers)
+	eff_chunks := if eff_workers < n_workers {
+		split_plain_chunks(norm, eff_workers)
+	} else {
+		chunks
+	}
+	if eff_chunks.len <= 1 {
+		return t.encode_plain_serial_normalized(norm)
+	}
+	out_ch := chan BpeChunkDone{cap: eff_chunks.len}
+	for i, ch in eff_chunks {
 		pool.task_ch <- BpeChunkTask{
 			tok:    t
 			chunk:  ch
@@ -429,9 +437,9 @@ fn (t &BpeTokenizer) encode_plain_parallel_normalized(norm string) []u32 {
 			out_ch: out_ch
 		}
 	}
-	mut parts := [][]u32{len: chunks.len}
+	mut parts := [][]u32{len: eff_chunks.len}
 	mut total_len := 0
-	for _ in 0 .. chunks.len {
+	for _ in 0 .. eff_chunks.len {
 		done := <-out_ch
 		if done.idx >= 0 && done.idx < parts.len {
 			parts[done.idx] = done.ids
@@ -609,7 +617,7 @@ pub fn (mut t BpeTokenizer) encode(text string) []u32 {
 pub fn (t &BpeTokenizer) is_tekken() bool {
 	has_inst := '[INST]' in t.added_tokens || '[INST]' in t.vocab
 	has_im_start := '<|im_start|>' in t.added_tokens || '<|im_start|>' in t.vocab
-	return has_inst && !has_im_start
+	return !has_im_start && (has_inst || t.pretokenize_pattern == tekken_v15_pattern)
 }
 
 pub fn (t &BpeTokenizer) encode_readonly(text string) []u32 {

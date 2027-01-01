@@ -311,7 +311,7 @@ es_status_t es_stream_write_value32_dma(
         }
     }
     if (!used_driver) {
-        es_fallback_write_u32_kernel<<<1, 1, 0, (cudaStream_t)stream>>>(
+        es_fallback_write_u32_kernel<<<1, 32, 0, (cudaStream_t)stream>>>(
             reinterpret_cast<volatile uint32_t*>(dev_ptr_raw), value);
         if (cudaGetLastError() != cudaSuccess) return ES_ERR_CUDA;
     }

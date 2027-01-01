@@ -203,13 +203,13 @@ fn bpe_pool_worker(task_ch chan BpeChunkTask) {
 	}
 }
 
-fn (mut p BpeWorkerPool) ensure_started(n_workers int) {
+fn (mut p BpeWorkerPool) ensure_started(n_workers int) int {
 	p.mu.@lock()
 	defer {
 		p.mu.unlock()
 	}
 	if p.started {
-		return
+		return p.n_work
 	}
 	nw := if n_workers > 8 {
 		8
@@ -224,6 +224,7 @@ fn (mut p BpeWorkerPool) ensure_started(n_workers int) {
 		spawn bpe_pool_worker(p.task_ch)
 	}
 	p.started = true
+	return p.n_work
 }
 
 const bpe_global_pool = &BpeWorkerPool{}

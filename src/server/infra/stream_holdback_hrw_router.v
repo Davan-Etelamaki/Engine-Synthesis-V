@@ -488,6 +488,7 @@ pub fn (mut m StreamDetokenizeManager) feed_token(uid string, token_id u32, voca
 		}
 	}
 	mut slot := m.slots[uid]
+	slot.read_offset++
 	idx := int(token_id)
 	if idx >= 0 && idx < vocab.len {
 		s := vocab[idx]
@@ -520,8 +521,9 @@ pub fn (mut m StreamDetokenizeManager) feed_token(uid string, token_id u32, voca
 	unsafe {
 		slot.pending_bytes.len = tail_len
 	}
-	slot.read_offset++
-	slot.surr_offset = slot.read_offset
+	if tail_len == 0 {
+		slot.surr_offset = slot.read_offset
+	}
 	m.slots[uid] = slot
 	return delta
 }
@@ -530,7 +532,7 @@ pub fn (mut m StreamDetokenizeManager) feed_token(uid string, token_id u32, voca
 // dropping any trailing incomplete multi-byte sequence so EOS never loses valid text.
 pub fn (mut m StreamDetokenizeManager) flush(uid string) string {
 	mut slot := m.slots[uid] or { return '' }
-	if slot.pending_bytes.len == 0 {
+	if slot.pending_bytes.len == 0 && slot.surr_offset >= slot.read_offset {
 		return ''
 	}
 	complete_len := raw_utf8_complete_len(slot.pending_bytes)
@@ -538,6 +540,7 @@ pub fn (mut m StreamDetokenizeManager) flush(uid string) string {
 		unsafe {
 			slot.pending_bytes.len = 0
 		}
+		slot.surr_offset = slot.read_offset
 		m.slots[uid] = slot
 		return ''
 	}
@@ -545,6 +548,7 @@ pub fn (mut m StreamDetokenizeManager) flush(uid string) string {
 	unsafe {
 		slot.pending_bytes.len = 0
 	}
+	slot.surr_offset = slot.read_offset
 	m.slots[uid] = slot
 	return out
 }

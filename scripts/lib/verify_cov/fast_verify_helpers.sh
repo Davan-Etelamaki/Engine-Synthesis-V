@@ -1096,6 +1096,33 @@ _fv_handle_watchdog_term() {
     exit 143
 }
 
+fv_print_compliance_failure() {
+    local comp_out="$1"
+    local comp_rc="$2"
+    echo "FAIL [compliance] scripts/check_compliance.sh --strict (rc=${comp_rc})" >&2
+    if [[ -s "${comp_out}" ]]; then
+        local diag_re='^[[:space:]]*(FAIL |\[FAIL\]|- |ERROR:|stage .* status=REGRESSION|PERF_BASELINE_SUMMARY.*"RED"|VERDICT: RED)'
+        local diag_lines="" diag_rc=0 diag_n=0 diag_line=""
+        diag_lines="$(LC_ALL=C grep -E "${diag_re}" "${comp_out}")" || diag_rc=$?
+        if [[ "${diag_rc}" -eq 0 && -n "${diag_lines}" ]]; then
+            echo "--- compliance diagnostics (first 40 matching lines) ---" >&2
+            while IFS= read -r diag_line; do
+                diag_n=$((diag_n + 1))
+                if (( diag_n > 40 )); then
+                    break
+                fi
+                printf '%s\n' "${diag_line}" >&2
+            done <<< "${diag_lines}"
+            echo "--- compliance output tail (last 40 lines) ---" >&2
+        elif [[ "${diag_rc}" -ge 2 ]]; then
+            echo "WARN [compliance] diagnostic grep failed (rc=${diag_rc}) on ${comp_out}" >&2
+        fi
+        tail -n 40 "${comp_out}" >&2
+    else
+        echo "(no compliance output captured; lane aborted before compliance started)" >&2
+    fi
+}
+
 # shellcheck source=scripts/lib/verify_cov/fast_verify_cuda.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fast_verify_cuda.sh"
 # shellcheck source=scripts/lib/verify_cov/fast_verify_lanes.sh

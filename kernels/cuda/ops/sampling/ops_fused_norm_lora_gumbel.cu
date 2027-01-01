@@ -961,7 +961,7 @@ es_status_t es_sys_acquire_spin_wait_u64(
 {
     if (!d_counter) return ES_ERR_INVALID_ARG;
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
-    sys_acquire_spin_wait_u64_kernel<<<1, 1, 0, cu_stream>>>(
+    sys_acquire_spin_wait_u64_kernel<<<1, 32, 0, cu_stream>>>(
         d_counter, target_val, max_spins, d_status_out, d_observed_out);
     return (cudaGetLastError() == cudaSuccess) ? ES_OK : ES_ERR_CUDA;
 }

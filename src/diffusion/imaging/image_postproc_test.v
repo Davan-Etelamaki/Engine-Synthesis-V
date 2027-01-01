@@ -525,3 +525,615 @@ fn test_resize_pixels_for_edit_mode_rgba_pad_fill() {
 		}
 	}
 }
+
+fn test_validate_postproc_and_resample_edge_branches() {
+	// Direct validate_postproc_img error paths: 0/oversized dims, unsupported channels, length mismatch.
+	bad_imgs := [
+		core.DecodedPixels{
+			pixels:   []u8{}
+			width:    0
+			height:   4
+			channels: 3
+		},
+		core.DecodedPixels{
+			pixels:   []u8{}
+			width:    4
+			height:   0
+			channels: 3
+		},
+		core.DecodedPixels{
+			pixels:   []u8{}
+			width:    8193
+			height:   1
+			channels: 3
+		},
+		core.DecodedPixels{
+			pixels:   []u8{}
+			width:    1
+			height:   8193
+			channels: 3
+		},
+		core.DecodedPixels{
+			pixels:   []u8{len: 4}
+			width:    2
+			height:   2
+			channels: 1
+		},
+		core.DecodedPixels{
+			pixels:   []u8{len: 8}
+			width:    2
+			height:   2
+			channels: 2
+		},
+		core.DecodedPixels{
+			pixels:   []u8{len: 20}
+			width:    2
+			height:   2
+			channels: 5
+		},
+		core.DecodedPixels{
+			pixels:   []u8{len: 11}
+			width:    2
+			height:   2
+			channels: 3
+		},
+		core.DecodedPixels{
+			pixels:   []u8{len: 13}
+			width:    2
+			height:   2
+			channels: 3
+		},
+	]
+	for i, bad in bad_imgs {
+		mut failed := false
+		validate_postproc_img(&bad, 'edge') or { failed = true }
+		assert failed, 'validate_postproc_img must reject bad_imgs[${i}]'
+	}
+
+	// Direct validate_postproc_dst boundary rejections.
+	bad_dsts := [[0, 4]!, [-1, 4]!, [4, 0]!, [4, -2]!, [8193, 4]!, [4, 8193]!]
+	for d in bad_dsts {
+		mut failed := false
+		validate_postproc_dst(d[0], d[1], 'edge') or { failed = true }
+		assert failed, 'validate_postproc_dst must reject ${d[0]}x${d[1]}'
+	}
+
+	// Analytical kernel samples: sinc, lanczos3, catmull_rom.
+	assert sinc_f64(0.0) == 1.0
+	assert math.abs(sinc_f64(1.0)) < 1e-12
+	assert lanczos3_kernel(0.0) == 1.0
+	assert lanczos3_kernel(3.0) == 0.0
+	assert lanczos3_kernel(-3.5) == 0.0
+	assert catmull_rom_kernel(0.0) == 1.0
+	assert catmull_rom_kernel(1.0) == 0.0
+	assert math.abs(catmull_rom_kernel(1.5) - (-0.0625)) < 1e-12
+	assert catmull_rom_kernel(2.0) == 0.0
+
+	// Same-dims resize returns an independent bit-exact clone.
+	grad := make_gradient_rgb(7, 5, 10, 20, 30)
+	same_l := resize_lanczos3(&grad, 7, 5) or { panic(err) }
+	same_b := resize_bicubic(&grad, 7, 5) or { panic(err) }
+	assert same_l.pixels == grad.pixels
+	assert same_b.pixels == grad.pixels
+
+	// Non-flat 1-row image exercises src_len == 1 vertical upsampling and scale > 1 downscaling.
+	mut strip_px := []u8{len: 10 * 1 * 3}
+	for x := 0; x < 10; x++ {
+		strip_px[x * 3] = u8(x * 25)
+		strip_px[x * 3 + 1] = u8(255 - x * 20)
+		strip_px[x * 3 + 2] = u8(x * 15)
+	}
+	strip := core.DecodedPixels{
+		pixels:   strip_px
+		width:    10
+		height:   1
+		channels: 3
+		mime:     'image/png'
+	}
+	up_strip := resize_lanczos3(&strip, 10, 4) or { panic(err) }
+	assert up_strip.width == 10 && up_strip.height == 4
+	assert up_strip.pixels[0..3] == up_strip.pixels[30..33]
+	down_strip := resize_bicubic(&strip, 2, 1) or { panic(err) }
+	assert down_strip.width == 2 && down_strip.height == 1
+	assert down_strip.pixels[3] > down_strip.pixels[0]
+
+	// Bicubic RGBA resize keeps fully transparent pixels zeroed (out_a <= comp_alpha_eps).
+	mut rgba := []u8{len: 6 * 6 * 4}
+	for y := 0; y < 6; y++ {
+		for x := 0; x < 6; x++ {
+			off := (y * 6 + x) * 4
+			if x == 0 && y == 0 {
+				rgba[off] = 255
+				rgba[off + 1] = 128
+				rgba[off + 2] = 64
+				rgba[off + 3] = 255
+			}
+		}
+	}
+	rgba_img := core.DecodedPixels{
+		pixels:   rgba
+		width:    6
+		height:   6
+		channels: 4
+		mime:     'image/png'
+	}
+	bic_rgba := resize_bicubic(&rgba_img, 12, 12) or { panic(err) }
+	far := (11 * 12 + 11) * 4
+	assert bic_rgba.pixels[far..far + 4] == [u8(0), 0, 0, 0]
+	corner := 0
+	assert bic_rgba.pixels[corner + 3] > 200
+	assert bic_rgba.pixels[corner] >= 245
+
+	// 1x1 flat image exact preservation.
+	one_px := make_const_rgb(1, 1, 12, 34, 56)
+	one_up := resize_lanczos3(&one_px, 5, 3) or { panic(err) }
+	assert one_up.pixels.len == 5 * 3 * 3
+	assert one_up.pixels[0..3] == [u8(12), 34, 56]
+	assert one_up.pixels[(14) * 3..] == [u8(12), 34, 56]
+}
+
+fn test_unsharp_levels_gamma_and_color_transfer_edge_branches() {
+	// Build 8x8 RGBA step image with distinct non-255 alpha to confirm alpha preservation.
+	w := 8
+	h := 8
+	mut rgba := []u8{len: w * h * 4}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			off := (y * w + x) * 4
+			v := if x >= 4 { u8(180) } else { u8(60) }
+			rgba[off] = v
+			rgba[off + 1] = u8(40 + y * 20)
+			rgba[off + 2] = u8(100 + x * 10)
+			rgba[off + 3] = u8(100 + y * 15)
+		}
+	}
+	img := core.DecodedPixels{
+		pixels:   rgba
+		width:    w
+		height:   h
+		channels: 4
+		mime:     'image/png'
+	}
+
+	// Unsharp mask: amount=0 clone, threshold=255 skips edge, RGBA alpha verbatim, bad params rejected.
+	us0 := apply_unsharp_mask(&img, 0.0, 2, 0) or { panic(err) }
+	assert us0.pixels == img.pixels
+	us_thr := apply_unsharp_mask(&img, 2.0, 1, 255) or { panic(err) }
+	assert us_thr.pixels == img.pixels
+	us_act := apply_unsharp_mask(&img, 1.5, 1, 0) or { panic(err) }
+	assert us_act.pixels != img.pixels
+	for i := 0; i < w * h; i++ {
+		assert us_act.pixels[i * 4 + 3] == img.pixels[i * 4 + 3]
+	}
+	if _ := apply_unsharp_mask(&img, 10.1, 1, 0) {
+		assert false, 'amount > 10 must fail'
+	}
+	if _ := apply_unsharp_mask(&img, f32(math.nan()), 1, 0) {
+		assert false, 'NaN amount must fail'
+	}
+	if _ := apply_unsharp_mask(&img, f32(math.inf(1)), 1, 0) {
+		assert false, 'Inf amount must fail'
+	}
+	if _ := apply_unsharp_mask(&img, 1.0, 65, 0) {
+		assert false, 'radius > 64 must fail'
+	}
+	if _ := apply_unsharp_mask(&img, 1.0, 1, -1) {
+		assert false, 'threshold < 0 must fail'
+	}
+	if _ := apply_unsharp_mask(&img, 1.0, 1, 256) {
+		assert false, 'threshold > 255 must fail'
+	}
+
+	// Auto levels: constant G channel untouched, R and B stretched, alpha preserved.
+	mut al_px := rgba.clone()
+	for i := 0; i < w * h; i++ {
+		al_px[i * 4 + 1] = 123
+	}
+	al_in := core.DecodedPixels{
+		pixels:   al_px
+		width:    w
+		height:   h
+		channels: 4
+		mime:     'image/png'
+	}
+	al_out := apply_auto_levels(&al_in) or { panic(err) }
+	assert al_out.pixels[0] == 0 && al_out.pixels[(w - 1) * 4] == 255
+	for i := 0; i < w * h; i++ {
+		assert al_out.pixels[i * 4 + 1] == 123
+		assert al_out.pixels[i * 4 + 3] == al_in.pixels[i * 4 + 3]
+	}
+
+	// Gamma: analytical midtone check for gamma=0.5 and gamma=2.0 + alpha preservation + bad inputs.
+	g_half := apply_gamma(&img, 0.5) or { panic(err) }
+	g_two := apply_gamma(&img, 2.0) or { panic(err) }
+	want_half := core.clamp_u8_f64(math.pow(180.0 / 255.0, 2.0) * 255.0)
+	want_two := core.clamp_u8_f64(math.pow(180.0 / 255.0, 0.5) * 255.0)
+	assert g_half.pixels[4 * 4] == want_half
+	assert g_two.pixels[4 * 4] == want_two
+	assert g_half.pixels[4 * 4 + 3] == img.pixels[4 * 4 + 3]
+	assert g_two.pixels[4 * 4 + 3] == img.pixels[4 * 4 + 3]
+	if _ := apply_gamma(&img, 0.04) {
+		assert false, 'gamma < 0.05 must fail'
+	}
+	if _ := apply_gamma(&img, 10.1) {
+		assert false, 'gamma > 10 must fail'
+	}
+	if _ := apply_gamma(&img, f32(math.inf(1))) {
+		assert false, 'Inf gamma must fail'
+	}
+
+	// Histogram and stats matching at strength=0.5 lie strictly between src and strength=1.0, preserving alpha.
+	mut ref_px := []u8{len: w * h * 4}
+	for i := 0; i < w * h; i++ {
+		ref_px[i * 4] = u8(210)
+		ref_px[i * 4 + 1] = u8(200)
+		ref_px[i * 4 + 2] = u8(220)
+		ref_px[i * 4 + 3] = 255
+	}
+	ref_img := core.DecodedPixels{
+		pixels:   ref_px
+		width:    w
+		height:   h
+		channels: 4
+		mime:     'image/png'
+	}
+	hist_half := match_color_histogram(&img, &ref_img, 0.5) or { panic(err) }
+	hist_full := match_color_histogram(&img, &ref_img, 1.0) or { panic(err) }
+	assert hist_half.pixels[0] > img.pixels[0] && hist_half.pixels[0] < hist_full.pixels[0]
+	assert hist_half.pixels[3] == img.pixels[3]
+
+	st_half := match_color_stats(&img, &ref_img, 0.5) or { panic(err) }
+	st_full := match_color_stats(&img, &ref_img, 1.0) or { panic(err) }
+	assert st_half.pixels[0] > img.pixels[0] && st_half.pixels[0] < st_full.pixels[0]
+	assert st_half.pixels[3] == img.pixels[3]
+
+	// Flat src (s_std < 1e-6) maps cleanly to ref mean with no NaN/overflow.
+	mut flat_rgba := []u8{len: 4 * 4 * 4}
+	for i := 0; i < 16; i++ {
+		flat_rgba[i * 4] = 50
+		flat_rgba[i * 4 + 1] = 50
+		flat_rgba[i * 4 + 2] = 50
+		flat_rgba[i * 4 + 3] = 77
+	}
+	flat_in := core.DecodedPixels{
+		pixels:   flat_rgba
+		width:    4
+		height:   4
+		channels: 4
+		mime:     'image/png'
+	}
+	st_flat := match_color_stats(&flat_in, &ref_img, 1.0) or { panic(err) }
+	assert st_flat.pixels[0] == 210 && st_flat.pixels[1] == 200 && st_flat.pixels[2] == 220
+	assert st_flat.pixels[3] == 77
+
+	if _ := match_color_histogram(&img, &ref_img, 1.1) {
+		assert false, 'histogram strength > 1 must fail'
+	}
+	if _ := match_color_histogram(&img, &ref_img, f32(math.nan())) {
+		assert false, 'histogram NaN strength must fail'
+	}
+	if _ := match_color_stats(&img, &ref_img, -0.01) {
+		assert false, 'stats strength < 0 must fail'
+	}
+	if _ := match_color_stats(&img, &ref_img, f32(math.nan())) {
+		assert false, 'stats NaN strength must fail'
+	}
+}
+
+fn test_extract_fg_alpha_strips_rgba_and_box_blur() {
+	// Direct box_blur_mask_f64: radius=0 clones; radius=1 matches analytical impulse average.
+	mut imp := []f64{len: 9}
+	imp[4] = 9.0
+	cloned := box_blur_mask_f64(imp, 3, 3, 0)
+	assert cloned == imp
+	blurred := box_blur_mask_f64(imp, 3, 3, 1)
+	// Center window covers all 9 pixels -> 9/9 = 1.0; corner covers 4 pixels -> 9/4 = 2.25.
+	assert math.abs(blurred[4] - 1.0) < 1e-12
+	assert math.abs(blurred[0] - 2.25) < 1e-12
+
+	// 1x1, 1x6, and 6x1 degenerate border branches.
+	one := make_const_rgb(1, 1, 20, 40, 60)
+	one_cut := extract_foreground_alpha(&one, 0, 0) or { panic(err) }
+	assert one_cut.channels == 4 && one_cut.pixels[3] == 0
+
+	tall := make_const_rgb(1, 6, 30, 60, 90)
+	tall_cut := extract_foreground_alpha(&tall, 5, 0) or { panic(err) }
+	assert tall_cut.pixels[3] == 0 && tall_cut.pixels[5 * 4 + 3] == 0
+
+	wide := make_const_rgb(6, 1, 30, 60, 90)
+	wide_cut := extract_foreground_alpha(&wide, 5, 0) or { panic(err) }
+	assert wide_cut.pixels[3] == 0 && wide_cut.pixels[5 * 4 + 3] == 0
+
+	// RGBA cutout multiplies existing alpha on interior subject while zeroing border background.
+	w := 10
+	h := 10
+	mut px := []u8{len: w * h * 4}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			off := (y * w + x) * 4
+			if x >= 3 && x < 7 && y >= 3 && y < 7 {
+				px[off] = 220
+				px[off + 1] = 20
+				px[off + 2] = 20
+				px[off + 3] = 128
+			} else {
+				// Dominant green border with one noisy blue corner pixel (median must pick green).
+				if x == 0 && y == 0 {
+					px[off] = 0
+					px[off + 1] = 0
+					px[off + 2] = 255
+				} else {
+					px[off] = 10
+					px[off + 1] = 200
+					px[off + 2] = 10
+				}
+				px[off + 3] = 255
+			}
+		}
+	}
+	rgba_img := core.DecodedPixels{
+		pixels:   px
+		width:    w
+		height:   h
+		channels: 4
+		mime:     'image/png'
+	}
+	cut := extract_foreground_alpha(&rgba_img, 10, 0) or { panic(err) }
+	assert cut.pixels[3] == 255, 'isolated blue corner pixel differs from green border median'
+	assert cut.pixels[(0 * w + 5) * 4 + 3] == 0
+	assert cut.pixels[(5 * w + 5) * 4 + 3] == 128
+
+	if _ := extract_foreground_alpha(&rgba_img, 256, 0) {
+		assert false, 'tolerance > 255 must fail'
+	}
+	if _ := extract_foreground_alpha(&rgba_img, 10, 65) {
+		assert false, 'feather_px > 64 must fail'
+	}
+}
+
+fn test_rotate_zoom_mkl_cas_grain_and_sym3_edges() {
+	// Lanczos3 LUT symmetry, boundaries, and tail segment (idx == 23).
+	assert lanczos3_lut_sample(0.0) == 1.0
+	assert lanczos3_lut_sample(3.0) == 0.0
+	assert lanczos3_lut_sample(3.5) == 0.0
+	assert math.abs(lanczos3_lut_sample(-0.5) - lanczos3_lut_sample(0.5)) < 1e-12
+	assert lanczos3_lut_sample(2.9) > 0.0 && lanczos3_lut_sample(2.9) < 0.02
+
+	// sym3_eigen / sym3_pow verify orthogonality V^T V == I and reconstruction A == V D V^T.
+	mat := [
+		[4.0, 1.0, -0.5]!,
+		[1.0, 3.0, 0.25]!,
+		[-0.5, 0.25, 2.0]!,
+	]!
+	evals, v := sym3_eigen(mat)
+	for i := 0; i < 3; i++ {
+		for j := 0; j < 3; j++ {
+			mut dot := 0.0
+			mut recon := 0.0
+			for k := 0; k < 3; k++ {
+				dot += v[k][i] * v[k][j]
+				recon += v[i][k] * evals[k] * v[j][k]
+			}
+			want_id := if i == j { 1.0 } else { 0.0 }
+			assert math.abs(dot - want_id) < 1e-10
+			assert math.abs(recon - mat[i][j]) < 1e-10
+		}
+	}
+	mat_sqrt := sym3_pow(mat, 0.5, 1e-9)
+	sq := mat3_mul(mat_sqrt, mat_sqrt)
+	for i := 0; i < 3; i++ {
+		for j := 0; j < 3; j++ {
+			assert math.abs(sq[i][j] - mat[i][j]) < 1e-9
+		}
+	}
+
+	// zoom=1, deg=0 returns bit-exact clone.
+	grad := make_gradient_rgb(7, 4, 5, 15, 25)
+	id_rz := rotate_and_zoom_lanczos3(&grad, 1.0, 0.0) or { panic(err) }
+	assert id_rz.pixels == grad.pixels
+
+	// Odd (w - h) = 3 with deg=90/-90 bypasses integer path and runs full LUT resampling.
+	r90_odd := rotate_and_zoom_lanczos3(&grad, 1.0, 90.0) or { panic(err) }
+	assert r90_odd.width == 7 && r90_odd.height == 4 && r90_odd.pixels != grad.pixels
+
+	// zoom < 1.0 with arbitrary angle exercises anti-aliasing filter_scale expansion.
+	zoom_out := rotate_and_zoom_lanczos3(&grad, 0.6, 23.5) or { panic(err) }
+	assert zoom_out.width == 7 && zoom_out.height == 4 && zoom_out.pixels != grad.pixels
+
+	if _ := rotate_and_zoom_lanczos3(&grad, 0.49, 0.0) {
+		assert false, 'zoom < 0.5 must fail'
+	}
+	if _ := rotate_and_zoom_lanczos3(&grad, 4.01, 0.0) {
+		assert false, 'zoom > 4.0 must fail'
+	}
+	if _ := rotate_and_zoom_lanczos3(&grad, f32(math.nan()), 0.0) {
+		assert false, 'NaN zoom must fail'
+	}
+	if _ := rotate_and_zoom_lanczos3(&grad, 1.0, -180.1) {
+		assert false, 'deg < -180 must fail'
+	}
+	if _ := rotate_and_zoom_lanczos3(&grad, 1.0, 180.1) {
+		assert false, 'deg > 180 must fail'
+	}
+	if _ := rotate_and_zoom_lanczos3(&grad, 1.0, f32(math.nan())) {
+		assert false, 'NaN deg must fail'
+	}
+
+	// MKL / CAS / Film grain RGBA alpha preservation & parameter validation.
+	mut rgba_px := []u8{len: 6 * 6 * 4}
+	for y := 0; y < 6; y++ {
+		for x := 0; x < 6; x++ {
+			off := (y * 6 + x) * 4
+			rgba_px[off] = u8(40 + x * 30)
+			rgba_px[off + 1] = u8(60 + y * 25)
+			rgba_px[off + 2] = u8(80 + (x + y) * 15)
+			rgba_px[off + 3] = u8(90 + x * 20)
+		}
+	}
+	rgba := core.DecodedPixels{
+		pixels:   rgba_px
+		width:    6
+		height:   6
+		channels: 4
+		mime:     'image/png'
+	}
+	flat_ref := make_const_rgb(6, 6, 150, 120, 90)
+	mkl_half := apply_color_match_mkl(&rgba, &flat_ref, 0.5) or { panic(err) }
+	assert mkl_half.pixels[3] == rgba.pixels[3]
+	if _ := apply_color_match_mkl(&rgba, &flat_ref, -0.1) {
+		assert false
+	}
+	if _ := apply_color_match_mkl(&rgba, &flat_ref, f32(math.nan())) {
+		assert false
+	}
+
+	black := make_const_rgb(4, 4, 0, 0, 0)
+	cas_blk := apply_cas_sharpen(&black, 1.0) or { panic(err) }
+	assert cas_blk.pixels == black.pixels
+	cas_rgba := apply_cas_sharpen(&rgba, 0.6) or { panic(err) }
+	assert cas_rgba.pixels[3] == rgba.pixels[3]
+	if _ := apply_cas_sharpen(&rgba, 1.01) {
+		assert false
+	}
+	if _ := apply_cas_sharpen(&rgba, f32(math.nan())) {
+		assert false
+	}
+
+	fg_col := apply_film_grain(&rgba, 0.08, 1.0, 55) or { panic(err) }
+	assert fg_col.pixels[3] == rgba.pixels[3]
+	assert fg_col.pixels != rgba.pixels
+	if _ := apply_film_grain(&rgba, -0.01, 0.5, 1) {
+		assert false
+	}
+	if _ := apply_film_grain(&rgba, f32(math.nan()), 0.5, 1) {
+		assert false
+	}
+	if _ := apply_film_grain(&rgba, 0.1, -0.01, 1) {
+		assert false
+	}
+	if _ := apply_film_grain(&rgba, 0.1, 1.01, 1) {
+		assert false
+	}
+	if _ := apply_film_grain(&rgba, 0.1, f32(math.nan()), 1) {
+		assert false
+	}
+}
+
+fn test_sample_resize_premul_bilinear_and_edit_modes() {
+	// Invalid inputs to sample_rgba_premul_bilinear.
+	assert sample_rgba_premul_bilinear([]u8{}, 0, 2, 0.0, 0.0) == [4]u8{}
+	assert sample_rgba_premul_bilinear([]u8{}, 2, 0, 0.0, 0.0) == [4]u8{}
+	assert sample_rgba_premul_bilinear([]u8{len: 8}, 2, 2, 0.0, 0.0) == [4]u8{}
+
+	// 2x1: left opaque red (255,0,0,255), right transparent black (0,0,0,0).
+	two := [u8(255), 0, 0, 255, 0, 0, 0, 0]
+	assert sample_rgba_premul_bilinear(two, 2, 1, math.inf(1), 0.0) == [4]u8{}
+	assert sample_rgba_premul_bilinear(two, 2, 1, math.inf(-1), 0.0) == [4]u8{}
+	assert sample_rgba_premul_bilinear(two, 2, 1, -0.51, 0.0) == [4]u8{}
+	assert sample_rgba_premul_bilinear(two, 2, 1, 1.51, 0.0) == [4]u8{}
+	assert sample_rgba_premul_bilinear(two, 2, 1, -0.5, 0.0) == [u8(255), 0, 0, 255]!
+	assert sample_rgba_premul_bilinear(two, 2, 1, 1.0, 0.0) == [4]u8{}
+	// Midpoint alpha-weighted sample must remain pure red with alpha ~128 (zero dark bleed).
+	mid := sample_rgba_premul_bilinear(two, 2, 1, 0.5, 0.0)
+	assert mid[0] == 255 && mid[1] == 0 && mid[2] == 0 && mid[3] >= 127 && mid[3] <= 128
+
+	// resize_rgba_premul_bilinear validation, same-dims clone, and active resample.
+	if _ := resize_rgba_premul_bilinear(two, 0, 1, 2, 1) {
+		assert false
+	}
+	if _ := resize_rgba_premul_bilinear(two, 2, 1, 0, 1) {
+		assert false
+	}
+	if _ := resize_rgba_premul_bilinear(two, 2, 2, 4, 4) {
+		assert false
+	}
+	same_rb := resize_rgba_premul_bilinear(two, 2, 1, 2, 1) or { panic(err) }
+	assert same_rb == two
+	up_rb := resize_rgba_premul_bilinear(two, 2, 1, 4, 2) or { panic(err) }
+	assert up_rb.len == 4 * 2 * 4
+	for i := 0; i < 8; i++ {
+		if up_rb[i * 4 + 3] > 0 {
+			assert up_rb[i * 4] == 255 && up_rb[i * 4 + 1] == 0 && up_rb[i * 4 + 2] == 0
+		}
+	}
+
+	// resize_pixels_for_edit_mode validation errors.
+	if _ := resize_pixels_for_edit_mode(unsafe { nil }, 4, 4, .pad, [4]u8{}, false) {
+		assert false, 'nil src must fail'
+	}
+	bad_ch := core.DecodedPixels{
+		pixels:   []u8{len: 20}
+		width:    2
+		height:   2
+		channels: 5
+	}
+	if _ := resize_pixels_for_edit_mode(&bad_ch, 4, 4, .stretch, [4]u8{}, false) {
+		assert false, 'channels=5 must fail'
+	}
+	short_rgb := core.DecodedPixels{
+		pixels:   []u8{len: 10}
+		width:    2
+		height:   2
+		channels: 3
+	}
+	if _ := resize_pixels_for_edit_mode(&short_rgb, 4, 4, .stretch, [4]u8{}, false) {
+		assert false, 'short buffer must fail'
+	}
+	rgb := make_gradient_rgb(8, 4, 20, 10, 5)
+	if _ := resize_pixels_for_edit_mode(&rgb, 0, 4, .stretch, [4]u8{}, false) {
+		assert false, 'target_w=0 must fail'
+	}
+	if _ := resize_pixels_for_edit_mode(&rgb, 4, -1, .crop, [4]u8{}, false) {
+		assert false, 'target_h<0 must fail'
+	}
+
+	// Same-dims clone (including 1-channel image) and .stretch/.crop/.pad modes.
+	gray1 := core.DecodedPixels{
+		pixels:   [u8(10), 20, 30, 40]
+		width:    2
+		height:   2
+		channels: 1
+	}
+	g_same := resize_pixels_for_edit_mode(&gray1, 2, 2, .stretch, [4]u8{}, false) or { panic(err) }
+	assert g_same.pixels == gray1.pixels
+
+	stretched := resize_pixels_for_edit_mode(&rgb, 4, 4, .stretch, [4]u8{}, false) or { panic(err) }
+	assert stretched.width == 4 && stretched.height == 4 && stretched.channels == 3
+
+	// .crop wide 8x4 -> 4x4 crops left/right edges and keeps middle columns.
+	cropped := resize_pixels_for_edit_mode(&rgb, 4, 4, .crop, [4]u8{}, false) or { panic(err) }
+	assert cropped.width == 4 && cropped.height == 4
+	assert cropped.pixels[0] > rgb.pixels[0] + 40
+
+	// .pad RGB edge_pad_rgb=true replicates border rows into top/bottom letterbox bars.
+	pad_edge := resize_pixels_for_edit_mode(&rgb, 8, 8, .pad, [4]u8{}, true) or { panic(err) }
+	assert pad_edge.pixels[0..3] == rgb.pixels[0..3]
+	assert pad_edge.pixels[(7 * 8 + 7) * 3..(7 * 8 + 7) * 3 + 3] == rgb.pixels[(3 * 8 + 7) * 3..]
+
+	// .pad RGB edge_pad_rgb=false with non-zero pad color and zero pad color.
+	pad_col := resize_pixels_for_edit_mode(&rgb, 8, 8, .pad, [u8(9), 88, 177, 255]!, false) or {
+		panic(err)
+	}
+	assert pad_col.pixels[0..3] == [u8(9), 88, 177]
+	pad_zero := resize_pixels_for_edit_mode(&rgb, 8, 8, .pad, [4]u8{}, false) or { panic(err) }
+	assert pad_zero.pixels[0..3] == [u8(0), 0, 0]
+
+	// .pad RGBA with zero pad_rgba leaves letterbox rows transparent black.
+	mut src4_px := []u8{len: 8 * 4 * 4}
+	for i := 0; i < 32; i++ {
+		src4_px[i * 4] = 100
+		src4_px[i * 4 + 1] = 150
+		src4_px[i * 4 + 2] = 200
+		src4_px[i * 4 + 3] = 255
+	}
+	src4 := core.DecodedPixels{
+		pixels:   src4_px
+		width:    8
+		height:   4
+		channels: 4
+		mime:     'image/png'
+	}
+	pad4_zero := resize_pixels_for_edit_mode(&src4, 8, 8, .pad, [4]u8{}, false) or { panic(err) }
+	assert pad4_zero.pixels[0..4] == [u8(0), 0, 0, 0]
+	assert pad4_zero.pixels[(4 * 8 + 4) * 4..((4 * 8 + 4) * 4) + 4] == [u8(100), 150, 200, 255]
+}

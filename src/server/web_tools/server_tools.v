@@ -889,12 +889,36 @@ pub fn run_request_and_stream_guards(mut ctx ServerToolContext, inp &ServerGuard
 			inp.shell_repeated)
 		res.healed_shell_val = healed
 		res.shell_healed = did_heal
+		if res.shell_healed && res.healed_shell_val != inp.shell_arg_val {
+			res.receipts << scheduler.format_guard_receipt_jsonl(contracts.GuardReceipt{
+				ts_ms:      now_ms
+				guard:      'shell_regex_heal'
+				action:     'healed'
+				session_id: inp.session_id
+				reason:     'unbalanced_shell_regex'
+				detail:     'healed_len=${res.healed_shell_val.len}'
+			})
+		}
 	}
 
 	if inp.image_bytes.len > 0 {
 		img_ok, img_note := scheduler.guard_image_or_note(inp.image_bytes, ctx.image_mode)
 		res.image_ok = img_ok
 		res.image_note = img_note
+		if !res.image_ok {
+			reason := if res.image_note.len > 0 { res.image_note } else { 'image_guard_rejected' }
+			if ctx.image_mode == .reject {
+				res.audit_passed = false
+				res.audit_reasons << reason
+			}
+			res.receipts << scheduler.format_guard_receipt_jsonl(contracts.GuardReceipt{
+				ts_ms:      now_ms
+				guard:      'image_guard'
+				action:     ctx.image_mode.str()
+				session_id: inp.session_id
+				reason:     reason
+			})
+		}
 	}
 
 	if inp.stream_failed {
@@ -937,6 +961,15 @@ pub fn (mut wt_st WebToolsState) apply_output_security_guards(req_map map[string
 		tools:          tools
 		stream_path:    path
 	})
+	for receipt in guard_res.receipts {
+		eprintln('[guard_receipt] ${receipt}')
+	}
+	if guard_res.injection_dominated {
+		eprintln('[security] guard=indirect_injection_dominance path=${path} score=${guard_res.injection_dominance:.3f} session=${conv_id}')
+	}
+	if !guard_res.image_ok {
+		eprintln('[security] guard=image_guard path=${path} ok=false note=${guard_res.image_note} session=${conv_id}')
+	}
 	if guard_res.markdown_flagged {
 		return guard_res.sanitized_response, guard_res
 	}

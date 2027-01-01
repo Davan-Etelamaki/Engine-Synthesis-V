@@ -581,7 +581,7 @@ pub fn (mut c ThinkingBudgetController) evaluate_budget_action(tok_text string) 
 		if c.auto_think_landing {
 			lw := if c.landing_window > 0 { c.landing_window } else { 64 }
 			land_start := if eff_budget > lw { eff_budget - lw } else { eff_budget * 85 / 100 }
-			if c.think_tokens >= land_start {
+			if c.landing_active || c.think_tokens >= land_start {
 				c.landing_active = true
 				if is_natural_landing_boundary(tok_text) {
 					c.closed = true
@@ -654,7 +654,7 @@ pub fn (mut c ThinkingBudgetController) observe_token_with_signals(tok_text stri
 	sample := if draft_accepted { f32(1.0) } else { f32(0.0) }
 	c.accept_ema = c.accept_ema * f32(0.9) + sample * f32(0.1)
 
-	if c.adaptive_enabled {
+	if c.adaptive_enabled && !c.landing_active {
 		promoted := c.adaptive.observe_signals(c.think_tokens, c.warned_1, tok_text, conf,
 			has_conf, chosen_nll, nll_valid)
 		if promoted {
@@ -696,7 +696,8 @@ pub fn (mut c ThinkingBudgetController) observe_token(tok_text string, draft_acc
 	sample := if draft_accepted { f32(1.0) } else { f32(0.0) }
 	c.accept_ema = c.accept_ema * f32(0.9) + sample * f32(0.1)
 
-	if (c.effort == 'auto' || c.effort == 'adaptive') && c.adaptive.can_promote(c.think_tokens, c.warned_1) {
+	if !c.landing_active && (c.effort == 'auto' || c.effort == 'adaptive')
+		&& c.adaptive.can_promote(c.think_tokens, c.warned_1) {
 		low_accept := c.accept_ema < f32(0.35)
 		if low_accept || has_backtracking_cue(tok_text) {
 			c.adaptive.tier_idx++
@@ -721,6 +722,9 @@ pub fn (c &ThinkingBudgetController) soft_warn_text() string {
 		return '\n\n[Thinking budget ${pct}% reached; finish reasoning and provide the final answer or the next tool call now.]\n'
 	}
 	pct := if c.adaptive_enabled { c.adaptive.cfg.warn1_pct } else { 80 }
+	if c.landing_active {
+		return '\n\n[Thinking budget ${pct}% reached; landing window active — conclude reasoning at the next sentence boundary for the final answer or the next tool call.]\n'
+	}
 	return '\n\n[Thinking budget ${pct}% reached; begin wrapping up reasoning for the final answer or the next tool call.]\n'
 }
 

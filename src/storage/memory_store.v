@@ -206,15 +206,38 @@ pub fn (mut s NativeMemoryStore) store(rec MemoryRecord) !string {
 	}
 	r.deleted = false
 
-	if s.wal_path != '' && (s.wal_valve.aborted || s.wal_valve.writers_paused) {
-		reason := if s.wal_valve.aborted {
-			s.wal_valve.abort_reason
-		} else {
-			'WAL writers paused pending compaction'
-		}
-		msg := '${wal_valve_abort_code}: ${reason}'
+	if s.closed {
+		s.mu.unlock()
+		return error('memory store is closed')
+	}
+	if s.wal_path != '' && s.wal_valve.aborted {
+		msg := '${wal_valve_abort_code}: ${s.wal_valve.abort_reason}'
 		s.mu.unlock()
 		return error(msg)
+	}
+	if s.wal_path != '' && s.wal_valve.writers_paused {
+		for _ in 0 .. 2 {
+			s.mu.unlock()
+			_ = s.compact() or { return err }
+			s.mu.lock()
+			if s.closed {
+				s.mu.unlock()
+				return error('memory store is closed')
+			}
+			if s.wal_valve.aborted {
+				msg := '${wal_valve_abort_code}: ${s.wal_valve.abort_reason}'
+				s.mu.unlock()
+				return error(msg)
+			}
+			if !s.wal_valve.writers_paused {
+				break
+			}
+		}
+		if s.wal_valve.writers_paused {
+			msg := '${wal_valve_abort_code}: WAL writers paused pending compaction'
+			s.mu.unlock()
+			return error(msg)
+		}
 	}
 	if s.wal_path != '' {
 		offset := s.append_wal_locked(r) or {
@@ -477,6 +500,11 @@ pub fn (mut s NativeMemoryStore) compact() !int {
 		s.mu.runlock()
 		return 0
 	}
+	if s.wal_valve.aborted {
+		msg := '${wal_valve_abort_code}: ${s.wal_valve.abort_reason}'
+		s.mu.runlock()
+		return error(msg)
+	}
 	snap_wal_size := s.wal_size
 	now_unix := time.utc().unix()
 	all_recs := s.collect_all_records_strict_locked() or {
@@ -530,6 +558,9 @@ pub fn (mut s NativeMemoryStore) compact() !int {
 	}
 	if s.closed {
 		return 0
+	}
+	if s.wal_valve.aborted {
+		return error('${wal_valve_abort_code}: ${s.wal_valve.abort_reason}')
 	}
 	if s.wal_size < snap_wal_size {
 		return error('memory store WAL shrank during compact (${s.wal_size} < ${snap_wal_size})')

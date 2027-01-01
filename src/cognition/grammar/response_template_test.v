@@ -1130,3 +1130,30 @@ fn test_xml_partial_param_close_tag_does_not_panic_and_closes_cleanly() {
 	assert ff2 == '\n'
 	assert c2.awaiting_value
 }
+
+fn test_think_closed_blocks_reentry_and_emitted_ff_bytes_cap() {
+	tools_json := '[{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{"msg":{"type":"string"}},"required":["msg"]}}}]'
+	mut ctrl := new_dynamic_template_controller(parse_tools_to_templates(tools_json))
+	assert ctrl.on_text_emitted('<think>draft</think>') == ''
+	assert ctrl.think_closed && !ctrl.in_think
+
+	// Once think_closed is true, a later literal <think> or [THINK] must not suppress latching.
+	assert ctrl.on_text_emitted('<think>[THINK]<tool_call><function=ping>') == 'ping'
+	assert ctrl.think_closed && !ctrl.in_think && ctrl.active
+
+	// Fast-forward and speculative draft helpers emit at max_emitted_ff_bytes - 1
+	// and stop cleanly at max_emitted_ff_bytes.
+	ctrl.emitted_ff_bytes = max_emitted_ff_bytes - 1
+	assert ctrl.next_fast_forward_chunk() == '\n<parameter=msg>\n'
+
+	mut ctrl_draft := new_dynamic_template_controller(parse_tools_to_templates(tools_json))
+	assert ctrl_draft.on_text_emitted('<tool_call><function=ping>') == 'ping'
+	ctrl_draft.emitted_ff_bytes = max_emitted_ff_bytes - 1
+	assert ctrl_draft.next_speculative_draft() == '\n<parameter=msg>\n'
+
+	mut ctrl_cap := new_dynamic_template_controller(parse_tools_to_templates(tools_json))
+	assert ctrl_cap.on_text_emitted('<tool_call><function=ping>') == 'ping'
+	ctrl_cap.emitted_ff_bytes = max_emitted_ff_bytes
+	assert ctrl_cap.next_fast_forward_chunk() == ''
+	assert ctrl_cap.next_speculative_draft() == ''
+}

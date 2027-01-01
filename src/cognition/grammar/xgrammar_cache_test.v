@@ -925,3 +925,28 @@ fn test_json_string_utf8_rem_rejects_stray_continuation_and_allows_split_utf8() 
 	assert ((w1[0] >> u32(13)) & u32(1)) == 0 && ((w1[0] >> u32(0)) & u32(1)) == 1
 	assert ((w2[0] >> u32(13)) & u32(1)) == 0 && ((w2[0] >> u32(7)) & u32(1)) == 1
 }
+
+fn test_tag_dispatcher_suppress_closed_blocks_reentry_until_explicit_reset() {
+	tpl := ResponseTemplate{
+		name:   'lookup'
+		syntax: .json
+	}
+	tpls := {
+		'lookup': tpl
+	}
+	mut td := new_default_tag_dispatcher()
+	assert !td.feed('<think>plan</think>', tpls).matched
+	assert td.suppress_closed && !td.in_suppressed
+
+	// Literal <think> after </think> must not re-enter suppression or block <template:lookup>.
+	ev := td.feed('<think><template:lookup>ok', tpls)
+	assert ev.matched && ev.action == .activate_template && ev.target_name == 'lookup'
+	assert !td.in_suppressed
+
+	// Explicit set_suppressed(true, ...) clears suppress_closed and re-enables suppression.
+	td.set_suppressed(true, '</custom>')
+	assert td.in_suppressed && !td.suppress_closed
+	assert !td.feed('<template:lookup>', tpls).matched
+	assert td.feed('</custom><template:lookup>after', tpls).matched
+	assert td.suppress_closed && !td.in_suppressed
+}

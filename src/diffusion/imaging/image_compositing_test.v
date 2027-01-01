@@ -1,7 +1,9 @@
-// Unit tests for clean-room compositing, frequency-lock, edge-aware mask,
-// multi-scale pyramid blending, gradient-domain cloning, integral-image
-// illumination flattening, adaptive thresholding, midtone clarity, and dehaze.
-// Verifies numerical invariants, boundary clamping, and neutral-parameter identities.
+// Scope: Unit tests for linear-light compositing, frequency lock, edge-aware mask, pyramid blend,
+// gradient-domain clone, integral shadow flattening, adaptive threshold, clarity, and dehaze.
+// Targets: composite_over_premul_linear, apply_frequency_color_lock, refine_mask_edge_aware,
+// pyramid_blend_rgba, gradient_domain_clone, flatten_shadows_integral, apply_adaptive_threshold_integral,
+// apply_clarity, apply_dehaze.
+// Invariants: IEC sRGB round-trip, boundary clamping, neutral-parameter identity, and dimension guards.
 module imaging
 
 import math
@@ -426,4 +428,308 @@ fn test_clarity_and_dehaze_neutral_and_active() {
 	dh_out := apply_dehaze(&hazy, 0.9, 3, 0.1)!
 	// Foreground darker patch should darken under dehaze (increasing contrast against airlight).
 	assert dh_out.pixels[(20 * w + 0) * 4] < hazy.pixels[(20 * w + 0) * 4]
+}
+
+fn test_compositing_helpers_validation_and_piecewise_srgb() {
+	// validate_mask_img error branches: invalid dims, unsupported channels=2/5, length mismatch.
+	bad_masks := [
+		core.DecodedPixels{
+			pixels:   []u8{}
+			width:    0
+			height:   4
+			channels: 1
+		},
+		core.DecodedPixels{
+			pixels:   []u8{}
+			width:    4
+			height:   8193
+			channels: 1
+		},
+		core.DecodedPixels{
+			pixels:   []u8{len: 8}
+			width:    2
+			height:   2
+			channels: 2
+		},
+		core.DecodedPixels{
+			pixels:   []u8{len: 20}
+			width:    2
+			height:   2
+			channels: 5
+		},
+		core.DecodedPixels{
+			pixels:   []u8{len: 3}
+			width:    2
+			height:   2
+			channels: 1
+		},
+	]
+	for i, bad in bad_masks {
+		mut failed := false
+		validate_mask_img(&bad, 'mask_edge') or { failed = true }
+		assert failed, 'validate_mask_img must reject bad_masks[${i}]'
+	}
+
+	// require_same_dims detects width and height mismatches.
+	a44 := make_solid_img(4, 4, 3, 10, 20, 30, 255)
+	a54 := make_solid_img(5, 4, 3, 10, 20, 30, 255)
+	a45 := make_solid_img(4, 5, 3, 10, 20, 30, 255)
+	mut w_fail := false
+	require_same_dims(&a44, &a54, 'dims') or { w_fail = true }
+	assert w_fail
+	mut h_fail := false
+	require_same_dims(&a44, &a45, 'dims') or { h_fail = true }
+	assert h_fail
+
+	// mirror_coord and clamp_coord boundaries including multi-wrap and limit <= 1.
+	assert mirror_coord(-5, 1) == 0
+	assert mirror_coord(3, 0) == 0
+	assert mirror_coord(-1, 4) == 0
+	assert mirror_coord(-2, 4) == 1
+	assert mirror_coord(4, 4) == 3
+	assert mirror_coord(8, 4) == 0
+	assert mirror_coord(11, 4) == 3
+	assert clamp_coord(-3, 5) == 0
+	assert clamp_coord(2, 5) == 2
+	assert clamp_coord(5, 5) == 4
+
+	// clamp_f32_01 and clamp_f64_01 guards.
+	assert clamp_f32_01(f32(math.nan())) == 0.0
+	assert clamp_f32_01(-0.2) == 0.0
+	assert clamp_f32_01(0.25) == f32(0.25)
+	assert clamp_f32_01(1.5) == 1.0
+	assert clamp_f64_01(math.nan()) == 0.0
+	assert clamp_f64_01(-0.2) == 0.0
+	assert clamp_f64_01(0.75) == 0.75
+	assert clamp_f64_01(1.5) == 1.0
+
+	// Piecewise IEC 61966-2-1 threshold points on both sides of 0.04045 and 0.0031308.
+	assert math.abs(f64(srgb_to_linear_f32(0.04045) - f32(0.04045 / 12.92))) < 1e-6
+	assert srgb_to_linear_f32(0.04046) > srgb_to_linear_f32(0.04045)
+	assert math.abs(f64(linear_to_srgb_f32(0.0031308) - f32(0.0031308 * 12.92))) < 1e-6
+	assert linear_to_srgb_f32(0.0031309) > linear_to_srgb_f32(0.0031308)
+
+	// read_mask_f32 handles 1-ch, 3-ch RGB luma, and 4-ch RGBA luma (ignoring alpha=0).
+	m1 := make_solid_img(2, 2, 1, 128, 0, 0, 0)
+	m3 := make_solid_img(2, 2, 3, 255, 0, 0, 0)
+	m4 := make_solid_img(2, 2, 4, 0, 255, 0, 0)
+	assert math.abs(f64(read_mask_f32(&m1, 0)) - 128.0 / 255.0) < 1e-5
+	assert math.abs(f64(read_mask_f32(&m3, 0)) - 0.2126) < 1e-5
+	assert math.abs(f64(read_mask_f32(&m4, 0)) - 0.7152) < 1e-5
+}
+
+fn test_composite_freq_lock_and_refine_mask_edge_branches() {
+	// 3-ch RGB over 3-ch RGB treats both as opaque alpha=1.
+	fg3 := make_solid_img(4, 4, 3, 180, 90, 45, 255)
+	bg3 := make_solid_img(4, 4, 3, 10, 20, 30, 255)
+	comp3 := composite_over_premul_linear(&fg3, &bg3) or { panic(err) }
+	assert comp3.channels == 4
+	assert comp3.pixels[0..4] == [u8(180), 90, 45, 255]
+
+	// 4-ch half-alpha over 3-ch RGB blends cleanly and outputs alpha=255.
+	fg4 := make_solid_img(4, 4, 4, 255, 255, 255, 128)
+	comp43 := composite_over_premul_linear(&fg4, &bg3) or { panic(err) }
+	assert comp43.pixels[0] > 180 && comp43.pixels[3] == 255
+
+	mismatch := make_solid_img(5, 4, 3, 0, 0, 0, 255)
+	if _ := composite_over_premul_linear(&fg3, &mismatch) {
+		assert false, 'dimension mismatch must fail'
+	}
+
+	// apply_frequency_color_lock clamps levels <= 0 / > 10 and strength < 0 / > 1 / NaN, plus 3-ch RGB.
+	warm := make_solid_img(8, 8, 3, 220, 110, 40, 255)
+	cool := make_solid_img(8, 8, 3, 40, 80, 200, 255)
+	fl_zero := apply_frequency_color_lock(&cool, &warm, 0, -1.0) or { panic(err) }
+	assert fl_zero.pixels == cool.pixels
+	fl_nan := apply_frequency_color_lock(&cool, &warm, -3, f32(math.nan())) or { panic(err) }
+	assert fl_nan.pixels == cool.pixels
+	fl_hi := apply_frequency_color_lock(&cool, &warm, 12, 2.0) or { panic(err) }
+	assert fl_hi.channels == 3
+	assert fl_hi.pixels[0] > cool.pixels[0] + 100
+	if _ := apply_frequency_color_lock(&cool, &mismatch, 3, 0.5) {
+		assert false, 'freq lock dim mismatch must fail'
+	}
+
+	// box_mean_f64 radius=0 clone and radius > w full-window average.
+	vals := [1.0, 2.0, 3.0, 4.0]
+	assert box_mean_f64(vals, 4, 1, 0) == vals
+	bm_big := box_mean_f64(vals, 4, 1, 10)
+	for v in bm_big {
+		assert math.abs(v - 2.5) < 1e-12
+	}
+
+	// refine_mask_edge_aware with 3-ch and 4-ch masks, flat guide (var_i==0), odd dims, and clamped params.
+	gw := 33
+	gh := 29
+	flat_g := make_solid_img(gw, gh, 3, 120, 120, 120, 255)
+	m3 := make_solid_img(gw, gh, 3, 100, 100, 100, 255)
+	r3 := refine_mask_edge_aware(&flat_g, &m3, 0, -1.0, 0) or { panic(err) }
+	assert r3.channels == 3
+	assert math.abs(f64(int(r3.pixels[0]) - 100)) <= 1
+
+	m4 := make_solid_img(gw, gh, 4, 150, 150, 150, 64)
+	r4 := refine_mask_edge_aware(&flat_g, &m4, 200, f32(math.nan()), 12) or { panic(err) }
+	assert r4.channels == 4
+	assert math.abs(f64(int(r4.pixels[0]) - 150)) <= 1
+	assert r4.pixels[3] == 255
+
+	if _ := refine_mask_edge_aware(&flat_g, &mismatch, 4, 1e-3, 1) {
+		assert false, 'refine_mask dim mismatch must fail'
+	}
+}
+
+fn test_pyramid_blend_and_gradient_clone_edge_branches() {
+	// Pyramid blend: RGB inputs, levels <= 0 / > 10, small w < 8 and h < 8 fallbacks, dim mismatch.
+	a3 := make_solid_img(12, 12, 3, 220, 40, 20, 255)
+	b3 := make_solid_img(12, 12, 3, 20, 60, 210, 255)
+	m3 := make_solid_img(12, 12, 3, 255, 255, 255, 0)
+	pb_lo := pyramid_blend_rgba(&a3, &b3, &m3, 0) or { panic(err) }
+	pb_hi := pyramid_blend_rgba(&a3, &b3, &m3, 15) or { panic(err) }
+	assert pb_lo.channels == 4 && pb_hi.channels == 4
+	assert math.abs(f64(int(pb_lo.pixels[0]) - 220)) <= 1
+	assert math.abs(f64(int(pb_hi.pixels[0]) - 220)) <= 1
+
+	// Small width fallback (7x12) with semi-transparent inputs and mid mask.
+	sa := make_solid_img(7, 12, 4, 255, 255, 255, 200)
+	sb := make_solid_img(7, 12, 4, 0, 0, 0, 100)
+	sm := make_solid_img(7, 12, 1, 128, 0, 0, 0)
+	s_out := pyramid_blend_rgba(&sa, &sb, &sm, 4) or { panic(err) }
+	assert s_out.pixels[3] > 140 && s_out.pixels[3] < 160
+	// Small height fallback (12x7).
+	ha := make_solid_img(12, 7, 3, 100, 0, 0, 255)
+	hb := make_solid_img(12, 7, 3, 0, 100, 0, 255)
+	hm := make_solid_img(12, 7, 1, 0, 0, 0, 0)
+	h_out := pyramid_blend_rgba(&ha, &hb, &hm, 4) or { panic(err) }
+	assert h_out.pixels[1] == 100 && h_out.pixels[3] == 255
+
+	if _ := pyramid_blend_rgba(&a3, &ha, &m3, 4) {
+		assert false, 'pyr blend src dim mismatch must fail'
+	}
+	if _ := pyramid_blend_rgba(&a3, &b3, &hm, 4) {
+		assert false, 'pyr blend mask dim mismatch must fail'
+	}
+
+	// rb_gauss_seidel early return guards.
+	mut tiny_u := []f32{len: 4, init: 1.0}
+	rb_gauss_seidel(mut tiny_u, []f32{len: 4}, []bool{len: 4, init: true}, 2, 2, 10)
+	assert tiny_u[0] == 1.0
+	mut u3 := []f32{len: 9, init: 2.0}
+	rb_gauss_seidel(mut u3, []f32{len: 9}, []bool{len: 9, init: true}, 3, 3, 0)
+	assert u3[4] == 2.0
+
+	// Small ROI (rw < 16) skips coarse multigrid, handles border-touching mask, and preserves 3-ch RGB.
+	w := 10
+	h := 10
+	dst3 := make_solid_img(w, h, 3, 80, 120, 160, 255)
+	mut src_px := []u8{len: w * h * 3}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			off := (y * w + x) * 3
+			// Linear-light planar ramp has zero discrete Laplacian inside the interior.
+			v := linear_to_srgb_u8(f32(0.1 + 0.05 * f64(x) + 0.03 * f64(y)))
+			src_px[off] = v
+			src_px[off + 1] = v
+			src_px[off + 2] = v
+		}
+	}
+	src3 := core.DecodedPixels{
+		pixels:   src_px
+		width:    w
+		height:   h
+		channels: 3
+		mime:     'image/png'
+	}
+	mut mask_px := []u8{len: w * h}
+	for y := 0; y < 5; y++ {
+		for x := 0; x < 5; x++ {
+			mask_px[y * w + x] = 255
+		}
+	}
+	mask_border := core.DecodedPixels{
+		pixels:   mask_px
+		width:    w
+		height:   h
+		channels: 1
+		mime:     'image/png'
+	}
+	cl_sm := gradient_domain_clone(&src3, &dst3, &mask_border, false, 0, 0) or { panic(err) }
+	assert cl_sm.channels == 3
+	// Border pixel (0, 0) is excluded from interior and stays exact dst.
+	assert cl_sm.pixels[0..3] == [u8(80), 120, 160]
+	// Interior harmonic ramp with constant boundary matches dst within 8-bit sRGB quantization residual.
+	assert math.abs(f64(int(cl_sm.pixels[(2 * w + 2) * 3]) - 80)) <= 3
+	assert math.abs(f64(int(cl_sm.pixels[(2 * w + 2) * 3 + 1]) - 120)) <= 3
+	assert math.abs(f64(int(cl_sm.pixels[(2 * w + 2) * 3 + 2]) - 160)) <= 3
+
+	if _ := gradient_domain_clone(&src3, &ha, &mask_border, false, 1, 1) {
+		assert false, 'grad clone dst mismatch must fail'
+	}
+	if _ := gradient_domain_clone(&src3, &dst3, &hm, false, 1, 1) {
+		assert false, 'grad clone mask mismatch must fail'
+	}
+}
+
+fn test_flatten_threshold_clarity_and_dehaze_edge_branches() {
+	// patch_min_f32 radius=0 clones; radius=1 matches exact 3x3 minimum.
+	grid := [f32(5), 4, 3, 2, 1, 6, 7, 8, 9]
+	assert patch_min_f32(grid, 3, 3, 0) == grid
+	pm := patch_min_f32(grid, 3, 3, 1)
+	assert pm[4] == 1.0 && pm[8] == 1.0 && pm[2] == 1.0
+
+	// All-black 4-ch RGBA with non-255 alpha exercises floor guards and alpha preservation.
+	blk4 := make_solid_img(8, 8, 4, 0, 0, 0, 137)
+	fs_blk := flatten_shadows_integral(&blk4, 4, 0.2, 0.1) or { panic(err) }
+	assert fs_blk.pixels[0] == 0 && fs_blk.pixels[3] == 137
+	fs_nan := flatten_shadows_integral(&blk4, 1, 0.0, f32(math.nan())) or { panic(err) }
+	assert fs_nan.pixels[0] == 0
+	fs_big := flatten_shadows_integral(&blk4, 999, 0.0, 1.0) or { panic(err) }
+	assert fs_big.pixels[3] == 137
+
+	rgb3 := make_solid_img(8, 8, 3, 120, 120, 120, 255)
+	at_even := apply_adaptive_threshold_integral(&rgb3, 4, f32(math.nan()), false, false) or {
+		panic(err)
+	}
+	assert at_even.channels == 3 && at_even.pixels[0] == 255
+	at_var_inv := apply_adaptive_threshold_integral(&blk4, 999, 0.2, true, true) or { panic(err) }
+	assert at_var_inv.pixels[0] == 0 && at_var_inv.pixels[3] == 137
+
+	// apply_clarity: NaN/Inf/+Inf/-Inf return clone; negative amount reduces checkerboard contrast.
+	assert (apply_clarity(&rgb3, f32(math.nan()), 4) or { panic(err) }).pixels == rgb3.pixels
+	assert (apply_clarity(&rgb3, f32(math.inf(1)), 4) or { panic(err) }).pixels == rgb3.pixels
+	mut chk := []u8{len: 8 * 8 * 4}
+	for y := 0; y < 8; y++ {
+		for x := 0; x < 8; x++ {
+			off := (y * 8 + x) * 4
+			v := if ((x + y) & 1) == 0 { u8(160) } else { u8(90) }
+			chk[off] = v
+			chk[off + 1] = v
+			chk[off + 2] = v
+			chk[off + 3] = 200
+		}
+	}
+	chk_img := core.DecodedPixels{
+		pixels:   chk
+		width:    8
+		height:   8
+		channels: 4
+		mime:     'image/png'
+	}
+	cl_neg := apply_clarity(&chk_img, -3.0, 0) or { panic(err) }
+	assert cl_neg.pixels[3] == 200
+	assert int(cl_neg.pixels[0]) - int(cl_neg.pixels[4]) < int(chk_img.pixels[0]) - int(chk_img.pixels[4])
+	cl_hi_r := apply_clarity(&chk_img, 0.5, 200) or { panic(err) }
+	assert cl_hi_r.pixels[3] == 200
+
+	// apply_dehaze: NaN/negative strength return clone; clamped patch_radius and t0; all-black floor.
+	assert (apply_dehaze(&chk_img, f32(math.nan()), 3, 0.1) or { panic(err) }).pixels == chk_img.pixels
+	assert (apply_dehaze(&chk_img, -0.5, 3, 0.1) or { panic(err) }).pixels == chk_img.pixels
+	dh_blk := apply_dehaze(&blk4, 0.8, 0, f32(math.nan())) or { panic(err) }
+	assert dh_blk.pixels[0] == 0 && dh_blk.pixels[3] == 137
+	dh_lo_t0 := apply_dehaze(&chk_img, 0.5, 100, 0.0001) or { panic(err) }
+	assert dh_lo_t0.pixels[3] == 200
+	assert dh_lo_t0.pixels[4] < chk_img.pixels[4]
+	dh_hi_t0 := apply_dehaze(&chk_img, 0.5, 2, 1.5) or { panic(err) }
+	assert dh_hi_t0.pixels[3] == 200
+	dh_inf_t0 := apply_dehaze(&chk_img, 0.5, 2, f32(math.inf(1))) or { panic(err) }
+	assert dh_inf_t0.pixels[3] == 200
 }

@@ -57,6 +57,7 @@ pub fn new_dynamic_template_controller(templates map[string]ResponseTemplate) Dy
 }
 
 const max_dynamic_templates = 1024
+const max_emitted_ff_bytes = 256 * 1024
 
 pub fn (mut c DynamicTemplateController) register(tpl ResponseTemplate) {
 	if tpl.name.len == 0 {
@@ -467,6 +468,9 @@ pub fn (mut c DynamicTemplateController) on_text_emitted(delta string) string {
 			}
 			return ''
 		}
+		if c.think_closed {
+			break
+		}
 		open_xml := c.watch_buf.index('<think>') or { -1 }
 		open_br := c.watch_buf.index('[THINK]') or { -1 }
 		open_idx := if open_xml >= 0 && (open_br < 0 || open_xml < open_br) {
@@ -666,7 +670,8 @@ fn (c &DynamicTemplateController) count_emitted_fields() int {
 // injected immediately without running a GPU forward pass: opening prefix + keys,
 // static const fields, inter-field transitions, and closing suffixes.
 pub fn (mut c DynamicTemplateController) next_fast_forward_chunk() string {
-	if !c.active || c.complete || c.awaiting_value || c.awaiting_optional_key {
+	if !c.active || c.complete || c.awaiting_value || c.awaiting_optional_key
+		|| c.emitted_ff_bytes >= max_emitted_ff_bytes {
 		return ''
 	}
 	chunk := if c.active_syntax == .qwen_xml {
@@ -685,7 +690,8 @@ pub fn (mut c DynamicTemplateController) next_fast_forward_chunk() string {
 // value drafts plus structural transitions (and mid-field date separators while awaiting
 // a date value).
 pub fn (mut c DynamicTemplateController) next_speculative_draft() string {
-	if !c.active || c.complete || c.awaiting_optional_key {
+	if !c.active || c.complete || c.awaiting_optional_key
+		|| c.emitted_ff_bytes >= max_emitted_ff_bytes {
 		return ''
 	}
 	if c.awaiting_value {

@@ -442,6 +442,13 @@ fn test_d3_09_gr_forced_spec_preview_and_starvation_abort() {
 	assert !sg2.observe_step(false)
 	assert sg2.observe_step(false)
 	assert sg2.starved && sg2.reason == 'max_consecutive_rejects'
+	// Starvation latch must remain sticky across subsequent non-empty masks and accepted steps.
+	assert sg1.observe_mask_words([u32(1)])
+	assert sg1.observe_step(true)
+	assert sg1.starved && sg1.reason == 'empty_allowed_mask'
+	assert sg2.observe_step(true)
+	assert sg2.observe_mask_words([u32(1)])
+	assert sg2.starved && sg2.reason == 'max_consecutive_rejects'
 
 	// 6. Non-complete state with completed alt frame (elem_idx == alt.len) must not OOB in union_first_byte_mask (kills && -> ||).
 	done_alt_len := g.rules[g.root_id].alts[0].len

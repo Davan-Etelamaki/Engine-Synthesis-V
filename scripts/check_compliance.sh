@@ -666,7 +666,7 @@ run_scorecard() {
         sib_keys+=("${key}")
         sib_labels+=("${label}")
         _sib_w=1
-        if [[ "${key}" == "sib13" ]] && (( max_total_jobs >= 2 )); then
+        if [[ "${key}" == "sib13" ]] && (( max_total_jobs >= 3 )); then
             _sib_w=2
         fi
         _throttle_sc "${_sib_w}"

@@ -593,7 +593,7 @@ pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 	mut tok := new_bpe_tokenizer(vocab, merge_list, added)
 	if has_strip_spec {
 		tok.added_specs = added_specs
-		for sp in added_specs {
+		for sp in tok.added_specs {
 			mut flags := u8(0)
 			if sp.lstrip {
 				flags |= u8(1)

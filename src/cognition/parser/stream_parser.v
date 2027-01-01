@@ -59,6 +59,23 @@ pub fn new_streaming_tool_parser() StreamParser {
 const stream_parser_max_buf_bytes = 16 * 1024 * 1024
 const stream_parser_max_tool_buf_bytes = 131072
 
+fn (p &StreamParser) ordered_args() map[string]string {
+	mut out := map[string]string{}
+	for k in p.arg_order {
+		if v := p.args[k] {
+			out[k] = v
+		}
+	}
+	if out.len != p.args.len {
+		for k, v in p.args {
+			if k !in out {
+				out[k] = v
+			}
+		}
+	}
+	return out
+}
+
 fn (mut p StreamParser) reset_tool_state() {
 	p.in_tool = false
 	p.bare_fn_tool = false
@@ -904,7 +921,7 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 					out << StreamDelta{
 						tool_call: ParsedToolCall{
 							name: p.tool_name
-							args: p.args.clone()
+							args: p.ordered_args()
 						}
 					}
 					p.tool_name = ''
@@ -945,7 +962,7 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 						out << StreamDelta{
 							tool_call: ParsedToolCall{
 								name: p.tool_name
-								args: p.args.clone()
+								args: p.ordered_args()
 							}
 						}
 						p.tool_name = ''

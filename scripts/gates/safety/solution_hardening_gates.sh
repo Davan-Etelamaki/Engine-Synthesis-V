@@ -658,16 +658,16 @@ check_gate_26b_security_and_parsers() {
     local root="$1"
     local rc=0
 
-    # 26b-1/2: Forbid reset_for_test( calls and is_localhost_name SSRF bypass in live src/server/*.v.
+    # 26b-1/2: Forbid reset_for_test( calls and is_localhost_name SSRF bypass in live src/server/**/*.v.
     local srv_dir="${root}/src/server"
     if [[ ! -d "${srv_dir}" ]]; then
         echo "  [FAIL] Gate 26b: missing ${srv_dir}" >&2
         rc=1
     else
         local srv_files=()
-        _g26_collect_files "${srv_dir}" srv_files -maxdepth 1 -type f -name '*.v' ! -name '*_test.v' ! -name '*_gpu_test.v'
+        _g26_collect_files "${srv_dir}" srv_files -type f -name '*.v' ! -name '*_test.v' ! -name '*_gpu_test.v'
         if [[ "${#srv_files[@]}" -eq 0 ]]; then
-            echo "  [FAIL] Gate 26b: scanned 0 non-test src/server/*.v files" >&2
+            echo "  [FAIL] Gate 26b: scanned 0 non-test src/server/**/*.v files" >&2
             rc=1
         else
             local srv_hits=""
@@ -776,25 +776,18 @@ check_gate_26d_perf_and_concurrency() {
         return 1
     fi
 
-    # 26d-1/2: Shrink-only legacy baselines for loop sync & <<<...,1>>> launches.
+    # 26d-1/2: Legacy baselines shrunk to zero (strict zero loop sync & <<<...,1>>> launches).
     local sync_base=""
     local launch_base=""
     if [[ "${strict_zero}" -eq 0 ]]; then
-        local sync_entries=(
-            "kernels/cuda/diffusion/conv_vae.cu=2"
-            "kernels/cuda/diffusion/graph_ops.cu=1"
-            "kernels/cuda/kv/qsa_fused_prepare.cu=1"
-        )
-        local launch_entries=(
-            "kernels/cuda/common/es_graph_switch_dma.cu=1"
-            "kernels/cuda/ops/ops_fused_norm_lora_gumbel.cu=1"
-            "kernels/cuda/gr_mix/gr_mix_fp16_prefill.cu=4"
-            "kernels/cuda/gemv/gemv_had128_exl3_unembed.cu=2"
-            "kernels/cuda/moe/moe_routing_fused.cu=1"
-            "kernels/cuda/gdn/gdn_reap_quant_audit.cu=1"
-        )
-        sync_base="$(IFS=,; echo "${sync_entries[*]}")"
-        launch_base="$(IFS=,; echo "${launch_entries[*]}")"
+        local -a sync_entries=()
+        local -a launch_entries=()
+        if (( ${#sync_entries[@]} > 0 )); then
+            sync_base="$(IFS=,; echo "${sync_entries[*]}")"
+        fi
+        if (( ${#launch_entries[@]} > 0 )); then
+            launch_base="$(IFS=,; echo "${launch_entries[*]}")"
+        fi
     fi
     local cuda_hits=""
     if ! cuda_hits="$(_g26_scan_26d_cuda "${root}" "${sync_base}" "${launch_base}" "${cu_files[@]}" 2>&1)"; then
@@ -805,9 +798,9 @@ check_gate_26d_perf_and_concurrency() {
 
     # 26d-3 (C.fsync / put_page in run_barrier) & 26d-4 (unbounded spawn in for).
     local srv_files=()
-    _g26_collect_files "${srv_dir}" srv_files -maxdepth 1 -type f -name '*.v' ! -name '*_test.v' ! -name '*_gpu_test.v'
+    _g26_collect_files "${srv_dir}" srv_files -type f -name '*.v' ! -name '*_test.v' ! -name '*_gpu_test.v'
     if [[ "${#srv_files[@]}" -eq 0 ]]; then
-        echo "  [FAIL] Gate 26d: scanned 0 non-test src/server/*.v files" >&2
+        echo "  [FAIL] Gate 26d: scanned 0 non-test src/server/**/*.v files" >&2
         return 1
     fi
 

@@ -367,3 +367,57 @@ fn test_unrecognized_structured_tool_call_suppressed_while_prose_preserved() {
 	nt_eof_deltas := p_nt_eof.flush()
 	assert nt_eof_deltas.len == 1 && nt_eof_deltas[0].content == '{"cmd":"secret"}'
 }
+
+fn test_stream_parser_xml_ordered_args_preserves_arg_order() {
+	mut p := new_streaming_tool_parser()
+	raw := '<tool_call><function=deploy><parameter=zebra>last</parameter><parameter=alpha>first</parameter><parameter=middle>mid</parameter></function></tool_call>'
+	mut deltas := p.feed(raw)
+	deltas << p.flush()
+	mut found := false
+	for d in deltas {
+		if tc := d.tool_call {
+			found = true
+			assert tc.name == 'deploy'
+			assert tc.args.keys() == ['zebra', 'alpha', 'middle']
+			assert tc.args['zebra'] == 'last'
+			assert tc.args['alpha'] == 'first'
+			assert tc.args['middle'] == 'mid'
+		}
+	}
+	assert found
+
+	// Empty arg_order fallback preserves populated args unchanged.
+	p_empty_order := StreamParser{
+		args:      {
+			'k': 'v'
+		}
+		arg_order: []string{}
+	}
+	assert p_empty_order.ordered_args() == {
+		'k': 'v'
+	}
+
+	// Explicit arg_order overrides map insertion order (kills stream_parser.v:63 == -> !=).
+	p_reordered := StreamParser{
+		args:      {
+			'alpha': '1'
+			'zebra': '2'
+		}
+		arg_order: ['zebra', 'alpha']
+	}
+	assert p_reordered.ordered_args().keys() == ['zebra', 'alpha']
+
+	// Leading '\n' exits inline code so a following <think>...</think> parses as reasoning.
+	mut p_inl := new_streaming_tool_parser()
+	mut inl_deltas := p_inl.feed('`code')
+	inl_deltas << p_inl.feed('\n<think>t</think>ok')
+	inl_deltas << p_inl.flush()
+	mut inl_content := ''
+	mut inl_reasoning := ''
+	for d in inl_deltas {
+		inl_content += d.content
+		inl_reasoning += d.reasoning
+	}
+	assert inl_content == '`code\nok', 'got content=${inl_content}'
+	assert inl_reasoning == 't', 'got reasoning=${inl_reasoning}'
+}

@@ -708,7 +708,7 @@ es_status_t es_quant_fragility_qdq_audit_f32(
         }
     }
 
-    finalize_quant_audit_kernel<<<1, 1, 0, cu_stream>>>(
+    finalize_quant_audit_kernel<<<1, 32, 0, cu_stream>>>(
         d_kl_sum, d_accum, d_nvfp4, d_chan_means, out_metrics,
         n_tail, channels, has_kl, has_sqnr, has_act, has_nvfp4);
 

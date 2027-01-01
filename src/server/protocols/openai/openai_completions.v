@@ -1104,6 +1104,12 @@ pub fn handle_chat_completions(mut ctx OpenAiProtocolState, req http.Request) ht
 	}
 	audit_res := ctx.cognition_ops.audit_before_submit(content_str, parsed_tcs, false)
 	mut audit_ok := audit_res.passed && out_guard.audit_passed && reason_guard.audit_passed
+	mut inj_dominated := out_guard.injection_dominated || reason_guard.injection_dominated
+	mut max_inj_score := if out_guard.injection_dominance >= reason_guard.injection_dominance {
+		out_guard.injection_dominance
+	} else {
+		reason_guard.injection_dominance
+	}
 	// Fail closed only when a required output guard is unwired; heuristic
 	// audit_before_submit and wired guard findings return sanitized HTTP 200
 	// with X-ESV-Audit-Passed: false so truncated code fences / finish_reason=length
@@ -1170,6 +1176,15 @@ pub fn handle_chat_completions(mut ctx OpenAiProtocolState, req http.Request) ht
 		if !c_content_guard.audit_passed || !c_reason_guard.audit_passed {
 			audit_ok = false
 		}
+		if c_content_guard.injection_dominated || c_reason_guard.injection_dominated {
+			inj_dominated = true
+		}
+		if c_content_guard.injection_dominance > max_inj_score {
+			max_inj_score = c_content_guard.injection_dominance
+		}
+		if c_reason_guard.injection_dominance > max_inj_score {
+			max_inj_score = c_reason_guard.injection_dominance
+		}
 		c_tcs := cp.tc_json_list
 		c_eff_fin := cp.finish_reason
 		mut c_msg := strings.new_builder(256)
@@ -1207,6 +1222,10 @@ pub fn handle_chat_completions(mut ctx OpenAiProtocolState, req http.Request) ht
 	} else {
 		'false'
 	})
+	if inj_dominated {
+		infra.header_add_custom_logged(mut final_resp.header, 'X-ESV-Injection-Dominated', 'true')
+		infra.header_add_custom_logged(mut final_resp.header, 'X-ESV-Injection-Score', '${max_inj_score:.3f}')
+	}
 	if fwd_extras.reasoning_effort == 'auto' || fwd_extras.reasoning_effort == 'adaptive' {
 		infra.header_add_custom_logged(mut final_resp.header, 'X-ESV-Adaptive-Think', 'true')
 	}

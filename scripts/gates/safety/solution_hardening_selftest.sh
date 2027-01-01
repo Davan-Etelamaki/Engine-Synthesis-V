@@ -226,7 +226,7 @@ EOF
         return 1
     fi
 
-    # 26b-1: reset_for_test( call in live src/server/*.v
+    # 26b-1: reset_for_test( call in live src/server/**/*.v
     sab="${tmp}/sab26b_reset"
     cp -r "${green}" "${sab}"
     cat > "${sab}/src/server/ops.v" <<'EOF'
@@ -247,6 +247,41 @@ EOF
     printf 'fn is_localhost_name(h string) bool { return h == "localhost" }\n' >> "${sab}/src/server/web_tools.v"
     if check_gate_26b_security_and_parsers "${sab}" >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: Sabotage 26b-2 (is_localhost_name SSRF bypass) did not trip RED" >&2
+        return 1
+    fi
+
+    # 26b nested positive + sabotage (src/server/http/*.v)
+    local pos26b_nested="${tmp}/pos26b_nested"
+    cp -r "${green}" "${pos26b_nested}"
+    mkdir -p "${pos26b_nested}/src/server/http"
+    cat > "${pos26b_nested}/src/server/http/clean_nested.v" <<'EOF'
+module http
+fn nested_ok(host string) bool {
+	return host != ''
+}
+EOF
+    if ! check_gate_26b_security_and_parsers "${pos26b_nested}"; then
+        echo "SELF-TEST FAIL: Positive 26b-nested (clean src/server/http/*.v) tripped RED" >&2
+        return 1
+    fi
+    sab="${tmp}/sab26b_nested_reset"
+    cp -r "${pos26b_nested}" "${sab}"
+    cat > "${sab}/src/server/http/nested_ops.v" <<'EOF'
+module http
+fn nested_route() {
+	mut s := P3CompatState{}
+	s.reset_for_test()
+}
+EOF
+    if check_gate_26b_security_and_parsers "${sab}" >/dev/null 2>&1; then
+        echo "SELF-TEST FAIL: Sabotage 26b-nested-reset (reset_for_test( in src/server/http/*.v) did not trip RED" >&2
+        return 1
+    fi
+    sab="${tmp}/sab26b_nested_ssrf"
+    cp -r "${pos26b_nested}" "${sab}"
+    printf 'fn is_localhost_name(h string) bool { return h == "localhost" }\n' > "${sab}/src/server/http/nested_ssrf.v"
+    if check_gate_26b_security_and_parsers "${sab}" >/dev/null 2>&1; then
+        echo "SELF-TEST FAIL: Sabotage 26b-nested-ssrf (is_localhost_name in src/server/http/*.v) did not trip RED" >&2
         return 1
     fi
 
@@ -475,10 +510,61 @@ EOF
         return 1
     fi
 
+    # 26d nested positive + sabotage (src/server/http/*.v)
+    local pos26d_nested="${tmp}/pos26d_nested"
+    cp -r "${pos26d}" "${pos26d_nested}"
+    mkdir -p "${pos26d_nested}/src/server/http"
+    cat > "${pos26d_nested}/src/server/http/clean_nested.v" <<'EOF'
+module http
+fn nested_barrier(mut h Handler) {
+	h.owner.run_barrier(fn () {
+		x := 2
+		_ = x
+	})
+}
+fn nested_bounded_spawn(items []int) {
+	batch_cap := 4
+	mut s := 0
+	for s < items.len {
+		mut e := s + batch_cap
+		if e > items.len { e = items.len }
+		for i := s; i < e; i++ {
+			spawn fn [i] () { _ = i }()
+		}
+		s = e
+	}
+}
+EOF
+    if ! check_gate_26d_perf_and_concurrency "${pos26d_nested}" 1; then
+        echo "SELF-TEST FAIL: Positive 26d-nested (clean src/server/http/*.v) tripped RED" >&2
+        return 1
+    fi
+    sab="${tmp}/sab26d_nested_barrier_put"
+    cp -r "${pos26d_nested}" "${sab}"
+    printf 'fn bad_nb(mut h Handler) { h.owner.run_barrier(fn () { disk.put_page(1, data) }) }\n' > "${sab}/src/server/http/nested_barrier.v"
+    if check_gate_26d_perf_and_concurrency "${sab}" 1 >/dev/null 2>&1; then
+        echo "SELF-TEST FAIL: Sabotage 26d-3-nested (put_page in src/server/http/*.v run_barrier) did not trip RED" >&2
+        return 1
+    fi
+    sab="${tmp}/sab26d_nested_spawn"
+    cp -r "${pos26d_nested}" "${sab}"
+    cat > "${sab}/src/server/http/nested_spawn.v" <<'EOF'
+module http
+fn bad_nested_spawn(items []int) {
+	for i := 0; i < items.len; i++ {
+		spawn fn [i] () { _ = i }()
+	}
+}
+EOF
+    if check_gate_26d_perf_and_concurrency "${sab}" 1 >/dev/null 2>&1; then
+        echo "SELF-TEST FAIL: Sabotage 26d-4-nested (unbounded spawn in src/server/http/*.v) did not trip RED" >&2
+        return 1
+    fi
+
     echo "  [PASS] Sabotage 26a-1..7 (mxf4/mxf8/e2m1 family guard, 890 no-#else kernel/wrapper, barrier/launcher occupancy): all 7 fired RED"
-    echo "  [PASS] Sabotage 26b-1..4 (reset_for_test route, is_localhost_name SSRF, allow_special interpolation, shard traversal): all 4 fired RED"
+    echo "  [PASS] Sabotage 26b-1..4 + nested (reset_for_test route, is_localhost_name SSRF, allow_special interpolation, shard traversal, src/server/http/*): all 6 fired RED"
     echo "  [PASS] Sabotage 26c-1a..c, 2, 3a..c (batch fallthrough, dry_run_verify, swallowed step, audio/TTS/SHA-256 stubs): all 7 fired RED"
-    echo "  [PASS] Sabotage 26d-1..4 (loop stream sync, <<<1,1>>>/<<<g,1>>>, run_barrier put_page/C.fsync, unbounded spawn): all 6 fired RED"
+    echo "  [PASS] Sabotage 26d-1..4 + nested (loop stream sync, <<<1,1>>>/<<<g,1>>>, run_barrier put_page/C.fsync, unbounded spawn, src/server/http/*): all 8 fired RED"
     echo "  [PASS] Sabotage 26-empty (missing dirs / 0 files): fired RED"
     echo "VERDICT: GATE 26 SELF-TEST GREEN"
     [[ "${_cleanup_self}" -eq 1 ]] && rm -rf "${tmp}"

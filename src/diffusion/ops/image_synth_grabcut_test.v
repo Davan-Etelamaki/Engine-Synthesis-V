@@ -175,3 +175,213 @@ fn test_grabcut_select_sky_handles_1px_height_without_oob() {
 	sky := grabcut_select_sky(rgba, w, h) or { panic(err) }
 	assert sky.len == w * h
 }
+
+fn test_graph_cut_t_weights_and_orphan_adoption() {
+	// Adding both source and sink weights on the same node pushes min(cs, ct) immediately into flow.
+	mut g_tw := new_graph_cut_solver(2, 2)
+	g_tw.add_t_weights(0, 7.0, 2.0)
+	g_tw.add_t_weights(0, 1.0, 9.0)
+	// First call: flow=2, tr=+5. Second call: cs=6, ct=9 -> flow+=6 (=8), tr=-3.
+	f_tw := g_tw.maxflow()
+	assert math.abs(f_tw - 8.0) < 1e-9
+	assert !g_tw.in_source(0)
+
+	// 6-node network with competing source/sink trees and saturated parent links to exercise orphan adoption.
+	// Source terminals: 0 (cap 10), 1 (cap 4). Sink terminals: 4 (cap 5), 5 (cap 9).
+	// Edges: 0->2 (3), 0->3 (7), 1->2 (6), 2->4 (5), 2->3 (2), 3->4 (4), 3->5 (8).
+	// Unique min-cut puts {0,1,2,3,4} on S side and {5} on T side: 4->T (5) + 3->5 (8) = 13.
+	mut g := new_graph_cut_solver(6, 12)
+	g.add_t_weights(0, 10.0, 0.0)
+	g.add_t_weights(1, 4.0, 0.0)
+	g.add_t_weights(4, 0.0, 5.0)
+	g.add_t_weights(5, 0.0, 9.0)
+	g.add_edge(0, 2, 3.0, 0.0)
+	g.add_edge(0, 3, 7.0, 0.0)
+	g.add_edge(1, 2, 6.0, 0.0)
+	g.add_edge(2, 4, 5.0, 0.0)
+	g.add_edge(2, 3, 2.0, 0.0)
+	g.add_edge(3, 4, 4.0, 0.0)
+	g.add_edge(3, 5, 8.0, 0.0)
+	flow := g.maxflow()
+	assert math.abs(flow - 13.0) < 1e-6, 'expected exact maxflow 13.0, got ${flow}'
+	assert g.in_source(0) || g.in_source(1)
+	assert g.in_source(2) && g.in_source(3) && g.in_source(4)
+	assert !g.in_source(5)
+}
+
+fn test_gc_helpers_lab_gmm_nll_otsu_components_and_jbu_axis() {
+	// sRGB-to-linear and Lab transfer thresholds.
+	assert math.abs(gc_srgb_to_lin(5.0) - (5.0 / 255.0) / 12.92) < 1e-9
+	assert gc_srgb_to_lin(255.0) == 1.0
+	assert math.abs(gc_lab_f(0.001) - (7.787 * 0.001 + 16.0 / 116.0)) < 1e-9
+	assert math.abs(gc_lab_f(1.0) - 1.0) < 1e-9
+
+	// gc_shrink_to_lab handles 1x1 and preserves aspect ratio when downscaling.
+	one := [u8(200), 100, 50, 255]
+	s1 := gc_shrink_to_lab(one, 1, 1, 64)
+	assert s1.w == 1 && s1.h == 1 && s1.rgb.len == 3 && s1.lab.len == 3
+	big_w := 160
+	big_h := 80
+	big_rgba := []u8{len: big_w * big_h * 4, init: 120}
+	s_big := gc_shrink_to_lab(big_rgba, big_w, big_h, 64)
+	assert s_big.w == 64 && s_big.h == 32
+
+	// gc_fit_lab_gmm: empty idx fallback, k > n clamp, and constant variance floor (>= 9).
+	empty_gmm := gc_fit_lab_gmm([]f32{}, []int{}, 5)
+	assert empty_gmm.k == 1 && empty_gmm.c[0] == 10.0
+
+	const_lab := [f32(50.0), 10.0, -20.0, 50.0, 10.0, -20.0]
+	gmm := gc_fit_lab_gmm(const_lab, [0, 1], 5)
+	assert gmm.k == 2
+	assert gmm.iv[0] <= (1.0 / 9.0) + 1e-12
+	assert gc_nll(&gmm, const_lab, 0, true) == 0.0
+	nll_full := gc_nll(&gmm, const_lab, 0, false)
+	assert math.abs(nll_full - math.min(gmm.c[0], gmm.c[1])) < 1e-9
+
+	// gc_otsu_threshold: empty, constant, and bimodal split.
+	assert gc_otsu_threshold([]f32{}) == 0.0
+	c_thr := gc_otsu_threshold([f32(1.0), 1.0, 1.0, 1.0])
+	assert !math.is_nan(c_thr) && c_thr >= 0.0
+	bimodal := [f32(0.1), 0.1, 0.12, 0.08, 0.9, 0.88, 0.92, 0.9]
+	b_thr := gc_otsu_threshold(bimodal)
+	assert b_thr > 0.12 && b_thr < 0.88
+	mut low_cnt := 0
+	mut high_cnt := 0
+	for v in bimodal {
+		if f64(v) < b_thr {
+			low_cnt++
+		} else {
+			high_cnt++
+		}
+	}
+	assert low_cnt == 4 && high_cnt == 4
+
+	// gc_clean_mask removes tiny FG speckle, fills enclosed BG hole when <= max_hole, keeps border BG.
+	mut m := []u8{len: 7 * 7}
+	for y := 1; y < 6; y++ {
+		for x := 1; x < 6; x++ {
+			m[y * 7 + x] = 1
+		}
+	}
+	// Single-pixel enclosed BG hole at (3, 3) and disconnected 1-pixel FG speckle at (0, 0).
+	m[3 * 7 + 3] = 0
+	m[0] = 1
+	// With max_hole=0, enclosed hole stays 0 while speckle at (0, 0) is removed.
+	gc_clean_mask(mut m, 7, 7, 0.1, 0)
+	assert m[0] == 0
+	assert m[3 * 7 + 3] == 0
+	assert m[6] == 0
+	// With max_hole=2, enclosed hole is filled to 1 while border BG stays 0.
+	gc_clean_mask(mut m, 7, 7, 0.1, 2)
+	assert m[3 * 7 + 3] == 1
+	assert m[6] == 0
+
+	// All-FG mask hits bg_sizes.len == 0 early return without error.
+	mut all_fg := []u8{len: 9, init: 1}
+	gc_clean_mask(mut all_fg, 3, 3, 0.1, -1)
+	assert all_fg[4] == 1
+
+	// jbu_build_axis bounds and peak weight centering.
+	ax := jbu_build_axis(16, 4, 2)
+	assert ax.idx.len == 16 * 5 && ax.wt.len == 16 * 5 && ax.centre.len == 16
+	for i in ax.idx {
+		assert i >= 0 && i < 4
+	}
+	for wv in ax.wt {
+		assert wv > 0.0 && wv <= 1.0
+	}
+}
+
+fn test_jbu_soft_mask_validation_and_grabcut_edge_guards() {
+	// Invalid inputs rejected by all 4 public entrypoints.
+	rgba4 := []u8{len: 4 * 4 * 4}
+	lo_rgb := []f32{len: 2 * 2 * 3}
+	lo_m := []u8{len: 2 * 2}
+	if _ := joint_bilateral_upsample_mask(rgba4, 0, 4, lo_rgb, lo_m, 2, 2) {
+		assert false
+	}
+	if _ := joint_bilateral_upsample_mask(rgba4, 4, 4, lo_rgb, []u8{len: 1}, 2, 2) {
+		assert false
+	}
+	if _ := joint_bilateral_upsample_mask([]u8{len: 4}, 4, 4, lo_rgb, lo_m, 2, 2) {
+		assert false
+	}
+	if _ := grabcut_select_subject([]u8{len: 8}, 4, 4) {
+		assert false
+	}
+	if _ := grabcut_select_subject(rgba4, 0, 4) {
+		assert false
+	}
+	if _ := grabcut_select_sky([]u8{len: 8}, 4, 4) {
+		assert false
+	}
+	if _ := grabcut_select_sky(rgba4, 4, 0) {
+		assert false
+	}
+	if _ := grabcut_refine_mask(rgba4, []u8{len: 1}, 4, 4, 2) {
+		assert false
+	}
+	if _ := grabcut_refine_mask(rgba4, []u8{len: 16}, 0, 4, 2) {
+		assert false
+	}
+
+	// Soft (non-binary) mask exercises non-uniform JBU branch and monotonic smoothstep transition.
+	w := 16
+	h := 16
+	guide := []u8{len: w * h * 4, init: 128}
+	soft_rgb := []f32{len: 4 * 4 * 3, init: 128.0}
+	mut soft_lo := []u8{len: 4 * 4}
+	for y := 0; y < 4; y++ {
+		soft_lo[y * 4] = 0
+		soft_lo[y * 4 + 1] = 102
+		soft_lo[y * 4 + 2] = 153
+		soft_lo[y * 4 + 3] = 255
+	}
+	soft_up := joint_bilateral_upsample_mask(guide, w, h, soft_rgb, soft_lo, 4, 4) or {
+		panic(err)
+	}
+	assert soft_up.len == w * h
+	assert soft_up[8 * w + 0] < soft_up[8 * w + 8]
+	assert soft_up[8 * w + 8] < soft_up[8 * w + 15]
+
+	// Uniform solid image hits grabcut_select_subject fallback init box (< 0.5% Otsu candidates).
+	solid := []u8{len: 24 * 24 * 4, init: 128}
+	subj_flat := grabcut_select_subject(solid, 24, 24) or { panic(err) }
+	assert subj_flat.len == 24 * 24
+
+	// Dark top image and high-texture top image return all-zero sky masks cleanly.
+	dark := []u8{len: 24 * 24 * 4, init: 10}
+	sky_dark := grabcut_select_sky(dark, 24, 24) or { panic(err) }
+	for v in sky_dark {
+		assert v == 0
+	}
+	mut noisy := []u8{len: 24 * 24 * 4}
+	for y := 0; y < 24; y++ {
+		for x := 0; x < 24; x++ {
+			o := (y * 24 + x) * 4
+			// 2-px blocks ensure interior central differences (xp-xm, yp-ym) stay non-zero.
+			v := if (((x / 2) + (y / 2)) & 1) == 0 { u8(250) } else { u8(20) }
+			noisy[o] = v
+			noisy[o + 1] = v
+			noisy[o + 2] = v
+			noisy[o + 3] = 255
+		}
+	}
+	sky_noisy := grabcut_select_sky(noisy, 24, 24) or { panic(err) }
+	for v in sky_noisy {
+		assert v == 0
+	}
+
+	// grabcut_refine_mask clamps iters to [1, 8] and exits cleanly on all-zero / all-255 masks.
+	zeros := []u8{len: 24 * 24}
+	ones := []u8{len: 24 * 24, init: 255}
+	ref0 := grabcut_refine_mask(solid, zeros, 24, 24, 0) or { panic(err) }
+	ref1 := grabcut_refine_mask(solid, ones, 24, 24, 20) or { panic(err) }
+	assert ref0.len == 24 * 24 && ref1.len == 24 * 24
+	for v in ref0 {
+		assert v == 0
+	}
+	for v in ref1 {
+		assert v == 255
+	}
+}

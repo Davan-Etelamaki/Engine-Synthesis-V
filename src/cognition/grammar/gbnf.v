@@ -877,6 +877,9 @@ pub fn new_grammar_starvation_guard(max_rejects int) GrammarStarvationGuard {
 }
 
 pub fn (mut s GrammarStarvationGuard) observe_mask_words(words []u32) bool {
+	if s.starved {
+		return true
+	}
 	mut any_allowed := false
 	for w in words {
 		if w != 0 {
@@ -895,6 +898,9 @@ pub fn (mut s GrammarStarvationGuard) observe_mask_words(words []u32) bool {
 }
 
 pub fn (mut s GrammarStarvationGuard) observe_step(accepted bool) bool {
+	if s.starved {
+		return true
+	}
 	if accepted {
 		s.consecutive_rejects = 0
 		return false

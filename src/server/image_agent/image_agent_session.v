@@ -256,6 +256,22 @@ fn build_agent_upstream_request_json_for_choice(mut irh ImageAgentRouteState, mo
 	return sb.str()
 }
 
+fn format_pending_question_reply(pending_question string, pending_options []string, user_reply string) string {
+	trimmed_reply := user_reply.trim_space()
+	trimmed_q := pending_question.trim_space()
+	if trimmed_q.len == 0 {
+		return trimmed_reply
+	}
+	mut sb := strings.new_builder(trimmed_q.len + trimmed_reply.len + 64)
+	sb.write_string('[Answer to pending question: ${trimmed_q}')
+	if pending_options.len > 0 {
+		sb.write_string(' | Options: ${pending_options.join(', ')}')
+	}
+	sb.write_string(']\n')
+	sb.write_string(trimmed_reply)
+	return sb.str()
+}
+
 pub fn (mut irh ImageAgentRouteState) stream_image_agent_edit_map(m map[string]json2.Any, req_id string, mut conn net.TcpConn) {
 	req_id_box := if irh.infra_st != unsafe { nil } {
 		irh.infra_st.req_id_state
@@ -439,7 +455,9 @@ pub fn (mut irh ImageAgentRouteState) stream_image_agent_edit_map(m map[string]j
 		for ref_img in ref_imgs {
 			reply_imgs << ref_img
 		}
-		append_agent_user_message(mut sess.messages, user_reply, reply_imgs)
+		reply_text := format_pending_question_reply(sess.pending_question, sess.pending_options,
+			user_reply)
+		append_agent_user_message(mut sess.messages, reply_text, reply_imgs)
 		sess.turns_since_inspect = 0
 		sess.pending_question = ''
 		sess.pending_options = []string{}

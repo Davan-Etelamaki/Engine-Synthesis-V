@@ -1200,12 +1200,7 @@ run_verify() {
     fi
     trap - TERM
     if [[ "${comp_rc}" -ne 0 ]]; then
-        echo "FAIL [compliance] scripts/check_compliance.sh --strict (rc=${comp_rc})" >&2
-        if [[ -s "${comp_out}" ]]; then
-            tail -n 40 "${comp_out}" >&2
-        else
-            echo "(no compliance output captured; lane aborted before compliance started)" >&2
-        fi
+        fv_print_compliance_failure "${comp_out}" "${comp_rc}"
     fi
     t_total_end="$(now_ms)"
     total_ms=$((t_total_end - t_total_start))

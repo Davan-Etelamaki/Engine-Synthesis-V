@@ -1,6 +1,6 @@
-// Scope: Proof and regression tests for LoopCD early exit, Recurloop blend, and H82 think re-entry.
-// Targets: new_loop_cd_state, ThinkingBudgetController.observe_token, observe_token_with_signals.
-// Invariants: monotonic min_passes exit, convex negative-omega blend, and budget enforcement on re-entry.
+// Scope: Proof and regression tests for LoopCD early exit, Recurloop blend, H82 think re-entry, EchoLock halt latch, and thinking landing latch.
+// Targets: new_loop_cd_state, EchoLockState.observe_pass, ThinkingBudgetController.observe_token, observe_token_with_signals, soft_warn_text.
+// Invariants: monotonic min_passes exit, convex negative-omega blend, budget enforcement on re-entry, latched halt and landing_active state.
 module policy
 
 import math
@@ -120,4 +120,42 @@ fn test_think_reentry_after_natural_close_enforces_budget() {
 	assert c_comb.closed
 	assert !c_comb.in_thinking
 	assert c_comb.first_forced_at >= 0
+}
+
+fn test_echolock_halted_latch_and_thinking_landing_active_enforced() {
+	// EchoLockState.halted latches halt decision and freezes pass/EMA/burst state.
+	mut echo := new_echolock_state(1, 0.5) or { panic(err) }
+	pf := [1.0, 1.0, 1.0, 1.0]
+	df_calm := [0.05, 0.05, 0.05, 0.05]
+	r1 := echo.observe_pass(df_calm, pf, 0.95, 8.0) or { panic(err) }
+	assert r1.should_halt && echo.halted
+	saved_passes := echo.passes_run
+	saved_ema := echo.innov_ema
+	saved_lock := echo.burst_lock
+	df_burst := [2.0, 2.0, 2.0, 2.0]
+	r2 := echo.observe_pass(df_burst, pf, 0.1, 8.0) or { panic(err) }
+	assert r2.should_halt && echo.halted
+	assert echo.passes_run == saved_passes
+	assert echo.innov_ema == saved_ema
+	assert echo.burst_lock == saved_lock
+
+	// ThinkingBudgetController.landing_active suppresses adaptive promotion, latches landing, and tunes soft_warn_text.
+	mut lc := new_thinking_budget_controller(0, 'auto', f32(0.1), true)
+	lc.auto_think_landing = true
+	assert !lc.soft_warn_text().contains('landing window active')
+	lc.landing_active = true
+	assert lc.soft_warn_text().contains('landing window active')
+	start_budget := lc.budget_tokens
+	start_tier := lc.auto_tier
+	lc.accept_ema = f32(0.1)
+	_ = lc.observe_token('wait let me reconsider', false)
+	assert lc.auto_tier == start_tier
+	assert lc.budget_tokens == start_budget
+	_ = lc.observe_token_with_signals('wait let me double check', false, f32(0.1), true, f32(5.0),
+		true)
+	assert lc.auto_tier == start_tier
+	assert lc.budget_tokens == start_budget
+	// Latched landing_active still closes cleanly on a natural boundary even if think_tokens < land_start.
+	assert lc.evaluate_budget_action('done.\n') == .force_close_think
+	assert lc.closed && !lc.in_thinking
 }

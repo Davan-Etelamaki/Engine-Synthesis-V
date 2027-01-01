@@ -655,29 +655,31 @@ pub fn (mut d TagDispatcher) feed(delta string, templates map[string]ResponseTem
 		}
 		mut best_open := -1
 		mut best_rule := TagDispatchRule{}
-		if d.has_open_matcher {
-			matches := d.open_matcher.find_all_leftmost_longest(d.watch_buf)
-			for m in matches {
-				ridx := int(m.token_id)
-				if ridx >= 0 && ridx < d.rules.len {
-					rule := d.rules[ridx]
-					if rule.action == .suppress_until_close {
-						if best_open < 0 || m.start < best_open {
-							best_open = m.start
-							best_rule = rule
+		if !d.suppress_closed {
+			if d.has_open_matcher {
+				matches := d.open_matcher.find_all_leftmost_longest(d.watch_buf)
+				for m in matches {
+					ridx := int(m.token_id)
+					if ridx >= 0 && ridx < d.rules.len {
+						rule := d.rules[ridx]
+						if rule.action == .suppress_until_close {
+							if best_open < 0 || m.start < best_open {
+								best_open = m.start
+								best_rule = rule
+							}
 						}
 					}
 				}
-			}
-		} else {
-			for rule in d.rules {
-				if rule.action != .suppress_until_close || rule.open_tag.len == 0 {
-					continue
-				}
-				if open_idx := d.watch_buf.index(rule.open_tag) {
-					if best_open < 0 || open_idx < best_open {
-						best_open = open_idx
-						best_rule = rule
+			} else {
+				for rule in d.rules {
+					if rule.action != .suppress_until_close || rule.open_tag.len == 0 {
+						continue
+					}
+					if open_idx := d.watch_buf.index(rule.open_tag) {
+						if best_open < 0 || open_idx < best_open {
+							best_open = open_idx
+							best_rule = rule
+						}
 					}
 				}
 			}

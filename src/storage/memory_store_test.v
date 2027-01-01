@@ -784,3 +784,67 @@ fn test_w8c3_01_wal_crc32c_framing_and_extended_key_wiring() {
 	upgraded := os.read_file(wal_path) or { panic(err) }
 	assert upgraded.starts_with('ESW1:')
 }
+
+fn test_store_drains_paused_writers_via_compact_and_fails_closed_when_aborted() {
+	tmp_dir := os.join_path(os.temp_dir(), 'v_mem_store_pause_drain_${time.utc().unix_nano()}')
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	mut s := new_native_memory_store(tmp_dir) or { panic(err) }
+	defer {
+		s.close()
+	}
+	_ := s.store(MemoryRecord{
+		storage_key: 'seed'
+		content:     'before pause'
+	}) or { panic(err) }
+
+	// When writers_paused=true and !aborted, store() drains via compact(), clears pause, and persists.
+	s.mu.lock()
+	s.wal_valve.writers_paused = true
+	s.wal_valve.aborted = false
+	s.mu.unlock()
+	k := s.store(MemoryRecord{
+		storage_key: 'after_pause'
+		content:     'drained cleanly'
+	}) or { panic('store must drain writers_paused via compact, got: ${err}') }
+	assert k == 'after_pause'
+	assert !s.wal_valve.writers_paused
+	assert !s.wal_valve.aborted
+	got := s.retrieve('after_pause') or { panic('expected persisted after_pause record') }
+	assert got.content == 'drained cleanly'
+
+	// When aborted=true and writers_paused=false, line 213 alone must fail closed with WAL_VALVE_ABORT.
+	s.mu.lock()
+	s.wal_valve.aborted = true
+	s.wal_valve.abort_reason = 'injected fatal wal abort'
+	s.wal_valve.writers_paused = false
+	s.mu.unlock()
+	mut got_abort := false
+	mut abort_msg := ''
+	_ := s.store(MemoryRecord{
+		storage_key: 'blocked_after_abort'
+		content:     'must not persist'
+	}) or {
+		got_abort = true
+		abort_msg = err.msg()
+		''
+	}
+	assert got_abort
+	assert abort_msg.contains(wal_valve_abort_code)
+	assert abort_msg.contains('injected fatal wal abort')
+	assert s.wal_valve.aborted
+	assert !s.wal_valve.writers_paused
+	assert s.retrieve('blocked_after_abort') == none
+	mut compact_abort := false
+	mut compact_abort_msg := ''
+	_ := s.compact() or {
+		compact_abort = true
+		compact_abort_msg = err.msg()
+		0
+	}
+	assert compact_abort
+	assert compact_abort_msg.contains(wal_valve_abort_code)
+	assert compact_abort_msg.contains('injected fatal wal abort')
+	assert s.wal_valve.aborted
+}
