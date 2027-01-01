@@ -326,6 +326,7 @@ pub fn with_capture_and_media(base &infra.RequestForwardExtras, cap voidptr, mm_
 		on_keepalive:           base.on_keepalive
 		on_progress:            base.on_progress
 		guest_request:          base.guest_request
+		prompt_has_cjk:         base.prompt_has_cjk
 		sys_stash_key:          base.sys_stash_key
 		sys_prompt_tokens:      base.sys_prompt_tokens
 	}
@@ -704,7 +705,7 @@ pub fn handle_chat_completions(mut ctx OpenAiProtocolState, req http.Request) ht
 			tools, enable_think, preserve_think, custom_tpl, fwd_extras.reasoning_effort)) or {
 		return wire.err_resp(.bad_request, err.msg(), 'invalid_request_error')
 	}
-	ctx.set_cjk_head_block_prompt(prompt)
+	fwd_extras.prompt_has_cjk = contracts.text_contains_cjk(prompt)
 	mut sys_prompt_toks := 0
 	for m in msgs {
 		if m.role == 'system' {

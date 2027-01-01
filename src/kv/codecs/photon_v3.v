@@ -143,24 +143,28 @@ pub fn (mut g GuestModeGuard) spill_device_page(page_id int, dev_ptr voidptr, by
 	if bytes == 0 {
 		return error('guest mode cannot spill zero bytes for page ${page_id}')
 	}
-	if g.spilled_bytes + bytes > g.max_spill_bytes {
-		return error('guest mode spill cap exceeded: ${g.spilled_bytes + bytes} > ${g.max_spill_bytes} bytes')
+	if bytes > u64(0x7fffffff) {
+		return error('guest mode spill size exceeds int max for page ${page_id}: ${bytes}')
+	}
+	if bytes > g.max_spill_bytes || g.spilled_bytes > g.max_spill_bytes - bytes {
+		return error('guest mode spill cap exceeded for page ${page_id}: ${bytes} bytes')
 	}
 	for s in g.slices {
 		if s.page_id == page_id {
 			return error('guest mode page ${page_id} is already spilled')
 		}
 	}
+	if !cuda.is_cuda_enabled() || dev_ptr == unsafe { nil } {
+		return error('guest mode device spill requires CUDA and non-nil dev_ptr for page ${page_id}')
+	}
 	mut host_buf := []u8{len: int(bytes)}
-	if cuda.is_cuda_enabled() && dev_ptr != unsafe { nil } {
-		rc := cuda.memcpy_async(host_buf.data, dev_ptr, bytes, cuda.cuda_memcpy_device_to_host, stream)
-		if rc != 0 {
-			return error('guest mode D2H spill failed for page ${page_id}: rc=${rc}')
-		}
-		rc_s := cuda.stream_synchronize(stream)
-		if rc_s != 0 {
-			return error('guest mode D2H sync failed for page ${page_id}: rc=${rc_s}')
-		}
+	rc := cuda.memcpy_async(host_buf.data, dev_ptr, bytes, cuda.cuda_memcpy_device_to_host, stream)
+	if rc != 0 {
+		return error('guest mode D2H spill failed for page ${page_id}: rc=${rc}')
+	}
+	rc_s := cuda.stream_synchronize(stream)
+	if rc_s != 0 {
+		return error('guest mode D2H sync failed for page ${page_id}: rc=${rc_s}')
 	}
 	g.slices << GuestSpilledSlice{
 		page_id:    page_id
@@ -185,15 +189,16 @@ pub fn (mut g GuestModeGuard) restore_all() map[int][]u8 {
 pub fn (mut g GuestModeGuard) restore_device_page(page_id int, dev_ptr voidptr, stream cuda.Stream) !bool {
 	for i, s in g.slices {
 		if s.page_id == page_id {
-			if cuda.is_cuda_enabled() && dev_ptr != unsafe { nil } {
-				rc := cuda.memcpy_async(dev_ptr, s.host_buf.data, s.byte_count, cuda.cuda_memcpy_host_to_device, stream)
-				if rc != 0 {
-					return error('guest mode H2D restore failed for page ${page_id}: rc=${rc}')
-				}
-				rc_s := cuda.stream_synchronize(stream)
-				if rc_s != 0 {
-					return error('guest mode H2D sync failed for page ${page_id}: rc=${rc_s}')
-				}
+			if !cuda.is_cuda_enabled() || dev_ptr == unsafe { nil } {
+				return error('guest mode device restore requires CUDA and non-nil dev_ptr for page ${page_id}')
+			}
+			rc := cuda.memcpy_async(dev_ptr, s.host_buf.data, s.byte_count, cuda.cuda_memcpy_host_to_device, stream)
+			if rc != 0 {
+				return error('guest mode H2D restore failed for page ${page_id}: rc=${rc}')
+			}
+			rc_s := cuda.stream_synchronize(stream)
+			if rc_s != 0 {
+				return error('guest mode H2D sync failed for page ${page_id}: rc=${rc_s}')
 			}
 			if g.spilled_bytes >= s.byte_count {
 				g.spilled_bytes -= s.byte_count

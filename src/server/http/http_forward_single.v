@@ -393,6 +393,7 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 					want_logprobs:       true
 					top_logprobs:        st.prompt_logprobs_n
 					candidate_token_ids: unique_next_toks
+					row_prompt_has_cjk:  [st.prompt_has_cjk]
 					rng_seed:            u64(0)
 					dry_run:             is_dry
 					use_cuda_graph:      false
@@ -716,6 +717,7 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 			want_logprobs:       st.want_logprobs
 			top_logprobs:        st.top_logprobs
 			candidate_token_ids: st.candidate_token_ids
+			row_prompt_has_cjk:  [st.prompt_has_cjk]
 			rng_seed:            step_seed
 			token_bitmask:       active_mask
 			dry_run:             is_dry

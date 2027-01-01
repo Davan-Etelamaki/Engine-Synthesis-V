@@ -125,20 +125,17 @@ fn test_d3_12_cjk_head_block_guard() {
 	// Apply to logits via live dflash cache: blocked IDs become <= -1e20, non-CJK untouched.
 	cand_ids := []u32{len: vocab.len, init: u32(index)}
 	defer {
-		dflash.set_cjk_head_block_prompt('')
 		dflash.set_cjk_head_block_vocab_cfg([]string{}, false)
 	}
 	dflash.set_cjk_head_block_vocab_cfg(vocab, true)
-	dflash.set_cjk_head_block_prompt('Explain CUDA warp divergence in English.')
 	mut logits := []f32{len: vocab.len, init: f32(1.5)}
-	assert dflash.apply_cached_cjk_head_block_candidates(mut logits, cand_ids)
+	assert dflash.apply_cached_cjk_head_block_candidates_for_prompt(mut logits, cand_ids, contracts.text_contains_cjk('Explain CUDA warp divergence in English.'))
 	assert logits[0] == f32(1.5) && logits[2] == f32(1.5)
 	assert logits[3] < f32(-1e20) && logits[4] < f32(-1e20) && logits[5] < f32(-1e20)
 	assert logits[6] < f32(-1e20) && logits[7] < f32(-1e20)
 
-	dflash.set_cjk_head_block_prompt('请用中文解释这个问题')
 	mut cjk_logits := []f32{len: vocab.len, init: f32(1.5)}
-	assert !dflash.apply_cached_cjk_head_block_candidates(mut cjk_logits, cand_ids)
+	assert !dflash.apply_cached_cjk_head_block_candidates_for_prompt(mut cjk_logits, cand_ids, contracts.text_contains_cjk('请用中文解释这个问题'))
 	assert cjk_logits[3] == f32(1.5) && cjk_logits[7] == f32(1.5)
 
 	// Negative control: disabled config blocks 0 tokens.
@@ -147,9 +144,8 @@ fn test_d3_12_cjk_head_block_guard() {
 	})
 	assert hb_off.blocked_count == 0 && !hb_off.should_apply('hello')
 	dflash.set_cjk_head_block_vocab_cfg(vocab, false)
-	dflash.set_cjk_head_block_prompt('Explain CUDA warp divergence in English.')
 	mut off_logits := []f32{len: vocab.len, init: f32(1.5)}
-	assert !dflash.apply_cached_cjk_head_block_candidates(mut off_logits, cand_ids)
+	assert !dflash.apply_cached_cjk_head_block_candidates_for_prompt(mut off_logits, cand_ids, contracts.text_contains_cjk('Explain CUDA warp divergence in English.'))
 	assert off_logits[3] == f32(1.5)
 }
 

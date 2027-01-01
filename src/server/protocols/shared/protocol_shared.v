@@ -146,6 +146,7 @@ pub fn with_grammar_src(base &infra.RequestForwardExtras, grammar_src string) in
 		on_keepalive:           base.on_keepalive
 		on_progress:            base.on_progress
 		guest_request:          base.guest_request
+		prompt_has_cjk:         base.prompt_has_cjk
 		sys_stash_key:          base.sys_stash_key
 		sys_prompt_tokens:      base.sys_prompt_tokens
 	}

@@ -950,3 +950,65 @@ fn test_tag_dispatcher_suppress_closed_blocks_reentry_until_explicit_reset() {
 	assert td.feed('</custom><template:lookup>after', tpls).matched
 	assert td.suppress_closed && !td.in_suppressed
 }
+
+fn test_qwen_xml_xgrammar_cache_parity_and_inactive_complete_guards() {
+	tools_json := '[
+		{
+			"type": "function",
+			"function": {
+				"name": "set_alarm",
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"hour": { "type": "integer" },
+						"label": { "type": "string" }
+					},
+					"required": ["hour", "label"]
+				}
+			}
+		}
+	]'
+	mut ctrl := new_dynamic_template_controller(parse_tools_to_templates(tools_json))
+	mut local_cache := new_cross_grammar_mask_cache(16)
+	vocab := ['\n<parameter=hour>\n', '<parameter=wrong>\n', '7', 'abc', '\n</parameter>',
+		'</parameter>\n</function>\n</tool_call>', '</parameter>\n</tool_call>', 'wake up',
+		'<function=evil>']
+	vsig := u64(0x0123456789abcdef)
+
+	// Inactive controller returns empty mask from both global and local cached entrypoints.
+	assert compile_active_mask_words_cached_sig(&ctrl, vocab, vsig).len == 0
+	assert local_cache.compile_active_mask_words_cached_sig(&ctrl, vocab, vsig).len == 0
+
+	// Active open/pending tag state: cache key empty and direct == cached.
+	assert ctrl.on_text_emitted('<tool_call>\n<function=set_alarm>') == 'set_alarm'
+	assert ctrl.active_syntax == .qwen_xml
+	assert canonical_mask_cache_key(&ctrl, vsig) == ''
+	open_direct := compile_active_mask_words(&ctrl, vocab)
+	assert open_direct.len > 0
+	assert compile_active_mask_words_cached_sig(&ctrl, vocab, vsig) == open_direct
+	assert local_cache.compile_active_mask_words_cached_sig(&ctrl, vocab, vsig) == open_direct
+
+	// Closing tag state after integer value: direct == cached.
+	assert ctrl.next_fast_forward_chunk() == '\n<parameter=hour>\n'
+	ctrl.advance_after_model_token('7')
+	assert canonical_mask_cache_key(&ctrl, vsig) == ''
+	close_direct := compile_active_mask_words(&ctrl, vocab)
+	assert close_direct.len > 0
+	assert compile_active_mask_words_cached_sig(&ctrl, vocab, vsig) == close_direct
+	assert local_cache.compile_active_mask_words_cached_sig(&ctrl, vocab, vsig) == close_direct
+	ctrl.advance_after_model_token('\n</parameter>')
+
+	// Active string parameter state: direct == cached.
+	assert ctrl.next_fast_forward_chunk() == '\n<parameter=label>\n'
+	assert canonical_mask_cache_key(&ctrl, vsig) == ''
+	str_direct := compile_active_mask_words(&ctrl, vocab)
+	assert str_direct.len > 0
+	assert compile_active_mask_words_cached_sig(&ctrl, vocab, vsig) == str_direct
+	assert local_cache.compile_active_mask_words_cached_sig(&ctrl, vocab, vsig) == str_direct
+
+	// Complete (with active still forced true) must return empty mask (kills || -> &&).
+	ctrl.complete = true
+	assert compile_active_mask_words(&ctrl, vocab).len == 0
+	assert compile_active_mask_words_cached_sig(&ctrl, vocab, vsig).len == 0
+	assert local_cache.compile_active_mask_words_cached_sig(&ctrl, vocab, vsig).len == 0
+}

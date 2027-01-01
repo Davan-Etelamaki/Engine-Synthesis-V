@@ -11,6 +11,7 @@ import draft.store
 import kv.core as kv_core
 import os
 import scheduler.infra
+import storage
 
 fn new_cognition_cfg_test_scheduler() (Scheduler, kv_core.PageTable, store.MmapStore) {
 	mut cs := config.new_config_store(config.RuntimeConfig{
@@ -355,4 +356,112 @@ fn test_prometheus_dropped_stale_cached_adapt_k_and_dflash_consumer_restore() {
 	sched.spec_ctrl = control.new_spec_controller(8, true, true)
 	sched.restore_dflash_prime_consumer(cb)
 	assert sched.spec_ctrl.has_dflash_prime_consumer()
+}
+
+fn test_flush_one_pending_disk_persist_branches() {
+	tmp_dir := os.join_path(os.temp_dir(), 'esv_cog_flush_one_${os.getpid()}')
+	os.rmdir_all(tmp_dir) or {}
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	mut dt := storage.new_disk_tier(tmp_dir, 1)
+	defer {
+		dt.close_all()
+	}
+	mut sched, mut pt, mut st := new_cognition_cfg_test_scheduler()
+	defer {
+		st.close()
+	}
+	pt.attach_disk_tier(&dt)
+	pt.dual_stream_dma = true
+	sched.pt = &pt
+	sched.set_milestone_hooks(
+		fn (slot int, gdn_dst voidptr, ple_dst voidptr) !([]i64, int) {
+			return [i64(slot)], 0
+		},
+		fn (slot int, gdn_src voidptr, ple_src voidptr, hist []i64, photon_len int) ! {},
+		2,
+		16,
+		8,
+	)
+	sched.gdn_milestones.attach_disk_tier(&dt)
+	_ := sched.gdn_milestones.alloc_slot(201, 8, []i64{}, 0) or { panic('alloc_slot failed') }
+
+	// :95 missing export hook: chashes.len > 0 fails permanently; chashes.len == 0 succeeds.
+	sched.on_export_kv_page = none
+	ok_no_hook, busy_no_hook := sched.flush_one_pending_disk_persist(PendingDiskPersist{
+		nch:      0x101
+		ckpt_id:  201
+		page_ids: [1]
+		chashes:  [u64(0xc1)]
+	})
+	assert !ok_no_hook && !busy_no_hook
+	ok_ms_only, busy_ms_only := sched.flush_one_pending_disk_persist(PendingDiskPersist{
+		nch:     0x102
+		ckpt_id: 201
+	})
+	assert ok_ms_only && !busy_ms_only
+
+	// :66 log_and mismatched lengths, :68 rel_ne ch==0, :70 rel_gt empty payload.
+	mut calls := [0]
+	sched.on_export_kv_page = fn [mut calls] (pid int) ![]u8 {
+		calls[0]++
+		if pid == 2 {
+			return []u8{}
+		}
+		if pid == 3 {
+			return []u8{len: 1024 * 1024 + 1}
+		}
+		return [u8(1), 2, 3, 4]
+	}
+	ok_mis, busy_mis := sched.flush_one_pending_disk_persist(PendingDiskPersist{
+		nch:      0x102
+		ckpt_id:  201
+		page_ids: [1]
+		chashes:  [u64(0xc2), u64(0xc3)]
+	})
+	assert ok_mis && !busy_mis && calls[0] == 1
+	assert pt.has_disk_page(u64(0xc2)) && !pt.has_disk_page(u64(0xc3))
+
+	calls[0] = 0
+	ok_zero_disk, busy_zero_disk := sched.flush_one_pending_disk_persist(PendingDiskPersist{
+		nch:      0x102
+		ckpt_id:  201
+		page_ids: [1, 1]
+		chashes:  [u64(0), u64(0xc2)]
+	})
+	assert ok_zero_disk && !busy_zero_disk && calls[0] == 0
+
+	ok_empty, busy_empty := sched.flush_one_pending_disk_persist(PendingDiskPersist{
+		nch:      0x102
+		ckpt_id:  201
+		page_ids: [2]
+		chashes:  [u64(0xc4)]
+	})
+	assert ok_empty && !busy_empty && !pt.has_disk_page(u64(0xc4))
+
+	// Transient busy vs missing slot (perm_fail) vs hard I/O error.
+	dt.demand_reads_active = 1
+	ok_busy, busy_flag := sched.flush_one_pending_disk_persist(PendingDiskPersist{
+		nch:      0x102
+		ckpt_id:  201
+		page_ids: [1]
+		chashes:  [u64(0xc5)]
+	})
+	assert !ok_busy && busy_flag
+	ok_perm, busy_perm := sched.flush_one_pending_disk_persist(PendingDiskPersist{
+		nch:      0x103
+		ckpt_id:  99999
+		page_ids: [1]
+		chashes:  [u64(0xc6)]
+	})
+	assert !ok_perm && !busy_perm
+	dt.demand_reads_active = 0
+	ok_hard, busy_hard := sched.flush_one_pending_disk_persist(PendingDiskPersist{
+		nch:      0x102
+		ckpt_id:  201
+		page_ids: [3]
+		chashes:  [u64(0xc7)]
+	})
+	assert !ok_hard && !busy_hard
 }

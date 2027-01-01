@@ -419,6 +419,8 @@ pub:
 	ckpt_id  int
 	page_ids []int
 	chashes  []u64
+pub mut:
+	retries int
 }
 
 pub struct InFlightPrefixFill {
@@ -635,51 +637,16 @@ pub fn (mut s Scheduler) flush_pending_disk_persistence(max_items int) int {
 		if s.pending_disk_persists.len == 0 {
 			break
 		}
-		item := s.pending_disk_persists[0]
+		mut item := s.pending_disk_persists[0]
 		s.pending_disk_persists.delete(0)
-		mut item_ok := true
-		if !s.gdn_milestones.has_disk_hash(item.nch) {
-			if slab := s.gdn_milestones.get_slot_pinned(item.ckpt_id) {
-				ok := s.gdn_milestones.persist_slab_by_hash(item.nch, slab)
-				s.gdn_milestones.unpin_slot(item.ckpt_id)
-				if !ok {
-					item_ok = false
-					eprintln('[scheduler] WARN: persist_slab_by_hash failed for nch=${item.nch} ckpt_id=${item.ckpt_id}')
-				}
-			} else {
-				item_ok = false
-				eprintln('[scheduler] WARN: gdn checkpoint slot unavailable for nch=${item.nch} ckpt_id=${item.ckpt_id}')
+		item_ok, transient_busy := s.flush_one_pending_disk_persist(item)
+		if transient_busy {
+			if item.retries < max_pending_disk_persist_retries {
+				item.retries++
+				s.pending_disk_persists << item
+				break
 			}
-		}
-		if exp_fn := s.on_export_kv_page {
-			for pi := 0; pi < item.chashes.len && pi < item.page_ids.len; pi++ {
-				ch := item.chashes[pi]
-				if ch != 0 && !s.pt.has_disk_page(ch) {
-					if payload := exp_fn(item.page_ids[pi]) {
-						if payload.len > 0 {
-							if s.pt.dual_stream_dma {
-								wrote := s.pt.put_disk_page_background(ch, payload) or {
-									item_ok = false
-									eprintln('[scheduler] WARN: put_disk_page_background failed for ch=${ch} page_id=${item.page_ids[pi]}: ${err}')
-									false
-								}
-								if !wrote {
-									item_ok = false
-									eprintln('[scheduler] WARN: put_disk_page_background deferred (busy) for ch=${ch} page_id=${item.page_ids[pi]}')
-								}
-							} else {
-								s.pt.put_disk_page(ch, payload) or {
-									item_ok = false
-									eprintln('[scheduler] WARN: put_disk_page failed for ch=${ch} page_id=${item.page_ids[pi]}: ${err}')
-								}
-							}
-						}
-					} else {
-						item_ok = false
-						eprintln('[scheduler] WARN: on_export_kv_page returned none for ch=${ch} page_id=${item.page_ids[pi]}')
-					}
-				}
-			}
+			eprintln('[scheduler] WARN: dropping pending disk persist after ${item.retries} retries for nch=${item.nch} ckpt_id=${item.ckpt_id}')
 		}
 		for nidx := 1; nidx < s.radix_tree.nodes.len; nidx++ {
 			if s.radix_tree.nodes[nidx].alive

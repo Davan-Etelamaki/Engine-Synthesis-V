@@ -1110,11 +1110,15 @@ fn test_pagetable_cow_snapshots_unpin_reclaim_disk_and_provenance() {
 		return
 	}
 	assert gmg.spilled_page_count() == 1
-	ok_rest := gmg.restore_device_page(5, unsafe { nil }, cuda.Stream{}) or {
-		assert false, 'restore_device_page failed: ${err}'
-		return
+	if _ := gmg.restore_device_page(5, unsafe { nil }, cuda.Stream{}) {
+		assert false, 'restore_device_page with nil dev_ptr must fail closed'
+	} else {
+		assert err.msg().contains('requires CUDA and non-nil dev_ptr for page 5')
 	}
-	assert ok_rest
+	assert gmg.spilled_page_count() == 1
+	assert gmg.active
+	restored_gmg := gmg.restore_all()
+	assert restored_gmg[5] == [u8(1), 2, 3, 4]
 	assert gmg.spilled_page_count() == 0
 	assert !gmg.active
 	miss_rest := gmg.restore_device_page(99, unsafe { nil }, cuda.Stream{}) or {

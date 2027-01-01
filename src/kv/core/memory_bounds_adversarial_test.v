@@ -214,7 +214,85 @@ fn test_sgf_orbital_and_run_deletion_fence_strict_bounds() {
 	}
 	assert fence.fenced_runs.len == codecs.run_deletion_fence_max_entries
 	assert fence.is_fenced('run_5999')
-	assert !fence.is_fenced('run_0')
+	assert fence.overflow_epochs == u64(6000 - codecs.run_deletion_fence_max_entries)
+
+	// Re-fencing moves run_0 to the tail of fence_order so overflow evicts run_1 instead.
+	mut rf := codecs.new_run_deletion_fence()
+	for i in 0 .. codecs.run_deletion_fence_max_entries {
+		rf.fence_run('r_${i}', i64(i + 1))
+	}
+	assert rf.overflow_epochs == 0
+	assert rf.fenced_runs.len == codecs.run_deletion_fence_max_entries
+	rf.fence_run('r_0', 999999)
+	assert rf.overflow_epochs == 0
+	assert rf.fence_count == u64(codecs.run_deletion_fence_max_entries)
+	assert rf.fenced_runs['r_0'] == 999999
+	rf.fence_run('r_overflow', 1000000)
+	assert rf.overflow_epochs == 1
+	assert rf.fenced_runs.len == codecs.run_deletion_fence_max_entries
+	assert rf.is_fenced('r_0')
+	assert rf.is_fenced('r_overflow')
+	assert !rf.is_fenced('r_1')
+
+	// EphemeralRunCache >4096 deletions rotate master key in-place and prevent resurrection.
+	mut cache := codecs.new_ephemeral_run_cache(1024 * 1024, 60)
+	defer {
+		cache.close()
+	}
+	secret := 'epoch-rotation-secret-32-bytes!!'.bytes()
+	t0 := i64(1_000_000_000_000)
+	assert cache.put_at('live-before', secret, 'tenant-r', 'live-payload'.bytes(), 60, false, t0) or {
+		panic(err)
+	}
+	assert cache.put_at('run_4096', secret, 'tenant-r', 'trigger-payload'.bytes(), 60, false, t0) or {
+		panic(err)
+	}
+	orig_master_ptr := cache.master_mmap
+	mut orig_master_bytes := []u8{len: cache.master_len}
+	unsafe {
+		p := &u8(orig_master_ptr)
+		for i in 0 .. cache.master_len {
+			orig_master_bytes[i] = p[i]
+		}
+	}
+	for i in 0 .. codecs.run_deletion_fence_max_entries {
+		_ = cache.fence_delete_run_at('run_${i}', t0 + i64(i + 1))
+	}
+	assert cache.epoch == 0
+	assert cache.fence.overflow_epochs == 0
+	assert cache.stats().fenced_runs == codecs.run_deletion_fence_max_entries
+	got_live := cache.get_at('live-before', secret, 'tenant-r', t0 + 5000) or {
+		panic('expected live-before to survive before overflow: ${err}')
+	}
+	assert got_live == 'live-payload'.bytes()
+	// 4097th deletion triggers epoch rotation, in-place key rotation, and full pre-epoch purge.
+	assert cache.fence_delete_run_at('run_4096', t0 + 10_000)
+	assert cache.epoch == 1
+	assert cache.fence.overflow_epochs == 1
+	assert cache.master_mmap == orig_master_ptr
+	mut new_master_bytes := []u8{len: cache.master_len}
+	unsafe {
+		p := &u8(cache.master_mmap)
+		for i in 0 .. cache.master_len {
+			new_master_bytes[i] = p[i]
+		}
+	}
+	assert new_master_bytes != orig_master_bytes
+	assert cache.stats().entries == 0
+	assert cache.stats().used_bytes == 0
+	assert cache.stats().fenced_runs == 1
+	assert cache.is_run_fenced('run_4096')
+	if _ := cache.get_at('live-before', secret, 'tenant-r', t0 + 10_001) {
+		assert false, 'pre-epoch live entry must be invalidated on epoch rotation'
+	}
+	if _ := cache.get_at('run_0', secret, 'tenant-r', t0 + 10_001) {
+		assert false, 'pre-overflow deleted run must never resurrect'
+	}
+	// Closed cache fails closed without mutating epoch or fence.
+	cache.close()
+	assert !cache.fence_delete_run_at('after-close', t0 + 20_000)
+	assert !cache.is_run_fenced('after-close')
+	assert cache.epoch == 1
 
 	tmp_dir := os.join_path(os.temp_dir(), 'es_mem_sgf_${os.getpid()}')
 	os.mkdir_all(tmp_dir) or { panic(err) }

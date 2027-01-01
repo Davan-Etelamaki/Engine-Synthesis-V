@@ -978,7 +978,7 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &infra.ForwardBatch, bsz i
 				if out_batch_cand_logits.len > 0 {
 					if m.cfg.cjk_head_block {
 						for r := 0; r < out_batch_cand_logits.len; r++ {
-							_ = dflash.apply_cached_cjk_head_block_candidates(mut out_batch_cand_logits[r], batch.candidate_token_ids)
+							_ = dflash.apply_cached_cjk_head_block_candidates_row(mut out_batch_cand_logits[r], batch.candidate_token_ids, batch.row_prompt_has_cjk, r)
 						}
 					}
 					out_cand_logits = out_batch_cand_logits[0].clone()
@@ -1015,7 +1015,7 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &infra.ForwardBatch, bsz i
 				if out_batch_cand_logits.len > 0 {
 					if m.cfg.cjk_head_block {
 						for r := 0; r < out_batch_cand_logits.len; r++ {
-							_ = dflash.apply_cached_cjk_head_block_candidates(mut out_batch_cand_logits[r], batch.candidate_token_ids)
+							_ = dflash.apply_cached_cjk_head_block_candidates_row(mut out_batch_cand_logits[r], batch.candidate_token_ids, batch.row_prompt_has_cjk, r)
 						}
 					}
 					out_cand_logits = out_batch_cand_logits[0].clone()

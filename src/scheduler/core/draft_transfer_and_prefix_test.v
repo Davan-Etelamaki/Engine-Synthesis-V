@@ -309,3 +309,88 @@ fn test_gpu_health_check_stall_should_log_edge_and_rate_limit() {
 	assert log4 && el4 >= 9.9 && el4 <= 10.1 && act4 == 2
 	assert probe.snapshot().stall_count == 2
 }
+
+struct DraftTransferSuffixProbe {
+mut:
+	draft_lens []int
+	reply_tok  u32 = 10
+}
+
+fn test_draft_transfer_suffix_failed_pair_suppression() {
+	mut pt := kv_core.new_page_table(16, 16, false, false)
+	mut st := store.new_mmap_store('', 2048)
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		max_batch_size:        4
+		page_size:             16
+		chunk_size:            64
+		draft_tokens:          4
+		hybrid_tokens:         4
+		mtp_draft_tokens:      0
+		gs_mmap_enabled:       false
+		suffix_replay_enabled: false
+	})
+	mut sa := new_scheduler(cs, unsafe { &st }, &pt)
+	for _ in 0 .. 5 {
+		sa.suffix_drafter.ingest([u32(10), 20, 30, 40, 50])
+		sa.suffix_drafter.ingest([u32(11), 21, 31, 41, 51])
+	}
+	mut probe := &DraftTransferSuffixProbe{
+		reply_tok: 20
+	}
+	sa.set_forward_fn(fn [mut probe] (r ForwardVerifyInput) !ForwardVerifyOutput {
+		if !r.is_prefill {
+			probe.draft_lens << r.draft_tokens.len
+		}
+		return ForwardVerifyOutput{
+			accepted_count: 0
+			next_token:     probe.reply_tok
+		}
+	})
+	j1 := sa.submit_request(SubmitReq{
+		prompt_tokens:  [u32(10), 20, 10]
+		max_new_tokens: 4
+		temperature:    0.7
+	}) or { panic(err) }
+	_ = sa.step_batch() or { panic(err) }
+	_ = sa.step_batch() or { panic(err) }
+	assert probe.draft_lens.len == 1 && probe.draft_lens[0] > 0
+	assert sa.failed_pairs.is_failed_pair(10, 20)
+	sa.preempt_job(j1) or { panic(err) }
+
+	probe.draft_lens.clear()
+	j2 := sa.submit_request(SubmitReq{
+		prompt_tokens:  [u32(10), 20]
+		max_new_tokens: 4
+		temperature:    0.7
+	}) or { panic(err) }
+	_ = sa.step_batch() or { panic(err) }
+	j2_idx := sa.find_job_idx(j2)
+	assert j2_idx >= 0 && sa.jobs[j2_idx].tokens.len == 2
+	_ = sa.step_batch() or { panic(err) }
+	assert probe.draft_lens.len == 1 && probe.draft_lens[0] == 0
+	sa.preempt_job(j2) or { panic(err) }
+
+	probe.draft_lens.clear()
+	probe.reply_tok = 21
+	j3 := sa.submit_request(SubmitReq{
+		prompt_tokens:  [u32(11), 21]
+		max_new_tokens: 4
+		temperature:    0.7
+	}) or { panic(err) }
+	_ = sa.step_batch() or { panic(err) }
+	_ = sa.step_batch() or { panic(err) }
+	assert probe.draft_lens.len == 1 && probe.draft_lens[0] > 0
+	sa.preempt_job(j3) or { panic(err) }
+
+	sa.reset_radix_cache()
+	probe.draft_lens.clear()
+	probe.reply_tok = 20
+	_ := sa.submit_request(SubmitReq{
+		prompt_tokens:  [u32(10), 20]
+		max_new_tokens: 4
+		temperature:    0.7
+	}) or { panic(err) }
+	_ = sa.step_batch() or { panic(err) }
+	_ = sa.step_batch() or { panic(err) }
+	assert probe.draft_lens.len == 1 && probe.draft_lens[0] > 0
+}

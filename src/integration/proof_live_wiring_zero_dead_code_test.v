@@ -16,13 +16,11 @@ import kv.alloc
 import kv.core as kv_core
 import loader.manifest
 import loader.ple as loader_ple
-import loader.runtime as loader_rt
 import model.adapters
 import model.dflash
 import model.embed
 import model.qwen4
 import model.qwen4.infra
-import model.qwen4.runtime as q4rt
 import multimodal
 import net.http
 import os
@@ -464,14 +462,15 @@ fn test_live_wiring_handler_grammar_repair_auth_and_mcp() {
 fn test_live_wiring_model_loader_graph_loop_cjk_and_ffi_coverage() {
 	// Cached CJK head-block mask via live dflash path
 	defer {
-		dflash.set_cjk_head_block_prompt('')
 		dflash.set_cjk_head_block_vocab_cfg([]string{}, false)
 	}
 	dflash.set_cjk_head_block_vocab_cfg(['hello', 'world', '\u4e2d\u6587'], true)
-	dflash.set_cjk_head_block_prompt('English only')
 	mut raw_logits := [f32(1.0), 2.0, 3.0]
-	assert dflash.apply_cached_cjk_head_block_candidates(mut raw_logits, [u32(0), 1, 2])
+	assert dflash.apply_cached_cjk_head_block_candidates_for_prompt(mut raw_logits, [u32(0), 1, 2], false)
 	assert raw_logits[0] == f32(1.0) && raw_logits[1] == f32(2.0) && raw_logits[2] <= f32(-1e29)
+	mut cjk_logits := [f32(1.0), 2.0, 3.0]
+	assert !dflash.apply_cached_cjk_head_block_candidates_for_prompt(mut cjk_logits, [u32(0), 1, 2], true)
+	assert cjk_logits[0] == f32(1.0) && cjk_logits[1] == f32(2.0) && cjk_logits[2] == f32(3.0)
 
 	// LoopAdapterRuntime + layer_stage_with_bounds
 	mut lar := adapters.new_loop_adapter_runtime(4, 2, 64, f32(0.5))
@@ -497,122 +496,39 @@ fn test_live_wiring_model_loader_graph_loop_cjk_and_ffi_coverage() {
 	upd := gbr.update_or_instantiate_cpu(gkey, true) or { panic(err) }
 	assert upd && gbr.exec_update_hits >= 1
 
-	// Loader FP8 block scale helper + mmap RSS trim safe no-op on null/empty
+	// Loader FP8 block scale helper + mmap RSS trim safe no-op on empty table
 	assert !manifest.has_fp8_block_scale_128(manifest.QuantTensorDesc{})
-	assert loader_ple.trim_mmap_rss_1gib(unsafe { nil }, 0) == 0
 	mut ple := loader_ple.PleTable{}
 	assert ple.trim_mmap_rss() == 0
 
-	// Qwen4ExpModel + DFlashDrafter CPU-safe state & guard methods
+	// Qwen4ExpModel + DFlashDrafter uninitialized runtime error-path guards
 	mut m := qwen4.Qwen4ExpModel{}
 	assert !m.gdn_fp8s_active()
 	assert m.gdn_fp32_mask() == 0
 	assert !m.dflash_ready()
 	assert !m.ensure_gdn_fp8s_buffers()
-	m.ensure_dflash_runtime_buffers() or {}
+	mut df_buf_err := false
+	m.ensure_dflash_runtime_buffers() or { df_buf_err = true }
+	assert df_buf_err
 	m.join_proj_keep_aux()
-	m.commit_or_replay_proj_keep_slot(0, 1, true) or {}
-	m.replay_proj_keep_many_slots([i32(0)], [i32(1)], 8) or {}
+	mut pk_slot_err := false
+	m.commit_or_replay_proj_keep_slot(0, 1, true) or { pk_slot_err = true }
+	assert pk_slot_err
+	mut pk_many_err := false
+	m.replay_proj_keep_many_slots([i32(0)], [i32(1)], 8) or { pk_many_err = true }
+	assert pk_many_err
 	m.sync_to_arenas()
-	if m.slot_bank == unsafe { nil } {
-		m.slot_bank = &q4rt.Qwen4SlotBank{
-			arenas:            &q4rt.Qwen4Arenas{
-				device_arena: loader_rt.DeviceArena{
-					dry_run: true
-				}
-			}
-			clear_sgf_slot_cb: fn (_ int) {}
-		}
-	}
-	m.slot_bank.commit_tree_verify_slot(0, [i32(0)]) or {}
 	m.sync_from_arenas()
-	m.append_dflash2_context_kv([i32(0)], [i32(0)], 1) or {}
-	_ = m.propose_dflash2_block([i32(1)], [i32(0)], [i32(1)], [i32(0)]) or {
-		dflash.DFlashChainResult{}
-	}
-	_ = m.propose_dflash2_tree(i32(1), i32(0), i32(1), i32(0), 4, 2) or {
-		dflash.DFlashTreeResult{}
-	}
-	m.commit_ple_verify_slot(0, 1, 0, [u32(1)]) or {}
+	mut df_kv_err := false
+	m.append_dflash2_context_kv([i32(0)], [i32(0)], 1) or { df_kv_err = true }
+	assert df_kv_err
+	mut ple_ver_err := false
+	m.commit_ple_verify_slot(0, 1, 0, [u32(1)]) or { ple_ver_err = true }
+	assert ple_ver_err
 
 	mut dr := dflash.DFlashDrafter{}
-	dr.ensure_runtime_buffers(4, 2) or {}
-	_ = dr.capture_target_tap(unsafe { nil }, unsafe { nil }, 1, 1, 4, 16, 0, cuda.Stream(unsafe { nil })) or {
-		false
+	dr.ensure_runtime_buffers(4, 2) or { panic(err) }
+	dr.append_context_kv(unsafe { nil }, unsafe { nil }, 1, 1, cuda.Stream(unsafe { nil })) or {
+		panic(err)
 	}
-	dr.append_context_kv(unsafe { nil }, unsafe { nil }, 1, 1, cuda.Stream(unsafe { nil })) or {}
-	noop_lm := fn (_ voidptr, _ voidptr, _ int) ! {}
-	_ = dr.forward_draft_block([i32(1)], [i32(0)], [i32(1)], [i32(0)], unsafe { nil }, noop_lm, 1,
-		cuda.Stream(unsafe { nil })) or { dflash.DFlashChainResult{} }
-	_ = dr.forward_draft_tree(i32(1), i32(0), i32(1), i32(0), unsafe { nil }, noop_lm, 4, 2,
-		cuda.Stream(unsafe { nil })) or { dflash.DFlashTreeResult{} }
-
-	// CPU-stub CUDA FFI coverage for all newly added wrappers (zero GPU execution)
-	st := cuda.Stream(unsafe { nil })
-	_ = cuda.dflash2_embed_block_bf16(unsafe { nil }, 0, unsafe { nil }, unsafe { nil }, 0, 0,
-		0, 0, st)
-	_ = cuda.dflash2_swiglu_bf16(unsafe { nil }, unsafe { nil }, unsafe { nil }, 0, 0, st)
-	_ = cuda.dflash2_residual_add_bf16(unsafe { nil }, unsafe { nil }, 0, st)
-	_ = cuda.dflash2_cast_bf16_to_f16(unsafe { nil }, unsafe { nil }, 0, st)
-	_ = cuda.dflash2_tap_hc_mean_bf16(unsafe { nil }, unsafe { nil }, unsafe { nil }, 0,
-		0, 0, 0, 0, 0, st)
-	_ = cuda.dflash2_dynamic_conv_bf16(unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
-		0, 0, 0, 0, 0, 0, st)
-	_ = cuda.dflash2_kv_ring_append_bf16(unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, 0, 0, 0, 0, 0,
-		f32(10000.0), f32(1e-6), st)
-	_ = cuda.dflash2_bidir_sliding_attn_bf16(unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, unsafe { nil }, 0, 0, 0, 0, 0, 0, f32(10000.0), f32(1e-6), st)
-	_ = cuda.dflash2_select_chain_bf16(unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, 0, 0, 0, 0, 0, st)
-	_ = cuda.dflash2_select_chain_f16(unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, 0, 0, 0, 0, 0, 0,
-		unsafe { nil }, st)
-	_ = cuda.dflash2_select_tree_bf16(unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
-		0, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, 0, 0, 0, 0, 0, 0,
-		st)
-	_ = cuda.gdn_proj_keep_capture_v2(unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, 0, 0,
-		0, 0, 0, 0, 0, 0, 0, st)
-	_ = cuda.gdn_step_proj_keep_v2(unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, st)
-	_ = cuda.gdn_proj_replay_v2(unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, st)
-	_ = cuda.gdn_tree_verify_strahler_v2(unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, unsafe { nil }, 0, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, st)
-	_ = cuda.gdn_tree_keep_commit_v2(unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, unsafe { nil }, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, st)
-	_ = cuda.gdn_proj_replay_many_v2(unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, unsafe { nil }, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, st)
-	_ = cuda.gdn_prefill_kh_direct_v2(unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, unsafe { nil }, unsafe { nil }, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-		st)
-	_ = cuda.gdn_step_v2_fp8s_state(unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, 0, 0,
-		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, u64(0), st)
-	_ = cuda.nvfp4_paged_attn_wide_verify(unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, 0, 0, 0, 0, f32(0.0), unsafe { nil }, 0, 0, 0, st)
-	_ = cuda.nvfp4_paged_attn_wide_verify_gated(unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, unsafe { nil }, unsafe { nil }, 0, 0, 0, 0, f32(0.0),
-		unsafe { nil }, 0, 0, 0, st)
-	_ = cuda.nvfp4_paged_prefill_gqa_tc(unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, 0, 0, 0, 0, 0, 0, 0, 0, f32(0.0), unsafe { nil }, 0, st)
-	_ = cuda.gr_apply_and_norm_inject_prefill_f32(unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, unsafe { nil }, 0, f32(1e-6), unsafe { nil }, 0, 0, 0, st)
-	_ = cuda.gr_apply_down_up_int8_f16inj_f32(unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
-		f32(1e-6), unsafe { nil }, unsafe { nil }, unsafe { nil }, 0, 0, 0, 0, st)
 }

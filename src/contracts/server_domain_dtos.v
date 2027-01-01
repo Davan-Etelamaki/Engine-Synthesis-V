@@ -329,6 +329,7 @@ pub:
 	want_logprobs       bool
 	top_logprobs        int
 	candidate_token_ids []u32
+	row_prompt_has_cjk  []bool
 	dry_run             bool
 	use_cuda_graph      bool = true
 	tree_parent_idx     []i32

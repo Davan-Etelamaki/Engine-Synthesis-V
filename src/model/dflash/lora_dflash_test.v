@@ -271,15 +271,12 @@ fn test_dflash_tap_cap_floor_and_block2_chaining_and_cjk_cache() {
 	assert logits[2] < f32(-1e20) && logits[3] < f32(-1e20)
 
 	// Prompt containing CJK bypasses head block; ASCII prompt enforces masking again.
-	set_cjk_head_block_prompt('请解释一下')
 	mut logits_cjk_prompt := [f32(1.0), 2.0, 3.0, 4.0, 5.0]
-	assert !apply_cached_cjk_head_block_candidates(mut logits_cjk_prompt, cand_ids)
+	assert !apply_cached_cjk_head_block_candidates_for_prompt(mut logits_cjk_prompt, cand_ids, true)
 	assert logits_cjk_prompt[2] == f32(3.0) && logits_cjk_prompt[3] == f32(4.0)
-	set_cjk_head_block_prompt('Explain this in English')
 	mut logits_en_prompt := [f32(1.0), 2.0, 3.0, 4.0, 5.0]
-	assert apply_cached_cjk_head_block_candidates(mut logits_en_prompt, cand_ids)
+	assert apply_cached_cjk_head_block_candidates_for_prompt(mut logits_en_prompt, cand_ids, false)
 	assert logits_en_prompt[2] < f32(-1e20) && logits_en_prompt[3] < f32(-1e20)
-	set_cjk_head_block_prompt('')
 	set_cjk_head_block_vocab_cfg([]string{}, true)
 
 	// 3-tier EOS resolution via DFlashDrafter.resolve_eos_tokens
@@ -343,6 +340,68 @@ fn test_dflash_cjk_cfg_metrics_and_ring_meta() {
 	mut logits_on := [f32(1.0), 3.0]
 	assert apply_cached_cjk_head_block_candidates(mut logits_on, [u32(0), 1])
 	assert logits_on[1] < f32(-1e20)
+	set_cjk_head_block_vocab_cfg([]string{}, false)
+
+	// Edge guards: empty row, bad_len carrying a blocked token ID, ASCII-only vocab,
+	// blocked token at id 0, OOB/negative-wrap cand_ids, and non-identity cand_ids.
+	set_cjk_head_block_vocab_cfg(['hello', 'world'], true)
+	mut ascii_only := [f32(1.0), 2.0]
+	assert !apply_cached_cjk_head_block_candidates_for_prompt(mut ascii_only, [u32(0), 1], false)
+	set_cjk_head_block_vocab_cfg(['hello', '你好'], true)
+	mut empty_row := []f32{}
+	assert !apply_cached_cjk_head_block_candidates_for_prompt(mut empty_row, []u32{}, false)
+	mut bad_len := [f32(1.0), 2.0]
+	assert !apply_cached_cjk_head_block_candidates_for_prompt(mut bad_len, [u32(1)], false)
+	assert bad_len[0] == f32(1.0) && bad_len[1] == f32(2.0)
+	mut oob_row := [f32(1.0), 2.0]
+	assert !apply_cached_cjk_head_block_candidates_for_prompt(mut oob_row, [u32(2), u32(0xffffffff)], false)
+	assert oob_row[0] == f32(1.0) && oob_row[1] == f32(2.0)
+	mut non_ident := [f32(3.0), 1.0]
+	assert apply_cached_cjk_head_block_candidates_for_prompt(mut non_ident, [u32(1), 0], false)
+	assert non_ident[0] < f32(-1e20) && non_ident[1] == f32(1.0)
+	set_cjk_head_block_vocab_cfg(['你好', 'hello'], true)
+	mut id0_row := [f32(3.0), 1.0]
+	assert apply_cached_cjk_head_block_candidates_for_prompt(mut id0_row, [u32(0), 1], false)
+	assert id0_row[0] < f32(-1e20) && id0_row[1] == f32(1.0)
+
+	// Concurrent mixed English and CJK requests must never interfere with each other.
+	set_cjk_head_block_vocab_cfg(['hello', '你好'], true)
+	n_threads := 8
+	per_iter := 64
+	mut threads := []thread bool{cap: n_threads}
+	for tid in 0 .. n_threads {
+		threads << spawn fn [tid, per_iter] () bool {
+			is_cjk := (tid % 2) == 1
+			for _ in 0 .. per_iter {
+				mut row := [f32(1.0), 3.0]
+				got := apply_cached_cjk_head_block_candidates_for_prompt(mut row, [u32(0), 1], is_cjk)
+				if is_cjk {
+					if got || row[1] != f32(3.0) {
+						return false
+					}
+				} else {
+					if !got || row[1] >= f32(-1e20) {
+						return false
+					}
+				}
+			}
+			return true
+		}()
+	}
+	for t in threads {
+		assert t.wait()
+	}
+
+	// Row dispatcher bounds: -1 and == len fall back to non-CJK masking; 0 uses [true].
+	mut row_neg := [f32(1.0), 3.0]
+	assert apply_cached_cjk_head_block_candidates_row(mut row_neg, [u32(0), 1], [true], -1)
+	assert row_neg[1] < f32(-1e20)
+	mut row_cjk := [f32(1.0), 3.0]
+	assert !apply_cached_cjk_head_block_candidates_row(mut row_cjk, [u32(0), 1], [true], 0)
+	assert row_cjk[1] == f32(3.0)
+	mut row_oob := [f32(1.0), 3.0]
+	assert apply_cached_cjk_head_block_candidates_row(mut row_oob, [u32(0), 1], [true], 1)
+	assert row_oob[1] < f32(-1e20)
 	set_cjk_head_block_vocab_cfg([]string{}, false)
 
 	mut df := DFlashDrafter{
@@ -659,5 +718,29 @@ fn test_dflash_layer_types_mixed_swa_full_fail_closed() {
 			return
 		}
 		assert d_ok.active
+	}
+}
+
+fn test_dflash_drafter_tap_and_draft_fail_closed_when_not_ready() {
+	mut dummy_f32 := f32(0.0)
+	mut dr := DFlashDrafter{}
+	no_lm := fn (_ voidptr, _ voidptr, _ int) ! {}
+	tapped := dr.capture_target_tap(&dummy_f32, voidptr(&dummy_f32), 1, 1, 1, 64, 0,
+		cuda.Stream(unsafe { nil })) or {
+		assert false, 'capture_target_tap should return false when not ready: ${err}'
+		return
+	}
+	assert !tapped
+	if _ := dr.forward_draft_block([i32(1)], [i32(0)], [i32(4)], [i32(4)], voidptr(&dummy_f32),
+		no_lm, 1, cuda.Stream(unsafe { nil })) {
+		assert false, 'forward_draft_block must fail closed when drafter is not GPU-ready'
+	} else {
+		assert err.msg().contains('drafter not GPU-ready'), 'unexpected error: ${err.msg()}'
+	}
+	if _ := dr.forward_draft_tree(i32(1), i32(0), i32(4), i32(4), voidptr(&dummy_f32), no_lm, 8,
+		2, cuda.Stream(unsafe { nil })) {
+		assert false, 'forward_draft_tree must fail closed when drafter is not GPU-ready'
+	} else {
+		assert err.msg().contains('drafter not GPU-ready'), 'unexpected error: ${err.msg()}'
 	}
 }

@@ -1033,7 +1033,6 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 	opts.set_cjk_head_block_vocab_fn = fn (vocab []string, raw string) {
 		dflash.set_cjk_head_block_vocab_cfg(vocab, cog_policy.parse_cjk_head_block_flag(raw, true) || cog_policy.cjk_head_block_enabled())
 	}
-	opts.set_cjk_head_block_prompt_fn = dflash.set_cjk_head_block_prompt
 	opts.load_eg2_fn = fn (model_dir string, pooling_mode string) !contracts.EmbeddingEnginePort {
 		eng := embed.load_embedding_gemma2(model_dir)!
 		mem_after, trimmed := sys.trigger_host_gc_and_malloc_trim()

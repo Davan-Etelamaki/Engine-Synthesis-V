@@ -12,10 +12,9 @@ import sys
 @[heap]
 struct CjkHeadBlockCache {
 pub mut:
-	mu          sync.Mutex
-	ready       bool
-	prompt_text string
-	blk         contracts.CjkHeadBlock
+	mu    sync.Mutex
+	ready bool
+	blk   contracts.CjkHeadBlock
 }
 
 const model_cjk_head_block_cache = &CjkHeadBlockCache{}
@@ -26,7 +25,6 @@ pub fn set_cjk_head_block_vocab_cfg(vocab_strs []string, enabled bool) {
 	defer { c.mu.unlock() }
 	if vocab_strs.len == 0 {
 		c.ready = false
-		c.prompt_text = ''
 		c.blk = contracts.CjkHeadBlock{}
 		return
 	}
@@ -36,60 +34,8 @@ pub fn set_cjk_head_block_vocab_cfg(vocab_strs []string, enabled bool) {
 	c.ready = enabled
 }
 
-pub fn set_cjk_head_block_prompt(prompt_text string) {
-	mut c := unsafe { model_cjk_head_block_cache }
-	c.mu.@lock()
-	defer { c.mu.unlock() }
-	c.prompt_text = prompt_text
-}
-
 pub fn apply_cached_cjk_head_block_candidates(mut row []f32, cand_ids []u32) bool {
-	if row.len == 0 || cand_ids.len != row.len {
-		return false
-	}
-	mut c := unsafe { model_cjk_head_block_cache }
-	c.mu.@lock()
-	if !c.ready || c.blk.blocked_count == 0 {
-		c.mu.unlock()
-		return false
-	}
-	blk := c.blk
-	prompt_text := c.prompt_text
-	c.mu.unlock()
-	if prompt_text.len > 0 && contracts.text_contains_cjk(prompt_text) {
-		return false
-	}
-	if !blk.should_apply(prompt_text) {
-		return false
-	}
-	mut is_identity := row.len == blk.vocab_size
-	if is_identity {
-		for ci, tid in cand_ids {
-			if int(tid) != ci {
-				is_identity = false
-				break
-			}
-		}
-	}
-	if is_identity {
-		mut applied := false
-		for id in blk.blocked_ids {
-			if id >= 0 && id < row.len {
-				row[id] = f32(-1e30)
-				applied = true
-			}
-		}
-		return applied
-	}
-	mut masked := false
-	for ci, tid in cand_ids {
-		id := int(tid)
-		if id >= 0 && id < blk.vocab_size && !blk.allowed_mask.is_allowed(id) {
-			row[ci] = f32(-1e30)
-			masked = true
-		}
-	}
-	return masked
+	return apply_cached_cjk_head_block_candidates_for_prompt(mut row, cand_ids, false)
 }
 
 pub fn (d &DFlashDrafter) resolve_eos_tokens(gen_config_eos []int, config_eos []int, vocab_strs []string) contracts.EosResolutionResult {

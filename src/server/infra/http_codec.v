@@ -852,6 +852,7 @@ pub mut:
 	on_keepalive      ?fn () bool
 	on_progress       ?fn (int, int, int) bool
 	guest_request     bool
+	prompt_has_cjk    bool
 	sys_stash_key     string
 	sys_prompt_tokens int
 }

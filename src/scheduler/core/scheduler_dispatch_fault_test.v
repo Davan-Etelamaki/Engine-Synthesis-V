@@ -9,6 +9,8 @@ import draft.control
 import draft.store
 import kv.core as kv_core
 import kv.gdn
+import os
+import storage
 
 @[heap]
 struct FaultHookState {
@@ -770,4 +772,293 @@ fn test_submit_request_partial_offloaded_prefix_drops_only_missing_node() {
 	assert jid > 0
 	assert sa.radix_tree.nodes[parent_idx].alive, 'present offloaded page 0 must stay alive'
 	assert !sa.radix_tree.nodes[leaf_idx].alive, 'missing offloaded page 1 must be dropped'
+}
+
+struct SuffixDraftProbe {
+mut:
+	draft_lens []int
+	reject_all bool
+	reply_tok  u32 = 20
+}
+
+fn test_flush_pending_disk_persistence_retry_and_drop() {
+	tmp_dir := os.join_path(os.temp_dir(), 'esv_sched_persist_retry_${os.getpid()}')
+	os.rmdir_all(tmp_dir) or {}
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	mut dt := storage.new_disk_tier(tmp_dir, 1)
+	defer {
+		dt.close_all()
+	}
+	mut sa, mut pt, mut st := new_fault_test_scheduler(16, 16, 4)
+	pt.attach_disk_tier(&dt)
+	pt.dual_stream_dma = true
+	sa.pt = &pt
+	sa.radix_tree.tier_pt = &pt
+	sa.store = unsafe { &st }
+	sa.set_milestone_hooks(
+		fn (slot int, gdn_dst voidptr, ple_dst voidptr) !([]i64, int) {
+			return [i64(slot)], 0
+		},
+		fn (slot int, gdn_src voidptr, ple_src voidptr, hist []i64, photon_len int) ! {},
+		6,
+		16,
+		8,
+	)
+	sa.gdn_milestones.attach_disk_tier(&dt)
+	for cid in [101, 102, 103, 104, 105] {
+		_ := sa.gdn_milestones.alloc_slot(cid, 8, []i64{}, 0) or { panic('alloc_slot ${cid} failed') }
+	}
+	sa.on_export_kv_page = fn (pid int) ![]u8 {
+		if pid == 99 {
+			return []u8{len: 1024 * 1024 + 1}
+		}
+		return [u8(1), 2, 3, 4]
+	}
+
+	// (a) Transient busy re-queues with retries++, breaks out of current pass, then succeeds.
+	sa.pending_disk_persists << PendingDiskPersist{
+		nch:      0x1111
+		ckpt_id:  101
+		page_ids: [1]
+		chashes:  [u64(0xa1)]
+	}
+	sa.pending_disk_persists << PendingDiskPersist{
+		nch:      0x2222
+		ckpt_id:  102
+		page_ids: [2]
+		chashes:  [u64(0xa2)]
+	}
+	dt.demand_reads_active = 1
+	assert sa.flush_pending_disk_persistence(2) == 0
+	assert sa.pending_disk_persists.len == 2
+	assert sa.pending_disk_persists[0].nch == 0x2222
+	assert sa.pending_disk_persists[1].nch == 0x1111
+	assert sa.pending_disk_persists[1].retries == 1
+	dt.demand_reads_active = 0
+	assert sa.flush_pending_disk_persistence(2) == 2
+	assert sa.pending_disk_persists.len == 0
+	assert pt.has_disk_page(u64(0xa1)) && pt.has_disk_page(u64(0xa2))
+
+	// (b) Exact retry boundary: retries == 2 re-queues to 3; retries == 3 drops.
+	sa.pending_disk_persists << PendingDiskPersist{
+		nch:      0x3333
+		ckpt_id:  103
+		page_ids: [3]
+		chashes:  [u64(0xa3)]
+		retries:  2
+	}
+	dt.demand_reads_active = 1
+	assert sa.flush_pending_disk_persistence(1) == 0
+	assert sa.pending_disk_persists.len == 1
+	assert sa.pending_disk_persists[0].retries == 3
+	assert sa.flush_pending_disk_persistence(1) == 0
+	assert sa.pending_disk_persists.len == 0
+
+	// (c) Permanent failure (missing milestone slot) drops even while demand_reads_active == 1.
+	sa.pending_disk_persists << PendingDiskPersist{
+		nch:      0x4444
+		ckpt_id:  99999
+		page_ids: [4]
+		chashes:  [u64(0xa4)]
+	}
+	assert sa.flush_pending_disk_persistence(1) == 0
+	assert sa.pending_disk_persists.len == 0
+
+	// (c2) Hard I/O error from put_disk_page_background (>1 MiB limit) drops without re-queue.
+	dt.demand_reads_active = 0
+	sa.pending_disk_persists << PendingDiskPersist{
+		nch:      0x5555
+		ckpt_id:  105
+		page_ids: [99]
+		chashes:  [u64(0xa5)]
+	}
+	assert sa.flush_pending_disk_persistence(1) == 0
+	assert sa.pending_disk_persists.len == 0
+
+	// (c3) Missing on_export_kv_page drops when chashes.len > 0, succeeds when chashes.len == 0.
+	sa.on_export_kv_page = none
+	sa.pending_disk_persists << PendingDiskPersist{
+		nch:      0x6666
+		ckpt_id:  104
+		page_ids: [5]
+		chashes:  [u64(0xa6)]
+	}
+	assert sa.flush_pending_disk_persistence(1) == 0
+	assert sa.pending_disk_persists.len == 0
+	sa.pending_disk_persists << PendingDiskPersist{
+		nch:     0x7777
+		ckpt_id: 104
+	}
+	assert sa.flush_pending_disk_persistence(1) == 1
+	assert sa.pending_disk_persists.len == 0
+
+	// (d) Mismatched lengths, ch==0 skip, empty export skip, and radix disk_persisted state.
+	mut exp_calls := [0]
+	sa.on_export_kv_page = fn [mut exp_calls] (pid int) ![]u8 {
+		exp_calls[0]++
+		if pid == 88 {
+			return []u8{}
+		}
+		return [u8(9), 8, 7, 6]
+	}
+	sa.pending_disk_persists << PendingDiskPersist{
+		nch:      0x8881
+		ckpt_id:  104
+		page_ids: [10]
+		chashes:  [u64(0xb1), u64(0xb2)]
+	}
+	assert sa.flush_pending_disk_persistence(1) == 1
+	assert exp_calls[0] == 1
+	assert pt.has_disk_page(u64(0xb1)) && !pt.has_disk_page(u64(0xb2))
+
+	exp_calls[0] = 0
+	sa.pending_disk_persists << PendingDiskPersist{
+		nch:      0x8882
+		ckpt_id:  104
+		page_ids: [77]
+		chashes:  [u64(0)]
+	}
+	assert sa.flush_pending_disk_persistence(1) == 1
+	assert exp_calls[0] == 0
+
+	exp_calls[0] = 0
+	sa.pending_disk_persists << PendingDiskPersist{
+		nch:      0x8883
+		ckpt_id:  104
+		page_ids: [88]
+		chashes:  [u64(0xb4)]
+	}
+	assert sa.flush_pending_disk_persistence(1) == 1
+	assert exp_calls[0] == 1 && !pt.has_disk_page(u64(0xb4))
+
+	p0 := pt.alloc_page(true) or { panic('alloc p0 failed') }
+	mut rtoks := []u32{len: 16}
+	for i in 0 .. 16 {
+		rtoks[i] = u32(71 + i)
+	}
+	r_idx, _ := sa.radix_tree.insert_prefix_with_state_tracked(rtoks, [p0], 16, 104, 0)
+	assert r_idx >= 1
+	rnch := sa.radix_tree.node_chained_hash(r_idx)
+	assert !sa.radix_tree.nodes[r_idx].disk_persisted
+	// Run perm_fail before rnch slab is persisted to DiskTier.
+	dt.demand_reads_active = 0
+	sa.pending_disk_persists << PendingDiskPersist{
+		nch:      rnch
+		ckpt_id:  99999
+		page_ids: [11]
+		chashes:  [u64(0xb6)]
+	}
+	assert sa.flush_pending_disk_persistence(1) == 0
+	assert !sa.radix_tree.nodes[r_idx].disk_persisted
+	dt.demand_reads_active = 1
+	sa.pending_disk_persists << PendingDiskPersist{
+		nch:      rnch
+		ckpt_id:  104
+		page_ids: [11]
+		chashes:  [u64(0xb5)]
+		retries:  3
+	}
+	assert sa.flush_pending_disk_persistence(1) == 0
+	assert !sa.radix_tree.nodes[r_idx].disk_persisted
+	sa.pending_disk_persists << PendingDiskPersist{
+		nch:      rnch
+		ckpt_id:  104
+		page_ids: [11]
+		chashes:  [u64(0xb5)]
+	}
+	assert sa.flush_pending_disk_persistence(1) == 0
+	assert !sa.radix_tree.nodes[r_idx].disk_persisted
+	dt.demand_reads_active = 0
+	assert sa.flush_pending_disk_persistence(1) == 1
+	assert sa.radix_tree.nodes[r_idx].disk_persisted
+}
+
+fn test_suffix_drafter_failed_pair_suppression() {
+	mut pt := kv_core.new_page_table(16, 16, false, false)
+	mut st := store.new_mmap_store('', 2048)
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		max_batch_size:        4
+		page_size:             16
+		chunk_size:            64
+		draft_tokens:          4
+		hybrid_tokens:         4
+		mtp_draft_tokens:      0
+		gs_mmap_enabled:       false
+		suffix_replay_enabled: false
+	})
+	mut sa := new_scheduler(cs, unsafe { &st }, &pt)
+	for _ in 0 .. 5 {
+		sa.suffix_drafter.ingest([u32(10), 20, 30, 40, 50])
+		sa.suffix_drafter.ingest([u32(11), 21, 31, 41, 51])
+	}
+	mut probe := &SuffixDraftProbe{
+		reject_all: true
+		reply_tok:  20
+	}
+	sa.set_forward_fn(fn [mut probe] (r ForwardVerifyInput) !ForwardVerifyOutput {
+		if !r.is_prefill {
+			probe.draft_lens << r.draft_tokens.len
+		}
+		return ForwardVerifyOutput{
+			accepted_count: if probe.reject_all { 0 } else { r.draft_tokens.len }
+			next_token:     probe.reply_tok
+		}
+	})
+
+	// Step A: accepted == 0 && proposed > 0 records trailing bigram (10, 20).
+	j1 := sa.submit_request(SubmitReq{
+		prompt_tokens:  [u32(10), 20, 10]
+		max_new_tokens: 4
+		temperature:    0.7
+	}) or { panic(err) }
+	_ = sa.step_batch() or { panic(err) }
+	_ = sa.step_batch() or { panic(err) }
+	assert probe.draft_lens.len == 1 && probe.draft_lens[0] > 0
+	assert sa.failed_pairs.is_failed_pair(10, 20)
+	assert !sa.failed_pairs.is_failed_pair(11, 21)
+	sa.preempt_job(j1) or { panic(err) }
+
+	// Step B: exact j.tokens.len == 2 boundary suppresses (10, 20).
+	probe.draft_lens.clear()
+	probe.reply_tok = 20
+	j2 := sa.submit_request(SubmitReq{
+		prompt_tokens:  [u32(10), 20]
+		max_new_tokens: 4
+		temperature:    0.7
+	}) or { panic(err) }
+	_ = sa.step_batch() or { panic(err) }
+	j2_idx := sa.find_job_idx(j2)
+	assert j2_idx >= 0 && sa.jobs[j2_idx].tokens.len == 2
+	_ = sa.step_batch() or { panic(err) }
+	assert probe.draft_lens.len == 1 && probe.draft_lens[0] == 0
+	sa.preempt_job(j2) or { panic(err) }
+
+	// Step C: different bigram (11, 21) at j.tokens.len == 2 is NOT suppressed.
+	probe.draft_lens.clear()
+	probe.reply_tok = 21
+	j3 := sa.submit_request(SubmitReq{
+		prompt_tokens:  [u32(11), 21]
+		max_new_tokens: 4
+		temperature:    0.7
+	}) or { panic(err) }
+	_ = sa.step_batch() or { panic(err) }
+	_ = sa.step_batch() or { panic(err) }
+	assert probe.draft_lens.len == 1 && probe.draft_lens[0] > 0
+	sa.preempt_job(j3) or { panic(err) }
+
+	// Step D: reset_radix_cache clears failed_pairs and restores (10, 20) proposal.
+	sa.reset_radix_cache()
+	assert !sa.failed_pairs.is_failed_pair(10, 20)
+	probe.draft_lens.clear()
+	probe.reply_tok = 20
+	_ := sa.submit_request(SubmitReq{
+		prompt_tokens:  [u32(10), 20]
+		max_new_tokens: 4
+		temperature:    0.7
+	}) or { panic(err) }
+	_ = sa.step_batch() or { panic(err) }
+	_ = sa.step_batch() or { panic(err) }
+	assert probe.draft_lens.len == 1 && probe.draft_lens[0] > 0
 }

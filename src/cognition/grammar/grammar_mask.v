@@ -1057,10 +1057,10 @@ pub fn compile_template_mask_words(ctrl &DynamicTemplateController, fsm &dfa.Jso
 }
 
 // compile_active_mask_words returns packed []u32 bitmask words whenever the controller
-// is active on JSON syntax (including token 0 before fast-forward and optional-key selection),
-// or an empty slice when inactive/complete/XML.
+// is active on JSON or Qwen XML syntax (including token 0 before fast-forward and optional-key selection),
+// or an empty slice when inactive or complete.
 pub fn compile_active_mask_words(ctrl &DynamicTemplateController, vocab []string) []u32 {
-	if !ctrl.active || ctrl.complete || ctrl.active_syntax == .qwen_xml {
+	if !ctrl.active || ctrl.complete {
 		return []u32{}
 	}
 	empty_fsm := dfa.new_json_grammar_fsm()

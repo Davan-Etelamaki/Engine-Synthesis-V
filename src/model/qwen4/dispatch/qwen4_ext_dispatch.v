@@ -693,17 +693,31 @@ pub fn ext_dispatch_ncm_vq(args &ExtNcmVqArgs, stream cuda.Stream) int {
 	return 0
 }
 
+fn query_live_ext_runtime_plan(seq_len i32, head_dim i32) !ExtRuntimePlan {
+	dev_id := cuda.current_device()!
+	sm_maj, sm_min := cuda.device_compute_capability(dev_id)!
+	sm_count := cuda.device_multi_processor_count(dev_id)!
+	return ext_select_runtime_plan(i32(sm_maj), i32(sm_min), i32(sm_count), seq_len, head_dim)
+}
+
 // ext_init_warmup performs startup SKU tuning plan resolution and FP8 W8A8
 // cublasLt cache warmup when CUDA is active.
 pub fn ext_init_warmup(ctx &DispatchCtx) ExtRuntimePlan {
 	dims := ctx.dims
 	head_dim := if dims.head_dim > 0 { i32(dims.head_dim) } else { i32(128) }
-	plan := ext_select_runtime_plan(12, 0, 170, 4096, head_dim)
-	if !ctx.dry_run && cuda.is_cuda_enabled() {
-		rc_warm := cuda.fp8_w8a8_warmup_cache(ctx.streams.compute)
-		if rc_warm != 0 {
-			eprintln('qwen4_ext_dispatch.v: fp8_w8a8_warmup_cache failed: rc=${rc_warm}')
-		}
+	if ctx.dry_run {
+		return ExtRuntimePlan{}
+	}
+	if !cuda.is_cuda_enabled() {
+		return ExtRuntimePlan{}
+	}
+	plan := query_live_ext_runtime_plan(4096, head_dim) or {
+		eprintln('qwen4_ext_dispatch.v: live CUDA device query failed during warmup: ${err}')
+		return ExtRuntimePlan{}
+	}
+	rc_warm := cuda.fp8_w8a8_warmup_cache(ctx.streams.compute)
+	if rc_warm != 0 {
+		eprintln('qwen4_ext_dispatch.v: fp8_w8a8_warmup_cache failed: rc=${rc_warm}')
 	}
 	return plan
 }
@@ -715,7 +729,9 @@ pub fn ext_step_dispatch(ctx &DispatchCtx, rows int, seq_len int, is_prefill boo
 	dims := ctx.dims
 	head_dim := if dims.head_dim > 0 { i32(dims.head_dim) } else { i32(128) }
 	eff_seq := if seq_len > 0 { i32(seq_len) } else { i32(1) }
-	plan := ext_select_runtime_plan(12, 0, 170, eff_seq, head_dim)
+	plan := query_live_ext_runtime_plan(eff_seq, head_dim) or {
+		return error('qwen4_ext_dispatch.v: live CUDA device query failed: ${err}')
+	}
 	if plan.sm_arch > 0 && plan.backend_cap.backend != .cuda {
 		eprintln('qwen4_ext_dispatch.v: selected backend ${plan.backend_cap.arch_tag} is not CUDA; skipping CUDA ext dispatch')
 		return

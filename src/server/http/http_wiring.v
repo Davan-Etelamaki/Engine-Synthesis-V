@@ -506,7 +506,6 @@ fn bind_heap_component_callbacks(mut sec_st security.AuthSecurityState, mut infr
 	oai_st.prepare_server_tools_and_guards_fn = fn [mut wt_ref] (mut req_map map[string]json2.Any, call_type string, path string) {
 		wt_ref.prepare_server_tools_and_guards(mut req_map, call_type, path)
 	}
-	oai_st.set_cjk_head_block_prompt_fn = opts.set_cjk_head_block_prompt_fn
 	oai_st.tool_parser_hooks = opts.tool_parser_hooks
 	oai_st.new_job_capture_fn = fn () openai.OpenAiJobCaptureHandle {
 		mut cap := &JobCapture{}

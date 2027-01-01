@@ -49,6 +49,7 @@ endif
 ifeq ($(strip $(CCACHE_TEMPDIR)),)
 export CCACHE_TEMPDIR := /tmp/es_ccache_tmp_$(USER_ID)
 endif
+_es_tmpdirs_init := $(shell mkdir -p "$(TMPDIR)" "$(CCACHE_TEMPDIR)")
 endif
 
 DETECTED_GPU_ARCH := $(shell \
@@ -209,11 +210,11 @@ _es_v_stamp_init := $(shell mkdir -p build; \
 	upd "$(V_SRCS_LIST_SHA)" "$(V_SRCS_SHA_VAL)")
 
 bin/prod-pcc: tools/prod_pcc/*.v $(V_FLAGS_STAMP)
-	@mkdir -p bin "$(V_CACHE_DIR)"
+	@mkdir -p bin "$(V_CACHE_DIR)" $(if $(strip $(TMPDIR)),"$(TMPDIR)",) $(if $(strip $(CCACHE_TEMPDIR)),"$(CCACHE_TEMPDIR)",)
 	@tmp="$@.tmp.$$$$"; trap 'rm -f "$$tmp"' EXIT INT TERM; V3CACHE="$(V_CACHE_DIR)" $(V) -prod -cc $(V_PROD_CC) -no-prod-options -cflags "$(strip $(V_PROD_OPT) $(V_PROD_WARN_FLAG) $(V_PROD_ARCH_FLAG) $(HOST_HARDEN_CFLAGS) $(CC_LLD_FLAG) $(HOST_HARDEN_LDFLAGS))" -o "$$tmp" tools/prod_pcc && mv -Tf "$$tmp" $@
 
 $(OUT_BIN): $(V_SRCS) $(ES_KERNEL_HDRS) $(CPU_KERNEL_SRCS) $(CPU_KERNEL_HDRS) v.mod $(SRC_C_HDRS) $(REF_CUDA_HDRS) $(V_FLAGS_STAMP) src/server/admin/admin_assets.v bin/prod-pcc | bin/libes_kernels.so
-	@mkdir -p bin "$(V_CACHE_DIR)" "$(V_CACHE_DIR)/cproj_cache"
+	@mkdir -p bin "$(V_CACHE_DIR)" "$(V_CACHE_DIR)/cproj_cache" $(if $(strip $(TMPDIR)),"$(TMPDIR)",) $(if $(strip $(CCACHE_TEMPDIR)),"$(CCACHE_TEMPDIR)",)
 	@if [ -d "$(V_CACHE_DIR)" ]; then \
 		find "$(V_CACHE_DIR)" -maxdepth 1 -type d -name 'cproj.*' -mmin +60 -exec rm -rf {} + 2>/dev/null || :; \
 	fi; \

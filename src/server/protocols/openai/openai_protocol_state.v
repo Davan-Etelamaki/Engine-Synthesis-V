@@ -202,7 +202,6 @@ pub mut:
 	stream_scheduled_request_opts_fn  fn (string, &contracts.SamplerParams, contracts.LoopDecision, bool, string, string, &infra.RequestForwardExtras, fn (int) bool, fn (contracts.StreamDelta) bool) (int, int, int, int, string, int)                                                                                                = unsafe { nil }
 	stream_scheduled_request_with_cache_fn fn (string, &contracts.SamplerParams, contracts.LoopDecision, bool, string, string, &infra.RequestForwardExtras, fn (int) bool, fn (contracts.StreamDelta) bool) (int, int, int, int, string, int, string, int)                                                                               = unsafe { nil }
 	new_job_capture_fn                fn () OpenAiJobCaptureHandle                                                                                                                                                                                                                                                                      = unsafe { nil }
-	set_cjk_head_block_prompt_fn      fn (string)                                                                                                                                                                                                                                                                                       = unsafe { nil }
 	tool_parser_hooks                 infra.ToolParserHooks
 	cognition_ops                     contracts.CognitionProtocolHooks
 	canonicalize_tools_fn             fn ([]tokenizer.ChatTool) []tokenizer.ChatTool                                                                                                                                                                                                                                                    = unsafe { nil }
@@ -256,12 +255,6 @@ fn (ctx &OpenAiProtocolState) new_job_capture() OpenAiJobCaptureHandle {
 		return ctx.new_job_capture_fn()
 	}
 	return OpenAiJobCaptureHandle{}
-}
-
-fn (ctx &OpenAiProtocolState) set_cjk_head_block_prompt(prompt string) {
-	if ctx.set_cjk_head_block_prompt_fn != unsafe { nil } {
-		ctx.set_cjk_head_block_prompt_fn(prompt)
-	}
 }
 
 fn (ctx &OpenAiProtocolState) metrics_snapshot() OpenAiMetricsSnapshot {

@@ -616,6 +616,7 @@ pub fn build_batch_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref schedu
 		if mdl.ephemeral_patch.active {
 			mdl.ephemeral_patch.clear()
 		}
+		row_cjk := elig_states.map(it.prompt_has_cjk)
 		res := mdl.forward_step(&contracts.ForwardBatch{
 			token_ids:           fwd_state.batch_toks_scratch
 			positions:           fwd_state.batch_pos_scratch
@@ -636,6 +637,7 @@ pub fn build_batch_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref schedu
 			freq_penalty:        f32(0.0)
 			pres_penalty:        f32(0.0)
 			candidate_token_ids: union_cands
+			row_prompt_has_cjk:  row_cjk
 			rng_seed:            batch_seed
 			row_samplers:        row_samplers
 			dry_run:             is_dry

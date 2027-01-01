@@ -742,7 +742,8 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg &config.RuntimeConfig) ![]StepO
 				vtail_cap := if eff_replay_max >= 31 { 31 } else { 15 }
 				draft_tokens = replay.splice_virtual_tail_suffix(j.tokens, draft_tokens, &j.sam, vtail_cap)
 			}
-			if !fixed_greedy && !is_dflash && sm.draft.len == 0 && gs_cand.len == 0 && draft_tokens.len == 0 {
+			if !fixed_greedy && !is_dflash && sm.draft.len == 0 && gs_cand.len == 0 && draft_tokens.len == 0
+				&& !(j.tokens.len >= 2 && s.failed_pairs.is_failed_pair(j.tokens[j.tokens.len - 2], j.tokens[j.tokens.len - 1])) {
 				st_cand := s.suffix_drafter.draft(j.tokens, cfg.hybrid_tokens, 0.5)
 				if st_cand.len > 0 {
 					replace_u32_slice(mut draft_tokens, st_cand)
@@ -1387,9 +1388,6 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg &config.RuntimeConfig) ![]StepO
 				}
 				if accepted == 0 && proposed > 0 && j.tokens.len >= 2 {
 					s.failed_pairs.record_failed_pair(j.tokens[j.tokens.len - 2], j.tokens[j.tokens.len - 1])
-				}
-				if j.tokens.len >= 2 && s.failed_pairs.is_failed_pair(j.tokens[j.tokens.len - 2], j.tokens[j.tokens.len - 1]) {
-					// Already recorded in negative ring; skip duplicate suffix re-proposal.
 				}
 				if s.cohort_bandit.arms.len > 0 {
 					ctx_x := [

@@ -818,16 +818,13 @@ fn test_proof_loop_pass_pool_slot_isolation_and_live_prep() {
 
 	// Cached CJK head-block applies on Latin prompts and bypasses on CJK prompts.
 	defer {
-		dflash.set_cjk_head_block_prompt('')
 		dflash.set_cjk_head_block_vocab_cfg([]string{}, false)
 	}
 	dflash.set_cjk_head_block_vocab_cfg(['hello', '世界', 'world'], true)
-	dflash.set_cjk_head_block_prompt('hello world')
 	mut l_latin := [f32(1.0), 5.0, 2.0]
-	assert dflash.apply_cached_cjk_head_block_candidates(mut l_latin, [u32(0), 1, 2]) == true
+	assert dflash.apply_cached_cjk_head_block_candidates_for_prompt(mut l_latin, [u32(0), 1, 2], contracts.text_contains_cjk('hello world')) == true
 	assert l_latin[0] == f32(1.0) && l_latin[1] < f32(-1e20) && l_latin[2] == f32(2.0)
-	dflash.set_cjk_head_block_prompt('你好世界')
 	mut l_cjk := [f32(1.0), 5.0, 2.0]
-	assert dflash.apply_cached_cjk_head_block_candidates(mut l_cjk, [u32(0), 1, 2]) == false
+	assert dflash.apply_cached_cjk_head_block_candidates_for_prompt(mut l_cjk, [u32(0), 1, 2], contracts.text_contains_cjk('你好世界')) == false
 	assert l_cjk[1] == f32(5.0)
 }

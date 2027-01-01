@@ -351,6 +351,27 @@ fn test_ext_runtime_plan_and_cpu_sampler() {
 	assert plan.decode_wave_target >= 192
 	assert plan.swa_4warp_smem_bytes > 0 && plan.swa_4warp_smem_bytes <= 38144
 
+	// Non-sm_120 SKUs must resolve to their actual SM architecture (never sm_120).
+	plan_89 := dispatch.ext_select_runtime_plan(8, 9, 128, 4096, 128)
+	assert plan_89.sm_arch == 89 && plan_89.sm_arch < 120
+	plan_87 := dispatch.ext_select_runtime_plan(8, 7, 16, 4096, 128)
+	assert plan_87.sm_arch == 87 && plan_87.sm_arch < 120
+
+	// Live compute-capability query rejects negative device IDs and matches build mode.
+	if _, _ := cuda.device_compute_capability(-1) {
+		assert false, 'device_compute_capability(-1) must fail closed'
+	}
+	if cuda.is_cuda_enabled() {
+		sm_maj, sm_min := cuda.device_compute_capability(0) or {
+			panic('device_compute_capability(0) failed: ${err}')
+		}
+		assert sm_maj > 0 && sm_min >= 0
+	} else {
+		if _, _ := cuda.device_compute_capability(0) {
+			assert false, 'device_compute_capability(0) must fail closed when CUDA is disabled'
+		}
+	}
+
 	logits := [f32(0.5), 2.25, -1.0, 1.75]
 	tok_greedy, score := cpu.ext_cpu_sample_logits(logits, 0.0, 0, 1.0, 0.0, 0.5)
 	assert tok_greedy == 1

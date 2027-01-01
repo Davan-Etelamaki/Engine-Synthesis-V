@@ -578,11 +578,28 @@ pub fn (s &Scheduler) active_slot_capacity() int {
 // the resize to both the backend hook (if wired) and gdn_mgr.
 pub fn (mut s Scheduler) evaluate_dynamic_slots(waiting_jobs int, free_kv_pages int, nvml telemetry.NvmlSample, free_ram_bytes u64, total_ram_bytes u64) DynamicSlotDecision {
 	mut active_jobs := 0
+	mut max_seq_len := 0
 	for j in s.jobs {
 		if !j.finished && !j.cancelled && !j.faulted {
 			active_jobs++
+			if j.seq_len > max_seq_len {
+				max_seq_len = j.seq_len
+			}
 		}
 	}
+	mut ps := 256
+	mut chunk_sz := 0
+	if s.cfg_store != unsafe { nil } {
+		rcfg := s.cfg_store.snapshot()
+		if rcfg.page_size > 0 {
+			ps = rcfg.page_size
+		}
+		if rcfg.chunk_size > 0 {
+			chunk_sz = rcfg.chunk_size
+		}
+	}
+	est_tokens := if active_jobs > 0 && max_seq_len > 0 { max_seq_len } else { chunk_sz }
+	pages_per_slot := if est_tokens > 0 { (est_tokens + ps - 1) / ps + 1 } else { 1 }
 	mut free_vram := u64(0)
 	mut total_vram := u64(0)
 	if nvml.available && nvml.vram_total_mib > 0 {
@@ -599,7 +616,7 @@ pub fn (mut s Scheduler) evaluate_dynamic_slots(waiting_jobs int, free_kv_pages 
 		free_ram_bytes:   free_ram_bytes
 		total_ram_bytes:  total_ram_bytes
 		free_kv_pages:    free_kv_pages
-		pages_per_slot:   1
+		pages_per_slot:   pages_per_slot
 	}
 	return s.apply_dynamic_slot_snapshot(snap)
 }

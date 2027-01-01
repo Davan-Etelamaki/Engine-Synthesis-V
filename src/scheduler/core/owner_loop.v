@@ -1130,10 +1130,13 @@ fn (mut o OwnerLoop) run() {
 		mut tail_done := 0
 		for unsafe { o.sched.pending_disk_persists.len > 0 } && o.budget.can_run_tail_step(tail_done) {
 			t_tail := time.sys_mono_now()
-			unsafe { o.sched.flush_pending_disk_persistence(1) }
+			flushed := unsafe { o.sched.flush_pending_disk_persistence(1) }
 			tail_done++
 			o.budget.tail_steps_run++
 			o.budget.consume_us((time.sys_mono_now() - t_tail) / 1_000)
+			if flushed == 0 {
+				break
+			}
 		}
 	}
 	// Shutdown: publish closed_flag and wait for in-flight senders before drain/close.

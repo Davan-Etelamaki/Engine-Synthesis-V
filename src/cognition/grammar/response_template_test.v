@@ -1290,3 +1290,52 @@ fn test_qwen_xml_compile_template_mask_enforces_tags_and_types() {
 		assert unk_split.is_allowed(1)
 	}
 }
+
+fn test_qwen_xml_direct_vs_cached_mask_parity() {
+	tools_json := '[
+		{
+			"type": "function",
+			"function": {
+				"name": "set_alarm",
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"hour": { "type": "integer" },
+						"label": { "type": "string" }
+					},
+					"required": ["hour", "label"]
+				}
+			}
+		}
+	]'
+	mut ctrl := new_dynamic_template_controller(parse_tools_to_templates(tools_json))
+	vocab := ['\n<parameter=hour>\n', '<parameter=wrong>\n', '7', 'abc',
+		'\n</parameter>', '</parameter>\n</function>\n</tool_call>',
+		'</parameter>\n</tool_call>', '</parameter>\n</function>\ngarbage',
+		'wake up', '<function=evil>']
+	vsig := u64(0x123456789abcdef0)
+	assert ctrl.on_text_emitted('<tool_call>\n<function=set_alarm>') == 'set_alarm'
+	assert ctrl.active_syntax == .qwen_xml
+
+	// 1. Open/pending tag state: cache key stays empty and cached == direct.
+	assert canonical_mask_cache_key(&ctrl, vsig) == ''
+	open_direct := compile_active_mask_words(&ctrl, vocab)
+	open_cached := compile_active_mask_words_cached_sig(&ctrl, vocab, vsig)
+	assert open_direct.len > 0 && open_direct == open_cached
+
+	// 2. Closing tag state after integer value: cached == direct.
+	assert ctrl.next_fast_forward_chunk() == '\n<parameter=hour>\n'
+	ctrl.advance_after_model_token('7')
+	assert canonical_mask_cache_key(&ctrl, vsig) == ''
+	close_direct := compile_active_mask_words(&ctrl, vocab)
+	close_cached := compile_active_mask_words_cached_sig(&ctrl, vocab, vsig)
+	assert close_direct.len > 0 && close_direct == close_cached
+	ctrl.advance_after_model_token('\n</parameter>')
+
+	// 3. Active string parameter state: cached == direct.
+	assert ctrl.next_fast_forward_chunk() == '\n<parameter=label>\n'
+	assert canonical_mask_cache_key(&ctrl, vsig) == ''
+	str_direct := compile_active_mask_words(&ctrl, vocab)
+	str_cached := compile_active_mask_words_cached_sig(&ctrl, vocab, vsig)
+	assert str_direct.len > 0 && str_direct == str_cached
+}

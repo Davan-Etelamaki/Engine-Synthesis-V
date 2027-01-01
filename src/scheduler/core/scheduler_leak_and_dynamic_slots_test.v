@@ -1430,3 +1430,63 @@ fn test_owner_loop_admission_preemption_and_typed_submit_rejections() {
 	assert 0 in rt_gen.snapshots && rt_gen.snapshots[0].prefix_len == 42, 'fresh slot_gen snapshot for slot 0 must survive stale eviction drain'
 	assert 1 !in rt_gen.snapshots && 1 !in rt_gen.snapshot_gen, 'stale evicted slot 1 snapshot must be cleared'
 }
+
+fn test_evaluate_dynamic_slots_uses_real_pages_per_slot() {
+	mut pt := kv_core.new_page_table(64, 256, false, false)
+	mut st := store.new_mmap_store('', 1024)
+	mut cfg_store := config.new_config_store(config.RuntimeConfig{
+		max_batch_size:              2
+		max_seq_len:                 4096
+		page_size:                   256
+		chunk_size:                  512
+		swarm_dynamic_batch_enabled: true
+	})
+	mut sched := new_scheduler(cfg_store, unsafe { &st }, &pt)
+	sched.configure_dynamic_slots(DynamicSlotConfig{
+		enabled:             true
+		min_slots:           1
+		warm_baseline_slots: 1
+		idle_cooldown_steps: 3
+		vram_reserve_bytes:  u64(1) * 1024 * 1024 * 1024
+		ram_reserve_bytes:   u64(1) * 1024 * 1024 * 1024
+		bytes_per_slot_vram: u64(128) * 1024 * 1024
+		bytes_per_slot_ram:  u64(16) * 1024 * 1024
+		pressure_high_water: 0.85
+	})
+	nvml_ok := telemetry.NvmlSample{
+		available:      true
+		vram_used_mib:  1024
+		vram_total_mib: 65536
+	}
+	ram_free := u64(64) * 1024 * 1024 * 1024
+	ram_tot := u64(128) * 1024 * 1024 * 1024
+
+	// active_jobs == 0 uses chunk_size=512 -> pages_per_slot = (512+255)/256+1 = 3.
+	d0_8 := sched.evaluate_dynamic_slots(6, 8, nvml_ok, ram_free, ram_tot)
+	assert d0_8.action == .scale_up && d0_8.new_capacity == 4
+	sched.dynamic_slots.active_slot_capacity = 2
+	d0_9 := sched.evaluate_dynamic_slots(6, 9, nvml_ok, ram_free, ram_tot)
+	assert d0_9.action == .scale_up && d0_9.new_capacity == 5
+
+	// active_jobs == 1 with seq_len=256 -> (256+255)/256+1 = 2; free=4 -> +2 => 4.
+	sched.dynamic_slots.active_slot_capacity = 2
+	sched.jobs << Job{
+		id:       1
+		gdn_slot: -1
+		seq_len:  256
+	}
+	d1_256 := sched.evaluate_dynamic_slots(5, 4, nvml_ok, ram_free, ram_tot)
+	assert d1_256.action == .scale_up && d1_256.new_capacity == 4
+
+	// Exact boundary seq_len=257 -> (257+255)/256+1 = 3; free=4 -> +1 => 3.
+	sched.dynamic_slots.active_slot_capacity = 2
+	sched.jobs[0].seq_len = 257
+	d1_257 := sched.evaluate_dynamic_slots(5, 4, nvml_ok, ram_free, ram_tot)
+	assert d1_257.action == .scale_up && d1_257.new_capacity == 3
+
+	// Multi-page seq_len=1024 -> (1024+255)/256+1 = 5; free=9 -> +1 => 3.
+	sched.dynamic_slots.active_slot_capacity = 2
+	sched.jobs[0].seq_len = 1024
+	d1_1024 := sched.evaluate_dynamic_slots(5, 9, nvml_ok, ram_free, ram_tot)
+	assert d1_1024.action == .scale_up && d1_1024.new_capacity == 3
+}

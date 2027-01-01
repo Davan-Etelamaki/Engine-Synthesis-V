@@ -455,6 +455,30 @@ pub fn device_multi_processor_count(device_id int) !int {
 	}
 }
 
+pub fn device_compute_capability(device_id int) !(int, int) {
+	if device_id < 0 {
+		return error('device_id must be non-negative, got ${device_id}')
+	}
+	$if cuda ? {
+		mut major := 0
+		mut minor := 0
+		rc_maj := C.cudaDeviceGetAttribute(&major, 75, device_id) // cudaDevAttrComputeCapabilityMajor
+		if rc_maj != 0 {
+			return error('cudaDeviceGetAttribute(ComputeCapabilityMajor) failed: rc=${rc_maj}')
+		}
+		rc_min := C.cudaDeviceGetAttribute(&minor, 76, device_id) // cudaDevAttrComputeCapabilityMinor
+		if rc_min != 0 {
+			return error('cudaDeviceGetAttribute(ComputeCapabilityMinor) failed: rc=${rc_min}')
+		}
+		if major <= 0 || minor < 0 {
+			return error('invalid CUDA compute capability ${major}.${minor} on device ${device_id}')
+		}
+		return major, minor
+	} $else {
+		return error('CUDA disabled')
+	}
+}
+
 pub fn device_default_mem_pool(device_id int) !MemPool {
 	if device_id < 0 {
 		return error('device_default_mem_pool requires non-negative device_id, got ${device_id}')

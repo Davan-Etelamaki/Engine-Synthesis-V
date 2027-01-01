@@ -292,11 +292,14 @@ pub fn (mut m NemoChonkEngine) run_nemochonk_forward(batch &infra.ForwardBatch) 
 	if batch.token_ids.len == 0 {
 		return error('run_nemochonk_forward requires at least 1 token')
 	}
-	if batch.dry_run || !cuda.is_cuda_enabled() {
+	if batch.dry_run {
 		return infra.ForwardResult{
 			next_tokens:      [batch.token_ids[batch.token_ids.len - 1]]
 			candidate_logits: []f32{}
 		}
+	}
+	if !cuda.is_cuda_enabled() {
+		return error('run_nemochonk_forward requires CUDA (non-dry-run)')
 	}
 	bsz := if batch.slot_ids.len > 0 { batch.slot_ids.len } else { 1 }
 	rows := i32(batch.token_ids.len)

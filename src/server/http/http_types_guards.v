@@ -56,7 +56,6 @@ pub mut:
 	cjk_head_block_enabled       bool
 	cjk_head_block_raw           string
 	set_cjk_head_block_vocab_fn  fn ([]string, string) = unsafe { nil }
-	set_cjk_head_block_prompt_fn fn (string)           = unsafe { nil }
 	// cookie_secure adds the `Secure` attribute to the admin session cookie
 	// minted by POST /admin/session. The listener itself is plaintext HTTP and
 	// expects TLS termination at a reverse proxy, so this is opt-in via
@@ -189,6 +188,7 @@ pub mut:
 	logprobs                []infra.TokenLogprob
 	prompt_logprobs         []infra.TokenLogprob
 	candidate_token_ids     []u32
+	prompt_has_cjk          bool
 	candidate_logits        []f32
 	min_tokens              int
 	n_branches              int = 1

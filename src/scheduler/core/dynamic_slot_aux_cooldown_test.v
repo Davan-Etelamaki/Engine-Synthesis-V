@@ -987,3 +987,72 @@ fn test_bounded_resident_ram_pressure_owner_cap_defer_and_non_evict() {
 	assert refused_pfx
 	assert sched_c.jobs[0].gdn_slot == 1
 }
+
+fn test_evaluate_dynamic_slots_fallbacks() {
+	nvml_ok := telemetry.NvmlSample{
+		available:      true
+		vram_used_mib:  1024
+		vram_total_mib: 65536
+	}
+	ram_free := u64(64) * 1024 * 1024 * 1024
+	ram_tot := u64(128) * 1024 * 1024 * 1024
+	dyn_cfg := DynamicSlotConfig{
+		enabled:             true
+		min_slots:           1
+		warm_baseline_slots: 1
+		idle_cooldown_steps: 3
+		vram_reserve_bytes:  u64(1) * 1024 * 1024 * 1024
+		ram_reserve_bytes:   u64(1) * 1024 * 1024 * 1024
+		bytes_per_slot_vram: u64(128) * 1024 * 1024
+		bytes_per_slot_ram:  u64(16) * 1024 * 1024
+		pressure_high_water: 0.85
+	}
+
+	// (a) active_jobs == 1 with seq_len == 0 falls back to chunk_size=512 (pages_per_slot=3).
+	mut pt_a := kv_core.new_page_table(64, 256, false, false)
+	mut st_a := store.new_mmap_store('', 1024)
+	mut cs_a := config.new_config_store(config.RuntimeConfig{
+		max_batch_size:              2
+		max_seq_len:                 4096
+		page_size:                   256
+		chunk_size:                  512
+		swarm_dynamic_batch_enabled: true
+	})
+	mut s_a := new_scheduler(cs_a, unsafe { &st_a }, &pt_a)
+	s_a.configure_dynamic_slots(dyn_cfg)
+	s_a.jobs << Job{
+		id:       1
+		gdn_slot: -1
+		seq_len:  0
+	}
+	d_a := s_a.evaluate_dynamic_slots(5, 8, nvml_ok, ram_free, ram_tot)
+	assert d_a.action == .scale_up && d_a.new_capacity == 4
+
+	// (b) page_size == 0 uses default ps=256 with chunk_size=512 (pages_per_slot=3).
+	mut pt_b := kv_core.new_page_table(64, 256, false, false)
+	mut st_b := store.new_mmap_store('', 1024)
+	mut cs_b := config.new_config_store(config.RuntimeConfig{
+		max_batch_size:              2
+		max_seq_len:                 4096
+		page_size:                   0
+		chunk_size:                  512
+		swarm_dynamic_batch_enabled: true
+	})
+	mut s_b := new_scheduler(cs_b, unsafe { &st_b }, &pt_b)
+	s_b.configure_dynamic_slots(dyn_cfg)
+	d_b := s_b.evaluate_dynamic_slots(6, 8, nvml_ok, ram_free, ram_tot)
+	assert d_b.action == .scale_up && d_b.new_capacity == 4
+
+	// (c) cfg_store == nil uses default ps=256, chunk_sz=0 -> pages_per_slot=1.
+	mut pt_c := kv_core.new_page_table(64, 256, false, false)
+	mut st_c := store.new_mmap_store('', 1024)
+	mut cs_c := config.new_config_store(config.RuntimeConfig{
+		max_batch_size: 2
+		page_size:      256
+	})
+	mut s_c := new_scheduler(cs_c, unsafe { &st_c }, &pt_c)
+	s_c.configure_dynamic_slots(dyn_cfg)
+	s_c.cfg_store = unsafe { nil }
+	d_c := s_c.evaluate_dynamic_slots(6, 4, nvml_ok, ram_free, ram_tot)
+	assert d_c.action == .scale_up && d_c.new_capacity == 6
+}

@@ -390,8 +390,68 @@ fn test_hybrid_gdn_layer_skip() {
 	]
 	field.absorb_bridge(&cfg)
 	assert field.gist.len == 0
-	assert field.bridge.len == 2
+	assert field.bridge.len == 0
 	assert field.apply_frame_rerotation() == 0
+
+	// Asymmetric arm (false || true): h.cfg is full-attention, arg cfg is GDN.
+	cfg_full := SgfConfig{
+		anchor_len:              1
+		gist_cap:                2
+		bridge_len:              2
+		window_len:              1
+		is_full_attention_layer: true
+	}
+	mut full_field := new_sgf_head_field(cfg_full)
+	full_field.bridge = [
+		SgfExactToken{
+			true_pos:  1.0
+			frame_pos: 1.0
+			key:       [f32(1.0), 0.0, 0.0, 0.0]
+			value:     [f32(1.0)]
+		},
+	]
+	full_field.absorb_bridge(&cfg)
+	assert full_field.gist.len == 0
+	assert full_field.bridge.len == 0
+
+	// Asymmetric arm (true || false): h.cfg is GDN, arg cfg is full-attention.
+	field.bridge = [
+		SgfExactToken{
+			true_pos:  2.0
+			frame_pos: 2.0
+			key:       [f32(1.0), 0.0, 0.0, 0.0]
+			value:     [f32(1.0)]
+		},
+	]
+	field.absorb_bridge(&cfg_full)
+	assert field.gist.len == 0
+	assert field.bridge.len == 0
+
+	// Multi-token append_token on non-full-attention layer never buffers bridge tokens.
+	mut gdn_stream := new_sgf_head_field(cfg)
+	for i in 0 .. 6 {
+		gdn_stream.append_token(SgfExactToken{
+			true_pos:  f64(i)
+			frame_pos: f64(i)
+			key:       [f32(1.0), 0.0, 0.0, 0.0]
+			value:     [f32(1.0)]
+		}, cfg)
+		assert gdn_stream.bridge.len == 0
+		assert gdn_stream.gist.len == 0
+	}
+
+	// Positive control: full-attention append_token buffers evicted token into bridge.
+	mut full_stream := new_sgf_head_field(cfg_full)
+	for i in 0 .. 3 {
+		full_stream.append_token(SgfExactToken{
+			true_pos:  f64(i)
+			frame_pos: f64(i)
+			key:       [f32(1.0), 0.0, 0.0, 0.0]
+			value:     [f32(1.0)]
+		}, cfg_full)
+	}
+	assert full_stream.bridge.len == 1
+	assert full_stream.gist.len == 0
 }
 
 fn test_gqa_feedback_reduction() {

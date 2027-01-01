@@ -196,15 +196,18 @@ pub fn (mut h SgfHeadField) append_token(tok SgfExactToken, cfg SgfConfig) {
 	if h.window.len > cfg.window_len {
 		evicted := h.window[0]
 		h.window.delete(0)
-		h.bridge << evicted
-		if h.bridge.len >= cfg.bridge_len {
-			h.absorb_bridge(&cfg)
+		if h.cfg.is_full_attention_layer {
+			h.bridge << evicted
+			if h.bridge.len >= cfg.bridge_len {
+				h.absorb_bridge(&cfg)
+			}
 		}
 	}
 }
 
 fn (mut h SgfHeadField) absorb_bridge(cfg &SgfConfig) {
 	if !h.cfg.is_full_attention_layer || !cfg.is_full_attention_layer {
+		h.bridge.clear()
 		return
 	}
 	if h.bridge.len == 0 {

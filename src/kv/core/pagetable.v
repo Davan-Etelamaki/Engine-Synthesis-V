@@ -377,11 +377,20 @@ pub fn (mut pt PageTable) configure_host_kv(resident_tokens int, sysmem_kv_mb in
 	ps := if pt.page_size > 0 { pt.page_size } else { 256 }
 	res_pages := if resident_tokens > 0 { (resident_tokens + ps - 1) / ps } else { 0 }
 	new_pool := alloc.new_host_kv_stream_pool(res_pages, sysmem_kv_mb)
-	pt.host_kv_pool.free_all()
-	pt.host_kv_pool = new_pool
-	if sysmem_kv_mb > 0 {
-		pt.max_ram_bytes = u64(sysmem_kv_mb) * 1024 * 1024
+	if pt.on_evict_offloaded != unsafe { nil } {
+		mut ev_keys := []u64{}
+		for ph, _ in pt.ram_pages {
+			if ph !in pt.disk_pages {
+				ev_keys << ph
+			}
+		}
+		for ph in ev_keys {
+			pt.notify_offloaded_evicted(ph)
+		}
 	}
+	_ = pt.clear_ram_and_host_kv()
+	pt.host_kv_pool = new_pool
+	pt.max_ram_bytes = pt.host_kv_pool.max_host_bytes
 }
 
 pub fn (mut pt PageTable) configure_host_chats(sysmem_recurrent_mb int) {

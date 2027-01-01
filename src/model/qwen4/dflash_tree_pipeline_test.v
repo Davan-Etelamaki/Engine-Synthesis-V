@@ -221,3 +221,31 @@ fn test_dflash2_select_tree_f16_mapped_ffi_wired_and_deep_spine_floor() {
 	assert dflash.clamp_dflash_tree_count(15, 8, 12) == 12
 	assert dflash.clamp_dflash_tree_count(10, 8, 12) == 10
 }
+
+fn test_qwen4_propose_dflash2_block_and_tree_fail_closed() {
+	mut m := Qwen4ExpModel{}
+	if _ := m.propose_dflash2_block([i32(1)], [i32(0)], [i32(4)], [i32(4)]) {
+		assert false, 'Qwen4ExpModel.propose_dflash2_block must fail closed when uninitialized'
+	} else {
+		assert err.msg() == 'propose_dflash2_block: model runtime not initialized', 'unexpected error: ${err.msg()}'
+	}
+	if _ := m.propose_dflash2_tree(i32(1), i32(0), i32(4), i32(4), 8, 2) {
+		assert false, 'Qwen4ExpModel.propose_dflash2_tree must fail closed when uninitialized'
+	} else {
+		assert err.msg() == 'propose_dflash2_tree: model runtime not initialized', 'unexpected error: ${err.msg()}'
+	}
+
+	mut sb := q4rt.Qwen4SlotBank{
+		dflash_ready_cb: fn () bool { return false }
+	}
+	if _ := sb.propose_dflash2_block([i32(1)], [i32(0)], [i32(4)], [i32(4)]) {
+		assert false, 'Qwen4SlotBank.propose_dflash2_block must fail closed when drafter is not ready'
+	} else {
+		assert err.msg() == 'propose_dflash2_block: drafter not GPU-ready', 'unexpected error: ${err.msg()}'
+	}
+	if _ := sb.propose_dflash2_tree(i32(1), i32(0), i32(4), i32(4), 8, 2) {
+		assert false, 'Qwen4SlotBank.propose_dflash2_tree must fail closed when drafter is not ready'
+	} else {
+		assert err.msg() == 'propose_dflash2_tree: drafter not GPU-ready', 'unexpected error: ${err.msg()}'
+	}
+}

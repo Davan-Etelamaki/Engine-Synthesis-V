@@ -301,9 +301,6 @@ pub fn canonical_mask_cache_key(ctrl &DynamicTemplateController, vocab_sig u64) 
 // compile_active_mask_words_cached_sig computes or fetches the cached active grammar
 // bitmask using a caller-supplied precomputed `vocab_sig` (zero per-step vocab hashing).
 pub fn compile_active_mask_words_cached_sig(ctrl &DynamicTemplateController, vocab_strs []string, vocab_sig u64) []u32 {
-	if !ctrl.active || ctrl.complete || ctrl.active_syntax == .qwen_xml {
-		return []u32{}
-	}
 	mut cache := unsafe { global_mask_cache() }
 	return cache.compile_active_mask_words_cached_sig(ctrl, vocab_strs, vocab_sig)
 }
@@ -327,9 +324,6 @@ fn active_mask_exact_source(ctrl &DynamicTemplateController, key string) string 
 }
 
 pub fn (mut c CrossGrammarMaskCache) compile_active_mask_words_cached_sig(ctrl &DynamicTemplateController, vocab_strs []string, vocab_sig u64) []u32 {
-	if !ctrl.active || ctrl.complete || ctrl.active_syntax == .qwen_xml {
-		return []u32{}
-	}
 	key := canonical_mask_cache_key(ctrl, vocab_sig)
 	if key.len == 0 {
 		return compile_active_mask_words(ctrl, vocab_strs)

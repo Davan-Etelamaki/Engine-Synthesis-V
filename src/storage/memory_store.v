@@ -13,6 +13,9 @@ import x.json2
 
 const memory_store_max_wal_line_bytes = 16 * 1024 * 1024
 const memory_store_max_wal_file_bytes = u64(256 * 1024 * 1024)
+const memory_store_max_offset_map_entries = 100000
+const memory_store_compact_flush_bytes = 65536
+const memory_store_replay_chunk_bytes = 65536
 
 pub struct MemoryRecord {
 pub mut:
@@ -103,7 +106,6 @@ pub fn new_native_memory_store(data_dir string) !&NativeMemoryStore {
 		checked_chmod(data_dir, u32(0o700), 'data_dir')
 		s.wal_path = os.join_path(data_dir, 'memories.jsonl')
 		if os.exists(s.wal_path) {
-			checked_chmod(s.wal_path, u32(0o600), 'wal')
 			s.replay_wal_locked()!
 		}
 		s.open_wal_fd_locked()!
@@ -240,6 +242,10 @@ pub fn (mut s NativeMemoryStore) store(rec MemoryRecord) !string {
 		}
 	}
 	if s.wal_path != '' {
+		s.check_offset_map_cap_locked(key, memory_store_max_offset_map_entries) or {
+			s.mu.unlock()
+			return err
+		}
 		offset := s.append_wal_locked(r) or {
 			s.mu.unlock()
 			return err
@@ -486,33 +492,35 @@ pub fn (mut s NativeMemoryStore) cleanup_expired(dry_run bool) int {
 	return expired_keys.len
 }
 
+fn (s &NativeMemoryStore) check_compact_ready_locked(expected_wal string) !string {
+	if s.closed || s.wal_path == '' {
+		return ''
+	}
+	if expected_wal != '' && s.wal_path != expected_wal {
+		return ''
+	}
+	if s.wal_valve.aborted {
+		return error('${wal_valve_abort_code}: ${s.wal_valve.abort_reason}')
+	}
+	return s.wal_path
+}
+
 pub fn (mut s NativeMemoryStore) compact() !int {
-	// Serialize compactions (lock order: compact_mu -> mu -> wal_ref_mu) so delta-WAL replay
-	// always reads the exact file snapshotted at snap_wal_size.
+	// Lock order: compact_mu -> mu -> wal_ref_mu (keeps delta replay on snap_wal_size).
 	s.compact_mu.@lock()
 	defer {
 		s.compact_mu.unlock()
 	}
 	s.mu.rlock()
-	wal_path := s.wal_path
 	data_dir := s.data_dir
-	if s.closed || wal_path == '' {
-		s.mu.runlock()
-		return 0
-	}
-	if s.wal_valve.aborted {
-		msg := '${wal_valve_abort_code}: ${s.wal_valve.abort_reason}'
-		s.mu.runlock()
-		return error(msg)
-	}
-	snap_wal_size := s.wal_size
-	now_unix := time.utc().unix()
-	all_recs := s.collect_all_records_strict_locked() or {
+	wal_path := s.check_compact_ready_locked('') or {
 		s.mu.runlock()
 		return err
 	}
 	s.mu.runlock()
-
+	if wal_path == '' {
+		return 0
+	}
 	tmp_path := unique_temp_path('${wal_path}.compact')
 	fd := sys.open_mode(tmp_path, sys.o_wronly | sys.o_creat | sys.o_excl | disk_open_safe_flags,
 		u32(0o600))
@@ -529,38 +537,27 @@ pub fn (mut s NativeMemoryStore) compact() !int {
 			remove_tmp_checked(tmp_path, 'memory_store_compact_tmp')
 		}
 	}
-	mut sb := strings.new_builder(4096)
-	mut new_offsets := map[string]i64{}
-	mut cur_offset := i64(0)
-	for rec in all_recs {
-		if rec.deleted || is_expired(rec, now_unix) {
-			continue
-		}
-		line := wal_codec.frame_wal_record(json2.encode(rec))!
-		sb.write_string(line)
-		new_offsets[rec.storage_key] = cur_offset
-		cur_offset += i64(line.len)
+	mut st := CompactStreamState{
+		fd:       fd
+		tmp_path: tmp_path
+		now_unix: time.utc().unix()
+		buf:      []u8{cap: memory_store_compact_flush_bytes}
 	}
-	payload := sb.str()
-	if payload.len > 0 {
-		wn := pwrite_all(fd, payload.str, payload.len, 0)
-		if wn != payload.len {
-			return error('short write on memory store compact tmp ${tmp_path}: ${wn}/${payload.len}')
-		}
-		if sys.fdatasync(fd) != 0 && sys.fsync(fd) != 0 {
-			return error('fsync failed on memory store compact tmp ${tmp_path} (errno=${sys.last_errno()})')
-		}
+	mut new_offsets := map[string]i64{}
+	active, snap_wal_size := s.compact_stream_all(wal_path, mut st, mut new_offsets)!
+	if !active {
+		return 0
+	}
+	st.flush()!
+	mut cur_offset := st.flushed
+	if cur_offset > 0 && sys.fdatasync(fd) != 0 && sys.fsync(fd) != 0 {
+		return error('fsync failed on memory store compact tmp ${tmp_path} (errno=${sys.last_errno()})')
 	}
 	// Reacquire write lock, replay any WAL delta appended after snap_wal_size, and swap atomically.
 	s.mu.lock()
-	defer {
-		s.mu.unlock()
-	}
-	if s.closed {
+	defer { s.mu.unlock() }
+	if s.check_compact_ready_locked(wal_path)! == '' {
 		return 0
-	}
-	if s.wal_valve.aborted {
-		return error('${wal_valve_abort_code}: ${s.wal_valve.abort_reason}')
 	}
 	if s.wal_size < snap_wal_size {
 		return error('memory store WAL shrank during compact (${s.wal_size} < ${snap_wal_size})')
@@ -710,18 +707,43 @@ pub fn (mut s NativeMemoryStore) search(query string, filter MemoryFilter, limit
 		return []MemoryRecord{}
 	}
 	now_unix := time.utc().unix()
-	candidates := s.collect_filtered_live_locked(filter, now_unix)
+	pfx_ok, tenant_prefix, san_conv := resolve_filter_ctx(filter)
+	if !pfx_ok {
+		return []MemoryRecord{}
+	}
+	is_short := q_trimmed.len < 3
+	q_low := if is_short { q_trimmed.to_lower() } else { '' }
+	mut q_seen := map[string]bool{}
+	mut q_trigrams := []string{}
+	if !is_short {
+		for qt in wal_codec.tokenize_ascii(q_trimmed) {
+			q_seen[qt] = true
+		}
+		q_trigrams = wal_codec.extract_trigrams(q_trimmed.to_lower())
+	}
+	cand_cap := math.max(lim * 8, 256) // two-stage approx bound
+	mut short_matched := []MemoryRecord{}
+	mut candidates := []MemoryRecord{}
+	mut cand_quick := []f64{}
+	mut seen := map[string]bool{}
+	for k, rec in s.hot {
+		seen[k] = true
+		search_accept_rec(rec, filter, tenant_prefix, san_conv, now_unix, is_short, q_low,
+			q_seen, q_trigrams, lim, cand_cap, mut short_matched, mut candidates, mut cand_quick)
+	}
+	if s.wal_path != '' {
+		for k, off in s.offset_map {
+			rec := s.load_cold_unseen_locked(k, off, mut seen, 'search') or { continue }
+			search_accept_rec(rec, filter, tenant_prefix, san_conv, now_unix, is_short, q_low,
+				q_seen, q_trigrams, lim, cand_cap, mut short_matched, mut candidates, mut cand_quick)
+		}
+	}
+	if is_short {
+		return short_matched
+	}
 	if candidates.len == 0 {
 		return []MemoryRecord{}
 	}
-	if q_trimmed.len < 3 {
-		q_low := q_trimmed.to_lower()
-		mut matched := candidates.filter(build_doc_text(it).to_lower().contains(q_low))
-		matched.sort(a.stored_unix > b.stored_unix)
-		return if matched.len > lim { matched[..lim] } else { matched }
-	}
-	q_tokens := wal_codec.tokenize_ascii(q_trimmed)
-	q_trigrams := wal_codec.extract_trigrams(q_trimmed.to_lower())
 	n_docs := candidates.len
 	mut doc_texts := []string{cap: n_docs}
 	mut doc_tokens := [][]string{cap: n_docs}
@@ -734,14 +756,6 @@ pub fn (mut s NativeMemoryStore) search(query string, filter MemoryFilter, limit
 		total_len += toks.len
 	}
 	avgdl := if n_docs > 0 && total_len > 0 { f64(total_len) / f64(n_docs) } else { 1.0 }
-	mut q_seen := map[string]bool{}
-	mut unique_q_tokens := []string{}
-	for qt in q_tokens {
-		if qt !in q_seen {
-			q_seen[qt] = true
-			unique_q_tokens << qt
-		}
-	}
 	mut df := map[string]int{}
 	for toks in doc_tokens {
 		mut doc_seen := map[string]bool{}
@@ -753,6 +767,7 @@ pub fn (mut s NativeMemoryStore) search(query string, filter MemoryFilter, limit
 		}
 	}
 	// Compute BM25 (k1=1.2, b=0.75) and character 3-gram overlap.
+	unique_q_tokens := q_seen.keys()
 	mut bm25_scores := []f64{len: n_docs}
 	mut tri_scores := []f64{len: n_docs}
 	for i in 0 .. n_docs {
@@ -819,13 +834,10 @@ pub fn (mut s NativeMemoryStore) search(query string, filter MemoryFilter, limit
 		if a.rrf != b.rrf {
 			return if a.rrf > b.rrf { -1 } else { 1 }
 		}
-		return if a.stored_unix > b.stored_unix {
-			-1
-		} else if a.stored_unix < b.stored_unix {
-			1
-		} else {
-			0
+		if a.stored_unix != b.stored_unix {
+			return if a.stored_unix > b.stored_unix { -1 } else { 1 }
 		}
+		return 0
 	})
 
 	out_len := if scored.len > lim { lim } else { scored.len }
@@ -842,21 +854,26 @@ pub fn (mut s NativeMemoryStore) list(filter MemoryFilter, limit int) []MemoryRe
 		s.mu.runlock()
 	}
 	now_unix := time.utc().unix()
-	mut res := s.collect_filtered_live_locked(filter, now_unix)
-	res.sort_with_compare(fn (a &MemoryRecord, b &MemoryRecord) int {
-		if a.stored_unix != b.stored_unix {
-			return if a.stored_unix > b.stored_unix { -1 } else { 1 }
+	pfx_ok, tenant_prefix, san_conv := resolve_filter_ctx(filter)
+	if !pfx_ok {
+		return []MemoryRecord{}
+	}
+	mut res := []MemoryRecord{}
+	mut seen := map[string]bool{}
+	for k, rec in s.hot {
+		seen[k] = true
+		if !record_matches_filter(&rec, filter, tenant_prefix, san_conv, now_unix) {
+			continue
 		}
-		return if a.storage_key > b.storage_key {
-			-1
-		} else if a.storage_key < b.storage_key {
-			1
-		} else {
-			0
+		insert_rec_bounded(mut res, rec, limit, true)
+	}
+	if s.wal_path != '' {
+		for k, off in s.offset_map {
+			rec := s.load_cold_unseen_locked(k, off, mut seen, 'list') or { continue }
+			if record_matches_filter(&rec, filter, tenant_prefix, san_conv, now_unix) {
+				insert_rec_bounded(mut res, rec, limit, true)
+			}
 		}
-	})
-	if limit > 0 && res.len > limit {
-		return res[..limit]
 	}
 	return res
 }
@@ -1136,72 +1153,167 @@ fn (s &NativeMemoryStore) read_wal_at_locked(offset i64) !MemoryRecord {
 	return read_wal_at_unlocked(s.wal_path, s.wal_fd, offset)
 }
 
-// replay_wal_locked replays WAL records into memory. New writes use ESW1
-// per-record length+CRC32C framing and fail closed on any framing error,
-// single-bit flip, truncation, or corrupt JSON. Legacy unframed JSONL lines
-// starting with '{' remain readable for backward compatibility until compact()
-// rewrites them as ESW1 frames, and still fail closed on corrupt JSON.
-fn (mut s NativeMemoryStore) replay_wal_locked() ! {
-	wal_sz := os.file_size(s.wal_path)
-	if wal_sz > memory_store_max_wal_file_bytes {
-		return error('WAL file ${s.wal_path} size ${wal_sz} exceeds cap ${memory_store_max_wal_file_bytes}')
-	}
-	raw := os.read_file(s.wal_path)!
-	s.wal_size = i64(raw.len)
-	max_raw_line := memory_store_max_wal_line_bytes + wal_codec.wal_frame_header_bytes
-	mut pos := 0
-	for pos < raw.len {
-		line_start := pos
-		mut nl := raw.index_after('\n', pos) or { raw.len }
-		if nl - line_start > max_raw_line {
-			return error('WAL line at offset ${line_start} exceeds cap ${max_raw_line}')
-		}
-		raw_line := raw[line_start..nl]
-		pos = if nl < raw.len { nl + 1 } else { raw.len }
-		payload, is_framed := wal_codec.parse_wal_record_line(raw_line) or {
-			return error('corrupt WAL record frame at offset ${line_start}: ${err}')
-		}
-		if payload.len == 0 {
-			continue
-		}
-		rec := json2.decode[MemoryRecord](payload) or {
-			return error('corrupt WAL record JSON at offset ${line_start} (framed=${is_framed}): ${err}')
-		}
-		if rec.storage_key == '' {
-			continue
-		}
-		wal_codec.validate_storage_key(rec.storage_key) or {
-			eprintln('[memory_store] WARN: replay skipped invalid storage_key at offset=${line_start}: ${err}')
-			continue
-		}
-		if rec.deleted {
-			s.remove_hot_locked(rec.storage_key)
-			s.offset_map.delete(rec.storage_key)
-		} else {
-			s.offset_map[rec.storage_key] = i64(line_start)
-			s.put_hot_locked(&rec)
-			s.evict_hot_locked()
-		}
+fn (s &NativeMemoryStore) check_offset_map_cap_locked(key string, max_entries int) ! {
+	if key !in s.offset_map && s.offset_map.len >= max_entries {
+		return error('memory store offset_map limit reached (${max_entries})')
 	}
 }
 
-fn (s &NativeMemoryStore) collect_all_records_strict_locked() ![]MemoryRecord {
-	mut out := []MemoryRecord{cap: s.hot.len + s.offset_map.len}
-	mut seen := map[string]bool{}
-	for k, v in s.hot {
-		seen[k] = true
-		out << v
+struct CompactStreamState {
+	fd       int
+	tmp_path string
+	now_unix i64
+mut:
+	buf        []u8
+	cur_offset i64
+	flushed    i64
+}
+
+fn (mut st CompactStreamState) flush() ! {
+	if st.buf.len == 0 {
+		return
 	}
-	if s.wal_path != '' {
-		for k, off in s.offset_map {
-			if k in seen {
-				continue
-			}
-			out << s.read_wal_at_locked(off)!
+	wn := pwrite_all(st.fd, st.buf.data, st.buf.len, u64(st.flushed))
+	if wn != st.buf.len {
+		return error('short write on memory store compact tmp ${st.tmp_path}: ${wn}/${st.buf.len}')
+	}
+	st.flushed += i64(st.buf.len)
+	st.buf.clear()
+}
+
+fn (mut st CompactStreamState) emit(rec MemoryRecord, mut new_offsets map[string]i64) ! {
+	if rec.deleted || is_expired(rec, st.now_unix) {
+		return
+	}
+	line := wal_codec.frame_wal_record(json2.encode(rec))!
+	st.buf << line.bytes()
+	new_offsets[rec.storage_key] = st.cur_offset
+	st.cur_offset += i64(line.len)
+	if st.buf.len >= memory_store_compact_flush_bytes {
+		st.flush()!
+	}
+}
+
+fn (s &NativeMemoryStore) compact_stream_all(wal_path string, mut st CompactStreamState, mut new_offsets map[string]i64) !(bool, i64) {
+	s.mu.rlock()
+	defer { s.mu.runlock() }
+	if s.check_compact_ready_locked(wal_path)! == '' {
+		return false, 0
+	}
+	mut seen := map[string]bool{}
+	for k, rec in s.hot {
+		seen[k] = true
+		st.emit(rec, mut new_offsets)!
+	}
+	for k, off in s.offset_map {
+		if k !in seen {
+			st.emit(s.read_wal_at_locked(off)!, mut new_offsets)!
 			seen[k] = true
 		}
 	}
-	return out
+	return true, s.wal_size
+}
+
+fn (mut s NativeMemoryStore) replay_wal_line_locked(raw_line string, line_start i64, max_offset_entries int) ! {
+	payload, is_framed := wal_codec.parse_wal_record_line(raw_line) or {
+		return error('corrupt WAL record frame at offset ${line_start}: ${err}')
+	}
+	if payload.len == 0 {
+		return
+	}
+	rec := json2.decode[MemoryRecord](payload) or {
+		return error('corrupt WAL record JSON at offset ${line_start} (framed=${is_framed}): ${err}')
+	}
+	if rec.storage_key == '' {
+		return
+	}
+	wal_codec.validate_storage_key(rec.storage_key) or {
+		eprintln('[memory_store] WARN: replay skipped invalid storage_key at offset=${line_start}: ${err}')
+		return
+	}
+	if rec.deleted {
+		s.remove_hot_locked(rec.storage_key)
+		s.offset_map.delete(rec.storage_key)
+	} else {
+		s.check_offset_map_cap_locked(rec.storage_key, max_offset_entries)!
+		s.offset_map[rec.storage_key] = line_start
+		s.put_hot_locked(&rec)
+		s.evict_hot_locked()
+	}
+}
+
+fn (mut s NativeMemoryStore) replay_wal_from_fd_locked(fd int, chunk_size int, max_offset_entries int) !i64 {
+	max_raw_line := memory_store_max_wal_line_bytes + wal_codec.wal_frame_header_bytes
+	mut buf := []u8{len: if chunk_size > 0 { chunk_size } else { memory_store_replay_chunk_bytes }}
+	mut line_buf := []u8{}
+	mut line_start := i64(0)
+	mut file_off := i64(0)
+	for {
+		n := sys.read(fd, buf.data, u64(buf.len))
+		if n < 0 {
+			if sys.last_errno() == sys.eintr {
+				continue
+			}
+			return error('read failed on WAL ${s.wal_path} at offset ${file_off} (errno=${sys.last_errno()})')
+		}
+		if n == 0 {
+			break
+		}
+		for i in 0 .. int(n) {
+			b := buf[i]
+			if b == `\n` {
+				s.replay_wal_line_locked(line_buf.bytestr(), line_start, max_offset_entries)!
+				line_buf.clear()
+				line_start = file_off + i64(i) + 1
+				continue
+			}
+			if line_buf.len >= max_raw_line {
+				return error('WAL line at offset ${line_start} exceeds cap ${max_raw_line}')
+			}
+			line_buf << b
+		}
+		file_off += n
+	}
+	if line_buf.len > 0 {
+		s.replay_wal_line_locked(line_buf.bytestr(), line_start, max_offset_entries)!
+	}
+	return file_off
+}
+
+// replay_wal_locked streams ESW1-framed WAL records via a safe nofollow FD,
+// failing closed on framing errors, bit flips, truncation, or corrupt JSON.
+fn (mut s NativeMemoryStore) replay_wal_locked() ! {
+	fd := sys.open(s.wal_path, sys.o_rdonly | disk_open_safe_flags)
+	if fd < 0 {
+		return error('safe open failed on WAL ${s.wal_path} (errno=${sys.last_errno()})')
+	}
+	defer {
+		checked_close(fd, 'wal_replay')
+	}
+	st_rc, st := sys.fstat(fd)
+	if st_rc != 0 {
+		return error('fstat failed on WAL ${s.wal_path} (errno=${sys.last_errno()})')
+	}
+	if !st.is_reg() || st.size < 0 {
+		return error('WAL path is not a regular file: ${s.wal_path}')
+	}
+	if u64(st.size) > memory_store_max_wal_file_bytes {
+		return error('WAL file ${s.wal_path} size ${st.size} exceeds cap ${memory_store_max_wal_file_bytes}')
+	}
+	s.wal_size = s.replay_wal_from_fd_locked(fd, memory_store_replay_chunk_bytes,
+		memory_store_max_offset_map_entries)!
+}
+
+fn (s &NativeMemoryStore) load_cold_unseen_locked(k string, off i64, mut seen map[string]bool, label string) ?MemoryRecord {
+	if k in seen {
+		return none
+	}
+	rec := s.read_wal_at_locked(off) or {
+		eprintln('[memory_store] WARN: ${label} read_wal_at_locked failed offset=${off}: ${err}')
+		return none
+	}
+	seen[k] = true
+	return rec
 }
 
 fn (s &NativeMemoryStore) collect_all_records_locked() []MemoryRecord {
@@ -1213,61 +1325,136 @@ fn (s &NativeMemoryStore) collect_all_records_locked() []MemoryRecord {
 	}
 	if s.wal_path != '' {
 		for k, off in s.offset_map {
-			if k in seen {
-				continue
-			}
-			rec := s.read_wal_at_locked(off) or {
-				eprintln('[memory_store] WARN: collect_all read_wal_at_locked failed offset=${off}: ${err}')
-				continue
-			}
-			seen[k] = true
+			rec := s.load_cold_unseen_locked(k, off, mut seen, 'collect_all') or { continue }
 			out << rec
 		}
 	}
 	return out
 }
 
-fn (s &NativeMemoryStore) collect_filtered_live_locked(filter MemoryFilter, now_unix i64) []MemoryRecord {
+fn search_accept_rec(rec MemoryRecord, filter MemoryFilter, tenant_prefix string, san_conv string, now_unix i64, is_short bool, q_low string, q_seen map[string]bool, q_trigrams []string, lim int, cand_cap int, mut short_matched []MemoryRecord, mut candidates []MemoryRecord, mut cand_quick []f64) {
+	if !record_matches_filter(&rec, filter, tenant_prefix, san_conv, now_unix) {
+		return
+	}
+	if is_short {
+		if build_doc_text(rec).to_lower().contains(q_low) {
+			insert_rec_bounded(mut short_matched, rec, lim, false)
+		}
+		return
+	}
+	qscore := search_quick_score(rec, q_seen, q_trigrams)
+	if qscore > 0.0 {
+		insert_search_candidate_bounded(mut candidates, mut cand_quick, rec, qscore, cand_cap)
+	}
+}
+
+fn resolve_filter_ctx(filter MemoryFilter) (bool, string, string) {
 	mut tenant_prefix := ''
 	if filter.key_prefix != '' {
 		p_check := filter.key_prefix.trim_right('/')
 		if p_check.len + 1 < filter.key_prefix.len {
-			return []MemoryRecord{}
+			return false, '', ''
 		}
-		wal_codec.validate_storage_key(p_check) or { return []MemoryRecord{} }
+		wal_codec.validate_storage_key(p_check) or { return false, '', '' }
 		tenant_prefix = p_check + '/'
 	}
-	all := s.collect_all_records_locked()
-	mut out := []MemoryRecord{}
 	san_conv := if filter.conversation_id != '' {
 		wal_codec.sanitize_conversation_id(filter.conversation_id)
 	} else {
 		''
 	}
-	for rec in all {
-		if rec.deleted || is_expired(rec, now_unix) {
-			continue
-		}
-		wal_codec.validate_storage_key(rec.storage_key) or {
-			eprintln('[memory_store] WARN: list/search skipped invalid storage_key: ${err}')
-			continue
-		}
-		if tenant_prefix != '' && !rec.storage_key.starts_with(tenant_prefix) {
-			continue
-		}
-		if filter.conversation_id != '' && rec.conversation_id != filter.conversation_id
-			&& rec.conversation_id != san_conv {
-			continue
-		}
-		if filter.record_type != '' && rec.record_type != filter.record_type {
-			continue
-		}
-		if filter.tag != '' && filter.tag !in rec.tags {
-			continue
-		}
-		out << rec
+	return true, tenant_prefix, san_conv
+}
+
+fn record_matches_filter(rec &MemoryRecord, filter MemoryFilter, tenant_prefix string, san_conv string, now_unix i64) bool {
+	if rec.deleted || is_expired(*rec, now_unix) {
+		return false
 	}
-	return out
+	wal_codec.validate_storage_key(rec.storage_key) or {
+		eprintln('[memory_store] WARN: list/search skipped invalid storage_key: ${err}')
+		return false
+	}
+	if tenant_prefix != '' && !rec.storage_key.starts_with(tenant_prefix) {
+		return false
+	}
+	if filter.conversation_id != '' && rec.conversation_id != filter.conversation_id
+		&& rec.conversation_id != san_conv {
+		return false
+	}
+	if filter.record_type != '' && rec.record_type != filter.record_type {
+		return false
+	}
+	if filter.tag != '' && filter.tag !in rec.tags {
+		return false
+	}
+	return true
+}
+
+fn rec_ranks_before(a_unix i64, a_key string, b_unix i64, b_key string, tie_by_key bool) bool {
+	if a_unix != b_unix {
+		return a_unix > b_unix
+	}
+	return tie_by_key && a_key > b_key
+}
+
+fn insert_rec_bounded(mut out []MemoryRecord, rec MemoryRecord, limit int, tie_by_key bool) {
+	mut pos := out.len
+	for i := 0; i < out.len; i++ {
+		if rec_ranks_before(rec.stored_unix, rec.storage_key, out[i].stored_unix, out[i].storage_key, tie_by_key) {
+			pos = i
+			break
+		}
+	}
+	if limit > 0 && pos >= limit {
+		return
+	}
+	out.insert(pos, rec)
+	if limit > 0 && out.len > limit {
+		out.trim(limit)
+	}
+}
+
+fn search_quick_score(rec MemoryRecord, q_seen map[string]bool, q_trigrams []string) f64 {
+	dt := build_doc_text(rec).to_lower()
+	mut tok_hits := 0
+	mut seen_tok := map[string]bool{}
+	for t in wal_codec.tokenize_ascii(dt) {
+		if t in q_seen && t !in seen_tok {
+			seen_tok[t] = true
+			tok_hits++
+		}
+	}
+	tri_hits := q_trigrams.filter(dt.contains(it)).len
+	if tok_hits == 0 && tri_hits == 0 {
+		return 0.0
+	}
+	tri_frac := if q_trigrams.len > 0 { f64(tri_hits) / f64(q_trigrams.len) } else { 0.0 }
+	return f64(tok_hits) * 2.0 + tri_frac
+}
+
+fn search_cand_better(a_score f64, a_unix i64, a_key string, b_score f64, b_unix i64, b_key string) bool {
+	if a_score != b_score {
+		return a_score > b_score
+	}
+	return rec_ranks_before(a_unix, a_key, b_unix, b_key, true)
+}
+
+fn insert_search_candidate_bounded(mut cands []MemoryRecord, mut scores []f64, rec MemoryRecord, score f64, cap int) {
+	if cands.len < cap {
+		cands << rec
+		scores << score
+		return
+	}
+	mut worst := 0
+	for i := 1; i < cands.len; i++ {
+		if search_cand_better(scores[worst], cands[worst].stored_unix, cands[worst].storage_key, scores[i], cands[i].stored_unix, cands[i].storage_key) {
+			worst = i
+		}
+	}
+	if search_cand_better(score, rec.stored_unix, rec.storage_key, scores[worst], cands[worst].stored_unix, cands[worst].storage_key) {
+		cands[worst] = rec
+		scores[worst] = score
+	}
 }
 
 fn build_doc_text(rec MemoryRecord) string {

@@ -6,8 +6,10 @@ module core
 import config
 import draft.store
 import kv.core as kv_core
+import os
 import scheduler.infra
 import scheduler.policy
+import storage
 import sync.stdatomic
 import sys.telemetry
 import time
@@ -595,4 +597,100 @@ fn test_owner_loop_ecu_transition_run_admit_and_forced_deficit() {
 	admitted := my_admission(&f_ctx)
 	assert admitted == [1, 2]
 	assert got_deficit == 4
+}
+
+fn test_owner_loop_tail_persist_breaks_on_deferred_busy() {
+	tmp_dir := os.join_path(os.temp_dir(), 'esv_ol_tail_busy_${os.getpid()}')
+	os.rmdir_all(tmp_dir) or {}
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	mut dt := storage.new_disk_tier(tmp_dir, 4)
+	defer {
+		dt.close_all()
+	}
+	mut pt := kv_core.new_page_table(16, 16, false, false)
+	pt.attach_disk_tier(&dt)
+	pt.dual_stream_dma = true
+	mut st := store.new_mmap_store('', 1024)
+	mut cfg_store := config.new_config_store(config.RuntimeConfig{
+		max_batch_size: 4
+		page_size:      16
+		chunk_size:     32
+	})
+	mut sched := new_scheduler(cfg_store, unsafe { &st }, &pt)
+	sched.set_milestone_hooks(
+		fn (slot int, gdn_dst voidptr, ple_dst voidptr) !([]i64, int) {
+			return [i64(slot)], 0
+		},
+		fn (slot int, gdn_src voidptr, ple_src voidptr, hist []i64, photon_len int) ! {},
+		2,
+		16,
+		8,
+	)
+	sched.gdn_milestones.attach_disk_tier(&dt)
+	_ := sched.gdn_milestones.alloc_slot(301, 8, []i64{}, 0) or { panic('alloc_slot failed') }
+	sched.on_export_kv_page = fn (_ int) ![]u8 {
+		return [u8(1), 2, 3, 4]
+	}
+
+	// Case 1: transient busy breaks out of the tail loop after 1 attempt (not 4).
+	_ := sched.submit_request(SubmitReq{
+		prompt_tokens:  [u32(10), 11]
+		max_new_tokens: 2
+	}) or { panic(err) }
+	sched.pending_disk_persists << PendingDiskPersist{
+		nch:      0x901
+		ckpt_id:  301
+		page_ids: [1]
+		chashes:  [u64(0xd1)]
+		retries:  0
+	}
+	dt.demand_reads_active = 1
+	mut ol := new_owner_loop(&sched, .serial)
+	ol.alive = true
+	sd_ptr := &ol.shutdown_requested
+	sched.set_forward_fn(fn [sd_ptr] (_ ForwardVerifyInput) !ForwardVerifyOutput {
+		stdatomic.store_i64(sd_ptr, 1)
+		return ForwardVerifyOutput{
+			next_token: 12
+		}
+	})
+	ol.run()
+	assert ol.budget.tail_steps_run == 1
+	assert sched.pending_disk_persists.len == 1
+	assert sched.pending_disk_persists[0].retries == 2 // 1 from tail step + 1 from shutdown flush_before_cancel
+
+	// Case 2: successful flushes (flushed == 1) continue draining multiple items in one tick.
+	dt.demand_reads_active = 0
+	sched.pending_disk_persists.clear()
+	_ := sched.submit_request(SubmitReq{
+		prompt_tokens:  [u32(10), 11]
+		max_new_tokens: 2
+	}) or { panic(err) }
+	sched.pending_disk_persists << PendingDiskPersist{
+		nch:      0x902
+		ckpt_id:  301
+		page_ids: [1]
+		chashes:  [u64(0xd2)]
+	}
+	sched.pending_disk_persists << PendingDiskPersist{
+		nch:      0x903
+		ckpt_id:  301
+		page_ids: [2]
+		chashes:  [u64(0xd3)]
+	}
+	mut ol2 := new_owner_loop(&sched, .serial)
+	ol2.alive = true
+	sd2_ptr := &ol2.shutdown_requested
+	sched.set_forward_fn(fn [sd2_ptr] (_ ForwardVerifyInput) !ForwardVerifyOutput {
+		stdatomic.store_i64(sd2_ptr, 1)
+		return ForwardVerifyOutput{
+			next_token: 13
+		}
+	})
+	ol2.run()
+	assert ol2.budget.tail_steps_run == 2
+	assert sched.pending_disk_persists.len == 0
+	assert pt.has_disk_page(u64(0xd2)) && pt.has_disk_page(u64(0xd3))
 }

@@ -227,7 +227,70 @@ fn test_gdsf_evict_clears_ckpt_recycles_leaf_and_refuses_compacted_single_hash_o
 	assert vpids == [601, 602]
 	assert rt2.nodes[cleaf].gdn_checkpoint_id == -1 && rt2.nodes[cleaf].photon_coarse_len == 0
 	assert rt2.nodes[cleaf].offloaded_phash == 0 && !rt2.nodes[cleaf].offloaded_to_ram
+	assert !rt2.nodes[cleaf].alive && cleaf in rt2.free_nodes
+	assert rt2.nodes[0].children.len == 0
 	assert rt2.cached_pages() == 0
+}
+
+fn test_evict_compacted_phashes_notified_and_parent_with_child_retained() {
+	// (a) Evicting a compacted node with compacted_offloaded_phashes notifies tier_pt.
+	mut pt := new_page_table(4, 16, false, false)
+	defer {
+		pt.close_pools()
+	}
+	mut notified := []u64{}
+	notified_ptr := &notified
+	pt.on_evict_offloaded = fn [notified_ptr] (ph u64) {
+		unsafe {
+			(*notified_ptr) << ph
+		}
+	}
+	mut rt := new_radix_tree()
+	rt.tier_pt = &pt
+	cleaf := rt.insert_prefix_with_state([u32(200), 201, 202, 203], [801, 802], 2, -1, 0)
+	comp := rt.compact_interior_checkpoints()
+	assert comp.compacted_nodes == 1 && rt.nodes[cleaf].size_pages > 1
+	rt.nodes[cleaf].compacted_offloaded_phashes = [u64(0xabc1), u64(0xabc2)]
+	_ = rt.evict_vram_gdsf(1, GdsfEvictConfig{})
+	assert rt.nodes[cleaf].compacted_offloaded_phashes.len == 0
+	assert u64(0xabc1) in notified && u64(0xabc2) in notified && notified.len == 2
+
+	// (b) A compacted node that still has a child (children.len > 0) must NOT be unlinked.
+	mut rt_p := new_radix_tree()
+	child := rt_p.insert_prefix_with_state([u32(210), 211, 212, 213, 214, 215], [811, 812, 813], 2, -1, 0)
+	parent := rt_p.nodes[child].parent
+	assert parent > 0
+	assert rt_p.mark_node_offloaded_ram(child, u64(0x999))
+	rt_p.nodes[child].page_id = -1
+	if rt_p.total_pages > 0 {
+		rt_p.total_pages--
+	}
+	rt_p.on_node_vram_removed(child)
+	comp_p := rt_p.compact_interior_checkpoints()
+	assert comp_p.compacted_nodes == 1 && rt_p.nodes[parent].size_pages > 1
+	assert rt_p.nodes[parent].children.len == 1 && rt_p.nodes[parent].vram_child_count == 0
+	vp := rt_p.evict_vram_lru_to_offload(1, fn (nidx int, bh u64) u64 {
+		return if bh != 0 { bh } else { u64(77) }
+	})
+	assert vp.len == 2
+	assert rt_p.nodes[parent].compacted_page_ids.len == 0 && rt_p.nodes[parent].page_id == -1
+	assert rt_p.nodes[parent].alive && parent !in rt_p.free_nodes
+	assert rt_p.nodes[child].alive
+
+	// (c) Multi-block evict_vram_lru_to_offload across two compacted leaves leaves zero zombies.
+	mut rt_m := new_radix_tree()
+	l1 := rt_m.insert_prefix_with_state([u32(220), 221, 222, 223], [821, 822], 2, -1, 0)
+	l2 := rt_m.insert_prefix_with_state([u32(230), 231, 232, 233], [823, 824], 2, -1, 0)
+	comp_m := rt_m.compact_interior_checkpoints()
+	assert comp_m.compacted_nodes == 2
+	vm := rt_m.evict_vram_lru_to_offload(4, fn (nidx int, bh u64) u64 {
+		return if bh != 0 { bh } else { u64(88) }
+	})
+	assert vm.len == 4
+	assert !rt_m.nodes[l1].alive && l1 in rt_m.free_nodes
+	assert !rt_m.nodes[l2].alive && l2 in rt_m.free_nodes
+	assert rt_m.nodes[0].children.len == 0
+	assert rt_m.cached_pages() == 0
 }
 
 fn test_mode2_dispatch_guard_asymmetric_truth_table_and_fence_epoch() {

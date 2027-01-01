@@ -164,6 +164,7 @@ pub fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params
 		top_logprobs:           extras.top_logprobs
 		prompt_logprobs_n:      extras.prompt_logprobs_n
 		candidate_token_ids:    extras.candidate_token_ids.clone()
+		prompt_has_cjk:         extras.prompt_has_cjk
 		min_tokens:             extras.min_tokens
 		n_branches:             extras.n_branches
 		best_of:                extras.best_of

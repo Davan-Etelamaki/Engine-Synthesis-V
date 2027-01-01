@@ -137,8 +137,9 @@ pub const run_deletion_fence_max_entries = 4096
 
 pub struct RunDeletionFence {
 pub mut:
-	fenced_runs map[string]i64
-	fence_count u64
+	fenced_runs     map[string]i64
+	fence_count     u64
+	overflow_epochs u64
 mut:
 	fence_order []string
 }
@@ -151,42 +152,59 @@ pub fn new_run_deletion_fence() RunDeletionFence {
 }
 
 pub fn (mut f RunDeletionFence) fence_run(run_id string, now_ns i64) {
+	_ = f.fence_run_overflow(run_id, now_ns)
+}
+
+fn (mut f RunDeletionFence) fence_run_overflow(run_id string, now_ns i64) bool {
 	if run_id.len == 0 {
-		return
+		return false
 	}
 	ts := if now_ns > 0 { now_ns } else { i64(time.sys_mono_now()) }
-	if run_id !in f.fenced_runs {
-		if f.fenced_runs.len >= run_deletion_fence_max_entries {
-			mut drop_n := 0
-			for f.fenced_runs.len >= run_deletion_fence_max_entries && drop_n < f.fence_order.len {
-				old_id := f.fence_order[drop_n]
-				drop_n++
-				f.fenced_runs.delete(old_id)
-			}
-			if drop_n >= f.fence_order.len {
-				f.fence_order.clear()
-			} else if drop_n > 0 {
-				f.fence_order = f.fence_order[drop_n..].clone()
-			}
-			for f.fenced_runs.len >= run_deletion_fence_max_entries {
-				mut oldest_id := ''
-				mut oldest_ts := i64(0x7fffffffffffffff)
-				for k, v in f.fenced_runs {
-					if oldest_id.len == 0 || v < oldest_ts {
-						oldest_ts = v
-						oldest_id = k
-					}
-				}
-				if oldest_id.len == 0 {
-					break
-				}
-				f.fenced_runs.delete(oldest_id)
+	if run_id in f.fenced_runs {
+		for i, id in f.fence_order {
+			if id == run_id {
+				f.fence_order.delete(i)
+				break
 			}
 		}
-		f.fence_count++
 		f.fence_order << run_id
+		f.fenced_runs[run_id] = ts
+		return false
 	}
+	mut overflowed := false
+	if f.fenced_runs.len >= run_deletion_fence_max_entries {
+		overflowed = true
+		f.overflow_epochs++
+		mut drop_n := 0
+		for f.fenced_runs.len >= run_deletion_fence_max_entries && drop_n < f.fence_order.len {
+			old_id := f.fence_order[drop_n]
+			drop_n++
+			f.fenced_runs.delete(old_id)
+		}
+		if drop_n >= f.fence_order.len {
+			f.fence_order.clear()
+		} else if drop_n > 0 {
+			f.fence_order = f.fence_order[drop_n..].clone()
+		}
+		for f.fenced_runs.len >= run_deletion_fence_max_entries {
+			mut oldest_id := ''
+			mut oldest_ts := i64(0x7fffffffffffffff)
+			for k, v in f.fenced_runs {
+				if oldest_id.len == 0 || v < oldest_ts {
+					oldest_ts = v
+					oldest_id = k
+				}
+			}
+			if oldest_id.len == 0 {
+				break
+			}
+			f.fenced_runs.delete(oldest_id)
+		}
+	}
+	f.fence_count++
+	f.fence_order << run_id
 	f.fenced_runs[run_id] = ts
+	return overflowed
 }
 
 pub fn (f &RunDeletionFence) is_fenced(run_id string) bool {
@@ -217,6 +235,7 @@ pub mut:
 	zdr_skips       u64
 	crypto_erasures u64
 	nonce_counter   u64
+	epoch           u64
 	mmap_errors     u64
 	madvise_errors  u64
 	mlock_errors    u64
@@ -559,13 +578,58 @@ pub fn (mut c EphemeralRunCache) fence_delete_run(run_id string) bool {
 	return c.fence_delete_run_at(run_id, i64(time.sys_mono_now()))
 }
 
+fn (mut c EphemeralRunCache) rotate_epoch_locked(trigger_run_id string, now_ns i64) {
+	keys := c.entries.keys()
+	for k in keys {
+		_ = c.erase_entry_locked(k)
+	}
+	c.used_bytes = 0
+	prev_overflow := c.fence.overflow_epochs
+	c.fence = new_run_deletion_fence()
+	c.fence.overflow_epochs = prev_overflow
+	c.epoch++
+	c.fence.fence_run(trigger_run_id, now_ns)
+	mut new_master := rand.bytes(c.master_len) or {
+		c.rng_errors++
+		eprintln('[ephemeral_run_cache] ALARM: CSPRNG epoch rotation failed (epoch=${c.epoch}): ${err}')
+		munlock_ok, munmap_ok := ephemeral_free_locked_mmap(c.master_mmap, c.master_mmap_len,
+			c.master_mlocked)
+		if !munlock_ok {
+			c.munlock_errors++
+		}
+		if !munmap_ok {
+			c.munmap_errors++
+		}
+		c.master_mmap = unsafe { nil }
+		c.master_mmap_len = 0
+		c.master_len = 0
+		c.master_mlocked = false
+		return
+	}
+	defer {
+		crypto_zeroize(mut new_master)
+	}
+	unsafe {
+		mut p := &u8(c.master_mmap)
+		for i := 0; i < new_master.len; i++ {
+			p[i] = new_master[i]
+		}
+	}
+}
+
 pub fn (mut c EphemeralRunCache) fence_delete_run_at(run_id string, now_ns i64) bool {
 	c.mu.@lock()
 	defer {
 		c.mu.unlock()
 	}
-	c.fence.fence_run(run_id, now_ns)
-	return c.erase_entry_locked(run_id)
+	if c.master_mmap == unsafe { nil } || c.master_len <= 0 {
+		return false
+	}
+	erased := c.erase_entry_locked(run_id)
+	if c.fence.fence_run_overflow(run_id, now_ns) {
+		c.rotate_epoch_locked(run_id, now_ns)
+	}
+	return erased
 }
 
 pub fn (mut c EphemeralRunCache) is_run_fenced(run_id string) bool {

@@ -371,3 +371,276 @@ fn test_gpu_dflash2_splitk_graph_bsz1_survives_bsz8_growth() {
 		rope_theta, rms_eps, stream)
 	assert rc_mismatch != 0, 'non-divisible head ratio must fail closed, got rc=0'
 }
+
+fn df12_f32_to_f16(v f32) u16 {
+	u := math.f32_bits(v)
+	sign := u16((u >> 16) & 0x8000)
+	exp := int((u >> 23) & 0xff) - 127 + 15
+	mant := u & 0x007fffff
+	if exp <= 0 {
+		return sign
+	}
+	if exp >= 31 {
+		if (u & 0x7fffffff) > 0x7f800000 {
+			return sign | u16(0x7e00)
+		}
+		return sign | u16(0x7c00)
+	}
+	return sign | u16(exp << 10) | u16(mant >> 13)
+}
+
+fn df12_f16_to_f32(h u16) f32 {
+	sign := u32(h & 0x8000) << 16
+	exp := int((h >> 10) & 0x1f)
+	mant := u32(h & 0x03ff)
+	if exp == 0 {
+		if mant == 0 {
+			return math.f32_from_bits(sign)
+		}
+		return f32(mant) * math.powf(2.0, -24.0) * (if sign != 0 { f32(-1.0) } else { f32(1.0) })
+	}
+	if exp == 31 {
+		return math.f32_from_bits(sign | u32(0x7f800000) | (mant << 13))
+	}
+	return math.f32_from_bits(sign | (u32(exp - 15 + 127) << 23) | (mant << 13))
+}
+
+fn df12_e2m1_to_f32(nib u8) f32 {
+	lut := [f32(0.0), 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+	mag := lut[int(nib & 7)]
+	return if (nib & 8) != 0 { -mag } else { mag }
+}
+
+fn df12_e4m3_exact_scale(b u8) f32 {
+	// Only exact power-of-two E4M3 encodings are used by this test: 0x30=0.5, 0x38=1.0, 0x40=2.0.
+	return match b {
+		u8(0x30) { f32(0.5) }
+		u8(0x38) { f32(1.0) }
+		u8(0x40) { f32(2.0) }
+		else { panic('unexpected test E4M3 scale byte: 0x${b:02x}') }
+	}
+}
+
+fn test_nvfp4_paged_prefill_gqa_tc_real_gpu_finite_and_canary() {
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
+	stream := stream_create_non_blocking()
+	assert stream != unsafe { nil }, 'stream_create_non_blocking returned nil'
+	defer {
+		stream_destroy(stream)
+	}
+
+	rows := 8
+	start_pos := 24
+	kv_len := 32
+	page_size := 16
+	max_seq_pages := 2
+	num_phys_pages := 3
+	num_q_heads := 4
+	num_kv_heads := 2
+	head_dim := 128
+	blocks_per_head := head_dim / 16
+	sm_scale := f32(1.0 / math.sqrt(f64(head_dim)))
+
+	// Non-identity physical page table: logical 0 -> phys 2, logical 1 -> phys 0.
+	h_bt := [i32(2), i32(0)]
+	q_elems := rows * num_q_heads * head_dim
+	canary_elems := 32
+	phys_toks := num_phys_pages * page_size
+	pk_elems := phys_toks * num_kv_heads * (head_dim / 2)
+	sc_elems := phys_toks * num_kv_heads * blocks_per_head
+	km_elems := num_phys_pages * num_kv_heads * head_dim
+
+	q_bytes := u64(q_elems) * 2
+	out_bytes := u64(q_elems + canary_elems) * 2
+	pk_bytes := u64(pk_elems)
+	sc_bytes := u64(sc_elems)
+	km_bytes := u64(km_elems) * 2
+	bt_bytes := u64(max_seq_pages) * 4
+
+	d_q := malloc_device(q_bytes) or { assert false, '${err}'; return }
+	d_k_nvfp4 := malloc_device(pk_bytes) or { assert false, '${err}'; return }
+	d_k_scales := malloc_device(sc_bytes) or { assert false, '${err}'; return }
+	d_k_mean := malloc_device(km_bytes) or { assert false, '${err}'; return }
+	d_v_nvfp4 := malloc_device(pk_bytes) or { assert false, '${err}'; return }
+	d_v_scales := malloc_device(sc_bytes) or { assert false, '${err}'; return }
+	d_bt := &i32(malloc_device(bt_bytes) or { assert false, '${err}'; return })
+	d_out := malloc_device(out_bytes) or { assert false, '${err}'; return }
+	defer {
+		free_device(d_q)
+		free_device(d_k_nvfp4)
+		free_device(d_k_scales)
+		free_device(d_k_mean)
+		free_device(d_v_nvfp4)
+		free_device(d_v_scales)
+		free_device(voidptr(d_bt))
+		free_device(d_out)
+	}
+
+	// Non-zero deterministic inputs representable without FP16/FP8 rounding ambiguity.
+	nibs := [u8(0x2), 0xA, 0x3, 0xB, 0x4, 0xC, 0x1, 0x9]
+	scales_e4m3 := [u8(0x30), 0x38, 0x40]
+	mut h_q := []u16{len: q_elems}
+	mut h_q_neg := []u16{len: q_elems}
+	for i in 0 .. q_elems {
+		v := f32((i % 13) - 6) * f32(0.0625)
+		nz := if v == 0.0 { f32(0.125) } else { v }
+		h_q[i] = df12_f32_to_f16(nz)
+		h_q_neg[i] = df12_f32_to_f16(-nz)
+	}
+	mut h_k_nvfp4 := []u8{len: pk_elems}
+	mut h_v_nvfp4 := []u8{len: pk_elems}
+	for i in 0 .. pk_elems {
+		kn0 := nibs[(i * 3 + 1) % nibs.len]
+		kn1 := nibs[(i * 5 + 2) % nibs.len]
+		vn0 := nibs[(i * 7 + 3) % nibs.len]
+		vn1 := nibs[(i * 3 + 4) % nibs.len]
+		h_k_nvfp4[i] = kn0 | (kn1 << 4)
+		h_v_nvfp4[i] = vn0 | (vn1 << 4)
+	}
+	mut h_k_scales := []u8{len: sc_elems}
+	mut h_v_scales := []u8{len: sc_elems}
+	for i in 0 .. sc_elems {
+		h_k_scales[i] = scales_e4m3[(i + 1) % scales_e4m3.len]
+		h_v_scales[i] = scales_e4m3[(i * 2 + 1) % scales_e4m3.len]
+	}
+	mut h_k_mean := []u16{len: km_elems}
+	for i in 0 .. km_elems {
+		h_k_mean[i] = df12_f32_to_f16(f32((i % 5) - 2) * f32(0.125))
+	}
+
+	// Poison output with FP16 qNaN (0x7e00) and guard trailing canary with 0x5a5a.
+	mut h_poison := []u16{len: q_elems + canary_elems, init: u16(0x7e00)}
+	for i in q_elems .. q_elems + canary_elems {
+		h_poison[i] = u16(0x5a5a)
+	}
+	assert memcpy_sync(d_q, h_q.data, q_bytes, cuda_memcpy_host_to_device) == 0
+	assert memcpy_sync(d_k_nvfp4, h_k_nvfp4.data, pk_bytes, cuda_memcpy_host_to_device) == 0
+	assert memcpy_sync(d_k_scales, h_k_scales.data, sc_bytes, cuda_memcpy_host_to_device) == 0
+	assert memcpy_sync(d_k_mean, h_k_mean.data, km_bytes, cuda_memcpy_host_to_device) == 0
+	assert memcpy_sync(d_v_nvfp4, h_v_nvfp4.data, pk_bytes, cuda_memcpy_host_to_device) == 0
+	assert memcpy_sync(d_v_scales, h_v_scales.data, sc_bytes, cuda_memcpy_host_to_device) == 0
+	assert memcpy_sync(voidptr(d_bt), h_bt.data, bt_bytes, cuda_memcpy_host_to_device) == 0
+	assert memcpy_sync(d_out, h_poison.data, out_bytes, cuda_memcpy_host_to_device) == 0
+
+	rc := nvfp4_paged_prefill_gqa_tc(d_q, d_k_nvfp4, d_k_scales, d_k_mean, d_v_nvfp4, d_v_scales,
+		unsafe { nil }, unsafe { &i32(nil) }, d_bt, d_out, i32(rows), i32(start_pos), i32(kv_len),
+		i32(max_seq_pages), i32(num_q_heads), i32(num_kv_heads), i32(head_dim), i32(page_size),
+		sm_scale, unsafe { &i32(nil) }, i32(0), stream)
+	assert rc == es_ok, 'nvfp4_paged_prefill_gqa_tc failed: rc=${rc}'
+	assert stream_synchronize(stream) == 0, 'stream_synchronize failed after nvfp4_paged_prefill_gqa_tc'
+
+	mut h_out := []u16{len: q_elems + canary_elems}
+	assert memcpy_sync(h_out.data, d_out, out_bytes, cuda_memcpy_device_to_host) == 0
+	for i in q_elems .. q_elems + canary_elems {
+		assert h_out[i] == u16(0x5a5a), 'canary corrupted at ${i}: got=0x${h_out[i]:04x}'
+	}
+
+	// Independent FP32 CPU reference oracle against the exact dequantized paged NVFP4 values.
+	gqa := num_q_heads / num_kv_heads
+	pk_tok_stride := num_kv_heads * (head_dim / 2)
+	sc_tok_stride := num_kv_heads * blocks_per_head
+	mut max_abs := 0.0
+	mut err_sq := 0.0
+	mut ref_sq := 0.0
+	mut nonzero_cnt := 0
+	for r in 0 .. rows {
+		limit := if start_pos + r + 1 < kv_len { start_pos + r + 1 } else { kv_len }
+		for qh in 0 .. num_q_heads {
+			kvh := qh / gqa
+			q_off := (r * num_q_heads + qh) * head_dim
+			mut scores := []f32{len: limit}
+			mut max_s := f32(-1e30)
+			for pos in 0 .. limit {
+				phys := int(h_bt[pos / page_size])
+				phys_tok := phys * page_size + (pos % page_size)
+				pk_base := phys_tok * pk_tok_stride + kvh * (head_dim / 2)
+				sc_base := phys_tok * sc_tok_stride + kvh * blocks_per_head
+				km_base := (phys * num_kv_heads + kvh) * head_dim
+				mut dot := f32(0.0)
+				for d in 0 .. head_dim {
+					byte_v := h_k_nvfp4[pk_base + (d / 2)]
+					nib := if (d & 1) == 0 { byte_v & 0x0f } else { (byte_v >> 4) & 0x0f }
+					ks := df12_e4m3_exact_scale(h_k_scales[sc_base + (d / 16)])
+					k_val := df12_e2m1_to_f32(nib) * ks + df12_f16_to_f32(h_k_mean[km_base + d])
+					dot += df12_f16_to_f32(h_q[q_off + d]) * k_val
+				}
+				sc := dot * sm_scale
+				scores[pos] = sc
+				if sc > max_s {
+					max_s = sc
+				}
+			}
+			mut weights := []f32{len: limit}
+			mut sum_w := f32(0.0)
+			for pos in 0 .. limit {
+				w := f32(math.exp(f64(scores[pos] - max_s)))
+				weights[pos] = w
+				sum_w += w
+			}
+			inv_sum := f32(1.0) / sum_w
+			for d in 0 .. head_dim {
+				mut acc := f32(0.0)
+				for pos in 0 .. limit {
+					phys := int(h_bt[pos / page_size])
+					phys_tok := phys * page_size + (pos % page_size)
+					pk_base := phys_tok * pk_tok_stride + kvh * (head_dim / 2)
+					sc_base := phys_tok * sc_tok_stride + kvh * blocks_per_head
+					byte_v := h_v_nvfp4[pk_base + (d / 2)]
+					nib := if (d & 1) == 0 { byte_v & 0x0f } else { (byte_v >> 4) & 0x0f }
+					vs := df12_e4m3_exact_scale(h_v_scales[sc_base + (d / 16)])
+					acc += weights[pos] * (df12_e2m1_to_f32(nib) * vs)
+				}
+				ref_v := f64(acc * inv_sum)
+				got_bits := h_out[q_off + d]
+				assert got_bits != u16(0x7e00), 'output retained NaN poison at ${q_off + d}'
+				got_v := df12_f16_to_f32(got_bits)
+				assert df12_finite(got_v), 'non-finite output at ${q_off + d}: bits=0x${got_bits:04x}'
+				if got_v != 0.0 {
+					nonzero_cnt++
+				}
+				diff := f64(got_v) - ref_v
+				ad := math.abs(diff)
+				if ad > max_abs {
+					max_abs = ad
+				}
+				err_sq += diff * diff
+				ref_sq += ref_v * ref_v
+			}
+		}
+	}
+	assert nonzero_cnt > 0, 'output must be non-zero for non-zero inputs'
+	denom := if ref_sq > 1e-12 { math.sqrt(ref_sq) } else { 1.0 }
+	rel_l2 := math.sqrt(err_sq) / denom
+	assert max_abs < 0.01, 'nvfp4_paged_prefill_gqa_tc max_abs=${max_abs:.6f} >= 0.01'
+	assert rel_l2 < 0.01, 'nvfp4_paged_prefill_gqa_tc rel_l2=${rel_l2:.6f} >= 0.01'
+
+	// Sabotage arm: negated queries must produce measurably different outputs.
+	assert memcpy_sync(d_q, h_q_neg.data, q_bytes, cuda_memcpy_host_to_device) == 0
+	assert memcpy_sync(d_out, h_poison.data, out_bytes, cuda_memcpy_host_to_device) == 0
+	rc_sab := nvfp4_paged_prefill_gqa_tc(d_q, d_k_nvfp4, d_k_scales, d_k_mean, d_v_nvfp4,
+		d_v_scales, unsafe { nil }, unsafe { &i32(nil) }, d_bt, d_out, i32(rows), i32(start_pos),
+		i32(kv_len), i32(max_seq_pages), i32(num_q_heads), i32(num_kv_heads), i32(head_dim),
+		i32(page_size), sm_scale, unsafe { &i32(nil) }, i32(0), stream)
+	assert rc_sab == es_ok, 'sabotage launch failed: rc=${rc_sab}'
+	assert stream_synchronize(stream) == 0
+	mut h_out_sab := []u16{len: q_elems + canary_elems}
+	assert memcpy_sync(h_out_sab.data, d_out, out_bytes, cuda_memcpy_device_to_host) == 0
+	for i in q_elems .. q_elems + canary_elems {
+		assert h_out_sab[i] == u16(0x5a5a), 'sabotage canary corrupted at ${i}: got=0x${h_out_sab[i]:04x}'
+	}
+	mut diverged := false
+	for i in 0 .. q_elems {
+		if h_out_sab[i] != h_out[i] {
+			diverged = true
+			break
+		}
+	}
+	assert diverged, 'negated queries must alter nvfp4_paged_prefill_gqa_tc output'
+
+	// Invalid GQA ratio (> 8) must fail closed.
+	rc_bad := nvfp4_paged_prefill_gqa_tc(d_q, d_k_nvfp4, d_k_scales, d_k_mean, d_v_nvfp4, d_v_scales,
+		unsafe { nil }, unsafe { &i32(nil) }, d_bt, d_out, i32(rows), i32(start_pos), i32(kv_len),
+		i32(max_seq_pages), i32(18), i32(2), i32(head_dim), i32(page_size), sm_scale,
+		unsafe { &i32(nil) }, i32(0), stream)
+	assert rc_bad == es_err_invalid_arg, 'gqa_ratio=9 must return es_err_invalid_arg, got rc=${rc_bad}'
+}

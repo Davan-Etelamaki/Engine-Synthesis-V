@@ -245,6 +245,7 @@ pub fn (mut rt RadixTree) evict_vram_lru_to_offload(need_pages int, phash_fn fn 
 	// never collide under one offloaded_phash.
 	gres := rt.evict_vram_gdsf_core(need_pages, GdsfEvictConfig{}, true)
 	mut victims := []RadixEvictVictim{cap: gres.victims.len}
+	mut drop_comp_nodes := []int{}
 	for v in gres.victims {
 		if v.node_idx <= 0 || v.node_idx >= rt.nodes.len || !rt.nodes[v.node_idx].alive {
 			continue
@@ -253,6 +254,9 @@ pub fn (mut rt RadixTree) evict_vram_lru_to_offload(need_pages int, phash_fn fn 
 			rt.nodes[v.node_idx].offloaded_phash = 0
 			rt.nodes[v.node_idx].offloaded_to_ram = false
 			victims << v
+			if v.node_idx !in drop_comp_nodes {
+				drop_comp_nodes << v.node_idx
+			}
 			continue
 		}
 		raw_ph := phash_fn(v.node_idx, v.block_hash)
@@ -261,6 +265,9 @@ pub fn (mut rt RadixTree) evict_vram_lru_to_offload(need_pages int, phash_fn fn 
 			continue
 		}
 		victims << v
+	}
+	for nidx in drop_comp_nodes {
+		rt.drop_offloaded_node(nidx)
 	}
 	return victims
 }
@@ -1054,7 +1061,15 @@ fn (mut rt RadixTree) evict_vram_gdsf_core(need_pages int, cfg GdsfEvictConfig, 
 			}
 		}
 		rt.nodes[best_idx].compacted_page_ids = []int{}
+		dropped_comp_ph := rt.nodes[best_idx].compacted_offloaded_phashes
 		rt.nodes[best_idx].compacted_offloaded_phashes = []u64{}
+		if rt.tier_pt != unsafe { nil } {
+			for cph in dropped_comp_ph {
+				unsafe {
+					rt.tier_pt.notify_offloaded_evicted(cph)
+				}
+			}
+		}
 		victims << RadixEvictVictim{
 			node_idx:          best_idx
 			page_id:           pid

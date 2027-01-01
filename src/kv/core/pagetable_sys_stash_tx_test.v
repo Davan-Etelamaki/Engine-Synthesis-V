@@ -441,3 +441,76 @@ fn test_mixed_precision_page_bytes_unit_boundary() {
 	}
 	assert pt_empty.vmm_tx_layer_budget(u64(1024 * 1024)) == u64(8 * 1024 * 1024)
 }
+
+fn test_pagetable_configure_host_kv_evicts_non_disk_and_resets_state() {
+	mut pt := new_page_table(4, 16, false, false)
+	pt.configure_host_kv(64, 4)
+	defer {
+		pt.close_pools()
+	}
+	ph_ram := u64(0xaaa111)
+	ph_disk := u64(0xbbb222)
+	payload := []u8{len: 2048, init: u8(0x33)}
+	pt.store_offloaded_prefix_page(ph_ram, payload) or { panic(err) }
+	pt.store_offloaded_prefix_page(ph_disk, payload) or { panic(err) }
+	pt.disk_pages[ph_disk] = ArchivedPage{
+		phash: ph_disk
+		tier:  .disk
+	}
+	pt.pending_ram_demotions << ph_ram
+	pt.host_kv_owners[ph_ram] = HostKvOwnerLoc{
+		seq_id:   1
+		page_idx: 0
+		pid:      0
+	}
+	pt.host_kv_pid_owners[0] = [ph_ram]
+	pt.host_kv_pool.alloc_slabs_count = 5
+	mut evicted := []u64{}
+	ev_ptr := &evicted
+	pt.on_evict_offloaded = fn [ev_ptr] (ph u64) {
+		unsafe {
+			(*ev_ptr) << ph
+		}
+	}
+
+	pt.configure_host_kv(64, 0)
+	assert pt.max_ram_bytes == 0
+	assert pt.ram_pages.len == 0
+	assert pt.ram_lru_prev.len == 0
+	assert pt.ram_lru_next.len == 0
+	assert pt.ram_lru_head == 0
+	assert pt.ram_lru_tail == 0
+	assert pt.ram_lru_len == 0
+	assert pt.ram_bytes_used == 0
+	assert pt.pending_ram_demotions.len == 0
+	assert pt.host_kv_owners.len == 0
+	assert pt.host_kv_pid_owners.len == 0
+	assert pt.host_kv_pool.pages.len == 0
+	assert pt.host_kv_pool.alloc_slabs_count == 0
+	assert evicted == [ph_ram]
+
+	evicted.clear()
+	mut disabled_err := ''
+	pt.store_offloaded_prefix_page(ph_ram, payload) or { disabled_err = err.msg() }
+	assert disabled_err.contains('RAM tier disabled')
+
+	pt.configure_host_kv(64, 2)
+	assert pt.max_ram_bytes == u64(2) * 1024 * 1024
+	pt.store_offloaded_prefix_page(ph_ram, payload) or { panic(err) }
+	pt.pending_ram_demotions << ph_ram
+	pt.host_kv_owners[ph_ram] = HostKvOwnerLoc{
+		seq_id:   2
+		page_idx: 0
+		pid:      1
+	}
+	pt.host_kv_pid_owners[1] = [ph_ram]
+	pt.host_kv_pool.alloc_slabs_count = 2
+	pt.configure_host_kv(64, 3)
+	assert pt.max_ram_bytes == u64(3) * 1024 * 1024
+	assert pt.ram_pages.len == 0
+	assert pt.pending_ram_demotions.len == 0
+	assert pt.host_kv_owners.len == 0
+	assert pt.host_kv_pid_owners.len == 0
+	assert pt.host_kv_pool.alloc_slabs_count == 0
+	assert evicted == [ph_ram]
+}

@@ -617,7 +617,7 @@ pub fn stream_chat_completions_map(mut ctx OpenAiProtocolState, raw_map map[stri
 		infra.write_http_response_logged(mut conn, wire.err_resp(.bad_request, err.msg(), 'invalid_request_error'), false, '/v1/chat/completions')
 		return
 	}
-	ctx.set_cjk_head_block_prompt(prompt)
+	fwd_extras.prompt_has_cjk = contracts.text_contains_cjk(prompt)
 	mut init_seg_ids := []u32{}
 	if media.len > 0 {
 		mm_ids, mm_spans := ctx.prepare_multimodal_tokens(prompt, media) or {
