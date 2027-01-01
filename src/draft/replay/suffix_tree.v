@@ -363,7 +363,7 @@ pub fn (mut st SuffixTreeDrafter) ingest(tokens []u32) {
 }
 
 pub fn (st &SuffixTreeDrafter) draft(context []u32, max_len int, min_conf f32) []u32 {
-	if st.nodes.len == 0 || context.len == 0 || max_len <= 0 {
+	if st.nodes.len == 0 || st.total_ingested == 0 || context.len == 0 || max_len <= 0 {
 		return []u32{}
 	}
 	if context.len >= 8 {

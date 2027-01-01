@@ -1060,6 +1060,8 @@ pub fn (mut s SkipBranchCacheState) begin_step(step_index int, cfg &SkipBranchCa
 		reason = 'cold_cache'
 	} else if s.cached_branch_depth != cfg.branch_depth {
 		reason = 'branch_depth_changed'
+	} else if s.cached_at_step < 0 || s.cached_at_step >= step_index {
+		reason = 'stale_cache_step'
 	} else if contains_step(s.keyframe_steps, step_index) {
 		reason = 'scheduled_keyframe'
 	}

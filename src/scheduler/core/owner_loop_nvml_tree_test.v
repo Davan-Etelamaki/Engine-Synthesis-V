@@ -508,3 +508,91 @@ fn test_build_step_ctx_dynamic_waiting_zero_page_size_fallback() {
 	ctx := ol.build_step_ctx_with_cfg(&cfg, true)
 	assert ctx.max_batch == 2
 }
+
+fn test_owner_loop_ecu_transition_run_admit_and_forced_deficit() {
+	mut pt := kv_core.new_page_table(16, 16, false, false)
+	mut st := store.new_mmap_store('', 1024)
+	mut cfg_store := config.new_config_store(config.RuntimeConfig{ max_batch_size: 4 })
+	mut sched := new_scheduler(cfg_store, unsafe { &st }, &pt)
+	mut ol := new_owner_loop(&sched, .continuous)
+
+	// ECU throttle transition detection reads previous ecu_last_action.throttle_level.
+	assert !ol.apply_ecu_action(telemetry.EcuAction{
+		throttle_level:   0
+		target_max_batch: 4
+		chunk_size_scale: 1.0
+	})
+	assert ol.apply_ecu_action(telemetry.EcuAction{
+		throttle_level:   2
+		target_max_batch: 4
+		chunk_size_scale: 0.5
+	})
+	assert sched.ecu_max_batch == 4
+	assert sched.ecu_chunk_scale == f32(0.5)
+	assert !ol.apply_ecu_action(telemetry.EcuAction{
+		throttle_level:   2
+		target_max_batch: 4
+		chunk_size_scale: 0.5
+	})
+	assert ol.apply_ecu_action(telemetry.EcuAction{
+		throttle_level:   0
+		target_max_batch: 8
+		chunk_size_scale: 1.0
+	})
+	assert sched.ecu_max_batch == 0
+	assert sched.ecu_chunk_scale == f32(1.0)
+
+	// run_admit falls back to default_admit when admit_fn is nil, else invokes custom admit_fn.
+	ol.admit_fn = unsafe { nil }
+	base_ctx := StepCtx{
+		sched_mode:   .continuous
+		max_batch:    4
+		page_budget:  4
+		waiting_fifo: [7]
+	}
+	assert ol.run_admit(&base_ctx) == [7]
+	ol.admit_fn = fn (c &StepCtx) []int {
+		_ = c
+		return [42]
+	}
+	assert ol.run_admit(&base_ctx) == [42]
+
+	// effective_forced_deficit prefers AdmissionResult.forced_deficit when > 0, else recomputes.
+	assert effective_forced_deficit(&StepCtx{ page_budget: 2, forced_deficit: 9 }, 5) == 9
+	assert effective_forced_deficit(&StepCtx{ page_budget: 2, forced_deficit: 0 }, 5) == 3
+
+	// my_admission forwards res.forced_deficit (4 = 5 - (3 - 2)) rather than naive 5 - 3 = 2.
+	mut adm := infra.new_admission_accounting()
+	adm.last_eligible_step[2] = 0
+	ol.pending[1] = SubmitReq{
+		prompt_tokens:  [u32(1)]
+		max_new_tokens: 1
+		reserved_pages: 2
+	}
+	ol.pending[2] = SubmitReq{
+		prompt_tokens:  [u32(2)]
+		max_new_tokens: 1
+		reserved_pages: 5
+	}
+	mut got_deficit := 0
+	deficit_ptr := &got_deficit
+	f_ctx := StepCtx{
+		step_index:   20
+		sched_mode:   .continuous
+		max_batch:    4
+		page_budget:  3
+		waiting_fifo: [1, 2]
+		adm:          &adm
+		sched:        &sched
+		loop_ref:     &ol
+		forced_sink:  fn [deficit_ptr] (forced []int, c &StepCtx) {
+			assert forced == [2]
+			unsafe {
+				*deficit_ptr = c.forced_deficit
+			}
+		}
+	}
+	admitted := my_admission(&f_ctx)
+	assert admitted == [1, 2]
+	assert got_deficit == 4
+}

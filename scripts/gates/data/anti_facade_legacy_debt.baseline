@@ -1,13 +1,8 @@
 # Shrink-only legacy debt baseline for anti_facade_gate.sh (CHECK 11 & CHECK 12 ONLY).
 # Generated mechanically from git archive HEAD; NEVER baseline Checks 1-10, 13, or 14.
 # Key formats: CHECK 11|<Struct.field>  and  CHECK 12|<rel_path>:<field>
-CHECK 11|AdmissionResult.forced_deficit
 CHECK 11|AquaKvRuntimeState.scratch_allocs
 CHECK 11|AsyncAttnState.buf_bytes
-CHECK 11|AsyncTransferRing.bounce_slots_free
-CHECK 11|AsyncTransferRing.dropped_stale_count
-CHECK 11|BidirPrefixDraftState.draft_kv_bytes_allocated
-CHECK 11|BidirPrefixDraftState.total_accepted
 CHECK 11|CpuKvRuntime.loop_touched
 CHECK 11|CpuKvRuntime.sgf_offloaded
 CHECK 11|CpuKvRuntime.sgf_rehydrated
@@ -19,7 +14,6 @@ CHECK 11|DeviceArena.dynamic_kv_off
 CHECK 11|DeviceArena.dynamic_sk_off
 CHECK 11|DirtyTracker.clamped_adjust
 CHECK 11|DirtyTracker.clamped_cfg
-CHECK 11|DiskTier.o_direct_fallback
 CHECK 11|EmbeddingGemma2Engine.d_weight_slab_bytes
 CHECK 11|Exlr8ExpertBlock.err_down
 CHECK 11|Exlr8ExpertBlock.err_gate
@@ -48,7 +42,6 @@ CHECK 11|HyperConnectionSlots.post_a
 CHECK 11|HyperConnectionSlots.post_b
 CHECK 11|InterLayerPrefetchController.total_hidden_dma_ms
 CHECK 11|InterLayerPrefetchController.total_stall_ms
-CHECK 11|Job.adapt_k_target
 CHECK 11|JobCapture.adaptive_promotions
 CHECK 11|JobCapture.adaptive_tier
 CHECK 11|JobCapture.kv_prefix_preserved
@@ -64,40 +57,16 @@ CHECK 11|ModelWeightProfile.hot_shared_bytes
 CHECK 11|ModelWeightProfile.mtp_bf16_bytes
 CHECK 11|ModelWeightProfile.total_header_bytes
 CHECK 11|MoePrefetchQueue.drained_count
-CHECK 11|OwnerLoop.admit_fn
-CHECK 11|OwnerLoop.ecu_last_action
 CHECK 11|PageMeta.fp16_slot
 CHECK 11|PleTable.fitq_shard_offsets
 CHECK 11|PleTable.ple_prefix
 CHECK 11|RecoveryManager.watchdog_rollbacks
-CHECK 11|ReplayBandit.accepts
-CHECK 11|ReplayBandit.proposals
-CHECK 11|ReplayBandit.replay_cap
-CHECK 11|ReplayBandit.replay_streak
-CHECK 11|ReplicaEngine.failover_active
-CHECK 11|ReplicaNode.shm_arena_ver
 CHECK 11|ResidualCacheState.cached_residual
 CHECK 11|ResidualCacheState.prev_input
-CHECK 11|RowDraftState.replay_cap
-CHECK 11|RowDraftState.replay_streak
 CHECK 11|Scheduler.dry_run_accept_cap
-CHECK 11|Scheduler.on_dflash_prime
-CHECK 11|Scheduler.vmm_slabs_reclaimed
-CHECK 11|SessionSpillVault.coalesced_io_runs
 CHECK 11|ShardLoader.loaded_bytes
-CHECK 11|SkipBranchCacheState.cached_at_step
-CHECK 11|SpecEconGate.intercept_us
-CHECK 11|SpecEconGate.slope_us
-CHECK 11|SpeculationController.prompt_strategy
-CHECK 11|SuffixTreeDrafter.total_ingested
-CHECK 11|TcpStageLink.authenticated
-CHECK 11|TcpStageLink.cache_seq_ver
-CHECK 11|TemplateExtrapolator.total_accepted
-CHECK 11|TemplateExtrapolator.total_proposed
 CHECK 11|TensorGroup.raw_dtype
-CHECK 11|TransferCommand.cookie_value
 CHECK 11|TwoPassVramArena.exact_verified
-CHECK 11|VerifyModeBucket.active_mode
 CHECK 11|VmmLayerMapEntry.damaged
 CHECK 12|src/cognition/policy/cognition_step.v:cascade_min_ngram
 CHECK 12|src/cognition/policy/cognition_step.v:cascade_neural_k

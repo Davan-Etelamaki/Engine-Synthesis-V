@@ -26,14 +26,15 @@ pub enum SchedMode {
 
 pub struct StepCtx {
 pub:
-	step_index   int       // monotone step counter, loop-owned (feeds x-esv-step-index, seam ruling 1/5)
-	sched_mode   SchedMode // I8 gate, snapshot-in-step (I2)
-	max_batch    int       // snapshot of cfg.max_batch_size at this boundary
-	page_budget  int       // snapshot of free pages at this boundary (admission input, §2)
-	waiting_fifo []int     // job ids awaiting admission, FIFO order (§2)
-	running_set  []int     // job ids currently admitted/running (§2)
-	cfg          config.RuntimeConfig
-	has_cfg      bool
+	step_index     int       // monotone step counter, loop-owned (feeds x-esv-step-index, seam ruling 1/5)
+	sched_mode     SchedMode // I8 gate, snapshot-in-step (I2)
+	max_batch      int       // snapshot of cfg.max_batch_size at this boundary
+	page_budget    int       // snapshot of free pages at this boundary (admission input, §2)
+	waiting_fifo   []int     // job ids awaiting admission, FIFO order (§2)
+	running_set    []int     // job ids currently admitted/running (§2)
+	forced_deficit int       // page deficit computed by AdmissionAccounting.admit()
+	cfg            config.RuntimeConfig
+	has_cfg        bool
 	// Owner-thread-only reads (I1); nil => callee fails open to default_admit.
 	adm         &infra.AdmissionAccounting = unsafe { nil }
 	sched       &Scheduler                 = unsafe { nil }
@@ -261,7 +262,7 @@ fn default_forced_sink(forced []int, ctx &StepCtx) {
 			total_need += 1
 		}
 	}
-	mut deficit_pages := total_need - ctx.page_budget
+	mut deficit_pages := effective_forced_deficit(ctx, total_need)
 	if deficit_pages < forced.len {
 		deficit_pages = forced.len
 	}
@@ -970,14 +971,8 @@ fn (mut o OwnerLoop) run() {
 					}
 				}
 				act := o.ecu.evaluate(samp.temp_c, snap_cfg.max_batch_size, has_pre)
-				o.ecu_last_action = act
-				unsafe {
-					o.sched.ecu_chunk_scale = act.chunk_size_scale
-					o.sched.ecu_max_batch = if act.throttle_level > 0 {
-						act.target_max_batch
-					} else {
-						0
-					}
+				if o.apply_ecu_action(act) {
+					eprintln('[owner_loop] INFO: ecu throttle_level=${act.throttle_level} target_max_batch=${act.target_max_batch} chunk_scale=${act.chunk_size_scale:.2f}')
 				}
 			}
 		}
@@ -1003,7 +998,7 @@ fn (mut o OwnerLoop) run() {
 		}
 		ctx := o.build_step_ctx_with_cfg(&snap_cfg, has_snap_cfg)
 		// 3. Admission at the step boundary (§2 seam).
-		admitted := o.admit_fn(&ctx)
+		admitted := o.run_admit(&ctx)
 		if admitted.len > 0 {
 			actually_admitted.clear()
 			mut adm_ptr := unsafe { o.adm }

@@ -753,6 +753,16 @@ fn window_mean(arr [32]f64, count int) f64 {
 	return sum / f64(count)
 }
 
+fn compute_verify_bucket_mode(bk &VerifyModeBucket) VerifyMode {
+	s_mean := window_mean(bk.single_tps, bk.single_count)
+	m_mean := window_mean(bk.multi_tps, bk.multi_count)
+	return if m_mean > s_mean {
+		VerifyMode.multi_block_hier
+	} else {
+		VerifyMode.single_block
+	}
+}
+
 pub fn (c &VerifyModeChooser) choose(batch_n int) VerifyMode {
 	b := verify_bucket_idx(batch_n)
 	bk := c.buckets[b]
@@ -763,13 +773,7 @@ pub fn (c &VerifyModeChooser) choose(batch_n int) VerifyMode {
 			VerifyMode.multi_block_hier
 		}
 	}
-	s_mean := window_mean(bk.single_tps, bk.single_count)
-	m_mean := window_mean(bk.multi_tps, bk.multi_count)
-	return if m_mean > s_mean {
-		VerifyMode.multi_block_hier
-	} else {
-		VerifyMode.single_block
-	}
+	return bk.active_mode
 }
 
 pub fn (mut c VerifyModeChooser) observe(batch_n int, mode VerifyMode, tokens_per_sec f64) {
@@ -792,6 +796,6 @@ pub fn (mut c VerifyModeChooser) observe(batch_n int, mode VerifyMode, tokens_pe
 	}
 	c.buckets[b].probes++
 	if c.buckets[b].probes >= verify_mode_explore {
-		c.buckets[b].active_mode = c.choose(batch_n)
+		c.buckets[b].active_mode = compute_verify_bucket_mode(&c.buckets[b])
 	}
 }

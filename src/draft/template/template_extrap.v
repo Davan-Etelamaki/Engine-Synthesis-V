@@ -218,14 +218,18 @@ fn leading_match_len(a []u32, b []u32) int {
 }
 
 pub fn (mut te TemplateExtrapolator) try_propose_over_replay(tokens []u32, dmap &DigitVocabMap, mtp_cand []u32, replay_draft []u32, used_replay bool, full_copy_streak int, eff_replay_max int) []u32 {
-	cold_cap := if eff_replay_max < 63 { eff_replay_max } else { 63 }
+	low_accept := te.streak == 0 && te.total_proposed >= 256 && te.total_accepted * 4 < te.total_proposed
+	mut cold_cap := if eff_replay_max < 63 { eff_replay_max } else { 63 }
+	if low_accept && cold_cap > 8 {
+		cold_cap = 8
+	}
 	tpl_cap := if te.streak >= 1 {
 		contracts.snap_replay_width_to_bucket(te.cap, eff_replay_max)
 	} else {
 		cold_cap
 	}
 	mut tp := te.propose(tokens, dmap, tpl_cap)
-	if tp.cold_wide && eff_replay_max > tpl_cap {
+	if !low_accept && tp.cold_wide && eff_replay_max > tpl_cap {
 		tp = te.propose(tokens, dmap, contracts.snap_replay_width_to_bucket(eff_replay_max, eff_replay_max))
 	}
 	min_prop := if tp.source == 'wildcard' || tp.source == 'svg_coord' { 4 } else { 6 }

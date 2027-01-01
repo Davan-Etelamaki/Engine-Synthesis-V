@@ -702,7 +702,6 @@ pub fn (mut v SessionSpillVault) spill_session(inp SessionSpillInput) !SessionSp
 							}
 						}
 						if ordered_blocks.len == inp.blocks.len {
-							v.coalesced_io_runs += u64(runs.len)
 							prefix_id := spill_block_hash64(inp.session_id.bytes())
 							handle := v.ephemeral_spill.spill_prefix_layers(prefix_id, ordered_blocks) or {
 								eprintln('[session_spill] ephemeral O_DIRECT spill failed for ${inp.session_id}: ${err}')
@@ -710,6 +709,8 @@ pub fn (mut v SessionSpillVault) spill_session(inp SessionSpillInput) !SessionSp
 							}
 							if handle.coalesced_runs == 0 {
 								eprintln('[session_spill] ephemeral O_DIRECT spill produced zero runs for ${inp.session_id}')
+							} else {
+								v.coalesced_io_runs += u64(handle.coalesced_runs)
 							}
 						}
 					}
@@ -757,6 +758,7 @@ pub fn (mut v SessionSpillVault) spill_session(inp SessionSpillInput) !SessionSp
 pub fn (mut v SessionSpillVault) close() {
 	v.mu.@lock()
 	if v.ephemeral_spill != unsafe { nil } {
+		eprintln('[session_spill] INFO: closing ephemeral spill store coalesced_io_runs=${v.coalesced_io_runs}')
 		v.ephemeral_spill.close()
 		v.ephemeral_spill = unsafe { nil }
 	}

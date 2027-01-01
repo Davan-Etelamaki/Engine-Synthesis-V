@@ -68,3 +68,45 @@ fn test_sample_coupled_gumbel_empty_inputs() {
 	idx_p, _ := sample_coupled_gumbel([-1.0, 0.0], u64(42), u64(0))
 	assert idx_p >= 0 && idx_p < 2
 }
+
+fn test_bidir_prefix_draft_state_zero_kv_and_total_accepted_invariant() {
+	mut st := new_bidir_prefix_draft_state(0, 4, 99) or { panic(err) }
+	_ = st.begin_draft_block(10, 2) or { panic(err) }
+	// Equal boundary total_accepted == prefix_len (2 == 2) must succeed.
+	next_len := st.commit_or_rollback(2) or { panic(err) }
+	assert next_len == 2 && st.total_accepted == 2 && st.draft_kv_bytes_allocated == 0
+
+	// Non-zero draft_kv_bytes_allocated fails closed in both begin_draft_block and commit_or_rollback.
+	st.draft_kv_bytes_allocated = 1
+	if _ := st.begin_draft_block(11, 2) {
+		assert false, 'expected begin_draft_block to reject non-zero draft_kv_bytes_allocated'
+	} else {
+		assert err.msg().contains('draft_kv_bytes_allocated')
+	}
+	st.draft_kv_bytes_allocated = 0
+	_ = st.begin_draft_block(11, 2) or { panic(err) }
+	st.draft_kv_bytes_allocated = 4
+	if _ := st.commit_or_rollback(1) {
+		assert false, 'expected commit_or_rollback to reject non-zero draft_kv_bytes_allocated'
+	} else {
+		assert err.msg().contains('draft_kv_bytes_allocated')
+	}
+
+	// Desynced total_accepted > prefix_len fails closed without mutating state.
+	st.draft_kv_bytes_allocated = 0
+	st.prefix_len = 0
+	if _ := st.commit_or_rollback(0) {
+		assert false, 'expected commit_or_rollback to reject total_accepted > prefix_len'
+	} else {
+		assert err.msg().contains('total_accepted')
+	}
+
+	// Negative prefix_len fails closed instead of wrapping signed->unsigned to a huge u64.
+	st.prefix_len = -1
+	st.total_accepted = 0
+	if _ := st.commit_or_rollback(0) {
+		assert false, 'expected commit_or_rollback to reject negative prefix_len'
+	} else {
+		assert err.msg().contains('total_accepted')
+	}
+}

@@ -606,3 +606,60 @@ fn test_spec_controller_record_tie_fallback_counters() {
 	pd_nz.hits[0] = f32(1.5)
 	assert pd_nz.calibrate(f32(0.0)) == f32(1.0)
 }
+
+fn test_execute_pipeline_mode_meta_plan_debt_and_strategy() {
+	mut sam := replay.new_replay_sam(1024)
+	mut sc := new_spec_controller(8, true, true)
+
+	// Cell 1: allow=true, prompt_strategy=.draft -> debt_allows_spec=true (kills != -> ==).
+	sc.prompt_strategy = .draft
+	out1 := sc.execute_pipeline_mode(DraftPipelineRequest{
+		mode: .meta_plan
+	}, mut sam) or {
+		assert false, err.msg()
+		return
+	}
+	assert out1.executed && out1.mode == .meta_plan && out1.meta_plan.debt_allows_spec
+
+	// Cell 2: allow=true, prompt_strategy=.plain -> debt_allows_spec=false (kills != -> == and && -> ||).
+	sc.prompt_strategy = .plain
+	out2 := sc.execute_pipeline_mode(DraftPipelineRequest{
+		mode: .meta_plan
+	}, mut sam) or {
+		assert false, err.msg()
+		return
+	}
+	assert !out2.meta_plan.debt_allows_spec
+
+	// Cell 3: allow=false (retired), prompt_strategy=.draft -> debt_allows_spec=false (kills && -> ||).
+	sc.prompt_strategy = .draft
+	sc.latency_debt.retired = true
+	out3 := sc.execute_pipeline_mode(DraftPipelineRequest{
+		mode: .meta_plan
+	}, mut sam) or {
+		assert false, err.msg()
+		return
+	}
+	assert !out3.meta_plan.debt_allows_spec
+
+	// Cell 4: non-empty prompt classifying as .plain overrides .draft while allow=true.
+	sc.latency_debt.retired = false
+	sc.prompt_strategy = .draft
+	mut noise := []u32{cap: 38}
+	for id := u32(33); id <= 64; id++ {
+		noise << id
+	}
+	for id := u32(91); id <= 96; id++ {
+		noise << id
+	}
+	out4 := sc.execute_pipeline_mode(DraftPipelineRequest{
+		mode:          .meta_plan
+		prompt_tokens: noise
+	}, mut sam) or {
+		assert false, err.msg()
+		return
+	}
+	assert out4.meta_plan.prompt_sketch.strategy == .plain
+	assert sc.prompt_strategy == .plain
+	assert !out4.meta_plan.debt_allows_spec
+}

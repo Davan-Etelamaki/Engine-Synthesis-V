@@ -35,9 +35,17 @@ pub fn my_admission(ctx &StepCtx) []int {
 	// §2 preemption debt: forced admits are executed by the loop's sink,
 	// never here (admission only flags the debt).
 	if res.forced.len > 0 && ctx.forced_sink != unsafe { nil } {
-		ctx.forced_sink(res.forced, ctx)
+		fctx := StepCtx{
+			...(*ctx)
+			forced_deficit: res.forced_deficit
+		}
+		ctx.forced_sink(res.forced, &fctx)
 	}
 	return res.admitted
+}
+
+fn effective_forced_deficit(ctx &StepCtx, total_need int) int {
+	return if ctx.forced_deficit > 0 { ctx.forced_deficit } else { total_need - ctx.page_budget }
 }
 
 // build_ctx_mirror projects the spine's StepCtx (+ the loop's scheduler

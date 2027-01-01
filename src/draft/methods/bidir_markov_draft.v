@@ -135,6 +135,9 @@ pub fn (mut s BidirPrefixDraftState) begin_draft_block(anchor_token_id int, k in
 	if s.in_draft {
 		return error('draft block already active; commit or rollback before starting a new block')
 	}
+	if s.draft_kv_bytes_allocated != 0 {
+		return error('draft_kv_bytes_allocated must be 0, got ${s.draft_kv_bytes_allocated}')
+	}
 	if k <= 0 || k > s.max_draft_k {
 		return error('draft block length ${k} out of bounds [1, ${s.max_draft_k}]')
 	}
@@ -154,8 +157,14 @@ pub fn (mut s BidirPrefixDraftState) commit_or_rollback(accepted_count int) !int
 	if !s.in_draft {
 		return error('cannot commit or rollback without an active draft block')
 	}
+	if s.draft_kv_bytes_allocated != 0 {
+		return error('draft_kv_bytes_allocated must be 0, got ${s.draft_kv_bytes_allocated}')
+	}
 	if accepted_count < 0 || accepted_count > s.draft_tokens.len {
 		return error('accepted_count ${accepted_count} out of bounds [0, ${s.draft_tokens.len}]')
+	}
+	if s.prefix_len < 0 || s.total_accepted > u64(s.prefix_len) {
+		return error('bidir draft invariant violated: total_accepted ${s.total_accepted} > prefix_len ${s.prefix_len}')
 	}
 	s.prefix_len += accepted_count
 	s.total_accepted += u64(accepted_count)

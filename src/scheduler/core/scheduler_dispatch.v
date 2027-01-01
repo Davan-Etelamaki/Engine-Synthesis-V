@@ -45,7 +45,7 @@ pub fn (mut s Scheduler) sync_runtime_knobs(cfg config.RuntimeConfig) {
 		|| s.spec_ctrl.has_mtp != has_mtp_cfg {
 		prev_consumer := s.spec_ctrl.dflash_prime_consumer
 		s.spec_ctrl = control.new_spec_controller(spec_max_w, has_dflash_cfg, has_mtp_cfg)
-		s.spec_ctrl.dflash_prime_consumer = prev_consumer
+		s.restore_dflash_prime_consumer(prev_consumer)
 	} else {
 		s.spec_ctrl.spec_armed = has_dflash_cfg || has_mtp_cfg
 	}

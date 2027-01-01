@@ -1013,6 +1013,50 @@ fn test_skip_branch_schedules_lifecycle_and_rejects() {
 	}
 }
 
+fn test_skip_branch_cache_rejects_stale_cached_at_step() {
+	cfg := SkipBranchCacheConfig{
+		total_steps:      10
+		num_branches:     4
+		branch_depth:     1
+		interval:         10
+		use_non_uniform:  false
+		force_first_step: true
+		force_last_step:  true
+	}
+	mut st := new_skip_branch_cache_state(&cfg) or { panic('unexpected err: ${err}') }
+	d0 := st.begin_step(0, &cfg) or { panic('unexpected err: ${err}') }
+	assert d0.recompute && d0.reason == 'force_first_step'
+	st.store_features(0, 1, [1.0, 2.0]) or { panic('unexpected err: ${err}') }
+
+	// cached_at_step == 0 < step_index == 1 must hit (kills `< 0 -> <= 0` and `>= -> <=`).
+	d1 := st.begin_step(1, &cfg) or { panic('unexpected err: ${err}') }
+	assert !d1.recompute && d1.reason == 'cache_hit'
+
+	// Negative cached_at_step must recompute (kills `|| -> &&`).
+	st.cached_at_step = -1
+	d2 := st.begin_step(2, &cfg) or { panic('unexpected err: ${err}') }
+	assert d2.recompute && d2.reason == 'stale_cache_step'
+	st.store_features(2, 1, [3.0, 4.0]) or { panic('unexpected err: ${err}') }
+
+	// cached_at_step == step_index must recompute (kills `>= -> >` and `|| -> &&`).
+	st.cached_at_step = 4
+	d4 := st.begin_step(4, &cfg) or { panic('unexpected err: ${err}') }
+	assert d4.recompute && d4.reason == 'stale_cache_step'
+	st.store_features(4, 1, [5.0, 6.0]) or { panic('unexpected err: ${err}') }
+
+	// Future cached_at_step > step_index must recompute (kills `>= -> ==` and `|| -> &&`).
+	st.cached_at_step = 7
+	d5 := st.begin_step(5, &cfg) or { panic('unexpected err: ${err}') }
+	assert d5.recompute && d5.reason == 'stale_cache_step'
+	st.store_features(5, 1, [7.0, 8.0]) or { panic('unexpected err: ${err}') }
+
+	// Restored valid cached_at_step == 5 < step_index == 6 must hit again.
+	d6 := st.begin_step(6, &cfg) or { panic('unexpected err: ${err}') }
+	assert !d6.recompute && d6.reason == 'cache_hit'
+	assert st.recompute_count == 4
+	assert st.reuse_count == 2
+}
+
 fn test_compute_log_snr_f64_values_and_guards() {
 	l_eq := compute_log_snr_f64(1.0, 1.0) or { panic(err) }
 	assert math.abs(l_eq) < 1e-12

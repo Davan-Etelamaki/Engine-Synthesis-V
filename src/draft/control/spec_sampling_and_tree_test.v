@@ -587,3 +587,35 @@ fn test_filter_top_p_nucleus_f32_lossless_parity_with_full_sort() {
 		assert math.abs(f64(sum_out) - 1.0) < 1e-5
 	}
 }
+
+fn test_spec_econ_gate_fitted_w1_uses_intercept_and_slope() {
+	g := SpecEconGate{
+		ols_valid:    true
+		intercept_us: 40.0
+		slope_us:     12.5
+		w1_pace_us:   999.0
+	}
+	assert g.fitted_w1_us() == 52.5
+
+	// When OLS sum is <= 0.0, positive w1_pace_us is returned before anchor EMA fallback.
+	g_pace := SpecEconGate{
+		ols_valid:     true
+		intercept_us:  -10.0
+		slope_us:      10.0
+		w1_pace_us:    64.0
+		anchor_obs:    1
+		anchor_ema_us: 77.0
+	}
+	assert g_pace.fitted_w1_us() == 64.0
+
+	// Zero OLS sum and zero w1_pace_us fall back to anchor EMA.
+	g0 := SpecEconGate{
+		ols_valid:     true
+		intercept_us:  -10.0
+		slope_us:      10.0
+		w1_pace_us:    0.0
+		anchor_obs:    1
+		anchor_ema_us: 77.0
+	}
+	assert g0.fitted_w1_us() == 77.0
+}

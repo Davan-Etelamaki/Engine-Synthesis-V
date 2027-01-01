@@ -228,7 +228,7 @@ pub mut:
 	matched         int
 	n_replay_rows   int
 	total_rows      int
-	replay_cap      int = 8
+	replay_cap      int
 	replay_streak   int
 	replay_ramp_cap      bool = true
 	replay_relax_veto    bool = true
@@ -868,7 +868,11 @@ pub fn (b &ReplayBandit) target_width(cfg ReplayConfig, matched int, n_replay_ro
 		return cfg.hybrid_tokens
 	}
 	eff_r := store.effective_replay_cap(cfg.max_tokens, cfg.hybrid_tokens, n_replay_rows, total_rows, cfg.batch_cap)
-	if b.streak < cfg.gate_rounds && !(cfg.hyst && b.cap > cfg.hybrid_tokens) {
+	eff_streak := if b.replay_streak > b.streak { b.replay_streak } else { b.streak }
+	if eff_streak == 0 && b.proposals >= 32 && b.accepts * 4 < b.proposals {
+		return cfg.hybrid_tokens
+	}
+	if eff_streak < cfg.gate_rounds && !(cfg.hyst && b.cap > cfg.hybrid_tokens) {
 		if matched >= 16 {
 			mut w0 := if 31 > cfg.hybrid_tokens { 31 } else { cfg.hybrid_tokens }
 			if w0 > eff_r {
@@ -894,15 +898,16 @@ pub fn (b &ReplayBandit) target_width(cfg ReplayConfig, matched int, n_replay_ro
 		}
 		return cfg.hybrid_tokens
 	}
+	bandit_cap := if b.replay_cap > 0 && b.replay_cap < b.cap { b.replay_cap } else { b.cap }
 	mut w := if cfg.anchor_chunk {
 		if b.full_copy_streak >= 1 && b.armed {
-			b.cap
+			bandit_cap
 		} else {
 			init_cap := if eff_r < 31 { eff_r } else { 31 }
-			if b.armed && b.cap < init_cap { b.cap } else { init_cap }
+			if b.armed && bandit_cap < init_cap { bandit_cap } else { init_cap }
 		}
 	} else if b.armed {
-		b.cap
+		bandit_cap
 	} else {
 		store.ramp_initial_cap(eff_r, matched, cfg.ramp_cap)
 	}
@@ -1066,7 +1071,15 @@ pub fn merge_drafts(mtp_tokens []u32, gs_tokens []u32, sam_tokens []u32, row_sta
 			} else {
 				row_state.matched
 			}
-			w := row_state.bandit.target_width(cfg, eff_matched, row_state.n_replay_rows, row_state.total_rows)
+			mut eff_bandit := row_state.bandit
+			if row_state.replay_streak > eff_bandit.replay_streak {
+				eff_bandit.replay_streak = row_state.replay_streak
+			}
+			if row_state.replay_cap > 0
+				&& (eff_bandit.replay_cap <= 0 || row_state.replay_cap < eff_bandit.replay_cap) {
+				eff_bandit.replay_cap = row_state.replay_cap
+			}
+			w := eff_bandit.target_width(cfg, eff_matched, row_state.n_replay_rows, row_state.total_rows)
 			lim := if w < sam_tokens.len { w } else { sam_tokens.len }
 			if row_state.gs_union && gs_tokens.len > lim && lim < w {
 				// Extend tail only if gs_tokens matches the overlap prefix

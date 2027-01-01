@@ -44,12 +44,14 @@ fn test_ensure_free_pages_skips_vmm_reclaim_in_normal_growth() {
 	// Fast path: free_list.len >= need -> no slab-reclaim scan, slabs untouched.
 	assert sched.ensure_free_pages(1)
 	assert sched.vmm_slabs_reclaimed == 0
+	assert sched.export_prometheus().contains('es_vmm_slabs_reclaimed_total 0')
 	assert pt.vmm_pool.active_slabs > 0
 	// Pressure path: free_list.len < need -> reclaim actually runs and releases
 	// the now-free slabs.
 	need := pt.free_list.len + 1
 	_ = sched.ensure_free_pages(need)
 	assert sched.vmm_slabs_reclaimed > 0
+	assert sched.export_prometheus().contains('es_vmm_slabs_reclaimed_total ${sched.vmm_slabs_reclaimed}')
 	assert pt.vmm_pool.active_slabs == 0
 }
 

@@ -5,6 +5,7 @@ module core
 
 import os
 import scheduler.infra
+import sys.telemetry
 
 fn (mut o OwnerLoop) init_resilience() {
 	o.proc_id = infra.read_proc_identity(os.getpid())
@@ -91,4 +92,26 @@ pub fn (mut o OwnerLoop) resilience_stats_snapshot() infra.CowStatsSnapshot {
 
 pub fn (o &OwnerLoop) process_identity() infra.ProcIdentity {
 	return o.proc_id
+}
+
+fn (mut o OwnerLoop) apply_ecu_action(act telemetry.EcuAction) bool {
+	prev_level := o.ecu_last_action.throttle_level
+	o.ecu_last_action = act
+	unsafe {
+		o.sched.ecu_chunk_scale = act.chunk_size_scale
+		o.sched.ecu_max_batch = if act.throttle_level > 0 {
+			act.target_max_batch
+		} else {
+			0
+		}
+	}
+	return act.throttle_level != prev_level
+}
+
+fn (o &OwnerLoop) run_admit(ctx &StepCtx) []int {
+	admit_cb := o.admit_fn
+	if admit_cb == unsafe { nil } {
+		return default_admit(ctx)
+	}
+	return admit_cb(ctx)
 }

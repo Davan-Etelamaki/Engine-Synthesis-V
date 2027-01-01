@@ -1261,3 +1261,37 @@ fn test_template_extrap_minified_10x8_svg_grid_and_html_cards() {
 	assert card_e_acc >= 120.0
 	assert card_acc > u64(full_cards.len * 8 / 10)
 }
+
+fn test_template_extrap_lifetime_accept_floor_suppresses_cold_draft() {
+	dmap, s2id, _ := make_test_vocab_and_encoder()
+	mut toks := []u32{}
+	for i in 0 .. 3 {
+		x := 80 + i * 50
+		toks << encode_test_parts(['  <rect x="', '${x}', '" y="', '100', '" width="', '40',
+			'" height="', '200', '" fill="', '#00e5ff', '"/>', '\n'], s2id)
+	}
+	mut te_bad := TemplateExtrapolator{
+		total_proposed: 256
+		total_accepted: 63
+	}
+	assert te_bad.try_propose_over_replay(toks, &dmap, []u32{}, []u32{}, false, 0, 511).len == 8
+
+	mut te_ok_rate := TemplateExtrapolator{
+		total_proposed: 256
+		total_accepted: 64
+	}
+	assert te_ok_rate.try_propose_over_replay(toks, &dmap, []u32{}, []u32{}, false, 0, 511).len == 63
+
+	mut te_short := TemplateExtrapolator{
+		total_proposed: 255
+		total_accepted: 0
+	}
+	assert te_short.try_propose_over_replay(toks, &dmap, []u32{}, []u32{}, false, 0, 511).len == 63
+
+	mut te_streak := TemplateExtrapolator{
+		streak:         1
+		total_proposed: 256
+		total_accepted: 0
+	}
+	assert te_streak.try_propose_over_replay(toks, &dmap, []u32{}, []u32{}, false, 0, 511).len == 63
+}

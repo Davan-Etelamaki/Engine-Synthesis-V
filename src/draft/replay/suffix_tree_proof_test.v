@@ -465,3 +465,182 @@ fn test_dual_hash_suffix_index_tokens_bounded_at_max() {
 	pm := si.match_fast(probe, 4)
 	assert pm.matched >= 8 && pm.draft.len == 4, 'recent key must remain matchable after rotation'
 }
+
+fn test_suffix_tree_total_ingested_and_replay_bandit_row_fields() {
+	// Empty SuffixTreeDrafter short-circuits on total_ingested == 0 before drafting after ingest.
+	mut st := new_suffix_tree_drafter(8, 64)
+	assert st.total_ingested == 0
+	assert st.draft([u32(1)], 4, 0.0).len == 0
+	st.ingest([u32(1), 2, 3])
+	assert st.total_ingested == 3
+	assert st.draft([u32(1)], 2, 0.0) == [u32(2), 3]
+
+	cfg := ReplayConfig{
+		hybrid_tokens: 8
+		max_tokens:    127
+		gate_rounds:   1
+		relax_veto:    true
+		skip_mtp:      true
+		batch_cap:     true
+		ramp_cap:      true
+		hyst:          true
+		anchor_chunk:  true
+	}
+	// ReplayBandit accepts/proposals poor-history clamp boundaries.
+	b_bad := ReplayBandit{
+		armed:            true
+		cap:              63
+		replay_cap:       63
+		full_copy_streak: 1
+		proposals:        32
+		accepts:          7
+	}
+	assert b_bad.target_width(cfg, 16, 1, 1) == 8
+	b_ok_rate := ReplayBandit{
+		armed:            true
+		cap:              63
+		replay_cap:       63
+		full_copy_streak: 1
+		proposals:        32
+		accepts:          8
+	}
+	assert b_ok_rate.target_width(cfg, 16, 1, 1) == 63
+	b_short := ReplayBandit{
+		armed:            true
+		cap:              63
+		replay_cap:       63
+		full_copy_streak: 1
+		proposals:        31
+		accepts:          0
+	}
+	assert b_short.target_width(cfg, 16, 1, 1) == 63
+	b_streak_bypass := ReplayBandit{
+		armed:            true
+		cap:              63
+		replay_cap:       63
+		replay_streak:    1
+		full_copy_streak: 1
+		proposals:        32
+		accepts:          0
+	}
+	assert b_streak_bypass.target_width(cfg, 16, 1, 1) == 63
+
+	// ReplayBandit replay_cap tightens only when > 0 and < cap; replay_streak lifts eff_streak.
+	b_rcap := ReplayBandit{
+		armed:            true
+		cap:              63
+		replay_cap:       15
+		streak:           1
+		replay_streak:    1
+		full_copy_streak: 1
+	}
+	assert b_rcap.target_width(cfg, 16, 1, 1) == 15
+	b_rzero := ReplayBandit{
+		armed:            true
+		cap:              63
+		replay_cap:       0
+		streak:           1
+		replay_streak:    1
+		full_copy_streak: 1
+	}
+	assert b_rzero.target_width(cfg, 16, 1, 1) == 63
+	b_req := ReplayBandit{
+		armed:            true
+		cap:              63
+		replay_cap:       63
+		streak:           0
+		replay_streak:    1
+		full_copy_streak: 1
+	}
+	assert b_req.target_width(cfg, 16, 1, 1) == 63
+
+	// RowDraftState replay_cap and replay_streak propagate through merge_drafts.
+	sam := []u32{len: 64, init: u32(index + 10)}
+	b_base := ReplayBandit{
+		armed:            true
+		cap:              63
+		replay_cap:       63
+		streak:           1
+		replay_streak:    1
+		full_copy_streak: 1
+	}
+	m_tight := merge_drafts([]u32{}, []u32{}, sam, RowDraftState{
+		cfg:           cfg
+		bandit:        b_base
+		matched:       16
+		n_replay_rows: 1
+		total_rows:    1
+		replay_cap:    15
+	})
+	assert m_tight.target_width == 15
+	m_unset := merge_drafts([]u32{}, []u32{}, sam, RowDraftState{
+		cfg:           cfg
+		bandit:        b_base
+		matched:       16
+		n_replay_rows: 1
+		total_rows:    1
+	})
+	assert m_unset.target_width == 63
+	m_eq := merge_drafts([]u32{}, []u32{}, sam, RowDraftState{
+		cfg:           cfg
+		bandit:        b_base
+		matched:       16
+		n_replay_rows: 1
+		total_rows:    1
+		replay_cap:    63
+	})
+	assert m_eq.target_width == 63
+	b_zero_rcap := ReplayBandit{
+		armed:            true
+		cap:              63
+		replay_cap:       0
+		streak:           1
+		replay_streak:    1
+		full_copy_streak: 1
+	}
+	m_override_zero := merge_drafts([]u32{}, []u32{}, sam, RowDraftState{
+		cfg:           cfg
+		bandit:        b_zero_rcap
+		matched:       16
+		n_replay_rows: 1
+		total_rows:    1
+		replay_cap:    15
+	})
+	assert m_override_zero.target_width == 15
+	m_keep_zero := merge_drafts([]u32{}, []u32{}, sam, RowDraftState{
+		cfg:           cfg
+		bandit:        b_zero_rcap
+		matched:       16
+		n_replay_rows: 1
+		total_rows:    1
+		replay_cap:    0
+	})
+	assert m_keep_zero.target_width == 63
+
+	b_row_st := ReplayBandit{
+		armed:            true
+		cap:              63
+		replay_cap:       63
+		full_copy_streak: 1
+		proposals:        40
+		accepts:          0
+	}
+	m_row_lift := merge_drafts([]u32{}, []u32{}, sam, RowDraftState{
+		cfg:           cfg
+		bandit:        b_row_st
+		matched:       16
+		n_replay_rows: 1
+		total_rows:    1
+		replay_streak: 2
+	})
+	assert m_row_lift.target_width == 63
+	m_keep_bandit_st := merge_drafts([]u32{}, []u32{}, sam, RowDraftState{
+		cfg:           cfg
+		bandit:        b_streak_bypass
+		matched:       16
+		n_replay_rows: 1
+		total_rows:    1
+		replay_streak: 0
+	})
+	assert m_keep_bandit_st.target_width == 63
+}

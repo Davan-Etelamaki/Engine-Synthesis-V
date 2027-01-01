@@ -423,7 +423,13 @@ pub fn (g &SpecEconGate) should_draft() bool {
 }
 
 pub fn (g &SpecEconGate) fitted_w1_us() f64 {
-	if g.ols_valid && g.w1_pace_us > 0.0 {
+	if g.ols_valid {
+		ols_w1 := g.intercept_us + g.slope_us
+		if ols_w1 > 0.0 {
+			return ols_w1
+		}
+	}
+	if g.w1_pace_us > 0.0 {
 		return g.w1_pace_us
 	}
 	if g.anchor_obs > 0 && g.anchor_ema_us > 0.0 {

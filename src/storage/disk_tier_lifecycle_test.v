@@ -800,6 +800,7 @@ fn test_o_direct_transient_vs_permanent_error_classification() {
 	assert dt.has_page(0xdeadbeef)
 	assert dt.use_o_direct, 'transient write failure must preserve dt.use_o_direct == true'
 	assert !dt.o_direct_fallback, 'transient write failure must not set o_direct_fallback'
+	assert !dt.stats().o_direct_fallback
 
 	// Verify pwrite_all_errno returns (written, errno, permanent=false) on live read-only fd.
 	pw_n, pw_err, pw_perm := pwrite_all_errno(ro_fd, payload.data, payload.len, 0)
@@ -816,6 +817,7 @@ fn test_o_direct_transient_vs_permanent_error_classification() {
 	dt.acquire_seg_ref_locked(1)
 	dt.disable_o_direct_locked(true)
 	assert !dt.use_o_direct && dt.o_direct_fallback
+	assert dt.stats().o_direct_fallback
 	assert 0 !in dt.seg_fds && 0 !in dt.fd_pool.entries
 	assert 1 !in dt.seg_fds && 1 !in dt.fd_pool.entries
 	assert fd1 in (dt.deferred_close_fds[1] or { []int{} })
@@ -855,6 +857,7 @@ fn test_o_direct_transient_vs_permanent_error_classification() {
 	dt.set_o_direct(true)
 	dt.set_o_direct(false)
 	assert !dt.use_o_direct && !dt.o_direct_fallback
+	assert !dt.stats().o_direct_fallback
 	// Verify permanent fallback on open(O_DIRECT) when filesystem lacks O_DIRECT (e.g. /dev/shm).
 	if os.is_dir('/dev/shm') {
 		shm_dir := os.join_path('/dev/shm', 'es_odirect_fs_${os.getpid()}')

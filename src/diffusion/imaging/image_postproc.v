@@ -7,6 +7,9 @@ const max_postproc_dim = 8192
 const max_postproc_pixels = i64(8192) * 8192
 
 pub fn validate_postproc_img(img &core.DecodedPixels, label string) ! {
+	if img == unsafe { nil } {
+		return error('${label}: image must be non-nil')
+	}
 	if img.width <= 0 || img.height <= 0 || img.width > max_postproc_dim
 		|| img.height > max_postproc_dim {
 		return error('${label}: invalid image dims ${img.width}x${img.height} (expected [1, ${max_postproc_dim}])')
@@ -889,6 +892,8 @@ pub fn rotate_and_zoom_lanczos3(img &core.DecodedPixels, zoom f32, deg f32) !cor
 	rad := -f64(deg) * math.pi / 180.0
 	cos_a := math.cos(rad)
 	sin_a := math.sin(rad)
+	has_alpha := ch == 4
+	lin_lut := if has_alpha { srgb_u8_to_linear_lut() } else { []f32{} }
 	mut wx := []f64{len: half_taps * 2 + 1}
 	mut wy := []f64{len: half_taps * 2 + 1}
 	mut out := []u8{len: w * h * ch}
@@ -922,26 +927,42 @@ pub fn rotate_and_zoom_lanczos3(img &core.DecodedPixels, zoom f32, deg f32) !cor
 				continue
 			}
 			inv_sw := 1.0 / (swx * swy)
+			if has_alpha {
+				mut acc := [4]f64{}
+				for ky := 0; ky < ntaps; ky++ {
+					py := core.clamp_i(y_start + ky, 0, h - 1)
+					w_y := wy[ky]
+					row := py * w * 4
+					for kx := 0; kx < ntaps; kx++ {
+						px := core.clamp_i(x_start + kx, 0, w - 1)
+						sb := row + px * 4
+						wa := w_y * wx[kx] * f64(img.pixels[sb + 3]) / 255.0
+						acc[0] += wa * f64(lin_lut[img.pixels[sb]])
+						acc[1] += wa * f64(lin_lut[img.pixels[sb + 1]])
+						acc[2] += wa * f64(lin_lut[img.pixels[sb + 2]])
+						acc[3] += wa
+					}
+				}
+				out_a := clamp_f32_01(f32(acc[3] * inv_sw))
+				out_a_u8 := core.clamp_u8_f64(f64(out_a) * 255.0)
+				if out_a_u8 == 0 {
+					continue
+				}
+				inv_a := 1.0 / f64(out_a)
+				out[dbase] = linear_to_srgb_u8(f32(acc[0] * inv_sw * inv_a))
+				out[dbase + 1] = linear_to_srgb_u8(f32(acc[1] * inv_sw * inv_a))
+				out[dbase + 2] = linear_to_srgb_u8(f32(acc[2] * inv_sw * inv_a))
+				out[dbase + 3] = out_a_u8
+				continue
+			}
 			for c := 0; c < ch; c++ {
 				mut acc := 0.0
 				for ky := 0; ky < ntaps; ky++ {
-					py := if y_start + ky < 0 {
-						0
-					} else if y_start + ky >= h {
-						h - 1
-					} else {
-						y_start + ky
-					}
+					py := core.clamp_i(y_start + ky, 0, h - 1)
 					w_y := wy[ky]
 					row := py * w * ch
 					for kx := 0; kx < ntaps; kx++ {
-						px := if x_start + kx < 0 {
-							0
-						} else if x_start + kx >= w {
-							w - 1
-						} else {
-							x_start + kx
-						}
+						px := core.clamp_i(x_start + kx, 0, w - 1)
 						acc += w_y * wx[kx] * f64(img.pixels[row + px * ch + c])
 					}
 				}
@@ -1378,31 +1399,16 @@ pub fn resize_rgba_premul_bilinear(src []u8, sw int, sh int, dw int, dh int) ![]
 }
 
 // resize_pixels_for_edit_mode resizes src to target_w x target_h according to EditResizeMode.
-// In .pad mode: 4-channel images pad with pad_rgba; non-4-channel images replicate nearest
-// clamped border pixels when edge_pad_rgb is true, or fill with pad_rgba[0..channels] otherwise.
+// In .pad mode: 4-channel RGBA images pad with pad_rgba; 3-channel RGB images replicate nearest
+// clamped border pixels when edge_pad_rgb is true, or fill with pad_rgba[0..3] otherwise.
 pub fn resize_pixels_for_edit_mode(src &core.DecodedPixels, target_w int, target_h int, mode core.EditResizeMode, pad_rgba [4]u8, edge_pad_rgb bool) !core.DecodedPixels {
-	if src == unsafe { nil } {
-		return error('resize_pixels_for_edit_mode: src must be non-nil')
-	}
-	if src.width <= 0 || src.height <= 0 {
-		return error('resize_pixels_for_edit_mode: invalid source dims ${src.width}x${src.height}')
-	}
-	if src.channels !in [1, 2, 3, 4] {
-		return error('resize_pixels_for_edit_mode: unsupported channel count ${src.channels} (expected 1..4)')
-	}
-	src_hw := core.checked_mul_u64(u64(src.width), u64(src.height))!
-	src_bytes := core.checked_mul_u64(src_hw, u64(src.channels))!
-	if src_bytes == 0 || src_bytes > u64(max_i32) || u64(src.pixels.len) != src_bytes {
-		return error('resize_pixels_for_edit_mode: buffer length mismatch: got ${src.pixels.len}, expected ${src_bytes}')
-	}
-	if target_w <= 0 || target_h <= 0 {
+	validate_postproc_img(src, 'resize_pixels_for_edit_mode')!
+	if target_w <= 0 || target_h <= 0 || target_w > max_postproc_dim
+		|| target_h > max_postproc_dim {
 		return error('resize_pixels_for_edit_mode: invalid target dims ${target_w}x${target_h}')
 	}
-	dst_hw := core.checked_mul_u64(u64(target_w), u64(target_h))!
-	dst_bytes := core.checked_mul_u64(dst_hw, u64(src.channels))!
-	if dst_bytes == 0 || dst_bytes > u64(max_i32) {
-		return error('resize_pixels_for_edit_mode: target buffer size overflow for ${target_w}x${target_h}x${src.channels}')
-	}
+	dst_hw := i64(target_w) * i64(target_h)
+	dst_bytes := dst_hw * i64(src.channels)
 	if src.width == target_w && src.height == target_h {
 		return core.DecodedPixels{
 			pixels:   src.pixels.clone()

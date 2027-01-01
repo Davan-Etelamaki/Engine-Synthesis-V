@@ -267,7 +267,7 @@ pub fn (mut link TcpStageLink) verify_and_sync_peer(seq_ver u64, payload_hash st
 		return false
 	}
 	// Dual-stage cache synchronization: reject regressive sequence versions.
-	if seq_ver < link.peer_seq_ver {
+	if seq_ver < link.peer_seq_ver || (link.authenticated && seq_ver < link.cache_seq_ver) {
 		return false
 	}
 	link.peer_seq_ver = seq_ver
@@ -455,7 +455,7 @@ pub fn (mut re ReplicaEngine) route_request(prefix_hash u64) ReplicaRouteDecisio
 	mut best_cold := -1
 	mut best_cold_load := 1_000_000_000
 	for i, r in re.replicas {
-		if !r.healthy {
+		if !r.healthy || r.shm_arena_ver != re.shm_arena_version {
 			continue
 		}
 		if prefix_hash != 0 && r.warm_prefixes[prefix_hash] {
@@ -470,11 +470,12 @@ pub fn (mut re ReplicaEngine) route_request(prefix_hash u64) ReplicaRouteDecisio
 		}
 	}
 	if best_warm >= 0 {
+		prefix_hit := !re.failover_active
 		re.failover_active = false
 		re.replicas[best_warm].active_load++
 		return ReplicaRouteDecision{
 			replica_id:      re.replicas[best_warm].replica_id
-			used_prefix_hit: true
+			used_prefix_hit: prefix_hit
 			used_failover:   false
 			backend_label:   'replica-${re.replicas[best_warm].replica_id}'
 		}
@@ -510,6 +511,9 @@ pub fn (mut re ReplicaEngine) mark_fault_and_auto_heal(replica_id int) bool {
 			if re.replicas[i].restart_count < re.max_restarts {
 				re.replicas[i].restart_count++
 				re.replicas[i].healthy = true
+				if re.replicas[i].shm_arena_ver != re.shm_arena_version {
+					re.replicas[i].warm_prefixes.clear()
+				}
 				re.replicas[i].shm_arena_ver = re.shm_arena_version
 				return true
 			}

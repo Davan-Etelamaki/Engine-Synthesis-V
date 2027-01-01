@@ -4,6 +4,7 @@ module ops
 
 import cuda
 import math
+import diffusion.core
 import diffusion.imaging
 
 const gc_terminal = -2
@@ -815,8 +816,12 @@ pub fn joint_bilateral_upsample_mask(guide_rgba []u8, hi_w int, hi_h int, lo_rgb
 	if hi_w <= 0 || hi_h <= 0 || lo_w <= 0 || lo_h <= 0 {
 		return error('joint_bilateral_upsample_mask: invalid dims ${lo_w}x${lo_h} -> ${hi_w}x${hi_h}')
 	}
-	if guide_rgba.len != hi_w * hi_h * 4 || lo_rgb.len != lo_w * lo_h * 3
-		|| lo_mask.len != lo_w * lo_h {
+	hi_px := core.checked_mul_u64(u64(hi_w), u64(hi_h))!
+	hi_rgba := core.checked_mul_u64(hi_px, 4)!
+	lo_px := core.checked_mul_u64(u64(lo_w), u64(lo_h))!
+	lo_rgb_len := core.checked_mul_u64(lo_px, 3)!
+	if u64(guide_rgba.len) != hi_rgba || u64(lo_rgb.len) != lo_rgb_len
+		|| u64(lo_mask.len) != lo_px {
 		return error('joint_bilateral_upsample_mask: buffer length mismatch')
 	}
 	// Normalize lo_mask to binary {0, 1} for windowSum uniform-skip detection.
@@ -829,7 +834,7 @@ pub fn joint_bilateral_upsample_mask(guide_rgba []u8, hi_w int, hi_h int, lo_rgb
 		}
 		lo_bin[i] = if v > 0 { u8(1) } else { u8(0) }
 	}
-	if hi_w * hi_h >= 4096 {
+	if hi_px >= 4096 {
 		if gpu_out := jbu_upsample_gpu(guide_rgba, hi_w, hi_h, lo_mask, lo_w, lo_h, is_binary) {
 			return gpu_out
 		}
@@ -920,7 +925,12 @@ pub fn joint_bilateral_upsample_mask(guide_rgba []u8, hi_w int, hi_h int, lo_rgb
 // CIE-Lab GMM (excluding bottom edge), Gaussian center prior, Otsu threshold, 4-iteration
 // GrabCut on a <=256px grid, connected-component cleanup, and fast JBU edge-aware upsampling.
 pub fn grabcut_select_subject(rgba []u8, w_in int, h_in int) ![]u8 {
-	if w_in <= 0 || h_in <= 0 || rgba.len != w_in * h_in * 4 {
+	if w_in <= 0 || h_in <= 0 {
+		return error('grabcut_select_subject: invalid RGBA input ${w_in}x${h_in}')
+	}
+	in_px := core.checked_mul_u64(u64(w_in), u64(h_in))!
+	in_rgba := core.checked_mul_u64(in_px, 4)!
+	if u64(rgba.len) != in_rgba {
 		return error('grabcut_select_subject: invalid RGBA input ${w_in}x${h_in}')
 	}
 	s := gc_shrink_to_lab(rgba, w_in, h_in, 256)
@@ -977,7 +987,12 @@ pub fn grabcut_select_subject(rgba []u8, w_in int, h_in int) ![]u8 {
 // grabcut_select_sky segments smooth bright/blue top-connected sky regions via texture-penalized
 // CIE-Lab GrabCut and fast JBU upsampling. Returns an all-zero mask if no sky is detected.
 pub fn grabcut_select_sky(rgba []u8, w_in int, h_in int) ![]u8 {
-	if w_in <= 0 || h_in <= 0 || rgba.len != w_in * h_in * 4 {
+	if w_in <= 0 || h_in <= 0 {
+		return error('grabcut_select_sky: invalid RGBA input ${w_in}x${h_in}')
+	}
+	in_px := core.checked_mul_u64(u64(w_in), u64(h_in))!
+	in_rgba := core.checked_mul_u64(in_px, 4)!
+	if u64(rgba.len) != in_rgba {
 		return error('grabcut_select_sky: invalid RGBA input ${w_in}x${h_in}')
 	}
 	s := gc_shrink_to_lab(rgba, w_in, h_in, 256)
@@ -1094,7 +1109,12 @@ pub fn grabcut_select_sky(rgba []u8, w_in int, h_in int) ![]u8 {
 // grabcut_refine_mask refines an initial selection mask against the RGBA image using
 // CIE-Lab GrabCut on a <=256px grid followed by fast Joint-Bilateral Mask Upsampling.
 pub fn grabcut_refine_mask(rgba []u8, mask []u8, w_in int, h_in int, iters int) ![]u8 {
-	if w_in <= 0 || h_in <= 0 || rgba.len != w_in * h_in * 4 || mask.len != w_in * h_in {
+	if w_in <= 0 || h_in <= 0 {
+		return error('grabcut_refine_mask: invalid dims or buffer lengths')
+	}
+	in_px := core.checked_mul_u64(u64(w_in), u64(h_in))!
+	in_rgba := core.checked_mul_u64(in_px, 4)!
+	if u64(rgba.len) != in_rgba || u64(mask.len) != in_px {
 		return error('grabcut_refine_mask: invalid dims or buffer lengths')
 	}
 	s := gc_shrink_to_lab(rgba, w_in, h_in, 256)

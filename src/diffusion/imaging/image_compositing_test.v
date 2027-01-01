@@ -568,13 +568,22 @@ fn test_composite_freq_lock_and_refine_mask_edge_branches() {
 	assert math.abs(f64(int(r3.pixels[0]) - 100)) <= 1
 
 	m4 := make_solid_img(gw, gh, 4, 150, 150, 150, 64)
-	r4 := refine_mask_edge_aware(&flat_g, &m4, 200, f32(math.nan()), 12) or { panic(err) }
+	r4 := refine_mask_edge_aware(&flat_g, &m4, 200, 0.0, 12) or { panic(err) }
 	assert r4.channels == 4
 	assert math.abs(f64(int(r4.pixels[0]) - 150)) <= 1
 	assert r4.pixels[3] == 255
 
 	if _ := refine_mask_edge_aware(&flat_g, &mismatch, 4, 1e-3, 1) {
 		assert false, 'refine_mask dim mismatch must fail'
+	}
+	if _ := refine_mask_edge_aware(&flat_g, &m3, 4, f32(math.nan()), 1) {
+		assert false, 'refine_mask NaN eps must fail'
+	}
+	if _ := refine_mask_edge_aware(&flat_g, &m3, 4, f32(math.inf(1)), 1) {
+		assert false, 'refine_mask +Inf eps must fail'
+	}
+	if _ := refine_mask_edge_aware(&flat_g, &m3, 4, f32(math.inf(-1)), 1) {
+		assert false, 'refine_mask -Inf eps must fail'
 	}
 }
 
@@ -608,6 +617,52 @@ fn test_pyramid_blend_and_gradient_clone_edge_branches() {
 	if _ := pyramid_blend_rgba(&a3, &b3, &hm, 4) {
 		assert false, 'pyr blend mask dim mismatch must fail'
 	}
+
+	// Premultiplied linear pyramid blend (32x32, levels=2 keeps clear edge intact) and small fallback (6x6) have zero dark halo.
+	red32 := make_solid_img(32, 32, 4, 255, 0, 0, 255)
+	clr32 := make_solid_img(32, 32, 4, 0, 0, 0, 0)
+	mut seam32_px := []u8{len: 32 * 32}
+	for y := 0; y < 32; y++ {
+		for x := 0; x < 16; x++ {
+			seam32_px[y * 32 + x] = 255
+		}
+	}
+	seam32_m := core.DecodedPixels{
+		pixels:   seam32_px
+		width:    32
+		height:   32
+		channels: 1
+		mime:     'image/png'
+	}
+	pb_seam := pyramid_blend_rgba(&red32, &clr32, &seam32_m, 2) or { panic(err) }
+	mut pb_op := 0
+	mut pb_mid := 0
+	mut pb_cl := 0
+	for i := 0; i < 32 * 32; i++ {
+		a := pb_seam.pixels[i * 4 + 3]
+		if a > 0 {
+			pb_op++
+			if a < 255 {
+				pb_mid++
+			}
+			assert pb_seam.pixels[i * 4] >= 254 && pb_seam.pixels[i * 4 + 1] == 0
+				&& pb_seam.pixels[i * 4 + 2] == 0
+		} else {
+			pb_cl++
+			assert pb_seam.pixels[i * 4..i * 4 + 4] == [u8(0), 0, 0, 0]
+		}
+	}
+	assert pb_op > 0 && pb_mid > 0 && pb_cl > 0
+
+	red6 := make_solid_img(6, 6, 4, 255, 0, 0, 255)
+	clr6 := make_solid_img(6, 6, 4, 0, 0, 0, 0)
+	mid6 := make_solid_img(6, 6, 1, 128, 0, 0, 0)
+	pb_sm := pyramid_blend_rgba(&red6, &clr6, &mid6, 3) or { panic(err) }
+	assert pb_sm.pixels[0] >= 254 && pb_sm.pixels[1] == 0 && pb_sm.pixels[2] == 0
+	assert pb_sm.pixels[3] > 120 && pb_sm.pixels[3] < 136
+	zero6 := make_solid_img(6, 6, 1, 0, 0, 0, 0)
+	pb_sm_z := pyramid_blend_rgba(&red6, &clr6, &zero6, 3) or { panic(err) }
+	assert pb_sm_z.pixels[0..4] == [u8(0), 0, 0, 0]
 
 	// rb_gauss_seidel early return guards.
 	mut tiny_u := []f32{len: 4, init: 1.0}
@@ -693,9 +748,17 @@ fn test_flatten_threshold_clarity_and_dehaze_edge_branches() {
 	at_var_inv := apply_adaptive_threshold_integral(&blk4, 999, 0.2, true, true) or { panic(err) }
 	assert at_var_inv.pixels[0] == 0 && at_var_inv.pixels[3] == 137
 
-	// apply_clarity: NaN/Inf/+Inf/-Inf return clone; negative amount reduces checkerboard contrast.
-	assert (apply_clarity(&rgb3, f32(math.nan()), 4) or { panic(err) }).pixels == rgb3.pixels
-	assert (apply_clarity(&rgb3, f32(math.inf(1)), 4) or { panic(err) }).pixels == rgb3.pixels
+	// apply_clarity: NaN/Inf fail closed; 0.0 returns clone; negative amount reduces checkerboard contrast.
+	if _ := apply_clarity(&rgb3, f32(math.nan()), 4) {
+		assert false, 'apply_clarity NaN amount must fail'
+	}
+	if _ := apply_clarity(&rgb3, f32(math.inf(1)), 4) {
+		assert false, 'apply_clarity +Inf amount must fail'
+	}
+	if _ := apply_clarity(&rgb3, f32(math.inf(-1)), 4) {
+		assert false, 'apply_clarity -Inf amount must fail'
+	}
+	assert (apply_clarity(&rgb3, 0.0, 4) or { panic(err) }).pixels == rgb3.pixels
 	mut chk := []u8{len: 8 * 8 * 4}
 	for y := 0; y < 8; y++ {
 		for x := 0; x < 8; x++ {
@@ -720,16 +783,25 @@ fn test_flatten_threshold_clarity_and_dehaze_edge_branches() {
 	cl_hi_r := apply_clarity(&chk_img, 0.5, 200) or { panic(err) }
 	assert cl_hi_r.pixels[3] == 200
 
-	// apply_dehaze: NaN/negative strength return clone; clamped patch_radius and t0; all-black floor.
-	assert (apply_dehaze(&chk_img, f32(math.nan()), 3, 0.1) or { panic(err) }).pixels == chk_img.pixels
+	// apply_dehaze: NaN/Inf strength or t0 fail closed; negative strength returns clone; clamped params.
+	if _ := apply_dehaze(&chk_img, f32(math.nan()), 3, 0.1) {
+		assert false, 'apply_dehaze NaN strength must fail'
+	}
+	if _ := apply_dehaze(&chk_img, f32(math.inf(1)), 3, 0.1) {
+		assert false, 'apply_dehaze +Inf strength must fail'
+	}
+	if _ := apply_dehaze(&chk_img, 0.5, 3, f32(math.nan())) {
+		assert false, 'apply_dehaze NaN t0 must fail'
+	}
+	if _ := apply_dehaze(&chk_img, 0.5, 3, f32(math.inf(1))) {
+		assert false, 'apply_dehaze +Inf t0 must fail'
+	}
 	assert (apply_dehaze(&chk_img, -0.5, 3, 0.1) or { panic(err) }).pixels == chk_img.pixels
-	dh_blk := apply_dehaze(&blk4, 0.8, 0, f32(math.nan())) or { panic(err) }
+	dh_blk := apply_dehaze(&blk4, 0.8, 0, 0.0) or { panic(err) }
 	assert dh_blk.pixels[0] == 0 && dh_blk.pixels[3] == 137
 	dh_lo_t0 := apply_dehaze(&chk_img, 0.5, 100, 0.0001) or { panic(err) }
 	assert dh_lo_t0.pixels[3] == 200
 	assert dh_lo_t0.pixels[4] < chk_img.pixels[4]
 	dh_hi_t0 := apply_dehaze(&chk_img, 0.5, 2, 1.5) or { panic(err) }
 	assert dh_hi_t0.pixels[3] == 200
-	dh_inf_t0 := apply_dehaze(&chk_img, 0.5, 2, f32(math.inf(1))) or { panic(err) }
-	assert dh_inf_t0.pixels[3] == 200
 }

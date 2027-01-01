@@ -1410,7 +1410,7 @@ pub fn (mut sc SpeculationController) execute_pipeline_mode(req DraftPipelineReq
 				1 + depth
 			}
 			vmode := sc.verify_mode_chooser.choose(v_rows)
-			debt_ok := sc.latency_debt.should_allow_spec()
+			debt_ok := sc.latency_debt.should_allow_spec() && sc.prompt_strategy != .plain
 			return DraftPipelineOutcome{
 				mode:      .meta_plan
 				executed:  true

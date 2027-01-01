@@ -324,6 +324,22 @@ fn test_jbu_soft_mask_validation_and_grabcut_edge_guards() {
 	if _ := grabcut_refine_mask(rgba4, []u8{len: 16}, 0, 4, 2) {
 		assert false
 	}
+	// 32-bit int overflow guard: 65536*16384*4 wraps to 0 mod 2^32 in signed/unsigned 32-bit int.
+	if _ := joint_bilateral_upsample_mask([]u8{}, 65536, 16384, lo_rgb, lo_m, 2, 2) {
+		assert false, 'JBU hi dims i32 wrap must fail'
+	}
+	if _ := joint_bilateral_upsample_mask(rgba4, 4, 4, []f32{}, []u8{}, 65536, 65536) {
+		assert false, 'JBU lo dims i32 wrap must fail'
+	}
+	if _ := grabcut_select_subject([]u8{}, 65536, 16384) {
+		assert false, 'grabcut_select_subject i32 wrap must fail'
+	}
+	if _ := grabcut_select_sky([]u8{}, 65536, 16384) {
+		assert false, 'grabcut_select_sky i32 wrap must fail'
+	}
+	if _ := grabcut_refine_mask([]u8{}, []u8{}, 65536, 16384, 2) {
+		assert false, 'grabcut_refine_mask i32 wrap must fail'
+	}
 
 	// Soft (non-binary) mask exercises non-uniform JBU branch and monotonic smoothstep transition.
 	w := 16

@@ -6,6 +6,7 @@ module core
 
 import cognition.policy
 import config
+import draft.control
 import draft.store
 import kv.core as kv_core
 import os
@@ -315,4 +316,43 @@ fn test_supervise_cluster_rpc_step_and_errors() {
 		infra.LivenessEvalResult{}, false
 	}
 	assert worker_err
+}
+
+fn test_prometheus_dropped_stale_cached_adapt_k_and_dflash_consumer_restore() {
+	mut sched, _, mut st := new_cognition_cfg_test_scheduler()
+	defer {
+		st.close()
+	}
+	_ = sched.transfer_ring.enqueue(.normal, .host_to_dev, 0x100, 0x200, 64) or { panic(err) }
+	_ = sched.transfer_ring.enqueue(.background, .host_to_dev, 0x300, 0x400, 64) or { panic(err) }
+	_ = sched.transfer_ring.advance_cancel_epoch()
+	assert sched.transfer_ring.dropped_stale_count == 2
+	assert sched.export_prometheus().contains('es_transfer_dropped_stale_total 2')
+
+	mut j := Job{
+		adapt_k_target: 3
+	}
+	assert j.cached_or_recommend_adapt_k(5) == 3
+	j.adapt_k_target = 5
+	assert j.cached_or_recommend_adapt_k(5) == 5
+	j.adapt_k_target = 0
+	got0 := j.cached_or_recommend_adapt_k(4)
+	assert got0 >= 1 && got0 <= 4 && j.adapt_k_target == got0
+	j.adapt_k_target = 6
+	got6 := j.cached_or_recommend_adapt_k(4)
+	assert got6 >= 1 && got6 <= 4 && j.adapt_k_target == got6
+
+	cb := fn (entry control.DFlashPrimeEntry) ! {
+		_ = entry
+	}
+	sched.set_dflash_prime_consumer(cb)
+	sched.spec_ctrl = control.new_spec_controller(8, true, true)
+	assert !sched.spec_ctrl.has_dflash_prime_consumer()
+	sched.restore_dflash_prime_consumer(none)
+	assert sched.spec_ctrl.has_dflash_prime_consumer()
+
+	sched.on_dflash_prime = none
+	sched.spec_ctrl = control.new_spec_controller(8, true, true)
+	sched.restore_dflash_prime_consumer(cb)
+	assert sched.spec_ctrl.has_dflash_prime_consumer()
 }

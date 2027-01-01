@@ -106,3 +106,69 @@ fn test_distributed_hmac_defaults_fail_closed_and_rotate() {
 	_ = cluster.check_kv_p2p_offload(0, 4096)
 	assert !cluster.sync_stage_peer(1, 'ph', '00')
 }
+
+fn test_stage_link_auth_seq_guard_and_replica_arena_failover() {
+	mut link := TcpStageLink{
+		lo_layer:      0
+		hi_layer:      16
+		stage_epoch:   1
+		hmac_secret:   'sec-stage-seq-test'
+		authenticated: true
+		cache_seq_ver: 10
+		peer_seq_ver:  0
+	}
+	mac9 := link.sign_stage_frame(9, 'p9')
+	mac10 := link.sign_stage_frame(10, 'p10')
+	assert !link.verify_and_sync_peer(9, 'p9', mac9)
+	assert link.verify_and_sync_peer(10, 'p10', mac10)
+
+	// Unauthenticated link ignores stale cache_seq_ver when peer_seq_ver is 0.
+	link.authenticated = false
+	link.cache_seq_ver = 10
+	link.peer_seq_ver = 0
+	assert link.verify_and_sync_peer(9, 'p9', mac9)
+
+	// Authenticated link still enforces peer_seq_ver even when cache_seq_ver is 0.
+	link.authenticated = true
+	link.cache_seq_ver = 0
+	link.peer_seq_ver = 10
+	assert !link.verify_and_sync_peer(9, 'p9', mac9)
+
+	// ReplicaNode.shm_arena_ver mismatch triggers failover until auto-heal refreshes it.
+	mut re := new_replica_engine([0], 2)
+	re.max_restarts = 2
+	r1 := re.route_request(u64(0x11))
+	assert !r1.used_failover && !r1.used_prefix_hit && r1.replica_id == 0 && !re.failover_active
+	r2 := re.route_request(u64(0x11))
+	assert !r2.used_failover && r2.used_prefix_hit && r2.replica_id == 0
+	r2b := re.route_request(u64(0x22))
+	assert !r2b.used_failover && !r2b.used_prefix_hit && r2b.replica_id == 0
+	r2c := re.route_request(u64(0x22))
+	assert !r2c.used_failover && r2c.used_prefix_hit && r2c.replica_id == 0
+
+	re.shm_arena_version = 2
+	rf := re.route_request(u64(0x11))
+	assert rf.used_failover && rf.replica_id == -1 && re.failover_active
+
+	assert re.mark_fault_and_auto_heal(0)
+	assert re.replicas[0].shm_arena_ver == 2
+	// Arena version bump cleared stale pre-bump prefixes and clears failover_active on recovery.
+	r3 := re.route_request(u64(0x11))
+	assert !r3.used_failover && !r3.used_prefix_hit && r3.replica_id == 0 && !re.failover_active
+	r4 := re.route_request(u64(0x11))
+	assert !r4.used_failover && r4.used_prefix_hit && r4.replica_id == 0
+	r5 := re.route_request(u64(0x22))
+	assert !r5.used_failover && !r5.used_prefix_hit && r5.replica_id == 0
+
+	// Same arena version heal preserves warm prefixes (kills != -> == on warm_prefixes.clear()).
+	assert re.mark_fault_and_auto_heal(0)
+	r6 := re.route_request(u64(0x11))
+	assert !r6.used_failover && r6.used_prefix_hit && r6.replica_id == 0
+
+	// Warm route while failover_active=true suppresses stale prefix hit and clears failover_active.
+	re.failover_active = true
+	r7 := re.route_request(u64(0x11))
+	assert !r7.used_failover && !r7.used_prefix_hit && r7.replica_id == 0 && !re.failover_active
+	r8 := re.route_request(u64(0x11))
+	assert !r8.used_failover && r8.used_prefix_hit && r8.replica_id == 0
+}

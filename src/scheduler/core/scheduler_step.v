@@ -893,7 +893,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg &config.RuntimeConfig) ![]StepO
 							}
 						} else {
 							max_k := if draft_tokens.len > 8 { 8 } else { draft_tokens.len }
-							target_k := j.recommend_adapt_k(max_k)
+							target_k := j.cached_or_recommend_adapt_k(max_k)
 							if target_k > 0 && target_k < draft_tokens.len {
 								draft_tokens = draft_tokens[..target_k]
 							}

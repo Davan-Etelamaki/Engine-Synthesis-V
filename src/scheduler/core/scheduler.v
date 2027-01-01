@@ -1494,5 +1494,6 @@ pub fn (s &Scheduler) export_prometheus() string {
 	sb.write_string('es_session_pattern_ingest_tokens_total ${s.spec_ctrl.session_patterns.ingest_tokens_total}\n')
 	sb.write_string('es_session_pattern_queries_total ${s.spec_ctrl.session_patterns.queries_total}\n')
 	sb.write_string('es_session_pattern_hits_total ${s.spec_ctrl.session_patterns.hits_total}\n')
+	s.append_extra_prometheus_metrics(mut sb)
 	return sb.str()
 }

@@ -1,5 +1,7 @@
 module core
 
+import draft.control
+
 fn (mut j Job) ingest_sam_delta(target_len int) {
 	n := if target_len < j.tokens.len { target_len } else { j.tokens.len }
 	if n < j.sam_ingested {
@@ -35,4 +37,12 @@ fn (mut s Scheduler) flush_before_cancel(job_id int) int {
 		eprintln('[scheduler] WARN: flush_before_cancel job=${job_id} left ${s.pending_disk_persists.len} pending disk persist item(s)')
 	}
 	return flushed
+}
+
+fn (mut s Scheduler) restore_dflash_prime_consumer(prev_sc ?fn (control.DFlashPrimeEntry) !) {
+	if cb := s.on_dflash_prime {
+		s.spec_ctrl.set_dflash_prime_consumer(cb)
+	} else if cb := prev_sc {
+		s.spec_ctrl.set_dflash_prime_consumer(cb)
+	}
 }

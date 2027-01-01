@@ -387,7 +387,10 @@ pub fn refine_mask_edge_aware(guide &core.DecodedPixels, coarse_mask &core.Decod
 	} else {
 		radius
 	}
-	e := if eps <= 0.0 || math.is_nan(f64(eps)) { f64(1e-3) } else { f64(eps) }
+	if math.is_nan(f64(eps)) || math.is_inf(f64(eps), 0) {
+		return error('refine_mask_edge_aware: eps=${eps} must be finite')
+	}
+	e := if eps <= 0.0 { f64(1e-3) } else { f64(eps) }
 	sub := if subsample <= 0 {
 		1
 	} else if subsample > 8 {
@@ -632,13 +635,18 @@ pub fn pyramid_blend_rgba(src_a &core.DecodedPixels, src_b &core.DecodedPixels, 
 			ai := i * src_a.channels
 			bi := i * src_b.channels
 			oi := i * 4
-			for c := 0; c < 3; c++ {
-				val := m * lut[src_a.pixels[ai + c]] + inv_m * lut[src_b.pixels[bi + c]]
-				out[oi + c] = linear_to_srgb_u8(val)
-			}
 			aa := if src_a.channels == 4 { f32(src_a.pixels[ai + 3]) / 255.0 } else { f32(1.0) }
 			ba := if src_b.channels == 4 { f32(src_b.pixels[bi + 3]) / 255.0 } else { f32(1.0) }
-			out[oi + 3] = f32_01_to_u8(m * aa + inv_m * ba)
+			out_a := clamp_f32_01(m * aa + inv_m * ba)
+			out_a_u8 := f32_01_to_u8(out_a)
+			if out_a_u8 == 0 {
+				continue
+			}
+			for c := 0; c < 3; c++ {
+				val := m * lut[src_a.pixels[ai + c]] * aa + inv_m * lut[src_b.pixels[bi + c]] * ba
+				out[oi + c] = linear_to_srgb_u8(val / out_a)
+			}
+			out[oi + 3] = out_a_u8
 		}
 		return core.DecodedPixels{
 			pixels:   out
@@ -664,31 +672,36 @@ pub fn pyramid_blend_rgba(src_a &core.DecodedPixels, src_b &core.DecodedPixels, 
 		max_lv++
 	}
 	mask_pyr := build_smooth_pyramid(mask_base, w, h, max_lv)
-	mut pa := []f32{len: n}
-	mut pb := []f32{len: n}
-	for c := 0; c < 3; c++ {
-		for i := 0; i < n; i++ {
-			pa[i] = lut[src_a.pixels[i * src_a.channels + c]]
-			pb[i] = lut[src_b.pixels[i * src_b.channels + c]]
-		}
-		blended := pyramid_blend_plane(pa, pb, mask_pyr, w, h, max_lv)
-		for i := 0; i < n; i++ {
-			out[i * 4 + c] = linear_to_srgb_u8(blended[i])
-		}
-	}
+	mut alpha_a := []f32{len: n}
+	mut alpha_b := []f32{len: n}
 	for i := 0; i < n; i++ {
-		pa[i] = if src_a.channels == 4 {
+		alpha_a[i] = if src_a.channels == 4 {
 			f32(src_a.pixels[i * 4 + 3]) / 255.0
 		} else {
 			f32(1.0)
 		}
-		pb[i] = if src_b.channels == 4 {
+		alpha_b[i] = if src_b.channels == 4 {
 			f32(src_b.pixels[i * 4 + 3]) / 255.0
 		} else {
 			f32(1.0)
 		}
 	}
-	blended_a := pyramid_blend_plane(pa, pb, mask_pyr, w, h, max_lv)
+	blended_a := pyramid_blend_plane(alpha_a, alpha_b, mask_pyr, w, h, max_lv)
+	mut pa := []f32{len: n}
+	mut pb := []f32{len: n}
+	for c := 0; c < 3; c++ {
+		for i := 0; i < n; i++ {
+			pa[i] = lut[src_a.pixels[i * src_a.channels + c]] * alpha_a[i]
+			pb[i] = lut[src_b.pixels[i * src_b.channels + c]] * alpha_b[i]
+		}
+		blended := pyramid_blend_plane(pa, pb, mask_pyr, w, h, max_lv)
+		for i := 0; i < n; i++ {
+			oa := clamp_f32_01(blended_a[i])
+			if f32_01_to_u8(oa) > 0 {
+				out[i * 4 + c] = linear_to_srgb_u8(blended[i] / oa)
+			}
+		}
+	}
 	for i := 0; i < n; i++ {
 		out[i * 4 + 3] = f32_01_to_u8(blended_a[i])
 	}
@@ -1056,14 +1069,11 @@ pub fn apply_adaptive_threshold_integral(img &core.DecodedPixels, win_size int, 
 // apply_clarity adjusts local contrast weighted by the midtone curve 4*L*(1-L).
 pub fn apply_clarity(img &core.DecodedPixels, amount f32, radius int) !core.DecodedPixels {
 	validate_postproc_img(img, 'apply_clarity')!
-	if math.is_nan(f64(amount)) || math.is_inf(f64(amount), 0) || amount == 0.0 {
-		return core.DecodedPixels{
-			pixels:   img.pixels.clone()
-			width:    img.width
-			height:   img.height
-			channels: img.channels
-			mime:     img.mime
-		}
+	if math.is_nan(f64(amount)) || math.is_inf(f64(amount), 0) {
+		return error('apply_clarity: amount=${amount} must be finite')
+	}
+	if amount == 0.0 {
+		return clone_decoded(img)
 	}
 	w := img.width
 	h := img.height
@@ -1148,14 +1158,14 @@ fn patch_min_f32(src []f32, w int, h int, radius int) []f32 {
 // apply_dehaze reduces atmospheric haze using dark-channel patch min, top 0.1% airlight, and transmission floor t0.
 pub fn apply_dehaze(img &core.DecodedPixels, strength f32, patch_radius int, t0 f32) !core.DecodedPixels {
 	validate_postproc_img(img, 'apply_dehaze')!
-	if math.is_nan(f64(strength)) || strength <= 0.0 {
-		return core.DecodedPixels{
-			pixels:   img.pixels.clone()
-			width:    img.width
-			height:   img.height
-			channels: img.channels
-			mime:     img.mime
-		}
+	if math.is_nan(f64(strength)) || math.is_inf(f64(strength), 0) {
+		return error('apply_dehaze: strength=${strength} must be finite')
+	}
+	if math.is_nan(f64(t0)) || math.is_inf(f64(t0), 0) {
+		return error('apply_dehaze: t0=${t0} must be finite')
+	}
+	if strength <= 0.0 {
+		return clone_decoded(img)
 	}
 	w := img.width
 	h := img.height
@@ -1168,7 +1178,7 @@ pub fn apply_dehaze(img &core.DecodedPixels, strength f32, patch_radius int, t0 
 	} else {
 		patch_radius
 	}
-	min_t := if math.is_nan(f64(t0)) || math.is_inf(f64(t0), 0) || t0 <= 0.0 {
+	min_t := if t0 <= 0.0 {
 		f32(0.1)
 	} else if t0 < 0.001 {
 		f32(0.001)

@@ -829,6 +829,7 @@ pub fn (dt &DiskTier) stats() DiskTierStats {
 		branch_anchor_admits:      dt.branch_anchor_admits
 		io_uring_reads:            dt.io_uring_reads
 		io_uring_fallbacks:        dt.io_uring_fallbacks
+		o_direct_fallback:         dt.o_direct_fallback
 		range_cache_hits:          rc_stats.hits
 		range_cache_bytes:         rc_stats.used_bytes
 		range_cache_invalidations: dt.range_cache_invalidations

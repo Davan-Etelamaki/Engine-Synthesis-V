@@ -281,6 +281,7 @@ pub:
 	branch_anchor_admits      u64
 	io_uring_reads            u64
 	io_uring_fallbacks        u64
+	o_direct_fallback         bool
 	range_cache_hits          u64
 	range_cache_bytes         u64
 	range_cache_invalidations u64

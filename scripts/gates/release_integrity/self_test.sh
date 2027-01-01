@@ -8,7 +8,7 @@ run_self_test() {
 
     # Build clean positive-control fixture in temp dir
     GREEN_ROOT="${TMP_DIR}/green"
-    mkdir -p "${GREEN_ROOT}/src/model" "${GREEN_ROOT}/src/cuda" "${GREEN_ROOT}/tests/cuda/draft" "${GREEN_ROOT}/kernels/cuda/test"
+    mkdir -p "${GREEN_ROOT}/src/model" "${GREEN_ROOT}/src/model/dflash" "${GREEN_ROOT}/src/model/nemochonk" "${GREEN_ROOT}/src/cuda" "${GREEN_ROOT}/tests/cuda/draft" "${GREEN_ROOT}/kernels/cuda/test"
     cat > "${GREEN_ROOT}/src/cuda/fixture_gpu_test.v" <<'EOF'
 // Scope: Positive-control GPU fixture for contract self-test.
 module cuda
@@ -22,7 +22,7 @@ fn test_gpu_fixture() {
 	_ = nc_dsa_sparse_attn()
 }
 EOF
-    cat > "${GREEN_ROOT}/src/model/dflash_drafter.v" <<'EOF'
+    cat > "${GREEN_ROOT}/src/model/dflash/dflash_drafter.v" <<'EOF'
 module model
 pub fn (mut d DFlashDrafter) load_gpu_weights(dry_run bool) ! {
 	d.bind_layer_weights()
@@ -124,7 +124,7 @@ EOF
 V_TEST_SRCS := \
 	src/tokenizer/tekken_encode_test.v
 test-model-gpu: bin/libes_kernels.so
-	$(V) test src/model/nemochonk_mtp_lifecycle_gpu_test.v
+	$(V) test src/model/nemochonk/nemochonk_mtp_lifecycle_gpu_test.v
 EOF
     cat > "${GREEN_ROOT}/src/tokenizer/tekken_encode_test.v" <<'EOF'
 // Scope: Positive-control Tekken differential test fixture.
@@ -143,7 +143,7 @@ fn test_tekken_fixture(tok TekkenTokenizer) {
 	assert ids.len == 1 && ids[0] == u32(1000)
 }
 EOF
-    cat > "${GREEN_ROOT}/src/model/nemochonk_mtp_lifecycle_gpu_test.v" <<'EOF'
+    cat > "${GREEN_ROOT}/src/model/nemochonk/nemochonk_mtp_lifecycle_gpu_test.v" <<'EOF'
 // Scope: Positive-control NemoChonk MTP lifecycle GPU test fixture.
 module model
 fn test_mtp_lifecycle_fixture(mut mdl Qwen4ExpModel) {
@@ -169,8 +169,8 @@ EOF
     fi
 
     # Copy relevant repo file (if present) or clean fixture into sabotage roots
-    SRC_DRAFTER="${REPO_ROOT}/src/model/dflash_drafter.v"
-    BASE_DRAFTER="${GREEN_ROOT}/src/model/dflash_drafter.v"
+    SRC_DRAFTER="${REPO_ROOT}/src/model/dflash/dflash_drafter.v"
+    BASE_DRAFTER="${GREEN_ROOT}/src/model/dflash/dflash_drafter.v"
     if [[ -f "${SRC_DRAFTER}" ]]; then
         cp "${SRC_DRAFTER}" "${TMP_DIR}/repo_dflash_drafter.v"
     else
@@ -506,10 +506,10 @@ EOF
 
     # Positive control 16: wired tekken + mtp tests + <=1500 LOC + non-guarded bpe.v (1777 LOC) stays GREEN
     POS16_ROOT="${TMP_DIR}/pos16_root"
-    mkdir -p "${POS16_ROOT}/src/tokenizer" "${POS16_ROOT}/src/model"
+    mkdir -p "${POS16_ROOT}/src/tokenizer" "${POS16_ROOT}/src/model" "${POS16_ROOT}/src/model/nemochonk"
     cp "${GREEN_ROOT}/Makefile" "${POS16_ROOT}/Makefile"
     cp "${GREEN_ROOT}/src/tokenizer/tekken_encode_test.v" "${POS16_ROOT}/src/tokenizer/tekken_encode_test.v"
-    cp "${GREEN_ROOT}/src/model/nemochonk_mtp_lifecycle_gpu_test.v" "${POS16_ROOT}/src/model/nemochonk_mtp_lifecycle_gpu_test.v"
+    cp "${GREEN_ROOT}/src/model/nemochonk/nemochonk_mtp_lifecycle_gpu_test.v" "${POS16_ROOT}/src/model/nemochonk/nemochonk_mtp_lifecycle_gpu_test.v"
     awk 'BEGIN { for (i = 0; i < 1777; i++) print "// non-nemochonk bpe filler" }' > "${POS16_ROOT}/src/tokenizer/bpe.v"
     if ! check_gate_16_fullstack_proofs_and_monolith_ratchet "${POS16_ROOT}" >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: Positive control 16 (wired tests + non-guarded bpe.v 1777 LOC) tripped Gate 16 RED" >&2
@@ -547,7 +547,7 @@ EOF
     # Sabotage 16d: nemochonk_mtp_lifecycle_gpu_test.v missing pending_mtp -> Gate 16 must trip RED
     SAB16D_ROOT="${TMP_DIR}/sab16d_no_pending_mtp"
     cp -r "${POS16_ROOT}" "${SAB16D_ROOT}"
-    grep -v 'pending_mtp' "${POS16_ROOT}/src/model/nemochonk_mtp_lifecycle_gpu_test.v" > "${SAB16D_ROOT}/src/model/nemochonk_mtp_lifecycle_gpu_test.v"
+    grep -v 'pending_mtp' "${POS16_ROOT}/src/model/nemochonk/nemochonk_mtp_lifecycle_gpu_test.v" > "${SAB16D_ROOT}/src/model/nemochonk/nemochonk_mtp_lifecycle_gpu_test.v"
     if check_gate_16_fullstack_proofs_and_monolith_ratchet "${SAB16D_ROOT}" >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: Sabotage 16d (missing pending_mtp assertion) did not trip Gate 16 RED" >&2
         exit 1
@@ -635,7 +635,7 @@ EOF
     # Sabotage 16j: MTP fixture relying on local booleans instead of production state -> Gate 16 RED
     SAB16J_ROOT="${TMP_DIR}/sab16j_weak_mtp"
     cp -r "${POS16_ROOT}" "${SAB16J_ROOT}"
-    cat > "${SAB16J_ROOT}/src/model/nemochonk_mtp_lifecycle_gpu_test.v" <<'EOF'
+    cat > "${SAB16J_ROOT}/src/model/nemochonk/nemochonk_mtp_lifecycle_gpu_test.v" <<'EOF'
 // Scope: weak MTP fixture.
 module model
 fn test_mtp_lifecycle_fixture() {

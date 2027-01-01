@@ -273,7 +273,7 @@ pub fn (mut r AsyncTransferRing) advance_cancel_epoch() u64 {
 // blocking non-disk_to_dev transfers when bounce_slots_free == 0, and routes
 // dev_to_host onto the dedicated full-duplex D2H lane.
 pub fn (mut r AsyncTransferRing) dispatch_next() !TransferCommand {
-	allow_d2d := r.free_bounce_slots.len > 0
+	allow_d2d := r.bounce_slots_free > 0
 	mut saw_blocked_d2d := false
 	mut cmd := TransferCommand{}
 	mut found := false
@@ -365,8 +365,7 @@ pub fn (mut r AsyncTransferRing) complete_transfer(cmd_id u64, faulted bool) !u6
 		r.free_bounce_slots << cmd.bounce_slot
 		r.bounce_slots_free = r.free_bounce_slots.len
 	}
-	cookie := make_completion_cookie(cmd_id, faulted)
-	cmd.cookie_value = cookie
+	cmd.cookie_value = make_completion_cookie(cmd_id, faulted)
 	cmd.status = if faulted { TransferStatus.faulted } else { TransferStatus.completed }
 	comp_cap := r.completions_cap()
 	for cmd_id !in r.completions && r.completions.len >= comp_cap {
@@ -387,13 +386,13 @@ pub fn (mut r AsyncTransferRing) complete_transfer(cmd_id u64, faulted bool) !u6
 			eprintln('[async_transfer_ring] warn=completions_cap_evicted evicted_cmd_id=${oldest_id} cap=${comp_cap} new_cmd_id=${cmd_id} total_evicted=${r.evicted_completions_count}')
 		}
 	}
-	r.completions[cmd_id] = cookie
+	r.completions[cmd_id] = cmd.cookie_value
 	if faulted {
 		r.fault_count++
 	} else {
 		r.completed_count++
 	}
-	return cookie
+	return cmd.cookie_value
 }
 
 // read_completion_payload_safe enforces the bit-63 fault sentinel invariant:

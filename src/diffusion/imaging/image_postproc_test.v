@@ -589,6 +589,9 @@ fn test_validate_postproc_and_resample_edge_branches() {
 		validate_postproc_img(&bad, 'edge') or { failed = true }
 		assert failed, 'validate_postproc_img must reject bad_imgs[${i}]'
 	}
+	mut nil_failed := false
+	validate_postproc_img(unsafe { nil }, 'nil') or { nil_failed = true }
+	assert nil_failed, 'validate_postproc_img must reject nil image'
 
 	// Direct validate_postproc_dst boundary rejections.
 	bad_dsts := [[0, 4]!, [-1, 4]!, [4, 0]!, [4, -2]!, [8193, 4]!, [4, 8193]!]
@@ -940,6 +943,38 @@ fn test_rotate_zoom_mkl_cas_grain_and_sym3_edges() {
 	zoom_out := rotate_and_zoom_lanczos3(&grad, 0.6, 23.5) or { panic(err) }
 	assert zoom_out.width == 7 && zoom_out.height == 4 && zoom_out.pixels != grad.pixels
 
+	// RGBA arbitrary rotation/zoom resamples in premultiplied linear light (zero dark halo on transparent edge).
+	mut red_edge := []u8{len: 16 * 16 * 4}
+	for y := 0; y < 16; y++ {
+		for x := 0; x < 8; x++ {
+			off := (y * 16 + x) * 4
+			red_edge[off] = 255
+			red_edge[off + 3] = 255
+		}
+	}
+	red_edge_img := core.DecodedPixels{
+		pixels:   red_edge
+		width:    16
+		height:   16
+		channels: 4
+		mime:     'image/png'
+	}
+	rot_rgba := rotate_and_zoom_lanczos3(&red_edge_img, 1.15, 27.0) or { panic(err) }
+	mut seen_opaque := 0
+	mut seen_clear := 0
+	for i := 0; i < 16 * 16; i++ {
+		a := rot_rgba.pixels[i * 4 + 3]
+		if a > 0 {
+			seen_opaque++
+			assert rot_rgba.pixels[i * 4] >= 254, 'dark halo R=${rot_rgba.pixels[i * 4]} a=${a}'
+			assert rot_rgba.pixels[i * 4 + 1] == 0 && rot_rgba.pixels[i * 4 + 2] == 0
+		} else {
+			seen_clear++
+			assert rot_rgba.pixels[i * 4..i * 4 + 4] == [u8(0), 0, 0, 0]
+		}
+	}
+	assert seen_opaque > 0 && seen_clear > 0
+
 	if _ := rotate_and_zoom_lanczos3(&grad, 0.49, 0.0) {
 		assert false, 'zoom < 0.5 must fail'
 	}
@@ -1087,15 +1122,24 @@ fn test_sample_resize_premul_bilinear_and_edit_modes() {
 		assert false, 'target_h<0 must fail'
 	}
 
-	// Same-dims clone (including 1-channel image) and .stretch/.crop/.pad modes.
+	// Same-dims clone and resize reject unsupported channels and dims > 8192 consistently.
 	gray1 := core.DecodedPixels{
 		pixels:   [u8(10), 20, 30, 40]
 		width:    2
 		height:   2
 		channels: 1
 	}
-	g_same := resize_pixels_for_edit_mode(&gray1, 2, 2, .stretch, [4]u8{}, false) or { panic(err) }
-	assert g_same.pixels == gray1.pixels
+	if _ := resize_pixels_for_edit_mode(&gray1, 2, 2, .stretch, [4]u8{}, false) {
+		assert false, '1-channel same-dims must fail consistently with resize paths'
+	}
+	if _ := resize_pixels_for_edit_mode(&rgb, 8193, 4, .stretch, [4]u8{}, false) {
+		assert false, 'target_w > 8192 must fail'
+	}
+	if _ := resize_pixels_for_edit_mode(&rgb, 8, 8193, .pad, [4]u8{}, false) {
+		assert false, 'target_h > 8192 must fail'
+	}
+	rgb_same := resize_pixels_for_edit_mode(&rgb, 8, 4, .stretch, [4]u8{}, false) or { panic(err) }
+	assert rgb_same.pixels == rgb.pixels
 
 	stretched := resize_pixels_for_edit_mode(&rgb, 4, 4, .stretch, [4]u8{}, false) or { panic(err) }
 	assert stretched.width == 4 && stretched.height == 4 && stretched.channels == 3

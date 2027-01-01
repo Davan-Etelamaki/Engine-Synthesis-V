@@ -354,4 +354,40 @@ fn test_spec_controller_metacontroller_integration() {
 	assert out.meta_plan.batch_admission.total_batch_rows >= 2
 	assert out.meta_plan.debt_allows_spec
 	assert out.meta_plan.marginal_cost_ms > 0.0
+
+	// High-entropy digit/punct prompt classifies to .plain, disabling debt_allows_spec
+	// and persisting across an empty-prompt follow-up .meta_plan call.
+	mut noise := []u32{cap: 38}
+	for id := u32(33); id <= 64; id++ {
+		noise << id
+	}
+	for id := u32(91); id <= 96; id++ {
+		noise << id
+	}
+	out_plain := sc.execute_pipeline_mode(DraftPipelineRequest{
+		mode:          .meta_plan
+		prompt_tokens: noise
+	}, mut sam) or { panic(err) }
+	assert sc.prompt_strategy == .plain
+	assert !out_plain.meta_plan.debt_allows_spec
+	out_follow := sc.execute_pipeline_mode(DraftPipelineRequest{
+		mode: .meta_plan
+	}, mut sam) or { panic(err) }
+	assert sc.prompt_strategy == .plain
+	assert !out_follow.meta_plan.debt_allows_spec
+
+	// VerifyModeChooser.choose reads cached VerifyModeBucket.active_mode post-explore.
+	mut vc := new_verify_mode_chooser()
+	for i in 0 .. verify_mode_explore {
+		if (i & 1) == 0 {
+			vc.observe(4, .single_block, 100.0)
+		} else {
+			vc.observe(4, .multi_block_hier, 250.0)
+		}
+	}
+	b := verify_bucket_idx(4)
+	assert vc.buckets[b].active_mode == .multi_block_hier
+	assert vc.choose(4) == .multi_block_hier
+	vc.buckets[b].active_mode = .single_block
+	assert vc.choose(4) == .single_block
 }

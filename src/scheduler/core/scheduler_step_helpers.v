@@ -542,3 +542,10 @@ fn fixed_greedy_spec_width(cfg &config.RuntimeConfig, draft_enabled bool, skip_m
 	}
 	return w
 }
+
+fn (mut j Job) cached_or_recommend_adapt_k(max_k int) int {
+	if j.adapt_k_target > 0 && j.adapt_k_target <= max_k {
+		return j.adapt_k_target
+	}
+	return j.recommend_adapt_k(max_k)
+}

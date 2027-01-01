@@ -7,6 +7,7 @@ import cuda
 import json2
 import math
 import os
+import strings
 
 // kv_tier_telemetry_snapshot returns authoritative 3-tier KV accounting + DiskTier encryption flag.
 pub fn (s &Scheduler) kv_tier_telemetry_snapshot() contracts.KvTierTelemetrySnapshot {
@@ -268,4 +269,9 @@ fn detect_awq_quant_config(model_dir string) bool {
 	qcfg := (root['quantization_config'] or { return false }).as_map()
 	method := (qcfg['quant_method'] or { return false }).str().trim_space().to_lower()
 	return method == 'awq'
+}
+
+fn (s &Scheduler) append_extra_prometheus_metrics(mut sb strings.Builder) {
+	sb.write_string('es_transfer_dropped_stale_total ${s.transfer_ring.dropped_stale_count}\n')
+	sb.write_string('es_vmm_slabs_reclaimed_total ${s.vmm_slabs_reclaimed}\n')
 }
