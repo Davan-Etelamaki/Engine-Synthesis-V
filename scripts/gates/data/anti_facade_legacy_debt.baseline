@@ -1,25 +1,7 @@
 # Shrink-only legacy debt baseline for anti_facade_gate.sh (CHECK 11 & CHECK 12 ONLY).
 # Generated mechanically from git archive HEAD; NEVER baseline Checks 1-10, 13, or 14.
 # Key formats: CHECK 11|<Struct.field>  and  CHECK 12|<rel_path>:<field>
-CHECK 11|AquaKvRuntimeState.scratch_allocs
-CHECK 11|DirtyTracker.clamped_adjust
-CHECK 11|DirtyTracker.clamped_cfg
-CHECK 11|FirstBlockCacheState.cached_tail_res
-CHECK 11|FirstBlockCacheState.prev_first_res
-CHECK 11|GpuModelWeights.fp8_unit_cached
-CHECK 11|GraphBucketRunner.lane_table_cap
-CHECK 11|HostKvStreamPool.staged_prefill
-CHECK 11|HyperConnectionSlots.dots
-CHECK 11|HyperConnectionSlots.post_a
-CHECK 11|HyperConnectionSlots.post_b
-CHECK 11|JobForwardState.loop_scan_off
-CHECK 11|KvRuntimeBuffers.qsa_cr
-CHECK 11|ModelConfig.mtp_use_dedicated_embeddings
-CHECK 11|PageMeta.fp16_slot
-CHECK 11|ResidualCacheState.cached_residual
-CHECK 11|ResidualCacheState.prev_input
 CHECK 11|Scheduler.dry_run_accept_cap
-CHECK 11|TwoPassVramArena.exact_verified
 CHECK 12|src/cognition/policy/cognition_step.v:cascade_min_ngram
 CHECK 12|src/cognition/policy/cognition_step.v:cascade_neural_k
 CHECK 12|src/cognition/policy/cognition_step.v:cascade_table_bytes

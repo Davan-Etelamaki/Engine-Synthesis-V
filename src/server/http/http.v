@@ -198,7 +198,6 @@ pub fn flush_step_guards(mut st JobForwardState, tok_ptr &tokenizer.BpeTokenizer
 		st.loop_text_buf = ''
 		st.loop_text_sb = strings.new_builder(128)
 		st.loop_scan_tail = ''
-		st.loop_scan_off = 0
 		st.loop_text_toks = 0
 	}
 }
@@ -252,7 +251,6 @@ pub fn observe_step_guards(mut st JobForwardState, draft_toks []u32, accepted in
 					} else {
 						scan_win.clone()
 					}
-					st.loop_scan_off = st.loop_text_sb.len
 				}
 			}
 			mut sig_conf, mut has_sig_conf, mut sig_nll, mut sig_nll_ok := f32(0.0), false, f32(0.0), false
@@ -286,7 +284,6 @@ pub fn observe_step_guards(mut st JobForwardState, draft_toks []u32, accepted in
 				st.loop_text_buf = ''
 				st.loop_text_sb = strings.new_builder(128)
 				st.loop_scan_tail = ''
-				st.loop_scan_off = 0
 			} else {
 				if !loop_hit || !st.guard_toks_single {
 					chunk := if tok_ptr != unsafe { nil } {

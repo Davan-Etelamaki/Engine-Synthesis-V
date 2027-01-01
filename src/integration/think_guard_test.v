@@ -300,7 +300,6 @@ fn test_loop_guard_buffers_bounded_during_tool_call() {
 	}
 	assert st_ctrl.loop_text_sb.len <= 32
 	assert st_ctrl.loop_text_toks <= 32
-	assert st_ctrl.loop_scan_off <= 32
 	assert st_ctrl.loop_text_buf.len == 0
 
 	// Leaving the tool call must still allow loop detection to abort.

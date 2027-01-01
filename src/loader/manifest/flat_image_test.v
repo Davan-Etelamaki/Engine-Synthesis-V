@@ -87,3 +87,29 @@ fn test_read_q4bin_tensor_o_direct_round_trip() {
 	eg2_check_text_set([]SafetensorsFile{}) or { eg2_err = true }
 	assert eg2_err
 }
+
+fn test_load_model_config_rejects_mtp_dedicated_embeddings() {
+	pid := os.getpid()
+	dir_ok := os.join_path(os.temp_dir(), 'es_cfg_mtp_ok_${pid}')
+	dir_bad := os.join_path(os.temp_dir(), 'es_cfg_mtp_bad_${pid}')
+	os.mkdir_all(dir_ok) or { panic(err) }
+	os.mkdir_all(dir_bad) or { panic(err) }
+	defer {
+		os.rmdir_all(dir_ok) or {}
+		os.rmdir_all(dir_bad) or {}
+	}
+	ok_json := '{"model_type":"qwen3","num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":64,"hidden_size":128,"mtp_use_dedicated_embeddings":false}'
+	bad_json := '{"model_type":"qwen3","num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":64,"hidden_size":128,"mtp_use_dedicated_embeddings":true}'
+	os.write_file(os.join_path(dir_ok, 'config.json'), ok_json) or { panic(err) }
+	os.write_file(os.join_path(dir_bad, 'config.json'), bad_json) or { panic(err) }
+
+	cfg_ok := load_model_config(dir_ok) or { panic('false flag must load cleanly: ${err}') }
+	assert !cfg_ok.mtp_use_dedicated_embeddings
+
+	mut err_msg := ''
+	_ = load_model_config(dir_bad) or {
+		err_msg = err.msg()
+		ModelConfig{}
+	}
+	assert err_msg.contains('unsupported ModelConfig.mtp_use_dedicated_embeddings=true (runtime shares embed_w)')
+}

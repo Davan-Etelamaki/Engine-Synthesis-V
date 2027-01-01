@@ -65,8 +65,6 @@ pub:
 // ResidualCacheState holds the stateful cache tracker for a single denoising run.
 pub struct ResidualCacheState {
 pub mut:
-	prev_input        []f64
-	cached_residual   []f64
 	has_prev          bool
 	has_residual      bool
 	awaiting_residual bool
@@ -78,8 +76,6 @@ pub mut:
 
 // reset clears all cached tensors, accumulators, and step counters.
 pub fn (mut s ResidualCacheState) reset() {
-	s.prev_input = []f64{}
-	s.cached_residual = []f64{}
 	s.has_prev = false
 	s.has_residual = false
 	s.awaiting_residual = false

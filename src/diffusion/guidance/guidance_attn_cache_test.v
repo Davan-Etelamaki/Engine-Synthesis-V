@@ -640,7 +640,7 @@ fn test_first_block_cache_state_machine_and_rejects() {
 		max_consecutive_hits: 2
 		norm_eps:             1e-8
 	}
-	mut cache := FirstBlockCacheState{}
+	mut cache := TestFirstBlockCacheOracle{}
 
 	// Step 0: force first step
 	d0 := helper_fb_begin_step(mut cache, 0, [1.0, 2.0], cfg) or {
@@ -716,8 +716,8 @@ fn test_first_block_cache_state_machine_and_rejects() {
 		panic('unexpected err: ${err}')
 	}
 
-	assert cache.recompute_count == 4
-	assert cache.reuse_count == 2
+	assert cache.state.recompute_count == 4
+	assert cache.state.reuse_count == 2
 
 	// Default-DENY checks
 	if _ := helper_fb_begin_step(mut cache, 5, [1.3, 2.0], cfg) {
@@ -760,6 +760,18 @@ fn test_first_block_cache_state_machine_and_rejects() {
 		panic('unexpected err: ${err}')
 	}
 	assert !dz1.reuse && dz1.reason == 'zero_anchor_transition'
+
+	// Kills guidance_attn_cache.v:755 (|| -> && and <= -> <) on each norm_eps arm individually.
+	for bad_eps in [0.0, -1.0, math.nan(), math.inf(1)] {
+		mut eps_rejected := false
+		validate_first_block_cache_cfg(FirstBlockCacheConfig{
+			rel_l1_thresh:     0.1
+			total_steps:       4
+			force_first_steps: 1
+			norm_eps:          bad_eps
+		}) or { eps_rejected = true }
+		assert eps_rejected, 'expected norm_eps=${bad_eps} to be rejected'
+	}
 }
 
 // ============================================================================
@@ -1079,15 +1091,28 @@ fn test_compute_log_snr_f64_values_and_guards() {
 	}
 }
 
-fn helper_fb_begin_step(mut s FirstBlockCacheState, step_index int, first_block_residual []f64, cfg FirstBlockCacheConfig) !FirstBlockCacheDecision {
+struct TestFirstBlockCacheOracle {
+mut:
+	state           FirstBlockCacheState
+	prev_first_res  []f64
+	cached_tail_res []f64
+}
+
+fn (mut o TestFirstBlockCacheOracle) reset() {
+	o.state.reset()
+	o.prev_first_res = []f64{}
+	o.cached_tail_res = []f64{}
+}
+
+fn helper_fb_begin_step(mut s TestFirstBlockCacheOracle, step_index int, first_block_residual []f64, cfg FirstBlockCacheConfig) !FirstBlockCacheDecision {
 	validate_first_block_cache_cfg(cfg)!
 	check_finite_slice_f64(first_block_residual, 'first_block_cache.residual')!
-	if s.has_prev && first_block_residual.len != s.prev_first_res.len {
+	if s.state.has_prev && first_block_residual.len != s.prev_first_res.len {
 		return error('first_block_cache: residual length ${first_block_residual.len} != cached ${s.prev_first_res.len}')
 	}
 	mut rel_l1 := 0.0
 	mut zero_to_nonzero := false
-	if s.has_prev {
+	if s.state.has_prev {
 		mut diff_l1 := 0.0
 		mut prev_l1 := 0.0
 		for i := 0; i < first_block_residual.len; i++ {
@@ -1107,30 +1132,30 @@ fn helper_fb_begin_step(mut s FirstBlockCacheState, step_index int, first_block_
 			}
 		}
 	}
-	dec := s.step_rel_l1(step_index, rel_l1, zero_to_nonzero, cfg)!
+	dec := s.state.step_rel_l1(step_index, rel_l1, zero_to_nonzero, cfg)!
 	if !dec.reuse {
 		s.prev_first_res = first_block_residual.clone()
 	}
 	return dec
 }
 
-fn helper_fb_commit_tail_residual(mut s FirstBlockCacheState, tail_residual []f64) ! {
-	if !s.awaiting_tail {
+fn helper_fb_commit_tail_residual(mut s TestFirstBlockCacheOracle, tail_residual []f64) ! {
+	if !s.state.awaiting_tail {
 		return error('first_block_cache: commit_tail_residual called without pending recompute')
 	}
 	check_finite_slice_f64(tail_residual, 'first_block_cache.tail_residual')!
 	if tail_residual.len != s.prev_first_res.len {
 		return error('first_block_cache: tail_residual len ${tail_residual.len} != block0 len ${s.prev_first_res.len}')
 	}
-	if s.has_tail && tail_residual.len != s.cached_tail_res.len {
+	if s.state.has_tail && tail_residual.len != s.cached_tail_res.len {
 		return error('first_block_cache: tail_residual len ${tail_residual.len} != cached len ${s.cached_tail_res.len}')
 	}
 	s.cached_tail_res = tail_residual.clone()
-	s.mark_tail_committed()!
+	s.state.mark_tail_committed()!
 }
 
-fn helper_fb_apply_cached_tail(s &FirstBlockCacheState, after_first_block []f64) ![]f64 {
-	if !s.has_tail || s.awaiting_tail {
+fn helper_fb_apply_cached_tail(s &TestFirstBlockCacheOracle, after_first_block []f64) ![]f64 {
+	if !s.state.has_tail || s.state.awaiting_tail {
 		return error('first_block_cache: no valid cached tail residual available')
 	}
 	check_finite_slice_f64(after_first_block, 'first_block_cache.after_first_block')!
@@ -1148,8 +1173,8 @@ fn helper_fb_apply_cached_tail(s &FirstBlockCacheState, after_first_block []f64)
 	return out
 }
 
-fn helper_fb_cached_tail_copy(s &FirstBlockCacheState) ![]f64 {
-	if !s.has_tail || s.awaiting_tail {
+fn helper_fb_cached_tail_copy(s &TestFirstBlockCacheOracle) ![]f64 {
+	if !s.state.has_tail || s.state.awaiting_tail {
 		return error('first_block_cache: no valid cached tail residual available')
 	}
 	return s.cached_tail_res.clone()

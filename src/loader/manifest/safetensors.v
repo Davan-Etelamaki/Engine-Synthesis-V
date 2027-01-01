@@ -883,7 +883,7 @@ pub fn load_model_config(dir string) !ModelConfig {
 	dsa_norm_eps := (dsa['norm_eps'] or { json2.Any(0.0) }).f32()
 	dsa_sharing := (dsa['sharing'] or { json2.Any('') }).str()
 
-	return ModelConfig{
+	cfg := ModelConfig{
 		arch:                             arch
 		model_type:                       model_type
 		num_hidden_layers:                n_hidden_layers
@@ -1007,6 +1007,10 @@ pub fn load_model_config(dir string) !ModelConfig {
 		vision_image_size:                (vis['image_size'] or { json2.Any(0) }).int()
 		vision_spatial_merge_size:        (vis['spatial_merge_size'] or { json2.Any(0) }).int()
 	}
+	if cfg.mtp_use_dedicated_embeddings {
+		return error('unsupported ModelConfig.mtp_use_dedicated_embeddings=true (runtime shares embed_w)')
+	}
+	return cfg
 }
 
 // Text-set gate for embedding_gemma2 (R-1): the shard carries 963 audio/vision

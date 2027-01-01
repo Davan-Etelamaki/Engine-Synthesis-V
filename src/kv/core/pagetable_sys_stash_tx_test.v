@@ -364,7 +364,6 @@ fn test_fractional_ledger_invalid_shift_and_append_tx_rollback() {
 		free_slots:            []alloc.HostKvSlabEntry{}
 		extent_alloc:          alloc.new_extent_allocator()
 		hot_tracker:           alloc.new_hot_slot_tracker(1)
-		staged_prefill:        map[u64][]int{}
 	}
 	defer {
 		pt2.host_kv_pool.free_all()

@@ -163,7 +163,6 @@ pub mut:
 	loop_text_buf           string
 	loop_text_sb            strings.Builder = strings.new_builder(128)
 	loop_scan_tail          string
-	loop_scan_off           int
 	loop_text_toks          int
 	loop_pending_toks       []u32
 	guard_toks_resolved     bool

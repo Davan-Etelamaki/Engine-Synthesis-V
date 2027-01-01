@@ -65,3 +65,12 @@ fn test_sgf_clear_slot_state_matches_key_slot() {
 	wl.clear_sgf_slot_state(-1)
 	assert wl.aqua_state.sgf_last_pos.len == 1
 }
+
+fn test_aqua_scratch_allocated() {
+	assert !aqua_scratch_allocated(&AquaKvRuntimeState{
+		scratch_allocs: 0
+	})
+	assert aqua_scratch_allocated(&AquaKvRuntimeState{
+		scratch_allocs: 9
+	})
+}

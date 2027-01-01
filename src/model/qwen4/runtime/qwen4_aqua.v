@@ -43,6 +43,10 @@ fn load_aqua_f16_tensor(sf manifest.SafetensorsFile, name string) !([]u16, int, 
 	return out, rows, cols
 }
 
+fn aqua_scratch_allocated(st &AquaKvRuntimeState) bool {
+	return st.scratch_allocs > 0
+}
+
 // release_aqua_kv_resources frees every AQUA predictor weight, SGF delta staging
 // pointer and reusable scratch buffer owned by the model, synchronizing the
 // compute stream first so no live async buffer is freed underneath in-flight
@@ -117,6 +121,9 @@ pub fn (mut wl Qwen4WeightLoader) release_aqua_kv_resources() {
 		st.scratch_releases++
 	}
 	st.scratch = map[string]AquaKvScratch{}
+	if aqua_scratch_allocated(st) {
+		eprintln('[aqua] released scratch allocs=${st.scratch_allocs} releases=${st.scratch_releases}')
+	}
 	st.loaded = false
 }
 

@@ -72,9 +72,8 @@ pub mut:
 	workspace_bytes      u64
 	exl3_had_cache_bytes u64
 	fp8_scale_buf       voidptr
-	fp8_scale_bytes     u64
-	fp8_unit_cached     bool
-	fp8_stream          cuda.Stream
+	fp8_scale_bytes      u64
+	fp8_stream           cuda.Stream
 	allow_unscaled_fp8  bool
 	use_native_fp8_gemm bool
 	svdquant_group_size int
@@ -286,7 +285,6 @@ pub fn free_gpu_weights(mut w GpuModelWeights) {
 	w.workspace_bytes = 0
 	w.exl3_had_cache_bytes = 0
 	w.fp8_scale_bytes = 0
-	w.fp8_unit_cached = false
 	w.fp8_stream = unsafe { nil }
 	w.allow_unscaled_fp8 = false
 	w.use_native_fp8_gemm = false

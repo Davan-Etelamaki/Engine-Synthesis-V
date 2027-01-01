@@ -1014,6 +1014,16 @@ pub fn (mut a TwoPassVramArena) assert_exact_fill() ! {
 	a.exact_verified = true
 }
 
+fn (a &TwoPassVramArena) verified_base_ptr() !voidptr {
+	if !a.exact_verified {
+		return error('VRAMArena base_ptr requested before assert_exact_fill')
+	}
+	if a.pass != .bind {
+		return error('VRAMArena base_ptr requested outside bind pass')
+	}
+	return a.base_ptr
+}
+
 pub const default_weight_arena_chunk_bytes = u64(64 * 1024 * 1024)
 
 pub struct WeightArenaChunk {

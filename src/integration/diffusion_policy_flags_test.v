@@ -240,19 +240,23 @@ fn test_gpu_weights_fp8_refusal_and_free_reset() {
 
 	// free_gpu_weights must clear every policy flag and cache/workspace accounting.
 	w = gpu_weights.GpuModelWeights{
-		allow_unscaled_fp8:  true
-		use_native_fp8_gemm: true
-		fp8_unit_cached:     true
-		svdquant_group_size: 64
-		total_vram_bytes:    123
-		workspace_bytes:     456
+		allow_unscaled_fp8:   true
+		use_native_fp8_gemm:  true
+		fp8_row_scale_cache:  {
+			'__unit_fp8_scale__:8': gpu_weights.GpuTensorBuf{
+				name: '__unit_fp8_scale__:8'
+			}
+		}
+		svdquant_group_size:  64
+		total_vram_bytes:     123
+		workspace_bytes:      456
 		exl3_had_cache_bytes: 11
-		fp8_scale_bytes:     789
+		fp8_scale_bytes:      789
 	}
 	gpu_weights.free_gpu_weights(mut w)
 	assert !w.allow_unscaled_fp8
 	assert !w.use_native_fp8_gemm
-	assert !w.fp8_unit_cached
+	assert w.fp8_row_scale_cache.len == 0
 	assert w.svdquant_group_size == 0
 	assert w.total_vram_bytes == 0
 	assert w.workspace_bytes == 0
@@ -266,7 +270,8 @@ fn test_gpu_weights_fp8_refusal_and_free_reset() {
 	assert w.bf16_cache.len == 0
 	// Idempotent second free leaves clean state.
 	gpu_weights.free_gpu_weights(mut w)
-	assert !w.allow_unscaled_fp8 && !w.use_native_fp8_gemm && !w.fp8_unit_cached
+	assert !w.allow_unscaled_fp8 && !w.use_native_fp8_gemm && w.fp8_row_scale_cache.len == 0
+		&& w.fp8_scale_buf == unsafe { nil }
 }
 
 fn dpf_sd15_config_with_micro(use_micro_cond bool) cpu_arch.SdUnetConfig {

@@ -811,6 +811,7 @@ pub fn (mut m Qwen4Arenas) init_device_arenas(dry_run bool) ! {
 	m.prefill_head_alias_plan = infra.plan_prefill_head_alias(m.cfg.prefill_head_alias, prefill_rows,
 		vocab_sz, 2, alias_scratch_bytes, false)
 	if act_base := m.device_arena.region_ptr('act_scratch_and_graph_desc') {
+		mut b := u64(act_base)
 		if act_sz > 0 {
 			m.vram_arena.begin_measure()
 			_ = m.vram_arena.measure_aligned('act_scratch_and_graph_desc', act_sz, 256)!
@@ -818,8 +819,8 @@ pub fn (mut m Qwen4Arenas) init_device_arenas(dry_run bool) ! {
 			m.vram_arena.begin_bind(act_base)!
 			_ = m.vram_arena.bind_aligned('act_scratch_and_graph_desc', act_sz, 256)!
 			m.vram_arena.assert_exact_fill()!
+			b = u64(m.vram_arena.verified_base_ptr()!)
 		}
-		b := u64(act_base)
 		// Contiguous non-overlapping layout inside act_scratch_and_graph_desc
 		// (1024 MiB on <48 GiB cards, 2560 MiB on >=48 GiB cards).
 		m.act.hidden = unsafe { voidptr(b + lay.hidden_off) }
@@ -843,9 +844,6 @@ pub fn (mut m Qwen4Arenas) init_device_arenas(dry_run bool) ! {
 		m.act.d_out_tokens = unsafe { &i32(b + lay.scalar_off) }
 		m.act.d_token_ids = unsafe { &i32(b + lay.scalar_off + 2 * infra.act_mib) }
 		m.act.d_out_logprob = unsafe { &f32(b + lay.scalar_off + 4 * infra.act_mib) }
-		m.hc_slots.post_a = unsafe { voidptr(b + lay.hc_post_a_off) }
-		m.hc_slots.post_b = unsafe { voidptr(b + lay.hc_post_b_off) }
-		m.hc_slots.dots = unsafe { voidptr(b + lay.hc_dots_off) }
 		m.hc_slots.post_a_f32 = unsafe { &f32(b + lay.hc_post_a_off) }
 		m.hc_slots.post_b_f32 = unsafe { &f32(b + lay.hc_post_b_off) }
 		m.hc_slots.dots_f32 = unsafe { &f32(b + lay.hc_dots_off) }
@@ -865,7 +863,6 @@ pub fn (mut m Qwen4Arenas) init_device_arenas(dry_run bool) ! {
 		// kv_meta band (+39 MiB, strictly before mtp_off at +40 MiB) so
 		// d_block_table (+8..+16 MiB) can never overlap d_seal_ids or d_slots.
 		m.kv_bufs.d_seal_ids = unsafe { &i32(b + lay.kv_meta_off + 39 * infra.act_mib) }
-		m.kv_bufs.qsa_cr = if m.cfg.page_size > 0 { m.cfg.page_size } else { 256 }
 		if m.manifest.cfg.indexer_budget > 0 {
 			ps := if m.cfg.page_size > 0 { m.cfg.page_size } else { 256 }
 			pages := (m.manifest.cfg.indexer_budget + ps - 1) / ps

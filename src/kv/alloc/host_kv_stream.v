@@ -249,7 +249,6 @@ pub mut:
 	free_slots               []HostKvSlabEntry
 	extent_alloc             ExtentAllocator = new_extent_allocator()
 	hot_tracker              HotSlotTracker
-	staged_prefill           map[u64][]int
 	used_host_bytes          u64
 	alloc_slabs_count        int
 	hugepage_advisable       int
@@ -284,7 +283,6 @@ pub fn new_host_kv_stream_pool(resident_budget_pages int, max_host_mb int) HostK
 		free_slots:               []HostKvSlabEntry{}
 		extent_alloc:             new_extent_allocator()
 		hot_tracker:              new_hot_slot_tracker(resident_budget_pages)
-		staged_prefill:           map[u64][]int{}
 		spill_threshold:          codecs.host_spill_threshold(7.0, 64.0)
 		swap_compression_enabled: os.getenv('ES_HOST_KV_SWAP_COMPRESS') == '1'
 		mu:                       sync.new_mutex()
@@ -1239,7 +1237,6 @@ pub fn (mut p HostKvStreamPool) free_all() {
 	p.extent_alloc.reset()
 	p.hot_tracker.release_hot_shards()
 	p.hot_tracker = new_hot_slot_tracker(p.resident_budget_pages)
-	p.staged_prefill = map[u64][]int{}
 	p.used_host_bytes = 0
 	if p.swap_codec != unsafe { nil } {
 		p.swap_codec.close()

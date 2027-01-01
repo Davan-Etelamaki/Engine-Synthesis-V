@@ -384,17 +384,17 @@ fn test_residual_cache_state_machine_and_lifecycle() {
 		force_last_step:   true
 		norm_eps:          1e-8
 	}
-	mut cs := ResidualCacheState{}
+	mut cs := TestResidualCacheOracle{}
 
 	// Step 0: always recompute (first step).
 	assert (helper_residual_should_recompute(mut cs, 0, [10.0, 10.0], cfg) or { panic(err) }) == true
-	assert cs.awaiting_residual == true
+	assert cs.state.awaiting_residual == true
 	// Calling residual_cache_apply_cached before store_residual must fail closed.
 	mut failed := false
 	residual_cache_apply_cached(&cs, [1.0, 2.0, 3.0]) or { failed = true }
 	assert failed, 'apply_cached must fail while awaiting residual'
 	helper_residual_store(mut cs, [0.5, -0.5, 1.0]) or { panic(err) }
-	assert cs.awaiting_residual == false
+	assert cs.state.awaiting_residual == false
 
 	// Step 1: rel_l1 = (1 + 1) / (20 + 1e-8) ≈ 0.1 < 0.25 => reuse.
 	assert (helper_residual_should_recompute(mut cs, 1, [11.0, 11.0], cfg) or { panic(err) }) == false
@@ -408,7 +408,7 @@ fn test_residual_cache_state_machine_and_lifecycle() {
 
 	// Step 3: rel_l1 = (1 + 1) / (24 + 1e-8) ≈ 0.0833 => acc ≈ 0.2742 >= 0.25 => recompute & reset acc.
 	assert (helper_residual_should_recompute(mut cs, 3, [13.0, 13.0], cfg) or { panic(err) }) == true
-	assert cs.accumulated_dist == 0.0
+	assert cs.state.accumulated_dist == 0.0
 	helper_residual_store(mut cs, [1.0, 1.0, -1.0]) or { panic(err) }
 
 	// Step 4: identical input => rel_l1 == 0.0 => reuse.
@@ -421,8 +421,8 @@ fn test_residual_cache_state_machine_and_lifecycle() {
 	// Step 5 (last step): forced recompute even though input is identical.
 	assert (helper_residual_should_recompute(mut cs, 5, [13.0, 13.0], cfg) or { panic(err) }) == true
 	helper_residual_store(mut cs, [0.0, 0.0, 0.0]) or { panic(err) }
-	assert cs.recompute_count == 3
-	assert cs.reuse_count == 3
+	assert cs.state.recompute_count == 3
+	assert cs.state.reuse_count == 3
 
 	// Zero-threshold disables skipping completely (every step recomputes).
 	cfg_off := ResidualCacheConfig{
@@ -434,12 +434,13 @@ fn test_residual_cache_state_machine_and_lifecycle() {
 		norm_eps:          1e-8
 	}
 	cs.reset()
-	assert cs.recompute_count == 0 && cs.reuse_count == 0 && !cs.has_prev && !cs.has_residual
+	assert cs.state.recompute_count == 0 && cs.state.reuse_count == 0 && !cs.state.has_prev
+		&& !cs.state.has_residual
 	for s := 0; s < 3; s++ {
 		assert (helper_residual_should_recompute(mut cs, s, [1.0, 2.0], cfg_off) or { panic(err) }) == true
 		helper_residual_store(mut cs, [0.1, 0.2]) or { panic(err) }
 	}
-	assert cs.recompute_count == 3 && cs.reuse_count == 0
+	assert cs.state.recompute_count == 3 && cs.state.reuse_count == 0
 
 	// Negative polynomial output clamps increment at 0 (never subtracts prior accumulated error).
 	cfg_neg := ResidualCacheConfig{
@@ -454,7 +455,7 @@ fn test_residual_cache_state_machine_and_lifecycle() {
 	assert (helper_residual_should_recompute(mut cs, 0, [1.0, 1.0], cfg_neg) or { panic(err) }) == true
 	helper_residual_store(mut cs, [0.0, 0.0]) or { panic(err) }
 	assert (helper_residual_should_recompute(mut cs, 1, [2.0, 2.0], cfg_neg) or { panic(err) }) == false
-	assert cs.accumulated_dist == 0.0
+	assert cs.state.accumulated_dist == 0.0
 
 	// Zero-to-nonzero anchor transition forces recompute.
 	cs.reset()
@@ -472,7 +473,7 @@ fn test_residual_cache_rejects_invalid_transitions_and_shapes() {
 		force_last_step:   true
 		norm_eps:          1e-8
 	}
-	mut cs := ResidualCacheState{}
+	mut cs := TestResidualCacheOracle{}
 
 	// apply_cached before any residual stored fails closed.
 	mut failed := false
@@ -564,15 +565,28 @@ fn helper_relative_l1_distance_f64(curr []f64, prev []f64, norm_eps f64) !f64 {
 	return res
 }
 
-fn helper_residual_should_recompute(mut s ResidualCacheState, step_index int, modulated_input []f64, cfg ResidualCacheConfig) !bool {
+struct TestResidualCacheOracle {
+mut:
+	state           ResidualCacheState
+	prev_input      []f64
+	cached_residual []f64
+}
+
+fn (mut o TestResidualCacheOracle) reset() {
+	o.state.reset()
+	o.prev_input = []f64{}
+	o.cached_residual = []f64{}
+}
+
+fn helper_residual_should_recompute(mut s TestResidualCacheOracle, step_index int, modulated_input []f64, cfg ResidualCacheConfig) !bool {
 	validate_residual_cache_cfg(cfg)!
 	check_finite_slice_f64(modulated_input, 'residual_cache.modulated_input')!
-	if s.has_prev && s.prev_input.len != modulated_input.len {
+	if s.state.has_prev && s.prev_input.len != modulated_input.len {
 		return error('residual_cache: modulated_input length mismatch prev=${s.prev_input.len} curr=${modulated_input.len}')
 	}
 	mut rel_l1 := 0.0
 	mut zero_to_nonzero := false
-	if s.has_prev && !s.needs_force_recompute(step_index, cfg) {
+	if s.state.has_prev && !s.state.needs_force_recompute(step_index, cfg) {
 		diff_l1, prev_l1 := helper_l1_distance_pair_f64(modulated_input, s.prev_input)!
 		if prev_l1 == 0.0 && diff_l1 > 0.0 {
 			zero_to_nonzero = true
@@ -583,29 +597,29 @@ fn helper_residual_should_recompute(mut s ResidualCacheState, step_index int, mo
 			}
 		}
 	}
-	should_calc := s.step_rel_l1(step_index, rel_l1, zero_to_nonzero, cfg)!
+	should_calc := s.state.step_rel_l1(step_index, rel_l1, zero_to_nonzero, cfg)!
 	s.prev_input = modulated_input.clone()
-	s.has_prev = true
+	s.state.has_prev = true
 	return should_calc
 }
 
-fn helper_residual_store(mut s ResidualCacheState, residual []f64) ! {
-	if !s.awaiting_residual {
+fn helper_residual_store(mut s TestResidualCacheOracle, residual []f64) ! {
+	if !s.state.awaiting_residual {
 		return error('residual_cache: store_residual called without pending recompute')
 	}
 	check_finite_slice_f64(residual, 'residual_cache.store_residual')!
-	if s.has_residual && s.cached_residual.len != residual.len {
+	if s.state.has_residual && s.cached_residual.len != residual.len {
 		return error('residual_cache: residual length mismatch cached=${s.cached_residual.len} new=${residual.len}')
 	}
 	s.cached_residual = residual.clone()
-	s.mark_residual_stored()!
+	s.state.mark_residual_stored()!
 }
 
-fn residual_cache_apply_cached(s &ResidualCacheState, input []f64) ![]f64 {
-	if !s.has_residual {
+fn residual_cache_apply_cached(s &TestResidualCacheOracle, input []f64) ![]f64 {
+	if !s.state.has_residual {
 		return error('residual_cache: no cached residual available')
 	}
-	if s.awaiting_residual {
+	if s.state.awaiting_residual {
 		return error('residual_cache: pending recompute residual not yet stored')
 	}
 	check_finite_slice_f64(input, 'residual_cache.apply_cached.input')!

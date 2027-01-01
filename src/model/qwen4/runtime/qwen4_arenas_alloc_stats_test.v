@@ -440,3 +440,41 @@ fn test_arena_buf_reusable_and_async_attn_y_buf_bounds() {
 	a.async_attn.buf_base = unsafe { nil }
 	assert a.async_attn_y_buf(0, 0, 0) == unsafe { nil }
 }
+
+fn test_two_pass_vram_arena_verified_base_ptr_guards() {
+	base := unsafe { voidptr(u64(0x20000000)) }
+	mut va := new_two_pass_vram_arena()
+	va.begin_measure()
+	_ = va.measure_aligned('act', 512, 256) or { panic(err) }
+	_ = va.finalize_measure() or { panic(err) }
+	va.begin_bind(base) or { panic(err) }
+	_ = va.bind_aligned('act', 512, 256) or { panic(err) }
+
+	// Before assert_exact_fill(): exact_verified == false, pass == .bind.
+	mut err_unverified := ''
+	if _ := va.verified_base_ptr() {
+		assert false, 'verified_base_ptr must fail before assert_exact_fill'
+	} else {
+		err_unverified = err.msg()
+	}
+	assert err_unverified.contains('before assert_exact_fill'), 'got: ${err_unverified}'
+
+	// Outside .bind pass: exact_verified == true, pass == .measure.
+	va_wrong_pass := TwoPassVramArena{
+		pass:           .measure
+		base_ptr:       base
+		exact_verified: true
+	}
+	mut err_pass := ''
+	if _ := va_wrong_pass.verified_base_ptr() {
+		assert false, 'verified_base_ptr must fail outside bind pass'
+	} else {
+		err_pass = err.msg()
+	}
+	assert err_pass.contains('outside bind pass'), 'got: ${err_pass}'
+
+	// After assert_exact_fill(): returns the exact bound base_ptr.
+	va.assert_exact_fill() or { panic(err) }
+	got := va.verified_base_ptr() or { panic(err) }
+	assert got == base
+}

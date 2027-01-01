@@ -371,7 +371,6 @@ pub mut:
 	exec_update_fallbacks u64
 	tier_evictions        u64
 	d_lane_slots          &i32 = unsafe { nil }
-	lane_table_cap        int
 	host_lane_slots       []i32
 	last_key_valid        bool
 	last_key              GraphBucketKey
@@ -1259,7 +1258,6 @@ pub fn (mut r GraphBucketRunner) destroy() {
 	if sync_ok && r.d_lane_slots != unsafe { nil } {
 		free_device(r.d_lane_slots)
 		r.d_lane_slots = unsafe { nil }
-		r.lane_table_cap = 0
 	}
 	r.host_lane_slots.clear()
 }

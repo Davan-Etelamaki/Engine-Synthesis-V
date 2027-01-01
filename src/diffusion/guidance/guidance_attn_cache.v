@@ -719,8 +719,6 @@ pub:
 // FirstBlockCacheState tracks block-0 anchor residuals and the cached tail residual.
 pub struct FirstBlockCacheState {
 pub mut:
-	prev_first_res   []f64
-	cached_tail_res  []f64
 	has_prev         bool
 	has_tail         bool
 	awaiting_tail    bool
@@ -732,8 +730,6 @@ pub mut:
 
 // reset clears all cached residuals, step history, and counters.
 pub fn (mut s FirstBlockCacheState) reset() {
-	s.prev_first_res = []f64{}
-	s.cached_tail_res = []f64{}
 	s.has_prev = false
 	s.has_tail = false
 	s.awaiting_tail = false

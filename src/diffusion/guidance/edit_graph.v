@@ -52,8 +52,6 @@ pub mut:
 	drift_guard       VisualEditDriftGuard
 	last_drift_report VisualEditDriftReport
 	clamped_strength  f32
-	clamped_cfg       f32
-	clamped_adjust    f32
 }
 
 fn rect_is_empty(r RectI) bool {
@@ -325,12 +323,10 @@ pub fn dirty_propagate(nodes []EditNode, changed_id u64, bounds RectI, mut track
 				} else {
 					area_ratio
 				}
-				if cs, cc, ca := tracker.drift_guard.clamp_edit_params(base_strength, f32(6.5),
+				if cs, _, _ := tracker.drift_guard.clamp_edit_params(base_strength, f32(6.5),
 					f32(0.0))
 				{
 					tracker.clamped_strength = cs
-					tracker.clamped_cfg = cc
-					tracker.clamped_adjust = ca
 				}
 			}
 		}

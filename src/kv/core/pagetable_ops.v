@@ -272,7 +272,6 @@ fn (mut pt PageTable) reset_page_to_free(pid int) {
 	pt.pages[pid].phash = 0
 	pt.pages[pid].disk_synced = false
 	pt.pages[pid].offloaded_to_ram = false
-	pt.pages[pid].fp16_slot = -1
 	pt.pages[pid].seq_id = -1
 	pt.pages[pid].tok_count = 0
 	pt.pages[pid].access_count = 0

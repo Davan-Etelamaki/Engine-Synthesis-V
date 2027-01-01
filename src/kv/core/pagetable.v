@@ -31,7 +31,6 @@ pub mut:
 	phash            u64
 	disk_synced      bool
 	offloaded_to_ram bool
-	fp16_slot        int = -1
 	seq_id           int = -1
 	tok_count        int
 	last_access      u64

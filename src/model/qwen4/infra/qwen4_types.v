@@ -175,9 +175,6 @@ pub mut:
 
 pub struct HyperConnectionSlots {
 pub mut:
-	post_a      voidptr
-	post_b      voidptr
-	dots        voidptr
 	post_a_f32  &f32 = unsafe { nil }
 	post_b_f32  &f32 = unsafe { nil }
 	dots_f32    &f32 = unsafe { nil }
@@ -301,7 +298,6 @@ pub mut:
 	last_slot_hash                u64
 	last_bt_dst_ptr               u64
 	max_blocks                    int = 4096
-	qsa_cr                        int = 16
 	qsa_topk                      int = 64
 	kv_num_layers                 int = 1
 	layer_k_stride                u64

@@ -355,8 +355,6 @@ fn (mut tr MultiStepCacheTracker) invalidate_for_prompt_change() {
 	tr.tea_state.has_prev = false
 	tr.tea_state.has_residual = false
 	tr.tea_state.accumulated_dist = 0.0
-	tr.fb_state.prev_first_res = []f64{}
-	tr.fb_state.cached_tail_res = []f64{}
 	tr.fb_state.has_prev = false
 	tr.fb_state.has_tail = false
 	tr.fb_state.consecutive_hits = 0
