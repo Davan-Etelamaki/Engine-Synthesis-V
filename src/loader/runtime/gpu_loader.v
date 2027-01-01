@@ -713,6 +713,10 @@ pub fn (mut a DeviceArena) reallocate_dynamic(kv_bytes u64, sealkv_bytes u64, gd
 		}
 		return
 	}
+	has_gdn := gdn_bytes > 0
+	if dynamic_layout_matches(a, cur, kv_off, sk_off, gdn_off, has_gdn) {
+		return
+	}
 	prev_size := a.dynamic_size
 	mut new_base := cuda.malloc_device(cur) or {
 		return error('reallocate_dynamic(${cur} B) failed (${err}) — preserving live ${prev_size} B dynamic arena')
@@ -726,10 +730,10 @@ pub fn (mut a DeviceArena) reallocate_dynamic(kv_bytes u64, sealkv_bytes u64, gd
 	a.dynamic_kv_off = kv_off
 	a.dynamic_sk_off = sk_off
 	a.dynamic_gdn_off = gdn_off
-	a.dynamic_has_gdn = gdn_bytes > 0
+	a.dynamic_has_gdn = has_gdn
 	a.region_ptrs['kv_pool_nvfp4'] = unsafe { voidptr(u64(new_base) + kv_off) }
 	a.region_ptrs['sealkv_fp16_sink_tail'] = unsafe { voidptr(u64(new_base) + sk_off) }
-	if gdn_bytes > 0 {
+	if has_gdn {
 		a.region_ptrs['gdn_base_and_stage'] = unsafe { voidptr(u64(new_base) + gdn_off) }
 	} else {
 		a.region_ptrs['gdn_base_and_stage'] = unsafe { nil }
@@ -754,7 +758,67 @@ pub fn (a &DeviceArena) can_grow_dynamic_arena(additional_bytes u64) bool {
 	return free_b >= need
 }
 
+fn dynamic_layout_matches(a &DeviceArena, total u64, kv_off u64, sk_off u64, gdn_off u64, has_gdn bool) bool {
+	if a.dry_run {
+		return false
+	}
+	if !a.dynamic_allocated {
+		return false
+	}
+	if a.dynamic_base_ptr == unsafe { nil } {
+		return false
+	}
+	if a.dynamic_size != total {
+		return false
+	}
+	if a.dynamic_kv_off != kv_off {
+		return false
+	}
+	if a.dynamic_sk_off != sk_off {
+		return false
+	}
+	if a.dynamic_gdn_off != gdn_off {
+		return false
+	}
+	if a.dynamic_has_gdn != has_gdn {
+		return false
+	}
+	return true
+}
+
+fn shard_loader_check_accounting(loaded_bytes u64, weight_cursor u64) ! {
+	if loaded_bytes > weight_cursor {
+		return error('ShardLoader byte accounting mismatch: loaded_bytes=${loaded_bytes} > weight_cursor=${weight_cursor}')
+	}
+}
+
 pub fn (a &DeviceArena) region_ptr(name string) ?voidptr {
+	if name !in a.region_ptrs {
+		return none
+	}
+	if a.dynamic_allocated && a.dynamic_base_ptr != unsafe { nil } {
+		match name {
+			'kv_pool_nvfp4' {
+				if a.dynamic_kv_off <= a.dynamic_size {
+					return unsafe { voidptr(u64(a.dynamic_base_ptr) + a.dynamic_kv_off) }
+				}
+				return none
+			}
+			'sealkv_fp16_sink_tail' {
+				if a.dynamic_sk_off <= a.dynamic_size {
+					return unsafe { voidptr(u64(a.dynamic_base_ptr) + a.dynamic_sk_off) }
+				}
+				return none
+			}
+			'gdn_base_and_stage' {
+				if a.dynamic_has_gdn && a.dynamic_gdn_off <= a.dynamic_size {
+					return unsafe { voidptr(u64(a.dynamic_base_ptr) + a.dynamic_gdn_off) }
+				}
+				return none
+			}
+			else {}
+		}
+	}
 	return a.region_ptrs[name] or { return none }
 }
 
@@ -784,6 +848,10 @@ pub fn (mut a DeviceArena) free() {
 		}
 	}
 	a.dynamic_size = 0
+	a.dynamic_kv_off = 0
+	a.dynamic_sk_off = 0
+	a.dynamic_gdn_off = 0
+	a.dynamic_has_gdn = false
 	a.ext_weights_va = 0
 	a.ext_weights_size = 0
 	a.ext_weights_handle = 0
@@ -1200,6 +1268,7 @@ pub fn (mut l ShardLoader) stage_loc_to_device(loc manifest.TensorLoc, sp &cuda.
 	l.weight_cursor += aligned
 	l.loaded_bytes += loc.meta.length
 	l.loaded_count++
+	shard_loader_check_accounting(l.loaded_bytes, l.weight_cursor)!
 	l.device_ptrs[loc.meta.name] = dst
 	return dst
 }

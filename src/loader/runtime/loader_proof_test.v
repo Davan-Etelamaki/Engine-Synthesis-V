@@ -1272,3 +1272,105 @@ fn test_gdn_loader_env_options_and_deltalog_window() {
 	assert plan_opts_i8.resolved_max_batch < plan_dl8.resolved_max_batch
 	assert plan_knobs_f32.resolved_max_batch == plan_dl8.resolved_max_batch
 }
+
+fn test_device_arena_dynamic_region_ptr_bounds_and_gdn_flag() {
+	mut dummy := [1024]u8{}
+	mut static_dummy := u8(1)
+	base := unsafe { voidptr(&dummy[0]) }
+	static_ptr := unsafe { voidptr(&static_dummy) }
+	mut a := DeviceArena{
+		dynamic_base_ptr:  base
+		dynamic_allocated: true
+		dynamic_size:      1024
+		dynamic_kv_off:    0
+		dynamic_sk_off:    256
+		dynamic_gdn_off:   512
+		dynamic_has_gdn:   true
+		region_ptrs:       {
+			'weights':               static_ptr
+			'kv_pool_nvfp4':         unsafe { nil }
+			'sealkv_fp16_sink_tail': unsafe { nil }
+			'gdn_base_and_stage':    unsafe { nil }
+		}
+	}
+	assert a.region_ptr('missing') == none
+	kv_p := a.region_ptr('kv_pool_nvfp4') or { panic('expected kv_pool_nvfp4') }
+	sk_p := a.region_ptr('sealkv_fp16_sink_tail') or { panic('expected sealkv_fp16_sink_tail') }
+	gdn_p := a.region_ptr('gdn_base_and_stage') or { panic('expected gdn_base_and_stage') }
+	w_p := a.region_ptr('weights') or { panic('expected weights') }
+	assert u64(kv_p) == u64(base)
+	assert u64(sk_p) == u64(base) + 256
+	assert u64(gdn_p) == u64(base) + 512
+	assert u64(w_p) == u64(static_ptr)
+
+	// Exact dynamic_size boundary succeeds; > dynamic_size fails closed.
+	a.dynamic_kv_off = 1024
+	kv_edge := a.region_ptr('kv_pool_nvfp4') or { panic('exact dynamic_size edge must succeed') }
+	assert u64(kv_edge) == u64(base) + 1024
+	a.dynamic_kv_off = 1025
+	assert a.region_ptr('kv_pool_nvfp4') == none
+	a.dynamic_sk_off = 1025
+	assert a.region_ptr('sealkv_fp16_sink_tail') == none
+	a.dynamic_gdn_off = 1025
+	assert a.region_ptr('gdn_base_and_stage') == none
+
+	// dynamic_has_gdn == false hides gdn_base_and_stage even with valid offset.
+	a.dynamic_gdn_off = 512
+	a.dynamic_has_gdn = false
+	assert a.region_ptr('gdn_base_and_stage') == none
+
+	// When dynamic_allocated is false, region_ptr falls back to region_ptrs.
+	a.dynamic_allocated = false
+	a.region_ptrs['kv_pool_nvfp4'] = static_ptr
+	kv_fb := a.region_ptr('kv_pool_nvfp4') or { panic('expected fallback ptr') }
+	assert u64(kv_fb) == u64(static_ptr)
+}
+
+fn test_dynamic_layout_matches_accounting_and_prefetch_drain_guards() {
+	mut dummy := [1024]u8{}
+	base := unsafe { voidptr(&dummy[0]) }
+	base_arena := DeviceArena{
+		dry_run:           false
+		dynamic_allocated: true
+		dynamic_base_ptr:  base
+		dynamic_size:      1024
+		dynamic_kv_off:    0
+		dynamic_sk_off:    256
+		dynamic_gdn_off:   512
+		dynamic_has_gdn:   true
+	}
+	assert dynamic_layout_matches(&base_arena, 1024, 0, 256, 512, true)
+	assert !dynamic_layout_matches(&DeviceArena{
+		...base_arena
+		dry_run: true
+	}, 1024, 0, 256, 512, true)
+	assert !dynamic_layout_matches(&DeviceArena{
+		...base_arena
+		dynamic_allocated: false
+	}, 1024, 0, 256, 512, true)
+	assert !dynamic_layout_matches(&DeviceArena{
+		...base_arena
+		dynamic_base_ptr: unsafe { nil }
+	}, 1024, 0, 256, 512, true)
+	assert !dynamic_layout_matches(&base_arena, 1025, 0, 256, 512, true)
+	assert !dynamic_layout_matches(&base_arena, 1024, 1, 256, 512, true)
+	assert !dynamic_layout_matches(&base_arena, 1024, 0, 257, 512, true)
+	assert !dynamic_layout_matches(&base_arena, 1024, 0, 256, 513, true)
+	assert !dynamic_layout_matches(&base_arena, 1024, 0, 256, 512, false)
+
+	// Accounting boundary: loaded_bytes == weight_cursor succeeds; +1 fails closed.
+	shard_loader_check_accounting(512, 512) or { panic('equal accounting must succeed: ${err}') }
+	shard_loader_check_accounting(256, 512) or { panic('loaded <= cursor must succeed: ${err}') }
+	mut acct_failed := false
+	shard_loader_check_accounting(513, 512) or { acct_failed = true }
+	assert acct_failed, 'loaded_bytes > weight_cursor must fail closed'
+
+	// Prefetch drain invariant: exact equality succeeds; short or excess fails closed.
+	moe_prefetch_verify_drain(3, 3) or { panic('matching drain count must succeed: ${err}') }
+	mut drain_short := false
+	moe_prefetch_verify_drain(3, 2) or { drain_short = true }
+	assert drain_short, 'short drain count must fail closed'
+	mut drain_over := false
+	moe_prefetch_verify_drain(3, 4) or { drain_over = true }
+	assert drain_over, 'excess drain count must fail closed'
+}

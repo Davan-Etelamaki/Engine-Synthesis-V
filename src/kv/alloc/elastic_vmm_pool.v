@@ -1074,10 +1074,17 @@ pub fn (mut c InterLayerPrefetchController) begin_oproj_prefetch(layer_idx int, 
 // complete_mlp_overlap_sample records the observed (mlp_compute_ms, dma_transfer_ms)
 // for a completed layer's MLP window, updates zero-stall/stall telemetry, and adjusts
 // current_depth using the [low_overlap_threshold, high_overlap_threshold] hysteresis band:
-//   - overlap < low (0.80): increase depth (headroom available)
+//   - overlap < low (0.80): increase depth when cumulative stall <= 25% of total DMA, else hold
 //   - low <= overlap <= high ([0.80, 0.90]): hold steady (hysteresis deadband)
 //   - overlap > high (0.90): throttle depth (approaching/causing stalls)
+//   - non-finite inputs (NaN/Inf): increment stall_samples and depth_holds without mutating state
 pub fn (mut c InterLayerPrefetchController) complete_mlp_overlap_sample(mlp_compute_ms f64, dma_transfer_ms f64) f64 {
+	if math.is_nan(mlp_compute_ms) || math.is_inf(mlp_compute_ms, 0)
+		|| math.is_nan(dma_transfer_ms) || math.is_inf(dma_transfer_ms, 0) {
+		c.stall_samples++
+		c.depth_holds++
+		return c.ewma_overlap_ratio
+	}
 	c.mlp_samples++
 	dma := if dma_transfer_ms > 0.0 { dma_transfer_ms } else { 0.0 }
 	mlp := if mlp_compute_ms > 0.0 { mlp_compute_ms } else { 0.0 }
@@ -1102,10 +1109,14 @@ pub fn (mut c InterLayerPrefetchController) complete_mlp_overlap_sample(mlp_comp
 		c.ewma_overlap_ratio = 0.7 * c.ewma_overlap_ratio + 0.3 * overlap
 	}
 	if overlap < c.cfg.low_overlap_threshold {
-		if c.current_depth < c.cfg.max_prefetch_depth {
-			c.current_depth++
+		if c.total_stall_ms > 0.25 * (c.total_hidden_dma_ms + c.total_stall_ms) {
+			c.depth_holds++
+		} else {
+			if c.current_depth < c.cfg.max_prefetch_depth {
+				c.current_depth++
+			}
+			c.depth_increases++
 		}
-		c.depth_increases++
 	} else if overlap > c.cfg.high_overlap_threshold {
 		if c.current_depth > c.cfg.min_prefetch_depth {
 			c.current_depth--

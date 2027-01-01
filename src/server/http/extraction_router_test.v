@@ -110,4 +110,10 @@ fn test_extraction_router_dispatch_guards_and_admin_gates() {
 		}
 		assert sup.status_code == 503
 	}
+	assert format_capture_diag(&JobCapture{}) == 'kv_prefix_preserved=true adaptive_tier=0 adaptive_promotions=0'
+	assert format_capture_diag(&JobCapture{
+		kv_prefix_preserved: false
+		adaptive_tier:       2
+		adaptive_promotions: 3
+	}) == 'kv_prefix_preserved=false adaptive_tier=2 adaptive_promotions=3'
 }

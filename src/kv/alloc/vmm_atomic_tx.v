@@ -305,19 +305,24 @@ pub fn (mut p VmmAtomicTxPool) allocate_page_atomic(page_id int) VmmTxResult {
 				zero_fail := p.faults.fail_rollback_zero_at_layer == k
 				if unmap_fail || zero_fail {
 					entries[k].damaged = true
-					if p.failed_map_cleanup.len < max_cleanup {
-						p.failed_map_cleanup << entries[k].phys_handle
-					} else {
-						eprintln('[vmm_atomic_tx] WARN: failed_map_cleanup reached cap=${max_cleanup}')
-					}
-					retained_layers++
-					rollback_failed = true
 				} else {
 					entries[k].attached = false
 					p.total_unmaps++
 					p.total_releases++
 					rolled_back++
 				}
+			}
+			for entry in entries {
+				if !entry.damaged {
+					continue
+				}
+				if p.failed_map_cleanup.len < max_cleanup {
+					p.failed_map_cleanup << entry.phys_handle
+				} else {
+					eprintln('[vmm_atomic_tx] WARN: failed_map_cleanup reached cap=${max_cleanup}')
+				}
+				retained_layers++
+				rollback_failed = true
 			}
 
 			if rollback_failed {

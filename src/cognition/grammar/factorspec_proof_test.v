@@ -84,3 +84,42 @@ fn test_factorspec_compile_and_singleton_fast_forward_determinism() {
 	assert parsed['order_id']!.str() == 'ORD-42'
 	assert parsed['echo_id']!.str() == 'ORD-42'
 }
+
+fn test_factorspec_drafted_bytes_cap_halts_field_and_mid_field_drafts() {
+	mut d := new_factorspec_drafter([
+		RelationalConstraint{
+			target_field: 'version'
+			kind:         .const_val
+			literal:      '"v2"'
+		},
+		RelationalConstraint{
+			target_field: 'created'
+			kind:         .date_sep
+			literal:      '-'
+		},
+	])
+	d.drafted_bytes = max_factorspec_drafted_bytes - 1
+	assert d.draft_for_field('version', 'string') == '"v2"'
+	assert d.draft_mid_field('created', '2026') == '-'
+
+	// Exact cap halts both draft_for_field and draft_mid_field (kills >= -> > and || -> &&).
+	d.drafted_bytes = max_factorspec_drafted_bytes
+	assert d.draft_for_field('version', 'string') == ''
+	assert d.draft_mid_field('created', '2026') == ''
+
+	// Empty field_name must short-circuit even with a matching '' rule (kills line 99 & 153 || -> &&).
+	empty_target := new_factorspec_drafter([
+		RelationalConstraint{
+			target_field: ''
+			kind:         .const_val
+			literal:      '"bad"'
+		},
+		RelationalConstraint{
+			target_field: ''
+			kind:         .date_sep
+			literal:      '-'
+		},
+	])
+	assert empty_target.draft_for_field('', 'string') == ''
+	assert empty_target.draft_mid_field('', '2026') == ''
+}

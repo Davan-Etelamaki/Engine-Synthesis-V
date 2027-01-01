@@ -376,4 +376,30 @@ fn test_inter_layer_prefetch_hysteresis_and_sabotage_arm() {
 	plan_end := ctrl.begin_oproj_prefetch(31, 32, [1, 2], []int{})
 	assert !plan_end.should_prefetch
 	assert plan_end.skip_reason == 'terminal_or_empty'
+
+	// 7. Cumulative stall-budget guard (reads total_hidden_dma_ms & total_stall_ms):
+	// Exact boundary hidden=3.0, stall=1.0 -> 1.0 == 0.25*(3.0+1.0) still increases depth
+	// (kills `> -> >=`, `+ -> -`, `* -> /`).
+	mut sb_ctrl := alloc.new_inter_layer_prefetch_controller(alloc.InterLayerPrefetchConfig{
+		low_overlap_threshold:  0.80
+		high_overlap_threshold: 0.90
+		min_prefetch_depth:     1
+		max_prefetch_depth:     4
+		initial_prefetch_depth: 1
+	})
+	_ = sb_ctrl.complete_mlp_overlap_sample(2.0, 3.0) // hidden=2.0, stall=1.0, overlap=1.5 > 0.90
+	_ = sb_ctrl.complete_mlp_overlap_sample(10.0, 1.0) // hidden=3.0, stall=1.0, overlap=0.1 < 0.80
+	assert math.abs(sb_ctrl.total_hidden_dma_ms - 3.0) < 1e-9
+	assert math.abs(sb_ctrl.total_stall_ms - 1.0) < 1e-9
+	assert sb_ctrl.recommended_prefetch_depth() == 2
+	assert sb_ctrl.depth_increases == 1
+	assert sb_ctrl.depth_holds == 0
+	// Excess stall hidden=5.0, stall=3.0 -> 3.0 > 0.25*(5.0+3.0)=2.0 holds depth despite overlap=0.1.
+	_ = sb_ctrl.complete_mlp_overlap_sample(1.0, 3.0) // hidden=4.0, stall=3.0, depth 2->1
+	_ = sb_ctrl.complete_mlp_overlap_sample(10.0, 1.0) // hidden=5.0, stall=3.0, overlap=0.1 < 0.80
+	assert math.abs(sb_ctrl.total_hidden_dma_ms - 5.0) < 1e-9
+	assert math.abs(sb_ctrl.total_stall_ms - 3.0) < 1e-9
+	assert sb_ctrl.recommended_prefetch_depth() == 1
+	assert sb_ctrl.depth_increases == 1
+	assert sb_ctrl.depth_holds == 1
 }

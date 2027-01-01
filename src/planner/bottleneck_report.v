@@ -235,7 +235,8 @@ pub fn format_bottleneck_report(analysis BottleneckAnalysis, rows []Reconciliati
 	hw := analysis.hw
 	wp := analysis.weights
 	sb.writeln('=== Bottleneck & Complexity Proof Report ===')
-	sb.writeln('Hardware : arch=${hw.arch} dev=${hw.device_index} sms=${hw.sms} cc=${hw.cc_major}.${hw.cc_minor} clk=${hw.sm_clock_khz}kHz bw=${hw.mem_bw_gbs:.1f}GB/s fp16=${hw.peak_fp16_tflops:.1f}TF fp8=${hw.peak_fp8_tflops:.1f}TF fp4=${hw.peak_fp4_tflops:.1f}TF src=${hw.source}')
+	bw_src := if hw.mem_bw_overridden { 'override' } else { 'probe' }
+	sb.writeln('Hardware : arch=${hw.arch} dev=${hw.device_index} sms=${hw.sms} cc=${hw.cc_major}.${hw.cc_minor} clk=${hw.sm_clock_khz}kHz bw=${hw.mem_bw_gbs:.1f}GB/s(${bw_src}) fp16=${hw.peak_fp16_tflops:.1f}TF fp8=${hw.peak_fp8_tflops:.1f}TF(tc=${hw.has_fp8_tc}) fp4=${hw.peak_fp4_tflops:.1f}TF(tc=${hw.has_fp4_tc}) src=${hw.source}')
 	if hw.fingerprint.len > 0 {
 		sb.writeln('HW-FP    : ${hw.fingerprint}')
 	}
@@ -243,7 +244,7 @@ pub fn format_bottleneck_report(analysis BottleneckAnalysis, rows []Reconciliati
 		sb.writeln('LoopDepth: ${analysis.routed_loop_depth}')
 	}
 	sb.writeln('Model    : layers=${wp.n_layers} (gdp=${wp.n_gdp_layers} dsa=${wp.n_dsa_layers} moe=${wp.n_moe_layers} dense=${wp.n_dense_layers}) E=${wp.n_experts} k=${wp.top_k} mtp_d=${wp.mtp_depth}')
-	sb.writeln('Weights  : exl3=${f64(wp.hot_exl3_bytes) / 1e9:.3f}GB mxfp4=${f64(wp.hot_mxfp4_bytes) / 1e9:.3f}GB bf16_hot=${f64(wp.hot_bf16_bytes) / 1e6:.2f}MB lmhead=${f64(wp.lmhead_bytes) / 1e6:.2f}MB mtp_active=${f64(wp.mtp_active_bytes) / 1e6:.2f}MB (tot=${f64(wp.mtp_bytes) / 1e6:.2f}MB) vision=${f64(wp.vision_bytes) / 1e9:.3f}GB embed=${f64(wp.embed_bytes) / 1e9:.3f}GB')
+	sb.writeln('Weights  : header=${f64(wp.total_header_bytes) / 1e9:.3f}GB exl3=${f64(wp.hot_exl3_bytes) / 1e9:.3f}GB mxfp4=${f64(wp.hot_mxfp4_bytes) / 1e9:.3f}GB nvfp4=${f64(wp.hot_nvfp4_bytes) / 1e9:.3f}GB shared=${f64(wp.hot_shared_bytes) / 1e9:.3f}GB bf16_hot=${f64(wp.hot_bf16_bytes) / 1e6:.2f}MB lmhead=${f64(wp.lmhead_bytes) / 1e6:.2f}MB mtp_active=${f64(wp.mtp_active_bytes) / 1e6:.2f}MB (tot=${f64(wp.mtp_bytes) / 1e6:.2f}MB bf16=${f64(wp.mtp_bf16_bytes) / 1e6:.2f}MB) vision=${f64(wp.vision_bytes) / 1e9:.3f}GB embed=${f64(wp.embed_bytes) / 1e9:.3f}GB')
 	sb.writeln('ActiveC1 : total=${f64(wp.active_c1_bytes) / 1e9:.3f}GB (exl3=${f64(wp.active_exl3_bytes) / 1e9:.3f} routed=${f64(wp.active_mxfp4_routed_b) / 1e9:.3f} other=${f64(wp.active_bf16_bytes) / 1e9:.3f}) | cf=${analysis.counterfactual} | microbench=${analysis.microbench_arch}(${analysis.microbench_count})')
 	for w in analysis.warnings {
 		sb.writeln('WARN     : ${w}')

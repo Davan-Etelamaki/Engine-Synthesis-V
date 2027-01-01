@@ -329,3 +329,19 @@ fn test_tegra_sm87_sysfs_fallback_and_ecu_throttle() {
 	_, esc_ok := tegra_read_confined(os.real_path(root), 'sys/class/thermal/thermal_zone0/temp', 4096)
 	assert !esc_ok
 }
+
+fn test_kernel_coverage_watchdog_detailed_json_avg_grid_blocks() {
+	mut w := KernelCoverageWatchdog{
+		sm_count: 128
+	}
+	w.record_kernel_launch('gemm', 32, 10.0)
+	w.record_kernel_launch('gemm', 96, 20.0)
+	w.per_kernel['zero'] = KernelLaunchStat{}
+	js := w.to_detailed_json()
+	assert js.contains('"launches":2')
+	assert js.contains('"avg_us":15.00')
+	assert js.contains('"max_us":20.00')
+	assert js.contains('"avg_grid_blocks":64.0')
+	assert js.contains('"sm_starved":1')
+	assert js.contains('"zero":{"launches":0,"avg_us":0.00,"max_us":0.00,"avg_grid_blocks":0.0,"sm_starved":0}')
+}

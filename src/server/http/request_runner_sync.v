@@ -1144,6 +1144,7 @@ pub fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &co
 	}
 	cap.timings = build_request_timings(prompt_ids.len, cached_prefix, ttft_ms, comp_toks, dec_ms,
 		ttft_ms, total_ms)
+	cap_diag := format_capture_diag(cap)
 	h.fwd_state.mu.unlock()
 	dec_tps_rec := if dec_ms > 0.0 { f64(comp_toks) / (dec_ms / 1000.0) } else { 0.0 }
 	h.record_recent_request(prompt_ids.len, comp_toks, ttft_ms, dec_tps_rec, finish_reason)
@@ -1177,6 +1178,7 @@ pub fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &co
 			prefix_hit_tokens:   cached_prefix
 			finish_reason:       finish_reason
 			prompt_template_sha: tmpl_sha
+			detail:              cap_diag
 		})
 	}
 	return deltas, prompt_ids.len, comp_toks, res.accepted_draft, rejected, finish_reason, esv_step, captured_cand_logits, budget.max_context_tokens, budget.reserved_pages, captured_logprobs, matched_stop, cached_prefix

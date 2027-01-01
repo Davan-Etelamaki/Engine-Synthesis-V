@@ -123,6 +123,7 @@ fn test_multi_arch_isa_portability_and_fp4_gate() {
 		active_c1_bytes:      3700000000
 	}
 	base89 := analyze_bottlenecks(hw89, wp, '', '', 'baseline') or { panic(err) }
+	assert !base89.warnings.any(it.contains('no-op'))
 	cf89 := analyze_bottlenecks(hw89, wp, '', '', 'moe_native_mxfp4_tc') or { panic(err) }
 	assert cf89.warnings.any(it.contains('no-op'))
 	for i, r in base89.regimes {
@@ -131,6 +132,7 @@ fn test_multi_arch_isa_portability_and_fp4_gate() {
 
 	base120 := analyze_bottlenecks(hw120, wp, '', '', 'baseline') or { panic(err) }
 	cf120 := analyze_bottlenecks(hw120, wp, '', '', 'moe_native_mxfp4_tc') or { panic(err) }
+	assert !cf120.warnings.any(it.contains('no-op'))
 	pf4_b := base120.regimes.filter(it.name == 'prefill_4k')[0]
 	pf4_c := cf120.regimes.filter(it.name == 'prefill_4k')[0]
 	assert pf4_c.t_model_ms < pf4_b.t_model_ms
@@ -139,6 +141,34 @@ fn test_multi_arch_isa_portability_and_fp4_gate() {
 	// Unknown future CC must emit warning.
 	hw_future := build_hardware_spec('', 15, 0, 200, 3000000, 3000.0)
 	assert hw_future.warnings.len > 0
+
+	// Report formatting surfaces mem_bw_overridden, has_fp8_tc, has_fp4_tc, and weight totals.
+	wp_rep := ModelWeightProfile{
+		...wp
+		total_header_bytes: 50664000000
+		hot_nvfp4_bytes:    1200000000
+		hot_shared_bytes:   3400000000
+		mtp_bf16_bytes:     42000000
+	}
+	rep120 := format_bottleneck_report(analyze_bottlenecks(hw120, wp_rep, '', '', 'baseline') or {
+		panic(err)
+	}, []ReconciliationRow{})
+	assert rep120.contains('(override)')
+	assert rep120.contains('fp8=${hw120.peak_fp8_tflops:.1f}TF(tc=true)')
+	assert rep120.contains('fp4=${hw120.peak_fp4_tflops:.1f}TF(tc=true)')
+	assert rep120.contains('header=50.664GB')
+	assert rep120.contains('nvfp4=1.200GB')
+	assert rep120.contains('shared=3.400GB')
+	assert rep120.contains('bf16=42.00MB')
+
+	mut hw_probe := hw89
+	hw_probe.mem_bw_overridden = false
+	rep89 := format_bottleneck_report(analyze_bottlenecks(hw_probe, wp_rep, '', '', 'baseline') or {
+		panic(err)
+	}, []ReconciliationRow{})
+	assert rep89.contains('(probe)')
+	assert rep89.contains('fp8=${hw_probe.peak_fp8_tflops:.1f}TF(tc=false)')
+	assert rep89.contains('fp4=${hw_probe.peak_fp4_tflops:.1f}TF(tc=false)')
 }
 
 fn test_synthetic_manifest_header_accounting_precedence() {
@@ -165,7 +195,22 @@ fn test_synthetic_manifest_header_accounting_precedence() {
 	assert wp.mtp_active_bytes == 512
 	assert wp.lmhead_bytes == 32768
 	assert wp.hot_bf16_bytes == 131072 + 32768
-	assert wp.unquantized_hot_mats.any(it.name == 'layers.0.ffn.gate')
+	assert wp.unquantized_hot_mats.any(it.name == 'layers.0.ffn.gate' && it.dtype == 'BF16')
+
+	// Single F32 (rank 0) tensor must still record raw_dtype='F32' and best_fmt='fp32'.
+	tmp_f32 := make_temp_dir('manifest_f32')
+	defer { os.rmdir_all(tmp_f32) or {} }
+	os.write_file(os.join_path(tmp_f32, 'config.json'), cfg_json) or { panic(err) }
+	hdr_f32 := '{"layers.0.ffn.gate.weight":{"dtype":"F32","shape":[128,128],"data_offsets":[0,65536]}}'
+	write_synthetic_safetensors(os.join_path(tmp_f32, 'model.safetensors'), hdr_f32, 65536) or {
+		panic(err)
+	}
+	wp_f32 := analyze_model_weights(tmp_f32) or {
+		assert false, 'analyze_model_weights f32 failed: ${err}'
+		return
+	}
+	assert wp_f32.hot_fp32_bytes == 65536
+	assert wp_f32.unquantized_hot_mats.any(it.name == 'layers.0.ffn.gate' && it.dtype == 'F32')
 }
 
 fn test_additive_decomposition_coupon_collector_and_tile_monotonicity() {

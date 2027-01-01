@@ -795,14 +795,41 @@ fn fitq_parse_drafter(d &FitqJsonDoc, meta_obj map[string]int) !FitqDrafterInfo 
 	}
 	if 'linear_re' in d_obj {
 		info.linear_re = fitq_json_str(d, d_obj['linear_re'], 'meta.drafter.linear_re')!
+		fitq_validate_drafter_re(info.linear_re)!
 	}
 	if 'source' in d_obj {
 		src_obj := fitq_json_obj(d, d_obj['source'], 'meta.drafter.source')!
 		if 'prefix' in src_obj {
 			info.source_prefix = fitq_json_str(d, src_obj['prefix'], 'meta.drafter.source.prefix')!
+			fitq_validate_drafter_prefix(info.source_prefix)!
 		}
 	}
 	return info
+}
+
+fn fitq_validate_drafter_re(s string) ! {
+	if s.len == 0 {
+		return error('meta.drafter.linear_re: must be non-empty')
+	}
+	for b in s.bytes() {
+		if b < 0x20 || b == 0x7f {
+			return error('meta.drafter.linear_re: contains control byte')
+		}
+	}
+}
+
+fn fitq_validate_drafter_prefix(s string) ! {
+	if s.len == 0 {
+		return error('meta.drafter.source.prefix: must be non-empty')
+	}
+	if s.contains('..') {
+		return error('meta.drafter.source.prefix: disallowed traversal segment')
+	}
+	for b in s.bytes() {
+		if b <= 0x20 || b == 0x7f {
+			return error('meta.drafter.source.prefix: contains control or whitespace byte')
+		}
+	}
 }
 
 fn fitq_parse_header(d &FitqJsonDoc, header_text string) !FitqFile {

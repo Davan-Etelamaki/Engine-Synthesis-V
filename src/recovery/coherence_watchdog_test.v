@@ -242,6 +242,7 @@ fn test_recovery_manager_wiring_with_control_and_seal() {
 	assert d3.triggered
 	assert d3.reason == .ngram_period_loop
 	assert rm.watchdog_rollbacks >= 1
+	assert rm.stats().watchdog_rollbacks == rm.watchdog_rollbacks
 	assert rm.watchdog.total_steps == steps_before_fault + 3
 
 	// A-4: Advancing step clock past valid_until_step expires control_slot advice cleanly.

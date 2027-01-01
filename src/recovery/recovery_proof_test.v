@@ -217,3 +217,34 @@ fn test_scrub_recovery_message_strips_reserved_tags_and_controls() {
 	grec := rm.handle_graph_capture_failure('cuda_graph_capture: defer: illegal addr')
 	assert grec.message == 'illegal addr'
 }
+
+fn test_recovery_intent_journal_commit_and_compaction_threshold() {
+	tmp_dir := os.join_path(os.temp_dir(), 'es_recovery_wal_${os.getpid()}')
+	os.mkdir_all(tmp_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	wal_path := os.join_path(tmp_dir, 'intent.wal')
+	mut rm := new_recovery_manager_durable(tmp_dir, wal_path) or { panic(err) }
+
+	// Kills recovery.v:360 (!= -> ==): contain_job_fault must commit tx_id != 0.
+	_ = rm.contain_job_fault(11, 'decode_step', 'fault_a')
+	assert rm.journal.active_intents.len == 0
+	assert rm.journal.committed_txs.len == 1
+	assert rm.journal.durable_writes == 2
+	assert rm.journal.compaction_count == 0
+
+	// Kills recovery.v:491 (&& -> ||): durable_writes=65 (>= 64, % 64 != 0) must NOT compact.
+	c0 := rm.journal.compaction_count
+	rm.journal.durable_writes = 63
+	rm.clear_job_fault(11)
+	assert rm.journal.durable_writes == 65
+	assert rm.journal.compaction_count == c0
+
+	// True branch of recovery.v:491: durable_writes=64 (>= 64 && % 64 == 0) MUST compact once.
+	_ = rm.contain_job_fault(12, 'decode_step', 'fault_b')
+	rm.journal.durable_writes = 62
+	rm.clear_job_fault(12)
+	assert rm.journal.durable_writes == 64
+	assert rm.journal.compaction_count == c0 + 1
+}

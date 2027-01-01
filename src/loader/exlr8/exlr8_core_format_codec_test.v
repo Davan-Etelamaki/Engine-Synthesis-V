@@ -905,3 +905,131 @@ fn test_exlr8_codebook_is_f16_and_e2m1_table_edges() {
 			'e2m1[${nib}] got 0x${math.f32_bits(got):08x} want 0x${math.f32_bits(mag):08x}'
 	}
 }
+
+fn test_exlr8_manifest_from_safetensors_and_bundled_slices_guards() {
+	req := Exlr8Requires{
+		mixing: 'none'
+	}
+	ok_cases := [
+		Exlr8Manifest{
+			path:             'a.json'
+			format:           exlr8_manifest_v2_format
+			from_safetensors: false
+			bundled_slices:   false
+		},
+		Exlr8Manifest{
+			path:             'b.json'
+			format:           exlr8_manifest_v4_format
+			requires:         req
+			from_safetensors: false
+			bundled_slices:   false
+		},
+		Exlr8Manifest{
+			path:             'c.safetensors'
+			format:           exlr8_manifest_v4_format
+			requires:         req
+			from_safetensors: true
+			bundled_slices:   false
+		},
+		Exlr8Manifest{
+			path:             'd.safetensors'
+			format:           exlr8_manifest_v4_format
+			requires:         req
+			from_safetensors: true
+			bundled_slices:   true
+		},
+	]
+	for m in ok_cases {
+		exlr8_manifest_validate_requires(&m) or { panic('expected ok for ${m.path}: ${err}') }
+	}
+	bad_cases := [
+		Exlr8Manifest{
+			path:             'bad_bundle.json'
+			format:           exlr8_manifest_v4_format
+			requires:         req
+			from_safetensors: false
+			bundled_slices:   true
+		},
+		Exlr8Manifest{
+			path:             'bad_v2.safetensors'
+			format:           exlr8_manifest_v2_format
+			from_safetensors: true
+			bundled_slices:   false
+		},
+		Exlr8Manifest{
+			path:             'bad_v2_bundle.safetensors'
+			format:           exlr8_manifest_v2_format
+			from_safetensors: true
+			bundled_slices:   true
+		},
+	]
+	for m in bad_cases {
+		mut failed := false
+		exlr8_manifest_validate_requires(&m) or { failed = true }
+		assert failed, 'expected validation failure for ${m.path}'
+	}
+}
+
+fn test_exlr8_expert_block_stats_validation_edges() {
+	empty_b := Exlr8ExpertBlock{
+		entries: 2
+	}
+	exlr8_validate_expert_block_stats(&empty_b, 't.safetensors', 3) or { panic(err) }
+
+	good_b := Exlr8ExpertBlock{
+		entries:        2
+		err_gate:       [f32(0.0), 0.1, 0.2, 0.3, 0.4, 0.5]
+		err_up:         [f32(0.0), 0.01, 0.02, 0.03, 0.04, 0.05]
+		err_down:       [f32(0.0), 0.25]
+		heldout_tokens: [i32(0), 128]
+	}
+	exlr8_validate_expert_block_stats(&good_b, 't.safetensors', 3) or { panic(err) }
+
+	bad_blocks := [
+		Exlr8ExpertBlock{
+			entries:  2
+			err_gate: [f32(0.1), 0.2]
+		},
+		Exlr8ExpertBlock{
+			entries: 2
+			err_up:  [f32(0.1)]
+		},
+		Exlr8ExpertBlock{
+			entries:  2
+			err_down: [f32(0.1)]
+		},
+		Exlr8ExpertBlock{
+			entries:        2
+			heldout_tokens: [i32(1)]
+		},
+		Exlr8ExpertBlock{
+			entries:  2
+			err_gate: [f32(-0.01), 0.0, 0.0, 0.0, 0.0, 0.0]
+		},
+		Exlr8ExpertBlock{
+			entries:  2
+			err_gate: [f32(math.nan()), 0.0, 0.0, 0.0, 0.0, 0.0]
+		},
+		Exlr8ExpertBlock{
+			entries:  2
+			err_gate: [f32(math.inf(1)), 0.0, 0.0, 0.0, 0.0, 0.0]
+		},
+		Exlr8ExpertBlock{
+			entries: 2
+			err_up:  [f32(0.0), 0.0, 0.0, 0.0, 0.0, -1.0]
+		},
+		Exlr8ExpertBlock{
+			entries:  2
+			err_down: [f32(0.0), -0.5]
+		},
+		Exlr8ExpertBlock{
+			entries:        2
+			heldout_tokens: [i32(10), -1]
+		},
+	]
+	for i, bb in bad_blocks {
+		mut failed := false
+		exlr8_validate_expert_block_stats(&bb, 't.safetensors', 3) or { failed = true }
+		assert failed, 'expected expert stats failure for bad_blocks[${i}]'
+	}
+}

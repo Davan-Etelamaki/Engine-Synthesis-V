@@ -166,7 +166,7 @@ pub fn analyze_model_weights(model_dir string) !ModelWeightProfile {
 			}
 		}
 		rank := fmt_precedence_rank(fmt)
-		mut g := groups[base] or { TensorGroup{} }
+		mut g := groups[base] or { TensorGroup{ best_rank: -1 } }
 		if rank > g.best_rank {
 			g.best_rank = rank
 			g.best_fmt = fmt
@@ -225,7 +225,7 @@ pub fn analyze_model_weights(model_dir string) !ModelWeightProfile {
 					else { wp.hot_fp32_bytes += g.best_bytes }
 				}
 				if g.is_2d && g.best_fmt in ['bf16', 'fp32'] && g.best_bytes >= 65536 {
-					wp.unquantized_hot_mats << UnquantizedMatrix{ base, g.best_fmt, g.best_bytes }
+					wp.unquantized_hot_mats << UnquantizedMatrix{ base, g.raw_dtype, g.best_bytes }
 				}
 			}
 		}

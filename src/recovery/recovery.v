@@ -24,13 +24,14 @@ pub:
 
 pub struct RecoveryStats {
 pub:
-	total_faults     int
-	job_faults       int
-	mmap_quarantines int
-	graph_resets     int
-	eager_fallback   bool
-	quarantined_jobs int
-	sealed_gen       u64
+	total_faults       int
+	job_faults         int
+	mmap_quarantines   int
+	graph_resets       int
+	eager_fallback     bool
+	quarantined_jobs   int
+	watchdog_rollbacks int
+	sealed_gen         u64
 }
 
 pub struct RecoveryManager {
@@ -623,12 +624,13 @@ pub fn (mut r RecoveryManager) stats() RecoveryStats {
 	ctrl := r.control_slot.read_or_fallback(r.watchdog.total_steps, default_local_control_advice())
 	eager := r.eager_fallback || (ctrl.from_control_plane && !ctrl.advice.spec_enabled && r.graph_resets > 0)
 	return RecoveryStats{
-		total_faults:     r.faults.len
-		job_faults:       r.job_faults
-		mmap_quarantines: r.mmap_quarantines
-		graph_resets:     r.graph_resets
-		eager_fallback:   eager
-		quarantined_jobs: r.quarantined_jobs.len
-		sealed_gen:       r.last_sealed_gen
+		total_faults:       r.faults.len
+		job_faults:         r.job_faults
+		mmap_quarantines:   r.mmap_quarantines
+		graph_resets:       r.graph_resets
+		eager_fallback:     eager
+		quarantined_jobs:   r.quarantined_jobs.len
+		watchdog_rollbacks: r.watchdog_rollbacks
+		sealed_gen:         r.last_sealed_gen
 	}
 }

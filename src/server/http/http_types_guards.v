@@ -273,6 +273,12 @@ pub fn finalize_decoded_stream_kv_policy(mut st JobForwardState, finish_reason s
 	return keep
 }
 
+// format_capture_diag formats per-request KV retention and adaptive-thinking
+// capture counters for structured gen-event telemetry.
+fn format_capture_diag(cap &JobCapture) string {
+	return 'kv_prefix_preserved=${cap.kv_prefix_preserved} adaptive_tier=${cap.adaptive_tier} adaptive_promotions=${cap.adaptive_promotions}'
+}
+
 pub fn filter_draft_tokens_by_grammar(g &scheduler.GbnfGrammar, st scheduler.GbnfState, draft_tokens []u32, vocab_strs []string) []u32 {
 	return admin.filter_draft_tokens_by_grammar(g, st, draft_tokens, vocab_strs)
 }

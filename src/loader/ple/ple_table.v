@@ -289,7 +289,7 @@ fn (mut p PleTable) read_row_bytes_unlocked(rel_offset u64, nbytes int) ![]u8 {
 		}
 		off := rel_offset
 		if off > u64(p.fitq_rows.len) || u64(nbytes) > u64(p.fitq_rows.len) - off {
-			return error('FITQ PLE row read out of range: off=${off} nbytes=${nbytes} total=${p.fitq_rows.len}')
+			return error('FITQ PLE (${p.ple_prefix}) row read out of range: off=${off} nbytes=${nbytes} total=${p.fitq_rows.len}')
 		}
 		mut buf := []u8{len: nbytes}
 		unsafe { sys.c_memcpy(buf.data, voidptr(u64(p.fitq_rows.data) + off), u64(nbytes)) }
@@ -526,18 +526,18 @@ pub fn (mut p PleTable) load_ple_metadata(m &manifest.ModelManifest, ngram_size 
 	}
 	p.eos_token_id = i64(eos_token_id)
 
-	off_meta := ple_shard.tensors['${prefix}.head_offsets'] or {
-		ple_shard.tensors['${prefix}.ngram_heads_offsets'] or {
-			return error('missing ${prefix}.head_offsets')
+	off_meta := ple_shard.tensors['${p.ple_prefix}.head_offsets'] or {
+		ple_shard.tensors['${p.ple_prefix}.ngram_heads_offsets'] or {
+			return error('missing ${p.ple_prefix}.head_offsets')
 		}
 	}
-	sz_meta := ple_shard.tensors['${prefix}.head_vocab_sizes'] or {
-		ple_shard.tensors['${prefix}.ngram_heads_vocab_sizes'] or {
-			return error('missing ${prefix}.head_vocab_sizes')
+	sz_meta := ple_shard.tensors['${p.ple_prefix}.head_vocab_sizes'] or {
+		ple_shard.tensors['${p.ple_prefix}.ngram_heads_vocab_sizes'] or {
+			return error('missing ${p.ple_prefix}.head_vocab_sizes')
 		}
 	}
-	mul_meta := ple_shard.tensors['${prefix}.layer_multipliers'] or {
-		return error('missing ${prefix}.layer_multipliers')
+	mul_meta := ple_shard.tensors['${p.ple_prefix}.layer_multipliers'] or {
+		return error('missing ${p.ple_prefix}.layer_multipliers')
 	}
 	p.head_offsets = read_le_i64_array(p.read_row_bytes(off_meta.offset, int(off_meta.length))!)
 	p.head_vocab_sizes = read_le_i64_array(p.read_row_bytes(sz_meta.offset, int(sz_meta.length))!)
@@ -545,7 +545,7 @@ pub fn (mut p PleTable) load_ple_metadata(m &manifest.ModelManifest, ngram_size 
 	if p.layer_multipliers.len < p.ngram_size {
 		return error('PLE layer_multipliers len ${p.layer_multipliers.len} < ngram_size ${p.ngram_size}')
 	}
-	if bias_meta := ple_shard.tensors['${prefix}.head_bias'] {
+	if bias_meta := ple_shard.tensors['${p.ple_prefix}.head_bias'] {
 		p.head_bias_f16 = read_le_u16_array(p.read_row_bytes(bias_meta.offset, int(bias_meta.length))!)
 	}
 
@@ -889,16 +889,36 @@ fn ple_f32_to_f16_u16(f f32) u16 {
 	return u16(sign | (u32(exp) << 10) | (mant >> 13))
 }
 
+fn (p &PleTable) fitq_row_in_shard_bounds(shard_idx int, rel_off u64, nbytes u64) bool {
+	if p.fitq_shard_offsets.len != p.shards.len {
+		return false
+	}
+	if shard_idx < 0 || shard_idx >= p.fitq_shard_offsets.len {
+		return false
+	}
+	base := p.fitq_shard_offsets[shard_idx]
+	total := u64(p.fitq_rows.len)
+	if rel_off < base || rel_off > total || nbytes > total - rel_off {
+		return false
+	}
+	if shard_idx + 1 < p.fitq_shard_offsets.len {
+		next_base := p.fitq_shard_offsets[shard_idx + 1]
+		if rel_off > next_base || nbytes > next_base - rel_off {
+			return false
+		}
+	}
+	return true
+}
+
 // Lock-free, read-only shard row access: returns a direct mmap pointer when mapped,
 // or falls back to POSIX pread into caller-owned fallback_buf. Safe across threads.
 pub fn (p &PleTable) shard_row_ptr(global_row i64, fallback_buf &u8, fallback_len int) ?&u8 {
-	_, _, rel_off := p.shard_row_offset(global_row) or {
-		eprintln('[loader] WARN: PleTable.shard_row_ptr row=${global_row}: ${err}')
+	shard_idx, _, rel_off := p.shard_row_offset(global_row) or {
+		eprintln('[loader] WARN: PleTable.shard_row_ptr prefix=${p.ple_prefix} row=${global_row}: ${err}')
 		return none
 	}
 	if p.fitq_backed {
-		if p.row_bytes < 0 || rel_off > u64(p.fitq_rows.len)
-			|| u64(p.row_bytes) > u64(p.fitq_rows.len) - rel_off {
+		if p.row_bytes < 0 || !p.fitq_row_in_shard_bounds(shard_idx, rel_off, u64(p.row_bytes)) {
 			return none
 		}
 		return unsafe { &u8(u64(p.fitq_rows.data) + rel_off) }

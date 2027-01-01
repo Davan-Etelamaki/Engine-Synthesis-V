@@ -1428,7 +1428,8 @@ pub fn (w &KernelCoverageWatchdog) to_detailed_json() string {
 		}
 		st := w.per_kernel[k]
 		avg_us := if st.launches > 0 { st.total_us / f64(st.launches) } else { 0.0 }
-		sb.write_string('"${k}":{"launches":${st.launches},"avg_us":${avg_us:.2f},"max_us":${st.max_us:.2f},"sm_starved":${st.sm_starved_launches}}')
+		avg_grid := if st.launches > 0 { f64(st.total_grid_blocks) / f64(st.launches) } else { 0.0 }
+		sb.write_string('"${k}":{"launches":${st.launches},"avg_us":${avg_us:.2f},"max_us":${st.max_us:.2f},"avg_grid_blocks":${avg_grid:.1f},"sm_starved":${st.sm_starved_launches}}')
 	}
 	sb.write_string('}}')
 	return sb.str()

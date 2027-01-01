@@ -91,3 +91,56 @@ fn test_ple_table_markov_in_place_counts_top4_and_eviction() {
 	assert u32(11) !in toggled.markov_counts[9]
 	assert toggled.predict_top4(9) == [u32(10)]
 }
+
+fn test_ple_fitq_shard_bounds_and_prefix() {
+	mut pt := PleTable{
+		fitq_backed:        true
+		fitq_rows:          []u8{len: 24, init: u8(0x3c)}
+		fitq_shard_offsets: [u64(0), u64(12)]
+		shards:             [
+			PleShardLoc{
+				name:      's0'
+				offset:    0
+				length:    12
+				num_rows:  3
+				row_words: 2
+			},
+			PleShardLoc{
+				name:      's1'
+				offset:    12
+				length:    12
+				num_rows:  3
+				row_words: 2
+			},
+		]
+		row_bytes:          4
+		row_words:          2
+		rows_per_shard:     3
+		total_rows:         6
+		metadata_loaded:    true
+		ple_prefix:         'model.ple'
+	}
+	assert pt.fitq_row_in_shard_bounds(0, 0, 4)
+	assert pt.fitq_row_in_shard_bounds(0, 8, 4)
+	assert !pt.fitq_row_in_shard_bounds(0, 10, 4)
+	assert pt.fitq_row_in_shard_bounds(1, 12, 4)
+	assert pt.fitq_row_in_shard_bounds(1, 20, 4)
+	assert !pt.fitq_row_in_shard_bounds(1, 22, 4)
+	assert !pt.fitq_row_in_shard_bounds(1, 8, 4)
+	assert !pt.fitq_row_in_shard_bounds(-1, 0, 4)
+	assert !pt.fitq_row_in_shard_bounds(2, 0, 4)
+
+	p0 := pt.shard_row_ptr(0, unsafe { nil }, 0) or { panic('expected row 0') }
+	p3 := pt.shard_row_ptr(3, unsafe { nil }, 0) or { panic('expected row 3') }
+	assert u64(p0) == u64(pt.fitq_rows.data)
+	assert u64(p3) == u64(pt.fitq_rows.data) + 12
+
+	// Corrupted next-shard offset blocks row 2 (offset 8, len 4 -> 12 > 10) from crossing shard boundary.
+	pt.fitq_shard_offsets = [u64(0), u64(10)]
+	assert pt.shard_row_ptr(2, unsafe { nil }, 0) == none
+
+	// Length mismatch between fitq_shard_offsets and shards fails closed.
+	pt.fitq_shard_offsets = [u64(0)]
+	assert !pt.fitq_row_in_shard_bounds(0, 0, 4)
+	assert pt.shard_row_ptr(0, unsafe { nil }, 0) == none
+}

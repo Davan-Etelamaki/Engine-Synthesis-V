@@ -72,21 +72,21 @@ pub fn (mut p PleTable) load_ple_metadata_fitq(f &fitq.FitqFile, ngram_size int,
 	// file mmap/pread path, so no immutable-field assignment is needed here.
 	p.fitq_backed = true
 
-	off_name := if '${prefix}.head_offsets' in f.tensors {
-		'${prefix}.head_offsets'
-	} else if '${prefix}.ngram_heads_offsets' in f.tensors {
-		'${prefix}.ngram_heads_offsets'
+	off_name := if '${p.ple_prefix}.head_offsets' in f.tensors {
+		'${p.ple_prefix}.head_offsets'
+	} else if '${p.ple_prefix}.ngram_heads_offsets' in f.tensors {
+		'${p.ple_prefix}.ngram_heads_offsets'
 	} else {
-		return error('FITQ PLE: missing ${prefix}.head_offsets')
+		return error('FITQ PLE: missing ${p.ple_prefix}.head_offsets')
 	}
-	sz_name := if '${prefix}.head_vocab_sizes' in f.tensors {
-		'${prefix}.head_vocab_sizes'
-	} else if '${prefix}.ngram_heads_vocab_sizes' in f.tensors {
-		'${prefix}.ngram_heads_vocab_sizes'
+	sz_name := if '${p.ple_prefix}.head_vocab_sizes' in f.tensors {
+		'${p.ple_prefix}.head_vocab_sizes'
+	} else if '${p.ple_prefix}.ngram_heads_vocab_sizes' in f.tensors {
+		'${p.ple_prefix}.ngram_heads_vocab_sizes'
 	} else {
-		return error('FITQ PLE: missing ${prefix}.head_vocab_sizes')
+		return error('FITQ PLE: missing ${p.ple_prefix}.head_vocab_sizes')
 	}
-	mul_name := '${prefix}.layer_multipliers'
+	mul_name := '${p.ple_prefix}.layer_multipliers'
 	if mul_name !in f.tensors {
 		return error('FITQ PLE: missing ${mul_name}')
 	}
@@ -102,7 +102,7 @@ pub fn (mut p PleTable) load_ple_metadata_fitq(f &fitq.FitqFile, ngram_size int,
 	if p.head_offsets.len != p.head_vocab_sizes.len {
 		return error('FITQ PLE head_offsets len ${p.head_offsets.len} != head_vocab_sizes len ${p.head_vocab_sizes.len}')
 	}
-	bias_name := '${prefix}.head_bias'
+	bias_name := '${p.ple_prefix}.head_bias'
 	if bias_name in f.tensors {
 		p.head_bias_f16 = read_le_u16_array(ple_fitq_exact_bytes(f, bias_name, ['F16', 'U16'])!)
 	}

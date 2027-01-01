@@ -784,3 +784,32 @@ fn test_fitq_add_only_snapshot_tolerance() {
 	h := buf_src.hash_range(0, 3) or { panic(err) }
 	assert h.len == 64 && h == fitq_hash_hex('abc'.bytes())
 }
+
+fn test_fitq_parse_drafter_linear_re_and_source_prefix_guards() {
+	sha := '0'.repeat(64)
+	valid_json := '{"drafter":{"target":{"model_type":"qwen3","config_sha256":"${sha}"},"linear_re":"^layers\\\\.[0-9]+\\\\.","source":{"prefix":"model.layers."}}}'
+	doc := fitq_json_parse(valid_json) or { panic(err) }
+	meta_obj := doc.node(doc.root).obj
+	info := fitq_parse_drafter(&doc, meta_obj) or { panic(err) }
+	assert info.has_drafter
+	assert info.linear_re == '^layers\\.[0-9]+\\.'
+	assert info.source_prefix == 'model.layers.'
+
+	// Asymmetric rejection cases for linear_re and source.prefix.
+	bad_re := ['', 'a\\tb', 'a\\u007fb']
+	for re in bad_re {
+		txt := '{"drafter":{"target":{"model_type":"qwen3","config_sha256":"${sha}"},"linear_re":"${re}"}}'
+		bd := fitq_json_parse(txt) or { panic(err) }
+		if _ := fitq_parse_drafter(&bd, bd.node(bd.root).obj) {
+			assert false, 'expected linear_re rejection for ${re}'
+		}
+	}
+	bad_pfx := ['', 'a..b', 'a b', 'a\\u0001b', 'a\\u007fb']
+	for pfx in bad_pfx {
+		txt := '{"drafter":{"target":{"model_type":"qwen3","config_sha256":"${sha}"},"source":{"prefix":"${pfx}"}}}'
+		bd := fitq_json_parse(txt) or { panic(err) }
+		if _ := fitq_parse_drafter(&bd, bd.node(bd.root).obj) {
+			assert false, 'expected source.prefix rejection for ${pfx}'
+		}
+	}
+}

@@ -41,6 +41,7 @@ pub fn new_factorspec_drafter(rules []RelationalConstraint) FactorSpecDrafter {
 }
 
 pub const max_factorspec_constraints = 256
+const max_factorspec_drafted_bytes = 64 * 1024
 
 pub fn (mut d FactorSpecDrafter) add_constraint(rule RelationalConstraint) {
 	if rule.target_field.len == 0 {
@@ -95,7 +96,8 @@ fn unquote_if_json_string(s string) string {
 // `field_name` when determined by a const_val, singleton_enum, equals_field,
 // or source-backed prefix_of constraint, or '' if the field requires model sampling.
 pub fn (d &FactorSpecDrafter) draft_for_field(field_name string, field_type string) string {
-	if field_name.len == 0 || d.constraints.len == 0 {
+	if field_name.len == 0 || d.constraints.len == 0
+		|| d.drafted_bytes >= max_factorspec_drafted_bytes {
 		return ''
 	}
 	for rule in d.constraints {
@@ -148,7 +150,8 @@ pub fn (d &FactorSpecDrafter) draft_for_field(field_name string, field_type stri
 // draft_mid_field returns deterministic mid-field structural tokens while a
 // dynamic string value is in progress (e.g. '-' separators in ISO YYYY-MM-DD dates).
 pub fn (d &FactorSpecDrafter) draft_mid_field(field_name string, current_buf string) string {
-	if field_name.len == 0 || d.constraints.len == 0 {
+	if field_name.len == 0 || d.constraints.len == 0
+		|| d.drafted_bytes >= max_factorspec_drafted_bytes {
 		return ''
 	}
 	for rule in d.constraints {

@@ -9,6 +9,7 @@ import crypto.sha256
 import json2
 import loader.fitq
 import loader.manifest
+import math
 import os
 
 pub struct Exlr8DensePath {
@@ -944,7 +945,38 @@ fn exlr8_expert_load_block(header &manifest.SafetensorsFile, prefix string, toke
 			b.heldout_tokens = hv
 		}
 	}
+	exlr8_validate_expert_block_stats(&b, path, u)!
 	return b
+}
+
+fn exlr8_validate_f32_nonneg_table(vals []f32, expected int, name string, path string) ! {
+	if vals.len == 0 {
+		return
+	}
+	if vals.len != expected {
+		return error('EXLR8 ${path}: ${name} len ${vals.len} != expected ${expected}')
+	}
+	for i, v in vals {
+		if math.is_nan(f64(v)) || math.is_inf(f64(v), 0) || v < f32(0.0) {
+			return error('EXLR8 ${path}: ${name}[${i}] must be finite and >= 0 (got ${v})')
+		}
+	}
+}
+
+fn exlr8_validate_expert_block_stats(b &Exlr8ExpertBlock, path string, n_units int) ! {
+	exlr8_validate_f32_nonneg_table(b.err_gate, b.entries * n_units, 'err_gate', path)!
+	exlr8_validate_f32_nonneg_table(b.err_up, b.entries * n_units, 'err_up', path)!
+	exlr8_validate_f32_nonneg_table(b.err_down, b.entries, 'err_down', path)!
+	if b.heldout_tokens.len > 0 {
+		if b.heldout_tokens.len != b.entries {
+			return error('EXLR8 ${path}: heldout_tokens len ${b.heldout_tokens.len} != expected ${b.entries}')
+		}
+		for i, cnt in b.heldout_tokens {
+			if cnt < 0 {
+				return error('EXLR8 ${path}: heldout_tokens[${i}] must be >= 0 (got ${cnt})')
+			}
+		}
+	}
 }
 
 // exlr8_expert_index_unit_offset returns (offset, length) for expert e (or

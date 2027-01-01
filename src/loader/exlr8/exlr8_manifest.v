@@ -511,6 +511,12 @@ fn exlr8_manifest_requires_validate(m &Exlr8Manifest, caps Exlr8EngineCaps) ! {
 
 // exlr8_manifest_validate_requires validates against the full engine profile.
 pub fn exlr8_manifest_validate_requires(m &Exlr8Manifest) ! {
+	if m.bundled_slices && !m.from_safetensors {
+		return error('EXLR8 ${m.path}: bundled_slices requires a safetensors manifest')
+	}
+	if m.from_safetensors && m.format != exlr8_manifest_v4_format {
+		return error('EXLR8 ${m.path}: safetensors manifest format ${m.format} is not ${exlr8_manifest_v4_format}')
+	}
 	exlr8_manifest_requires_validate(m, exlr8_engine_caps_full())!
 }
 

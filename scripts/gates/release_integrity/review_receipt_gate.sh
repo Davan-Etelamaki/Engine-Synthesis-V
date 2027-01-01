@@ -701,7 +701,9 @@ cmd_stamp() {
     fi
     chmod 644 "${tmp_path}"
     mv -f "${tmp_path}" "${receipt_path}"
-    echo "PASS [review_receipt] stamped ${receipt_path} (phase=${phase}, sha256=${tree_hash:0:12}, verify=${verify_receipt_sha:0:12}, e2e=${e2e_receipt_sha:+${e2e_receipt_sha:0:12}}${e2e_receipt_sha:-none}, checklist=${checklist_hash:0:12}, domains=${domain_count}, live=${live_behavioral_pass_json}, reviewer=${reviewer}, utc=${now_utc})"
+    local _e2e_short="none"
+    [[ -n "${e2e_receipt_sha}" ]] && _e2e_short="${e2e_receipt_sha:0:12}"
+    echo "PASS [review_receipt] stamped ${receipt_path} (phase=${phase}, sha256=${tree_hash:0:12}, verify=${verify_receipt_sha:0:12}, e2e=${_e2e_short}, checklist=${checklist_hash:0:12}, domains=${domain_count}, live=${live_behavioral_pass_json}, reviewer=${reviewer}, utc=${now_utc})"
 }
 
 cmd_verify() {

@@ -81,6 +81,12 @@ pub fn (q &MoePrefetchQueue) stats() (u64, u64) {
 	return q.enqueued_count, q.bytes_staged
 }
 
+fn moe_prefetch_verify_drain(enqueued u64, drained u64) ! {
+	if drained != enqueued {
+		return error('moe_prefetch drain mismatch: enqueued=${enqueued} drained=${drained}')
+	}
+}
+
 // ---- Parallel Cold-Boot Shard Preloader & Deterministic Warm Layout ----
 
 pub struct PreloadTensorSlice {
@@ -591,9 +597,15 @@ pub fn (mut l ShardLoader) preload_shards_parallel(sp &cuda.StreamPair, skip_emb
 
 	elapsed_ms := f64(time.sys_mono_now() - t0) / 1_000_000.0
 	gib := f64(plan.total_bytes) / (1024.0 * 1024.0 * 1024.0)
+	cum_gib := f64(l.loaded_bytes) / (1024.0 * 1024.0 * 1024.0)
 	gb_s := if elapsed_ms > 0.0 { f64(plan.total_bytes) / (elapsed_ms * 1e6) } else { 0.0 }
 	moe_enq, moe_bytes := moe_q.stats()
-	moe_suffix := if moe_enq > 0 { ', moe_prefetched=${moe_enq}/${moe_bytes}B' } else { '' }
-	println('[loader] parallel preload: ${plan.tensor_count} tensors (${gib:.2f} GiB) in ${elapsed_ms:.0f} ms (${gb_s:.2f} GB/s, workers=${num_workers}, chunks=${plan.chunks.len}${moe_suffix})')
+	moe_prefetch_verify_drain(moe_enq, moe_q.drained_count)!
+	moe_suffix := if moe_enq > 0 {
+		', moe_prefetched=${moe_enq}/drained=${moe_q.drained_count}/${moe_bytes}B'
+	} else {
+		''
+	}
+	println('[loader] parallel preload: ${plan.tensor_count} tensors (${gib:.2f} GiB, cumulative=${cum_gib:.2f} GiB) in ${elapsed_ms:.0f} ms (${gb_s:.2f} GB/s, workers=${num_workers}, chunks=${plan.chunks.len}${moe_suffix})')
 	return plan.tensor_count
 }

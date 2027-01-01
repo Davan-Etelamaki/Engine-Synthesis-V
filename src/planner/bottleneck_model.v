@@ -285,7 +285,7 @@ fn eval_regime(name string, b int, s int, d int, ctx int, cf string, hw Hardware
 	prefill_extra_b, prefill_extra_f := prefill_extra_bytes_and_flops(b, s, ctx, &wp, &ad)
 	// Counterfactual switches (moe_native_mxfp4_tc gated strictly on hw.tc_fp4_flops_per_sm_cycle > 0).
 	cf_all := cf == 'all_ideal'
-	has_fp4 := hw.tc_fp4_flops_per_sm_cycle > 0.0
+	has_fp4 := hw.has_fp4_tc
 	use_mtp_sl := cf == 'mtp_shortlist_lmhead' || cf_all
 	use_mtp_fp8 := cf == 'mtp_fp8_draft' || cf_all
 	use_lm_prune := cf == 'lmhead_bitplane_prune' || cf_all
@@ -445,7 +445,7 @@ pub fn analyze_bottlenecks(hw HardwareSpec, wp ModelWeightProfile, microbench_js
 		routed_depth = route.selected_depth
 		warnings << 'loop_routed selected depth=${route.selected_depth}/${router.max_loops}'
 	}
-	if cf == 'moe_native_mxfp4_tc' && hw.tc_fp4_flops_per_sm_cycle <= 0.0 {
+	if cf == 'moe_native_mxfp4_tc' && !hw.has_fp4_tc {
 		warnings << 'counterfactual moe_native_mxfp4_tc is a no-op on ${hw.arch} (tc_fp4_flops_per_sm_cycle=0)'
 	}
 	let_d := if wp.mtp_depth > 0 { wp.mtp_depth } else { 3 }
