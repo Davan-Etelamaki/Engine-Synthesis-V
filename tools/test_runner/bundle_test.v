@@ -289,6 +289,129 @@ fn test_pass_receipt_hit_and_vector_edit_invalidation() {
 	assert out4.contains('pass_cache_hits=0'), 'run4 after 1-byte vector edit must miss: ${out4}'
 }
 
+fn test_job_pass_cache_reads_disabled() {
+	dir := make_bundle_test_dir('job_pass_bypass')
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	prev_np := os.getenv_opt('ESV_NO_PASS_CACHE')
+	prev_cov := os.getenv_opt('ES_COV_TRACE_FILE')
+	prev_beh := os.getenv_opt('ESV_BEHAVIORAL_RECEIPT_DIR')
+	defer {
+		if v := prev_np {
+			os.setenv('ESV_NO_PASS_CACHE', v, true)
+		} else {
+			os.unsetenv('ESV_NO_PASS_CACHE')
+		}
+		if v := prev_cov {
+			os.setenv('ES_COV_TRACE_FILE', v, true)
+		} else {
+			os.unsetenv('ES_COV_TRACE_FILE')
+		}
+		if v := prev_beh {
+			os.setenv('ESV_BEHAVIORAL_RECEIPT_DIR', v, true)
+		} else {
+			os.unsetenv('ESV_BEHAVIORAL_RECEIPT_DIR')
+		}
+	}
+	os.unsetenv('ESV_NO_PASS_CACHE')
+	os.unsetenv('ES_COV_TRACE_FILE')
+	os.unsetenv('ESV_BEHAVIORAL_RECEIPT_DIR')
+
+	clean_rel := 'src/pkg/clean_test.v'
+	cov_rel := 'src/pkg/cov_trace_test.v'
+	beh_rel := 'src/pkg/beh_receipt_test.v'
+	missing_rel := 'src/pkg/missing_test.v'
+	os.write_file(os.join_path(dir, clean_rel), 'module pkg\nfn test_ok() { assert true }\n') or {
+		assert false
+		return
+	}
+	os.write_file(os.join_path(dir, cov_rel), 'module pkg\nfn test_c() { _ = "ES_COV_TRACE_FILE" }\n') or {
+		assert false
+		return
+	}
+	os.write_file(os.join_path(dir, beh_rel), 'module pkg\nfn test_b() { _ = "ESV_BEHAVIORAL_RECEIPT_DIR" }\n') or {
+		assert false
+		return
+	}
+
+	base_cfg := RunnerConfig{
+		repo: dir
+		mode: 'cpu'
+	}
+	assert !pass_cache_reads_disabled(base_cfg)
+	assert pass_cache_reads_disabled(RunnerConfig{ repo: dir, mode: 'cpu', no_pass_cache: true })
+	assert pass_cache_reads_disabled(RunnerConfig{ repo: dir, mode: 'ccov' })
+	os.setenv('ESV_NO_PASS_CACHE', '1', true)
+	assert pass_cache_reads_disabled(base_cfg)
+	assert job_pass_cache_reads_disabled(base_cfg, [clean_rel])
+	os.unsetenv('ESV_NO_PASS_CACHE')
+
+	os.setenv('ES_COV_TRACE_FILE', '/tmp/trace.tsv', true)
+	assert !pass_cache_reads_disabled(base_cfg)
+	assert job_pass_cache_reads_disabled(base_cfg, [cov_rel])
+	assert !job_pass_cache_reads_disabled(base_cfg, [clean_rel])
+	assert job_pass_cache_reads_disabled(base_cfg, [missing_rel])
+	assert job_pass_cache_reads_disabled(base_cfg, []string{})
+	os.unsetenv('ES_COV_TRACE_FILE')
+
+	os.setenv('ESV_BEHAVIORAL_RECEIPT_DIR', '/tmp/receipts', true)
+	assert !pass_cache_reads_disabled(base_cfg)
+	assert job_pass_cache_reads_disabled(base_cfg, [beh_rel])
+	assert !job_pass_cache_reads_disabled(base_cfg, [clean_rel])
+	assert job_pass_cache_reads_disabled(base_cfg, [missing_rel])
+}
+
+fn test_prune_vcov_cache_per_slug_retention() {
+	dir := make_bundle_test_dir('prune_vcov')
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	a1 := os.join_path(dir, 'src__pkg__a_test.v.11111111111111111111111111111111.tsv')
+	a2 := os.join_path(dir, 'src__pkg__a_test.v.22222222222222222222222222222222.tsv')
+	a3 := os.join_path(dir, 'src__pkg__a_test.v.33333333333333333333333333333333.tsv')
+	a4 := os.join_path(dir, 'src__pkg__a_test.v.44444444444444444444444444444444.tsv')
+	b1 := os.join_path(dir, 'src__pkg__b_test.v.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tsv')
+	other := os.join_path(dir, 'custom.tsv')
+	for idx, p in [a1, a2, a3, a4] {
+		os.write_file(p, 'PT\tf:1\n') or {
+			assert false
+			return
+		}
+		t := i64(1700000000 + (idx + 1) * 100)
+		os.utime(p, t, t) or {
+			assert false
+			return
+		}
+	}
+	os.write_file(b1, 'PT\tf:1\n') or {
+		assert false
+		return
+	}
+	os.utime(b1, 1700000050, 1700000050) or {
+		assert false
+		return
+	}
+	os.write_file(other, 'PT\tf:1\n') or {
+		assert false
+		return
+	}
+	os.utime(other, 1700000010, 1700000010) or {
+		assert false
+		return
+	}
+	assert vcov_cache_slug('src__pkg__a_test.v.11111111111111111111111111111111.tsv') == 'src__pkg__a_test.v'
+	assert vcov_cache_slug('custom.tsv') == ''
+
+	prune_vcov_cache(dir)
+	assert !os.exists(a1)
+	assert !os.exists(a2)
+	assert os.exists(a3)
+	assert os.exists(a4)
+	assert os.exists(b1)
+	assert os.exists(other)
+}
+
 fn test_import_alias_collision_splits_shards() {
 	dir := make_bundle_test_dir('import_alias')
 	defer {

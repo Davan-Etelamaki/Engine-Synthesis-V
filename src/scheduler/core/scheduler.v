@@ -495,7 +495,6 @@ pub mut:
 	next_job_id              int = 1
 	forward_fn               ?ForwardFn
 	forward_batch_fn         ?ForwardBatchFn
-	dry_run_accept_cap       int = -1
 	completed_jobs           u64
 	cancelled_jobs           u64
 	faulted_jobs             u64
@@ -887,8 +886,6 @@ pub fn new_scheduler(cfg_store &config.ConfigStore, store &draft_store.MmapStore
 	// Guard defaults to disabled until configured explicitly by the caller
 	// (configure_cognition_guard); do not fabricate enabled audit policy here.
 	sched.configure_cognition_guard(&cog_policy.CognitionPolicyGuardConfig{})
-	// Verification acceptance cap bound by the configured speculative width.
-	sched.set_dry_run_accept_cap(spec_max_w)
 	sched.spec_ctrl.awq_mtp_active = detect_awq_quant_config(cfg.model_dir)
 	// Cross-process GPU budget ledger keyed by physical PCI bus id discovered
 	// from the host sysfs; total budget is the configured host state budget.
@@ -1176,10 +1173,6 @@ pub fn (mut s Scheduler) reset_radix_cache() {
 	if old_fp != 0 || old_lora.len > 0 || old_codec.len > 0 {
 		s.radix_tree.set_cache_salt(old_fp, old_lora, old_codec)
 	}
-}
-
-pub fn (mut s Scheduler) set_dry_run_accept_cap(cap int) {
-	s.dry_run_accept_cap = cap
 }
 
 pub fn (mut s Scheduler) set_ev_draft_enabled(enabled bool) {

@@ -254,7 +254,6 @@ fn test_radix_prefix_tokens_atomic_insert_and_eviction_consistency() {
 	mut st := store.new_mmap_store('', 1024)
 	mut sched := sched_core.new_scheduler(cs, unsafe { &st }, &pt)
 	sched.set_forward_fn(helper_sched_default_forward)
-	sched.set_dry_run_accept_cap(0)
 	sched.set_milestone_hooks(
 		fn (slot int, gdn_dst voidptr, ple_dst voidptr) !([]i64, int) {
 			_ = slot
@@ -551,7 +550,6 @@ fn test_owner_loop_barrier_nonblocking_cancel_and_clean_shutdown() {
 	mut st := store.new_mmap_store('', 1024)
 	mut sched := sched_core.new_scheduler(cs, unsafe { &st }, &pt)
 	sched.set_forward_fn(helper_sched_default_forward)
-	sched.set_dry_run_accept_cap(0)
 	mut lp := sched_core.new_owner_loop(&sched, .serial)
 
 	// 1. run_barrier before start() executes inline without deadlocking.
@@ -723,7 +721,6 @@ fn test_d10_02_per_kernel_coverage_nvtx_stage_profiler_and_reset() {
 	mut st := store.new_mmap_store('', 1024)
 	mut sched := sched_core.new_scheduler(cs, unsafe { &st }, &pt)
 	sched.set_forward_fn(helper_sched_default_forward)
-	sched.set_dry_run_accept_cap(0)
 	_ = sched.submit_request(sched_core.SubmitReq{
 		prompt_tokens:  [u32(1), 2, 3, 4, 5, 6]
 		max_new_tokens: 4

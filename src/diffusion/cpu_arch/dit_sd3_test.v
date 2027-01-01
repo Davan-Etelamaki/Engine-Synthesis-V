@@ -991,6 +991,25 @@ fn test_sd35_eval_guided_f64_guards_and_edm_zero_sigma() {
 	}
 	assert max_pos_diff < 1e-12
 	assert max_raw_diff > 1e-3
+
+	// 4-step .dpmpp_2m exercises MultistepSolverState.current_order() ramp 0->1->2->3->3.
+	dpm := run_sd35_denoising(&pipe, &Sd35DenoiseParams{
+		width:       4
+		height:      4
+		steps:       4
+		cfg_scale:   3.0
+		denoise:     1.0
+		scheduler:   .flow_match
+		sampler:     .dpmpp_2m
+		seed:        9205
+		pos_context: pos_ctx
+		pos_txt_len: 2
+		pos_pooled:  pos_p
+		neg_context: neg_ctx
+		neg_txt_len: 2
+		neg_pooled:  neg_p
+	}) or { panic(err) }
+	assert dpm.steps_run == 4 && dpm.latent.len == cfg.in_channels * 4 * 4
 }
 
 // init_sd35_deterministic_weights constructs deterministic seeded FP32 weights matching cfg.

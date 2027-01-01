@@ -463,7 +463,9 @@ fn (mut st RunnerState) run_gpu_compile_worker(worker_id int) {
 			time.sleep(25 * time.millisecond)
 		}
 		job := st.jobs_list[idx]
-		if !st.no_pass_reads && job.legacy_mega_verified {
+		job_no_pass_reads := st.no_pass_reads
+			|| job_pass_cache_reads_disabled(st.cfg, job_source_files(job))
+		if !job_no_pass_reads && job.legacy_mega_verified {
 			st.q_mu.lock()
 			st.active_compiles--
 			st.pipe_last_poll_ms = 0
@@ -502,7 +504,7 @@ fn (mut st RunnerState) run_gpu_compile_worker(worker_id int) {
 		}
 		pass_key, _ := st.compute_job_pass_key(job)
 		pr_path := pass_receipt_path(st.pass_dir, job.tfile, pass_key)
-		pass_ok := !st.no_pass_reads && pass_receipt_read_ok(pr_path, pass_key)
+		pass_ok := !job_no_pass_reads && pass_receipt_read_ok(pr_path, pass_key)
 		st.q_mu.lock()
 		st.active_compiles--
 		st.pipe_last_poll_ms = 0

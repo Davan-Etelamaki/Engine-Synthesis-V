@@ -156,7 +156,6 @@ fn run_kv_pool_exhaustion_mode(mode core.SchedMode) int {
 	mut st := store.new_mmap_store('', 1024)
 	mut sa := core.new_scheduler(cs, unsafe { &st }, &pt)
 	sa.set_forward_fn(helper_sched_default_forward)
-	sa.set_dry_run_accept_cap(0)
 	initial_gdn_slots := sa.gdn_mgr.free_ids.len
 
 	mut o := core.new_owner_loop(&sa, mode)
@@ -339,7 +338,6 @@ fn test_adversarial_mid_prefill_decode_verify_cancellation() {
 		mut st := store.new_mmap_store('', 1024)
 		mut sa := core.new_scheduler(cs, unsafe { &st }, &pt)
 		sa.set_forward_fn(helper_sched_default_forward)
-		sa.set_dry_run_accept_cap(0)
 		initial_slots := sa.gdn_mgr.free_ids.len
 		mut o := core.new_owner_loop(&sa, .serial)
 		o.start()
@@ -536,7 +534,6 @@ fn test_adversarial_radix_prefix_eviction_under_active_pinned_pages() {
 	mut st := store.new_mmap_store('', 1024)
 	mut sa := core.new_scheduler(cs, unsafe { &st }, &pt)
 	sa.set_forward_fn(helper_sched_default_forward)
-	sa.set_dry_run_accept_cap(0)
 	// Wire milestone hooks so radix prefix cache stores & restores GDN checkpoints
 	// and attaches shared prefix pages via attach_prefix_pages.
 	sa.set_milestone_hooks(
@@ -791,7 +788,6 @@ fn test_adversarial_branching_bridge_and_stream_edge_cases() {
 		mut st := store.new_mmap_store('', 1024)
 		mut sa := core.new_scheduler(cs, unsafe { &st }, &pt)
 		sa.set_forward_fn(helper_sched_default_forward)
-		sa.set_dry_run_accept_cap(0)
 		mut o := core.new_owner_loop(&sa, .serial)
 		o.start()
 		wf := &AdvWatchdogFlag{}
@@ -948,7 +944,6 @@ fn test_adversarial_branching_bridge_and_stream_edge_cases() {
 		mut st := store.new_mmap_store('', 1024)
 		mut sa := core.new_scheduler(cs, unsafe { &st }, &pt)
 		sa.set_forward_fn(helper_sched_default_forward)
-		sa.set_dry_run_accept_cap(0)
 		initial_slots := sa.gdn_mgr.free_ids.len
 		mut o := core.new_owner_loop(&sa, .continuous)
 		o.start()
@@ -1068,7 +1063,6 @@ fn test_three_tier_prefix_offload_restore_and_restart_warm_nvme() {
 	mut st := store.new_mmap_store('', 1024)
 	mut sa := core.new_scheduler(cs, unsafe { &st }, &pt)
 	sa.set_forward_fn(helper_sched_default_forward)
-	sa.set_dry_run_accept_cap(0)
 	sa.gdn_milestones.attach_disk_tier(&disk)
 
 	mut mock := &ThreeTierMockIO{
@@ -1243,7 +1237,6 @@ fn test_three_tier_prefix_offload_restore_and_restart_warm_nvme() {
 	mut st2 := store.new_mmap_store('', 1024)
 	mut sa2 := core.new_scheduler(cs, unsafe { &st2 }, &pt2)
 	sa2.set_forward_fn(helper_sched_default_forward)
-	sa2.set_dry_run_accept_cap(0)
 	sa2.gdn_milestones.attach_disk_tier(&disk2)
 
 	mut mock2 := &ThreeTierMockIO{

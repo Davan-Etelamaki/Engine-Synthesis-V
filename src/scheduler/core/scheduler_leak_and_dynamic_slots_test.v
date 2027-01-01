@@ -979,7 +979,6 @@ fn test_restore_prefix_pages_failure_invalidates_poisoned_radix_node() {
 		uniprefill_keep_ratio: 1.0
 	})
 	mut sched := new_scheduler(cfg_store, unsafe { &st }, &pt)
-	sched.set_dry_run_accept_cap(0)
 	mut calls := 0
 	calls_ptr := &calls
 	sched.set_milestone_hooks(
@@ -1040,7 +1039,6 @@ fn test_restore_prefix_pages_failure_invalidates_poisoned_radix_node() {
 			uniprefill_keep_ratio: 1.0
 		})
 		mut sc2 := new_scheduler(cs2, unsafe { &st2 }, &pt2)
-		sc2.set_dry_run_accept_cap(0)
 		sc2.set_milestone_hooks(
 			fn (slot int, gdn_dst voidptr, ple_dst voidptr) !([]i64, int) {
 				return [i64(slot)], 1

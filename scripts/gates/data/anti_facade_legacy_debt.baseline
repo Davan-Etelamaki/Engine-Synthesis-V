@@ -1,7 +1,6 @@
 # Shrink-only legacy debt baseline for anti_facade_gate.sh (CHECK 11 & CHECK 12 ONLY).
 # Generated mechanically from git archive HEAD; NEVER baseline Checks 1-10, 13, or 14.
 # Key formats: CHECK 11|<Struct.field>  and  CHECK 12|<rel_path>:<field>
-CHECK 11|Scheduler.dry_run_accept_cap
 CHECK 12|src/cognition/policy/cognition_step.v:cascade_min_ngram
 CHECK 12|src/cognition/policy/cognition_step.v:cascade_neural_k
 CHECK 12|src/cognition/policy/cognition_step.v:cascade_table_bytes

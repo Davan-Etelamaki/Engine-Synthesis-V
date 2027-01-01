@@ -50,7 +50,6 @@ fn new_fault_test_scheduler(pool_pages int, page_size int, max_batch int) (Sched
 	pt := kv_core.new_page_table(pool_pages, page_size, false, false)
 	st := store.new_mmap_store('', 1024)
 	mut sa := new_scheduler(cs, unsafe { &st }, &pt)
-	sa.set_dry_run_accept_cap(0)
 	return sa, pt, st
 }
 
@@ -684,4 +683,91 @@ fn test_compute_prefix_fill_key_from_accepts_seed_len_equal_page_size() {
 	assert tlen_seeded == 8 && tlen_unseeded == 8
 	assert h_seeded == exp_seeded
 	assert h_seeded != h_unseeded
+}
+
+fn test_sync_runtime_knobs_spec_armed_asymmetric_arms() {
+	mut sa, mut pt, mut st := new_fault_test_scheduler(8, 16, 4)
+	sa.pt = &pt
+	sa.store = unsafe { &st }
+
+	// Arm 1: true || false (has_dflash=true via draft_model_dir, has_mtp=false via draft_mode='off').
+	sa.spec_ctrl = control.new_spec_controller(15, true, false)
+	sa.spec_ctrl.spec_armed = false
+	sa.sync_runtime_knobs(config.RuntimeConfig{
+		draft_mode:       'off'
+		draft_model_dir:  'dflash_dir'
+		draft_tokens:     0
+		mtp_draft_tokens: 0
+	})
+	assert sa.spec_ctrl.spec_armed, 'true || false must arm spec_ctrl'
+
+	// Arm 2: false || true (has_dflash=false, has_mtp=true via draft_mode='mtp').
+	sa.spec_ctrl = control.new_spec_controller(8, false, true)
+	sa.spec_ctrl.spec_armed = false
+	sa.sync_runtime_knobs(config.RuntimeConfig{
+		draft_mode:       'mtp'
+		draft_model_dir:  ''
+		draft_tokens:     0
+		mtp_draft_tokens: 0
+	})
+	assert sa.spec_ctrl.spec_armed, 'false || true must arm spec_ctrl'
+
+	// Arm 3: false || false (both disabled) must clear spec_armed.
+	sa.spec_ctrl = control.new_spec_controller(8, false, false)
+	sa.spec_ctrl.spec_armed = true
+	sa.sync_runtime_knobs(config.RuntimeConfig{
+		draft_mode:       'off'
+		draft_model_dir:  ''
+		draft_tokens:     0
+		mtp_draft_tokens: 0
+	})
+	assert !sa.spec_ctrl.spec_armed, 'false || false must disarm spec_ctrl'
+}
+
+fn test_submit_request_partial_offloaded_prefix_drops_only_missing_node() {
+	ps := 4
+	mut sa, mut pt, mut st := new_fault_test_scheduler(16, ps, 4)
+	sa.pt = &pt
+	pt.max_ram_bytes = 4096
+	sa.radix_tree.tier_pt = &pt
+	sa.store = unsafe { &st }
+	sa.set_milestone_hooks(
+		fn (slot int, gdn_dst voidptr, ple_dst voidptr) !([]i64, int) {
+			return [i64(slot)], 0
+		},
+		fn (slot int, gdn_src voidptr, ple_src voidptr, hist []i64, photon_len int) ! {},
+		2,
+		16,
+		8,
+	)
+	sa.on_import_kv_page = fn (pid int, payload []u8) ! {}
+
+	ckpt_id := 501
+	_ := sa.gdn_milestones.alloc_slot(ckpt_id, 8, []i64{}, 0) or { panic('alloc_slot failed') }
+	p0 := pt.alloc_page(true) or { panic('alloc p0 failed') }
+	p1 := pt.alloc_page(false) or { panic('alloc p1 failed') }
+	pref := [u32(10), 11, 12, 13, 20, 21, 22, 23]
+	leaf_idx, _ := sa.radix_tree.insert_prefix_with_state_tracked(pref, [p0, p1], ps, ckpt_id, 0)
+	ev := sa.radix_tree.evict_vram_lru_to_offload(2, fn (idx int, bh u64) u64 {
+		return u64(idx) * 1000 + (bh & 0xff) + 1
+	})
+	assert ev.len == 2 && ev[0].node_idx == leaf_idx
+	parent_idx := ev[1].node_idx
+
+	m_off := sa.radix_tree.match_prefix_full([u32(10), 11, 12, 13, 20, 21, 22, 23, 99], ps)
+	assert m_off.offloaded_hashes.len == 2
+	ph0 := m_off.offloaded_hashes[0]
+	assert ph0 != 0 && m_off.offloaded_hashes[1] != 0
+	// Store ONLY page 0 so payloads[0].len > 0 (keep) and payloads[1].len == 0 (drop).
+	pt.store_offloaded_prefix_page(ph0, [u8(0xab), 0xcd, 0xef, 0x01]) or {
+		panic('store ph0 failed: ${err}')
+	}
+
+	jid := sa.submit_request(SubmitReq{
+		prompt_tokens:  [u32(10), 11, 12, 13, 20, 21, 22, 23, 99]
+		max_new_tokens: 4
+	}) or { panic('submit failed: ${err}') }
+	assert jid > 0
+	assert sa.radix_tree.nodes[parent_idx].alive, 'present offloaded page 0 must stay alive'
+	assert !sa.radix_tree.nodes[leaf_idx].alive, 'missing offloaded page 1 must be dropped'
 }

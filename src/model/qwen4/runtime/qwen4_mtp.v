@@ -1155,12 +1155,17 @@ pub fn (mut rt Qwen4MtpRuntime) forward_mtp_draft(hidden_ptr voidptr, prev_token
 		d2h_bytes := u64(total_toks) * 4
 		if d2h_bytes > 0 && cuda.is_cuda_enabled() {
 			if m.pinned.sample_out_pinned == unsafe { nil } || m.pinned.sample_out_cap < d2h_bytes {
+				cap_b := if d2h_bytes < u64(64) { u64(64) } else { d2h_bytes }
+				new_sout := cuda.malloc_host_pinned(cap_b)!
 				if m.pinned.sample_out_pinned != unsafe { nil } {
-					cuda.stream_synchronize(m.streams.compute)
+					rc_so_sy := cuda.stream_synchronize(m.streams.compute)
+					if rc_so_sy != 0 {
+						cuda.free_host_pinned(new_sout)
+						return error('stream_synchronize(sample_out_pinned grow) failed: rc=${rc_so_sy}')
+					}
 					cuda.free_host_pinned(m.pinned.sample_out_pinned)
 				}
-				cap_b := if d2h_bytes < u64(64) { u64(64) } else { d2h_bytes }
-				m.pinned.sample_out_pinned = cuda.malloc_host_pinned(cap_b)!
+				m.pinned.sample_out_pinned = new_sout
 				m.pinned.sample_out_cap = cap_b
 			}
 			cuda.memcpy_async(m.pinned.sample_out_pinned, voidptr(m.mtp_head.draft_tok_buf), d2h_bytes, cuda.cuda_memcpy_device_to_host, m.streams.compute)

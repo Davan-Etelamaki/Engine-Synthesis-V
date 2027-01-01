@@ -231,7 +231,6 @@ fn test_kv_tier_composition_vram_to_ram_to_disk_and_bit_exact_restore() {
 
 	mut st := store.new_mmap_store('', 1024)
 	mut sched := sched_core.new_scheduler(cs, unsafe { &st }, &pt)
-	sched.set_dry_run_accept_cap(0)
 	sched.gdn_milestones.attach_disk_tier(&disk)
 
 	mut mock := &Mp2MockGpuBacking{
@@ -434,7 +433,6 @@ fn test_kv_tier_composition_sabotage_disk_corruption_rejected() {
 
 	mut st := store.new_mmap_store('', 1024)
 	mut sched := sched_core.new_scheduler(cs, unsafe { &st }, &pt)
-	sched.set_dry_run_accept_cap(0)
 	sched.gdn_milestones.attach_disk_tier(&disk)
 
 	mut mock := &Mp2MockGpuBacking{

@@ -9,7 +9,6 @@ import math
 
 fn test_vision_encoder_gpu_max_pixels_immutability_and_cache_key_isolation() {
 	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
-	free_before, _ := cuda.mem_info_bytes() or { panic('mem_info_bytes failed: ${err}') }
 
 	// Verify VisionEncoder.vcfg.max_pixels is never mutated by encode_image_gpu_with_max_pixels.
 	base_vcfg := VisionModelConfig{
@@ -34,6 +33,16 @@ fn test_vision_encoder_gpu_max_pixels_immutability_and_cache_key_isolation() {
 	mut ve := VisionEncoder{
 		vcfg: base_vcfg
 	}
+	// encode_image_gpu_with_max_pixels rejects es-sha256 before touching CUDA;
+	// cuda.mem_info_bytes() samples the baseline device context for strict leak comparison.
+	mut warm_err := ''
+	_ = ve.encode_image_gpu_with_max_pixels('es-sha256:' + '0'.repeat(64), 256 * 256) or {
+		warm_err = err.msg()
+		EncodedImageTokens{}
+	}
+	assert warm_err == 'es-sha256 reference cannot be combined with per-request max_pixels override', 'unexpected warm-up error: ${warm_err}'
+	free_before, _ := cuda.mem_info_bytes() or { panic('mem_info_bytes failed: ${err}') }
+
 	mut got_err := ''
 	_ = ve.encode_image_gpu_with_max_pixels('es-sha256:' + '0'.repeat(64), 256 * 256) or {
 		got_err = err.msg()
@@ -43,7 +52,7 @@ fn test_vision_encoder_gpu_max_pixels_immutability_and_cache_key_isolation() {
 	assert ve.vcfg.max_pixels == 512 * 512, 've.vcfg.max_pixels must never be mutated'
 
 	free_after, _ := cuda.mem_info_bytes() or { panic('mem_info_bytes failed: ${err}') }
-	assert free_after + 1024 * 1024 >= free_before, 'VRAM leak: free_after=${free_after} < free_before=${free_before} - 1MiB'
+	assert free_after >= free_before, 'VRAM leak: free_after=${free_after} < free_before=${free_before}'
 }
 
 fn test_vision_kernels_gpu_numerical_parity() {

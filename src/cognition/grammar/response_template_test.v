@@ -1157,3 +1157,136 @@ fn test_think_closed_blocks_reentry_and_emitted_ff_bytes_cap() {
 	assert ctrl_cap.next_fast_forward_chunk() == ''
 	assert ctrl_cap.next_speculative_draft() == ''
 }
+
+fn test_qwen_xml_compile_template_mask_enforces_tags_and_types() {
+	tools_json := '[
+		{
+			"type": "function",
+			"function": {
+				"name": "set_alarm",
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"hour": { "type": "integer" },
+						"enabled": { "type": "boolean" },
+						"label": { "type": "string" }
+					},
+					"required": ["hour", "enabled", "label"]
+				}
+			}
+		}
+	]'
+	mut ctrl := new_dynamic_template_controller(parse_tools_to_templates(tools_json))
+	empty_fsm := dfa.new_json_grammar_fsm()
+	assert ctrl.on_text_emitted('<tool_call>\n<function=set_alarm>') == 'set_alarm'
+	assert ctrl.active_syntax == .qwen_xml
+
+	// Pending tag state: only <parameter=hour>\n (with optional leading whitespace) allowed.
+	pend_vocab := ['\n<parameter=hour>\n', '<parameter=wrong>\n', '</function>\n</tool_call>',
+		'garbage', '<parameter=hour>\n garbage']
+	pend_mask := compile_template_mask(&ctrl, &empty_fsm, pend_vocab)
+	assert pend_mask.is_allowed(0)
+	assert !pend_mask.is_allowed(1)
+	assert !pend_mask.is_allowed(2)
+	assert !pend_mask.is_allowed(3)
+	assert !pend_mask.is_allowed(4)
+
+	// Enter integer field `hour`: allow digits & close-after-digit, reject alpha/float/outer tags.
+	assert ctrl.next_fast_forward_chunk() == '\n<parameter=hour>\n'
+	assert ctrl.awaiting_value
+	int_vocab := ['7', 'abc', '.5', '<function=evil>', '</parameter>']
+	int_mask := compile_template_mask(&ctrl, &empty_fsm, int_vocab)
+	assert int_mask.is_allowed(0)
+	assert !int_mask.is_allowed(1)
+	assert !int_mask.is_allowed(2)
+	assert !int_mask.is_allowed(3)
+	assert !int_mask.is_allowed(4)
+
+	ctrl.advance_after_model_token('7')
+	int_close_mask := compile_template_mask(&ctrl, &empty_fsm, ['\n</parameter>', '</parameter>',
+		',', 'abc', '</function>', '</parameter>\n</function>\ngarbage', '</parameter>\n</tool_call>',
+		'</parameter>\n</function>\n</tool_call>'])
+	assert int_close_mask.is_allowed(0)
+	assert int_close_mask.is_allowed(1)
+	assert !int_close_mask.is_allowed(2)
+	assert !int_close_mask.is_allowed(3)
+	assert !int_close_mask.is_allowed(4)
+	assert !int_close_mask.is_allowed(5)
+	assert !int_close_mask.is_allowed(6)
+	assert int_close_mask.is_allowed(7)
+	ctrl.advance_after_model_token('\n</parameter>')
+
+	// Enter boolean field `enabled`: allow true/false, reject arbitrary text/tags.
+	assert ctrl.next_fast_forward_chunk() == '\n<parameter=enabled>\n'
+	bool_mask := compile_template_mask(&ctrl, &empty_fsm, ['true', 'false', 'maybe', '<tool_call>'])
+	assert bool_mask.is_allowed(0)
+	assert bool_mask.is_allowed(1)
+	assert !bool_mask.is_allowed(2)
+	assert !bool_mask.is_allowed(3)
+	ctrl.advance_after_model_token('true\n</parameter>')
+
+	// Enter string field `label`: allow prose, close tag, and quoted tags; reject unquoted outer tags.
+	assert ctrl.next_fast_forward_chunk() == '\n<parameter=label>\n'
+	str_mask := compile_template_mask(&ctrl, &empty_fsm, ['wake up', '"</parameter>"', '\n</parameter>',
+		'<function=evil>', '</tool_call>', "don't <function=evil>"])
+	assert str_mask.is_allowed(0)
+	assert str_mask.is_allowed(1)
+	assert str_mask.is_allowed(2)
+	assert !str_mask.is_allowed(3)
+	assert !str_mask.is_allowed(4)
+	assert !str_mask.is_allowed(5)
+	// Split unquoted outer tag across two chunks must be masked.
+	ctrl.advance_after_model_token('<tool_')
+	split_mask := compile_template_mask(&ctrl, &empty_fsm, ['call>', 'box'])
+	assert !split_mask.is_allowed(0)
+	assert split_mask.is_allowed(1)
+
+	// Optional field pending mask must allow full <parameter=notes>\n and continue after partial '<parameter='.
+	mut ctrl_opt := new_dynamic_template_controller(map[string]ResponseTemplate{})
+	ctrl_opt.register(ResponseTemplate{
+		name:   'note_tool'
+		syntax: .qwen_xml
+		fields: [
+			TemplateField{
+				name:       'notes'
+				field_type: 'string'
+				required:   false
+			},
+		]
+	})
+	assert ctrl_opt.on_text_emitted('<tool_call>\n<function=note_tool>') == 'note_tool'
+	opt_mask := compile_template_mask(&ctrl_opt, &empty_fsm, ['<parameter=notes>\n',
+		'<parameter=unknown>\n', '</function>\n</tool_call>'])
+	assert opt_mask.is_allowed(0)
+	assert !opt_mask.is_allowed(1)
+	assert opt_mask.is_allowed(2)
+	ctrl_opt.pre_emitted_buf = '<parameter='
+	opt_cont_mask := compile_template_mask(&ctrl_opt, &empty_fsm, ['notes>\n', 'unknown>\n'])
+	assert opt_cont_mask.is_allowed(0)
+	assert !opt_cont_mask.is_allowed(1)
+
+	// Empty or unknown field_type must still scan string state and mask unquoted/split outer tags.
+	for unk_ft in ['', 'custom'] {
+		mut ctrl_unk := new_dynamic_template_controller(map[string]ResponseTemplate{})
+		ctrl_unk.register(ResponseTemplate{
+			name:   'unk_tool'
+			syntax: .qwen_xml
+			fields: [
+				TemplateField{
+					name:       'body'
+					field_type: unk_ft
+					required:   true
+				},
+			]
+		})
+		assert ctrl_unk.on_text_emitted('<tool_call>\n<function=unk_tool>') == 'unk_tool'
+		assert ctrl_unk.next_fast_forward_chunk() == '\n<parameter=body>\n'
+		unk_mask := compile_template_mask(&ctrl_unk, &empty_fsm, ['<function=evil>', '"</parameter>"'])
+		assert !unk_mask.is_allowed(0)
+		assert unk_mask.is_allowed(1)
+		ctrl_unk.advance_after_model_token('<tool_')
+		unk_split := compile_template_mask(&ctrl_unk, &empty_fsm, ['call>', 'box'])
+		assert !unk_split.is_allowed(0)
+		assert unk_split.is_allowed(1)
+	}
+}

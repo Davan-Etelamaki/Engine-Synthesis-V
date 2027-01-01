@@ -103,17 +103,31 @@ fn checked_elem_bytes_2(a int, b int) !u64 {
 
 fn ensure_fp8_scale_buf(mut ws GpuModelWeights, min_bytes u64, stream cuda.Stream) !voidptr {
 	if ws.fp8_scale_buf != unsafe { nil } && min_bytes <= ws.fp8_scale_bytes {
+		if ws.fp8_stream != stream {
+			rc_fp8 := cuda.stream_synchronize(ws.fp8_stream)
+			if rc_fp8 != 0 {
+				return error('ensure_fp8_scale_buf: fp8_stream sync failed before reuse rc=${rc_fp8}')
+			}
+		}
+		if stream != unsafe { nil } {
+			ws.fp8_stream = stream
+		}
 		return ws.fp8_scale_buf
 	}
 	new_ptr := cuda.malloc_device(min_bytes)!
 	old_ptr := ws.fp8_scale_buf
 	old_bytes := ws.fp8_scale_bytes
 	if old_ptr != unsafe { nil } {
-		if stream != unsafe { nil } {
-			rc := cuda.stream_synchronize(stream)
-			if rc != 0 {
+		rc := cuda.stream_synchronize(stream)
+		if rc != 0 {
+			cuda.free_device(new_ptr)
+			return error('ensure_fp8_scale_buf: stream sync failed before free rc=${rc}')
+		}
+		if ws.fp8_stream != stream {
+			rc_fp8 := cuda.stream_synchronize(ws.fp8_stream)
+			if rc_fp8 != 0 {
 				cuda.free_device(new_ptr)
-				return error('ensure_fp8_scale_buf: stream sync failed before free rc=${rc}')
+				return error('ensure_fp8_scale_buf: fp8_stream sync failed before free rc=${rc_fp8}')
 			}
 		}
 		cuda.free_device(old_ptr)
@@ -125,6 +139,9 @@ fn ensure_fp8_scale_buf(mut ws GpuModelWeights, min_bytes u64, stream cuda.Strea
 	}
 	ws.fp8_scale_buf = new_ptr
 	ws.fp8_scale_bytes = min_bytes
+	if stream != unsafe { nil } {
+		ws.fp8_stream = stream
+	}
 	ws.total_vram_bytes += min_bytes
 	return new_ptr
 }
@@ -204,9 +221,14 @@ fn fp8_resolve_row_scales(d &GpuTensorBuf, n_dim int, mut ws GpuModelWeights, st
 					return s_ptr
 				}
 				s_ptr := ensure_fp8_scale_buf(mut ws, scale_bytes, stream)!
-				ws.fp8_stream = stream
 				if cuda.diff_broadcast_f32(unsafe { &f32(s_ptr) }, s0, i64(n_dim), stream) != 0 {
 					return error('gpu_linear_bf16: diff_broadcast_f32 failed for scalar scale ${key}')
+				}
+				if stream == unsafe { nil } && ws.fp8_stream != unsafe { nil } {
+					rc_def := cuda.stream_synchronize(stream)
+					if rc_def != 0 {
+						return error('gpu_linear_bf16: default stream sync failed after scalar broadcast rc=${rc_def}')
+					}
 				}
 				return s_ptr
 			}

@@ -1119,9 +1119,12 @@ pub fn run_sd35_denoising(pipe &Sd35Pipeline, params &Sd35DenoiseParams) !Sd35De
 				}
 				.dpmpp_2m {
 					x0 := core.convert_pred_to_x0_f64(s64, v1, sigma, .flow)!
-					_ = ms_state.current_order()
+					prev_order := ms_state.current_order()
 					next64 = ms_state.step_f64(s64, x0, math.max(1e-6, 1.0 - sigma),
 						math.max(1e-6, sigma), math.max(1e-6, 1.0 - sigma_next), sigma_next)!
+					if prev_order < 3 && ms_state.current_order() != prev_order + 1 {
+						return error('dpmpp_2m: multistep order failed to advance (${prev_order} -> ${ms_state.current_order()})')
+					}
 				}
 				.unipc {
 					d0 := core.convert_pred_to_x0_f64(s64, v1, sigma, .flow)!

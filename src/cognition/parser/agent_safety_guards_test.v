@@ -196,3 +196,36 @@ fn test_nfa_git_flag_only_and_curl_dangling_x_boundaries() {
 	assert g.evaluate_and_record('s-mut', 'run_command', 'curl -X').kind == .allow
 	assert g.evaluate_and_record('s-mut', 'run_command', 'curl -X POST').rule_id == 'causal_network_taint_then_exfil'
 }
+
+fn test_causal_safety_guard_concurrent_evaluate() {
+	mut g := new_causal_safety_guard()
+	mut g_ptr := &g
+	n_threads := 8
+	per_thread := 64
+	mut threads := []thread bool{cap: n_threads}
+	for tid in 0 .. n_threads {
+		threads << spawn fn [mut g_ptr, tid, per_thread] () bool {
+			sid := 'conc-${tid}'
+			for i := 0; i < per_thread; i++ {
+				if i == 0 {
+					if g_ptr.evaluate_and_record(sid, 'edit_file', '{"p":"x"}').kind != .allow {
+						return false
+					}
+				} else {
+					d := g_ptr.evaluate_and_record(sid, 'apply', '')
+					if d.kind != .deny || d.rule_id != 'causal_edit_then_apply' {
+						return false
+					}
+				}
+			}
+			return true
+		}()
+	}
+	for t in threads {
+		assert t.wait()
+	}
+	g.mu.@lock()
+	session_count := g.sessions.len
+	g.mu.unlock()
+	assert session_count == n_threads
+}

@@ -1073,16 +1073,11 @@ pub fn sd_unet_forward(pipe &SdUnetPipeline, latent []f32, width int, height int
 	return eps_out
 }
 
-// sd_unet_denoise_step_rescaled executes one CFG-guided Euler step with explicit variance rescaling phi.
-pub fn sd_unet_denoise_step_rescaled(pipe &SdUnetPipeline, latent []f32, width int, height int, sigma f32, sigma_next f32, cfg_scale f32, rescale_phi f32, pos_context []f32, pos_ctx_len int, pos_pooled []f32, neg_context []f32, neg_ctx_len int, neg_pooled []f32, micro SdxlMicroCond, lora_units []core.LoraUnit, control_units []core.ControlNetUnit, control_hints [][]f32, hint_h int, hint_w int, step_frac f32) ![]f32 {
-	if !core.is_finite_f32(sigma) || !core.is_finite_f32(sigma_next) || !core.is_finite_f32(cfg_scale) {
-		return error('sd_unet_denoise_step: non-finite sigma or cfg_scale')
+fn sd_unet_eval_guided_f64(pipe &SdUnetPipeline, sample64 []f64, width int, height int, sigma f64, cfg_scale f32, rescale_phi f32, pos_context []f32, pos_ctx_len int, pos_pooled []f32, neg_context []f32, neg_ctx_len int, neg_pooled []f32, micro SdxlMicroCond, lora_units []core.LoraUnit, control_units []core.ControlNetUnit, control_hints [][]f32, hint_h int, hint_w int, step_frac f32) ![]f64 {
+	if !guidance.is_finite_f64(sigma) || !core.is_finite_f32(cfg_scale) {
+		return error('sd_unet_eval_guided_f64: non-finite sigma or cfg_scale')
 	}
 	core.validate_rescale_phi(rescale_phi)!
-	mut sample64 := []f64{len: latent.len}
-	for i, v in latent {
-		sample64[i] = f64(v)
-	}
 	eval_guided := fn [pipe, width, height, cfg_scale, rescale_phi, pos_context, pos_ctx_len, pos_pooled, neg_context, neg_ctx_len, neg_pooled, micro, lora_units, control_units, control_hints, hint_h, hint_w, step_frac] (in64 []f64, sig f64) ![]f64 {
 		mut lat32 := []f32{len: in64.len}
 		for i, v in in64 {
@@ -1109,11 +1104,26 @@ pub fn sd_unet_denoise_step_rescaled(pipe &SdUnetPipeline, latent []f32, width i
 		}
 		return core.cfg_combine_f64(uncond64, cond64, f64(cfg_scale), f64(rescale_phi))
 	}
-	guided := if pipe.edm_precond && sigma > 0.0 {
-		guidance.apply_precond_denoiser_f64(sample64, f64(sigma), 0.5, eval_guided)!
+	return if pipe.edm_precond && sigma > 0.0 {
+		guidance.apply_precond_denoiser_f64(sample64, sigma, 0.5, eval_guided)!
 	} else {
-		eval_guided(sample64, f64(sigma))!
+		eval_guided(sample64, sigma)!
 	}
+}
+
+// sd_unet_denoise_step_rescaled executes one CFG-guided Euler step with explicit variance rescaling phi.
+pub fn sd_unet_denoise_step_rescaled(pipe &SdUnetPipeline, latent []f32, width int, height int, sigma f32, sigma_next f32, cfg_scale f32, rescale_phi f32, pos_context []f32, pos_ctx_len int, pos_pooled []f32, neg_context []f32, neg_ctx_len int, neg_pooled []f32, micro SdxlMicroCond, lora_units []core.LoraUnit, control_units []core.ControlNetUnit, control_hints [][]f32, hint_h int, hint_w int, step_frac f32) ![]f32 {
+	if !core.is_finite_f32(sigma) || !core.is_finite_f32(sigma_next) || !core.is_finite_f32(cfg_scale) {
+		return error('sd_unet_denoise_step: non-finite sigma or cfg_scale')
+	}
+	core.validate_rescale_phi(rescale_phi)!
+	mut sample64 := []f64{len: latent.len}
+	for i, v in latent {
+		sample64[i] = f64(v)
+	}
+	guided := sd_unet_eval_guided_f64(pipe, sample64, width, height, f64(sigma), cfg_scale,
+		rescale_phi, pos_context, pos_ctx_len, pos_pooled, neg_context, neg_ctx_len, neg_pooled,
+		micro, lora_units, control_units, control_hints, hint_h, hint_w, step_frac)!
 	next64 := core.flow_euler_step_f64(sample64, guided, f64(sigma), f64(sigma_next))!
 	mut out := []f32{len: next64.len}
 	for i, v in next64 {
@@ -1223,32 +1233,44 @@ pub fn run_sd_unet_denoising(pipe &SdUnetPipeline, params &SdUnetDenoiseParams) 
 			copy(mut next64, s64)
 			match params.sampler {
 				.heun {
-					copy(mut v2, v1)
 					if sigma_next > 0.0 {
-						c2 := sd_unet_forward(pipe, pred_next32, params.width, params.height,
-							f32(sigma_next), params.pos_context, params.pos_ctx_len,
-							params.pos_pooled, params.micro_cond, params.lora_units,
-							params.control_units, params.control_hints, params.hint_h, params.hint_w, step_frac)!
-						for j, vv in c2 { v2[j] = f64(vv) }
+						for j, pv in pred_next32 {
+							p64[j] = f64(pv)
+						}
+						v2 = sd_unet_eval_guided_f64(pipe, p64, params.width, params.height,
+							f64(f32(sigma_next)), params.cfg_scale, params.rescale_phi,
+							params.pos_context, params.pos_ctx_len, params.pos_pooled,
+							params.neg_context, params.neg_ctx_len, params.neg_pooled,
+							params.micro_cond, params.lora_units, params.control_units,
+							params.control_hints, params.hint_h, params.hint_w, step_frac)!
+					} else {
+						copy(mut v2, v1)
 					}
 					next64 = core.heun_predictor_corrector_step_f64(s64, v1, v2, sigma, sigma_next)!
 				}
 				.dpmpp_2m {
 					x0 := core.convert_pred_to_x0_f64(s64, v1, sigma, .eps)!
-					_ = ms_state.current_order()
+					prev_order := ms_state.current_order()
 					next64 = ms_state.step_f64(s64, x0, 1.0, math.max(1e-6, sigma), 1.0, sigma_next)!
+					if prev_order < 3 && ms_state.current_order() != prev_order + 1 {
+						return error('dpmpp_2m: multistep order failed to advance (${prev_order} -> ${ms_state.current_order()})')
+					}
 				}
 				.unipc {
 					d0 := core.convert_pred_to_x0_f64(s64, v1, sigma, .eps)!
-					copy(mut dn, d0)
 					if sigma_next > 0.0 {
-						c2 := sd_unet_forward(pipe, pred_next32, params.width, params.height,
-							f32(sigma_next), params.pos_context, params.pos_ctx_len,
-							params.pos_pooled, params.micro_cond, params.lora_units,
-							params.control_units, params.control_hints, params.hint_h, params.hint_w, step_frac)!
-						for j, vv in c2 { v2[j] = f64(vv) }
-						for j, pv in pred_next32 { p64[j] = f64(pv) }
+						for j, pv in pred_next32 {
+							p64[j] = f64(pv)
+						}
+						v2 = sd_unet_eval_guided_f64(pipe, p64, params.width, params.height,
+							f64(f32(sigma_next)), params.cfg_scale, params.rescale_phi,
+							params.pos_context, params.pos_ctx_len, params.pos_pooled,
+							params.neg_context, params.neg_ctx_len, params.neg_pooled,
+							params.micro_cond, params.lora_units, params.control_units,
+							params.control_hints, params.hint_h, params.hint_w, step_frac)!
 						dn = core.convert_pred_to_x0_f64(p64, v2, sigma_next, .eps)!
+					} else {
+						copy(mut dn, d0)
 					}
 					prev_arg := if has_prev_d { prev_d } else { empty_f64 }
 					next64 = core.unipc_corrector_step_f64(s64, d0, prev_arg, dn, sigma, sigma_next, prev_sigma)!

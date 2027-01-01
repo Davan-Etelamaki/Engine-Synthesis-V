@@ -3,6 +3,7 @@
 // Invariants: exact analytical entropy/dominance/risk bounds, collision safety, fail-closed validation, <50ms/1000 evals.
 module consensus
 
+import cognition.parser
 import math
 import time
 
@@ -221,4 +222,78 @@ fn test_lexical_consensus_pdf_cjk_unicode_and_ascii_fast_path() {
 	}
 	assert cjk_res.cluster_count == 1
 	assert cjk_res.clusters[0].normalized == '東京 京タ タワ ワー'
+}
+
+fn test_session_growth_tracker_concurrent_record_turn() {
+	mut tracker := new_session_growth_tracker()
+	n_threads := 8
+	per_thread := 64
+	mut threads := []thread bool{cap: n_threads}
+	for tid in 0 .. n_threads {
+		threads << spawn fn [mut tracker, tid, per_thread] () bool {
+			sid := 'sess-${tid}'
+			for _ in 0 .. per_thread {
+				if tracker.record_turn(sid, 100) {
+					return false
+				}
+			}
+			return true
+		}()
+	}
+	for t in threads {
+		assert t.wait()
+	}
+	tracker.mu.@lock()
+	seq := tracker.seq
+	sess_len := tracker.sessions.len
+	tracker.mu.unlock()
+	assert seq == u64(n_threads * per_thread)
+	assert sess_len == n_threads
+	for tid in 0 .. n_threads {
+		sid := 'sess-${tid}'
+		tracker.mu.@lock()
+		tc := (tracker.sessions[sid] or { SessionGrowthEntry{} }).turn_count
+		tracker.mu.unlock()
+		assert tc == per_thread
+	}
+}
+
+fn test_quorum_audit_json_and_fullwidth_boundaries() {
+	// Line 300: each branch of (tval.starts_with('{') || tval.starts_with('[')) triggers JSON validation.
+	res_obj := audit_before_submit_with_reason('ok', [
+		parser.ParsedToolCall{
+			name: 'run'
+			args: {
+				'obj': '{bad'
+			}
+		},
+	], false, 'stop')
+	assert !res_obj.passed
+	assert 'malformed_tool_json_0_obj' in res_obj.failures
+
+	res_arr := audit_before_submit_with_reason('ok', [
+		parser.ParsedToolCall{
+			name: 'run'
+			args: {
+				'arr': '[bad'
+			}
+		},
+	], false, 'stop')
+	assert !res_arr.passed
+	assert 'malformed_tool_json_0_arr' in res_arr.failures
+
+	res_plain := audit_before_submit_with_reason('ok', [
+		parser.ParsedToolCall{
+			name: 'run'
+			args: {
+				'plain': 'hello'
+			}
+		},
+	], false, 'stop')
+	assert res_plain.passed
+
+	// Line 465: exact upper boundary b2 == 0x9E (U+FF5E -> '~'), lower 0x80 -> '`', out-of-range 0x9F unchanged.
+	assert fold_fullwidth_ascii('\xef\xbd\x9e') == '~'
+	assert fold_fullwidth_ascii('\xef\xbd\x80') == '`'
+	assert fold_fullwidth_ascii('\xef\xbd\x9f') == '\xef\xbd\x9f'
 }

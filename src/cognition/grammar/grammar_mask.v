@@ -543,6 +543,383 @@ fn compile_pending_json_mask(ctrl &DynamicTemplateController, vocab []string) Vo
 	return mask
 }
 
+const qwen_xml_outer_tags = ['<tool_call>', '</tool_call>', '<tool_calls>', '</tool_calls>',
+	'<toolcall>', '</toolcall>', '<function_call>', '</function_call>', '<function=', '</function>',
+	'<func=', '</func>']
+
+@[inline]
+fn is_xml_ascii_alnum(b u8) bool {
+	return (b >= `a` && b <= `z`) || (b >= `A` && b <= `Z`) || (b >= `0` && b <= `9`) || b == `_`
+}
+
+fn xml_allowed_tail_after_value(tok string, start int) bool {
+	mut j := start
+	for j < tok.len && dfa.is_json_ws(tok[j]) {
+		j++
+	}
+	if j >= tok.len {
+		return true
+	}
+	rem := tok[j..]
+	if '</parameter>'.starts_with(rem) {
+		return true
+	}
+	if !rem.starts_with('</parameter>') {
+		return false
+	}
+	after := rem[12..].trim_left(' \t\r\n')
+	if after.len == 0 {
+		return true
+	}
+	if '<parameter='.starts_with(after) || after.starts_with('<parameter=') {
+		if after.starts_with('<parameter=') {
+			name_part := after[11..]
+			if gt := name_part.index('>') {
+				return gt > 0 && name_part[gt + 1..].trim_left(' \t\r\n').len == 0
+			}
+		}
+		return true
+	}
+	if '</function>'.starts_with(after) {
+		return true
+	}
+	if !after.starts_with('</function>') {
+		return false
+	}
+	after_fn := after[11..].trim_left(' \t\r\n')
+	if after_fn.len == 0 {
+		return true
+	}
+	if '</tool_call>'.starts_with(after_fn) {
+		return true
+	}
+	if !after_fn.starts_with('</tool_call>') {
+		return false
+	}
+	return after_fn[12..].trim_left(' \t\r\n').len == 0
+}
+
+fn xml_matches_literal_or_close(target string, buf string, has_trailing_ws bool, tok string) bool {
+	if has_trailing_ws && buf.len > 0 {
+		return buf == target && xml_allowed_tail_after_value(tok, 0)
+	}
+	if buf.len > target.len {
+		return false
+	}
+	for k := 0; k < buf.len; k++ {
+		if buf[k] != target[k] {
+			return false
+		}
+	}
+	mut pos := buf.len
+	for i := 0; i < tok.len; i++ {
+		ch := tok[i]
+		if pos == 0 && dfa.is_json_ws(ch) {
+			continue
+		}
+		if pos < target.len {
+			if ch != target[pos] {
+				return false
+			}
+			pos++
+			if pos == target.len {
+				return xml_allowed_tail_after_value(tok, i + 1)
+			}
+		} else {
+			return xml_allowed_tail_after_value(tok, i)
+		}
+	}
+	return true
+}
+
+fn xml_allows_number_tok(init_st &dfa.JsonNumberState, allow_float bool, has_trailing_ws bool, buf_nonempty bool, tok string) bool {
+	if has_trailing_ws && buf_nonempty {
+		return init_st.can_end() && xml_allowed_tail_after_value(tok, 0)
+	}
+	mut st := *init_st
+	for i := 0; i < tok.len; i++ {
+		ok, ended := st.step_byte(tok[i], allow_float)
+		if !ok {
+			return st.can_end() && xml_allowed_tail_after_value(tok, i)
+		}
+		if ended {
+			return xml_allowed_tail_after_value(tok, i)
+		}
+	}
+	return true
+}
+
+fn xml_allows_json_tok(init_fsm &dfa.JsonGrammarFsm, open_ch u8, tok string) bool {
+	mut sub := *init_fsm
+	if sub.complete() {
+		return xml_allowed_tail_after_value(tok, 0)
+	}
+	for i := 0; i < tok.len; i++ {
+		ch := tok[i]
+		if !sub.started {
+			if dfa.is_json_ws(ch) {
+				continue
+			}
+			if ch != open_ch {
+				return false
+			}
+		}
+		if !sub.feed_byte(ch) {
+			return false
+		}
+		if sub.complete() {
+			return xml_allowed_tail_after_value(tok, i + 1)
+		}
+	}
+	return true
+}
+
+fn xml_scan_string_state(s string) (bool, bool, bool, bool, bool, string) {
+	mut d := false
+	mut sg := false
+	mut bt := false
+	mut esc := false
+	mut last_lt := -1
+	for i := 0; i < s.len; i++ {
+		ch := s[i]
+		if esc {
+			esc = false
+			continue
+		}
+		if (d || sg || bt) && ch == `\\` {
+			esc = true
+			continue
+		}
+		if ch == `"` && !sg && !bt {
+			d = !d
+		} else if ch == `\`` && !d && !sg {
+			bt = !bt
+		} else if ch == `'` && !d && !bt {
+			if sg {
+				sg = false
+			} else if i == 0 || !is_xml_ascii_alnum(s[i - 1]) {
+				sg = true
+			}
+		} else if !(d || sg || bt) {
+			if ch == `<` {
+				last_lt = i
+			} else if ch == `>` {
+				last_lt = -1
+			}
+		}
+	}
+	prev_alnum := s.len > 0 && is_xml_ascii_alnum(s[s.len - 1])
+	unclosed := if !(d || sg || bt) && last_lt >= 0 && s.len - last_lt <= 32 {
+		s[last_lt..]
+	} else {
+		''
+	}
+	return d, sg, bt, esc, prev_alnum, unclosed
+}
+
+fn xml_allows_string_tok(init_d bool, init_s bool, init_bt bool, init_esc bool, init_prev_alnum bool, unclosed_tail string, tok string) bool {
+	s := if unclosed_tail.len > 0 { unclosed_tail + tok } else { tok }
+	mut d := init_d
+	mut sg := init_s
+	mut bt := init_bt
+	mut esc := init_esc
+	for i := 0; i < s.len; i++ {
+		ch := s[i]
+		if esc {
+			esc = false
+			continue
+		}
+		if (d || sg || bt) && ch == `\\` {
+			esc = true
+			continue
+		}
+		if ch == `"` && !sg && !bt {
+			d = !d
+			continue
+		}
+		if ch == `\`` && !d && !sg {
+			bt = !bt
+			continue
+		}
+		if ch == `'` && !d && !bt {
+			if sg {
+				sg = false
+			} else {
+				prev_alnum := if i == 0 { init_prev_alnum } else { is_xml_ascii_alnum(s[i - 1]) }
+				if !prev_alnum {
+					sg = true
+				}
+			}
+			continue
+		}
+		if !(d || sg || bt) && ch == `<` {
+			rem := s[i..]
+			for tag in qwen_xml_outer_tags {
+				if rem.starts_with(tag) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+fn xml_token_matches_target(target string, tok string) bool {
+	if tok.len == 0 {
+		return false
+	}
+	mut ti := 0
+	for i := 0; i < tok.len; i++ {
+		ch := tok[i]
+		if ti == 0 && dfa.is_json_ws(ch) {
+			continue
+		}
+		if ti >= target.len {
+			if !dfa.is_json_ws(ch) {
+				return false
+			}
+			continue
+		}
+		if ch != target[ti] {
+			return false
+		}
+		ti++
+	}
+	return true
+}
+
+fn compile_pending_xml_mask(ctrl &DynamicTemplateController, vocab []string) VocabBitmask {
+	mut mask := new_vocab_bitmask(vocab.len)
+	if ctrl.complete {
+		return mask
+	}
+	mut raw_targets := []string{}
+	if !ctrl.prefix_emitted && ctrl.active_prefix.len > 0 {
+		raw_targets << ctrl.active_prefix
+	} else if ctrl.field_idx >= 0 && ctrl.field_idx < ctrl.active_fields.len {
+		f := ctrl.active_fields[ctrl.field_idx]
+		if f.required || f.is_const() {
+			raw_targets << '<parameter=${f.name}>\n'
+		} else {
+			for i := ctrl.field_idx; i < ctrl.active_fields.len; i++ {
+				opt_f := ctrl.active_fields[i]
+				if opt_f.name !in ctrl.emitted_fields {
+					raw_targets << '<parameter=${opt_f.name}>\n'
+				}
+			}
+			if ctrl.suffix_consumed < ctrl.active_suffix.len {
+				raw_targets << ctrl.active_suffix[ctrl.suffix_consumed..]
+			}
+		}
+	} else if ctrl.suffix_consumed < ctrl.active_suffix.len {
+		raw_targets << ctrl.active_suffix[ctrl.suffix_consumed..]
+	}
+	pre_trim := ctrl.pre_emitted_buf.trim_left(' \t\r\n')
+	mut targets := []string{cap: raw_targets.len}
+	for t in raw_targets {
+		if pre_trim.len == 0 {
+			targets << t
+		} else if t.starts_with(pre_trim) {
+			targets << t[pre_trim.len..]
+		}
+	}
+	for id, tok in vocab {
+		if tok.len == 0 {
+			continue
+		}
+		for t in targets {
+			if xml_token_matches_target(t, tok) {
+				mask.set_allowed(id)
+				break
+			}
+		}
+	}
+	return mask
+}
+
+fn compile_qwen_xml_mask(ctrl &DynamicTemplateController, vocab []string) VocabBitmask {
+	if ctrl.complete || !ctrl.awaiting_value {
+		return compile_pending_xml_mask(ctrl, vocab)
+	}
+	f := ctrl.current_field() or { return compile_pending_xml_mask(ctrl, vocab) }
+	mut mask := new_vocab_bitmask(vocab.len)
+	trimmed_all := ctrl.value_buf.trim_space()
+	trimmed_left := ctrl.value_buf.trim_left(' \t\r\n')
+	has_trailing_ws := ctrl.value_buf.len > ctrl.value_buf.trim_right(' \t\r\n').len
+	num_buf := if has_trailing_ws && trimmed_all.len > 0 { trimmed_all } else { trimmed_left }
+	allow_float := f.field_type == 'number'
+	init_num, num_ok := if f.field_type == 'integer' || f.field_type == 'number' {
+		dfa.parse_json_number_state(num_buf, allow_float)
+	} else {
+		dfa.JsonNumberState{}, true
+	}
+	mut init_json_fsm := dfa.new_json_grammar_fsm()
+	mut json_ok := true
+	if f.field_type == 'array' || f.field_type == 'object' {
+		if trimmed_left.len > 0 {
+			json_ok = init_json_fsm.feed_str(trimmed_left)
+		}
+	}
+	in_d, in_s, in_bt, esc, prev_alnum, unclosed_tail := if f.enum_values.len == 0
+		&& f.field_type !in ['integer', 'number', 'boolean', 'null', 'array', 'object'] {
+		xml_scan_string_state(ctrl.value_buf)
+	} else {
+		false, false, false, false, false, ''
+	}
+	is_enum := f.enum_values.len > 0
+	for id, tok in vocab {
+		if tok.len == 0 {
+			continue
+		}
+		mut ok := false
+		if is_enum {
+			for ev in f.enum_values {
+				if xml_matches_literal_or_close(ev, num_buf, has_trailing_ws, tok) {
+					ok = true
+					break
+				}
+			}
+		} else {
+			ok = match f.field_type {
+				'string' {
+					xml_allows_string_tok(in_d, in_s, in_bt, esc, prev_alnum, unclosed_tail, tok)
+				}
+				'integer' {
+					num_ok
+						&& xml_allows_number_tok(&init_num, false, has_trailing_ws, trimmed_all.len > 0, tok)
+				}
+				'number' {
+					num_ok
+						&& xml_allows_number_tok(&init_num, true, has_trailing_ws, trimmed_all.len > 0, tok)
+				}
+				'boolean' {
+					xml_matches_literal_or_close('true', num_buf, has_trailing_ws, tok)
+						|| xml_matches_literal_or_close('false', num_buf, has_trailing_ws, tok)
+				}
+				'null' {
+					xml_matches_literal_or_close('null', num_buf, has_trailing_ws, tok)
+				}
+				'array' {
+					json_ok && xml_allows_json_tok(&init_json_fsm, `[`, tok)
+				}
+				'object' {
+					json_ok && xml_allows_json_tok(&init_json_fsm, `{`, tok)
+				}
+				else {
+					xml_allows_string_tok(in_d, in_s, in_bt, esc, prev_alnum, unclosed_tail, tok)
+				}
+			}
+			if !ok && f.nullable {
+				ok = xml_matches_literal_or_close('null', num_buf, has_trailing_ws, tok)
+			}
+		}
+		if ok {
+			mask.set_allowed(id)
+		}
+	}
+	return mask
+}
+
 // compile_template_mask builds a VocabBitmask constrained by the active DynamicTemplateController
 // field type and closing boundaries, with all value_buf state hoisted outside the vocab loop.
 pub fn compile_template_mask(ctrl &DynamicTemplateController, fsm &dfa.JsonGrammarFsm, vocab []string) VocabBitmask {
@@ -559,13 +936,7 @@ pub fn compile_template_mask(ctrl &DynamicTemplateController, fsm &dfa.JsonGramm
 		return all
 	}
 	if ctrl.active_syntax == .qwen_xml {
-		mut all := new_vocab_bitmask(vocab.len)
-		for id, tok in vocab {
-			if tok.len > 0 {
-				all.set_allowed(id)
-			}
-		}
-		return all
+		return compile_qwen_xml_mask(ctrl, vocab)
 	}
 	if !ctrl.awaiting_value {
 		if ctrl.awaiting_optional_key || !ctrl.complete {

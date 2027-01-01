@@ -76,7 +76,6 @@ fn new_disk_race_fixture(tag string, pool_pages int, num_prefix_pages int, page_
 	pt.max_ram_bytes = 0
 	st := store.new_mmap_store('', 1024)
 	mut sa := new_scheduler(cs, unsafe { &st }, &pt)
-	sa.set_dry_run_accept_cap(0)
 	sa.gdn_milestones.attach_disk_tier(&disk)
 
 	prefix := race_test_prompt(700, num_prefix_pages * page_size)
@@ -407,7 +406,6 @@ fn test_prefix_restore_pages_failure_after_milestone_keeps_prefix_synced_zero() 
 		mut pt := kv_core.new_page_table(8, 16, false, false)
 		mut st := store.new_mmap_store('', 1024)
 		mut sa := new_scheduler(cs, unsafe { &st }, &pt)
-		sa.set_dry_run_accept_cap(0)
 		base_pages := pt.free_list.len
 
 		mut c := &RaceHookCounters{}

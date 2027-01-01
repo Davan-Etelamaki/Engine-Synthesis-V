@@ -51,27 +51,28 @@ fn gr_vram_free() u64 {
 // cudaMemGetInfo() dips (e.g. shared-GPU desktop compositor jitter), confirm a
 // real persistent leak by running `probe` twice and failing if both deltas < 0.
 fn gr_assert_no_vram_leak(label string, free_before u64, probe fn ()) {
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	// Capture live diffusion workspace/handle counters after callers' per-test
 	// allocations settle; both counters must stay bounded (no monotonic growth).
 	ws_before := cuda.es_diff_live_workspace_bytes(unsafe { nil })
 	handles_before := cuda.es_diff_live_lt_handle_count(unsafe { nil })
 	free_after := gr_vram_free()
-	if free_after >= free_before {
-		return
-	}
-	mut prev := free_after
-	mut ds := []i64{cap: 2}
-	for _ in 0 .. 2 {
-		probe()
-		cur := gr_vram_free()
-		ds << i64(cur) - i64(prev)
-		prev = cur
+	if free_after < free_before {
+		mut prev := free_after
+		mut ds := []i64{cap: 2}
+		for _ in 0 .. 2 {
+			probe()
+			cur := gr_vram_free()
+			ds << i64(cur) - i64(prev)
+			prev = cur
+		}
+		net_delta := i64(prev) - i64(free_after)
+		assert net_delta >= 0 && ds[1] >= 0, '${label}: before=${free_before} after=${prev} net_delta=${net_delta} confirm_deltas=${ds}'
 	}
 	ws_after := cuda.es_diff_live_workspace_bytes(unsafe { nil })
 	handles_after := cuda.es_diff_live_lt_handle_count(unsafe { nil })
 	assert ws_after <= ws_before, '${label}: workspace grew ${ws_before} -> ${ws_after}'
 	assert handles_after <= handles_before, '${label}: cuBLASLt handles grew ${handles_before} -> ${handles_after}'
-	assert !(ds[0] < 0 && ds[1] < 0), '${label}: before=${free_before} after=${free_after} confirm_deltas=${ds}'
 }
 
 fn gr_cpu_bf16_round(v f64) f64 {
@@ -1299,13 +1300,19 @@ fn test_gpu_svdquant_quant_act_w4_parity_and_guards() {
 		x_bytes := u64(rows * k_dim * 2)
 		p_bytes := u64(rows * (k_dim / 2))
 		s_bytes := u64(rows * num_groups * 4)
-		d_x := gr_alloc(x_bytes)
-		d_p := gr_alloc(p_bytes)
-		d_s := gr_alloc(s_bytes)
+		mut d_x := gr_alloc(x_bytes)
+		mut d_p := gr_alloc(p_bytes)
+		mut d_s := gr_alloc(s_bytes)
 		defer {
-			cuda.free_device(d_x)
-			cuda.free_device(d_p)
-			cuda.free_device(d_s)
+			if d_x != unsafe { nil } {
+				cuda.free_device(d_x)
+			}
+			if d_p != unsafe { nil } {
+				cuda.free_device(d_p)
+			}
+			if d_s != unsafe { nil } {
+				cuda.free_device(d_s)
+			}
 		}
 		gr_h2d(d_x, h_x.data, x_bytes, stream)
 		rc_qa := cuda.diff_svdquant_quant_act_w4(d_x, unsafe { &u8(d_p) }, unsafe { &f32(d_s) },
@@ -1346,8 +1353,11 @@ fn test_gpu_svdquant_quant_act_w4_parity_and_guards() {
 		}
 		assert cuda.stream_synchronize(stream) == 0
 		cuda.free_device(d_x)
+		d_x = unsafe { nil }
 		cuda.free_device(d_p)
+		d_p = unsafe { nil }
 		cuda.free_device(d_s)
+		d_s = unsafe { nil }
 		gr_assert_no_vram_leak('svdquant_quant_act_w4 VRAM leak', free_before, fn [stream, x_bytes, p_bytes, s_bytes, rows, k_dim, group_size] () {
 			px := gr_alloc(x_bytes)
 			pp := gr_alloc(p_bytes)

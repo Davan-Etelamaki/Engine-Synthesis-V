@@ -13,6 +13,7 @@ import time
 
 const vcov_cache_max_files = 512
 const vcov_cache_target_files = 384
+const vcov_cache_keep_per_slug = 2
 const pass_cache_max_files = 4000
 const pass_cache_target_files = 3000
 
@@ -34,13 +35,36 @@ fn pass_cache_reads_disabled(cfg RunnerConfig) bool {
 			return true
 		}
 	}
-	if cov := os.getenv_opt('ES_COV_TRACE_FILE') {
-		if cov.trim_space().len > 0 {
+	return false
+}
+
+fn job_pass_cache_reads_disabled(cfg RunnerConfig, job_files []string) bool {
+	if pass_cache_reads_disabled(cfg) {
+		return true
+	}
+	cov_set := if cov := os.getenv_opt('ES_COV_TRACE_FILE') {
+		cov.trim_space().len > 0
+	} else {
+		false
+	}
+	beh_set := if beh := os.getenv_opt('ESV_BEHAVIORAL_RECEIPT_DIR') {
+		beh.trim_space().len > 0
+	} else {
+		false
+	}
+	if !cov_set && !beh_set {
+		return false
+	}
+	if job_files.len == 0 {
+		return true
+	}
+	for rel in job_files {
+		path := if os.is_abs_path(rel) { rel } else { os.join_path(cfg.repo, rel) }
+		content := os.read_file(path) or { return true }
+		if cov_set && content.contains('ES_COV_TRACE_FILE') {
 			return true
 		}
-	}
-	if beh := os.getenv_opt('ESV_BEHAVIORAL_RECEIPT_DIR') {
-		if beh.trim_space().len > 0 {
+		if beh_set && content.contains('ESV_BEHAVIORAL_RECEIPT_DIR') {
 			return true
 		}
 	}
@@ -405,24 +429,114 @@ fn write_vcov_cache_tsv(cache_path string, hits []string, pts []string, funcs []
 	}
 }
 
+fn job_source_files(job TestJob) []string {
+	if job.bundle_files.len > 0 {
+		return job.bundle_files
+	}
+	if job.tfile.len > 0 && !job.tfile.contains('(') {
+		return [job.tfile]
+	}
+	return []string{}
+}
+
+fn is_ascii_hex_str(s string) bool {
+	if s.len == 0 {
+		return false
+	}
+	for b in s {
+		is_dig := b >= `0` && b <= `9`
+		is_lo := b >= `a` && b <= `f`
+		is_hi := b >= `A` && b <= `F`
+		if !is_dig && !is_lo && !is_hi {
+			return false
+		}
+	}
+	return true
+}
+
+fn vcov_cache_slug(name string) string {
+	if !name.ends_with('.tsv') {
+		return ''
+	}
+	stem := name[..name.len - 4]
+	dot := stem.last_index('.') or { return '' }
+	if dot <= 0 {
+		return ''
+	}
+	hash := stem[dot + 1..]
+	if hash.len < 8 || !is_ascii_hex_str(hash) {
+		return ''
+	}
+	return stem[..dot]
+}
+
 fn prune_vcov_cache(cache_dir string) {
 	entries := os.ls(cache_dir) or { return }
-	mut items := []CacheEntry{cap: entries.len}
+	mut by_slug := map[string][]CacheEntry{}
+	mut ungrouped := []CacheEntry{}
 	for name in entries {
 		if !name.ends_with('.tsv') || name.starts_with('.timings') || name.contains('.tmp.') {
 			continue
 		}
 		full := os.join_path(cache_dir, name)
-		items << CacheEntry{
+		entry := CacheEntry{
 			path:  full
 			size:  os.file_size(full)
 			mtime: os.file_last_mod_unix(full)
+		}
+		slug := vcov_cache_slug(name)
+		if slug.len > 0 {
+			mut arr := by_slug[slug].clone()
+			arr << entry
+			by_slug[slug] = arr
+		} else {
+			ungrouped << entry
+		}
+	}
+	mut items := []CacheEntry{cap: ungrouped.len + by_slug.len * vcov_cache_keep_per_slug}
+	for it in ungrouped {
+		items << it
+	}
+	for slug, _ in by_slug {
+		mut group := by_slug[slug].clone()
+		group.sort_with_compare(fn (a &CacheEntry, b &CacheEntry) int {
+			if a.mtime != b.mtime {
+				return if a.mtime > b.mtime { -1 } else { 1 }
+			}
+			if a.path > b.path {
+				return -1
+			}
+			if a.path < b.path {
+				return 1
+			}
+			return 0
+		})
+		for i, it in group {
+			if i < vcov_cache_keep_per_slug {
+				items << it
+			} else {
+				os.rm(it.path) or {
+					items << it
+					continue
+				}
+			}
 		}
 	}
 	if items.len <= vcov_cache_max_files {
 		return
 	}
-	items.sort(a.mtime < b.mtime)
+	items.sort_with_compare(fn (a &CacheEntry, b &CacheEntry) int {
+		if a.mtime != b.mtime {
+			return if a.mtime < b.mtime { -1 } else { 1 }
+		}
+		if a.path < b.path {
+			return -1
+		}
+		if a.path > b.path {
+			return 1
+		}
+		return 0
+	})
 	mut rem := items.len
 	for it in items {
 		if rem <= vcov_cache_target_files {

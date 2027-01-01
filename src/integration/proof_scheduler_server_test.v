@@ -53,7 +53,6 @@ fn cov3_make_scheduler(num_pages int, page_size int, max_batch int) (&config.Con
 	mut st := draft_store.new_mmap_store('', 4096)
 	mut pt := kv_core.new_page_table(num_pages, page_size, true, true)
 	mut sched := sched_core.new_scheduler(cs, &st, &pt)
-	sched.set_dry_run_accept_cap(0)
 	return cs, &st, &pt, sched
 }
 

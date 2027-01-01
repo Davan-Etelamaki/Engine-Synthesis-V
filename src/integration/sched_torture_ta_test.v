@@ -191,7 +191,6 @@ fn reference_stream() []u32 {
 	mut st := store.new_mmap_store('', 1024)
 	mut sa := sched_core.new_scheduler(cs, unsafe { &st }, &pt)
 	sa.set_forward_fn(sta_helper_sched_default_forward)
-	sa.set_dry_run_accept_cap(0)
 	req := sched_core.SubmitReq{
 		prompt_tokens:  ta_prompt.clone()
 		max_new_tokens: ta_new_tokens
@@ -265,7 +264,6 @@ fn run_tier(tier int, ref []u32, reports chan TaReport) {
 	mut st := store.new_mmap_store('', 1024)
 	mut sa := sched_core.new_scheduler(cs, unsafe { &st }, &pt)
 	sa.set_forward_fn(sta_helper_sched_default_forward)
-	sa.set_dry_run_accept_cap(0)
 	mut o := sched_core.new_owner_loop(&sa, .serial)
 	o.start()
 	wf := &WFlag{}
@@ -305,7 +303,6 @@ fn run_cancel_storm(ref []u32, reports chan TaReport) {
 	mut st := store.new_mmap_store('', 1024)
 	mut sa := sched_core.new_scheduler(cs, unsafe { &st }, &pt)
 	sa.set_forward_fn(sta_helper_sched_default_forward)
-	sa.set_dry_run_accept_cap(0)
 	mut o := sched_core.new_owner_loop(&sa, .serial)
 	o.start()
 	wf := &WFlag{}
@@ -361,7 +358,6 @@ fn run_shutdown_under_load(reports chan TaReport) {
 	mut st := store.new_mmap_store('', 1024)
 	mut sa := sched_core.new_scheduler(cs, unsafe { &st }, &pt)
 	sa.set_forward_fn(sta_helper_sched_default_forward)
-	sa.set_dry_run_accept_cap(0)
 	mut o := sched_core.new_owner_loop(&sa, .serial)
 	o.start()
 	wf := &WFlag{}
@@ -631,7 +627,6 @@ fn test_d12_05_snapshot_split_failure_reclaim_and_stalled_client_backpressure() 
 	mut pt := kv_core.new_page_table(pool_pages, page_size, false, false)
 	mut sched := sched_core.new_scheduler(cs, unsafe { &st }, &pt)
 	sched.set_forward_fn(sta_helper_sched_default_forward)
-	sched.set_dry_run_accept_cap(0)
 
 	// Sabotaged milestone hook: succeeds on 1st checkpoint, FAILS on 2nd checkpoint (split failure).
 	mut snap_calls := 0
@@ -687,7 +682,6 @@ fn test_d12_05_snapshot_split_failure_reclaim_and_stalled_client_backpressure() 
 	mut st2 := store.new_mmap_store('', 1024)
 	mut sched2 := sched_core.new_scheduler(cs2, unsafe { &st2 }, &pt2)
 	sched2.set_forward_fn(sta_helper_sched_default_forward)
-	sched2.set_dry_run_accept_cap(0)
 	mut lp := sched_core.new_owner_loop(&sched2, .serial)
 	lp.start()
 
@@ -745,7 +739,6 @@ fn test_d8_04_owner_loop_priority_and_inline_control_under_load() {
 	mut st := store.new_mmap_store('', 1024)
 	mut sched := sched_core.new_scheduler(cs, unsafe { &st }, &pt)
 	sched.set_forward_fn(sta_helper_sched_default_forward)
-	sched.set_dry_run_accept_cap(0)
 	mut lp := sched_core.new_owner_loop(&sched, .serial)
 	lp.start()
 

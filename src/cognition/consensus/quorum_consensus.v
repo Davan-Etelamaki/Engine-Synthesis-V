@@ -578,7 +578,7 @@ pub mut:
 	min_turns    int = 4
 	sessions     map[string]SessionGrowthEntry
 mut:
-	mu  &sync.Mutex
+	mu  &sync.Mutex = sync.new_mutex()
 	seq u64
 }
 
@@ -598,7 +598,7 @@ pub fn (mut t SessionGrowthTracker) record_turn(session_id string, prompt_tokens
 		return false
 	}
 	if t.mu == unsafe { nil } {
-		t.mu = sync.new_mutex()
+		panic('SessionGrowthTracker.mu is nil; construct via new_session_growth_tracker()')
 	}
 	t.mu.@lock()
 	defer {

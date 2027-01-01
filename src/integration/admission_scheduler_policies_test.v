@@ -501,7 +501,6 @@ fn test_d8_01_overlap_scheduler_and_round_runner_invariants() {
 	mut ms := store.new_mmap_store('', 1024)
 	mut sched := core.new_scheduler(cs, unsafe { &ms }, &pt)
 	sched.set_forward_fn(helper_sched_default_forward)
-	sched.set_dry_run_accept_cap(0)
 	mut lp := core.new_owner_loop(&sched, .serial)
 	lp.start()
 	ack := lp.submit_ack(core.SubmitReq{
@@ -597,7 +596,6 @@ fn test_d8_03_side_lane_borrow_preemption_and_sabotage() {
 	mut ms := store.new_mmap_store('', 1024)
 	mut sa := core.new_scheduler(cs, unsafe { &ms }, &pt)
 	sa.set_forward_fn(helper_sched_default_forward)
-	sa.set_dry_run_accept_cap(0)
 
 	owner_id := sa.submit_request(core.SubmitReq{
 		prompt_tokens:  [u32(10), 20, 30, 40, 50, 60]
@@ -718,7 +716,6 @@ fn test_d8_04_priority_lanes_cancel_pruning_affinity_and_inline_control_jobs() {
 	mut ms := store.new_mmap_store('', 1024)
 	mut sched := core.new_scheduler(cs, unsafe { &ms }, &pt)
 	sched.set_forward_fn(helper_sched_default_forward)
-	sched.set_dry_run_accept_cap(0)
 	mut lp := core.new_owner_loop(&sched, .serial)
 	lp.start()
 
@@ -844,7 +841,6 @@ fn test_d10_02_per_kernel_coverage_nvtx_and_stage_profiler() {
 	mut ms := store.new_mmap_store('', 1024)
 	mut sa := core.new_scheduler(cs, unsafe { &ms }, &pt)
 	sa.set_forward_fn(helper_sched_default_forward)
-	sa.set_dry_run_accept_cap(0)
 	_ = sa.submit_request(core.SubmitReq{ prompt_tokens: [u32(1), 2, 3, 4], max_new_tokens: 3 }) or { panic(err) }
 	for _ in 0 .. 10 {
 		if sa.jobs.len == 0 {
@@ -889,7 +885,6 @@ fn test_d12_05_spec_dist_gate_split_failure_and_stalled_client() {
 	mut ms := store.new_mmap_store('', 1024)
 	mut sa := core.new_scheduler(cs, unsafe { &ms }, &pt)
 	sa.set_forward_fn(helper_sched_default_forward)
-	sa.set_dry_run_accept_cap(0)
 	mut snap_calls := 0
 	snap_p := &snap_calls
 	sa.set_milestone_hooks(fn [snap_p] (slot int, gdn_ptr voidptr, ple_ptr voidptr) !([]i64, int) {
@@ -920,7 +915,6 @@ fn test_d12_05_spec_dist_gate_split_failure_and_stalled_client() {
 	mut ms2 := store.new_mmap_store('', 1024)
 	mut sa2 := core.new_scheduler(cs2, unsafe { &ms2 }, &pt2)
 	sa2.set_forward_fn(helper_sched_default_forward)
-	sa2.set_dry_run_accept_cap(0)
 	mut lp := core.new_owner_loop(&sa2, .serial)
 	lp.start()
 	_ = lp.submit_ack(core.SubmitReq{ prompt_tokens: [u32(1), 2, 3], max_new_tokens: 320 }) or { panic(err) }

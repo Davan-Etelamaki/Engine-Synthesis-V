@@ -50,7 +50,6 @@ pub fn (mut s Scheduler) sync_runtime_knobs(cfg config.RuntimeConfig) {
 		s.spec_ctrl.spec_armed = has_dflash_cfg || has_mtp_cfg
 	}
 	s.spec_ctrl.awq_mtp_active = detect_awq_quant_config(cfg.model_dir)
-	s.set_dry_run_accept_cap(spec_max_w)
 }
 
 pub fn (mut s Scheduler) submit_request(req SubmitReq) !int {

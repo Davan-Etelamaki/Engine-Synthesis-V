@@ -1176,9 +1176,7 @@ fn (mut g CausalSafetyGuard) ensure_guard_init_unlocked() {
 // so g.mu is non-nil prior to sharing across threads.
 fn (mut g CausalSafetyGuard) ensure_guard_init() {
 	if g.mu == unsafe { nil } {
-		g.mu = sync.new_mutex()
-		g.ensure_guard_init_unlocked()
-		return
+		panic('CausalSafetyGuard.mu is nil; construct via new_causal_safety_guard()')
 	}
 	g.mu.@lock()
 	g.ensure_guard_init_unlocked()
@@ -1240,7 +1238,7 @@ fn (mut g CausalSafetyGuard) disarm_session_unlocked(sid string, arm CausalArmKi
 // caller session's causal arm state under g.mu.
 pub fn (mut g CausalSafetyGuard) evaluate_and_record(session_id string, tool_name string, args_or_cmd string) CausalDecision {
 	if g.mu == unsafe { nil } {
-		g.mu = sync.new_mutex()
+		panic('CausalSafetyGuard.mu is nil; construct via new_causal_safety_guard()')
 	}
 	sid := if session_id.trim_space().len > 0 { session_id.trim_space() } else { 'default' }
 	tool := tool_name.trim_space().to_lower()

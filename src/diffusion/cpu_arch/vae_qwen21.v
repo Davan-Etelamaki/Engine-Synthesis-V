@@ -938,8 +938,11 @@ pub fn vae_decode_nchw_single(v &Qwen21Vae, latent []f32, lw int, lh int) !([]f3
 	return out, w, h
 }
 
-pub fn tile_axis_starts(total int, tile int, overlap int) []int {
-	if tile <= 0 || total <= tile {
+pub fn tile_axis_starts_checked(total int, tile int, overlap int) ![]int {
+	if tile <= 0 || overlap < 0 || overlap >= tile {
+		return error('tile_axis_starts: invalid tile=${tile} overlap=${overlap} (require tile > 0 and 0 <= overlap < tile)')
+	}
+	if total <= tile {
 		return [0]
 	}
 	stride := tile - overlap
@@ -954,6 +957,13 @@ pub fn tile_axis_starts(total int, tile int, overlap int) []int {
 		pos += stride
 	}
 	return starts
+}
+
+pub fn tile_axis_starts(total int, tile int, overlap int) []int {
+	if tile <= 0 {
+		return [0]
+	}
+	return tile_axis_starts_checked(total, tile, overlap) or { panic(err.msg()) }
 }
 
 pub fn tile_overlaps_for_index(idx int, starts []int, tile_len int) (int, int) {
@@ -1013,7 +1023,13 @@ pub fn crop_nchw(src []f32, c int, h int, w int, y0 int, x0 int, th int, tw int)
 
 fn encode_nchw_tiled(v &Qwen21Vae, nchw []f32, h int, w int, tile_px int, overlap_px int) !([]f32, int, int) {
 	sf := v.cfg.scale_factor_spatial
-	if tile_px <= 0 || (w <= tile_px && h <= tile_px) {
+	if tile_px <= 0 {
+		return vae_encode_nchw_single(v, nchw, h, w)
+	}
+	if overlap_px < 0 || overlap_px >= tile_px {
+		return error('vae encode: invalid tile_size=${tile_px} overlap=${overlap_px} (require 0 <= overlap < tile_size)')
+	}
+	if w <= tile_px && h <= tile_px {
 		return vae_encode_nchw_single(v, nchw, h, w)
 	}
 	if tile_px % sf != 0 || overlap_px % sf != 0 {
@@ -1021,8 +1037,8 @@ fn encode_nchw_tiled(v &Qwen21Vae, nchw []f32, h int, w int, tile_px int, overla
 	}
 	tw := if tile_px < w { tile_px } else { w }
 	th := if tile_px < h { tile_px } else { h }
-	xs := tile_axis_starts(w, tw, overlap_px)
-	ys := tile_axis_starts(h, th, overlap_px)
+	xs := if w <= tw { [0] } else { tile_axis_starts_checked(w, tw, overlap_px)! }
+	ys := if h <= th { [0] } else { tile_axis_starts_checked(h, th, overlap_px)! }
 	lw := w / sf
 	lh := h / sf
 	c := v.cfg.z_dim
@@ -1069,13 +1085,19 @@ fn encode_nchw_tiled(v &Qwen21Vae, nchw []f32, h int, w int, tile_px int, overla
 
 fn decode_nchw_tiled(v &Qwen21Vae, latent []f32, lw int, lh int, tile_lat int, overlap_lat int) !([]f32, int, int) {
 	sf := v.cfg.scale_factor_spatial
-	if tile_lat <= 0 || (lw <= tile_lat && lh <= tile_lat) {
+	if tile_lat <= 0 {
+		return vae_decode_nchw_single(v, latent, lw, lh)
+	}
+	if overlap_lat < 0 || overlap_lat >= tile_lat {
+		return error('vae decode: invalid tile_lat=${tile_lat} overlap_lat=${overlap_lat} (require 0 <= overlap_lat < tile_lat)')
+	}
+	if lw <= tile_lat && lh <= tile_lat {
 		return vae_decode_nchw_single(v, latent, lw, lh)
 	}
 	ltw := if tile_lat < lw { tile_lat } else { lw }
 	lth := if tile_lat < lh { tile_lat } else { lh }
-	xs := tile_axis_starts(lw, ltw, overlap_lat)
-	ys := tile_axis_starts(lh, lth, overlap_lat)
+	xs := if lw <= ltw { [0] } else { tile_axis_starts_checked(lw, ltw, overlap_lat)! }
+	ys := if lh <= lth { [0] } else { tile_axis_starts_checked(lh, lth, overlap_lat)! }
 	w := lw * sf
 	h := lh * sf
 	c := v.cfg.out_channels
@@ -1202,9 +1224,12 @@ pub fn (v &Qwen21Vae) decode(latent []f32, latent_w int, latent_h int, output_ch
 		return error('vae decode latent len mismatch: got ${latent.len}, expected ${v.cfg.z_dim * latent_w * latent_h}')
 	}
 	cpu_arch_te.assert_all_finite_f32(latent, 'vae_decode_input_latent')!
+	if v.tile_overlap < 0 {
+		return error('vae decode: negative tile_overlap=${v.tile_overlap}')
+	}
 	sf := v.cfg.scale_factor_spatial
 	tile_lat := if v.tile_size > 0 { v.tile_size / sf } else { 0 }
-	ov_lat := if v.tile_overlap > 0 { v.tile_overlap / sf } else { 0 }
+	ov_lat := v.tile_overlap / sf
 	nchw, w, h := decode_nchw_tiled(v, latent, latent_w, latent_h, tile_lat, ov_lat)!
 	return nchw_f32_to_pixels_u8(nchw, w, h, v.cfg.out_channels, output_channels)
 }

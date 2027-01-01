@@ -58,7 +58,6 @@ SEED=42
 OUT_FILE="/tmp/esv_mutation_report.jsonl"
 TIMEOUT_SEC=28
 MAX_FALLBACK_TESTS=6
-AFFECTED_TESTS=0
 COVERAGE_FILE=""
 OP_MODE="all"
 IMPACT_RANK=0
@@ -87,7 +86,6 @@ Options:
   --seed <S>           Deterministic shuffle seed (default: 42).
   --out <path>         JSONL output path (default: /tmp/esv_mutation_report.jsonl).
   --timeout <sec>      Per-mutant test timeout in seconds (default: 28; +2s kill grace <= 30s).
-  --affected-tests     Prefer solution_graph --affected-tests when available.
   --coverage <path>    Restrict mutation sites to covered lines (LCOV SF:/DA: or TSV file\tline).
   --operators <mode>   all (default) or selective4 (ERR_GUARD, ROR, LCR, AOR).
   --impact-rank        Rank mutants by fault impact (ERR_GUARD > ROR > LCR > AOR) before limit.
@@ -279,10 +277,6 @@ while [[ $# -gt 0 ]]; do
             [[ -n "${2:-}" ]] || { echo "FATAL: --timeout requires seconds" >&2; exit 2; }
             TIMEOUT_SEC="${2}"
             shift 2
-            ;;
-        --affected-tests)
-            AFFECTED_TESTS=1
-            shift
             ;;
         --coverage)
             [[ -n "${2:-}" ]] || { echo "FATAL: --coverage requires a path" >&2; exit 2; }

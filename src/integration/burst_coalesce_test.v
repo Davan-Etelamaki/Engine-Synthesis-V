@@ -35,7 +35,6 @@ fn test_owner_loop_idle_burst_coalesce() {
 	mut ms := store.new_mmap_store('', 4096)
 	mut pt := kv_core.new_page_table(64, 16, true, true)
 	mut sched := sched_core.new_scheduler(cs, &ms, &pt)
-	sched.set_dry_run_accept_cap(0)
 	mut lp := sched_core.new_owner_loop(&sched, .continuous)
 
 	mut first_batch := i64(0)
@@ -106,7 +105,6 @@ fn test_owner_loop_idle_burst_coalesce() {
 	// coalesce into Pass 1 (Pass 1 admits solo request == 1).
 	mut pt_delayed := kv_core.new_page_table(64, 16, true, true)
 	mut sched_delayed := sched_core.new_scheduler(cs, &ms, &pt_delayed)
-	sched_delayed.set_dry_run_accept_cap(0)
 	mut lp_delayed := sched_core.new_owner_loop(&sched_delayed, .continuous)
 	mut first_batch_delayed := i64(0)
 	first_delayed_ptr := &first_batch_delayed

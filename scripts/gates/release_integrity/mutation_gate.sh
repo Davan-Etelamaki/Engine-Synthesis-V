@@ -30,7 +30,6 @@ MAX_TARGETS=4
 MAX_PARALLEL_TARGETS="${ESV_MAX_TOTAL_JOBS:-4}"
 if [[ ! "${MAX_PARALLEL_TARGETS}" =~ ^[0-9]+$ || "${MAX_PARALLEL_TARGETS}" -lt 1 ]]; then MAX_PARALLEL_TARGETS=2; fi
 if (( MAX_PARALLEL_TARGETS > 4 )); then MAX_PARALLEL_TARGETS=4; fi
-AFFECTED_TESTS_MODE=0
 PER_MUTANT_TIMEOUT=28
 GATE_TIMEOUT_SEC=45
 SEED=42
@@ -128,10 +127,6 @@ while [[ $# -gt 0 ]]; do
             [[ -n "${2:-}" ]] || { echo "FATAL: --seed requires a value" >&2; exit 2; }
             SEED="$2"
             shift 2
-            ;;
-        --affected-tests)
-            AFFECTED_TESTS_MODE=1
-            shift
             ;;
         --self-test)
             SELF_TEST=1
@@ -536,7 +531,7 @@ _run_gate_targets() {
             if declare -F prefer_diff_target_sha >/dev/null 2>&1 && _t_dsha="$(prefer_diff_target_sha "${root}" "${t}")" && [[ -n "${_t_dsha}" ]]; then
                 t_hash="$(
                     gate_cache_emit_v_pkg_closure_nul "${root}" "${t}" \
-                        | gate_cache_hash_nul_stdin "${root}" "mut:${mut_script_hash}:${t}:b=${budget}:to=${PER_MUTANT_TIMEOUT}:s=${SEED}:aff=${AFFECTED_TESTS_MODE}:pd=1:d=${_t_dsha}"
+                        | gate_cache_hash_nul_stdin "${root}" "mut:${mut_script_hash}:${t}:b=${budget}:to=${PER_MUTANT_TIMEOUT}:s=${SEED}:pd=1:d=${_t_dsha}"
                 )" || t_hash=""
             else
                 echo "WARN [mutation_gate] prefer_diff_target_sha unavailable/failed for ${t}; disabling cache" >&2
@@ -573,10 +568,6 @@ _run_gate_targets() {
             local campaign_jobs="${budget}"
             if [[ "${campaign_jobs}" -gt "${campaign_jobs_cap}" ]]; then campaign_jobs="${campaign_jobs_cap}"; fi
             if [[ "${campaign_jobs}" -lt 1 ]]; then campaign_jobs=1; fi
-            local -a aff_args=()
-            if [[ "${AFFECTED_TESTS_MODE}" -eq 1 ]]; then
-                aff_args+=(--affected-tests)
-            fi
             (
                 trap - EXIT ERR INT TERM
                 exec 8>&-
@@ -588,7 +579,6 @@ _run_gate_targets() {
                     --timeout "${PER_MUTANT_TIMEOUT}" \
                     --jobs "${campaign_jobs}" \
                     --seed "${SEED}" --prefer-diff \
-                    "${aff_args[@]}" \
                     --gate --min-killed 1 --max-survived 0 --min-kill-pct 100 \
                     --out "${out_file}" > "${log_file}" 2>&1
                 trc=$?
@@ -718,9 +708,9 @@ run_gate_for_repo() {
                     return "${_mg_git_rc}"
                 fi
             fi
-            _mg_meta="$(printf 'mg_top_v1|s=%s|mm=%s|mt=%s|to=%s|gt=%s|seed=%s|aff=%s|head=%s|st=%s\n' \
+            _mg_meta="$(printf 'mg_top_v1|s=%s|mm=%s|mt=%s|to=%s|gt=%s|seed=%s|head=%s|st=%s\n' \
                 "${mut_script_hash}" "${MAX_MUTANTS}" "${MAX_TARGETS}" "${PER_MUTANT_TIMEOUT}" \
-                "${GATE_TIMEOUT_SEC}" "${SEED}" "${AFFECTED_TESTS_MODE}" "${_mg_head}" "${_mg_status}" | sha256sum | awk '{print $1}')"
+                "${GATE_TIMEOUT_SEC}" "${SEED}" "${_mg_head}" "${_mg_status}" | sha256sum | awk '{print $1}')"
             mut_top_hash="$(
                 (
                     cd "${root}" || exit 1

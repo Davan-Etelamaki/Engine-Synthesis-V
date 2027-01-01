@@ -435,11 +435,13 @@ fn (mut st RunnerState) run_worker(worker_id int) {
 
 		job := st.jobs_list[idx]
 		is_gpu_dyn := st.cfg.mode == 'gpu' || st.cfg.mode == 'cuda_proofs'
+		job_no_pass_reads := st.no_pass_reads
+			|| job_pass_cache_reads_disabled(st.cfg, job_source_files(job))
 		mut hit := from_deferred
 		mut comp_ms := i64(0)
 		if !from_deferred {
 			if is_gpu_dyn {
-				if !st.no_pass_reads && job.legacy_mega_verified {
+				if !job_no_pass_reads && job.legacy_mega_verified {
 					st.out_mu.lock()
 					print_job_pass_lines(st.cfg.mode, job)
 					st.results[idx] = TestResult{
@@ -471,7 +473,7 @@ fn (mut st RunnerState) run_worker(worker_id int) {
 				}
 				pass_key, _ := st.compute_job_pass_key(job)
 				pr_path := pass_receipt_path(st.pass_dir, job.tfile, pass_key)
-				pass_ok := !st.no_pass_reads && pass_receipt_read_ok(pr_path, pass_key)
+				pass_ok := !job_no_pass_reads && pass_receipt_read_ok(pr_path, pass_key)
 				if pass_ok {
 					st.out_mu.lock()
 					print_job_pass_lines(st.cfg.mode, job)
@@ -492,18 +494,19 @@ fn (mut st RunnerState) run_worker(worker_id int) {
 				}
 			} else {
 				pr_path := pass_receipt_path(st.pass_dir, job.tfile, job.full_key_hex)
-				mut pass_ok := !st.no_pass_reads && pass_receipt_read_ok(pr_path, job.full_key_hex)
-				if !pass_ok && !st.no_pass_reads && job.legacy_v2_key_hex.len == 64 {
+				mut pass_ok := !job_no_pass_reads
+					&& pass_receipt_read_ok(pr_path, job.full_key_hex)
+				if !pass_ok && !job_no_pass_reads && job.legacy_v2_key_hex.len == 64 {
 					legacy_v2_pr := pass_receipt_path(st.pass_dir, job.tfile, job.legacy_v2_key_hex)
 					pass_ok = promote_pass_receipt_v1_to_v2(legacy_v2_pr, job.legacy_v2_key_hex,
 						pr_path, job.full_key_hex)
 				}
-				if !pass_ok && !st.no_pass_reads && job.legacy_key_hex.len == 64 {
+				if !pass_ok && !job_no_pass_reads && job.legacy_key_hex.len == 64 {
 					legacy_pr := pass_receipt_path(st.pass_dir, job.tfile, job.legacy_key_hex)
 					pass_ok = promote_pass_receipt_v1_to_v2(legacy_pr, job.legacy_key_hex, pr_path,
 						job.full_key_hex)
 				}
-				if !pass_ok && !st.no_pass_reads && job.legacy_mega_verified {
+				if !pass_ok && !job_no_pass_reads && job.legacy_mega_verified {
 					pass_receipt_write_ok(pr_path, job.full_key_hex, 0)
 					pass_ok = pass_receipt_read_ok(pr_path, job.full_key_hex)
 				}
@@ -1161,6 +1164,7 @@ fn main() {
 			mut all_legacy_mega_ok := !no_pass_reads && !has_unpinned_admin
 				&& job_cc_tier == cfg.cc_mode && spec.all_files.len > 0
 				&& legacy_mega_verified_files.len > 0
+				&& !job_pass_cache_reads_disabled(cfg, spec.all_files)
 			if all_legacy_mega_ok {
 				for mf in spec.all_files {
 					if !legacy_mega_verified_files[mf] {

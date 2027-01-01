@@ -578,3 +578,27 @@ fn test_qwen21_vae_residual_config_and_dup_up_avg_down_routing() {
 	vae_qwen21_avg_down_3d_add(mut bad_out, x_enc, 2, 3, 2, 2, 1, 2) or { avg_err = true }
 	assert avg_err
 }
+
+fn test_tile_axis_starts_checked_rejects_invalid_tile_and_overlap() {
+	ok := tile_axis_starts_checked(100, 64, 8) or { panic(err) }
+	assert ok == [0, 36]
+	single := tile_axis_starts_checked(32, 64, 8) or { panic(err) }
+	assert single == [0]
+	bad_cases := [
+		[100, 0, 0],
+		[100, -4, 0],
+		[100, 16, -1],
+		[100, 16, 16],
+		[100, 16, 20],
+		[32, 64, -1],
+		[32, 64, 64],
+	]
+	for bad in bad_cases {
+		mut rejected := false
+		_ = tile_axis_starts_checked(bad[0], bad[1], bad[2]) or {
+			rejected = true
+			[]int{}
+		}
+		assert rejected, 'expected tile_axis_starts_checked(${bad[0]}, ${bad[1]}, ${bad[2]}) to fail'
+	}
+}

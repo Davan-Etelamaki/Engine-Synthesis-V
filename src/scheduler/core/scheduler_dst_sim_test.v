@@ -108,7 +108,6 @@ fn dst_new_fixture(tag string, pool_pages int, page_size int, max_batch int, mil
 	}
 	st := store.new_mmap_store('', 1024)
 	mut sa := new_scheduler(cs, unsafe { &st }, &pt)
-	sa.set_dry_run_accept_cap(0)
 
 	mut faults := &DstFaultState{
 		disk_seed_page_b: page_size * 4
@@ -726,7 +725,6 @@ fn dst_measure_prefill_decode_wait_steps(chunk_size int) []f64 {
 	mut pt := kv_core.new_page_table(32, page_size, false, false)
 	st := store.new_mmap_store('', 256)
 	mut sched := new_scheduler(cs, unsafe { &st }, &pt)
-	sched.set_dry_run_accept_cap(0)
 	long_p := dst_make_prompt(1, page_size * 8 - 4, 1, 4) // exact 128 tokens
 	_ := sched.submit_request(SubmitReq{
 		prompt_tokens:  long_p
